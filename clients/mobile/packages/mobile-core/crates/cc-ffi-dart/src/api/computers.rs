@@ -91,6 +91,9 @@ pub struct ConnectionView {
     pub session: u64,
     /// The computer's hello announced voice calls for this phone.
     pub voice_call: bool,
+    /// The name the person gave the computer's Orchestrator, from its
+    /// hello (CAN-10102); none means "Orchestrator".
+    pub orchestrator_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -226,6 +229,7 @@ impl From<cc_core::AccountView> for AccountView {
                     reconnect_notice_visible: c.reconnect_notice_visible,
                     session: c.session,
                     voice_call: c.voice_call,
+                    orchestrator_name: c.orchestrator_name,
                 })
                 .collect(),
         }
@@ -327,6 +331,14 @@ impl AccountService {
             AppLifecycle::Hidden => cc_core::AppLifecycle::Hidden,
         };
         viewed(self.inner.app_lifecycle(state).await)
+    }
+    /// The device's network changed (for example, Wi-Fi came back or the
+    /// default network switched). In the foreground, computers that are
+    /// reconnecting try again now and discovery starts over, instead of
+    /// waiting out the backoff they reached while the network was gone.
+    /// Ignored in the background.
+    pub async fn network_changed(&self) -> Viewed {
+        viewed(self.inner.network_changed().await)
     }
     /// Stores the chat and Home drafts every service holds now instead of
     /// after their 500 ms debounce, as the app leaves the foreground.

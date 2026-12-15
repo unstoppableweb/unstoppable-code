@@ -225,6 +225,7 @@ final class RustComputerOverview extends ChangeNotifier
 
   static DeviceRecentChat _recent(RecentChatView c) => DeviceRecentChat(
     ref: _chat(c.chat),
+    kind: sameName(DeviceRecentKind.values, c.kind),
     worktreeName: c.worktreeName,
     activityAt: switch (c.activityAtMs) {
       null => null,
@@ -245,6 +246,8 @@ final class RustComputerOverview extends ChangeNotifier
   String? get error => _matchesSession ? _view?.error : null;
   @override
   bool get hasInventory => _view?.hasInventory ?? false;
+  @override
+  bool get showingSaved => _view?.saved ?? false;
   @override
   List<DeviceProject> get projects => _projects;
   @override

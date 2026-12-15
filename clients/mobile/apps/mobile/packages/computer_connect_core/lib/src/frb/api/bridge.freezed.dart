@@ -131,14 +131,14 @@ return peers(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( String computerId,  String code)?  pairingCode,TResult Function( String computerId,  String messageJson)?  message,TResult Function( String computerId,  String code,  String reason)?  closed,TResult Function( String peersJson)?  relayOpened,TResult Function( String reason)?  relayClosed,TResult Function( String peersJson)?  peers,required TResult orElse(),}) {final _that = this;
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( String computerId,  String code)?  pairingCode,TResult Function( String computerId,  String messageJson)?  message,TResult Function( String computerId,  String code,  String reason)?  closed,TResult Function( String peersJson)?  relayOpened,TResult Function( String reason,  String cause)?  relayClosed,TResult Function( String peersJson)?  peers,required TResult orElse(),}) {final _that = this;
 switch (_that) {
 case BridgeEvent_PairingCode() when pairingCode != null:
 return pairingCode(_that.computerId,_that.code);case BridgeEvent_Message() when message != null:
 return message(_that.computerId,_that.messageJson);case BridgeEvent_Closed() when closed != null:
 return closed(_that.computerId,_that.code,_that.reason);case BridgeEvent_RelayOpened() when relayOpened != null:
 return relayOpened(_that.peersJson);case BridgeEvent_RelayClosed() when relayClosed != null:
-return relayClosed(_that.reason);case BridgeEvent_Peers() when peers != null:
+return relayClosed(_that.reason,_that.cause);case BridgeEvent_Peers() when peers != null:
 return peers(_that.peersJson);case _:
   return orElse();
 
@@ -157,14 +157,14 @@ return peers(_that.peersJson);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( String computerId,  String code)  pairingCode,required TResult Function( String computerId,  String messageJson)  message,required TResult Function( String computerId,  String code,  String reason)  closed,required TResult Function( String peersJson)  relayOpened,required TResult Function( String reason)  relayClosed,required TResult Function( String peersJson)  peers,}) {final _that = this;
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( String computerId,  String code)  pairingCode,required TResult Function( String computerId,  String messageJson)  message,required TResult Function( String computerId,  String code,  String reason)  closed,required TResult Function( String peersJson)  relayOpened,required TResult Function( String reason,  String cause)  relayClosed,required TResult Function( String peersJson)  peers,}) {final _that = this;
 switch (_that) {
 case BridgeEvent_PairingCode():
 return pairingCode(_that.computerId,_that.code);case BridgeEvent_Message():
 return message(_that.computerId,_that.messageJson);case BridgeEvent_Closed():
 return closed(_that.computerId,_that.code,_that.reason);case BridgeEvent_RelayOpened():
 return relayOpened(_that.peersJson);case BridgeEvent_RelayClosed():
-return relayClosed(_that.reason);case BridgeEvent_Peers():
+return relayClosed(_that.reason,_that.cause);case BridgeEvent_Peers():
 return peers(_that.peersJson);}
 }
 /// A variant of `when` that fallback to returning `null`
@@ -179,14 +179,14 @@ return peers(_that.peersJson);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( String computerId,  String code)?  pairingCode,TResult? Function( String computerId,  String messageJson)?  message,TResult? Function( String computerId,  String code,  String reason)?  closed,TResult? Function( String peersJson)?  relayOpened,TResult? Function( String reason)?  relayClosed,TResult? Function( String peersJson)?  peers,}) {final _that = this;
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( String computerId,  String code)?  pairingCode,TResult? Function( String computerId,  String messageJson)?  message,TResult? Function( String computerId,  String code,  String reason)?  closed,TResult? Function( String peersJson)?  relayOpened,TResult? Function( String reason,  String cause)?  relayClosed,TResult? Function( String peersJson)?  peers,}) {final _that = this;
 switch (_that) {
 case BridgeEvent_PairingCode() when pairingCode != null:
 return pairingCode(_that.computerId,_that.code);case BridgeEvent_Message() when message != null:
 return message(_that.computerId,_that.messageJson);case BridgeEvent_Closed() when closed != null:
 return closed(_that.computerId,_that.code,_that.reason);case BridgeEvent_RelayOpened() when relayOpened != null:
 return relayOpened(_that.peersJson);case BridgeEvent_RelayClosed() when relayClosed != null:
-return relayClosed(_that.reason);case BridgeEvent_Peers() when peers != null:
+return relayClosed(_that.reason,_that.cause);case BridgeEvent_Peers() when peers != null:
 return peers(_that.peersJson);case _:
   return null;
 
@@ -471,10 +471,11 @@ as String,
 
 
 class BridgeEvent_RelayClosed extends BridgeEvent {
-  const BridgeEvent_RelayClosed({required this.reason}): super._();
+  const BridgeEvent_RelayClosed({required this.reason, required this.cause}): super._();
   
 
  final  String reason;
+ final  String cause;
 
 /// Create a copy of BridgeEvent
 /// with the given fields replaced by the non-null parameter values.
@@ -486,16 +487,16 @@ $BridgeEvent_RelayClosedCopyWith<BridgeEvent_RelayClosed> get copyWith => _$Brid
 
 @override
 bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is BridgeEvent_RelayClosed&&(identical(other.reason, reason) || other.reason == reason));
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is BridgeEvent_RelayClosed&&(identical(other.reason, reason) || other.reason == reason)&&(identical(other.cause, cause) || other.cause == cause));
 }
 
 
 @override
-int get hashCode => Object.hash(runtimeType,reason);
+int get hashCode => Object.hash(runtimeType,reason,cause);
 
 @override
 String toString() {
-  return 'BridgeEvent.relayClosed(reason: $reason)';
+  return 'BridgeEvent.relayClosed(reason: $reason, cause: $cause)';
 }
 
 
@@ -506,7 +507,7 @@ abstract mixin class $BridgeEvent_RelayClosedCopyWith<$Res> implements $BridgeEv
   factory $BridgeEvent_RelayClosedCopyWith(BridgeEvent_RelayClosed value, $Res Function(BridgeEvent_RelayClosed) _then) = _$BridgeEvent_RelayClosedCopyWithImpl;
 @useResult
 $Res call({
- String reason
+ String reason, String cause
 });
 
 
@@ -523,9 +524,10 @@ class _$BridgeEvent_RelayClosedCopyWithImpl<$Res>
 
 /// Create a copy of BridgeEvent
 /// with the given fields replaced by the non-null parameter values.
-@pragma('vm:prefer-inline') $Res call({Object? reason = null,}) {
+@pragma('vm:prefer-inline') $Res call({Object? reason = null,Object? cause = null,}) {
   return _then(BridgeEvent_RelayClosed(
 reason: null == reason ? _self.reason : reason // ignore: cast_nullable_to_non_nullable
+as String,cause: null == cause ? _self.cause : cause // ignore: cast_nullable_to_non_nullable
 as String,
   ));
 }

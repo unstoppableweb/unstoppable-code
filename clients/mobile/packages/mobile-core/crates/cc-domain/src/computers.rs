@@ -149,6 +149,27 @@ pub fn pairing_code(code: &str) -> String {
     format!("{} {}", &code[..split], &code[split..])
 }
 
+/// The longest name a Bot keeps, in UTF-16 units (`BOT_NAME_MAX_LENGTH`).
+const BOT_NAME_MAX_LENGTH: usize = 40;
+
+/// The name the person gave a computer's Orchestrator, from its hello's
+/// `orchestratorName` (CAN-10102), checked as it is read: trimmed, not
+/// empty, no longer than a stored Bot name, and not one of the
+/// Orchestrator's own labels (`isOrchestratorLabel`). Anything else is no
+/// custom name, and the phone shows "Orchestrator".
+pub fn orchestrator_name(name: Option<&str>) -> Option<String> {
+    let name = name?.trim();
+    let label = name.to_lowercase();
+    if name.is_empty()
+        || name.encode_utf16().count() > BOT_NAME_MAX_LENGTH
+        || label == "orchestrator"
+        || label == "app advisor"
+    {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
 /// Timing policies of the account and its connections. Each cites the Dart
 /// source it pins (review checks the values; the comparison checks order).
 pub mod policy {

@@ -1,8 +1,10 @@
 package com.unstoppabledomains.canopy
 
 import android.annotation.SuppressLint
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.browser.customtabs.CustomTabsClient
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -41,14 +43,40 @@ class MainActivity : FlutterActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             imeInsetsRecovery?.dispose()
         }
+        if (VoiceCallBridge.screenOn === keepScreenOn) VoiceCallBridge.screenOn = null
         super.onDestroy()
     }
+
+    /** A voice call keeps the screen awake while it runs. */
+    private val keepScreenOn: (Boolean) -> Unit = { on ->
+        if (on) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        // The voice call notification: show the call, not only the app.
+        if (intent.getBooleanExtra(EXTRA_SHOW_VOICE_CALL, false)) {
+            VoiceCallBridge.requestShow()
+        }
+    }
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        NetworkChangesBridge.unregister()
+        super.cleanUpFlutterEngine(flutterEngine)
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         // Before Dart can open the Computer Connect core, so its TLS uses the
         // Android trust store like dart:io.
         ComputerConnectTls.init(applicationContext)
         VoiceCallBridge.register(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
+        VoiceCallBridge.screenOn = keepScreenOn
+        NetworkChangesBridge.register(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
 
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,

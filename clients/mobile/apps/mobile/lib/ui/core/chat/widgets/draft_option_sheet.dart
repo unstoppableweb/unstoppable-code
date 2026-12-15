@@ -16,13 +16,14 @@ const double _iconSlot = _iconSize + 10;
 /// Asks for one of [options] under [title], marking [selectedId]. Returns
 /// the chosen option's id, or null when the sheet is dismissed. Keys start
 /// with [keyPrefix]: the sheet is `<prefix>-picker` and each row
-/// `<prefix>-option-<id>`.
+/// `<prefix>-option-<id>`. [footer] explains the choice under the options.
 Future<String?> showDraftOptionSheet(
   BuildContext context, {
   required String title,
   required List<DraftOption> options,
   required String keyPrefix,
   String? selectedId,
+  String? footer,
 }) {
   return showModalBottomSheet<String>(
     context: context,
@@ -93,6 +94,21 @@ Future<String?> showDraftOptionSheet(
                           )
                         : null,
                     onTap: () => Navigator.of(context).pop(option.id),
+                  ),
+                ),
+              if (footer != null)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(
+                    _edgeInset,
+                    12,
+                    _edgeInset,
+                    8,
+                  ),
+                  child: Text(
+                    footer,
+                    style: AppTypography.bodySmall.copyWith(
+                      color: colors.foregroundMuted,
+                    ),
                   ),
                 ),
             ],

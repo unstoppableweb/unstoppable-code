@@ -650,6 +650,15 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   bool dco_decode_bool(dynamic raw);
 
   @protected
+  BotColorView dco_decode_bot_color_view(dynamic raw);
+
+  @protected
+  BotGlyphView dco_decode_bot_glyph_view(dynamic raw);
+
+  @protected
+  BotIdentityView dco_decode_bot_identity_view(dynamic raw);
+
+  @protected
   ActivityFailure dco_decode_box_autoadd_activity_failure(dynamic raw);
 
   @protected
@@ -672,6 +681,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   bool dco_decode_box_autoadd_bool(dynamic raw);
+
+  @protected
+  BotColorView dco_decode_box_autoadd_bot_color_view(dynamic raw);
+
+  @protected
+  BotIdentityView dco_decode_box_autoadd_bot_identity_view(dynamic raw);
 
   @protected
   BridgeEvent dco_decode_box_autoadd_bridge_event(dynamic raw);
@@ -784,6 +799,11 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   OrchestratorIntent dco_decode_box_autoadd_orchestrator_intent(dynamic raw);
 
   @protected
+  OrchestratorPrimaryView dco_decode_box_autoadd_orchestrator_primary_view(
+    dynamic raw,
+  );
+
+  @protected
   OwnerView dco_decode_box_autoadd_owner_view(dynamic raw);
 
   @protected
@@ -850,6 +870,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   ResultsRef dco_decode_box_autoadd_results_ref(dynamic raw);
+
+  @protected
+  SavedTranscriptView dco_decode_box_autoadd_saved_transcript_view(dynamic raw);
 
   @protected
   SelectionFrame dco_decode_box_autoadd_selection_frame(dynamic raw);
@@ -1313,7 +1336,7 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   List<IceServerView> dco_decode_list_ice_server_view(dynamic raw);
 
   @protected
-  List<List<int?>> dco_decode_list_list_opt_CastedPrimitive_i_64(dynamic raw);
+  List<List<RecentOrderKey>> dco_decode_list_list_recent_order_key(dynamic raw);
 
   @protected
   List<MessageRef> dco_decode_list_message_ref(dynamic raw);
@@ -1340,9 +1363,6 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   List<OpenCodeUsageWindow> dco_decode_list_open_code_usage_window(dynamic raw);
-
-  @protected
-  List<int?> dco_decode_list_opt_CastedPrimitive_i_64(dynamic raw);
 
   @protected
   List<OrchestratorEntryView> dco_decode_list_orchestrator_entry_view(
@@ -1474,6 +1494,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   List<RecentChatView> dco_decode_list_recent_chat_view(dynamic raw);
+
+  @protected
+  List<RecentOrderKey> dco_decode_list_recent_order_key(dynamic raw);
 
   @protected
   List<RecentsView> dco_decode_list_recents_view(dynamic raw);
@@ -1643,6 +1666,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   bool? dco_decode_opt_box_autoadd_bool(dynamic raw);
 
   @protected
+  BotIdentityView? dco_decode_opt_box_autoadd_bot_identity_view(dynamic raw);
+
+  @protected
   ChatFailure? dco_decode_opt_box_autoadd_chat_failure(dynamic raw);
 
   @protected
@@ -1692,6 +1718,11 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   OpenCodeAccounts? dco_decode_opt_box_autoadd_open_code_accounts(dynamic raw);
+
+  @protected
+  OrchestratorPrimaryView? dco_decode_opt_box_autoadd_orchestrator_primary_view(
+    dynamic raw,
+  );
 
   @protected
   OwnerView? dco_decode_opt_box_autoadd_owner_view(dynamic raw);
@@ -1750,6 +1781,11 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   ResultsRef? dco_decode_opt_box_autoadd_results_ref(dynamic raw);
+
+  @protected
+  SavedTranscriptView? dco_decode_opt_box_autoadd_saved_transcript_view(
+    dynamic raw,
+  );
 
   @protected
   SelectionFrame? dco_decode_opt_box_autoadd_selection_frame(dynamic raw);
@@ -1842,6 +1878,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   OrchestratorOutcome dco_decode_orchestrator_outcome(dynamic raw);
+
+  @protected
+  OrchestratorPrimaryView dco_decode_orchestrator_primary_view(dynamic raw);
 
   @protected
   OrchestratorSettled dco_decode_orchestrator_settled(dynamic raw);
@@ -2069,6 +2108,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   RecentChatView dco_decode_recent_chat_view(dynamic raw);
 
   @protected
+  RecentKind dco_decode_recent_kind(dynamic raw);
+
+  @protected
+  RecentOrderKey dco_decode_recent_order_key(dynamic raw);
+
+  @protected
   RecentsView dco_decode_recents_view(dynamic raw);
 
   @protected
@@ -2088,6 +2133,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   SavedComputerView dco_decode_saved_computer_view(dynamic raw);
+
+  @protected
+  SavedTranscriptView dco_decode_saved_transcript_view(dynamic raw);
 
   @protected
   ScriptRunView dco_decode_script_run_view(dynamic raw);
@@ -2862,6 +2910,15 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   bool sse_decode_bool(SseDeserializer deserializer);
 
   @protected
+  BotColorView sse_decode_bot_color_view(SseDeserializer deserializer);
+
+  @protected
+  BotGlyphView sse_decode_bot_glyph_view(SseDeserializer deserializer);
+
+  @protected
+  BotIdentityView sse_decode_bot_identity_view(SseDeserializer deserializer);
+
+  @protected
   ActivityFailure sse_decode_box_autoadd_activity_failure(
     SseDeserializer deserializer,
   );
@@ -2896,6 +2953,16 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   bool sse_decode_box_autoadd_bool(SseDeserializer deserializer);
+
+  @protected
+  BotColorView sse_decode_box_autoadd_bot_color_view(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  BotIdentityView sse_decode_box_autoadd_bot_identity_view(
+    SseDeserializer deserializer,
+  );
 
   @protected
   BridgeEvent sse_decode_box_autoadd_bridge_event(SseDeserializer deserializer);
@@ -3048,6 +3115,11 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
+  OrchestratorPrimaryView sse_decode_box_autoadd_orchestrator_primary_view(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   OwnerView sse_decode_box_autoadd_owner_view(SseDeserializer deserializer);
 
   @protected
@@ -3140,6 +3212,11 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   ResultsRef sse_decode_box_autoadd_results_ref(SseDeserializer deserializer);
+
+  @protected
+  SavedTranscriptView sse_decode_box_autoadd_saved_transcript_view(
+    SseDeserializer deserializer,
+  );
 
   @protected
   SelectionFrame sse_decode_box_autoadd_selection_frame(
@@ -3701,7 +3778,7 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
-  List<List<int?>> sse_decode_list_list_opt_CastedPrimitive_i_64(
+  List<List<RecentOrderKey>> sse_decode_list_list_recent_order_key(
     SseDeserializer deserializer,
   );
 
@@ -3736,11 +3813,6 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   List<OpenCodeUsageWindow> sse_decode_list_open_code_usage_window(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  List<int?> sse_decode_list_opt_CastedPrimitive_i_64(
     SseDeserializer deserializer,
   );
 
@@ -3920,6 +3992,11 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   List<RecentChatView> sse_decode_list_recent_chat_view(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<RecentOrderKey> sse_decode_list_recent_order_key(
     SseDeserializer deserializer,
   );
 
@@ -4145,6 +4222,11 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   bool? sse_decode_opt_box_autoadd_bool(SseDeserializer deserializer);
 
   @protected
+  BotIdentityView? sse_decode_opt_box_autoadd_bot_identity_view(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   ChatFailure? sse_decode_opt_box_autoadd_chat_failure(
     SseDeserializer deserializer,
   );
@@ -4210,6 +4292,11 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   OpenCodeAccounts? sse_decode_opt_box_autoadd_open_code_accounts(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  OrchestratorPrimaryView? sse_decode_opt_box_autoadd_orchestrator_primary_view(
     SseDeserializer deserializer,
   );
 
@@ -4294,6 +4381,11 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   ResultsRef? sse_decode_opt_box_autoadd_results_ref(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  SavedTranscriptView? sse_decode_opt_box_autoadd_saved_transcript_view(
     SseDeserializer deserializer,
   );
 
@@ -4428,6 +4520,11 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   OrchestratorOutcome sse_decode_orchestrator_outcome(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  OrchestratorPrimaryView sse_decode_orchestrator_primary_view(
     SseDeserializer deserializer,
   );
 
@@ -4711,6 +4808,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   RecentChatView sse_decode_recent_chat_view(SseDeserializer deserializer);
 
   @protected
+  RecentKind sse_decode_recent_kind(SseDeserializer deserializer);
+
+  @protected
+  RecentOrderKey sse_decode_recent_order_key(SseDeserializer deserializer);
+
+  @protected
   RecentsView sse_decode_recents_view(SseDeserializer deserializer);
 
   @protected
@@ -4732,6 +4835,11 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   SavedComputerView sse_decode_saved_computer_view(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  SavedTranscriptView sse_decode_saved_transcript_view(
     SseDeserializer deserializer,
   );
 
@@ -5644,6 +5752,18 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   void sse_encode_bool(bool self, SseSerializer serializer);
 
   @protected
+  void sse_encode_bot_color_view(BotColorView self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_bot_glyph_view(BotGlyphView self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_bot_identity_view(
+    BotIdentityView self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_activity_failure(
     ActivityFailure self,
     SseSerializer serializer,
@@ -5687,6 +5807,18 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   void sse_encode_box_autoadd_bool(bool self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_box_autoadd_bot_color_view(
+    BotColorView self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_bot_identity_view(
+    BotIdentityView self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_box_autoadd_bridge_event(
@@ -5899,6 +6031,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_orchestrator_primary_view(
+    OrchestratorPrimaryView self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_owner_view(
     OwnerView self,
     SseSerializer serializer,
@@ -6012,6 +6150,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   @protected
   void sse_encode_box_autoadd_results_ref(
     ResultsRef self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_saved_transcript_view(
+    SavedTranscriptView self,
     SseSerializer serializer,
   );
 
@@ -6757,8 +6901,8 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
-  void sse_encode_list_list_opt_CastedPrimitive_i_64(
-    List<List<int?>> self,
+  void sse_encode_list_list_recent_order_key(
+    List<List<RecentOrderKey>> self,
     SseSerializer serializer,
   );
 
@@ -6807,12 +6951,6 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   @protected
   void sse_encode_list_open_code_usage_window(
     List<OpenCodeUsageWindow> self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_list_opt_CastedPrimitive_i_64(
-    List<int?> self,
     SseSerializer serializer,
   );
 
@@ -7038,6 +7176,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   @protected
   void sse_encode_list_recent_chat_view(
     List<RecentChatView> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_recent_order_key(
+    List<RecentOrderKey> self,
     SseSerializer serializer,
   );
 
@@ -7324,6 +7468,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   void sse_encode_opt_box_autoadd_bool(bool? self, SseSerializer serializer);
 
   @protected
+  void sse_encode_opt_box_autoadd_bot_identity_view(
+    BotIdentityView? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_chat_failure(
     ChatFailure? self,
     SseSerializer serializer,
@@ -7407,6 +7557,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   @protected
   void sse_encode_opt_box_autoadd_open_code_accounts(
     OpenCodeAccounts? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_orchestrator_primary_view(
+    OrchestratorPrimaryView? self,
     SseSerializer serializer,
   );
 
@@ -7509,6 +7665,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   @protected
   void sse_encode_opt_box_autoadd_results_ref(
     ResultsRef? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_saved_transcript_view(
+    SavedTranscriptView? self,
     SseSerializer serializer,
   );
 
@@ -7668,6 +7830,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   @protected
   void sse_encode_orchestrator_outcome(
     OrchestratorOutcome self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_orchestrator_primary_view(
+    OrchestratorPrimaryView self,
     SseSerializer serializer,
   );
 
@@ -8056,6 +8224,15 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
+  void sse_encode_recent_kind(RecentKind self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_recent_order_key(
+    RecentOrderKey self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_recents_view(RecentsView self, SseSerializer serializer);
 
   @protected
@@ -8082,6 +8259,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   @protected
   void sse_encode_saved_computer_view(
     SavedComputerView self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_saved_transcript_view(
+    SavedTranscriptView self,
     SseSerializer serializer,
   );
 

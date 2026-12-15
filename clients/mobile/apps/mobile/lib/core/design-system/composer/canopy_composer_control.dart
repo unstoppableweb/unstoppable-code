@@ -6,8 +6,9 @@ import 'package:mobile/ui/core/typography.dart';
 
 enum CanopyComposerControlTone { neutral, statusActive }
 
-/// Compact composer control with a 32px touch target and catalog glyphs.
-/// Labels can be used alone for effort, or hidden for tint-only toggles.
+/// Composer chip: 40px high with the muted fill, in a 48px touch target, so
+/// it shares a center line with the composer's buttons. Labels can be used
+/// alone, or hidden for tint-only toggles.
 class CanopyComposerControl extends StatelessWidget {
   const CanopyComposerControl({
     super.key,
@@ -23,6 +24,9 @@ class CanopyComposerControl extends StatelessWidget {
     this.tooltip,
     this.tone = CanopyComposerControlTone.neutral,
   });
+
+  /// The chip's visible height; its touch target is 48px.
+  static const double height = 40;
 
   final String label;
   final CanopyGlyph glyph;
@@ -61,19 +65,15 @@ class CanopyComposerControl extends StatelessWidget {
           onPressed: onTap,
           style: TextButton.styleFrom(
             foregroundColor: fg,
-            backgroundColor: statusActive ? colors['bg-info-subtle'] : null,
+            backgroundColor: statusActive
+                ? colors['bg-info-subtle']
+                : colors['bg-muted'],
             alignment: showLabel ? Alignment.centerLeft : Alignment.center,
-            minimumSize: Size(statusActive ? 32 : 0, 32),
-            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            minimumSize: const Size(height, height),
+            tapTargetSize: MaterialTapTargetSize.padded,
             visualDensity: VisualDensity.standard,
-            padding: EdgeInsets.symmetric(
-              horizontal: statusActive ? (showLabel ? 10 : 0) : 4,
-            ),
-            shape: statusActive
-                ? const StadiumBorder()
-                : RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(AppRadii.md),
-                  ),
+            padding: EdgeInsets.symmetric(horizontal: showLabel ? 12 : 0),
+            shape: const StadiumBorder(),
           ),
           child: Row(
             mainAxisSize: MainAxisSize.min,

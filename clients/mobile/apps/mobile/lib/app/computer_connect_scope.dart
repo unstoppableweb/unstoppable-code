@@ -1,13 +1,10 @@
 import 'dart:async';
-import 'package:mobile/data/models/start_screen.dart';
-import 'package:mobile/ui/core/start_screen_controller.dart';
+
 import 'package:mobile/ui/core/navigation/home_chat_destination.dart';
-import 'package:mobile/ui/features/device_link/computer_connect/home.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:mobile/config/app_config.dart';
 import 'package:mobile/services/voice_call_platform.dart';
-import 'package:mobile/ui/core/navigation/home_extra_destination.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/account_model.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/usage_model.dart';
 import 'package:mobile/ui/core/provider_usage_source.dart';
@@ -17,13 +14,17 @@ import 'package:mobile/ui/features/device_link/computer_connect/screen.dart';
 import 'package:mobile/ui/core/navigation/home_orchestrator_destination.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/orchestrator/screen.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/recent_chats.dart';
+import 'package:mobile/ui/core/navigation/home_computers.dart';
 import 'package:mobile/ui/core/navigation/home_recent_chats.dart';
+import 'package:mobile/ui/features/device_link/computer_connect/menu_computers.dart';
 import 'package:mobile/ui/core/navigation/home_chat_open_request.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/push_chat_router.dart';
+import 'package:mobile/ui/core/orchestrator_name.dart';
+
 import 'computer_connect_transport.dart';
 import 'space_notifications_provider.dart';
 
-/// Account-scoped composition for the Computer Connect home and overview.
+/// Account-scoped composition for the Computer Connect Home.
 /// The installation identity keeps old desktop pairings; credentials
 /// and remembered computers are account/server scoped.
 class ComputerConnectScope extends StatefulWidget {
@@ -46,6 +47,7 @@ class _ComputerConnectScopeState extends State<ComputerConnectScope>
     with WidgetsBindingObserver {
   ComputerAccountModel? _account;
   ComputerRecentChats? _recentChats;
+  ComputerMenuComputers? _menuComputers;
   PushChatRouter? _pushChatRouter;
   ComputerUsageModel? _usage;
 
@@ -70,6 +72,7 @@ class _ComputerConnectScopeState extends State<ComputerConnectScope>
     _account = account;
     _usage = binding.createUsage(account);
     _recentChats = ComputerRecentChats(account, order: binding.orderRecents);
+    _menuComputers = ComputerMenuComputers(account);
     _pushChatRouter = ComputerPushChatRouter(
       account: account,
       rows: _recentChats!.rows,
@@ -127,10 +130,12 @@ class _ComputerConnectScopeState extends State<ComputerConnectScope>
   Widget _buildDestinations(BuildContext context) {
     final account = _account;
     final recentChats = _recentChats;
+    final menuComputers = _menuComputers;
     final pushChatRouter = _pushChatRouter;
     if (!_enabled ||
         account == null ||
         recentChats == null ||
+        menuComputers == null ||
         pushChatRouter == null) {
       return widget.child;
     }
@@ -143,6 +148,8 @@ class _ComputerConnectScopeState extends State<ComputerConnectScope>
               ComputerDetailsPicker(account: account, title: title),
         ),
         ListenableProvider<HomeRecentChatsSource>.value(value: recentChats),
+        // Read by the menu, which switches Home's computer.
+        ListenableProvider<HomeComputersSource>.value(value: menuComputers),
         // Read by the notification-tap binding to open a chat on its computer.
         Provider<PushChatRouter>.value(value: pushChatRouter),
         // Read by voice mode in the computer's chat composers.
@@ -157,28 +164,24 @@ class _ComputerConnectScopeState extends State<ComputerConnectScope>
         listenable: account,
         child: widget.child,
         builder: (context, child) => HomeChatDestination(
-          builder: (_) => ComputerChatHome(account: account),
+          builder: (_) => ListenableBuilder(
+            listenable: account,
+            builder: (_, _) => ComputerHomeScreen(
+              key: ObjectKey(account.sessions.selected),
+              controller: account.sessions.selected,
+              account: account,
+              recentChats: recentChats,
+            ),
+          ),
           child: HomeOrchestratorDestination(
             builder: (_, isActive) => ComputerOrchestratorScreen(
               account: account,
               isActive: isActive,
             ),
-            child: HomeExtraDestination(
-              takeInitialSelection: () =>
-                  context.read<StartScreenController?>()?.takeInitialScreen() ==
-                  StartScreen.projects,
-              label: 'Computer connect',
-              subtitle: account.selectedName ?? 'Connect a computer',
-              pageBuilder: (_) => ListenableBuilder(
-                listenable: account,
-                builder: (_, _) => ComputerConnectScreen(
-                  key: ObjectKey(account.sessions.selected),
-                  controller: account.sessions.selected,
-                  account: account,
-                ),
-              ),
-              child: child!,
+            name: orchestratorDisplayName(
+              account.sessions.selected?.chats.connection.orchestratorName,
             ),
+            child: child!,
           ),
         ),
       ),

@@ -6,6 +6,8 @@
 import 'dart:io';
 import 'package:mobile/ui/features/developer_options/views/app_bars_screen.dart';
 import 'package:flutter/material.dart';
+import 'package:mobile/app/rust_computer_connect.dart';
+import 'package:mobile/ui/features/device_link/computer_connect/recent_chats.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mobile/ui/core/navigation/home_navigation_scope.dart';
@@ -74,9 +76,13 @@ void main() {
           theme: dark ? AppTheme.dark : AppTheme.light,
           home: HomeNavigationScope(
             openDrawer: () {},
-            child: ComputerConnectScreen(
+            child: ComputerHomeScreen(
               controller: controller,
               account: harness.account,
+              recentChats: ComputerRecentChats(
+                harness.account,
+                order: rustRecentOrder,
+              ),
             ),
           ),
         ),
@@ -94,7 +100,7 @@ void main() {
 
       expect(find.text(harness.account.selectedName!), findsOneWidget);
       expect(find.byKey(const ValueKey('home-menu-button')), findsOneWidget);
-      await capture(find.byType(ComputerConnectScreen), 'remote');
+      await capture(find.byType(ComputerHomeScreen), 'remote');
       await tester.tap(find.byTooltip('Remote options'));
       await harness.settle(tester);
       expect(find.text('Search chats'), findsOneWidget);

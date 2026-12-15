@@ -13,8 +13,11 @@
 //!   its own deadline passes, both inline while connecting and in the
 //!   session actor, and the session stays usable: a late answer to it is
 //!   dropped, a desktop refusal reaches the caller as `Refused` with the
-//!   desktop's code and its message cut to 4096 UTF-16 units, and an answer
-//!   reaches its caller.
+//!   desktop's code and its message cut to 4096 UTF-16 units, an answer the
+//!   phone cannot read (past its 12 MiB, or a value outside its subset)
+//!   fails only that request, and an answer reaches its caller.
+//! - A message the phone cannot use at all ends the session, and the phone
+//!   tells the desktop with `close` instead of leaving it to time out.
 use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce,
     aead::{Aead, Payload},
@@ -27,11 +30,12 @@ use cc_protocol::{
     v8::{self, Assembler},
 };
 use ed25519_dalek::{Signer, SigningKey};
+use flate2::{Compression, write::DeflateEncoder};
 use futures_util::{SinkExt, StreamExt};
 use hkdf::Hkdf;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, io::Write, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     net::TcpListener,
     sync::mpsc,
@@ -125,7 +129,13 @@ async fn desktop(
             Event::Answer(answer) => {
                 let (key, counter, session) = send.as_mut().expect("secure channel");
                 let aad = [&[32u8][..], session.as_slice()].concat();
-                for fragment in v8::encode(&answer).expect("answer encodes") {
+                // `{"$fragments": [[<byte>, ...], ...]}` sends those fragments as
+                // they are, for messages the phone's own writer would never make.
+                let fragments: Vec<Vec<u8>> = match answer.get("$fragments") {
+                    Some(raw) => serde_json::from_value(raw.clone()).expect("fragments"),
+                    None => v8::encode(&answer).expect("answer encodes"),
+                };
+                for fragment in fragments {
                     let mut nonce = [0u8; 12];
                     nonce[4..].copy_from_slice(&counter.to_be_bytes());
                     let sealed = key
@@ -227,6 +237,34 @@ async fn desktop(
             kind => panic!("unexpected frame kind {kind}"),
         }
     }
+}
+
+/// An answer to `id` as one deflated fragment that inflates past the 12 MiB
+/// the phone reads; a desktop may send up to 256 MiB.
+fn too_large_answer(id: u64) -> Value {
+    let message = v8::encode(&json!({"kind": "response", "id": id, "ok": true, "value": 1}))
+        .expect("encodes")
+        .remove(0);
+    let mut deflate = DeflateEncoder::new(Vec::new(), Compression::fast());
+    deflate.write_all(&message[1..]).expect("deflate");
+    deflate
+        .write_all(&vec![0; 13 * 1024 * 1024])
+        .expect("deflate");
+    let fragment = [&[3u8][..], &deflate.finish().expect("deflate")].concat();
+    json!({"$fragments": [fragment]})
+}
+
+/// An answer to `id` whose value is a `Map`, which the phone does not read.
+fn unreadable_answer(id: u64) -> Value {
+    let id = u8::try_from(id).expect("one-byte id");
+    let mut fragment = vec![1, 0xff, 0x0f, b'o'];
+    for (key, value) in [("kind", &b"\"\x08response"[..]), ("id", &[b'U', id][..])] {
+        fragment.extend([b'"', key.len() as u8]);
+        fragment.extend(key.as_bytes());
+        fragment.extend(value);
+    }
+    fragment.extend(b"\"\x05value;:\x00{\x03");
+    json!({"$fragments": [fragment]})
 }
 
 fn failure(result: &Result<Value, RpcFailure>) -> (FailureKind, &str, Option<&str>) {
@@ -488,6 +526,29 @@ async fn a_withheld_answer_times_out_and_the_session_keeps_serving() {
             Some("a".repeat(4095).as_str())
         )
     );
+    // An answer this phone cannot read fails only its own request, so the
+    // phone never reconnects into the same answer again: `reply_too_large`
+    // past the size it reads, `unreadable_reply` for a value it does not.
+    for (method, code) in [
+        ("too-large", "reply_too_large"),
+        ("unreadable", "unreadable_reply"),
+    ] {
+        commands
+            .send(request(&results_tx, method, WAIT))
+            .expect("send");
+        let asked = next_request(&mut seen).await;
+        let id = asked["id"].as_u64().expect("id");
+        let answer = if code == "reply_too_large" {
+            too_large_answer(id)
+        } else {
+            unreadable_answer(id)
+        };
+        answers.send(answer).expect("answer");
+        let (settled, result) = next_settled(&mut results).await;
+        assert_eq!(settled, method);
+        let (kind, failed, _) = failure(&result);
+        assert_eq!((kind, failed), (FailureKind::Local, code), "{method}");
+    }
     commands
         .send(request(&results_tx, "answered", WAIT))
         .expect("send");
@@ -516,6 +577,49 @@ async fn a_withheld_answer_times_out_and_the_session_keeps_serving() {
         results.recv().await.is_none(),
         "a late answer settles nothing"
     );
+
+    drop(relay);
+    drop(connectors);
+    timeout(WAIT, server)
+        .await
+        .expect("relay ends in time")
+        .expect("desktop");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_message_the_phone_cannot_use_ends_the_session_and_tells_the_desktop() {
+    let Connected {
+        session,
+        mut seen,
+        answers,
+        server,
+        relay,
+        connectors,
+        dir,
+    } = connect("unusable").await;
+    let (_commands, rx) = mpsc::unbounded_channel();
+    let run = tokio::spawn(session.run(7, rx));
+
+    answers
+        .send(json!({"kind": "unexpected"}))
+        .expect("unusable message");
+    let end = timeout(WAIT, run)
+        .await
+        .expect("ends in time")
+        .expect("run");
+    assert_eq!(end.code, "unsupported_message");
+    // The desktop frees the session now instead of at its idle timeout.
+    let close = loop {
+        let message = timeout(WAIT, seen.recv())
+            .await
+            .expect("close in time")
+            .expect("desktop running");
+        if message["kind"] == "close" {
+            break message;
+        }
+    };
+    assert_eq!(close["reason"], "unsupported_message");
 
     drop(relay);
     drop(connectors);

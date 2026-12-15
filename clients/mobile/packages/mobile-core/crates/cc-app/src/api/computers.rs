@@ -96,6 +96,9 @@ pub struct ConnectionView {
     pub session: u64,
     /// The computer's hello announced voice calls for this phone.
     pub voice_call: bool,
+    /// The name the person gave the computer's Orchestrator, from its
+    /// hello (CAN-10102); none means "Orchestrator".
+    pub orchestrator_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -255,6 +258,14 @@ impl AccountService {
     /// Resolves when applied; the grace and reconnects follow on the stream.
     pub async fn app_lifecycle(&self, state: AppLifecycle) -> Result<AccountView, CoreFailure> {
         self.request(Intent::Lifecycle(state)).await
+    }
+    /// The device's network changed (for example, Wi-Fi came back or the
+    /// default network switched). In the foreground, computers that are
+    /// reconnecting try again now and discovery starts over, instead of
+    /// waiting out the backoff they reached while the network was gone.
+    /// Ignored in the background.
+    pub async fn network_changed(&self) -> Result<AccountView, CoreFailure> {
+        self.request(Intent::NetworkChanged).await
     }
     /// Stores the chat and Home drafts every service holds now instead of
     /// after their 500 ms debounce, as the app leaves the foreground.

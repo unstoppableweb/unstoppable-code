@@ -7,8 +7,8 @@ use crate::{
     store::{Store, identity::Identity},
 };
 use cc_app::ports::{
-    AuthPort, AuthSession, BoxFuture, Command, DeviceIdentity, DraftsRecord, Emit, HomeRecord,
-    Notify, PeerSession, RelayConnector, RelayPort, SessionEnd, SignInStep, StorePort,
+    AuthPort, AuthSession, BoxFuture, CachedRecord, Command, DeviceIdentity, DraftsRecord, Emit,
+    HomeRecord, Notify, PeerSession, RelayConnector, RelayPort, SessionEnd, SignInStep, StorePort,
 };
 use serde_json::Value;
 use std::{
@@ -202,6 +202,21 @@ impl StorePort for Store {
         record: &Value,
     ) -> Result<()> {
         Store::put_home(self, account, computer, kind, record)
+    }
+    fn cached(&self, account: &str, computer: &str, kind: CachedRecord) -> Result<Option<Value>> {
+        Store::cached(self, account, computer, kind)
+    }
+    fn put_cached(
+        &self,
+        account: &str,
+        computer: &str,
+        kind: CachedRecord,
+        record: &Value,
+    ) -> Result<()> {
+        Store::put_cached(self, account, computer, kind, record)
+    }
+    fn clear_cached(&self) -> Result<()> {
+        Store::clear_cached(self)
     }
 }
 

@@ -13,7 +13,7 @@ pub const MIN_PROTOCOL: u64 = 7;
 /// `tests/desktop_worktree_rows_golden.rs` fails when the desktop's
 /// recorded contract moves past it: check the mobile-read channels, then
 /// raise it.
-pub const TESTED_PROTOCOL: u64 = 32;
+pub const TESTED_PROTOCOL: u64 = 33;
 /// `appVersion` in the session hello and the relay registration.
 pub const APP_VERSION: &str = "mobile-prototype";
 pub const ENDED: &str = "The connection to the computer ended.";
@@ -52,6 +52,22 @@ pub fn send_failed() -> Error {
 /// desktop never got it (safe to retry).
 pub fn unwritten() -> Error {
     Error::of(Kind::NotSent, "send_failed", NOT_SENT_MESSAGE)
+}
+/// The computer answered with more than this phone reads at once; the
+/// session goes on.
+pub fn reply_too_large() -> Error {
+    Error::local(
+        "reply_too_large",
+        "The computer's reply is too large to open on this phone.",
+    )
+}
+/// The computer answered with a value this phone cannot read; the session
+/// goes on.
+pub fn unreadable_reply() -> Error {
+    Error::local(
+        "unreadable_reply",
+        "This phone can't read the computer's reply. Update the app and try again.",
+    )
 }
 
 /// A relay frame for `peer`: `[1, 22, peer(22), kind, session(16), body]`,

@@ -85,8 +85,13 @@ sealed class BridgeEvent with _$BridgeEvent {
   }) = BridgeEvent_Closed;
   const factory BridgeEvent.relayOpened({required String peersJson}) =
       BridgeEvent_RelayOpened;
-  const factory BridgeEvent.relayClosed({required String reason}) =
-      BridgeEvent_RelayClosed;
+
+  /// The account relay ended. `cause` is a stable, payload-free code for
+  /// diagnostics, such as `read_failed_io_connection_reset`.
+  const factory BridgeEvent.relayClosed({
+    required String reason,
+    required String cause,
+  }) = BridgeEvent_RelayClosed;
   const factory BridgeEvent.peers({required String peersJson}) =
       BridgeEvent_Peers;
 }

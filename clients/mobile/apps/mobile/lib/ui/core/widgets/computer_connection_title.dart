@@ -11,10 +11,14 @@ class ComputerConnectionTitle extends StatelessWidget {
     this.statusColor,
     this.titleKey,
     this.labelKey,
+    this.titleLeading,
     this.titleTrailing,
   });
   final String title, label;
   final Color? statusColor;
+
+  /// Shown before the title, such as the switcher's status dot.
+  final Widget? titleLeading;
 
   /// Shown after the title, such as the switcher's chevron.
   final Widget? titleTrailing;
@@ -35,6 +39,7 @@ class ComputerConnectionTitle extends StatelessWidget {
           Row(
             mainAxisSize: MainAxisSize.min,
             children: [
+              ?titleLeading,
               Flexible(
                 child: Text(
                   title,

@@ -8,6 +8,7 @@ import 'package:mobile/ui/core/dimens.dart';
 import 'package:mobile/ui/core/status_colors.dart';
 import 'package:mobile/ui/core/widgets/computer_connection_title.dart';
 import 'account_model.dart';
+import 'computer_status_dot.dart';
 
 /// The app bar title for Computer connect. A tap lists saved computers,
 /// including ones reconnecting in the background, with Manage computers
@@ -202,6 +203,18 @@ class ComputerSwitcher extends StatelessWidget {
                 : null,
             titleKey: const ValueKey('computer-connect-device-name'),
             labelKey: const ValueKey('computer-connect-device-status'),
+            titleLeading: ListenableBuilder(
+              listenable: Listenable.merge([
+                account,
+                ?account.sessions.selected?.chats.connection,
+              ]),
+              builder: (context, _) => ComputerStatusDot(
+                status: computerLinkStatus(
+                  phase: account.sessions.selected?.chats.connection.phase,
+                  offline: account.offline,
+                ),
+              ),
+            ),
             titleTrailing: ExcludeSemantics(
               child: CanopyIcon(
                 glyph: CanopyGlyph.chevronDownSmall,

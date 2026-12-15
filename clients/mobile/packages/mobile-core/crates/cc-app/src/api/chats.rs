@@ -407,6 +407,81 @@ pub struct ChatHeaderView {
     pub feedback_seeds: Vec<FeedbackSeedView>,
     /// The chat's pending questions (P5c).
     pub questions: Vec<super::QuestionView>,
+    /// The chat's Bot, display only; `None` outside a Bot or from a
+    /// computer that predates it.
+    pub bot: Option<BotIdentityView>,
+}
+
+/// A Bot glyph's identity color.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotColorView {
+    /// A theme color key (`neutral`, `categorical-1` to `categorical-6`).
+    Theme { key: String },
+    /// Lowercase `#rrggbb`.
+    Custom { hex: String },
+}
+
+/// A Bot's avatar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotGlyphView {
+    /// The product's default mark.
+    Default,
+    Icon {
+        name: String,
+        color: BotColorView,
+    },
+    Emoji {
+        emoji: String,
+        color: BotColorView,
+    },
+    /// Standard base64 image bytes; a decode failure shows the default mark.
+    Image {
+        media_type: String,
+        data: String,
+    },
+}
+
+/// The Bot a chat belongs to, display only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotIdentityView {
+    pub bot_id: String,
+    pub name: String,
+    pub glyph: BotGlyphView,
+}
+
+impl From<&cc_domain::chat::bot::BotColor> for BotColorView {
+    fn from(color: &cc_domain::chat::bot::BotColor) -> Self {
+        use cc_domain::chat::bot::BotColor;
+        match color {
+            BotColor::Theme(key) => Self::Theme { key: key.clone() },
+            BotColor::Custom(hex) => Self::Custom { hex: hex.clone() },
+        }
+    }
+}
+
+impl From<&cc_domain::chat::bot::BotIdentity> for BotIdentityView {
+    fn from(bot: &cc_domain::chat::bot::BotIdentity) -> Self {
+        use cc_domain::chat::bot::BotGlyph;
+        Self {
+            bot_id: bot.bot_id.clone(),
+            name: bot.name.clone(),
+            glyph: match &bot.glyph {
+                BotGlyph::Default => BotGlyphView::Default,
+                BotGlyph::Icon { name, color } => BotGlyphView::Icon {
+                    name: name.clone(),
+                    color: color.into(),
+                },
+                BotGlyph::Emoji { emoji, color } => BotGlyphView::Emoji {
+                    emoji: emoji.clone(),
+                    color: color.into(),
+                },
+                BotGlyph::Image { media_type, data } => BotGlyphView::Image {
+                    media_type: media_type.clone(),
+                    data: data.clone(),
+                },
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -680,6 +755,15 @@ pub struct ChatFrame {
     /// The composer, when it changed since this subscriber's previous
     /// frame (always on the first).
     pub composer: Option<super::ComposerView>,
+}
+
+/// A recent chat as the phone saved it (CAN-10068): its newest messages
+/// as a full feed frame (`reset`), for the host to show until the chat's
+/// live transcript replaces them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedTranscriptView {
+    pub chat: ChatRefView,
+    pub feed: FeedFrame,
 }
 
 /// One computer's chat read path. Built by
@@ -1061,6 +1145,17 @@ impl ChatsService {
     pub fn files(&self) -> super::FilesService {
         super::FilesService::new(self.inner.clone(), self.handle.peer().clone())
     }
+    /// Chat `chat_key` (`projectId/worktreeId/id`) as the phone saved it
+    /// when this read path started; none on the Orchestrator's surface.
+    pub fn saved_transcript(&self, chat_key: String) -> Option<SavedTranscriptView> {
+        let saved = self.handle.saved(&chat_key)?;
+        let mut frames = self.watch();
+        frames.sent = Some(Sent::new(saved.chat.key(), saved.transcript_revision));
+        Some(SavedTranscriptView {
+            chat: ref_view(&saved.chat),
+            feed: frames.feed_frame(&saved.feed, saved.transcript_revision),
+        })
+    }
     /// The current state as a full frame, then changes, at most one frame
     /// per 33 ms.
     pub fn watch(&self) -> ChatFrames {
@@ -1119,6 +1214,22 @@ struct Sent {
     feed: Arc<FeedSnapshot>,
     messages: HashSet<u64>,
     results: HashMap<u64, u64>,
+}
+
+impl Sent {
+    /// Nothing sent yet of chat `key`.
+    fn new(key: String, transcript_revision: i64) -> Self {
+        Self {
+            key,
+            transcript_revision,
+            plugin_selections: cc_domain::dart::Dv::Null,
+            plugin_selections_revision: 0,
+            plugin_selection_count: Some(0),
+            feed: Arc::default(),
+            messages: HashSet::new(),
+            results: HashMap::new(),
+        }
+    }
 }
 
 /// The composer's inputs (its state and the selected chat's key, running
@@ -1226,16 +1337,9 @@ impl ChatFrames {
             self.sent = None;
         }
         let plugin_selections = state.tab.get("pluginSelections");
-        let sent = self.sent.get_or_insert_with(|| Sent {
-            key,
-            transcript_revision: state.transcript_revision,
-            plugin_selections: cc_domain::dart::Dv::Null,
-            plugin_selections_revision: 0,
-            plugin_selection_count: Some(0),
-            feed: Arc::default(),
-            messages: HashSet::new(),
-            results: HashMap::new(),
-        });
+        let sent = self
+            .sent
+            .get_or_insert_with(|| Sent::new(key, state.transcript_revision));
         if &sent.plugin_selections != plugin_selections {
             sent.plugin_selections = plugin_selections.clone();
             sent.plugin_selections_revision += 1;
@@ -1299,6 +1403,7 @@ impl ChatFrames {
                 .collect(),
             feedback_seeds: feedback_seeds(state.tab.get("turnFeedback")),
             questions: super::composer::pending_questions(state),
+            bot: state.scope.bot.as_ref().map(BotIdentityView::from),
         };
         let feed = self.feed_frame(&s.feed, state.transcript_revision);
         SelectionFrame {

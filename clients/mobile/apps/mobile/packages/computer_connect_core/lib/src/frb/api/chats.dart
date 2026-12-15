@@ -15,7 +15,7 @@ import 'pipelines.dart';
 part 'chats.freezed.dart';
 
 // These functions are ignored because they are not marked as `pub`: `new`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
 
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner< ChatsService>>
 abstract class ChatsService implements RustOpaqueInterface {
@@ -35,6 +35,10 @@ abstract class ChatsService implements RustOpaqueInterface {
 
   /// Queues `intent` and returns the ticket `settled` takes.
   int request({required ChatIntent intent});
+
+  /// Chat `chat_key` (`projectId/worktreeId/id`) as the phone saved it
+  /// when this read path started; none on the Orchestrator's surface.
+  SavedTranscriptView? savedTranscript({required String chatKey});
 
   /// Queues `intent`; its outcome is not reported.
   void send({required ChatIntent intent});
@@ -72,6 +76,65 @@ class AttachmentView {
           id == other.id &&
           filename == other.filename &&
           mediaType == other.mediaType;
+}
+
+@freezed
+sealed class BotColorView with _$BotColorView {
+  const BotColorView._();
+
+  /// A theme color key (`neutral`, `categorical-1` to `categorical-6`).
+  const factory BotColorView.theme({required String key}) = BotColorView_Theme;
+
+  /// Lowercase `#rrggbb`.
+  const factory BotColorView.custom({required String hex}) =
+      BotColorView_Custom;
+}
+
+@freezed
+sealed class BotGlyphView with _$BotGlyphView {
+  const BotGlyphView._();
+
+  /// The product's default mark.
+  const factory BotGlyphView.default_() = BotGlyphView_Default;
+  const factory BotGlyphView.icon({
+    required String name,
+    required BotColorView color,
+  }) = BotGlyphView_Icon;
+  const factory BotGlyphView.emoji({
+    required String emoji,
+    required BotColorView color,
+  }) = BotGlyphView_Emoji;
+
+  /// Standard base64 image bytes; a decode failure shows the default mark.
+  const factory BotGlyphView.image({
+    required String mediaType,
+    required String data,
+  }) = BotGlyphView_Image;
+}
+
+/// The Bot a chat belongs to, display only.
+class BotIdentityView {
+  final String botId;
+  final String name;
+  final BotGlyphView glyph;
+
+  const BotIdentityView({
+    required this.botId,
+    required this.name,
+    required this.glyph,
+  });
+
+  @override
+  int get hashCode => botId.hashCode ^ name.hashCode ^ glyph.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is BotIdentityView &&
+          runtimeType == other.runtimeType &&
+          botId == other.botId &&
+          name == other.name &&
+          glyph == other.glyph;
 }
 
 /// A failure the host rethrows.
@@ -254,6 +317,10 @@ class ChatHeaderView {
   /// The chat's pending questions (P5c).
   final List<QuestionView> questions;
 
+  /// The chat's Bot, display only; `None` outside a Bot or from a
+  /// computer that predates it.
+  final BotIdentityView? bot;
+
   const ChatHeaderView({
     required this.revision,
     required this.transcriptRevision,
@@ -279,6 +346,7 @@ class ChatHeaderView {
     required this.feedbackTurns,
     required this.feedbackSeeds,
     required this.questions,
+    this.bot,
   });
 
   @override
@@ -306,7 +374,8 @@ class ChatHeaderView {
       pluginSelectionCount.hashCode ^
       const DeepCollectionEquality().hash(feedbackTurns) ^
       const DeepCollectionEquality().hash(feedbackSeeds) ^
-      const DeepCollectionEquality().hash(questions);
+      const DeepCollectionEquality().hash(questions) ^
+      bot.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -342,7 +411,8 @@ class ChatHeaderView {
             feedbackSeeds,
             other.feedbackSeeds,
           ) &&
-          const DeepCollectionEquality().equals(questions, other.questions);
+          const DeepCollectionEquality().equals(questions, other.questions) &&
+          bot == other.bot;
 }
 
 @freezed
@@ -1106,6 +1176,27 @@ class ResultsRef {
           runtimeType == other.runtimeType &&
           turn == other.turn &&
           rev == other.rev;
+}
+
+/// A recent chat as the phone saved it: its newest messages as a full
+/// feed frame (`reset`), shown until the chat's live transcript replaces
+/// them.
+class SavedTranscriptView {
+  final ChatRefView chat;
+  final FeedFrame feed;
+
+  const SavedTranscriptView({required this.chat, required this.feed});
+
+  @override
+  int get hashCode => chat.hashCode ^ feed.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SavedTranscriptView &&
+          runtimeType == other.runtimeType &&
+          chat == other.chat &&
+          feed == other.feed;
 }
 
 /// The selection's part of a frame.

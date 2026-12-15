@@ -12,6 +12,8 @@ import 'package:mobile/data/models/chat_message.dart';
 import 'package:mobile/data/models/model_picker_tab_store.dart';
 import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/core/design-system/icon/canopy_icon.dart';
+import 'package:mobile/core/design-system/skeleton/canopy_text_skeleton.dart';
+import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/chat/view_models/model_picker_catalog.dart';
 import 'package:mobile/ui/core/chat/widgets/model_picker_sheet.dart';
@@ -218,6 +220,23 @@ class ComposerControlsData {
           providerType) ==
       'codex';
 
+  /// The model control's label, or null while the catalog is loading and only
+  /// a raw model id is known: the control then shows a placeholder. A raw id
+  /// is never a label, and a catalog that is not coming reads "Model".
+  String? get modelControlLabel {
+    if (autoSelected) return 'Auto';
+    if (selectionRetired) return 'Model no longer available';
+    if (pickerSelection?.label case final label?) return label;
+    // Hosts without a catalog row name the model themselves, like Home's
+    // Desktop default. A label that is the id itself is the raw id.
+    if (selectedAgentId(selectedModelId) == null) {
+      if (modelLabel case final label? when label != selectedModelId) {
+        return label;
+      }
+    }
+    return catalogStatus == ModelCatalogStatus.loading ? null : 'Model';
+  }
+
   /// The selected model left a loaded catalog.
   bool get selectionRetired =>
       !autoSelected &&
@@ -339,8 +358,15 @@ class ComposerToolbar extends StatelessWidget {
   final ComposerControlsData data;
 
   /// What the model control keeps when the row is short of room: its glyph
-  /// and the gap after it.
-  static const double _modelMinWidth = 36;
+  /// and padding.
+  static const double _modelMinWidth = 48;
+
+  /// A chip's horizontal padding, its glyph, and the gap after the glyph.
+  static const double _chipPadding = 24;
+  static const double _glyphAndGap = 22;
+
+  /// The model chip's widest.
+  static const double _modelMaxWidth = 160;
 
   @override
   Widget build(BuildContext context) => ComposerLiveData<ComposerControlsData>(
@@ -357,63 +383,137 @@ class ComposerToolbar extends StatelessWidget {
   ) {
     final colors = AppColors.of(context);
     final selected = data.pickerSelection;
-    // The model label shrinks first. Effort keeps its full name unless the
-    // row cannot fit it even then.
+    final label = data.modelControlLabel;
+    final effort = data.effort;
+    final speed = data.supportsFastMode
+        ? data.speed
+        : CanopyEffortSpeed.regular;
+    // Effort drops its name first, keeping a glyph in the level's tint. Then
+    // the model label shrinks.
+    final scaler = MediaQuery.textScalerOf(context);
+    final modelWidth = label == null
+        ? _modelMinWidth
+        : (_chipPadding + _glyphAndGap + _textWidth(label, scaler)).clamp(
+            _modelMinWidth,
+            _modelMaxWidth,
+          );
+    final effortLabelWidth = effort == null
+        ? 0.0
+        : _chipPadding +
+              (speed == CanopyEffortSpeed.regular ? 0 : 18) +
+              _textWidth(canopyEffortLabel(effort.level), scaler);
+    final effortShowsLabel =
+        constraints.maxWidth >=
+        modelWidth +
+            4 +
+            (effortLabelWidth < CanopyEffortTrigger.touchTarget
+                ? CanopyEffortTrigger.touchTarget
+                : effortLabelWidth);
     final effortMaxWidth = constraints.maxWidth - _modelMinWidth;
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.end,
-      spacing: 4,
-      children: [
-        Flexible(
-          fit: FlexFit.loose,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 160),
-            child: CanopyComposerControl(
-              key: const ValueKey('composer-model'),
-              glyph: CanopyGlyph.agent,
-              leading: data.autoSelected
-                  ? CanopyIcon(
-                      glyph: CanopyGlyph.sparkle,
-                      size: 16,
-                      tint: colors.foregroundSecondary,
-                    )
-                  : CanopyModelIcon(
-                      vendor: selected == null
-                          ? data.providerType ?? 'other'
-                          : _modelVendor(selected),
-                      tint: colors.foregroundSecondary,
+    // Effort's touch target sets the row's height, held while effort is
+    // hidden so the composer never changes height as the catalog loads.
+    return ConstrainedBox(
+      constraints: const BoxConstraints(
+        minHeight: CanopyEffortTrigger.touchTarget,
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        spacing: 4,
+        children: [
+          Flexible(
+            fit: FlexFit.loose,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: _modelMaxWidth),
+              child: label == null
+                  ? const _ModelLabelPlaceholder()
+                  : CanopyComposerControl(
+                      key: const ValueKey('composer-model'),
+                      glyph: CanopyGlyph.agent,
+                      leading: data.autoSelected
+                          ? CanopyIcon(
+                              glyph: CanopyGlyph.sparkle,
+                              size: 16,
+                              tint: colors.foregroundSecondary,
+                            )
+                          : CanopyModelIcon(
+                              vendor: selected == null
+                                  ? data.providerType ?? 'other'
+                                  : _modelVendor(selected),
+                              tint: colors.foregroundSecondary,
+                            ),
+                      label: label,
+                      onTap: data.onSelectModel == null
+                          ? null
+                          : () => unawaited(
+                              showComposerModelPicker(context, live),
+                            ),
                     ),
-              label: data.autoSelected
-                  ? 'Auto'
-                  : data.selectionRetired
-                  ? 'Model no longer available'
-                  : selected?.label ??
-                        (selectedAgentId(data.selectedModelId) == null
-                            ? data.modelLabel
-                            : null) ??
-                        'Model',
-              onTap: data.onSelectModel == null
-                  ? null
-                  : () => unawaited(showComposerModelPicker(context, live)),
             ),
           ),
-        ),
-        if (data.effort case final effort?)
-          ConstrainedBox(
-            constraints: BoxConstraints(maxWidth: effortMaxWidth),
-            child: CanopyEffortTrigger(
-              key: const ValueKey('composer-thinking'),
-              level: effort.level,
-              speed: data.supportsFastMode
-                  ? data.speed
-                  : CanopyEffortSpeed.regular,
-              onTap: () => unawaited(showComposerEffortSheet(context, live)),
+          // Its level is a default until the catalog names the model.
+          if (effort != null && label != null)
+            ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: effortMaxWidth),
+              child: CanopyEffortTrigger(
+                key: const ValueKey('composer-thinking'),
+                level: effort.level,
+                speed: speed,
+                showLabel: effortShowsLabel,
+                onTap: () => unawaited(showComposerEffortSheet(context, live)),
+              ),
             ),
-          ),
-      ],
+        ],
+      ),
     );
   }
+}
+
+/// The model control while the catalog names the model: the control's glyph
+/// and a measured bar in the label's place, at the control's own size.
+class _ModelLabelPlaceholder extends StatelessWidget {
+  const _ModelLabelPlaceholder();
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    key: const ValueKey('composer-model-loading'),
+    label: 'Loading model',
+    child: SizedBox(
+      height: CanopyComposerControl.height,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          spacing: 6,
+          children: [
+            CanopyIcon(
+              glyph: CanopyGlyph.agent,
+              size: 16,
+              tint: AppColors.of(context).disabledTint,
+            ),
+            Flexible(
+              child: CanopyTextSkeleton(
+                sample: 'Model name',
+                style: AppTypography.bodySmall,
+              ),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
+/// [text]'s width on one line in a composer chip's label style.
+double _textWidth(String text, TextScaler scaler) {
+  final painter = TextPainter(
+    text: TextSpan(text: text, style: AppTypography.bodySmall),
+    textScaler: scaler,
+    maxLines: 1,
+    textDirection: TextDirection.ltr,
+  )..layout();
+  final width = painter.width;
+  painter.dispose();
+  return width;
 }
 
 String _modelVendor(ModelOption model) {

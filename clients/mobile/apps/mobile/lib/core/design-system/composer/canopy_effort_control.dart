@@ -50,23 +50,31 @@ String canopyEffortSemanticLabel(String level, CanopyEffortSpeed speed) {
 }
 
 /// Composer trigger that names the effort level. A bolt leads the name while
-/// Fast mode is on, purple for Ultra fast. The name truncates only when its
-/// row gives it less room than it needs. The chip keeps the composer row's
-/// 32px height; its touch target is at least 48px square and extends above
-/// the chip, so rows that hold it align their controls to the bottom.
+/// Fast mode is on, purple for Ultra fast. Without [showLabel], for a row
+/// short of room, a brain in the level's tint stands in for the name. The
+/// name truncates only when its row gives it less room than it needs. The
+/// chip is 40px high with the muted fill, centered in a touch target at
+/// least 48px square, so it shares a center line with the composer buttons.
 class CanopyEffortTrigger extends StatelessWidget {
   const CanopyEffortTrigger({
     super.key,
     required this.level,
     required this.speed,
     required this.onTap,
+    this.showLabel = true,
   });
 
   final String level;
   final CanopyEffortSpeed speed;
   final VoidCallback? onTap;
+  final bool showLabel;
 
-  static const double _target = 48;
+  /// The touch target's minimum side, and the height of a row that holds
+  /// the trigger.
+  static const double touchTarget = 48;
+
+  /// The visible chip's height.
+  static const double chipHeight = 40;
 
   @override
   Widget build(BuildContext context) {
@@ -84,11 +92,10 @@ class CanopyEffortTrigger extends StatelessWidget {
           onTap: onTap,
           child: ConstrainedBox(
             constraints: const BoxConstraints(
-              minWidth: _target,
-              minHeight: _target,
+              minWidth: touchTarget,
+              minHeight: touchTarget,
             ),
             child: Align(
-              alignment: Alignment.bottomCenter,
               widthFactor: 1,
               heightFactor: 1,
               child: _chip(colors, fg),
@@ -103,13 +110,12 @@ class CanopyEffortTrigger extends StatelessWidget {
     onPressed: onTap,
     style: TextButton.styleFrom(
       foregroundColor: fg,
-      minimumSize: const Size(48, 32),
+      backgroundColor: colors['bg-muted'],
+      minimumSize: const Size(chipHeight, chipHeight),
       tapTargetSize: MaterialTapTargetSize.shrinkWrap,
       visualDensity: VisualDensity.standard,
-      padding: const EdgeInsets.symmetric(horizontal: 4),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(AppRadii.md),
-      ),
+      padding: EdgeInsets.symmetric(horizontal: showLabel ? 12 : 0),
+      shape: const StadiumBorder(),
     ),
     child: Row(
       mainAxisSize: MainAxisSize.min,
@@ -124,15 +130,25 @@ class CanopyEffortTrigger extends StatelessWidget {
                 ? colors['fg-special']
                 : fg,
           ),
-        Flexible(
-          child: Text(
-            canopyEffortLabel(level),
-            maxLines: 1,
-            softWrap: false,
-            overflow: TextOverflow.ellipsis,
-            style: AppTypography.bodySmall.copyWith(color: fg),
+        if (showLabel)
+          Flexible(
+            child: Text(
+              canopyEffortLabel(level),
+              maxLines: 1,
+              softWrap: false,
+              overflow: TextOverflow.ellipsis,
+              style: AppTypography.bodySmall.copyWith(color: fg),
+            ),
+          )
+        else
+          CanopyIcon(
+            key: const ValueKey('effort-trigger-brain'),
+            glyph: CanopyGlyph.brain2,
+            size: 16,
+            tint: onTap == null
+                ? colors.disabledTint
+                : canopyEffortTint(colors, level),
           ),
-        ),
       ],
     ),
   );

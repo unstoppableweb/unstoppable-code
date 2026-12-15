@@ -13,7 +13,7 @@ import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'orchestrator.freezed.dart';
 
 // These functions are ignored because they are not marked as `pub`: `new`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`
 
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner< OrchestratorService>>
 abstract class OrchestratorService implements RustOpaqueInterface {
@@ -119,6 +119,11 @@ sealed class OrchestratorIntent with _$OrchestratorIntent {
   const factory OrchestratorIntent.enter({String? entryId}) =
       OrchestratorIntent_Enter;
 
+  /// Opens the Orchestrator's Primary chat while the desktop names one
+  /// (the Bots experiment is on), else starts a new chat.
+  const factory OrchestratorIntent.enterPrimary() =
+      OrchestratorIntent_EnterPrimary;
+
   /// The chat was left.
   ///
   /// Resolves when applied.
@@ -164,6 +169,25 @@ sealed class OrchestratorOutcome with _$OrchestratorOutcome {
   const factory OrchestratorOutcome.done() = OrchestratorOutcome_Done;
 }
 
+/// The Orchestrator's Primary chat, which the list pins above its Tasks.
+class OrchestratorPrimaryView {
+  final String chatId;
+  final String title;
+
+  const OrchestratorPrimaryView({required this.chatId, required this.title});
+
+  @override
+  int get hashCode => chatId.hashCode ^ title.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is OrchestratorPrimaryView &&
+          runtimeType == other.runtimeType &&
+          chatId == other.chatId &&
+          title == other.title;
+}
+
 class OrchestratorSettled {
   final int revision;
   final OrchestratorOutcome outcome;
@@ -194,11 +218,16 @@ class OrchestratorView {
   /// Bumped when pushes call for a fresh list; the host refreshes then.
   final int refreshes;
 
+  /// The Primary chat while the desktop names one (the Bots experiment
+  /// is on) and its scope holds it open, as of the last list read.
+  final OrchestratorPrimaryView? primary;
+
   const OrchestratorView({
     required this.revision,
     required this.entries,
     required this.questions,
     required this.refreshes,
+    this.primary,
   });
 
   @override
@@ -206,7 +235,8 @@ class OrchestratorView {
       revision.hashCode ^
       const DeepCollectionEquality().hash(entries) ^
       const DeepCollectionEquality().hash(questions) ^
-      refreshes.hashCode;
+      refreshes.hashCode ^
+      primary.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -216,7 +246,8 @@ class OrchestratorView {
           revision == other.revision &&
           const DeepCollectionEquality().equals(entries, other.entries) &&
           const DeepCollectionEquality().equals(questions, other.questions) &&
-          refreshes == other.refreshes;
+          refreshes == other.refreshes &&
+          primary == other.primary;
 }
 
 /// A tool request the desktop asks the user to answer.

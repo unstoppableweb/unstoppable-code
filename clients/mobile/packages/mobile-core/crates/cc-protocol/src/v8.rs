@@ -293,64 +293,197 @@ impl Writer {
         Ok(())
     }
 }
+fn too_large() -> Error {
+    Error::new("message_too_large")
+}
+
+/// A whole, authenticated message the assembler could not read: over the
+/// size limit, a deflate stream that does not inflate, a header that is not
+/// V8 version 15 or 16, or a value outside the subset. The secure channel
+/// already authenticated every fragment, so the desktop wrote it that way;
+/// unlike broken framing, it leaves the session usable, and the session
+/// fails only the request it answers. `kind` and `id` come from the
+/// envelope's first fields, when they read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unreadable {
+    pub kind: Option<String>,
+    pub id: Option<u64>,
+    pub too_large: bool,
+}
+
+/// How many inflated bytes are read to find a skipped message's envelope.
+const HEAD: usize = 4096;
+
 #[derive(Default)]
 pub struct Assembler {
     bytes: Vec<u8>,
     compressed: Option<bool>,
+    /// The message passed the size limit: only its first fragment is kept,
+    /// to read its envelope, and the rest is dropped as it arrives.
+    oversized: bool,
+    unreadable: Option<Unreadable>,
 }
 impl Assembler {
+    /// The next fragment of the current message. An error with
+    /// [`Assembler::take_unreadable`] set is one whole message it could not
+    /// read ([`Unreadable`]); any other error is broken framing (an empty
+    /// fragment, an unknown flag, a short non-final fragment or a changed
+    /// compression flag), which drops the partial message.
     pub fn push(&mut self, fragment: &[u8]) -> Result<Option<Value>> {
-        let flag = *fragment.first().ok_or_else(invalid)?;
-        if flag > 3
-            || (flag & 1 == 0 && fragment.len() != FRAGMENT + 1)
-            || self.compressed.is_some_and(|c| c != (flag & 2 != 0))
-            || self.bytes.len() + fragment.len() - 1 > MAX
-        {
+        self.unreadable = None;
+        let framed = fragment.first().is_some_and(|&flag| {
+            flag <= 3
+                && (flag & 1 == 1 || fragment.len() == FRAGMENT + 1)
+                && self.compressed.is_none_or(|c| c == (flag & 2 != 0))
+        });
+        if !framed {
+            self.bytes = Vec::new();
+            self.compressed = None;
+            self.oversized = false;
             return Err(invalid());
         }
+        let flag = fragment[0];
         self.compressed = Some(flag & 2 != 0);
-        self.bytes.extend(&fragment[1..]);
+        if !self.oversized {
+            if self.bytes.len() + fragment.len() - 1 > MAX {
+                self.oversized = true;
+                self.bytes.truncate(FRAGMENT);
+            } else {
+                self.bytes.extend(&fragment[1..]);
+            }
+        }
         if flag & 1 == 0 {
             return Ok(None);
         }
         let mut bytes = std::mem::take(&mut self.bytes);
         let compressed = self.compressed.take().unwrap_or(false);
+        if std::mem::take(&mut self.oversized) {
+            let head = if compressed {
+                inflated_head(&bytes)
+            } else {
+                bytes
+            };
+            return Err(self.skip(&head, true, too_large()));
+        }
         if compressed {
             let mut clear = Vec::new();
-            flate2::read::DeflateDecoder::new(bytes.as_slice())
+            let inflated = flate2::read::DeflateDecoder::new(bytes.as_slice())
                 .take((MAX + 1) as u64)
-                .read_to_end(&mut clear)
-                .map_err(|_| invalid())?;
+                .read_to_end(&mut clear);
+            if inflated.is_err() {
+                return Err(self.skip(&inflated_head(&bytes), false, invalid()));
+            }
             if clear.len() > MAX {
-                return Err(invalid());
+                return Err(self.skip(&clear, true, too_large()));
             }
             bytes = clear;
         }
-        let mut r = Reader {
-            bytes: &bytes,
-            pos: 0,
-            next_id: 0,
-            referenced: HashSet::new(),
-        };
-        if r.byte()? != 255 || !matches!(r.uint()?, 15 | 16) {
-            return Err(invalid());
-        }
-        let node = r.value(0)?;
-        while r.pos < bytes.len() && bytes[r.pos] == 0 {
-            r.pos += 1;
-        }
-        if r.pos != bytes.len() {
-            return Err(invalid());
-        }
-        // A message whose envelope is itself referenced has no JSON form the
-        // core can read; a desktop builds the envelope around the value, so
-        // it never is.
-        if matches!(node, Node::Object { id: 0, .. }) && r.referenced.contains(&0) {
-            return Err(invalid());
-        }
-        let v = node.render(&r.referenced);
-        Ok(Some(v))
+        decode(&bytes)
+            .map(Some)
+            .map_err(|error| self.skip(&bytes, false, error))
     }
+
+    /// Why the last [`Assembler::push`] error was one unreadable message, or
+    /// `None` when it was broken framing.
+    pub fn take_unreadable(&mut self) -> Option<Unreadable> {
+        self.unreadable.take()
+    }
+
+    fn skip(&mut self, head: &[u8], too_large: bool, error: Error) -> Error {
+        let (kind, id) = envelope_head(head);
+        self.unreadable = Some(Unreadable {
+            kind,
+            id,
+            too_large,
+        });
+        error
+    }
+}
+
+/// One whole serialized message.
+fn decode(bytes: &[u8]) -> Result<Value> {
+    let mut r = Reader {
+        bytes,
+        pos: 0,
+        next_id: 0,
+        referenced: HashSet::new(),
+    };
+    if r.byte()? != 255 || !matches!(r.uint()?, 15 | 16) {
+        return Err(invalid());
+    }
+    let node = r.value(0)?;
+    while r.pos < bytes.len() && bytes[r.pos] == 0 {
+        r.pos += 1;
+    }
+    if r.pos != bytes.len() {
+        return Err(invalid());
+    }
+    // A message whose envelope is itself referenced has no JSON form the
+    // core can read; a desktop builds the envelope around the value, so it
+    // never is.
+    if matches!(node, Node::Object { id: 0, .. }) && r.referenced.contains(&0) {
+        return Err(invalid());
+    }
+    Ok(node.render(&r.referenced))
+}
+
+/// The first inflated bytes of a deflated message, as far as they inflate.
+fn inflated_head(bytes: &[u8]) -> Vec<u8> {
+    let mut head = vec![0; HEAD];
+    let mut decoder = flate2::read::DeflateDecoder::new(bytes);
+    let mut read = 0;
+    while read < HEAD {
+        match decoder.read(&mut head[read..]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => read += n,
+        }
+    }
+    head.truncate(read);
+    head
+}
+
+/// The string `kind` and integer `id` among an envelope's leading primitive
+/// fields. A desktop writes them before the value, so they read even when
+/// the rest of the message does not.
+fn envelope_head(bytes: &[u8]) -> (Option<String>, Option<u64>) {
+    let mut r = Reader {
+        bytes,
+        pos: 0,
+        next_id: 0,
+        referenced: HashSet::new(),
+    };
+    let (mut kind, mut id) = (None, None);
+    if !matches!(r.byte(), Ok(255)) || !matches!(r.uint(), Ok(15 | 16)) {
+        return (kind, id);
+    }
+    if !matches!(r.peek(), Ok(b'o')) {
+        return (kind, id);
+    }
+    r.pos += 1;
+    while kind.is_none() || id.is_none() {
+        // Only primitives: a nested value is the payload, which may not read.
+        if !matches!(r.peek(), Ok(b'"' | b'S' | b'c')) {
+            break;
+        }
+        let Ok(Node::Json(Value::String(key))) = r.value(1) else {
+            break;
+        };
+        if !matches!(
+            r.peek(),
+            Ok(b'"' | b'S' | b'c' | b'I' | b'U' | b'T' | b'F' | b'0' | b'_')
+        ) {
+            break;
+        }
+        let Ok(Node::Json(value)) = r.value(1) else {
+            break;
+        };
+        match key.as_str() {
+            "kind" => kind = value.as_str().map(str::to_owned),
+            "id" => id = value.as_u64(),
+            _ => {}
+        }
+    }
+    (kind, id)
 }
 /// An object key as Dart's reader keeps it.
 #[derive(PartialEq)]

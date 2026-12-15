@@ -69,7 +69,7 @@ import 'package:mobile/data/services/stats_api_service.dart';
 import 'package:mobile/data/services/sub_teams_api_service.dart';
 import 'package:mobile/data/services/two_factor_api_service.dart';
 import 'package:mobile/data/services/theme_preference_store.dart';
-import 'package:mobile/data/services/start_screen_preference_store.dart';
+import 'package:mobile/data/services/legacy_home_target_cleanup.dart';
 import 'package:mobile/data/services/usage_data_preference_store.dart';
 import 'package:mobile/data/services/workspace_context_store.dart';
 import 'package:mobile/services/analytics/app_open_reporter.dart';
@@ -87,7 +87,6 @@ import 'package:mobile/ui/core/launch_view.dart';
 import 'package:mobile/ui/core/app_route_observer.dart';
 import 'package:mobile/ui/core/theme.dart';
 import 'package:mobile/ui/core/theme_controller.dart';
-import 'package:mobile/ui/core/start_screen_controller.dart';
 import 'package:mobile/ui/core/usage_data_controller.dart';
 import 'package:mobile/ui/features/account/view_models/api_keys_view_model.dart';
 import 'package:mobile/ui/features/account/view_models/auth_sources_view_model.dart';
@@ -550,18 +549,16 @@ Future<void> main() async {
   } catch (_) {
     initialThemeMode = ThemeMode.system;
   }
-  final startScreenController = await StartScreenController.restore(
-    SharedPrefsStartScreenPreferenceStore(),
-  );
+  // Best-effort and not awaited: Home no longer remembers a send target.
+  unawaited(deleteLegacyHomeTargets());
   await launchMarkReady;
   final app = App(
-    startScreenController: startScreenController,
     themeController: ThemeController(
       store: themeStore,
       initialMode: initialThemeMode,
     ),
   );
-  runApp(ComputerConnectRuntimeScope(child: app));
+  runApp(ComputerConnectRuntimeScope(analytics: _productAnalytics, child: app));
   // Best-effort and not awaited: removes chat tails an earlier build cached
   // for the retired Remote tab, so they do not outlive it on disk.
   unawaited(deleteRetiredRemoteTranscripts());
@@ -615,14 +612,9 @@ List<SingleChildWidget> buildRootProviders() => [
 /// name and colours are resolved from injected brand configuration in a later
 /// slice; the title here is a neutral placeholder.
 class App extends StatelessWidget {
-  const App({
-    super.key,
-    required this.themeController,
-    required this.startScreenController,
-  });
+  const App({super.key, required this.themeController});
 
   final ThemeController themeController;
-  final StartScreenController startScreenController;
 
   @override
   Widget build(BuildContext context) {
@@ -637,9 +629,6 @@ class App extends StatelessWidget {
     return MultiProvider(
       providers: [
         ChangeNotifierProvider<ThemeController>.value(value: themeController),
-        ChangeNotifierProvider<StartScreenController>.value(
-          value: startScreenController,
-        ),
         ChangeNotifierProvider<UsageDataController>.value(
           value: _usageDataController,
         ),

@@ -374,6 +374,78 @@ pub struct ChatHeaderView {
     pub feedback_seeds: Vec<FeedbackSeedView>,
     /// The chat's pending questions (P5c).
     pub questions: Vec<super::composer::QuestionView>,
+    /// The chat's Bot, display only; `None` outside a Bot or from a
+    /// computer that predates it.
+    pub bot: Option<BotIdentityView>,
+}
+
+/// A Bot glyph's identity color.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotColorView {
+    /// A theme color key (`neutral`, `categorical-1` to `categorical-6`).
+    Theme { key: String },
+    /// Lowercase `#rrggbb`.
+    Custom { hex: String },
+}
+
+/// A Bot's avatar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotGlyphView {
+    /// The product's default mark.
+    Default,
+    Icon {
+        name: String,
+        color: BotColorView,
+    },
+    Emoji {
+        emoji: String,
+        color: BotColorView,
+    },
+    /// Standard base64 image bytes; a decode failure shows the default mark.
+    Image {
+        media_type: String,
+        data: String,
+    },
+}
+
+/// The Bot a chat belongs to, display only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotIdentityView {
+    pub bot_id: String,
+    pub name: String,
+    pub glyph: BotGlyphView,
+}
+
+impl From<cc_core::BotColorView> for BotColorView {
+    fn from(v: cc_core::BotColorView) -> Self {
+        match v {
+            cc_core::BotColorView::Theme { key } => Self::Theme { key },
+            cc_core::BotColorView::Custom { hex } => Self::Custom { hex },
+        }
+    }
+}
+
+impl From<cc_core::BotIdentityView> for BotIdentityView {
+    fn from(v: cc_core::BotIdentityView) -> Self {
+        Self {
+            bot_id: v.bot_id,
+            name: v.name,
+            glyph: match v.glyph {
+                cc_core::BotGlyphView::Default => BotGlyphView::Default,
+                cc_core::BotGlyphView::Icon { name, color } => BotGlyphView::Icon {
+                    name,
+                    color: color.into(),
+                },
+                cc_core::BotGlyphView::Emoji { emoji, color } => BotGlyphView::Emoji {
+                    emoji,
+                    color: color.into(),
+                },
+                cc_core::BotGlyphView::Image { media_type, data } => {
+                    BotGlyphView::Image { media_type, data }
+                }
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -789,6 +861,7 @@ impl From<cc_core::ChatHeaderView> for ChatHeaderView {
                 })
                 .collect(),
             questions: v.questions.into_iter().map(Into::into).collect(),
+            bot: v.bot.map(Into::into),
         }
     }
 }
@@ -1274,6 +1347,15 @@ impl From<ChatRefView> for cc_core::ChatRefView {
     }
 }
 
+/// A recent chat as the phone saved it: its newest messages as a full
+/// feed frame (`reset`), shown until the chat's live transcript replaces
+/// them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedTranscriptView {
+    pub chat: ChatRefView,
+    pub feed: FeedFrame,
+}
+
 /// One computer's chat read path. Built by `AccountService.chats`.
 #[frb(opaque)]
 #[derive(Clone)]
@@ -1304,6 +1386,17 @@ impl ChatsService {
     #[frb(sync)]
     pub fn files(&self) -> super::files::FilesService {
         super::files::FilesService::new(self.inner.files())
+    }
+    /// Chat `chat_key` (`projectId/worktreeId/id`) as the phone saved it
+    /// when this read path started; none on the Orchestrator's surface.
+    #[frb(sync)]
+    pub fn saved_transcript(&self, chat_key: String) -> Option<SavedTranscriptView> {
+        self.inner
+            .saved_transcript(chat_key)
+            .map(|saved| SavedTranscriptView {
+                chat: saved.chat.into(),
+                feed: saved.feed.into(),
+            })
     }
     /// The current state as a full frame, then changes, at most one frame
     /// per 33 ms.

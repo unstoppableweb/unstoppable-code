@@ -84,6 +84,8 @@ final class RustComputerOrchestrator extends ChangeNotifier
   @override
   List<OrchestratorEntry> get entries => _view?.entries ?? const [];
   @override
+  OrchestratorPrimary? get primary => _view?.primary;
+  @override
   List<AskUserQuestionState> pendingFor(String chatId) =>
       questions.pendingFor(chatId);
 
@@ -96,7 +98,10 @@ final class RustComputerOrchestrator extends ChangeNotifier
     if (previous != null && view.refreshes != previous.refreshes) {
       unawaited(refresh());
     }
-    if (!identical(previous?.entries, view.entries)) notifyListeners();
+    if (!identical(previous?.entries, view.entries) ||
+        previous?.primary != view.primary) {
+      notifyListeners();
+    }
   }
 
   void _changed() {
@@ -179,13 +184,18 @@ final class RustComputerOrchestrator extends ChangeNotifier
   final RustChatReader _reader;
 
   @override
-  Future<bool> open(OrchestratorEntry? entry) async {
+  Future<bool> open(OrchestratorEntry? entry) =>
+      _enter(core.OrchestratorIntent.enter(entryId: entry?.id));
+
+  @override
+  Future<bool> openPrimary() =>
+      _enter(const core.OrchestratorIntent.enterPrimary());
+
+  Future<bool> _enter(core.OrchestratorIntent intent) async {
     if (_disposed || !chats.online || chats.creating || chats.catalogLoading) {
       return false;
     }
-    final outcome = await _settle(
-      core.OrchestratorIntent.enter(entryId: entry?.id),
-    );
+    final outcome = await _settle(intent);
     if (_disposed) return false;
     switch (outcome) {
       case core.OrchestratorOutcome_Opened(

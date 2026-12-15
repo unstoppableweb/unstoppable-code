@@ -3,7 +3,6 @@ import 'widgets/home_chat_sidebar.dart';
 import 'widgets/home_navigation_rail.dart';
 import 'package:mobile/ui/core/navigation/home_chat_open_request.dart';
 import 'package:mobile/ui/core/navigation/home_detail_pane.dart';
-import 'widgets/home_recent_chats_builder.dart';
 import 'dart:async';
 import 'package:mobile/ui/core/navigation/home_chat_destination.dart';
 import 'dart:math' as math;
@@ -13,6 +12,7 @@ import 'package:mobile/ui/core/navigation/home_back_handlers.dart';
 import 'package:provider/provider.dart';
 import 'package:mobile/ui/features/account/views/account_screen.dart';
 import 'package:mobile/ui/core/navigation/home_recent_chat_controller.dart';
+import 'package:mobile/ui/core/navigation/home_computers.dart';
 import 'package:mobile/ui/core/navigation/home_recent_chats.dart';
 import 'package:mobile/ui/features/home/views/activity_refresh_binding.dart';
 import 'package:mobile/ui/features/feed/views/feed_screen.dart';
@@ -20,10 +20,7 @@ import 'package:mobile/ui/features/home/home_tab.dart';
 import 'package:mobile/ui/features/home/home_tab_controller.dart';
 import 'package:mobile/ui/features/home/views/organization_context_gate.dart';
 import 'package:mobile/ui/features/home/views/widgets/home_navigation_drawer.dart';
-import 'package:mobile/ui/core/navigation/app_route_scope.dart';
-import 'package:mobile/ui/core/navigation/home_extra_destination.dart';
 import 'package:mobile/ui/core/navigation/home_navigation_scope.dart';
-import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/ui/features/home/views/widgets/workspace_context_switcher.dart';
 import 'package:mobile/ui/features/members/views/members_screen.dart';
 import 'package:mobile/ui/core/navigation/home_orchestrator_destination.dart';
@@ -115,12 +112,8 @@ class _HomeShellState extends State<HomeShell>
     setState(() {});
   }
 
-  /// Whether the app-composed [HomeExtraDestination] covers the selected tab.
-  /// It mounts on first open and then keeps its state like a tab does.
-  bool _extraSelected = false;
-  bool _extraMounted = false;
   HomeTab? get _visibleTab =>
-      _extraSelected || _recentChat.page != null ? null : _tabController?.value;
+      _recentChat.page != null ? null : _tabController?.value;
 
   @override
   void initState() {
@@ -154,12 +147,6 @@ class _HomeShellState extends State<HomeShell>
     final tabController = context.read<HomeTabController>();
     if (identical(tabController, _tabController)) return;
 
-    if (_tabController == null) {
-      _extraSelected =
-          HomeExtraDestination.maybeOf(context)?.takeInitialSelection?.call() ??
-          false;
-      _extraMounted = _extraSelected;
-    }
     _tabController?.removeListener(_handleTabChanged);
     _tabController = tabController..addListener(_handleTabChanged);
   }
@@ -178,33 +165,17 @@ class _HomeShellState extends State<HomeShell>
     _adaptiveKey.currentState?.showDetail();
     _recentChat.close();
     _detailKey.currentState?.reset();
-    // Selecting a tab, even the one under it, leaves the extra destination.
-    if (_extraSelected) setState(() => _extraSelected = false);
     if (!_menu.isDismissed) _closeMenu();
   }
 
   void _openMenu() {
-    if (_menu.isDismissed) _refreshRecents();
     if (_adaptiveKey.currentState?.isAdaptive ?? false) {
+      // The wide layout's chat list shows Recents.
+      _refreshRecents();
       _adaptiveKey.currentState?.toggleChats();
       return;
     }
     _menu.fling(velocity: 1);
-  }
-
-  void _openExtraDestination() {
-    _recentChat.close();
-    _detailKey.currentState?.reset();
-    _adaptiveKey.currentState?.showDetail();
-    setState(() {
-      _extraSelected = true;
-      _extraMounted = true;
-    });
-    _closeMenu();
-  }
-
-  void _leaveExtraDestination() {
-    setState(() => _extraSelected = false);
   }
 
   void _refreshRecents() {
@@ -214,6 +185,12 @@ class _HomeShellState extends State<HomeShell>
 
   void _closeMenu() {
     _menu.fling(velocity: -1);
+  }
+
+  /// A computer row shows Home with that computer, switched in place.
+  void _showComputer(String id) {
+    unawaited(context.read<HomeComputersSource?>()?.select(id));
+    _openNewChat();
   }
 
   /// The drawer's Chat button shows the Chat destination; Home keeps its
@@ -280,8 +257,6 @@ class _HomeShellState extends State<HomeShell>
       unawaited(navigator!.maybePop());
     } else if (_recentChat.page != null) {
       _recentChat.close();
-    } else if (_extraSelected) {
-      _leaveExtraDestination();
     } else if (_tabController case final controller?) {
       final parent = _parentTabOf(controller.value);
       if (parent != null) controller.select(parent);
@@ -308,7 +283,6 @@ class _HomeShellState extends State<HomeShell>
   Widget build(BuildContext context) {
     final tabController = context.watch<HomeTabController>();
     final tabs = tabController.tabs;
-    final extra = HomeExtraDestination.maybeOf(context);
     // The Orchestrator needs Computer connect; without it the row is hidden.
     final hasOrchestrator =
         HomeOrchestratorDestination.maybeOf(context) != null;
@@ -317,7 +291,6 @@ class _HomeShellState extends State<HomeShell>
         if (tab != HomeTab.advisor || hasOrchestrator) tab,
     ];
     final showsRecent = _recentChat.page != null;
-    final showsExtra = extra != null && _extraSelected && !showsRecent;
     final outlineColor = Theme.of(context).colorScheme.outlineVariant;
     return PopScope(
       canPop: false,
@@ -337,19 +310,12 @@ class _HomeShellState extends State<HomeShell>
           ),
           railBuilder: (context, listVisible) => HomeNavigationRail(
             tabs: rowTabs,
-            selectedTab: showsExtra
-                ? null
-                : showsRecent
-                ? HomeTab.chat
-                : tabController.value,
+            selectedTab: showsRecent ? HomeTab.chat : tabController.value,
             onSelected: _selectRailTab,
             listVisible: listVisible,
             onToggleList: _openMenu,
             onSearch: _searchChats,
             onNewChat: tabs.contains(HomeTab.chat) ? _openNewChat : null,
-            extraLabel: extra?.label,
-            onExtra: extra == null ? null : _openExtraDestination,
-            extraSelected: showsExtra,
           ),
           child: HomeDetailPane(
             key: _detailKey,
@@ -361,21 +327,9 @@ class _HomeShellState extends State<HomeShell>
               }
             },
             child: IndexedStack(
-              index: showsRecent
-                  ? tabs.length + (extra != null && _extraMounted ? 1 : 0)
-                  : showsExtra
-                  ? tabs.length
-                  : tabController.selectedIndex,
+              index: showsRecent ? tabs.length : tabController.selectedIndex,
               children: [
                 for (final tab in tabs) _contentFor(tab),
-                if (extra != null && _extraMounted)
-                  Builder(
-                    key: const ValueKey('home-extra-destination'),
-                    builder: (context) => HomeDetailVisibility(
-                      visible: showsExtra && HomeDetailVisibility.of(context),
-                      child: Builder(builder: extra.pageBuilder),
-                    ),
-                  ),
                 if (_recentChat.page case final page?)
                   KeyedSubtree(key: ObjectKey(page), child: page),
               ],
@@ -419,34 +373,45 @@ class _HomeShellState extends State<HomeShell>
                               // the card slides away, landing flush at the edge.
                               child: Transform.translate(
                                 offset: Offset(-(1 - t) * menuWidth * 0.25, 0),
-                                child: HomeRecentChatsBuilder(
-                                  builder: (context, recentChats, notice) {
+                                child: _MenuComputersBuilder(
+                                  builder: (context, computers) {
+                                    final onHome =
+                                        !showsRecent &&
+                                        tabController.value == HomeTab.chat;
                                     return HomeNavigationDrawer(
-                                      extraDestination: extra == null
-                                          ? null
-                                          : HomeNavigationDrawerRow(
-                                              key: const ValueKey(
-                                                'home-nav-computer-connect',
-                                              ),
-                                              glyph: CanopyGlyph.macbook,
-                                              label: extra.label,
-                                              subtitle: extra.subtitle,
-                                              selected: showsExtra,
-                                              onTap: _openExtraDestination,
-                                            ),
                                       contextRow: const WorkspaceContextRow(),
                                       tabs: rowTabs,
-                                      selectedTab: showsExtra || showsRecent
+                                      selectedTab: showsRecent
                                           ? null
                                           : tabController.value,
                                       onSelected: (tab) {
                                         tabController.select(tab);
                                         _closeMenu();
                                       },
-                                      recentChats: recentChats,
-                                      recentChatsNotice: notice,
-                                      onOpenChat: _openRecentChat,
-                                      onNewChat: tabs.contains(HomeTab.chat)
+                                      computers: computers == null
+                                          ? null
+                                          : [
+                                              for (final computer in computers)
+                                                (
+                                                  id: computer.id,
+                                                  name: computer.name,
+                                                  detail: computer.detail,
+                                                  status: computer.status,
+                                                  selected:
+                                                      onHome &&
+                                                      computer.selected,
+                                                ),
+                                            ],
+                                      onSelectComputer: _showComputer,
+                                      onConnectComputer:
+                                          tabs.contains(HomeTab.chat)
+                                          ? _openNewChat
+                                          : null,
+                                      // Computers lead to Home; without
+                                      // them the Chat button does.
+                                      onNewChat:
+                                          computers == null &&
+                                              tabs.contains(HomeTab.chat)
                                           ? _openNewChat
                                           : null,
                                       // Selecting always notifies, which
@@ -684,4 +649,17 @@ class _ActivityScreen extends StatelessWidget {
     if (account.isPersonalActive) return activity;
     return OrganizationContextGate(title: 'Timeline', child: activity);
   }
+}
+
+/// Reads the menu's computers from the app-composed [HomeComputersSource],
+/// rebuilding only the menu when they change; null without one.
+class _MenuComputersBuilder extends StatelessWidget {
+  const _MenuComputersBuilder({required this.builder});
+
+  final Widget Function(BuildContext context, List<HomeComputer>? computers)
+  builder;
+
+  @override
+  Widget build(BuildContext context) =>
+      builder(context, context.watch<HomeComputersSource?>()?.computers);
 }

@@ -17,8 +17,8 @@ use crate::{
         AccountView, AttentionEntryView, AttentionView, CatalogView, CatalogWorkspaceView,
         ChatRefView, ContextScopeView, CoworkChatView, CoworkScopeView, LinkPhase, MergeQueueView,
         NotificationSpaceView, OverviewView, OwnerView, PrStatusView, ProjectView, RecentAttention,
-        RecentChatView, RecentsView, SkippedWorktreeView, WorktreeChatsView, WorktreeRowView,
-        WorktreeStatus, WorktreeView,
+        RecentChatView, RecentKind, RecentsView, SkippedWorktreeView, WorktreeChatsView,
+        WorktreeRowView, WorktreeStatus, WorktreeView,
     },
     bridge::{Inner, Writer, shutdown_failure},
     chats::Peer,
@@ -26,7 +26,9 @@ use crate::{
     error::{Error, Result},
     failures,
     interest::{Holder, SCOPES},
+    ports::CachedRecord,
     push::{self, Delivery, Filter},
+    saved,
 };
 use cc_domain::overview::{
     self as domain, Catalog, ChatRef, ChatStatus, Collation, Owner, Project, RecentSnapshot,
@@ -50,6 +52,7 @@ use std::{
 use tokio::{
     runtime::Handle as Runtime,
     sync::{mpsc, oneshot, watch},
+    time::Instant,
 };
 
 /// Bulk inventory pushes: a refresh after a 2-second quiet period.
@@ -73,8 +76,15 @@ const DEBOUNCED: [&str; 13] = [
 const CODE_GRAPH: &str = "code-graph:build-status-changed";
 const OWNERSHIP: &str = "org-projects:ownership-changed";
 const DEBOUNCE: Duration = Duration::from_secs(2);
+/// How long after live data arrives the overview is saved, so a burst of
+/// reads is saved once.
+const SAVE_DELAY: Duration = Duration::from_secs(1);
 /// Below the session's eight-request admission.
 const BATCH: usize = 3;
+/// How long a Cowork scope a refresh read stays current without catalog
+/// activity: a push the overview missed, or one it could not read, is
+/// caught up within this time.
+const COWORK_RECHECK: Duration = Duration::from_secs(10 * 60);
 
 /// Every push channel the overview reads.
 const OBSERVED: [&str; 15] = [
@@ -212,6 +222,10 @@ pub(crate) enum Msg {
     /// A newer overview of this computer took over.
     Replaced,
     Timer(u64),
+    /// The save timer fired.
+    Save(u64),
+    /// A save failed in the store: the next save writes it again.
+    SaveFailed,
     Inventory {
         flow: u64,
         projects: Result<Value>,
@@ -244,7 +258,11 @@ pub(crate) enum Msg {
     },
     Recents {
         generation: u64,
+        /// The connection the read started on.
+        connection: u64,
         result: std::result::Result<RecentSnapshot, ()>,
+        /// The full snapshot was too large or unreadable.
+        full_unreadable: bool,
     },
     /// The scopes claim of the connection `connection` answered.
     Claimed {
@@ -277,6 +295,9 @@ impl Handle {
         let peer = Peer::main(computer.clone(), scope.clone());
         let mut actor = Actor::new(Arc::downgrade(inner), inbox.clone(), peer.clone());
         actor.collation = Collation::new(locale);
+        // Read before the first view, so it already shows the saved copy.
+        actor.saved = saved::read(inner, &scope, &computer, CachedRecord::Overview)
+            .and_then(|record| saved::Overview::decode(&record));
         let (publish, view) = watch::channel(Arc::new(actor.view()));
         inner.observe_overview(&peer, inbox.clone());
         let pushes = inbox.clone();
@@ -410,33 +431,73 @@ async fn read_catalog_on(
     (Some(writer.generation), read.await)
 }
 
-/// `readRecentInventory`: the complete snapshot, or after a refusal the
-/// overview and each code worktree's own summaries.
+/// `readRecentInventory`: the complete snapshot, or after a refusal or a
+/// reply this phone cannot read the overview and each code worktree's own
+/// summaries. Every read asks for compact chats (`compactChats`): Recent
+/// reads none of the per-chat model catalogs and capability details that
+/// make a large computer's snapshot pass the size this phone reads. Older
+/// hosts ignore it.
+///
+/// With `skip_full`, goes straight to the per-worktree reads: this
+/// connection's full snapshot was already too large or unreadable, and an
+/// older host sends it whole every time. The second value says the full read
+/// was too large or unreadable now.
 async fn read_recents(
+    inner: &Inner,
+    computer: &Peer,
+    current: impl Fn() -> bool,
+    skip_full: bool,
+) -> (std::result::Result<RecentSnapshot, ()>, bool) {
+    let mut full_unreadable = false;
+    if !skip_full {
+        let full = call(
+            inner,
+            computer,
+            "desktop:session-snapshot",
+            vec![json!({"includeChatSummaries": true, "compactChats": true})],
+        )
+        .await;
+        match full {
+            Ok(reply) => {
+                let fallbacks = copy::fallbacks();
+                return (
+                    desktop::recent_snapshot(&reply, &fallbacks).map_err(|_| ()),
+                    false,
+                );
+            }
+            Err(e)
+                if e.kind == FailureKind::Refused
+                    || matches!(e.code.as_str(), "reply_too_large" | "unreadable_reply") =>
+            {
+                full_unreadable = e.kind != FailureKind::Refused;
+                if !current() {
+                    return (Err(()), full_unreadable);
+                }
+            }
+            Err(_) => return (Err(()), false),
+        }
+    }
+    (
+        read_recents_by_worktree(inner, computer, current).await,
+        full_unreadable,
+    )
+}
+
+/// The overview, then each code worktree's own summaries.
+async fn read_recents_by_worktree(
     inner: &Inner,
     computer: &Peer,
     current: impl Fn() -> bool,
 ) -> std::result::Result<RecentSnapshot, ()> {
     let fallbacks = copy::fallbacks();
-    let full = call(
+    let reply = call(
         inner,
         computer,
         "desktop:session-snapshot",
-        vec![json!({"includeChatSummaries": true})],
+        vec![json!({"compactChats": true})],
     )
-    .await;
-    match full {
-        Ok(reply) => return desktop::recent_snapshot(&reply, &fallbacks).map_err(|_| ()),
-        Err(e) if e.kind == FailureKind::Refused => {
-            if !current() {
-                return Err(());
-            }
-        }
-        Err(_) => return Err(()),
-    }
-    let reply = call(inner, computer, "desktop:session-snapshot", vec![])
-        .await
-        .map_err(|_| ())?;
+    .await
+    .map_err(|_| ())?;
     let mut overview = desktop::recent_snapshot(&reply, &fallbacks).map_err(|_| ())?;
     let projects: HashSet<&str> = overview
         .workspaces
@@ -464,6 +525,7 @@ async fn read_recents(
                     "desktop:session-snapshot",
                     vec![json!({
                         "includeChatSummaries": true,
+                        "compactChats": true,
                         "workspaceLocalId": workspace,
                         "worktreeLocalId": worktree,
                     })],
@@ -476,7 +538,15 @@ async fn read_recents(
                     }
                     // Leave the failed scope unavailable; never let it
                     // discard independently readable scopes.
-                    Err(e) if e.kind == FailureKind::Refused => Ok(Vec::new()),
+                    Err(e)
+                        if e.kind == FailureKind::Refused
+                            || matches!(
+                                e.code.as_str(),
+                                "reply_too_large" | "unreadable_reply"
+                            ) =>
+                    {
+                        Ok(Vec::new())
+                    }
                     Err(_) => Err(()),
                 }
             }
@@ -509,6 +579,8 @@ struct CoworkFlow {
     targets: Vec<ChatRef>,
     offset: usize,
     outstanding: usize,
+    /// Each target scope's catalog activity as this flow started.
+    activity: HashMap<String, Option<i64>>,
 }
 
 /// One `refresh` (the controller's) in flight.
@@ -518,6 +590,8 @@ struct Full {
     /// The first ordinary failure, in completion order.
     error: Option<ReadError>,
     waiters: Vec<Waiter>,
+    /// Its Cowork reads skip scopes whose activity has not moved.
+    skip_unchanged: bool,
 }
 
 impl Full {
@@ -582,6 +656,12 @@ struct Actor {
     targets: Vec<(String, ChatRef)>,
     cowork: HashMap<String, (i64, ScopeSnapshot)>,
     cowork_flows: HashMap<u64, CoworkFlow>,
+    /// Each scope's catalog activity when a refresh last read it, and when.
+    cowork_read_at: HashMap<String, (i64, Instant)>,
+    /// The next refresh reads every Cowork scope: the overview just started
+    /// watching, so pushes it missed meanwhile may have changed any of them
+    /// without moving their activity, or the person asked for it.
+    cowork_full_next: bool,
     // The catalog (the chats repository's `catalog`).
     catalog: Catalog,
     catalog_revision: u64,
@@ -591,6 +671,18 @@ struct Actor {
     recents_generation: Arc<AtomicU64>,
     recents_refreshing: bool,
     recents_again: bool,
+    /// The connection whose full Recents snapshot was too large or
+    /// unreadable: its later reads go straight to the per-worktree ones.
+    recents_full_unreadable_on: Option<u64>,
+    // The saved copy (CAN-10068).
+    /// What the phone saved, each part shown until its live counterpart
+    /// arrives in this overview.
+    saved: Option<saved::Overview>,
+    saves: saved::Writes,
+    save_timer: u64,
+    save_scheduled: bool,
+    /// The record last written, so an unchanged overview is not rewritten.
+    last_saved: Option<Value>,
 }
 
 impl Actor {
@@ -637,6 +729,8 @@ impl Actor {
             targets: Vec::new(),
             cowork: HashMap::new(),
             cowork_flows: HashMap::new(),
+            cowork_read_at: HashMap::new(),
+            cowork_full_next: true,
             catalog: Catalog::default(),
             catalog_revision: 0,
             catalog_current: false,
@@ -644,6 +738,12 @@ impl Actor {
             recents_generation: Arc::new(AtomicU64::new(0)),
             recents_refreshing: false,
             recents_again: false,
+            recents_full_unreadable_on: None,
+            saved: None,
+            saves: saved::Writes::default(),
+            save_timer: 0,
+            save_scheduled: false,
+            last_saved: None,
         }
     }
 
@@ -684,6 +784,7 @@ impl Actor {
     }
 
     fn publish(&mut self, publish: &watch::Sender<Arc<OverviewView>>) -> Arc<OverviewView> {
+        self.retire_saved();
         self.revision += 1;
         let view = Arc::new(self.view());
         publish.send_replace(view.clone());
@@ -774,6 +875,12 @@ impl Actor {
                     self.refresh(None, &mut done);
                 }
             }
+            Msg::Save(token) => {
+                if token == self.save_timer && !self.disposed {
+                    self.save();
+                }
+            }
+            Msg::SaveFailed => self.last_saved = None,
             Msg::Inventory {
                 flow,
                 projects,
@@ -838,7 +945,18 @@ impl Actor {
                 {
                     self.session_ended = true;
                 }
-                self.cowork_loaded(generation, &chat, result);
+                let current = self.cowork_loaded(generation, &chat, result);
+                if current
+                    && let Some(at) = flow
+                        .and_then(|flow| self.cowork_flows.get(&flow))
+                        .and_then(|state| state.activity.get(&chat.scope_key()).copied().flatten())
+                {
+                    self.cowork_read_at
+                        .insert(chat.scope_key(), (at, Instant::now()));
+                } else if !current {
+                    // A failed read leaves the scope due.
+                    self.cowork_read_at.remove(&chat.scope_key());
+                }
                 match flow {
                     Some(flow) => self.cowork_batch_loaded(flow, &mut done),
                     None => self.scope_read(&chat.scope_key(), None, &mut done),
@@ -878,7 +996,17 @@ impl Actor {
                 }
                 self.full_joined(flow, &mut done);
             }
-            Msg::Recents { generation, result } => self.recents_read(generation, result),
+            Msg::Recents {
+                generation,
+                connection,
+                result,
+                full_unreadable,
+            } => {
+                if full_unreadable && connection == self.connections {
+                    self.recents_full_unreadable_on = Some(connection);
+                }
+                self.recents_read(generation, result);
+            }
             Msg::Claimed {
                 connection,
                 result,
@@ -924,7 +1052,10 @@ impl Actor {
                 }
                 done.push(waiter);
             }
-            Intent::Refresh(waiter) => self.refresh(Some(waiter), done),
+            Intent::Refresh(waiter) => {
+                self.cowork_full_next = true;
+                self.refresh(Some(waiter), done);
+            }
             Intent::RefreshSoon(waiter) => {
                 // A read already in flight may predate the change.
                 if self.loading {
@@ -942,6 +1073,10 @@ impl Actor {
                 done.push(waiter);
             }
             Intent::Close(waiter) => {
+                // A save still waiting on its delay is stored now.
+                if self.save_scheduled {
+                    self.save();
+                }
                 self.disposed = true;
                 self.refresh_generation += 1;
                 self.timer += 1;
@@ -1062,12 +1197,14 @@ impl Actor {
         self.cowork_generation += 1;
         self.targets.clear();
         self.cowork.clear();
+        self.cowork_read_at.clear();
     }
 
     // ---- Interest (`watchOverview`) ----
 
     fn watch(&mut self, waiter: Option<Waiter>, done: &mut Vec<Waiter>) {
         self.watching = true;
+        self.cowork_full_next = true;
         if !self.online {
             done.extend(waiter);
             return;
@@ -1120,6 +1257,10 @@ impl Actor {
         self.invalidate_cowork();
         self.pause_recents();
         self.recents = None;
+        // Saved Recents were filtered by the ownership that just changed.
+        if let Some(saved) = &mut self.saved {
+            saved.recents = None;
+        }
         self.pending_scopes.clear();
         self.timer += 1;
         if self.watching {
@@ -1260,6 +1401,9 @@ impl Actor {
         self.error = None;
         self.refreshes += 1;
         self.refresh_recents();
+        // Cleared only when a full Cowork pass finishes (`cowork_done`): a
+        // refresh that ends before its Cowork reads leaves it set.
+        let skip_unchanged = !self.cowork_full_next;
         self.fulls.insert(
             flow,
             Full {
@@ -1267,6 +1411,7 @@ impl Actor {
                 catalog: None,
                 error: None,
                 waiters: waiter.into_iter().collect(),
+                skip_unchanged,
             },
         );
         self.reload_worktrees(WorktreesFor::Full(flow));
@@ -1288,6 +1433,7 @@ impl Actor {
         if full.worktrees.is_none() || full.catalog.is_none() {
             return;
         }
+        let skip_unchanged = full.skip_unchanged;
         if flow != self.refresh_generation || self.session_ended {
             self.finish(flow, done);
             return;
@@ -1310,12 +1456,20 @@ impl Actor {
             .filter(|c| cowork.contains(c.project_id.as_str()))
             .cloned()
             .collect();
-        self.cowork_refresh(targets, flow, done);
+        self.cowork_refresh(targets, flow, skip_unchanged, done);
     }
 
     fn cowork_done(&mut self, flow: u64, done: &mut Vec<Waiter>) {
         if flow == self.refresh_generation {
             self.scope_pending = false;
+            self.schedule_save();
+            if self
+                .fulls
+                .get(&flow)
+                .is_some_and(|full| !full.skip_unchanged)
+            {
+                self.cowork_full_next = false;
+            }
         }
         self.finish(flow, done);
     }
@@ -1477,6 +1631,7 @@ impl Actor {
         self.code_project_ids = inventory.code_project_ids;
         self.skipped = inventory.skipped;
         self.has_inventory = true;
+        self.schedule_save();
         self.cached = self
             .worktrees
             .iter()
@@ -1546,6 +1701,7 @@ impl Actor {
         }
         // `onChanged`: the controller marks ownership as read.
         self.scope_pending = false;
+        self.schedule_save();
         self.next_batch(flow, done);
     }
 
@@ -1660,9 +1816,18 @@ impl Actor {
 
     // ---- Cowork states (`DeviceChatOverviewRepository`) ----
 
-    fn cowork_refresh(&mut self, chats: Vec<ChatRef>, full: u64, done: &mut Vec<Waiter>) {
+    /// With `skip_unchanged`, reads only the scopes [`domain::scope_due`]
+    /// names; the others keep their last state.
+    fn cowork_refresh(
+        &mut self,
+        chats: Vec<ChatRef>,
+        full: u64,
+        skip_unchanged: bool,
+        done: &mut Vec<Waiter>,
+    ) {
         self.cowork_generation += 1;
         let flow = self.cowork_generation;
+        let activity = domain::scope_activity(&chats, &self.catalog.updated_at_ms);
         self.targets.clear();
         for chat in chats {
             let key = chat.scope_key();
@@ -1673,7 +1838,25 @@ impl Actor {
         }
         let keys: HashSet<String> = self.targets.iter().map(|(k, _)| k.clone()).collect();
         self.cowork.retain(|key, _| keys.contains(key));
-        let targets = self.targets.iter().map(|(_, c)| c.clone()).collect();
+        self.cowork_read_at.retain(|key, _| keys.contains(key));
+        let read_activity: HashMap<String, i64> = self
+            .cowork_read_at
+            .iter()
+            .map(|(key, (at, _))| (key.clone(), *at))
+            .collect();
+        let targets = self
+            .targets
+            .iter()
+            .filter(|(key, _)| {
+                !skip_unchanged
+                    || domain::scope_due(key, &activity, &read_activity)
+                    || self
+                        .cowork_read_at
+                        .get(key)
+                        .is_none_or(|(_, at)| at.elapsed() >= COWORK_RECHECK)
+            })
+            .map(|(_, c)| c.clone())
+            .collect();
         self.cowork_flows.insert(
             flow,
             CoworkFlow {
@@ -1681,6 +1864,7 @@ impl Actor {
                 targets,
                 offset: 0,
                 outstanding: 0,
+                activity,
             },
         );
         self.next_cowork_batch(flow, done);
@@ -1754,22 +1938,24 @@ impl Actor {
         true
     }
 
-    fn cowork_loaded(&mut self, generation: u64, chat: &ChatRef, result: Result<Value>) {
+    /// Whether the scope's state is now as new as this read or newer.
+    fn cowork_loaded(&mut self, generation: u64, chat: &ChatRef, result: Result<Value>) -> bool {
         if generation != self.cowork_generation {
-            return;
+            return false;
         }
         // Keep the last observation when a read fails or does not hydrate.
         let Some((revision, state)) = result
             .ok()
             .and_then(|reply| desktop::cowork_scope(&reply, &self.fallbacks))
         else {
-            return;
+            return false;
         };
         let key = chat.scope_key();
         if self.cowork.get(&key).is_some_and(|(r, _)| *r > revision) {
-            return;
+            return true;
         }
         self.cowork.insert(key, (revision, state));
+        true
     }
 
     // ---- Recents (`DeviceRecentChatsRepository`) ----
@@ -1787,12 +1973,22 @@ impl Actor {
     fn read_recents(&mut self, generation: u64) {
         self.recents_again = false;
         let current = self.recents_generation.clone();
+        let connection = self.connections;
+        let skip_full = self.recents_full_unreadable_on == Some(connection);
         self.spawn(move |inner, computer| async move {
-            let result = read_recents(&inner, &computer, || {
-                current.load(Ordering::SeqCst) == generation
-            })
+            let (result, full_unreadable) = read_recents(
+                &inner,
+                &computer,
+                || current.load(Ordering::SeqCst) == generation,
+                skip_full,
+            )
             .await;
-            Msg::Recents { generation, result }
+            Msg::Recents {
+                generation,
+                connection,
+                result,
+                full_unreadable,
+            }
         });
     }
 
@@ -1803,6 +1999,7 @@ impl Actor {
         // Keep the last observation until a later refresh succeeds.
         if let Ok(snapshot) = result {
             self.recents = Some(snapshot);
+            self.schedule_save();
         }
         if self.recents_again {
             self.read_recents(generation);
@@ -1817,9 +2014,109 @@ impl Actor {
         self.recents_again = false;
     }
 
+    // ---- The saved copy (CAN-10068) ----
+
+    /// Drops each saved part once its live counterpart arrived: from then
+    /// on this overview shows only what the computer answered.
+    fn retire_saved(&mut self) {
+        if let Some(saved) = &mut self.saved {
+            if self.has_inventory {
+                saved.projects.clear();
+                saved.worktrees.clear();
+                saved.code_project_ids.clear();
+            }
+            if self.recents.is_some() {
+                saved.recents = None;
+            }
+        }
+        if self
+            .saved
+            .as_ref()
+            .is_some_and(|s| s.projects.is_empty() && s.worktrees.is_empty() && s.recents.is_none())
+        {
+            self.saved = None;
+        }
+    }
+
+    /// The saved roster while no live one arrived.
+    fn saved_roster(&self) -> Option<&saved::Overview> {
+        self.saved
+            .as_ref()
+            .filter(|s| !self.has_inventory && !(s.projects.is_empty() && s.worktrees.is_empty()))
+    }
+
+    /// The live Recents, else the saved ones.
+    fn shown_recents(&self) -> Option<&RecentSnapshot> {
+        self.recents
+            .as_ref()
+            .or_else(|| self.saved.as_ref()?.recents.as_ref())
+    }
+
+    /// Saves the live overview after [`SAVE_DELAY`], once a roster was read:
+    /// each later read (Recents, worktree chat states) within the delay is
+    /// saved with it.
+    fn schedule_save(&mut self) {
+        if self.save_scheduled || self.disposed || !self.has_inventory {
+            return;
+        }
+        self.save_scheduled = true;
+        self.save_timer += 1;
+        let (token, inbox) = (self.save_timer, self.inbox.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(SAVE_DELAY).await;
+            let _ = inbox.send(Msg::Save(token));
+        });
+    }
+
+    /// Stores the live roster of the session it was read in, with the live
+    /// Recents, or the saved ones while no live Recents arrived (a slow or
+    /// failed read must not erase them).
+    fn save(&mut self) {
+        self.save_scheduled = false;
+        // Until ownership is read the roster names no owners: an
+        // organization context would hide those projects on the next launch.
+        if !self.has_inventory || self.scope_pending || self.session_ended || !self.online {
+            return;
+        }
+        let record = saved::Overview {
+            projects: self.projects.clone(),
+            worktrees: self.worktrees.clone(),
+            code_project_ids: self.code_project_ids.clone(),
+            recents: self.shown_recents().cloned(),
+        }
+        .encode();
+        if self.last_saved.as_ref() == Some(&record) {
+            return;
+        }
+        let Some(inner) = self.inner() else {
+            return;
+        };
+        let inbox = self.inbox.clone();
+        self.saves.write(
+            &inner,
+            &self.computer.scope,
+            &self.computer.computer,
+            CachedRecord::Overview,
+            record.clone(),
+            move |stored| {
+                if !stored {
+                    let _ = inbox.send(Msg::SaveFailed);
+                }
+            },
+        );
+        self.last_saved = Some(record);
+    }
+
     // ---- View ----
 
     fn view(&self) -> OverviewView {
+        let saved_roster = self.saved_roster();
+        let (projects, worktrees, code_project_ids) = match saved_roster {
+            Some(saved) => (&saved.projects, &saved.worktrees, &saved.code_project_ids),
+            None => (&self.projects, &self.worktrees, &self.code_project_ids),
+        };
+        let recents = self.shown_recents();
+        let saved_recents = self.recents.is_none() && recents.is_some();
         let mut owners = vec![Owner::Personal];
         let mut add = |owner: &Option<Owner>| {
             if let Some(owner) = owner
@@ -1828,13 +2125,15 @@ impl Actor {
                 owners.push(owner.clone());
             }
         };
-        for project in &self.projects {
+        for project in projects {
             add(&project.owner);
         }
-        for workspace in self.recents.iter().flat_map(|r| &r.workspaces) {
+        for workspace in recents.iter().flat_map(|r| &r.workspaces) {
             add(&workspace.owner);
         }
         let building: HashSet<&str> = self.code_graph.iter().map(String::as_str).collect();
+        let orchestrator =
+            domain::orchestrator_recents(&self.catalog, crate::orchestrator::PROJECT);
         let shown = self.error.as_ref().filter(|_| !self.session_ended);
         OverviewView {
             revision: self.revision,
@@ -1849,11 +2148,11 @@ impl Actor {
             error: shown.map(|e| e.message.clone()),
             error_code: shown.map(|e| e.code.clone()),
             error_channel: shown.and_then(|e| e.channel).map(str::to_owned),
-            has_inventory: self.has_inventory,
+            has_inventory: self.has_inventory || saved_roster.is_some(),
+            saved: saved_roster.is_some() || saved_recents,
             refreshes: self.refreshes,
-            projects: self.projects.iter().map(project_view).collect(),
-            worktrees: self
-                .worktrees
+            projects: projects.iter().map(project_view).collect(),
+            worktrees: worktrees
                 .iter()
                 .map(|w| {
                     let key = w.key();
@@ -1864,15 +2163,15 @@ impl Actor {
                     worktree_view(w, building.contains(key.as_str()), sequence)
                 })
                 .collect(),
-            code_project_ids: self.code_project_ids.clone(),
-            has_unknown_owners: self.projects.iter().any(|p| p.owner.is_none()),
+            code_project_ids: code_project_ids.clone(),
+            has_unknown_owners: projects.iter().any(|p| p.owner.is_none()),
             scopes: owners
                 .iter()
                 .map(|owner| {
                     scope_view(&domain::context_scope(
                         owner,
-                        &self.projects,
-                        &self.worktrees,
+                        projects,
+                        worktrees,
                         &self.collation,
                     ))
                 })
@@ -1911,34 +2210,35 @@ impl Actor {
                     })
                 })
                 .collect(),
-            has_recents: self.recents.is_some(),
+            has_recents: recents.is_some(),
             recents: owners
                 .iter()
                 .map(|owner| RecentsView {
                     owner: owner_view(owner),
-                    chats: domain::recent_chats(
-                        owner,
-                        self.recents.as_ref(),
-                        &self.projects,
-                        &self.worktrees,
-                    )
-                    .iter()
-                    .map(|r| RecentChatView {
-                        chat: chat_view(&r.chat),
-                        worktree_name: r.worktree_name.clone(),
-                        activity_at_ms: r.activity_at_ms,
-                        attention: match r.attention {
-                            domain::RecentAttention::None => RecentAttention::None,
-                            domain::RecentAttention::Unread => RecentAttention::Unread,
-                            domain::RecentAttention::AwaitingAnswer => {
-                                RecentAttention::AwaitingAnswer
-                            }
-                        },
-                    })
-                    .collect(),
+                    chats: domain::recent_chats(owner, recents, projects, worktrees)
+                        .iter()
+                        .chain(&orchestrator)
+                        .map(|r| RecentChatView {
+                            chat: chat_view(&r.chat),
+                            kind: match r.kind {
+                                domain::RecentKind::Worktree => RecentKind::Worktree,
+                                domain::RecentKind::Cowork => RecentKind::Cowork,
+                                domain::RecentKind::Orchestrator => RecentKind::Orchestrator,
+                            },
+                            worktree_name: r.worktree_name.clone(),
+                            activity_at_ms: r.activity_at_ms,
+                            attention: match r.attention {
+                                domain::RecentAttention::None => RecentAttention::None,
+                                domain::RecentAttention::Unread => RecentAttention::Unread,
+                                domain::RecentAttention::AwaitingAnswer => {
+                                    RecentAttention::AwaitingAnswer
+                                }
+                            },
+                        })
+                        .collect(),
                 })
                 .collect(),
-            notification_spaces: self.recents.as_ref().map_or_else(Vec::new, |recents| {
+            notification_spaces: recents.map_or_else(Vec::new, |recents| {
                 let mut seen = HashSet::new();
                 recents
                     .standalone_chats

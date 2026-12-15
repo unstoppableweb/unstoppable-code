@@ -12,6 +12,724 @@ part of 'chats.dart';
 // dart format off
 T _$identity<T>(T value) => value;
 /// @nodoc
+mixin _$BotColorView {
+
+
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is BotColorView);
+}
+
+
+@override
+int get hashCode => runtimeType.hashCode;
+
+@override
+String toString() {
+  return 'BotColorView()';
+}
+
+
+}
+
+/// @nodoc
+class $BotColorViewCopyWith<$Res>  {
+$BotColorViewCopyWith(BotColorView _, $Res Function(BotColorView) __);
+}
+
+
+/// Adds pattern-matching-related methods to [BotColorView].
+extension BotColorViewPatterns on BotColorView {
+/// A variant of `map` that fallback to returning `orElse`.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case _:
+///     return orElse();
+/// }
+/// ```
+
+@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( BotColorView_Theme value)?  theme,TResult Function( BotColorView_Custom value)?  custom,required TResult orElse(),}){
+final _that = this;
+switch (_that) {
+case BotColorView_Theme() when theme != null:
+return theme(_that);case BotColorView_Custom() when custom != null:
+return custom(_that);case _:
+  return orElse();
+
+}
+}
+/// A `switch`-like method, using callbacks.
+///
+/// Callbacks receives the raw object, upcasted.
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case final Subclass2 value:
+///     return ...;
+/// }
+/// ```
+
+@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( BotColorView_Theme value)  theme,required TResult Function( BotColorView_Custom value)  custom,}){
+final _that = this;
+switch (_that) {
+case BotColorView_Theme():
+return theme(_that);case BotColorView_Custom():
+return custom(_that);}
+}
+/// A variant of `map` that fallback to returning `null`.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case _:
+///     return null;
+/// }
+/// ```
+
+@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( BotColorView_Theme value)?  theme,TResult? Function( BotColorView_Custom value)?  custom,}){
+final _that = this;
+switch (_that) {
+case BotColorView_Theme() when theme != null:
+return theme(_that);case BotColorView_Custom() when custom != null:
+return custom(_that);case _:
+  return null;
+
+}
+}
+/// A variant of `when` that fallback to an `orElse` callback.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case _:
+///     return orElse();
+/// }
+/// ```
+
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( String key)?  theme,TResult Function( String hex)?  custom,required TResult orElse(),}) {final _that = this;
+switch (_that) {
+case BotColorView_Theme() when theme != null:
+return theme(_that.key);case BotColorView_Custom() when custom != null:
+return custom(_that.hex);case _:
+  return orElse();
+
+}
+}
+/// A `switch`-like method, using callbacks.
+///
+/// As opposed to `map`, this offers destructuring.
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case Subclass2(:final field2):
+///     return ...;
+/// }
+/// ```
+
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( String key)  theme,required TResult Function( String hex)  custom,}) {final _that = this;
+switch (_that) {
+case BotColorView_Theme():
+return theme(_that.key);case BotColorView_Custom():
+return custom(_that.hex);}
+}
+/// A variant of `when` that fallback to returning `null`
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case _:
+///     return null;
+/// }
+/// ```
+
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( String key)?  theme,TResult? Function( String hex)?  custom,}) {final _that = this;
+switch (_that) {
+case BotColorView_Theme() when theme != null:
+return theme(_that.key);case BotColorView_Custom() when custom != null:
+return custom(_that.hex);case _:
+  return null;
+
+}
+}
+
+}
+
+/// @nodoc
+
+
+class BotColorView_Theme extends BotColorView {
+  const BotColorView_Theme({required this.key}): super._();
+  
+
+ final  String key;
+
+/// Create a copy of BotColorView
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$BotColorView_ThemeCopyWith<BotColorView_Theme> get copyWith => _$BotColorView_ThemeCopyWithImpl<BotColorView_Theme>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is BotColorView_Theme&&(identical(other.key, key) || other.key == key));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,key);
+
+@override
+String toString() {
+  return 'BotColorView.theme(key: $key)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $BotColorView_ThemeCopyWith<$Res> implements $BotColorViewCopyWith<$Res> {
+  factory $BotColorView_ThemeCopyWith(BotColorView_Theme value, $Res Function(BotColorView_Theme) _then) = _$BotColorView_ThemeCopyWithImpl;
+@useResult
+$Res call({
+ String key
+});
+
+
+
+
+}
+/// @nodoc
+class _$BotColorView_ThemeCopyWithImpl<$Res>
+    implements $BotColorView_ThemeCopyWith<$Res> {
+  _$BotColorView_ThemeCopyWithImpl(this._self, this._then);
+
+  final BotColorView_Theme _self;
+  final $Res Function(BotColorView_Theme) _then;
+
+/// Create a copy of BotColorView
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? key = null,}) {
+  return _then(BotColorView_Theme(
+key: null == key ? _self.key : key // ignore: cast_nullable_to_non_nullable
+as String,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class BotColorView_Custom extends BotColorView {
+  const BotColorView_Custom({required this.hex}): super._();
+  
+
+ final  String hex;
+
+/// Create a copy of BotColorView
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$BotColorView_CustomCopyWith<BotColorView_Custom> get copyWith => _$BotColorView_CustomCopyWithImpl<BotColorView_Custom>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is BotColorView_Custom&&(identical(other.hex, hex) || other.hex == hex));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,hex);
+
+@override
+String toString() {
+  return 'BotColorView.custom(hex: $hex)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $BotColorView_CustomCopyWith<$Res> implements $BotColorViewCopyWith<$Res> {
+  factory $BotColorView_CustomCopyWith(BotColorView_Custom value, $Res Function(BotColorView_Custom) _then) = _$BotColorView_CustomCopyWithImpl;
+@useResult
+$Res call({
+ String hex
+});
+
+
+
+
+}
+/// @nodoc
+class _$BotColorView_CustomCopyWithImpl<$Res>
+    implements $BotColorView_CustomCopyWith<$Res> {
+  _$BotColorView_CustomCopyWithImpl(this._self, this._then);
+
+  final BotColorView_Custom _self;
+  final $Res Function(BotColorView_Custom) _then;
+
+/// Create a copy of BotColorView
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? hex = null,}) {
+  return _then(BotColorView_Custom(
+hex: null == hex ? _self.hex : hex // ignore: cast_nullable_to_non_nullable
+as String,
+  ));
+}
+
+
+}
+
+/// @nodoc
+mixin _$BotGlyphView {
+
+
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is BotGlyphView);
+}
+
+
+@override
+int get hashCode => runtimeType.hashCode;
+
+@override
+String toString() {
+  return 'BotGlyphView()';
+}
+
+
+}
+
+/// @nodoc
+class $BotGlyphViewCopyWith<$Res>  {
+$BotGlyphViewCopyWith(BotGlyphView _, $Res Function(BotGlyphView) __);
+}
+
+
+/// Adds pattern-matching-related methods to [BotGlyphView].
+extension BotGlyphViewPatterns on BotGlyphView {
+/// A variant of `map` that fallback to returning `orElse`.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case _:
+///     return orElse();
+/// }
+/// ```
+
+@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( BotGlyphView_Default value)?  default_,TResult Function( BotGlyphView_Icon value)?  icon,TResult Function( BotGlyphView_Emoji value)?  emoji,TResult Function( BotGlyphView_Image value)?  image,required TResult orElse(),}){
+final _that = this;
+switch (_that) {
+case BotGlyphView_Default() when default_ != null:
+return default_(_that);case BotGlyphView_Icon() when icon != null:
+return icon(_that);case BotGlyphView_Emoji() when emoji != null:
+return emoji(_that);case BotGlyphView_Image() when image != null:
+return image(_that);case _:
+  return orElse();
+
+}
+}
+/// A `switch`-like method, using callbacks.
+///
+/// Callbacks receives the raw object, upcasted.
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case final Subclass2 value:
+///     return ...;
+/// }
+/// ```
+
+@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( BotGlyphView_Default value)  default_,required TResult Function( BotGlyphView_Icon value)  icon,required TResult Function( BotGlyphView_Emoji value)  emoji,required TResult Function( BotGlyphView_Image value)  image,}){
+final _that = this;
+switch (_that) {
+case BotGlyphView_Default():
+return default_(_that);case BotGlyphView_Icon():
+return icon(_that);case BotGlyphView_Emoji():
+return emoji(_that);case BotGlyphView_Image():
+return image(_that);}
+}
+/// A variant of `map` that fallback to returning `null`.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case _:
+///     return null;
+/// }
+/// ```
+
+@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( BotGlyphView_Default value)?  default_,TResult? Function( BotGlyphView_Icon value)?  icon,TResult? Function( BotGlyphView_Emoji value)?  emoji,TResult? Function( BotGlyphView_Image value)?  image,}){
+final _that = this;
+switch (_that) {
+case BotGlyphView_Default() when default_ != null:
+return default_(_that);case BotGlyphView_Icon() when icon != null:
+return icon(_that);case BotGlyphView_Emoji() when emoji != null:
+return emoji(_that);case BotGlyphView_Image() when image != null:
+return image(_that);case _:
+  return null;
+
+}
+}
+/// A variant of `when` that fallback to an `orElse` callback.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case _:
+///     return orElse();
+/// }
+/// ```
+
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function()?  default_,TResult Function( String name,  BotColorView color)?  icon,TResult Function( String emoji,  BotColorView color)?  emoji,TResult Function( String mediaType,  String data)?  image,required TResult orElse(),}) {final _that = this;
+switch (_that) {
+case BotGlyphView_Default() when default_ != null:
+return default_();case BotGlyphView_Icon() when icon != null:
+return icon(_that.name,_that.color);case BotGlyphView_Emoji() when emoji != null:
+return emoji(_that.emoji,_that.color);case BotGlyphView_Image() when image != null:
+return image(_that.mediaType,_that.data);case _:
+  return orElse();
+
+}
+}
+/// A `switch`-like method, using callbacks.
+///
+/// As opposed to `map`, this offers destructuring.
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case Subclass2(:final field2):
+///     return ...;
+/// }
+/// ```
+
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function()  default_,required TResult Function( String name,  BotColorView color)  icon,required TResult Function( String emoji,  BotColorView color)  emoji,required TResult Function( String mediaType,  String data)  image,}) {final _that = this;
+switch (_that) {
+case BotGlyphView_Default():
+return default_();case BotGlyphView_Icon():
+return icon(_that.name,_that.color);case BotGlyphView_Emoji():
+return emoji(_that.emoji,_that.color);case BotGlyphView_Image():
+return image(_that.mediaType,_that.data);}
+}
+/// A variant of `when` that fallback to returning `null`
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case _:
+///     return null;
+/// }
+/// ```
+
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function()?  default_,TResult? Function( String name,  BotColorView color)?  icon,TResult? Function( String emoji,  BotColorView color)?  emoji,TResult? Function( String mediaType,  String data)?  image,}) {final _that = this;
+switch (_that) {
+case BotGlyphView_Default() when default_ != null:
+return default_();case BotGlyphView_Icon() when icon != null:
+return icon(_that.name,_that.color);case BotGlyphView_Emoji() when emoji != null:
+return emoji(_that.emoji,_that.color);case BotGlyphView_Image() when image != null:
+return image(_that.mediaType,_that.data);case _:
+  return null;
+
+}
+}
+
+}
+
+/// @nodoc
+
+
+class BotGlyphView_Default extends BotGlyphView {
+  const BotGlyphView_Default(): super._();
+  
+
+
+
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is BotGlyphView_Default);
+}
+
+
+@override
+int get hashCode => runtimeType.hashCode;
+
+@override
+String toString() {
+  return 'BotGlyphView.default_()';
+}
+
+
+}
+
+
+
+
+/// @nodoc
+
+
+class BotGlyphView_Icon extends BotGlyphView {
+  const BotGlyphView_Icon({required this.name, required this.color}): super._();
+  
+
+ final  String name;
+ final  BotColorView color;
+
+/// Create a copy of BotGlyphView
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$BotGlyphView_IconCopyWith<BotGlyphView_Icon> get copyWith => _$BotGlyphView_IconCopyWithImpl<BotGlyphView_Icon>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is BotGlyphView_Icon&&(identical(other.name, name) || other.name == name)&&(identical(other.color, color) || other.color == color));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,name,color);
+
+@override
+String toString() {
+  return 'BotGlyphView.icon(name: $name, color: $color)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $BotGlyphView_IconCopyWith<$Res> implements $BotGlyphViewCopyWith<$Res> {
+  factory $BotGlyphView_IconCopyWith(BotGlyphView_Icon value, $Res Function(BotGlyphView_Icon) _then) = _$BotGlyphView_IconCopyWithImpl;
+@useResult
+$Res call({
+ String name, BotColorView color
+});
+
+
+$BotColorViewCopyWith<$Res> get color;
+
+}
+/// @nodoc
+class _$BotGlyphView_IconCopyWithImpl<$Res>
+    implements $BotGlyphView_IconCopyWith<$Res> {
+  _$BotGlyphView_IconCopyWithImpl(this._self, this._then);
+
+  final BotGlyphView_Icon _self;
+  final $Res Function(BotGlyphView_Icon) _then;
+
+/// Create a copy of BotGlyphView
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? name = null,Object? color = null,}) {
+  return _then(BotGlyphView_Icon(
+name: null == name ? _self.name : name // ignore: cast_nullable_to_non_nullable
+as String,color: null == color ? _self.color : color // ignore: cast_nullable_to_non_nullable
+as BotColorView,
+  ));
+}
+
+/// Create a copy of BotGlyphView
+/// with the given fields replaced by the non-null parameter values.
+@override
+@pragma('vm:prefer-inline')
+$BotColorViewCopyWith<$Res> get color {
+  
+  return $BotColorViewCopyWith<$Res>(_self.color, (value) {
+    return _then(_self.copyWith(color: value));
+  });
+}
+}
+
+/// @nodoc
+
+
+class BotGlyphView_Emoji extends BotGlyphView {
+  const BotGlyphView_Emoji({required this.emoji, required this.color}): super._();
+  
+
+ final  String emoji;
+ final  BotColorView color;
+
+/// Create a copy of BotGlyphView
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$BotGlyphView_EmojiCopyWith<BotGlyphView_Emoji> get copyWith => _$BotGlyphView_EmojiCopyWithImpl<BotGlyphView_Emoji>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is BotGlyphView_Emoji&&(identical(other.emoji, emoji) || other.emoji == emoji)&&(identical(other.color, color) || other.color == color));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,emoji,color);
+
+@override
+String toString() {
+  return 'BotGlyphView.emoji(emoji: $emoji, color: $color)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $BotGlyphView_EmojiCopyWith<$Res> implements $BotGlyphViewCopyWith<$Res> {
+  factory $BotGlyphView_EmojiCopyWith(BotGlyphView_Emoji value, $Res Function(BotGlyphView_Emoji) _then) = _$BotGlyphView_EmojiCopyWithImpl;
+@useResult
+$Res call({
+ String emoji, BotColorView color
+});
+
+
+$BotColorViewCopyWith<$Res> get color;
+
+}
+/// @nodoc
+class _$BotGlyphView_EmojiCopyWithImpl<$Res>
+    implements $BotGlyphView_EmojiCopyWith<$Res> {
+  _$BotGlyphView_EmojiCopyWithImpl(this._self, this._then);
+
+  final BotGlyphView_Emoji _self;
+  final $Res Function(BotGlyphView_Emoji) _then;
+
+/// Create a copy of BotGlyphView
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? emoji = null,Object? color = null,}) {
+  return _then(BotGlyphView_Emoji(
+emoji: null == emoji ? _self.emoji : emoji // ignore: cast_nullable_to_non_nullable
+as String,color: null == color ? _self.color : color // ignore: cast_nullable_to_non_nullable
+as BotColorView,
+  ));
+}
+
+/// Create a copy of BotGlyphView
+/// with the given fields replaced by the non-null parameter values.
+@override
+@pragma('vm:prefer-inline')
+$BotColorViewCopyWith<$Res> get color {
+  
+  return $BotColorViewCopyWith<$Res>(_self.color, (value) {
+    return _then(_self.copyWith(color: value));
+  });
+}
+}
+
+/// @nodoc
+
+
+class BotGlyphView_Image extends BotGlyphView {
+  const BotGlyphView_Image({required this.mediaType, required this.data}): super._();
+  
+
+ final  String mediaType;
+ final  String data;
+
+/// Create a copy of BotGlyphView
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$BotGlyphView_ImageCopyWith<BotGlyphView_Image> get copyWith => _$BotGlyphView_ImageCopyWithImpl<BotGlyphView_Image>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is BotGlyphView_Image&&(identical(other.mediaType, mediaType) || other.mediaType == mediaType)&&(identical(other.data, data) || other.data == data));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,mediaType,data);
+
+@override
+String toString() {
+  return 'BotGlyphView.image(mediaType: $mediaType, data: $data)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $BotGlyphView_ImageCopyWith<$Res> implements $BotGlyphViewCopyWith<$Res> {
+  factory $BotGlyphView_ImageCopyWith(BotGlyphView_Image value, $Res Function(BotGlyphView_Image) _then) = _$BotGlyphView_ImageCopyWithImpl;
+@useResult
+$Res call({
+ String mediaType, String data
+});
+
+
+
+
+}
+/// @nodoc
+class _$BotGlyphView_ImageCopyWithImpl<$Res>
+    implements $BotGlyphView_ImageCopyWith<$Res> {
+  _$BotGlyphView_ImageCopyWithImpl(this._self, this._then);
+
+  final BotGlyphView_Image _self;
+  final $Res Function(BotGlyphView_Image) _then;
+
+/// Create a copy of BotGlyphView
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? mediaType = null,Object? data = null,}) {
+  return _then(BotGlyphView_Image(
+mediaType: null == mediaType ? _self.mediaType : mediaType // ignore: cast_nullable_to_non_nullable
+as String,data: null == data ? _self.data : data // ignore: cast_nullable_to_non_nullable
+as String,
+  ));
+}
+
+
+}
+
+/// @nodoc
 mixin _$ChatIntent {
 
 

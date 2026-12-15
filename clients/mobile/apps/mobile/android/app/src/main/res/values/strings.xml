@@ -8,7 +8,10 @@
          meta-data. Used whenever a push payload doesn't specify its own channel. -->
     <string name="default_notification_channel_id" translatable="false">default_notification_channel</string>
     <!-- Voice mode with a computer: the ongoing notification's channel and
-         its action, shown while a call runs in the background. -->
+         its actions, shown while a call runs in the background. "End" as on
+         desktop and web; Android 12+ labels its call-style hang-up itself. -->
     <string name="voice_call_channel_name">Voice mode</string>
-    <string name="voice_call_hang_up">Hang up</string>
+    <string name="voice_call_hang_up">End</string>
+    <string name="voice_call_mute">Mute</string>
+    <string name="voice_call_unmute">Unmute</string>
 </resources>

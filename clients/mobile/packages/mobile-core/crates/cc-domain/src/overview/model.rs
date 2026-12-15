@@ -1,15 +1,19 @@
-//! The overview's domain values, as the Dart repositories hold them.
+//! The overview's domain values, as the Dart repositories hold them. They
+//! serialize for the overview the phone saves between launches: changing
+//! their shape needs a bump of that record's version (`cc-app::saved`).
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// Who owns a workspace (`WorkspaceContext`). A project whose owner could
 /// not be established has `None` instead (`DeviceProject.ownerContext`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Owner {
     Personal,
     Organization(String),
 }
 
 /// A listed project (`DeviceProject`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
     pub id: String,
     pub name: String,
@@ -30,7 +34,7 @@ impl Project {
 }
 
 /// A merge queue entry (`RemotePrMergeQueue`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MergeQueue {
     pub in_queue: bool,
     pub position: Option<i64>,
@@ -40,7 +44,7 @@ pub struct MergeQueue {
 }
 
 /// One repo's PR observation (`RemoteWorktreePr` from `lastKnownPrStatus`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PrStatus {
     pub repo_id: Option<String>,
     pub pr_number: Option<i64>,
@@ -58,7 +62,7 @@ pub struct PrStatus {
 }
 
 /// The shared worktree row's input (`RemoteWorktree`).
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct WorktreeRow {
     pub local_id: String,
     pub workspace_local_id: String,
@@ -90,7 +94,7 @@ pub struct WorktreeRow {
 }
 
 /// A chat a worktree, Cowork entry or catalog lists (`DeviceChatRef`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatRef {
     pub project_id: String,
     pub worktree_id: String,
@@ -121,10 +125,13 @@ pub struct CatalogWorkspace {
 pub struct Catalog {
     pub chats: Vec<ChatRef>,
     pub workspaces: Vec<CatalogWorkspace>,
+    /// Each chat's last activity in milliseconds since the epoch, by
+    /// [`ChatRef::key`], when the entry carries one.
+    pub updated_at_ms: HashMap<String, i64>,
 }
 
 /// What a worktree's chats are doing (`DeviceWorktree.status`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChatStatus {
     Loading,
     Unavailable,
@@ -143,7 +150,7 @@ impl ChatStatus {
 }
 
 /// A worktree's chat state, read from its `chat:get-state`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorktreeChats {
     pub chats: Vec<ChatRef>,
     pub active_chat_id: Option<String>,
@@ -172,7 +179,7 @@ impl Default for WorktreeChats {
 }
 
 /// A non-archived worktree of the roster (`DeviceWorktree`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Worktree {
     pub project_id: String,
     pub project_name: String,
@@ -241,7 +248,7 @@ pub struct Execution {
 }
 
 /// A workspace of the session snapshot, as Recents reads it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotWorkspace {
     pub local_id: String,
     pub owner: Option<Owner>,
@@ -252,7 +259,7 @@ pub struct SnapshotWorkspace {
 }
 
 /// A worktree of the session snapshot, as Recents reads it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotWorktree {
     pub local_id: String,
     pub workspace_local_id: String,
@@ -262,7 +269,7 @@ pub struct SnapshotWorktree {
 }
 
 /// A chat summary of the session snapshot (`RemoteChatSummary`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatSummary {
     pub chat_id: String,
     /// `worktree` or `standalone`; `None` when absent or unrecognized.
@@ -274,11 +281,13 @@ pub struct ChatSummary {
     pub last_message_at: Option<String>,
     /// `None` when the summary carries no question list.
     pub open_question: Option<bool>,
+    /// A tool call waits for the person's approval.
+    pub awaiting_approval: Option<bool>,
     pub has_unread: Option<bool>,
 }
 
 /// A Cowork chat of the session snapshot (`RemoteStandaloneChat`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StandaloneChat {
     pub local_id: String,
     pub project_local_id: String,
@@ -290,10 +299,12 @@ pub struct StandaloneChat {
     pub archived: Option<bool>,
     pub last_message_at: Option<String>,
     pub has_unread: Option<bool>,
+    /// A tool call waits for the person's approval.
+    pub awaiting_approval: Option<bool>,
 }
 
 /// What Recents reads from `desktop:session-snapshot`.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct RecentSnapshot {
     pub workspaces: Vec<SnapshotWorkspace>,
     pub worktrees: Vec<SnapshotWorktree>,

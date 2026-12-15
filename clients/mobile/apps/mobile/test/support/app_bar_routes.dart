@@ -1,4 +1,6 @@
 import 'package:flutter/material.dart';
+import 'package:mobile/app/rust_computer_connect.dart';
+import 'package:mobile/ui/features/device_link/computer_connect/recent_chats.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:mobile/data/protocol/generated/organization.dart';
@@ -69,7 +71,11 @@ Map<String, AppBarRoute> appBarRoutes() => {
     addTearDown(harness.dispose);
 
     await harness.select(tester, 'chat-pkce');
-    return DeviceChatSearchScreen(controller: controller);
+    return DeviceChatSearchScreen(
+      controller: controller,
+      recentChats: ComputerRecentChats(harness.account, order: rustRecentOrder),
+      computerId: harness.account.sessions.selectedId!,
+    );
   }),
   'computer-chat': AppBarRoute.setUp((tester) async {
     final harness = await buildDeviceChatHarness(tester);

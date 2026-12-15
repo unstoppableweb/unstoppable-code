@@ -66,8 +66,11 @@ pub enum BridgeEvent {
     RelayOpened {
         peers_json: String,
     },
+    /// The account relay ended. `cause` is a stable, payload-free code for
+    /// diagnostics, such as `read_failed_io_connection_reset`.
     RelayClosed {
         reason: String,
+        cause: String,
     },
     Peers {
         peers_json: String,
@@ -174,7 +177,7 @@ impl From<cc_core::BridgeEvent> for BridgeEvent {
                 reason,
             },
             E::RelayOpened { peers_json } => Self::RelayOpened { peers_json },
-            E::RelayClosed { reason } => Self::RelayClosed { reason },
+            E::RelayClosed { reason, cause } => Self::RelayClosed { reason, cause },
             E::Peers { peers_json } => Self::Peers { peers_json },
         }
     }

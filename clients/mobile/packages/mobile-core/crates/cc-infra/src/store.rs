@@ -15,6 +15,10 @@
 //!
 //! The v1 table `records(scope, key, value)` (plaintext scope/key) is migrated
 //! into `sealed` on the first open with the right key; see [`Store::open`].
+//!
+//! Table `cached` holds what the phone shows before its computers answer
+//! (`["cached", origin, account, kind, computer]`, sealed the same way):
+//! its own table, so signing out clears every row at once.
 use crate::error::{Error, Result};
 use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce,
@@ -28,6 +32,7 @@ use sha2::Sha256;
 use std::sync::{Mutex, MutexGuard};
 use zeroize::Zeroizing;
 
+pub(crate) mod cached;
 pub(crate) mod drafts;
 pub(crate) mod home;
 pub(crate) mod identity;
@@ -83,6 +88,21 @@ pub(crate) fn loc_app(origin: &str, account: &str, key: &str) -> String {
     json!(["app", origin, account, key]).to_string()
 }
 
+/// The tables of sealed records.
+#[derive(Clone, Copy)]
+pub(crate) enum Table {
+    Sealed,
+    Cached,
+}
+impl Table {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Sealed => "sealed",
+            Self::Cached => "cached",
+        }
+    }
+}
+
 fn corrupt() -> Error {
     Error::new("storage_corrupt")
 }
@@ -98,6 +118,7 @@ impl Store {
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;
              CREATE TABLE IF NOT EXISTS records(scope TEXT, key TEXT, value BLOB NOT NULL, PRIMARY KEY(scope,key));
              CREATE TABLE IF NOT EXISTS sealed(id BLOB PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS cached(id BLOB PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS meta(name TEXT PRIMARY KEY, value BLOB NOT NULL);",
         )
         .map_err(|_| Error::new("storage_schema"))?;
@@ -259,9 +280,19 @@ impl Store {
     }
 
     pub(crate) fn raw_get(&self, db: &Connection, loc: &str) -> Result<Option<Value>> {
+        self.get_in(db, Table::Sealed, loc)
+    }
+    pub(crate) fn raw_put(&self, db: &Connection, loc: &str, value: &Value) -> Result<()> {
+        self.put_in(db, Table::Sealed, loc, value)
+    }
+    pub(crate) fn raw_delete(&self, db: &Connection, loc: &str) -> Result<()> {
+        self.delete_in(db, Table::Sealed, loc)
+    }
+
+    pub(crate) fn get_in(&self, db: &Connection, table: Table, loc: &str) -> Result<Option<Value>> {
         let row: Option<Vec<u8>> = db
             .query_row(
-                "SELECT value FROM sealed WHERE id=?",
+                &format!("SELECT value FROM {} WHERE id=?", table.name()),
                 params![self.id(loc)],
                 |r| r.get(0),
             )
@@ -275,20 +306,32 @@ impl Store {
         })
         .transpose()
     }
-    pub(crate) fn raw_put(&self, db: &Connection, loc: &str, value: &Value) -> Result<()> {
+    pub(crate) fn put_in(
+        &self,
+        db: &Connection,
+        table: Table,
+        loc: &str,
+        value: &Value,
+    ) -> Result<()> {
         let clear =
             Zeroizing::new(serde_json::to_vec(value).map_err(|_| Error::new("storage_encode"))?);
         let sealed = self.seal_bytes(&clear, &Self::aad(loc))?;
         db.execute(
-            "INSERT INTO sealed(id, value) VALUES(?, ?) ON CONFLICT(id) DO UPDATE SET value=excluded.value",
+            &format!(
+                "INSERT INTO {}(id, value) VALUES(?, ?) ON CONFLICT(id) DO UPDATE SET value=excluded.value",
+                table.name()
+            ),
             params![self.id(loc), sealed],
         )
         .map_err(|_| Error::new("storage_write"))?;
         Ok(())
     }
-    pub(crate) fn raw_delete(&self, db: &Connection, loc: &str) -> Result<()> {
-        db.execute("DELETE FROM sealed WHERE id=?", params![self.id(loc)])
-            .map_err(|_| Error::new("storage_write"))?;
+    pub(crate) fn delete_in(&self, db: &Connection, table: Table, loc: &str) -> Result<()> {
+        db.execute(
+            &format!("DELETE FROM {} WHERE id=?", table.name()),
+            params![self.id(loc)],
+        )
+        .map_err(|_| Error::new("storage_write"))?;
         Ok(())
     }
 

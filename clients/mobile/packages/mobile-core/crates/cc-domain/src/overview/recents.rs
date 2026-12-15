@@ -1,7 +1,9 @@
 //! A computer's Recents in one context (`buildDeviceRecentChats` and
 //! `buildComputerRecentChatInventory`): the snapshot's chat summaries, then
-//! the tabs the roster read for chats the summaries miss.
-use super::model::{ChatRef, Owner, Project, RecentSnapshot, SnapshotWorktree, Worktree};
+//! the tabs the roster read for chats the summaries miss. The desktop's
+//! snapshot leaves Orchestrator chats out, so [`orchestrator_recents`]
+//! reads them from the search catalog.
+use super::model::{Catalog, ChatRef, Owner, Project, RecentSnapshot, SnapshotWorktree, Worktree};
 use crate::dart::parse_millis;
 use std::{
     cmp::Reverse,
@@ -13,13 +15,23 @@ use std::{
 pub enum RecentAttention {
     None,
     Unread,
+    /// It needs the person: a question to answer or a tool call to approve.
     AwaitingAnswer,
+}
+
+/// Where a recent chat lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecentKind {
+    Worktree,
+    Cowork,
+    Orchestrator,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecentChat {
     pub chat: ChatRef,
-    /// The worktree's name; `None` for Cowork chats.
+    pub kind: RecentKind,
+    /// The worktree's name; `None` for Cowork and Orchestrator chats.
     pub worktree_name: Option<String>,
     /// Milliseconds since the epoch, when the computer says.
     pub activity_at_ms: Option<i64>,
@@ -75,8 +87,8 @@ fn summary_rows(owner: &Owner, snapshot: &RecentSnapshot) -> Vec<RecentChat> {
             by_id.insert(&worktree.local_id, worktree);
         }
     }
-    let attention = |open: Option<bool>, unread: bool| {
-        if open == Some(true) {
+    let attention = |open: Option<bool>, approval: Option<bool>, unread: bool| {
+        if open == Some(true) || approval == Some(true) {
             RecentAttention::AwaitingAnswer
         } else if unread {
             RecentAttention::Unread
@@ -103,6 +115,7 @@ fn summary_rows(owner: &Owner, snapshot: &RecentSnapshot) -> Vec<RecentChat> {
             continue;
         }
         rows.push(RecentChat {
+            kind: RecentKind::Worktree,
             chat: ChatRef {
                 project_id: worktree.workspace_local_id.clone(),
                 worktree_id: worktree.local_id.clone(),
@@ -120,7 +133,11 @@ fn summary_rows(owner: &Owner, snapshot: &RecentSnapshot) -> Vec<RecentChat> {
                 .as_deref()
                 .and_then(parse_millis)
                 .or_else(|| chat.created_at.as_deref().and_then(parse_millis)),
-            attention: attention(chat.open_question, chat.has_unread == Some(true)),
+            attention: attention(
+                chat.open_question,
+                chat.awaiting_approval,
+                chat.has_unread == Some(true),
+            ),
         });
     }
     let mut standalone = HashMap::new();
@@ -160,6 +177,7 @@ fn summary_rows(owner: &Owner, snapshot: &RecentSnapshot) -> Vec<RecentChat> {
             .filter(|e| !e.is_empty())
             .unwrap_or_else(|| chat.local_id.clone());
         rows.push(RecentChat {
+            kind: RecentKind::Cowork,
             chat: ChatRef {
                 project_id: chat.project_local_id.clone(),
                 worktree_id: entry,
@@ -170,6 +188,8 @@ fn summary_rows(owner: &Owner, snapshot: &RecentSnapshot) -> Vec<RecentChat> {
             activity_at_ms: activity,
             attention: attention(
                 summary.and_then(|s| s.open_question),
+                chat.awaiting_approval
+                    .or_else(|| summary.and_then(|s| s.awaiting_approval)),
                 chat.has_unread == Some(true)
                     || summary.is_some_and(|s| s.has_unread == Some(true)),
             ),
@@ -204,6 +224,7 @@ pub fn recent_chats(
     {
         for chat in &worktree.chats.chats {
             rows.insert_absent(RecentChat {
+                kind: RecentKind::Worktree,
                 chat: chat.clone(),
                 worktree_name: Some(worktree.name.clone()),
                 activity_at_ms: None,
@@ -214,25 +235,65 @@ pub fn recent_chats(
     rows.into_vec()
 }
 
-/// Indexes into the flattened groups, newest first, with a cap per computer.
-/// Unknown dates sort last. Stable sorting keeps computer and row order for ties.
-pub fn interleave_recents(computers: Vec<Vec<Option<i64>>>, limit: usize) -> Vec<usize> {
+/// The Orchestrator's recent chats in the search catalog: one row per Work
+/// Entry, its latest chat. `project` is the Orchestrator's project id. They
+/// belong to the computer, not to a context, so every context lists them.
+/// The catalog says nothing about questions or approvals.
+pub fn orchestrator_recents(catalog: &Catalog, project: &str) -> Vec<RecentChat> {
+    let mut entries: Vec<RecentChat> = Vec::new();
+    for chat in catalog.chats.iter().filter(|c| c.project_id == project) {
+        let at = catalog.updated_at_ms.get(&chat.key()).copied();
+        match entries
+            .iter_mut()
+            .find(|row| row.chat.worktree_id == chat.worktree_id)
+        {
+            Some(row) if at > row.activity_at_ms => {
+                row.chat = chat.clone();
+                row.activity_at_ms = at;
+            }
+            Some(_) => {}
+            None => entries.push(RecentChat {
+                chat: chat.clone(),
+                kind: RecentKind::Orchestrator,
+                worktree_name: None,
+                activity_at_ms: at,
+                attention: RecentAttention::None,
+            }),
+        }
+    }
+    entries
+}
+
+/// A recent row as ordering reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecentOrderKey {
+    pub activity_at_ms: Option<i64>,
+    /// [`RecentAttention::AwaitingAnswer`]: the row needs the person.
+    pub needs_you: bool,
+}
+
+/// Indexes into the flattened groups: rows that need the person first (the
+/// overview's attention rule pins decisions, not unread or running work),
+/// then newest first, with a cap per computer. Unknown dates sort last.
+/// Stable sorting keeps computer and row order for ties.
+pub fn interleave_recents(computers: Vec<Vec<RecentOrderKey>>, limit: usize) -> Vec<usize> {
+    let rank = |key: &RecentOrderKey| (Reverse(key.needs_you), Reverse(key.activity_at_ms));
     let mut offset = 0;
     let mut rows = Vec::new();
-    for activity in computers {
-        let len = activity.len();
-        let mut group: Vec<_> = activity.into_iter().enumerate().collect();
-        group.sort_by_key(|&(_, timestamp)| Reverse(timestamp));
+    for keys in computers {
+        let len = keys.len();
+        let mut group: Vec<_> = keys.into_iter().enumerate().collect();
+        group.sort_by_key(|(_, key)| rank(key));
         rows.extend(
             group
                 .into_iter()
                 .take(limit)
-                .map(|(index, timestamp)| (offset + index, timestamp)),
+                .map(|(index, key)| (offset + index, key)),
         );
         offset += len;
     }
-    rows.sort_by(|&(index_a, time_a), &(index_b, time_b)| {
-        time_b.cmp(&time_a).then_with(|| index_a.cmp(&index_b))
+    rows.sort_by(|(index_a, a), (index_b, b)| {
+        rank(a).cmp(&rank(b)).then_with(|| index_a.cmp(index_b))
     });
     rows.into_iter().map(|(index, _)| index).collect()
 }

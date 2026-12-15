@@ -1,4 +1,5 @@
 import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:mobile/core/design-system/app-bar/canopy_app_bar.dart';
 import 'package:mobile/core/design-system/app-bar/canopy_scaffold.dart';
@@ -9,12 +10,15 @@ import 'package:mobile/ui/core/chat/widgets/pending_question_indicator.dart';
 import 'package:mobile/ui/core/navigation/home_navigation_scope.dart';
 import 'package:mobile/ui/core/widgets/inline_notice.dart';
 import 'package:mobile/ui/core/status_colors.dart';
+import 'package:mobile/ui/core/orchestrator_name.dart';
+
 import '../../chats_screen.dart';
 import '../account_model.dart';
 import '../computer_switcher.dart';
 import '../connection_view.dart';
 import '../details_picker.dart';
 import 'model.dart';
+import 'primary_chat_row.dart';
 
 class ComputerOrchestratorScreen extends StatefulWidget {
   const ComputerOrchestratorScreen({
@@ -102,13 +106,21 @@ class _ComputerOrchestratorScreenState extends State<ComputerOrchestratorScreen>
 
   void _manage() => unawaited(showComputerConnections(context, widget.account));
 
-  Future<void> _open(OrchestratorEntry? entry) async {
+  Future<void> _open(OrchestratorEntry? entry) =>
+      _show((controller) => controller.open(entry));
+
+  Future<void> _openPrimary() =>
+      _show((controller) => controller.openPrimary());
+
+  Future<void> _show(
+    Future<bool> Function(ComputerOrchestrator controller) open,
+  ) async {
     final controller = _controller;
     if (controller == null || _opening) return;
     setState(() => _opening = true);
     var opened = false;
     try {
-      opened = await controller.open(entry);
+      opened = await open(controller);
       if (opened && mounted && identical(controller, _controller)) {
         _chatController = controller;
         _syncVisibility();
@@ -116,7 +128,9 @@ class _ComputerOrchestratorScreenState extends State<ComputerOrchestratorScreen>
           MaterialPageRoute(
             builder: (_) => DeviceChatScreen(
               model: controller.chats,
-              locationLabel: 'Orchestrator',
+              locationLabel: orchestratorDisplayName(
+                controller.chats.connection.orchestratorName,
+              ),
             ),
           ),
         );
@@ -151,6 +165,8 @@ class _ComputerOrchestratorScreenState extends State<ComputerOrchestratorScreen>
           final computerName =
               model?.connection.hostName ?? account.selectedName;
           final entries = controller?.entries ?? const <OrchestratorEntry>[];
+          final primary = controller?.primary;
+          final canOpen = online && !_opening && !model!.catalogLoading;
           final error = model?.error ?? model?.chats.error;
           final navigation = HomeNavigationScope.maybeOf(context);
           return CanopyScaffold(
@@ -159,7 +175,9 @@ class _ComputerOrchestratorScreenState extends State<ComputerOrchestratorScreen>
               leading: HomeMenuButton.maybeOf(context, designSystem: true),
               content: ComputerSwitcher(
                 account: account,
-                title: 'Orchestrator',
+                title: orchestratorDisplayName(
+                  model?.connection.orchestratorName,
+                ),
                 label: computerName ?? 'Choose a computer',
                 onManage: _manage,
               ),
@@ -201,13 +219,31 @@ class _ComputerOrchestratorScreenState extends State<ComputerOrchestratorScreen>
                                 ],
                               ),
                             ),
+                          if (primary != null) ...[
+                            OrchestratorPrimaryChatRow(
+                              name: orchestratorDisplayName(
+                                model?.connection.orchestratorName,
+                              ),
+                              waitingOnYou: controller
+                                  .pendingFor(primary.chatId)
+                                  .isNotEmpty,
+                              onTap: canOpen
+                                  ? () => unawaited(_openPrimary())
+                                  : null,
+                            ),
+                            if (entries.isNotEmpty)
+                              const OrchestratorTasksLabel(),
+                          ],
                           if (entries.isEmpty &&
+                              primary == null &&
                               (!online || model!.catalogLoading))
                             const Padding(
                               padding: EdgeInsets.all(24),
                               child: Center(child: LoadingSpinner(size: 22)),
                             )
-                          else if (entries.isEmpty && error == null)
+                          else if (entries.isEmpty &&
+                              primary == null &&
+                              error == null)
                             const Padding(
                               padding: EdgeInsets.all(24),
                               child: Center(child: Text('No chats yet')),
@@ -248,8 +284,7 @@ class _ComputerOrchestratorScreenState extends State<ComputerOrchestratorScreen>
                                     ),
                                 ],
                               ),
-                              onTap:
-                                  online && !_opening && !model!.catalogLoading
+                              onTap: canOpen
                                   ? () => unawaited(_open(entry))
                                   : null,
                             ),

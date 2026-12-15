@@ -5,6 +5,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.Person
 import android.Manifest
 import android.app.Service
 import android.content.Context
@@ -24,13 +25,28 @@ private const val NOTIFICATION_CHANNEL_ID = "voice_calls"
 private const val NOTIFICATION_ID = 0x7c41
 private const val ACTION_START = "com.unstoppabledomains.canopy.voice_call.START"
 private const val ACTION_HANG_UP = "com.unstoppabledomains.canopy.voice_call.HANG_UP"
-private const val EXTRA_TITLE = "title"
-private const val EXTRA_TEXT = "text"
+private const val ACTION_MUTE = "com.unstoppabledomains.canopy.voice_call.MUTE"
+private const val EXTRA_MUTED = "muted"
+
+/** On the activity intent the notification opens: show the call. */
+const val EXTRA_SHOW_VOICE_CALL = "com.unstoppabledomains.canopy.voice_call.SHOW"
+
+/**
+ * What the ongoing notification shows. Never the chat's title or the
+ * computer's name: only "Voice mode", the call's state and its timer.
+ */
+data class VoiceCallDisplay(
+    val title: String,
+    val state: String,
+    val muted: Boolean,
+    val startedAtMs: Long?,
+)
 
 /**
  * Keeps a voice call with a computer running while the app is in the
  * background or the screen is locked: a microphone foreground service with
- * an ongoing notification whose Hang up action ends the call in Dart.
+ * an ongoing call notification (CallStyle on Android 12+) that shows the
+ * call's state and timer, and whose Mute and End actions reach Dart.
  *
  * The call itself (WebRTC, the microphone and the speaker) stays in the
  * Flutter engine; this service only holds the process in the foreground.
@@ -41,10 +57,7 @@ class VoiceCallService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
-                val notification = buildNotification(
-                    intent.getStringExtra(EXTRA_TITLE).orEmpty(),
-                    intent.getStringExtra(EXTRA_TEXT).orEmpty(),
-                )
+                val notification = buildVoiceCallNotification(this, VoiceCallBridge.display)
                 // The bridge starts this service only while it may hold the
                 // microphone in the foreground. Should Android refuse anyway
                 // (the app left the foreground in between), the call goes
@@ -59,6 +72,7 @@ class VoiceCallService : Service() {
                     } else {
                         startForeground(NOTIFICATION_ID, notification)
                     }
+                    VoiceCallBridge.serviceRunning = true
                     true
                 } catch (error: RuntimeException) {
                     // SecurityException, or ForegroundServiceStartNotAllowedException.
@@ -79,6 +93,10 @@ class VoiceCallService : Service() {
                 VoiceCallBridge.requestHangUp()
                 stop()
             }
+            ACTION_MUTE -> {
+                // The notification updates once Dart reports the new state.
+                VoiceCallBridge.requestMute(intent.getBooleanExtra(EXTRA_MUTED, true))
+            }
             else -> stop()
         }
         // A call can't be resumed after the process dies, so don't restart.
@@ -93,7 +111,13 @@ class VoiceCallService : Service() {
         super.onTaskRemoved(rootIntent)
     }
 
+    override fun onDestroy() {
+        VoiceCallBridge.serviceRunning = false
+        super.onDestroy()
+    }
+
     private fun stop() {
+        VoiceCallBridge.serviceRunning = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } else {
@@ -103,75 +127,128 @@ class VoiceCallService : Service() {
         stopSelf()
     }
 
-    private fun newBuilder(): Notification.Builder =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, NOTIFICATION_CHANNEL_ID)
-        } else {
-            @Suppress("DEPRECATION")
-            Notification.Builder(this)
-        }
+}
 
-    private fun buildNotification(title: String, text: String): Notification {
-        val manager = getSystemService(NotificationManager::class.java)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            manager.createNotificationChannel(
-                NotificationChannel(
-                    NOTIFICATION_CHANNEL_ID,
-                    getString(R.string.voice_call_channel_name),
-                    NotificationManager.IMPORTANCE_LOW,
-                ).apply { setShowBadge(false) },
-            )
-        }
-        val immutable = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        val open = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
-            immutable,
-        )
-        val hangUp = PendingIntent.getService(
-            this,
-            1,
-            Intent(this, VoiceCallService::class.java).setAction(ACTION_HANG_UP),
-            immutable,
-        )
-        return newBuilder()
-            .setSmallIcon(R.drawable.ic_voice_call)
-            .setContentTitle(title)
-            .setContentText(text)
-            .setContentIntent(open)
-            .setOngoing(true)
-            .setCategory(Notification.CATEGORY_CALL)
-            // The lock screen shows the public version, without the
-            // computer's name.
-            .setVisibility(Notification.VISIBILITY_PRIVATE)
-            .setPublicVersion(
-                newBuilder()
-                    .setSmallIcon(R.drawable.ic_voice_call)
-                    .setContentTitle(title)
-                    .setCategory(Notification.CATEGORY_CALL)
-                    .build(),
-            )
-            .addAction(
-                Notification.Action.Builder(
-                    null,
-                    getString(R.string.voice_call_hang_up),
-                    hangUp,
-                ).build(),
-            )
-            .build()
+private fun newNotificationBuilder(context: Context): Notification.Builder =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        Notification.Builder(context, NOTIFICATION_CHANNEL_ID)
+    } else {
+        @Suppress("DEPRECATION")
+        Notification.Builder(context)
     }
+
+/** The call's timer from its first connect; none before it. */
+private fun Notification.Builder.timer(startedAtMs: Long?): Notification.Builder =
+    if (startedAtMs == null) {
+        setShowWhen(false).setUsesChronometer(false)
+    } else {
+        setWhen(startedAtMs).setShowWhen(true).setUsesChronometer(true)
+    }
+
+/**
+ * The ongoing call notification for [display]. Built by the service when it
+ * starts and rebuilt by the bridge on each state change; it alerts only
+ * once. Its actions are explicit, immutable intents.
+ */
+fun buildVoiceCallNotification(context: Context, display: VoiceCallDisplay): Notification {
+    val manager = context.getSystemService(NotificationManager::class.java)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        manager.createNotificationChannel(
+            NotificationChannel(
+                NOTIFICATION_CHANNEL_ID,
+                context.getString(R.string.voice_call_channel_name),
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply { setShowBadge(false) },
+        )
+    }
+    val immutable = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+    val open = PendingIntent.getActivity(
+        context,
+        0,
+        Intent(context, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            .putExtra(EXTRA_SHOW_VOICE_CALL, true),
+        immutable,
+    )
+    val hangUp = PendingIntent.getService(
+        context,
+        1,
+        Intent(context, VoiceCallService::class.java).setAction(ACTION_HANG_UP),
+        immutable,
+    )
+    val mute = PendingIntent.getService(
+        context,
+        2,
+        Intent(context, VoiceCallService::class.java)
+            .setAction(ACTION_MUTE)
+            .putExtra(EXTRA_MUTED, !display.muted),
+        immutable,
+    )
+    val muteAction = Notification.Action.Builder(
+        null,
+        context.getString(
+            if (display.muted) R.string.voice_call_unmute else R.string.voice_call_mute,
+        ),
+        mute,
+    ).build()
+    val builder = newNotificationBuilder(context)
+        .setSmallIcon(R.drawable.ic_voice_call)
+        .setContentTitle(display.title)
+        .setContentText(display.state)
+        .setContentIntent(open)
+        .setOngoing(true)
+        .setOnlyAlertOnce(true)
+        .setCategory(Notification.CATEGORY_CALL)
+        .timer(display.startedAtMs)
+        // The lock screen shows the public version: the same title, state
+        // and timer, nothing else.
+        .setVisibility(Notification.VISIBILITY_PRIVATE)
+        .setPublicVersion(
+            newNotificationBuilder(context)
+                .setSmallIcon(R.drawable.ic_voice_call)
+                .setContentTitle(display.title)
+                .setContentText(display.state)
+                .setCategory(Notification.CATEGORY_CALL)
+                .timer(display.startedAtMs)
+                .build(),
+        )
+        .addAction(muteAction)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        // The system draws and labels CallStyle's own hang-up button.
+        val caller = Person.Builder().setName(display.title).setImportant(true).build()
+        builder.setStyle(Notification.CallStyle.forOngoingCall(caller, hangUp))
+    } else {
+        builder.addAction(
+            Notification.Action.Builder(
+                null,
+                context.getString(R.string.voice_call_hang_up),
+                hangUp,
+            ).build(),
+        )
+    }
+    return builder.build()
 }
 
 /**
  * `com.unstoppabledomains.canopy/voice_call`: Dart calls `begin` when a call
- * connects, `end` when it ends and `playCue` for voice mode's short sounds;
- * native calls `hangUp` when the person ends it from the notification or
- * removes the app.
+ * connects, `update` when its state changes, `keepScreenOn`, `end` when it
+ * ends and `playCue` for voice mode's short sounds; native calls `hangUp`
+ * when the person ends it from the notification or removes the app, `mute`
+ * from the notification's Mute action, and `show` when the notification
+ * opens the app.
  */
 object VoiceCallBridge {
     private var channel: MethodChannel? = null
+
+    /** What the notification shows now; the service starts with it. */
+    var display = VoiceCallDisplay("", "", false, null)
+        private set
+
+    /** The service holds the foreground, so its notification may be updated. */
+    var serviceRunning = false
+
+    /** Sets or clears the activity window's keep-screen-on flag. */
+    var screenOn: ((Boolean) -> Unit)? = null
 
     // Main thread only: the channel's handler and the service's callbacks.
     // Starts sent to the service that it hasn't handled yet; a call that
@@ -229,10 +306,14 @@ object VoiceCallBridge {
                             result.success(false)
                             return@setMethodCallHandler
                         }
+                        display = VoiceCallDisplay(
+                            call.argument<String>("title").orEmpty(),
+                            call.argument<String>("text").orEmpty(),
+                            false,
+                            null,
+                        )
                         val intent = Intent(app, VoiceCallService::class.java)
                             .setAction(ACTION_START)
-                            .putExtra(EXTRA_TITLE, call.argument<String>("title"))
-                            .putExtra(EXTRA_TEXT, call.argument<String>("text"))
                         try {
                             stopWhenStarted = false
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -256,6 +337,24 @@ object VoiceCallBridge {
                         } else {
                             app.stopService(Intent(app, VoiceCallService::class.java))
                         }
+                        result.success(null)
+                    }
+                    "update" -> {
+                        display = display.copy(
+                            state = call.argument<String>("state").orEmpty(),
+                            muted = call.argument<Boolean>("muted") == true,
+                            startedAtMs = call.argument<Number>("startedAtMs")?.toLong(),
+                        )
+                        // Only while the service holds the notification: a
+                        // notify after it stopped would leave a stray one.
+                        if (serviceRunning) {
+                            app.getSystemService(NotificationManager::class.java)
+                                .notify(NOTIFICATION_ID, buildVoiceCallNotification(app, display))
+                        }
+                        result.success(null)
+                    }
+                    "keepScreenOn" -> {
+                        screenOn?.invoke(call.argument<Boolean>("on") == true)
                         result.success(null)
                     }
                     "playCue" -> {
@@ -311,5 +410,14 @@ object VoiceCallBridge {
 
     fun requestHangUp() {
         channel?.invokeMethod("hangUp", null)
+    }
+
+    fun requestMute(muted: Boolean) {
+        channel?.invokeMethod("mute", mapOf("muted" to muted))
+    }
+
+    /** The notification opened the app; Dart expands the call's view. */
+    fun requestShow() {
+        channel?.invokeMethod("show", null)
     }
 }

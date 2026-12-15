@@ -57,10 +57,7 @@ pub enum BridgeMessage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BridgeEvent {
     /// The code to compare with the desktop while pairing.
-    PairingCode {
-        computer_id: String,
-        code: String,
-    },
+    PairingCode { computer_id: String, code: String },
     /// A desktop event message (bridge JSON), in session order.
     Message {
         computer_id: String,
@@ -73,16 +70,12 @@ pub enum BridgeEvent {
         reason: String,
     },
     /// The account relay opened; peers as JSON, each with `paired`.
-    RelayOpened {
-        peers_json: String,
-    },
-    RelayClosed {
-        reason: String,
-    },
+    RelayOpened { peers_json: String },
+    /// The account relay ended. `cause` is a stable, payload-free code for
+    /// diagnostics (see `ports::Notice::Closed`).
+    RelayClosed { reason: String, cause: String },
     /// The relay's computers changed.
-    Peers {
-        peers_json: String,
-    },
+    Peers { peers_json: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

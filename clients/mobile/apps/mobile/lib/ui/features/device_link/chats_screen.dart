@@ -9,6 +9,11 @@ import 'pipelines/chat_activity.dart';
 import 'computer_connect/work_composer.dart';
 import 'computer_connect/voice_call/voice_mode_binding.dart';
 import 'dart:async';
+import 'package:mobile/data/models/chat_message.dart' show AskUserQuestionState;
+import 'package:mobile/ui/core/chat/view_models/composer_menu_controller.dart'
+    show ComposerCommandSource;
+import 'package:mobile/ui/core/chat/view_models/composer_plugins_controller.dart'
+    show ComposerPluginsSource;
 import 'package:flutter/material.dart';
 import 'package:mobile/core/design-system/app-bar/canopy_app_bar.dart';
 import 'package:mobile/core/design-system/app-bar/canopy_scaffold.dart';
@@ -68,8 +73,7 @@ class DeviceChatScreen extends StatefulWidget {
   final AttachmentPicker? attachmentPicker;
   final String? locationLabel;
   final WorktreeActivityContext? worktree;
-  final ({String chatKey, Widget preview, double bottomInset})?
-  cachedTranscript;
+  final ({String chatKey, Widget preview})? cachedTranscript;
   @override
   State<DeviceChatScreen> createState() => _DeviceChatScreenState();
 }
@@ -347,7 +351,7 @@ class _DeviceChatScreenState extends State<DeviceChatScreen>
           : null;
       _syncDraft();
       final questions = state == null
-          ? const []
+          ? const <AskUserQuestionState>[]
           : model.pendingQuestionsFor(state.ref.id);
       final openingTranscript = _openingTranscript;
       final cachedPreview = openingTranscript?.preview;
@@ -427,9 +431,9 @@ class _DeviceChatScreenState extends State<DeviceChatScreen>
           DeviceSettingsNotice(model: model),
       ];
       final hasTabs = model.tabs.isNotEmpty;
-      final transcriptBottomInset = hasTabs
-          ? CanopyOverlayAction.stackOffset
-          : 0.0;
+      // The overlay row holds the tabs button and the work bar. Its space is
+      // always reserved, so neither moves the transcript when it appears.
+      const transcriptBottomInset = CanopyOverlayAction.stackOffset;
       return CanopyScaffold(
         scaffoldKey: _scaffoldKey,
         onEndDrawerChanged: (open) {
@@ -475,209 +479,269 @@ class _DeviceChatScreenState extends State<DeviceChatScreen>
                 )
               : null,
         ),
-        body: Builder(
-          builder: (context) => Padding(
-            // Only the feed scrolls under the app bar; loading centers below it.
-            padding: CanopyScaffold.contentPaddingOf(
-              context,
-            ).copyWith(top: notices.isEmpty && !transcriptLoading ? 0 : null),
-            child: ChatBody(
-              transcript: LayoutBuilder(
-                builder: (context, constraints) => Column(
-                  children: [
-                    if (notices.isNotEmpty)
-                      ConstrainedBox(
-                        // Cap tall notices without reserving unused flex space.
-                        constraints: BoxConstraints(
-                          maxHeight: constraints.maxHeight / 2,
-                        ),
-                        child: SingleChildScrollView(
-                          child: Column(children: notices),
-                        ),
-                      ),
-                    Expanded(
-                      child: Stack(
-                        children: [
-                          if (transcriptLoading)
-                            Positioned.fill(
-                              child: openingTranscript == null
-                                  ? const ChatTranscriptLoading(
-                                      key: ValueKey(
-                                        'device-transcript-loading',
-                                      ),
-                                      label: 'Loading conversation…',
-                                    )
-                                  : Padding(
-                                      padding: EdgeInsets.only(
-                                        bottom: openingTranscript.bottomInset,
-                                      ),
-                                      child: openingTranscript.preview,
-                                    ),
-                            )
-                          else if (state != null)
-                            Positioned.fill(
-                              child: AttachmentThumbnailScope(
-                                thumbnails: model.attachmentThumbnails,
-                                child: DevicePipelineChatActivity(
-                                  repository: model.activity.pipelines,
-                                  ref: widget.worktree == null
-                                      ? null
-                                      : state.ref,
-                                  online: model.online && model.chats.ready,
-                                  builder: (footers) => DeviceTurnFeedbackFooters(
-                                    ref: state.ref,
-                                    header: state.header,
-                                    workspaceKind: model.activity.workspaceKind(
-                                      state.ref.projectId,
-                                    ),
-                                    footers: footers,
-                                    builder: (footers) => ComputerChatFeedView(
-                                      turnFooters: footers,
-                                      key: ValueKey(
-                                        'device-chat-transcript-${state.ref.key}',
-                                      ),
-                                      chatId: state.ref.id,
-                                      onForkResponse: state.readOnly
-                                          ? null
-                                          : model.forkResponse,
-                                      forkEnabled:
-                                          model.online &&
-                                          model.chats.ready &&
-                                          !state.closed,
-                                      topContentInset: notices.isEmpty
-                                          ? CanopyScaffold.contentPaddingOf(
-                                              context,
-                                            ).top
-                                          : 0,
-                                      bottomActionInset: transcriptBottomInset,
-                                      feed: model.feed,
-                                      landingPlaceholder: cachedPreview,
-                                      onInitialLanding: () =>
-                                          _openingTranscript = null,
-                                      onToggleTurn: model.toggleTurn,
-                                      onLoadOlder:
-                                          state.header?.hasOlder == true &&
-                                              model.online
-                                          ? () => unawaited(
-                                              model.chats.loadOlder(),
-                                            )
-                                          : null,
-                                      loadingOlder: model.chats.loadingOlder,
-                                      trailing: [
-                                        for (final question in questions)
-                                          PendingQuestionCard(
-                                            key: ValueKey(
-                                              'question-${question.requestId}',
-                                            ),
-                                            request: question,
-                                            onSubmit:
-                                                model.online && !model.deciding
-                                                ? (answers) => unawaited(
-                                                    model.answer(
-                                                      question.requestId,
-                                                      answers,
-                                                    ),
-                                                  )
-                                                : null,
-                                            onDismiss: () => unawaited(
-                                              model.dismissQuestion(
-                                                question.requestId,
-                                              ),
-                                            ),
-                                          ),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          if (hasTabs)
-                            Positioned(
-                              right: CanopyOverlayAction.gutter,
-                              bottom: 0,
-                              child: ChatTabsFab(
-                                hasUnread: state!.hasUnreadTabs,
-                                needsAnswer: state.openTabs.any(
-                                  (tab) => tab.needsInput,
-                                ),
-                                onPressed: _tabs,
-                              ),
-                            ),
-                        ],
-                      ),
-                    ),
-                  ],
+        // Voice mode wraps the whole body: its view covers the chat, and the
+        // composer gets its button and bar. Leaving the chat or the screen
+        // ends the call.
+        body: VoiceModeBinding(
+          connection: model.connection,
+          chat: state?.ref,
+          title: state?.title,
+          bot: state?.bot,
+          // A question or decision renders in the chat: the view minimizes
+          // so it isn't hidden.
+          attention: questions.isEmpty && state?.hasPendingDecision != true
+              ? null
+              : [
+                  for (final question in questions) question.requestId,
+                  if (state?.hasPendingDecision == true) 'decision',
+                ].join('\n'),
+          writable:
+              model.online && state != null && !state.closed && !state.readOnly,
+          autoStart: widget.startVoiceMode,
+          builder: (context, voiceMode) => Stack(
+            fit: StackFit.expand,
+            children: [
+              ExcludeSemantics(
+                // The view covers the chat.
+                excluding: voiceMode.view != null,
+                child: _body(
+                  context,
+                  voiceMode: voiceMode,
+                  notices: notices,
+                  questions: questions,
+                  transcriptLoading: transcriptLoading,
+                  openingTranscript: openingTranscript,
+                  cachedPreview: cachedPreview,
+                  hasTabs: hasTabs,
+                  transcriptBottomInset: transcriptBottomInset,
+                  sources: sources,
                 ),
               ),
-              composer: SingleChildScrollView(
-                reverse: true,
-                child: DeviceWorkComposer(
-                  model: model,
-                  builder: (workHeader) => VoiceModeBinding(
-                    connection: model.connection,
-                    chat: state?.ref,
-                    writable:
-                        model.online &&
-                        state != null &&
-                        !state.closed &&
-                        !state.readOnly,
-                    autoStart: widget.startVoiceMode,
-                    builder: (context, voiceModeButton, voiceModeRow) =>
-                        VoiceComposerBinding(
-                          draft: _composer,
-                          target: state?.ref.key,
-                          // Dictation stops while voice mode has the microphone.
-                          active:
-                              model.online &&
-                              state?.closed != true &&
-                              voiceModeRow == null,
-                          recognizer: widget.speechRecognizer,
-                          builder: (context, voice) => ChatInput(
-                            key: const ValueKey('device-chat-composer'),
-                            attachedHeader: workHeader,
-                            voiceModeButton: voiceModeButton,
-                            voiceModeRow: voiceModeRow,
-                            controller: _composer,
-                            sending: model.chats.sending,
-                            enabled: model.canSend,
-                            hintText: model.chats.pendingSend != null
-                                ? 'Check delivery before sending…'
-                                : null,
-                            voice: voice,
-                            voiceEnabled: model.online && state?.closed != true,
-                            onSend: () {
-                              if (state == null ||
-                                  model.state?.ref.key != state.ref.key) {
-                                return;
-                              }
-                              final dictated = voice.dictated;
-                              unawaited(voice.abandon());
-                              unawaited(_send(state.ref, dictated: dictated));
-                            },
-                            controls: deviceComposerControls(model, state?.ref),
-                            commands: sources?.commands,
-                            plugins: sources?.plugins,
-                            actionsEnabled: model.online,
-                            attachments: switch (_attachments) {
-                              final attachments? => chatInputAttachmentsFor(
-                                attachments,
-                              ),
-                              null => null,
-                            },
-                            attachmentsUnavailableReason: model.online
-                                ? null
-                                : kDeviceAttachmentsNeedReconnect,
-                          ),
-                        ),
-                  ),
-                ),
-              ),
-            ),
+              ?voiceMode.view,
+            ],
           ),
         ),
       );
     },
   );
+
+  Widget _body(
+    BuildContext context, {
+    required VoiceModeParts voiceMode,
+    required List<Widget> notices,
+    required List<AskUserQuestionState> questions,
+    required bool transcriptLoading,
+    required ({String chatKey, Widget preview})? openingTranscript,
+    required Widget? cachedPreview,
+    required bool hasTabs,
+    required double transcriptBottomInset,
+    required ({ComposerCommandSource commands, ComposerPluginsSource plugins})?
+    sources,
+  }) {
+    final model = widget.model;
+    final state = model.state;
+    return Builder(
+      builder: (context) => Padding(
+        // Only the feed scrolls under the app bar; loading centers below it.
+        padding: CanopyScaffold.contentPaddingOf(
+          context,
+        ).copyWith(top: notices.isEmpty && !transcriptLoading ? 0 : null),
+        child: ChatBody(
+          transcript: LayoutBuilder(
+            builder: (context, constraints) => Column(
+              children: [
+                if (notices.isNotEmpty)
+                  ConstrainedBox(
+                    // Cap tall notices without reserving unused flex space.
+                    constraints: BoxConstraints(
+                      maxHeight: constraints.maxHeight / 2,
+                    ),
+                    child: SingleChildScrollView(
+                      child: Column(children: notices),
+                    ),
+                  ),
+                Expanded(
+                  child: Stack(
+                    children: [
+                      if (transcriptLoading)
+                        Positioned.fill(
+                          child: openingTranscript == null
+                              ? const ChatTranscriptLoading(
+                                  key: ValueKey('device-transcript-loading'),
+                                  label: 'Loading conversation…',
+                                )
+                              // The preview reserves the overlay row.
+                              : openingTranscript.preview,
+                        )
+                      else if (state != null)
+                        Positioned.fill(
+                          child: AttachmentThumbnailScope(
+                            thumbnails: model.attachmentThumbnails,
+                            child: DevicePipelineChatActivity(
+                              repository: model.activity.pipelines,
+                              ref: widget.worktree == null ? null : state.ref,
+                              online: model.online && model.chats.ready,
+                              builder: (footers) => DeviceTurnFeedbackFooters(
+                                ref: state.ref,
+                                header: state.header,
+                                workspaceKind: model.activity.workspaceKind(
+                                  state.ref.projectId,
+                                ),
+                                footers: footers,
+                                builder: (footers) => ComputerChatFeedView(
+                                  turnFooters: footers,
+                                  key: ValueKey(
+                                    'device-chat-transcript-${state.ref.key}',
+                                  ),
+                                  chatId: state.ref.id,
+                                  onForkResponse: state.readOnly
+                                      ? null
+                                      : model.forkResponse,
+                                  forkEnabled:
+                                      model.online &&
+                                      model.chats.ready &&
+                                      !state.closed,
+                                  topContentInset: notices.isEmpty
+                                      ? CanopyScaffold.contentPaddingOf(
+                                          context,
+                                        ).top
+                                      : 0,
+                                  bottomActionInset: transcriptBottomInset,
+                                  feed: model.feed,
+                                  landingPlaceholder: cachedPreview,
+                                  onInitialLanding: () =>
+                                      _openingTranscript = null,
+                                  onToggleTurn: model.toggleTurn,
+                                  onLoadOlder:
+                                      state.header?.hasOlder == true &&
+                                          model.online
+                                      ? () => unawaited(model.chats.loadOlder())
+                                      : null,
+                                  loadingOlder: model.chats.loadingOlder,
+                                  trailing: [
+                                    for (final question in questions)
+                                      PendingQuestionCard(
+                                        key: ValueKey(
+                                          'question-${question.requestId}',
+                                        ),
+                                        request: question,
+                                        onSubmit:
+                                            model.online && !model.deciding
+                                            ? (answers) => unawaited(
+                                                model.answer(
+                                                  question.requestId,
+                                                  answers,
+                                                ),
+                                              )
+                                            : null,
+                                        onDismiss: () => unawaited(
+                                          model.dismissQuestion(
+                                            question.requestId,
+                                          ),
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      if (hasTabs)
+                        Positioned(
+                          key: const ValueKey('chat-tabs-overlay'),
+                          right: CanopyOverlayAction.gutter,
+                          bottom: 0,
+                          child: ChatTabsFab(
+                            hasUnread: state!.hasUnreadTabs,
+                            needsAnswer: state.openTabs.any(
+                              (tab) => tab.needsInput,
+                            ),
+                            onPressed: _tabs,
+                          ),
+                        ),
+                      // Work floats in the overlay row beside the tabs
+                      // button, so it never pushes the composer or the
+                      // transcript when it arrives. Keyed, so the
+                      // tabs button coming and going never remounts it.
+                      Positioned(
+                        key: const ValueKey('chat-work-overlay'),
+                        left: CanopyOverlayAction.gutter,
+                        right:
+                            CanopyOverlayAction.gutter +
+                            (hasTabs ? CanopyOverlayAction.stackOffset : 0),
+                        bottom: 0,
+                        child: DeviceWorkComposer(
+                          model: model,
+                          builder: (drawer) =>
+                              drawer ?? const SizedBox.shrink(),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          composer: SingleChildScrollView(
+            reverse: true,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                ?voiceMode.notice,
+                VoiceComposerBinding(
+                  draft: _composer,
+                  target: state?.ref.key,
+                  // Dictation stops while voice mode has the microphone.
+                  active:
+                      model.online &&
+                      state?.closed != true &&
+                      voiceMode.bar == null,
+                  recognizer: widget.speechRecognizer,
+                  builder: (context, voice) => ChatInput(
+                    key: const ValueKey('device-chat-composer'),
+                    voiceModeButton: voiceMode.button,
+                    voiceModeRow: voiceMode.bar,
+                    controller: _composer,
+                    sending: model.chats.sending,
+                    enabled: model.canSend,
+                    hintText: model.chats.pendingSend != null
+                        ? 'Check delivery before sending…'
+                        : null,
+                    voice: voice,
+                    voiceEnabled: model.online && state?.closed != true,
+                    onSend: () {
+                      if (state == null ||
+                          model.state?.ref.key != state.ref.key) {
+                        return;
+                      }
+                      final dictated = voice.dictated;
+                      unawaited(voice.abandon());
+                      unawaited(_send(state.ref, dictated: dictated));
+                    },
+                    controls: deviceComposerControls(model, state?.ref),
+                    commands: sources?.commands,
+                    plugins: sources?.plugins,
+                    actionsEnabled: model.online,
+                    attachments: switch (_attachments) {
+                      final attachments? => chatInputAttachmentsFor(
+                        attachments,
+                      ),
+                      null => null,
+                    },
+                    attachmentsUnavailableReason: model.online
+                        ? null
+                        : kDeviceAttachmentsNeedReconnect,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _notice(String text, {Widget? action}) => Padding(
     padding: const EdgeInsets.fromLTRB(20, 8, 20, 0),
     child: Column(

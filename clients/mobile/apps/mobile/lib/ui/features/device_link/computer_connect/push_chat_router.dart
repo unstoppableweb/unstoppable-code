@@ -113,6 +113,9 @@ final class ComputerPushChatRouter implements PushChatRouter {
         .firstOrNull) {
       final ref? => DeviceRecentChat(
         ref: ref,
+        kind: controller.overview.codeProjectIds.contains(ref.projectId)
+            ? DeviceRecentKind.worktree
+            : DeviceRecentKind.cowork,
         worktreeName: null,
         activityAt: null,
         attention: DeviceRecentAttention.none,

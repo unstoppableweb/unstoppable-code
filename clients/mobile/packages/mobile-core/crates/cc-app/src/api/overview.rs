@@ -205,12 +205,29 @@ pub struct NotificationSpaceView {
 pub enum RecentAttention {
     None,
     Unread,
+    /// A question to answer or a tool call to approve.
     AwaitingAnswer,
+}
+
+/// Where a recent chat lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecentKind {
+    Worktree,
+    Cowork,
+    Orchestrator,
+}
+
+/// A recent row as [`OverviewService::recent_order`] reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecentOrderKey {
+    pub activity_at_ms: Option<i64>,
+    pub needs_you: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecentChatView {
     pub chat: ChatRefView,
+    pub kind: RecentKind,
     pub worktree_name: Option<String>,
     pub activity_at_ms: Option<i64>,
     pub attention: RecentAttention,
@@ -241,6 +258,9 @@ pub struct OverviewView {
     /// The desktop channel whose reply could not be read, for logs.
     pub error_channel: Option<String>,
     pub has_inventory: bool,
+    /// Some of what this view shows (the roster or Recents) is the copy
+    /// the phone saved, not yet replaced by what the computer answers.
+    pub saved: bool,
     /// How many refreshes started: hosts that read beside the overview
     /// (clone jobs) re-read on each.
     pub refreshes: u64,
@@ -301,9 +321,23 @@ pub struct OverviewService {
 }
 
 impl OverviewService {
-    /// Orders the account's recent rows by activity with a cap per computer.
-    pub fn recent_order(computers: Vec<Vec<Option<i64>>>, limit: usize) -> Vec<usize> {
-        cc_domain::overview::interleave_recents(computers, limit)
+    /// Orders the account's recent rows, those that need the person first,
+    /// then by activity, with a cap per computer.
+    pub fn recent_order(computers: Vec<Vec<RecentOrderKey>>, limit: usize) -> Vec<usize> {
+        cc_domain::overview::interleave_recents(
+            computers
+                .into_iter()
+                .map(|keys| {
+                    keys.into_iter()
+                        .map(|key| cc_domain::overview::RecentOrderKey {
+                            activity_at_ms: key.activity_at_ms,
+                            needs_you: key.needs_you,
+                        })
+                        .collect()
+                })
+                .collect(),
+            limit,
+        )
     }
 
     pub(crate) fn new(inner: Arc<CoreInner>, handle: Handle) -> Self {

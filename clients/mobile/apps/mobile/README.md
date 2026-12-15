@@ -96,7 +96,9 @@ Reads use the scoped `file:read-content` channel through
 `lib/device_link/files/reader.dart`. That channel caps each file at 5 MiB,
 which V8 can send as up to 10 MiB of UTF-16, so `desktopMaxMessageBytes` is
 12 MiB; the 25 MiB byte channel is avoided because a reply over that limit
-ends the session. At most two reads run at once, so a page with many assets
+fails as `reply_too_large`. Such a reply fails only its own request: the
+session keeps serving, since ending it would read the same reply again after
+the reconnect. At most two reads run at once, so a page with many assets
 leaves room in the session's request budget.
 
 The rendered page loads from a private origin the viewer answers itself,

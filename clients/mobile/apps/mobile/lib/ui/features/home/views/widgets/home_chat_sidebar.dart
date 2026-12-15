@@ -4,7 +4,7 @@ import 'package:mobile/core/design-system/search-field/canopy_search_field.dart'
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/navigation/home_recent_chats.dart';
 import 'package:mobile/ui/core/widgets/chat_list_notice.dart';
-import 'home_recent_chat_row.dart';
+import 'package:mobile/ui/core/navigation/home_recent_chat_row.dart';
 import 'home_recent_chats_builder.dart';
 import 'workspace_context_switcher.dart';
 

@@ -20,12 +20,14 @@ class DeviceWorktreeArchiveRow extends StatefulWidget {
     required this.controller,
     required this.worktree,
     required this.onTap,
-    this.contextLabel,
+    this.chatTitle,
   });
   final ComputerConnectController controller;
   final DeviceWorktree worktree;
   final VoidCallback onTap;
-  final String? contextLabel;
+
+  /// The worktree's latest chat title, its row's title when it has no label.
+  final String? chatTitle;
 
   @override
   State<DeviceWorktreeArchiveRow> createState() =>
@@ -151,7 +153,7 @@ class _DeviceWorktreeArchiveRowState extends State<DeviceWorktreeArchiveRow> {
                 worktree,
               ),
               onTap: pending ? null : widget.onTap,
-              contextLabel: widget.contextLabel,
+              chatTitle: widget.chatTitle,
             ),
             if (pending)
               const Padding(

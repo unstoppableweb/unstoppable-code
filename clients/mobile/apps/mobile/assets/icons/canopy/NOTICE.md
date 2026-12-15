@@ -11,6 +11,8 @@ vendored file is in `packages/ui-shared/src/icons/vendor/README.md`.
 - Simple Icons, CC0 1.0 Universal (`LICENSE-simple-icons.txt`).
 - LobeHub Icons © LobeHub, MIT License (`LICENSE-lobehub-icons.txt`).
 - Octicons © GitHub, Inc., MIT License (`LICENSE-octicons.txt`).
+- Lucide 1.91.0 glyphs newer than the Lucide pin (Bot mode person icons),
+  same ISC License (`LICENSE-lucide.txt`).
 - The Git logo (`git.svg`) is by Jason Long and is licensed under the
   Creative Commons Attribution 3.0 Unported License
   (https://creativecommons.org/licenses/by/3.0/). Source:

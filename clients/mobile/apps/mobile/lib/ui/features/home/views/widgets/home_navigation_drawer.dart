@@ -1,4 +1,3 @@
-import 'home_recent_chat_row.dart';
 import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:flutter/material.dart';
@@ -7,7 +6,10 @@ import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/brand/brand.g.dart';
 import 'package:mobile/ui/features/home/home_tab.dart';
-import 'package:mobile/ui/core/navigation/home_recent_chats.dart';
+import 'package:mobile/ui/core/navigation/home_computers.dart';
+import 'package:mobile/ui/core/widgets/computer_status_dot.dart';
+import 'package:mobile/ui/core/orchestrator_name.dart';
+import 'package:mobile/ui/core/navigation/home_orchestrator_destination.dart';
 
 /// Chat-style side navigation panel for the authenticated mobile app.
 ///
@@ -23,24 +25,24 @@ import 'package:mobile/ui/core/navigation/home_recent_chats.dart';
 ///
 /// [HomeTab.chat] and [HomeTab.account] never get a row. Their entry points
 /// are pinned along the bottom edge above the list and stay put while the rows
-/// scroll underneath: the Chat button on the left (CAN-2930) and the Settings
-/// button, which opens Settings, on the right. The [settingsHomeTabs] get no
+/// scroll underneath: the Settings button, which opens Settings, on the right,
+/// and, only for a host without [computers], the Chat button on the left
+/// (CAN-2930); with computers, a computer row opens Home. The [settingsHomeTabs] get no
 /// row either; Settings lists them (CAN-3558).
 ///
-/// Below the destination rows, and in the same scrolling list, a Recents
-/// section lists [recentChats] (CAN-2931): chats from every connected
-/// computer interwoven by activity, one line each, with a dot for chats that
-/// are unread or waiting for an answer.
+/// The menu switches computers, agents and organizations (CAN-10067): after
+/// the context row, a Computers section lists [computers] with their
+/// connection, and a tap shows that computer on Home; the destination rows
+/// (the Orchestrator) follow under Agents. Recent chats live on Home.
 class HomeNavigationDrawer extends StatelessWidget {
   const HomeNavigationDrawer({
     required this.tabs,
     this.contextRow,
-    this.extraDestination,
     required this.selectedTab,
     required this.onSelected,
-    this.recentChats = const [],
-    this.recentChatsNotice,
-    this.onOpenChat,
+    this.computers,
+    this.onSelectComputer,
+    this.onConnectComputer,
     this.onNewChat,
     this.onOpenSettings,
     super.key,
@@ -52,22 +54,18 @@ class HomeNavigationDrawer extends StatelessWidget {
   /// rows (CAN-4429); null omits it.
   final Widget? contextRow;
 
-  /// An app-composed destination row after the tab rows, such as
-  /// [HomeNavigationDrawerRow] for Computer connect; null omits it.
-  final Widget? extraDestination;
-
-  /// The highlighted tab; null while [extraDestination] is showing instead.
+  /// The highlighted tab; null while a recent chat is showing instead.
   final HomeTab? selectedTab;
   final ValueChanged<HomeTab> onSelected;
 
-  /// Recent chat history, newest first.
-  final List<HomeRecentChat> recentChats;
+  /// Saved computers; null leaves the Computers section out.
+  final List<HomeComputer>? computers;
 
-  /// Inventory loading, failure, or context-specific empty feedback.
-  final Widget? recentChatsNotice;
+  /// Shows the tapped computer on Home.
+  final ValueChanged<String>? onSelectComputer;
 
-  /// Resumes the tapped chat.
-  final ValueChanged<HomeRecentChat>? onOpenChat;
+  /// Opens Home to connect a computer, offered while none is saved.
+  final VoidCallback? onConnectComputer;
 
   /// Opens a new chat from the pinned Chat button; null hides the button.
   final VoidCallback? onNewChat;
@@ -234,6 +232,36 @@ class HomeNavigationDrawer extends StatelessWidget {
           },
         ),
         ?contextRow,
+        if (computers case final computers?) ...[
+          _SectionHeader(
+            key: const ValueKey('home-computers-header'),
+            label: 'Computers',
+          ),
+          for (final computer in computers)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 4),
+              child: _ComputerRow(
+                key: ValueKey('home-computer-${computer.id}'),
+                computer: computer,
+                onTap: onSelectComputer == null
+                    ? null
+                    : () => onSelectComputer!(computer.id),
+              ),
+            ),
+          if (computers.isEmpty && onConnectComputer != null)
+            HomeNavigationDrawerRow(
+              key: const ValueKey('home-connect-computer'),
+              glyph: CanopyGlyph.plusMedium,
+              label: 'Connect a computer',
+              selected: false,
+              onTap: onConnectComputer!,
+            ),
+        ],
+        if (tabs.any((tab) => !_hasNoRow(tab)) && computers != null)
+          const _SectionHeader(
+            key: ValueKey('home-agents-header'),
+            label: 'Agents',
+          ),
         for (final tab in tabs)
           if (!_hasNoRow(tab))
             Padding(
@@ -241,50 +269,32 @@ class HomeNavigationDrawer extends StatelessWidget {
               child: HomeNavigationDrawerRow(
                 key: ValueKey('home-nav-${tab.name}'),
                 glyph: glyphFor(tab),
-                label: labelFor(tab),
+                label: labelFor(
+                  tab,
+                  orchestratorName: HomeOrchestratorDestination.maybeOf(
+                    context,
+                  )?.name,
+                ),
                 selected: tab == selectedTab,
                 onTap: () => onSelected(tab),
               ),
             ),
-        if (extraDestination case final extraDestination?)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 4),
-            child: extraDestination,
-          ),
-        if (recentChats.isNotEmpty || recentChatsNotice != null) ...[
-          Padding(
-            key: const ValueKey('home-recents-header'),
-            padding: const EdgeInsets.fromLTRB(16, 24, 16, 8),
-            child: Text(
-              'Recents',
-              style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                fontWeight: AppTypography.emphasisWeight,
-                fontVariations: AppTypography.emphasisVariations,
-              ),
-            ),
-          ),
-          ?recentChatsNotice,
-          for (final entry in recentChats)
-            HomeRecentChatRow(
-              key: ValueKey('home-recent-${entry.key}'),
-              entry: entry,
-              onTap: onOpenChat == null ? null : () => onOpenChat!(entry),
-            ),
-        ],
       ],
     );
   }
 
   /// The destination's name, shared with Settings' rows for the
-  /// [settingsHomeTabs].
-  static String labelFor(HomeTab tab) => switch (tab) {
-    HomeTab.activity => 'Timeline',
-    HomeTab.usage => 'Usage',
-    HomeTab.members => 'Members',
-    HomeTab.advisor => 'Orchestrator',
-    HomeTab.account => 'Settings',
-    HomeTab.chat => 'Chat',
-  };
+  /// [settingsHomeTabs]. The Orchestrator's is the selected computer's name
+  /// for it, when known (CAN-10102).
+  static String labelFor(HomeTab tab, {String? orchestratorName}) =>
+      switch (tab) {
+        HomeTab.activity => 'Timeline',
+        HomeTab.usage => 'Usage',
+        HomeTab.members => 'Members',
+        HomeTab.advisor => orchestratorDisplayName(orchestratorName),
+        HomeTab.account => 'Settings',
+        HomeTab.chat => 'Chat',
+      };
 
   /// The destination's glyph, shared with Settings' rows for the
   /// [settingsHomeTabs].
@@ -298,21 +308,19 @@ class HomeNavigationDrawer extends StatelessWidget {
   };
 }
 
-/// One destination row in the drawer: a design-system glyph, an emphasized
-/// label and, optionally, a secondary line such as the connected computer.
+/// One destination row in the drawer: a design-system glyph and an
+/// emphasized label.
 class HomeNavigationDrawerRow extends StatelessWidget {
   const HomeNavigationDrawerRow({
     required this.glyph,
     required this.label,
     required this.selected,
     required this.onTap,
-    this.subtitle,
     super.key,
   });
 
   final CanopyGlyph glyph;
   final String label;
-  final String? subtitle;
   final bool selected;
   final VoidCallback onTap;
 
@@ -337,16 +345,70 @@ class HomeNavigationDrawerRow extends StatelessWidget {
           fontVariations: AppTypography.emphasisVariations,
         ),
       ),
-      subtitle: subtitle == null
-          ? null
-          : Text(
-              subtitle!,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                color: colorScheme.onSurfaceVariant,
-              ),
-            ),
+      onTap: onTap,
+    );
+  }
+}
+
+/// A section label above a group of menu rows.
+class _SectionHeader extends StatelessWidget {
+  const _SectionHeader({super.key, required this.label});
+  final String label;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+    child: Text(
+      label,
+      style: Theme.of(context).textTheme.labelMedium?.copyWith(
+        color: AppColors.of(context).foregroundSecondary,
+        fontWeight: AppTypography.emphasisWeight,
+        fontVariations: AppTypography.emphasisVariations,
+      ),
+    ),
+  );
+}
+
+/// One saved computer: its status dot, name and what it is doing. The
+/// computer Home shows is highlighted.
+class _ComputerRow extends StatelessWidget {
+  const _ComputerRow({super.key, required this.computer, this.onTap});
+  final HomeComputer computer;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    return ListTile(
+      selected: computer.selected,
+      selectedTileColor: colorScheme.surfaceContainerHighest,
+      selectedColor: colorScheme.onSurface,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      // The dot keeps its own trailing gap; the slot is a glyph's width so
+      // names line up with the rows below.
+      leading: SizedBox(
+        width: 24,
+        child: Center(child: ComputerStatusDot(status: computer.status)),
+      ),
+      minLeadingWidth: 24,
+      title: Text(
+        computer.name,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: const TextStyle(
+          fontWeight: AppTypography.emphasisWeight,
+          fontVariations: AppTypography.emphasisVariations,
+        ),
+      ),
+      subtitle: Text(
+        computer.detail,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: theme.textTheme.bodySmall?.copyWith(
+          color: colorScheme.onSurfaceVariant,
+        ),
+      ),
       onTap: onTap,
     );
   }

@@ -192,9 +192,27 @@ pub enum RecentAttention {
     AwaitingAnswer,
 }
 
+/// Where a recent chat lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecentKind {
+    Worktree,
+    Cowork,
+    Orchestrator,
+}
+
+/// A recent row as [`OverviewService::recent_order`] reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecentOrderKey {
+    pub activity_at_ms: Option<i64>,
+    /// A question to answer or a tool call to approve.
+    pub needs_you: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecentChatView {
     pub chat: ChatRefView,
+    pub kind: RecentKind,
+    /// The worktree's name; null for Cowork and Orchestrator chats.
     pub worktree_name: Option<String>,
     pub activity_at_ms: Option<i64>,
     pub attention: RecentAttention,
@@ -224,6 +242,9 @@ pub struct OverviewView {
     /// The desktop channel whose reply could not be read, for logs.
     pub error_channel: Option<String>,
     pub has_inventory: bool,
+    /// Some of what this view shows (the roster or Recents) is the copy
+    /// the phone saved, not yet replaced by what the computer answers.
+    pub saved: bool,
     /// How many refreshes started: hosts that read beside the overview
     /// (clone jobs) re-read on each.
     pub refreshes: u64,
@@ -491,10 +512,21 @@ impl From<cc_core::RecentAttention> for RecentAttention {
     }
 }
 
+impl From<cc_core::RecentKind> for RecentKind {
+    fn from(v: cc_core::RecentKind) -> Self {
+        match v {
+            cc_core::RecentKind::Worktree => Self::Worktree,
+            cc_core::RecentKind::Cowork => Self::Cowork,
+            cc_core::RecentKind::Orchestrator => Self::Orchestrator,
+        }
+    }
+}
+
 impl From<cc_core::RecentChatView> for RecentChatView {
     fn from(v: cc_core::RecentChatView) -> Self {
         Self {
             chat: v.chat.into(),
+            kind: v.kind.into(),
             worktree_name: v.worktree_name,
             activity_at_ms: v.activity_at_ms,
             attention: v.attention.into(),
@@ -523,6 +555,7 @@ impl From<cc_core::OverviewView> for OverviewView {
             error_code: v.error_code,
             error_channel: v.error_channel,
             has_inventory: v.has_inventory,
+            saved: v.saved,
             refreshes: v.refreshes,
             projects: v.projects.into_iter().map(Into::into).collect(),
             worktrees: v.worktrees.into_iter().map(Into::into).collect(),
@@ -588,9 +621,21 @@ pub struct OverviewService {
 }
 
 impl OverviewService {
-    /// Indexes of recent rows, newest first, with a cap per computer.
+    /// Indexes of recent rows: those that need the person first, then
+    /// newest first, with a cap per computer.
     #[frb(sync)]
-    pub fn recent_order(computers: Vec<Vec<Option<i64>>>, limit: u32) -> Vec<u32> {
+    pub fn recent_order(computers: Vec<Vec<RecentOrderKey>>, limit: u32) -> Vec<u32> {
+        let computers = computers
+            .into_iter()
+            .map(|keys| {
+                keys.into_iter()
+                    .map(|key| cc_core::RecentOrderKey {
+                        activity_at_ms: key.activity_at_ms,
+                        needs_you: key.needs_you,
+                    })
+                    .collect()
+            })
+            .collect();
         cc_core::OverviewService::recent_order(computers, limit as usize)
             .into_iter()
             .map(|index| u32::try_from(index).expect("recent row index fits in u32"))

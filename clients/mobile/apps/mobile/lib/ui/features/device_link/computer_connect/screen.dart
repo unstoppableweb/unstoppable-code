@@ -19,26 +19,41 @@ import 'overview_model.dart';
 import 'project_open_queue.dart';
 import 'new_task_screen.dart';
 import 'search_screen.dart';
+import 'home_composer.dart';
+import 'home_openers.dart';
+import 'home_recent.dart';
+import 'home_delivery_notice.dart';
+import 'recent_chats.dart';
+import 'package:mobile/ui/core/navigation/home_recent_chats.dart';
+import 'package:mobile/ui/core/workspace_context_label.dart';
+import 'package:mobile/ui/core/chat/widgets/chat_body.dart';
+import 'package:mobile/ui/core/navigation/home_orchestrator_destination.dart';
+import 'package:mobile/ui/core/widgets/top_loading_bar.dart';
 import '../chats_screen.dart';
 import 'package:mobile/device_link/chats/models.dart';
 import 'package:mobile/data/models/workspace_context.dart';
 import 'package:provider/provider.dart';
 
-class ComputerConnectScreen extends StatefulWidget {
-  const ComputerConnectScreen({
+/// Home: the selected computer's Recent chats, then its projects and
+/// worktrees, with the composer pinned below them. Switching computers in
+/// the header swaps it in place.
+class ComputerHomeScreen extends StatefulWidget {
+  const ComputerHomeScreen({
     super.key,
     required this.controller,
     required this.account,
+    required this.recentChats,
   });
   final ComputerConnectController? controller;
   final ComputerAccountModel account;
+  final ComputerRecentChats recentChats;
   @override
-  State<ComputerConnectScreen> createState() => _ComputerConnectScreenState();
+  State<ComputerHomeScreen> createState() => _ComputerHomeScreenState();
 }
 
 enum _Opening { chat, newTask }
 
-class _ComputerConnectScreenState extends State<ComputerConnectScreen> {
+class _ComputerHomeScreenState extends State<ComputerHomeScreen> {
   _Opening? _opening;
   bool get _busy =>
       _opening != null || _openQueue.openingChat || _openQueue.readingWorktree;
@@ -56,7 +71,7 @@ class _ComputerConnectScreenState extends State<ComputerConnectScreen> {
   }
 
   @override
-  void didUpdateWidget(ComputerConnectScreen oldWidget) {
+  void didUpdateWidget(ComputerHomeScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
       oldWidget.controller?.removeListener(_checkQueuedOpen);
@@ -305,6 +320,47 @@ class _ComputerConnectScreenState extends State<ComputerConnectScreen> {
     }
   }
 
+  /// Home's Recent for the selected computer, or nothing without one.
+  Widget? _recent() {
+    final computerId = widget.account.sessions.selectedId;
+    if (computerId == null) return null;
+    final workspace = _workspace ?? const WorkspaceContext.personal();
+    final recents = widget.recentChats.readComputer(computerId, workspace);
+    return HomeRecentSection(
+      recents: recents,
+      contextLabel:
+          context.watch<WorkspaceContextLabel?>()?.value ??
+          WorkspaceContextLabel.fallback(_workspace),
+      onOpen: _openRecent,
+      onSeeAll: recents.connected
+          ? () => unawaited(_searchChats(autofocus: false))
+          : null,
+    );
+  }
+
+  void _openRecent(HomeRecentChat chat) {
+    if (_busy || !_canOpenFromHere) return;
+    unawaited(chat.open(context, recentPageHost(Navigator.of(context))));
+  }
+
+  /// Every chat on the selected computer with a search; See all opens it
+  /// without the keyboard.
+  Future<void> _searchChats({bool autofocus = true}) async {
+    final controller = widget.controller;
+    final computerId = widget.account.sessions.selectedId;
+    if (controller == null || computerId == null) return;
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => DeviceChatSearchScreen(
+          controller: controller,
+          recentChats: widget.recentChats,
+          computerId: computerId,
+          autofocus: autofocus,
+        ),
+      ),
+    );
+  }
+
   void _manageComputers(ComputerAccountModel account) => unawaited(
     Navigator.of(context).push<void>(
       MaterialPageRoute(
@@ -343,42 +399,6 @@ class _ComputerConnectScreenState extends State<ComputerConnectScreen> {
     );
   }
 
-  bool _openingVoiceCall = false;
-
-  static const voiceCallOpenFailedMessage =
-      "Couldn't open an Orchestrator chat for voice mode. Try again.";
-
-  /// A call placed from the computer screen talks to the Orchestrator: it
-  /// opens a new Orchestrator chat and starts voice mode in its composer.
-  Future<void> _openVoiceCall(ComputerAccountModel account) async {
-    final orchestrator = account.sessions.orchestrator;
-    if (orchestrator == null || _openingVoiceCall) return;
-    setState(() => _openingVoiceCall = true);
-    var opened = false;
-    orchestrator.setVisible(true);
-    try {
-      await orchestrator.refresh();
-      opened = await orchestrator.open(null);
-      if (!opened || !mounted) {
-        if (mounted) setState(() => _openError = voiceCallOpenFailedMessage);
-        return;
-      }
-      await Navigator.of(context).push<void>(
-        MaterialPageRoute(
-          builder: (_) => DeviceChatScreen(
-            model: orchestrator.chats,
-            locationLabel: 'Orchestrator',
-            startVoiceMode: true,
-          ),
-        ),
-      );
-    } finally {
-      orchestrator.setVisible(false);
-      await orchestrator.leaveChat(refreshCatalog: opened);
-      if (mounted) setState(() => _openingVoiceCall = false);
-    }
-  }
-
   bool _includes(DeviceWorktree worktree) =>
       mounted &&
       widget.controller!
@@ -406,6 +426,43 @@ class _ComputerConnectScreenState extends State<ComputerConnectScreen> {
     }
   }
 
+  /// Home's composer, which always sends to the Orchestrator: none when the
+  /// account can't use the Orchestrator or the computer has none. A send
+  /// left unconfirmed still shows its notice, so it stays checkable.
+  Widget _composer(
+    BuildContext context,
+    ComputerAccountModel account,
+    ComputerConnectController controller,
+  ) {
+    final computerId = account.sessions.selectedId;
+    if (computerId == null) return const SizedBox.shrink();
+    final workspace = _workspace ?? const WorkspaceContext.personal();
+    if (HomeOrchestratorDestination.maybeOf(context) != null &&
+        account.sessions.orchestrator != null) {
+      return ComputerHomeComposer(
+        key: ValueKey('$computerId:${_workspace?.organizationId}'),
+        account: account,
+        controller: controller,
+        computerId: computerId,
+        workspaceContext: workspace,
+      );
+    }
+    final launcher = account.sessions.homeLauncher;
+    return ListenableBuilder(
+      listenable: launcher,
+      builder: (context, _) => launcher.pendingRef == null
+          ? const SizedBox.shrink()
+          : Padding(
+              padding: const EdgeInsets.all(8),
+              child: HomeDeliveryNotice(
+                launcher: launcher,
+                controller: controller,
+                workspaceContext: workspace,
+              ),
+            ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: Listenable.merge([?widget.controller, widget.account]),
@@ -429,8 +486,6 @@ class _ComputerConnectScreenState extends State<ComputerConnectScreen> {
               _openQueue.openingChat ||
               _opening == _Opening.chat
           ? 'Opening chat…'
-          : online
-          ? 'Connected'
           : '';
       return CanopyScaffold(
         appBar: CanopyAppBar(
@@ -468,26 +523,9 @@ class _ComputerConnectScreenState extends State<ComputerConnectScreen> {
                         glyph: CanopyGlyph.magnifyingGlass,
                         tint: AppColors.of(context).foregroundSecondary,
                       ),
-                      onPressed: () => Navigator.of(context).push<void>(
-                        MaterialPageRoute(
-                          builder: (_) =>
-                              DeviceChatSearchScreen(controller: controller),
-                        ),
-                      ),
+                      onPressed: () => unawaited(_searchChats()),
                       child: const Text('Search chats'),
                     ),
-                    if (connection?.voiceCall == true)
-                      MenuItemButton(
-                        key: const ValueKey('computer-connect-voice-call'),
-                        leadingIcon: CanopyIcon(
-                          glyph: CanopyGlyph.voiceMode,
-                          tint: AppColors.of(context).foregroundSecondary,
-                        ),
-                        onPressed: _openingVoiceCall
-                            ? null
-                            : () => unawaited(_openVoiceCall(account)),
-                        child: const Text('Voice mode'),
-                      ),
                     MenuItemButton(
                       leadingIcon: const SizedBox(width: 24, height: 24),
                       onPressed: () {
@@ -501,18 +539,36 @@ class _ComputerConnectScreenState extends State<ComputerConnectScreen> {
                 )
               : null,
         ),
-        // Each body applies the scaffold insets inside its scroll view, so
-        // content scrolls under the translucent app bar.
+        // The scaffold's insets are only visible below it.
         body: Builder(
           builder: (context) => retainingComputer
-              ? DeviceProjectsOverview(
-                  controller: controller,
-                  opening: _busy,
-                  openError: _openError,
-                  onOpenWorktree: (worktree) =>
-                      unawaited(_openWorktree(worktree.key)),
-                  onCreateTask: (project) => unawaited(_newTask(project)),
-                  onOpenChat: _openChat,
+              ? Padding(
+                  padding: CanopyScaffold.contentPaddingOf(context),
+                  child: ChatBody(
+                    // Loading shows over the top edge, so nothing moves. It
+                    // marks the initial load, invalidated ownership and a
+                    // reconnect; the refreshes that follow the computer's
+                    // changes run under the list they update.
+                    transcript: TopLoadingBar(
+                      loading:
+                          controller.error == null &&
+                          ((controller.loading &&
+                                  !controller.overview.hasInventory) ||
+                              controller.scopePending ||
+                              (!online && !account.offline)),
+                      child: DeviceProjectsOverview(
+                        controller: controller,
+                        header: _recent(),
+                        opening: _busy,
+                        openError: _openError,
+                        onOpenWorktree: (worktree) =>
+                            unawaited(_openWorktree(worktree.key)),
+                        onCreateTask: (project) => unawaited(_newTask(project)),
+                        onOpenChat: _openChat,
+                      ),
+                    ),
+                    composer: _composer(context, account, controller),
+                  ),
                 )
               : ComputerConnectionView(account: account),
         ),

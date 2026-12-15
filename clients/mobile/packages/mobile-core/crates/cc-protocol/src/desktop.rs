@@ -727,14 +727,25 @@ pub fn catalog(
     projects: &Value,
     fallbacks: &Fallbacks,
 ) -> Result<Catalog, UnreadableReply> {
-    let chats = catalog_chats(entries, fallbacks).map_err(on_channel("chat-search:catalog"))?;
+    let (chats, updated_at_ms) =
+        catalog_chats(entries, fallbacks).map_err(on_channel("chat-search:catalog"))?;
     let workspaces = catalog_workspaces(projects).map_err(on_channel("chat-project:list"))?;
-    Ok(Catalog { chats, workspaces })
+    Ok(Catalog {
+        chats,
+        workspaces,
+        updated_at_ms,
+    })
 }
-fn catalog_chats(entries: &Value, fallbacks: &Fallbacks) -> Read<Vec<ChatRef>> {
+/// The live chats and, by chat key, each one's `updatedAt` when it is a
+/// number.
+fn catalog_chats(
+    entries: &Value,
+    fallbacks: &Fallbacks,
+) -> Read<(Vec<ChatRef>, HashMap<String, i64>)> {
     let entries = resolve(entries);
     let result = object(&entries)?;
     let mut chats = Vec::new();
+    let mut updated = HashMap::new();
     for entry in list(get(result, "entries"))? {
         let entry = object(entry)?;
         let kind = get(entry, "documentKind");
@@ -744,14 +755,18 @@ fn catalog_chats(entries: &Value, fallbacks: &Fallbacks) -> Read<Vec<ChatRef>> {
         {
             continue;
         }
-        chats.push(ChatRef {
+        let chat = ChatRef {
             project_id: link_string(entry, "projectId")?,
             worktree_id: link_string(entry, "worktreeId")?,
             id: link_string(entry, "chatId")?,
             title: nonempty(get(entry, "title")).unwrap_or_else(|| fallbacks.chat.clone()),
-        });
+        };
+        if let Some(at) = int(get(entry, "updatedAt")) {
+            updated.insert(chat.key(), at);
+        }
+        chats.push(chat);
     }
-    Ok(chats)
+    Ok((chats, updated))
 }
 fn catalog_workspaces(projects: &Value) -> Read<Vec<CatalogWorkspace>> {
     let projects = resolve(projects);
@@ -810,6 +825,7 @@ pub fn recent_snapshot(reply: &Value, fallbacks: &Fallbacks) -> Read<RecentSnaps
             archived: boolean(get(c, "archived")),
             last_message_at: string(get(c, "lastMessageAt")),
             has_unread: boolean(get(c, "hasUnread")),
+            awaiting_approval: boolean(get(c, "awaitingApproval")),
         })
         .collect();
     let chat_summaries = summaries(snapshot, fallbacks);
@@ -842,6 +858,7 @@ fn summaries(snapshot: &Map<String, Value>, fallbacks: &Fallbacks) -> Vec<ChatSu
                     .filter_map(map)
                     .any(|q| boolean(get(q, "answered")) != Some(true))
             }),
+            awaiting_approval: boolean(get(c, "awaitingApproval")),
             has_unread: boolean(get(c, "hasUnread")),
         })
         .collect()
@@ -935,15 +952,8 @@ pub fn orchestrator_catalog(
 /// first open one) from `chat:get-state`, as `(id, title)`.
 pub fn active_tab(reply: &Value, fallbacks: &Fallbacks) -> Read<Option<(String, String)>> {
     let reply = resolve(reply);
-    let snapshot = object(&reply)?;
-    let file = object(get(snapshot, "tabsFile"))?;
-    let tabs = list(get(file, "tabs"))?
-        .iter()
-        .map(object)
-        .collect::<Read<Vec<_>>>()?
-        .into_iter()
-        .filter(|t| get(t, "kind").as_str() != Some("file") && get(t, "archivedAt").is_null())
-        .collect::<Vec<_>>();
+    let file = tabs_file(&reply)?;
+    let tabs = open_chat_tabs(file)?;
     let active = get(file, "activeTabId");
     let Some(tab) = tabs
         .iter()
@@ -956,6 +966,47 @@ pub fn active_tab(reply: &Value, fallbacks: &Fallbacks) -> Read<Option<(String, 
         link_string(tab, "id")?,
         chat_title(tab, &fallbacks.chat),
     )))
+}
+
+/// `chat:get-state`: the open chat tab `id` as `(id, title)`, or `None` when
+/// the scope no longer holds it, including when it is archived.
+pub fn open_tab(reply: &Value, id: &str, fallbacks: &Fallbacks) -> Read<Option<(String, String)>> {
+    let reply = resolve(reply);
+    let tabs = open_chat_tabs(tabs_file(&reply)?)?;
+    let Some(tab) = tabs.iter().find(|t| get(t, "id").as_str() == Some(id)) else {
+        return Ok(None);
+    };
+    Ok(Some((
+        link_string(tab, "id")?,
+        chat_title(tab, &fallbacks.chat),
+    )))
+}
+
+fn tabs_file(reply: &Value) -> Read<&Map<String, Value>> {
+    object(get(object(reply)?, "tabsFile"))
+}
+
+/// The scope's chat tabs: no file tabs, none archived.
+fn open_chat_tabs(file: &Map<String, Value>) -> Read<Vec<&Map<String, Value>>> {
+    Ok(list(get(file, "tabs"))?
+        .iter()
+        .map(object)
+        .collect::<Read<Vec<_>>>()?
+        .into_iter()
+        .filter(|t| get(t, "kind").as_str() != Some("file") && get(t, "archivedAt").is_null())
+        .collect())
+}
+
+/// `bots:list` (CAN-7400): the Orchestrator's (`app_advisor`) Primary chat
+/// ID. The desktop lists it as null while the Bots experiment is off.
+pub fn orchestrator_primary_chat_id(reply: &Value) -> Read<Option<String>> {
+    let reply = resolve(reply);
+    let bots = list(get(object(&reply)?, "bots"))?;
+    Ok(bots
+        .iter()
+        .filter_map(map)
+        .find(|bot| get(bot, "botId").as_str() == Some("app_advisor"))
+        .and_then(|bot| nonempty(get(bot, "primaryChatId"))))
 }
 
 /// An `ipc.push` event for the main surface: its channel and arguments.

@@ -5,6 +5,10 @@ import 'package:computer_connect_core/computer_connect_core.dart'
 /// loudspeaker, a wired headset or a Bluetooth device.
 typedef VoiceAudioRoute = ({String id, String label});
 
+/// The audio levels of a call, each from 0 (silent) to 1: the person's
+/// microphone ([input]) and the computer's voice ([output]).
+typedef VoiceLevels = ({double input, double output});
+
 /// The microphone didn't open: access is off for the app, or another app
 /// holds it.
 final class VoiceMicrophoneUnavailable implements Exception {
@@ -45,6 +49,10 @@ abstract interface class VoicePeer {
 
   /// Fires when a headset or Bluetooth device connects or disconnects.
   Stream<void> get audioRoutesChanged;
+
+  /// One reading of the call's audio levels. A level the platform doesn't
+  /// report reads 0.
+  Future<VoiceLevels> readLevels();
 
   /// Returns playback to the earpiece default once the call is over.
   Future<void> releaseRoute();

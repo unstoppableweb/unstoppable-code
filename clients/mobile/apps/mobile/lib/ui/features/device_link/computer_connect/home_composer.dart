@@ -1,411 +1,214 @@
 import 'dart:async';
+
 import 'package:flutter/material.dart';
-import 'package:mobile/core/design-system/button/canopy_button.dart';
 import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
-import 'package:mobile/core/design-system/icon/canopy_icon.dart';
-import 'package:mobile/core/design-system/spinner/comet_spinner.dart';
-import 'package:mobile/data/models/effort_speed.dart';
 import 'package:mobile/data/models/workspace_context.dart';
-import 'package:mobile/device_link/worktrees/models.dart';
-import 'package:mobile/ui/core/chat/view_models/chat_attachment_controller.dart';
-import 'package:mobile/ui/core/chat/widgets/chat_attachment_input.dart';
-import 'package:mobile/ui/core/chat/widgets/chat_body.dart';
+import 'package:mobile/services/speech_recognizer.dart';
 import 'package:mobile/ui/core/chat/widgets/chat_input.dart';
-import 'package:mobile/ui/core/chat/widgets/composer_controls.dart';
-import 'package:mobile/ui/core/chat/widgets/composer_drawer.dart';
-import 'package:mobile/ui/core/chat/widgets/draft_option_sheet.dart';
-import 'package:mobile/ui/core/design_tokens.dart';
+import 'package:mobile/ui/core/chat/widgets/voice_composer_binding.dart';
+import 'package:mobile/ui/core/orchestrator_name.dart';
 import 'package:mobile/ui/core/widgets/inline_notice.dart';
-import 'package:mobile/ui/core/workspaces/workspace_kind_badge.dart';
+
+import 'account_model.dart';
 import 'controller.dart';
-import 'home_model.dart';
+import 'home_delivery_notice.dart';
+import 'home_launcher.dart';
+import 'home_openers.dart';
+import 'voice_call/voice_mode_controls.dart';
 
-/// Home's empty transcript: the prompt heading, centered in the room above
-/// the composer, followed by any notices.
-class ComputerHomeIntro extends StatelessWidget {
-  const ComputerHomeIntro({super.key, this.children = const []});
+enum _Busy { sending, startingVoice }
 
-  final List<Widget> children;
-
-  @override
-  Widget build(BuildContext context) => LayoutBuilder(
-    builder: (context, constraints) => SingleChildScrollView(
-      padding: const EdgeInsets.all(16),
-      child: ConstrainedBox(
-        constraints: BoxConstraints(
-          minHeight: (constraints.maxHeight - 32).clamp(0, double.infinity),
-        ),
-        child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 640),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              spacing: 8,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 8),
-                  child: Text(
-                    "Say what you'd like to get done",
-                    textAlign: TextAlign.center,
-                    style: Theme.of(context).textTheme.headlineLarge,
-                  ),
-                ),
-                ...children,
-              ],
-            ),
-          ),
-        ),
-      ),
-    ),
-  );
-}
-
-/// Home's composer pinned to the bottom like a chat's, with the project,
-/// worktree and base branch pickers in a drawer joined to its top, as on
-/// desktop Home.
+/// Home's composer, pinned to the bottom of the selected computer's Home.
+/// It always sends to the computer's Orchestrator: Send opens its Primary
+/// chat (a new chat when it has none) with the draft, and voice mode opens
+/// it already listening. Home shows it only where the Orchestrator is
+/// available.
 class ComputerHomeComposer extends StatefulWidget {
   const ComputerHomeComposer({
     super.key,
+    required this.account,
     required this.controller,
+    required this.computerId,
     required this.workspaceContext,
-    required this.draft,
-    required this.opening,
-    this.pendingDelivery = false,
-    this.onCheckDelivery,
-    this.notices = const [],
-    required this.attachments,
-    required this.onStart,
+    this.speechRecognizer,
   });
+  final ComputerAccountModel account;
   final ComputerConnectController controller;
+  final String computerId;
   final WorkspaceContext workspaceContext;
-  final TextEditingController draft;
-  final bool opening, pendingDelivery;
-  final VoidCallback? onCheckDelivery;
+  final SpeechRecognizer? speechRecognizer;
 
-  /// Host notices shown under the heading, before the composer's own.
-  final List<Widget> notices;
-
-  /// Files staged for this computer and context. Home owns them, keeping
-  /// them alongside the draft while the computer reconnects.
-  final ChatAttachmentController attachments;
-
-  /// Starts the chat with the staged files, which upload into it once it
-  /// exists.
-  final Future<void> Function(ComputerChatHomeModel, ChatAttachmentController)
-  onStart;
   @override
-  State<ComputerHomeComposer> createState() => ComputerHomeComposerState();
+  State<ComputerHomeComposer> createState() => _ComputerHomeComposerState();
 }
 
-class ComputerHomeComposerState extends State<ComputerHomeComposer> {
-  late final model = ComputerChatHomeModel(
-    widget.controller,
-    widget.workspaceContext,
-  );
+class _ComputerHomeComposerState extends State<ComputerHomeComposer> {
+  _Busy? _busy;
+  String? _error;
 
-  ChatAttachmentController get _attachments => widget.attachments;
+  ComputerHomeLauncher get _launcher => widget.account.sessions.homeLauncher;
 
-  @override
-  void initState() {
-    super.initState();
-    unawaited(model.load());
-    _attachments.addListener(_onAttachmentsChanged);
-    // Android may have killed the app while a picker was open.
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) unawaited(_attachments.recoverLostMedia());
+  /// The draft of this computer and navigation context. It isn't kept per
+  /// destination, so it survives the Orchestrator coming and going.
+  TextEditingController get _draft =>
+      _launcher.draftFor(widget.workspaceContext);
+
+  static const _orchestratorUnavailable =
+      "Orchestrator isn't available on this computer right now. Try again.";
+  static const _openFailed = "Couldn't open an Orchestrator chat. Try again.";
+
+  /// Ends Home's part once the Orchestrator chat has the message. [draft] is
+  /// the one the send started from: the selected computer may change
+  /// meanwhile.
+  void _handedOff(TextEditingController draft) {
+    draft.clear();
+    if (mounted) setState(() => _busy = null);
+  }
+
+  void _voiceOpened() {
+    if (mounted) setState(() => _busy = null);
+  }
+
+  Future<void> _send() async {
+    final draft = _draft;
+    final text = draft.text.trim();
+    if (text.isEmpty || _busy != null) return;
+    setState(() {
+      _busy = _Busy.sending;
+      _error = null;
     });
-  }
-
-  @override
-  void didUpdateWidget(ComputerHomeComposer oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (identical(oldWidget.attachments, widget.attachments)) return;
-    oldWidget.attachments.removeListener(_onAttachmentsChanged);
-    widget.attachments.addListener(_onAttachmentsChanged);
-  }
-
-  @override
-  void dispose() {
-    _attachments.removeListener(_onAttachmentsChanged);
-    model.dispose();
-    super.dispose();
-  }
-
-  /// Surfaces a pick that could not be staged once.
-  void _onAttachmentsChanged() {
-    final issue = _attachments.takeIssue();
-    if (issue == null || !mounted) return;
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(content: Text(chatAttachmentIssueMessage(issue))),
+    try {
+      final orchestrator = widget.account.sessions.orchestrator;
+      if (orchestrator == null) return _fail(_orchestratorUnavailable);
+      final opened = await openOrchestratorChat(
+        context,
+        orchestrator,
+        message: text,
+        onOpened: () => _handedOff(draft),
       );
+      if (!opened) _fail(_openFailed);
+    } catch (error) {
+      // Started unawaited from a tap: report it rather than lose it.
+      debugPrint('Home could not open an Orchestrator chat: $error');
+      _fail(_openFailed);
+    } finally {
+      if (mounted) setState(() => _busy = null);
+    }
   }
 
-  Future<void> _pick(
-    String title,
-    String prefix,
-    String? selected,
-    List<DraftOption> options,
-    Future<void> Function(String) select,
-  ) async {
-    final id = await showDraftOptionSheet(
-      context,
-      title: title,
-      keyPrefix: prefix,
-      selectedId: selected,
-      options: options,
-    );
-    if (mounted && id != null) await select(id);
+  Future<void> _startVoice() async {
+    if (_busy != null) return;
+    setState(() {
+      _busy = _Busy.startingVoice;
+      _error = null;
+    });
+    try {
+      final orchestrator = widget.account.sessions.orchestrator;
+      if (orchestrator == null) return _fail(_orchestratorUnavailable);
+      final opened = await openOrchestratorChat(
+        context,
+        orchestrator,
+        startVoiceMode: true,
+        onOpened: _voiceOpened,
+      );
+      if (!opened) {
+        _fail("Couldn't open an Orchestrator chat for voice mode. Try again.");
+      }
+    } catch (error) {
+      // Started unawaited from a tap: report it rather than lose it.
+      debugPrint('Home could not open an Orchestrator chat: $error');
+      _fail(_openFailed);
+    } finally {
+      if (mounted) setState(() => _busy = null);
+    }
   }
 
-  Widget _glyph(CanopyGlyph glyph) => CanopyIcon(
-    glyph: glyph,
-    size: 16,
-    tint: AppColors.of(context).foregroundMuted,
-  );
-
-  Widget _badge(DeviceProject project) => WorkspaceKindBadge(
-    type: project.type,
-    color: project.color,
-    temporary: project.temporary,
-  );
-
-  Widget _picker(
-    String key,
-    String title,
-    Widget icon,
-    String label,
-    VoidCallback? onPressed,
-  ) => ComposerContextPicker(
-    key: ValueKey(key),
-    icon: icon,
-    label: label,
-    semanticLabel: '$title, $label',
-    onPressed: onPressed,
-  );
-
-  List<Widget> _pickers(bool enabled) {
-    final project = model.project;
-    return [
-      _picker(
-        'home-project',
-        'Project',
-        project == null ? _glyph(CanopyGlyph.folder1) : _badge(project),
-        project?.name ?? 'Choose a project',
-        !enabled || model.projects.isEmpty
-            ? null
-            : () => unawaited(
-                _pick('Project', 'home-project', model.projectId, [
-                  for (final p in model.projects)
-                    (
-                      id: p.id,
-                      name: p.name,
-                      icon: _badge(p),
-                      subtitle: p.type == 'cowork' ? 'Cowork' : 'Code',
-                    ),
-                ], model.selectProject),
-              ),
-      ),
-      if (project != null && project.type != 'cowork') ...[
-        _picker(
-          'home-worktree',
-          'Worktree',
-          _glyph(CanopyGlyph.arrowSplitRight),
-          model.worktree?.name ?? 'New worktree',
-          !enabled
-              ? null
-              : () => unawaited(
-                  _pick(
-                    'Worktree',
-                    'home-worktree',
-                    model.worktreeId ?? ':new',
-                    [
-                      (
-                        id: ':new',
-                        name: 'New worktree',
-                        icon: _glyph(CanopyGlyph.plusMedium),
-                        subtitle: 'Create when you send',
-                      ),
-                      for (final w in model.worktrees)
-                        (
-                          id: w.id,
-                          name: w.name,
-                          icon: _glyph(CanopyGlyph.arrowSplitRight),
-                          subtitle: 'Start a new chat here',
-                        ),
-                    ],
-                    (id) => model.selectWorktree(id == ':new' ? null : id),
-                  ),
-                ),
-        ),
-        if (model.worktreeId == null && model.branchesSupported)
-          _picker(
-            'home-base-branch',
-            'Base branch',
-            _glyph(CanopyGlyph.branch),
-            model.baseBranch ?? 'Desktop default branch',
-            !enabled || model.branches.isEmpty
-                ? null
-                : () => unawaited(
-                    _pick(
-                      'Base branch',
-                      'home-base-branch',
-                      model.baseBranch,
-                      [
-                        for (final branch in model.branches)
-                          (
-                            id: branch,
-                            name: branch,
-                            icon: _glyph(CanopyGlyph.branch),
-                            subtitle: null,
-                          ),
-                      ],
-                      model.selectBranch,
-                    ),
-                  ),
-          ),
-      ],
-    ];
+  void _fail(String message) {
+    if (mounted) setState(() => _error = message);
   }
+
+  /// This computer's name for its Orchestrator (CAN-10102).
+  String get _orchestratorName => orchestratorDisplayName(
+    widget.controller.chats.connection.orchestratorName,
+  );
 
   List<Widget> _notices() {
-    final scope = widget.controller.scopeFor(widget.workspaceContext);
-    final online = widget.controller.chats.online;
+    final launcher = _launcher;
     return [
-      ...widget.notices,
-      if (widget.pendingDelivery) ...[
-        const InlineNotice(
-          glyph: CanopyGlyph.circleInfo,
-          state:
-              'Delivery is unconfirmed. Check the existing chat before starting another.',
-        ),
-        CanopyButton(
-          label: 'Check delivery',
-          variant: CanopyButtonVariant.inline,
-          onPressed: widget.opening || widget.controller.scopePending
-              ? null
-              : widget.onCheckDelivery,
-        ),
-      ],
-      if (widget.controller.error case final error? when online) ...[
+      if (_error case final error?)
         InlineNotice(glyph: CanopyGlyph.circleInfo, state: error),
-        CanopyButton(
-          label: 'Refresh projects',
-          variant: CanopyButtonVariant.inline,
-          onPressed: widget.controller.loading
-              ? null
-              : () => unawaited(widget.controller.refresh()),
-        ),
-      ],
-      if ((model.loading || widget.controller.scopePending) &&
-          widget.controller.error == null)
-        const Padding(
-          padding: EdgeInsets.all(16),
-          child: Center(child: LoadingSpinner()),
-        ),
-      if (scope.hasUnknownOwners)
-        const InlineNotice(
-          glyph: CanopyGlyph.circleInfo,
-          state:
-              'Some projects are hidden because their account context could not be verified.',
-        ),
-      if (online &&
-          !model.loading &&
-          !widget.controller.scopePending &&
-          model.projects.isEmpty)
-        const InlineNotice(
-          glyph: CanopyGlyph.folder1,
-          state:
-              'No projects in this context. Add a project on your computer or choose another account context.',
-        ),
-      if (model.error case final error? when online) ...[
+      if (launcher.error case final error?)
         InlineNotice(glyph: CanopyGlyph.circleInfo, state: error),
-        CanopyButton(
-          label: 'Try again',
-          variant: CanopyButtonVariant.inline,
-          onPressed: () => unawaited(model.refreshChoices()),
+      if (launcher.pendingRef != null)
+        HomeDeliveryNotice(
+          launcher: launcher,
+          controller: widget.controller,
+          workspaceContext: widget.workspaceContext,
         ),
-      ],
-      if (model.saveError case final error?)
-        InlineNotice(glyph: CanopyGlyph.circleInfo, state: error),
     ];
   }
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
-    listenable: model,
+    listenable: Listenable.merge([
+      widget.controller,
+      widget.controller.chats,
+      _launcher,
+    ]),
     builder: (context, _) {
-      final enabled =
-          widget.controller.chats.online &&
-          !widget.opening &&
-          !model.loading &&
-          !widget.controller.scopePending;
-      final effortLevels = model.effortLevels;
-      final selected = model.selectedModel;
-      final files = chatInputAttachmentsFor(_attachments);
-      return ChatBody(
-        transcript: ComputerHomeIntro(children: _notices()),
-        composer: ChatInput(
+      final controller = widget.controller;
+      final online = controller.chats.online;
+      final busy = _busy != null || _launcher.busy;
+      final notices = _notices();
+      final input = VoiceComposerBinding(
+        draft: _draft,
+        target: 'home:${widget.computerId}:${widget.workspaceContext}',
+        active: online && !busy,
+        recognizer: widget.speechRecognizer,
+        builder: (context, voice) => PillChatInput(
           key: const ValueKey('home-composer'),
-          controller: widget.draft,
-          sending: widget.opening,
-          enabled:
-              model.canStart &&
-              !widget.opening &&
-              !widget.pendingDelivery &&
-              model.error == null,
-          actionsEnabled: !widget.opening,
-          voiceEnabled: false,
-          onSend: () => unawaited(widget.onStart(model, _attachments)),
-          hintText: 'Message the agent…',
-          attachedHeader: ComposerDrawerSurface(
-            key: const ValueKey('home-context'),
-            child: ComposerContextRow(children: _pickers(enabled)),
-          ),
-          // The first message needs text: files alone keep Send held.
-          attachments: ChatInputAttachments(
-            listenable: files.listenable,
-            strip: files.strip,
-            hasAttachments: files.hasAttachments,
-            hasSendableAttachments: () => false,
-            canAdd: files.canAdd,
-            canSend: files.canSend,
-            onAttach: files.onAttach,
-          ),
-          controls: ComposerControlsData(
-            providerType: selected?.harness ?? selected?.provider,
-            modelLabel: selected?.label ?? 'Desktop default',
-            selectedModelId: model.modelId,
-            executionHarness: selected?.harness,
-            availableModels: model.models,
-            providerAvailability: model.providerAvailability,
-            effort: effortLevels.isEmpty
-                ? null
-                : EffortControl(
-                    level: model.effortLevel,
-                    levels: effortLevels,
-                    onSelect: model.selectEffort,
-                  ),
-            speed: CanopyEffortSpeed.regular,
-            supportsFastMode: false,
-            isRunning: false,
-            onSelectModel: enabled
-                ? (id, {executionHarness}) => unawaited(
-                    model.selectModel(id, executionHarness: executionHarness),
-                  )
-                : null,
-            onToggleFast: () {},
-            onStop: () {},
-            catalogStatus: model.loading
-                ? ModelCatalogStatus.loading
-                : model.error != null
-                ? ModelCatalogStatus.failed
-                : ModelCatalogStatus.loaded,
-            onRetryCatalog: () => unawaited(model.refreshChoices()),
-          ),
+          controller: _draft,
+          sending: busy,
+          enabled: online && !busy && !controller.scopePending,
+          voice: voice,
+          voiceEnabled: online && !busy,
+          voiceModeButton: controller.chats.connection.voiceCall
+              ? VoiceModeButton(
+                  onPressed: online && !busy
+                      ? () {
+                          unawaited(voice.abandon());
+                          unawaited(_startVoice());
+                        }
+                      : null,
+                )
+              : null,
+          onSend: () {
+            unawaited(voice.abandon());
+            unawaited(_send());
+          },
+          hintText: _busy == _Busy.startingVoice
+              ? 'Starting voice mode…'
+              : 'Ask $_orchestratorName…',
         ),
+      );
+      // One tree with or without notices, so dictation keeps its state.
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (notices.isNotEmpty)
+            Flexible(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(8, 8, 8, 0),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  spacing: 8,
+                  children: notices,
+                ),
+              ),
+            ),
+          input,
+        ],
       );
     },
   );

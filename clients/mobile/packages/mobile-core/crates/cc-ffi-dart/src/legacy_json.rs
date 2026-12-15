@@ -108,7 +108,7 @@ fn message_json(message: BridgeMessage) -> String {
             BridgeEvent::RelayOpened { peers_json } => {
                 format!(r#"{{"event":"relay","state":"opened","peers":{peers_json}}}"#)
             }
-            BridgeEvent::RelayClosed { reason } => {
+            BridgeEvent::RelayClosed { reason, .. } => {
                 json!({"event":"relay","state":"closed","reason":reason}).to_string()
             }
             BridgeEvent::Peers { peers_json } => {

@@ -200,6 +200,18 @@ pub trait StorePort: Send + Sync {
         kind: HomeRecord,
         record: &Value,
     ) -> Result<()>;
+    /// What the phone saved of a computer to show before it answers.
+    fn cached(&self, account: &str, computer: &str, kind: CachedRecord) -> Result<Option<Value>>;
+    /// Replaces it; JSON `null` deletes it.
+    fn put_cached(
+        &self,
+        account: &str,
+        computer: &str,
+        kind: CachedRecord,
+        record: &Value,
+    ) -> Result<()>;
+    /// Deletes what the phone saved of every account and computer.
+    fn clear_cached(&self) -> Result<()>;
 }
 
 /// A computer's two chat drafts records: its chats' (P5b) and its
@@ -219,13 +231,30 @@ pub enum HomeRecord {
     Choices,
 }
 
+/// What the phone saves of each computer per account (CAN-10068), to show
+/// before the computer answers. Signing out clears every one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CachedRecord {
+    /// The overview: projects, worktrees and Recents.
+    Overview,
+    /// The recent chats' transcript tails.
+    Transcripts,
+}
+
 // ---- Relay and sessions ----
 
 /// Relay lifecycle notices, delivered in order.
 pub enum Notice {
     Opened(Vec<Value>),
     Peers(Vec<Value>),
-    Closed(String),
+    /// The socket ended. `reason` is the words a person may read; `cause`
+    /// is a stable, payload-free code for diagnostics, such as
+    /// `read_failed_io_connection_reset`, `relay_close_1001`, `no_traffic`
+    /// or `closed_by_device`.
+    Closed {
+        reason: String,
+        cause: String,
+    },
 }
 pub type Notify = Arc<dyn Fn(Notice) + Send + Sync>;
 

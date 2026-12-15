@@ -1,5 +1,6 @@
 //! The tab list and decisions of one subscribed desktop scope
 //! (`DeviceChatScopeState`, `chats/scope_state.dart`).
+use super::bot::{BotIdentity, bot_identity};
 use super::{Thrown, cast_list, is_running, link_string, object, spread};
 use crate::dart::{Dv, DvMap};
 
@@ -10,6 +11,11 @@ pub struct ScopeState {
     pub runtime: DvMap,
     pub questions: Vec<DvMap>,
     pub approvals: Vec<DvMap>,
+    /// The scope's Bot as the computer's Remote Control host projects it on
+    /// `chat:get-state` for a phone (display only); `None` for a chat
+    /// outside a Bot, an invalid value, or a computer that predates it.
+    /// Only a snapshot sets it; changes keep the last one.
+    pub bot: Option<BotIdentity>,
 }
 
 fn objects(value: &Dv) -> Result<Vec<DvMap>, Thrown> {
@@ -41,6 +47,7 @@ impl ScopeState {
             }
         }
         self.runtime = runtime;
+        self.bot = bot_identity(snapshot.get("bot"));
         Ok(())
     }
 

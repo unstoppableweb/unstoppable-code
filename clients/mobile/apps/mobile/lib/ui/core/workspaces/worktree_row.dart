@@ -12,8 +12,11 @@ import 'package:mobile/ui/core/workspaces/workspace_navigation_row.dart';
 
 /// Desktop's classic two-line sidebar row (`WorktreeRow.tsx`, see
 /// docs/sidebar-worktree-status.md): one leading status glyph, the working
-/// spinner and one attention dot after the title, then the worktree id with
-/// the done label or PR badge, and diff counters.
+/// spinner and one attention dot after the title, then the branch with the
+/// done label or PR badge, and diff counters. On the phone the title says
+/// what the task is: the worktree's label, else its latest chat's title,
+/// else the branch; and the worktree id is left out (a deliberate mobile
+/// divergence recorded in the parity registry).
 class WorktreeRow extends StatelessWidget {
   const WorktreeRow({
     super.key,
@@ -21,10 +24,13 @@ class WorktreeRow extends StatelessWidget {
     this.onTap,
     this.needsAnswer = false,
     this.codeGraphBuilding = false,
-    this.contextLabel,
+    this.chatTitle,
   });
 
   final RemoteWorktree worktree;
+
+  /// The worktree's latest chat title, its title when it has no label.
+  final String? chatTitle;
   final bool needsAnswer;
 
   /// A code-graph build is in flight. Only hosts that observe build pushes
@@ -32,18 +38,15 @@ class WorktreeRow extends StatelessWidget {
   final bool codeGraphBuilding;
   final VoidCallback? onTap;
 
-  /// Starts the metadata line in place of the worktree id, for lists that
-  /// span projects and name the workspace instead.
-  final String? contextLabel;
-
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colors = StatusColors.of(context);
     final done = isWorktreeDone(worktree);
     final pr = _prBadge(worktree.prStatuses);
-    final label = worktree.label?.trim();
-    final title = label != null && label.isNotEmpty ? label : worktree.branch;
+    final title = worktreeRowTitle(worktree, chatTitle: chatTitle);
+    // A row titled by its branch doesn't repeat it.
+    final lead = title == worktree.branch ? null : worktree.branch;
     final metadataStyle = theme.textTheme.bodySmall?.copyWith(
       color: theme.colorScheme.onSurfaceVariant,
     );
@@ -104,14 +107,14 @@ class WorktreeRow extends StatelessWidget {
                       child: Text.rich(
                         TextSpan(
                           children: [
-                            TextSpan(text: contextLabel ?? worktree.localId),
+                            if (lead != null) TextSpan(text: lead),
                             ..._statusSpans(
                               worktree,
                               pr,
                               done: done,
                               style: metadataStyle,
                               colors: colors,
-                            ),
+                            ).skip(lead == null ? 1 : 0),
                           ],
                         ),
                         key: const ValueKey('worktree-metadata'),
@@ -125,7 +128,7 @@ class WorktreeRow extends StatelessWidget {
               if (hasDiff) ...[
                 const SizedBox(width: 8),
                 ConstrainedBox(
-                  // Leave room for the identifier even with large diffs.
+                  // Leave room for the branch even with large diffs.
                   constraints: BoxConstraints(
                     maxWidth: constraints.maxWidth * 0.6,
                   ),
@@ -141,6 +144,16 @@ class WorktreeRow extends StatelessWidget {
       ),
     );
   }
+}
+
+/// The row's title: the worktree's label, else [chatTitle], else the
+/// branch.
+String worktreeRowTitle(RemoteWorktree worktree, {String? chatTitle}) {
+  for (final candidate in [worktree.label, chatTitle]) {
+    final text = candidate?.trim();
+    if (text != null && text.isNotEmpty) return text;
+  }
+  return worktree.branch;
 }
 
 /// Desktop `isWorktreeDone`: the saved done status, or for rows without a

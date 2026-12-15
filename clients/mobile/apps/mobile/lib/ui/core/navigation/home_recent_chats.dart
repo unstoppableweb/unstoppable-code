@@ -1,13 +1,28 @@
 import 'package:flutter/widgets.dart';
 import 'package:mobile/data/models/workspace_context.dart';
 
-/// Most rows per computer the drawer shows before older history is cut off.
+/// Most rows per computer Recents keeps before older history is cut off;
+/// See all lists them, and search reaches older chats. The core's saved copy
+/// keeps enough Cowork chats for this many (`KEPT_COWORK_CHATS_PER_PROJECT`
+/// in `cc-app/src/saved.rs`); raise both together.
 const int recentChatsLimit = 30;
 
-/// Why a row carries the attention dot, if it does.
-enum RecentChatAttention { none, unread, awaitingAnswer }
+/// How many recent chats Home shows.
+const int homeRecentChatsShown = 5;
 
-/// One row of the drawer's Recents list.
+/// Why a row carries the attention dot, if it does.
+enum RecentChatAttention {
+  none,
+  unread,
+
+  /// It needs the person: a question to answer or a tool call to approve.
+  awaitingAnswer,
+}
+
+/// Where a recent chat lives, which its row's icon shows.
+enum RecentChatKind { worktree, cowork, orchestrator }
+
+/// One row of Recents.
 final class HomeRecentChat {
   const HomeRecentChat({
     required this.key,
@@ -17,9 +32,17 @@ final class HomeRecentChat {
     required this.activityAt,
     required this.open,
     required this.isCurrent,
+    this.kind,
+    this.subtitle,
     this.locationLabel,
     this.cachedTranscript,
   });
+
+  /// Null when the source does not say.
+  final RecentChatKind? kind;
+
+  /// Its project or agent, and its worktree's name for a worktree chat.
+  final String? subtitle;
 
   /// Stable identity across computers, safe for widget keys.
   final String key;
@@ -50,7 +73,7 @@ final class HomeRecentChat {
   open;
 }
 
-/// What the drawer shows for the selected workspace context.
+/// Recents for the selected workspace context.
 typedef HomeRecentChatsSnapshot = ({
   List<HomeRecentChat> chats,
 

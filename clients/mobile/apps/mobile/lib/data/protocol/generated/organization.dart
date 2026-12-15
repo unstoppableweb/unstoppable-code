@@ -105,7 +105,7 @@ enum OrganizationExternalAgentAccessWire {
       );
 }
 
-enum ThinkingLevel {
+enum StandardThinkingLevel {
   off('off'),
   low('low'),
   medium('medium'),
@@ -115,13 +115,13 @@ enum ThinkingLevel {
   ultra('ultra'),
   ;
 
-  const ThinkingLevel(this.wire);
+  const StandardThinkingLevel(this.wire);
 
   final String wire;
 
-  static ThinkingLevel fromWire(String wire) => values.firstWhere(
+  static StandardThinkingLevel fromWire(String wire) => values.firstWhere(
         (e) => e.wire == wire,
-        orElse: () => throw FormatException('Unknown ThinkingLevel: $wire'),
+        orElse: () => throw FormatException('Unknown StandardThinkingLevel: $wire'),
       );
 }
 
@@ -323,14 +323,19 @@ class ModelGatewayModel {
 
 /// Org configuration surfaced to the settings UI.
 class OrganizationConfigDetail {
-  const OrganizationConfigDetail({required this.allowExternalContainerSharing, this.allowPublicArtifactSharing, this.applicable, required this.blockedModelIds, required this.enforceMemberDataSharing, required this.enforceMemberModelGateway, required this.enforceMemberModelPolicy, required this.enforcedSync, this.externalAgentAccess, this.modelGatewayBaseUrl, this.modelGatewayDisplayName, required this.modelGatewayEnforced, this.modelGatewayKind, required this.modelGatewayModels, required this.modelGatewayPromptCachePassthrough, this.modelGatewayRevision, this.prohibitMemberActiveUseSignal, this.prohibitMemberErrorReports, this.prohibitMemberFeatureFlagIdentity, this.prohibitMemberProductAnalytics, this.prohibitMemberSessionReplay, required this.reviewedModelIds, required this.usageStatsMinRole});
+  const OrganizationConfigDetail({required this.allowExternalContainerSharing, this.allowExternalLiveSharing, this.allowPublicArtifactSharing, this.applicable, required this.blockedModelIds, this.botDefaultMode, this.botMaxMode, required this.enforceMemberDataSharing, required this.enforceMemberModelGateway, required this.enforceMemberModelPolicy, required this.enforcedSync, this.externalAgentAccess, this.modelGatewayBaseUrl, this.modelGatewayDisplayName, required this.modelGatewayEnforced, this.modelGatewayKind, required this.modelGatewayModels, required this.modelGatewayPromptCachePassthrough, this.modelGatewayRevision, this.prohibitMemberActiveUseSignal, this.prohibitMemberErrorReports, this.prohibitMemberFeatureFlagIdentity, this.prohibitMemberProductAnalytics, this.prohibitMemberSessionReplay, required this.reviewedModelIds, required this.usageStatsMinRole});
 
   final bool allowExternalContainerSharing;
+  /// Live share (CAN-10166): whether owners may invite people outside the organization to watch its entries. On by default; turning it off revokes outside viewers and pending invites. Optional for older servers; the service always populates it.
+  final bool? allowExternalLiveSharing;
   /// Whether members may turn on public links for shared artifacts this organization governs (CAN-8016). Off unless an owner or admin turns it on; turning it off pauses links without clearing them. Optional for older servers; the service always populates it.
   final bool? allowPublicArtifactSharing;
   /// Whether this organization-level control applies to the target.
   final bool? applicable;
   final List<String> blockedModelIds;
+  /// Bot modes (CAN-10152): "Default mode for Bots in the organization" and "Highest mode members can use", a `BotMode` id or `null` when not set. Absent from older servers. Plain strings so the mobile protocol codegen can represent them; read them through `orgBotModePolicyFromConfig`.
+  final String? botDefaultMode;
+  final String? botMaxMode;
   /// Master switch for data-sharing enforcement. Sibling of `enforcedSync` so the two can be updated independently; the scope columns keep their stored values while it is off, and re-enabling restores them.
   final bool enforceMemberDataSharing;
   final bool enforceMemberModelGateway;
@@ -358,9 +363,12 @@ class OrganizationConfigDetail {
 
   factory OrganizationConfigDetail.fromJson(Map<String, dynamic> json) => OrganizationConfigDetail(
         allowExternalContainerSharing: json['allowExternalContainerSharing'] as bool,
+        allowExternalLiveSharing: json['allowExternalLiveSharing'] as bool?,
         allowPublicArtifactSharing: json['allowPublicArtifactSharing'] as bool?,
         applicable: json['applicable'] as bool?,
         blockedModelIds: (json['blockedModelIds'] as List<dynamic>).cast<String>(),
+        botDefaultMode: json['botDefaultMode'] as String?,
+        botMaxMode: json['botMaxMode'] as String?,
         enforceMemberDataSharing: json['enforceMemberDataSharing'] as bool,
         enforceMemberModelGateway: json['enforceMemberModelGateway'] as bool,
         enforceMemberModelPolicy: json['enforceMemberModelPolicy'] as bool,

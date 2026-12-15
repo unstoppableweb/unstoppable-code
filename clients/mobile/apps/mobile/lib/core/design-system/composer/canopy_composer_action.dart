@@ -1,15 +1,11 @@
 import 'package:flutter/material.dart';
-import 'package:flutter_svg/flutter_svg.dart';
 import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 
-/// Circular primary or stop action with a 32px surface.
-///
-/// The touch target matches that surface rather than inflating to the 48px
-/// mobile grid, so the action sits on the composer row's own 4px spacing
-/// beside the mic, attach, and toolbar chips instead of carrying 8px of
-/// invisible padding per side.
+/// Circular primary or stop action: a filled [diameter] circle centered in a
+/// [touchTarget] square, which is also the space it takes in the composer
+/// row beside the mic, `+` and toolbar chips.
 class CanopyComposerAction extends StatelessWidget {
   const CanopyComposerAction({
     super.key,
@@ -18,16 +14,18 @@ class CanopyComposerAction extends StatelessWidget {
     this.busy = false,
   });
 
-  static const double diameter = 32;
+  /// The visible circle.
+  static const double diameter = 40;
 
-  // Matches the custom stop-generation SVG in desktop ChatInput.tsx.
-  static const _stopSvg = '''<svg xmlns="http://www.w3.org/2000/svg"
-    viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
-    stroke-linecap="round" stroke-linejoin="round">
-    <circle cx="12" cy="12" r="10" />
-    <rect x="9" y="9" width="6" height="6" rx="0.5"
-      fill="currentColor" stroke="none" />
-  </svg>''';
+  /// The touch target and laid-out size of every composer button.
+  static const double touchTarget = 48;
+
+  /// The size of a composer button's glyph.
+  static const double iconSize = 20;
+
+  /// The size of Stop's square: the compact UI glyph size, since [CanopyIcon]
+  /// renders UI glyphs only at 14 or 20.
+  static const double stopIconSize = 14;
 
   final VoidCallback? onPressed;
   final bool stopping;
@@ -60,7 +58,7 @@ class CanopyComposerAction extends StatelessWidget {
           fixedSize: const Size.square(diameter),
           minimumSize: const Size.square(diameter),
           padding: EdgeInsets.zero,
-          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          tapTargetSize: MaterialTapTargetSize.padded,
           visualDensity: VisualDensity.standard,
           backgroundColor: surfaceColor,
           disabledBackgroundColor: surfaceColor,
@@ -70,19 +68,18 @@ class CanopyComposerAction extends StatelessWidget {
         ),
         icon: busy
             ? const SizedBox.square(
-                dimension: 16,
+                dimension: iconSize,
                 child: CircularProgressIndicator(strokeWidth: 2),
               )
             : stopping
-            ? SvgPicture.string(
-                _stopSvg,
-                width: 16,
-                height: 16,
-                colorFilter: ColorFilter.mode(foregroundColor, BlendMode.srcIn),
+            ? CanopyIcon(
+                glyph: CanopyGlyph.stopFilled,
+                size: stopIconSize,
+                tint: foregroundColor,
               )
             : CanopyIcon(
                 glyph: CanopyGlyph.arrowUp,
-                size: 18,
+                size: iconSize,
                 tint: foregroundColor,
               ),
       ),

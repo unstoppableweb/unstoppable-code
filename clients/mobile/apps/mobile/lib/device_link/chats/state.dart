@@ -18,4 +18,8 @@ final class DeviceChatState {
   bool get awaitingInput => header?.awaitingInput ?? false;
   String? get runtimeError => header?.runtimeError;
   List<core.ChatTabView> get openTabs => header?.tabs ?? const [];
+
+  /// The Bot the chat belongs to, for display; null outside a Bot and from
+  /// a computer that predates sending it.
+  core.BotIdentityView? get bot => header?.bot;
 }

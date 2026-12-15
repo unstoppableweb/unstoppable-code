@@ -23,6 +23,7 @@ mod connection;
 mod drafts;
 mod sends;
 mod tabs;
+mod tails;
 mod turns;
 
 use crate::{
@@ -32,7 +33,7 @@ use crate::{
     error::{Error, Result},
     failures,
     interest::{Holder, INTEREST, SCOPES},
-    ports::DraftsRecord,
+    ports::{CachedRecord, DraftsRecord},
     push::{self, Delivery, Filter},
 };
 use cc_domain::{
@@ -365,6 +366,8 @@ enum Msg {
     },
     DraftsFlush(u64),
     DraftsWritten(bool),
+    /// The transcript tails' save timer fired.
+    TailsFlush(u64),
     Composer(composer::Event),
 }
 
@@ -517,6 +520,15 @@ pub(crate) struct Handle {
     inbox: mpsc::UnboundedSender<Msg>,
     view: View<Published>,
     peer: Peer,
+    /// The transcript tails as read when the read path started.
+    saved: Arc<crate::saved::Tails>,
+}
+
+/// A recent chat as the phone saved it, with its feed (CAN-10068).
+pub(crate) struct SavedFeed {
+    pub(crate) chat: ChatRef,
+    pub(crate) transcript_revision: i64,
+    pub(crate) feed: Arc<FeedSnapshot>,
 }
 
 impl Handle {
@@ -545,6 +557,13 @@ impl Handle {
         }));
         let mut actor = Actor::new(Arc::downgrade(inner), inbox.clone(), peer.clone());
         actor.writes = Some(writes);
+        let mut saved = crate::saved::Tails::default();
+        if surface == MAIN {
+            saved = crate::saved::Tails::decode(
+                crate::saved::read(inner, &scope, &computer, CachedRecord::Transcripts).as_ref(),
+            );
+            actor.tails = tails::Tails::new(Some(saved.clone()));
+        }
         let (publish, view) = watch::channel(Arc::new(actor.published()));
         let pushes = inbox.clone();
         actor.pushes = Some(inner.pushes.subscribe(
@@ -577,7 +596,20 @@ impl Handle {
             inbox,
             view: View::new(view, scope),
             peer,
+            saved: Arc::new(saved),
         }
+    }
+    /// Chat `key` as the phone saved it when this read path started,
+    /// projected now (only when asked) and apart from the actor's own feed,
+    /// which shows only the selection.
+    pub(crate) fn saved(&self, key: &str) -> Option<SavedFeed> {
+        let mut feeds = Actor::new(Weak::new(), self.inbox.clone(), self.peer.clone());
+        let state = self.saved.state(key, &mut feeds.uids)?;
+        Some(SavedFeed {
+            feed: feeds.project(&state),
+            transcript_revision: state.transcript_revision,
+            chat: state.chat,
+        })
     }
     pub(crate) fn view(&self) -> View<Published> {
         self.view.clone()
@@ -852,6 +884,8 @@ struct Actor {
     writes: Option<Writes>,
     // The composer (P5c).
     composer: composer::Composer,
+    /// The transcript tails the phone saves (CAN-10068).
+    tails: tails::Tails,
 }
 
 impl Actor {
@@ -902,6 +936,7 @@ impl Actor {
             drafts: drafts::Drafts::default(),
             writes: None,
             composer: composer::Composer::default(),
+            tails: tails::Tails::default(),
         }
     }
 
@@ -921,6 +956,7 @@ impl Actor {
         while let Some(msg) = rx.recv(|| Msg::Intent(Intent::Close, None)).await {
             let mut done = Vec::new();
             self.apply(msg, &mut done);
+            self.note_tail();
             self.observe_sends();
             self.observe_composer();
             self.observe_receipts();
@@ -1159,6 +1195,11 @@ impl Actor {
                     self.write_drafts(false);
                 }
             }
+            Msg::TailsFlush(token) => {
+                if self.tails.timer == Some(token) {
+                    self.store_tails();
+                }
+            }
             Msg::Composer(event) => self.composer_event(event, done),
             Msg::DraftsWritten(written) => {
                 // Kept in memory; retried with the next change.
@@ -1295,6 +1336,7 @@ impl Actor {
             }
 
             Intent::Close => {
+                self.store_tails();
                 self.disposed = true;
                 self.retire_reads();
                 self.recovery = None;
@@ -1366,6 +1408,9 @@ impl Actor {
             return;
         }
         let key = chat.key();
+        if self.selected.as_deref() != Some(key.as_str()) {
+            self.store_tails();
+        }
         match host {
             Some(given) => self.bump(given),
             None => {
@@ -1638,6 +1683,7 @@ impl Actor {
             }
             return;
         }
+        self.store_tails();
         self.bump(generation);
         let read = self.reads;
         self.synchronized = false;

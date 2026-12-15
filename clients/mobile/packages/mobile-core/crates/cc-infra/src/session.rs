@@ -252,6 +252,12 @@ impl Session {
             Wire::Inbound(Some(Inbound::Frame(frame))) => self.receive(frame).await,
         };
         if let Received::Ended(end) = &received {
+            // This phone gave up on a message it could not use; the channel
+            // still works, so the computer frees the session now instead of
+            // at its idle timeout.
+            if matches!(end.code, "malformed_message" | "unsupported_message") {
+                self.close_for(end.code).await;
+            }
             self.end = Some(end.clone());
         }
         received
@@ -285,7 +291,15 @@ impl Session {
         let value = match secure.assembler.push(&clear) {
             Ok(Some(value)) => value,
             Ok(None) => return Received::Nothing,
-            Err(_) => return unreadable(),
+            Err(_) => {
+                // One whole message this phone cannot read fails alone; only
+                // broken framing ends the session.
+                let skipped = secure.assembler.take_unreadable();
+                return match skipped {
+                    Some(skipped) => self.skipped(skipped).await,
+                    None => unreadable(),
+                };
+            }
         };
         // `deviceLinkObject`: the message must be a map. The forwarded event
         // keeps the bridge form; fields are read from the map.
@@ -351,6 +365,30 @@ impl Session {
         }
     }
 
+    /// A message the assembler skipped: a response fails its request, a
+    /// request is refused, and anything else is dropped. Ending the session
+    /// instead would read the same message again after the reconnect.
+    async fn skipped(&mut self, skipped: v8::Unreadable) -> Received {
+        match (skipped.kind.as_deref(), skipped.id) {
+            (Some("response"), Some(id)) => Received::Response {
+                id,
+                result: Err(if skipped.too_large {
+                    rpc::reply_too_large()
+                } else {
+                    rpc::unreadable_reply()
+                }),
+            },
+            (Some("request"), Some(id)) => {
+                let refusal = json!({"kind":"response","id":id,"ok":false,"error":{"message":"This request could not be read on mobile.","code":"remote_unreadable_request"}});
+                match self.send(&refusal).await {
+                    Err(SendError::End(end)) => Received::Ended(end),
+                    Ok(()) | Err(SendError::Encode) => Received::Nothing,
+                }
+            }
+            _ => Received::Nothing,
+        }
+    }
+
     /// One request awaited inline, used while connecting. Inbound events,
     /// host requests and keepalives are served while it waits.
     pub(crate) async fn call(
@@ -401,10 +439,14 @@ impl Session {
 
     /// Sends `close` when the secure channel is still usable, bounded.
     pub(crate) async fn close(&mut self) {
+        self.close_for("closed").await;
+    }
+
+    async fn close_for(&mut self, reason: &str) {
         if self.end.is_none() && self.secure.is_some() {
             let _ = timeout(
                 Duration::from_secs(2),
-                self.send(&json!({"kind":"close","reason":"closed"})),
+                self.send(&json!({"kind":"close","reason":reason})),
             )
             .await;
         }
@@ -596,9 +638,12 @@ pub(crate) async fn run(
                                 });
                                 let failed = checked.is_err();
                                 tx.send(checked);
-                                // Dart's `_end`: the session ends here and
-                                // sends nothing.
+                                // The session ends here. Unlike Dart's
+                                // `_end`, it tells the computer, which
+                                // would otherwise hold it to its idle
+                                // timeout.
                                 if failed {
+                                    session.close_for("host_info_failed").await;
                                     break 'session (host_info_failed(), false);
                                 }
                             }
@@ -622,6 +667,7 @@ pub(crate) async fn run(
                         }
                     }
                     if host_info {
+                        session.close_for("host_info_failed").await;
                         break 'session (host_info_failed(), false);
                     }
                 }

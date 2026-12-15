@@ -18,8 +18,14 @@ abstract interface class ComputerOverviewModel implements Listenable {
   bool get scopePending;
   String? get error;
 
-  /// A roster was read since the last invalidation.
+  /// A roster was read since the last invalidation, or one the phone saved
+  /// is shown until it is.
   bool get hasInventory;
+
+  /// Part of what this shows (the roster or Recents) is the copy the phone
+  /// saved at the last launch, not yet replaced by what the computer
+  /// answers.
+  bool get showingSaved;
 
   /// Every listed project and non-archived worktree, in sidebar order.
   List<DeviceProject> get projects;

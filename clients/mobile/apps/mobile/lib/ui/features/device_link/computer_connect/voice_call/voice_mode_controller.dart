@@ -4,11 +4,15 @@ import 'dart:math';
 
 import 'package:computer_connect_core/computer_connect_core.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:mobile/services/voice_call_platform.dart';
+import 'package:mobile/services/voice_level_meter.dart';
 import 'package:mobile/services/voice_peer.dart';
 
 import 'voice_cues.dart';
 import 'voice_mode_state.dart';
+import 'voice_mode_thinking.dart';
+import 'voice_mode_turn_line.dart';
 
 /// A random call ID: 16 bytes, URL-safe base64.
 String newVoiceCallId([Random? random]) {
@@ -23,8 +27,9 @@ String newVoiceCallId([Random? random]) {
 ///
 /// The computer's [VoiceService] carries signaling and events; a
 /// [VoicePeer] from [VoiceCallPlatform] carries the audio, and the platform
-/// keeps the call alive in the background and plays the cues. Ending voice mode, muting or
-/// stopping a reply never cancels work the voice agent handed off.
+/// keeps the call alive in the background, shows it on the lock screen and
+/// plays the cues. Ending voice mode, muting or stopping a reply never
+/// cancels work the voice agent handed off.
 final class VoiceModeController extends ChangeNotifier {
   VoiceModeController({
     required this._service,
@@ -33,25 +38,60 @@ final class VoiceModeController extends ChangeNotifier {
     required this.computerName,
     String Function()? newId,
     Uint8List Function(VoiceCue)? cueSound,
+    int Function()? now,
+    Timer Function(Duration, void Function())? timer,
+    Future<void> Function()? connectedHaptic,
   }) : _newId = newId ?? newVoiceCallId,
-       _cueSound = cueSound ?? voiceCueWav {
-    // Only the call that holds the platform ends from the notification or
-    // lock screen; another chat's idle controller ignores it.
-    _hangUps = _platform.hangUpRequests.listen((owner) {
-      if (identical(owner, _hold)) unawaited(end());
-    });
+       _cueSound = cueSound ?? voiceCueWav,
+       _now = now ?? _epochMs,
+       _connectedHaptic = connectedHaptic ?? HapticFeedback.lightImpact {
+    _thinkingPolicy = VoiceModeThinking(
+      thinking: _followThinking,
+      timer: timer ?? Timer.new,
+    );
+    // Only the call that holds the platform answers the notification or
+    // lock screen; another chat's idle controller ignores it, and so does
+    // this one once its call ended.
+    _platformRequests
+      ..add(
+        _platform.hangUpRequests.listen((owner) {
+          if (identical(owner, _hold)) unawaited(end());
+        }),
+      )
+      ..add(
+        _platform.muteRequests.listen((request) {
+          if (identical(request.owner, _hold)) {
+            unawaited(setMuted(request.muted));
+          }
+        }),
+      )
+      ..add(
+        _platform.showRequests.listen((owner) {
+          if (identical(owner, _hold) && !_shows.isClosed) _shows.add(null);
+        }),
+      );
   }
+
+  static int _epochMs() => DateTime.now().millisecondsSinceEpoch;
 
   final VoiceService _service;
   final VoiceCallPlatform _platform;
   final VoiceChatTarget _target;
   final String Function() _newId;
   final Uint8List Function(VoiceCue) _cueSound;
+  final int Function() _now;
+  final Future<void> Function() _connectedHaptic;
+  late final VoiceModeThinking _thinkingPolicy;
 
-  /// The computer's name, for the ongoing notification.
-  final String computerName;
+  /// The computer's name, for the turn line while connecting; null when
+  /// unknown. It never goes on the lock screen.
+  final String? computerName;
 
-  late final StreamSubscription<Object> _hangUps;
+  final _platformRequests = <StreamSubscription<Object?>>[];
+  final _shows = StreamController<void>.broadcast();
+
+  /// The person opened the app from this call's notification.
+  Stream<void> get showRequests => _shows.stream;
 
   VoiceModeState _state = const VoiceModeState();
   VoiceModeState get state => _state;
@@ -65,6 +105,20 @@ final class VoiceModeController extends ChangeNotifier {
   /// This call's hold on [VoiceCallPlatform], fresh for each call, so an
   /// earlier call's late teardown never releases a newer call's hold.
   Object? _hold;
+
+  /// The lock screen payload last sent for [_hold], so an unchanged one
+  /// isn't sent again.
+  ({String label, bool muted, int? startedAt})? _shownOnPlatform;
+  bool _screenKeptOn = false;
+
+  /// The call's audio levels, polled while it is live and the app is in the
+  /// foreground.
+  VoiceLevelMeter? _meter;
+  bool _foreground = true;
+
+  /// The proposal a tap answered, or is answering. Cleared when the computer
+  /// refuses the answer, and when the call ends.
+  String? _answering;
   StreamSubscription<VoiceEventView>? _events;
   final _subscriptions = <StreamSubscription<Object?>>[];
   final _pendingCandidates = <IceCandidateView>[];
@@ -76,6 +130,13 @@ final class VoiceModeController extends ChangeNotifier {
   bool _cuePlayed = false;
   bool _connectedCue = false;
   bool _disposed = false;
+
+  /// The next thinking pulse while the voice agent works on a reply.
+  Timer? _thinkingPulse;
+
+  /// The thinking pulse's sound, rendered once: it repeats every
+  /// [thinkingPulsePeriod] for as long as a reply takes.
+  late final Uint8List _thinkingSound = _cueSound(VoiceCue.thinking);
 
   /// Resolves the speech model wait once the download is `installed` or
   /// `failed`.
@@ -94,17 +155,64 @@ final class VoiceModeController extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
-  /// The issue voice mode last stopped for, once; null after.
-  VoiceModeIssue? takeIssue() {
-    final issue = _state.issue;
-    if (issue == null) return null;
-    _state = VoiceModeState(
-      phase: _state.phase,
-      liveText: _state.liveText,
-      speechModels: _state.speechModels,
-      proposal: _state.proposal,
+  /// Clears why voice mode last stopped; nothing while a call runs.
+  void dismissIssue() {
+    if (_state.active || _state.issue == null) return;
+    _set(_state.copyWith(issue: () => null));
+  }
+
+  /// The microphone's level, from 0 to 1; 0 while not polled.
+  double get inputLevel => _meter?.inputLevel ?? 0;
+
+  /// The computer's voice level, from 0 to 1; 0 while not polled.
+  double get outputLevel => _meter?.outputLevel ?? 0;
+
+  /// A tap's answer to the current proposal is on its way.
+  bool get answeringProposal =>
+      _answering != null && _answering == _state.proposal?.id;
+
+  /// Whether the app is in the foreground. Levels are only polled there.
+  void setForeground(bool foreground) {
+    if (_foreground == foreground) return;
+    _foreground = foreground;
+    _syncMeter();
+  }
+
+  void _syncMeter() {
+    final meter = _meter;
+    if (meter == null) return;
+    if (_state.live && _foreground) {
+      meter.start();
+    } else {
+      meter.stop();
+    }
+  }
+
+  /// Shows the call's state on the lock screen when it changed, and keeps
+  /// the screen on once it is live.
+  void _syncPlatform() {
+    final hold = _hold;
+    if (hold == null) return;
+    final shown = (
+      label: voiceModeStateLabel(_state),
+      muted: _state.phase == VoiceModePhase.muted,
+      startedAt: _state.startedAt,
     );
-    return issue;
+    if (shown != _shownOnPlatform) {
+      _shownOnPlatform = shown;
+      unawaited(
+        _platform.update(
+          owner: hold,
+          stateLabel: shown.label,
+          muted: shown.muted,
+          startedAtMs: shown.startedAt,
+        ),
+      );
+    }
+    if (_state.live && !_screenKeptOn) {
+      _screenKeptOn = true;
+      unawaited(_platform.keepScreenOn(true));
+    }
   }
 
   /// Starts voice mode: checks the computer can take it, waits while it
@@ -182,6 +290,7 @@ final class VoiceModeController extends ChangeNotifier {
     _cue(VoiceCue.connecting);
     final peer = _platform.createPeer();
     _peer = peer;
+    _meter = VoiceLevelMeter(read: peer.readLevels);
     _subscriptions
       ..add(peer.localCandidates.listen(_onLocalCandidate))
       ..add(
@@ -205,13 +314,16 @@ final class VoiceModeController extends ChangeNotifier {
       // Only once the microphone is open: Android refuses a microphone
       // foreground service before the permission is granted.
       final hold = _hold = Object();
-      unawaited(
-        _platform.begin(
-          owner: hold,
-          title: 'Voice mode',
-          text: 'On $computerName',
-        ),
+      // Neither the chat nor the computer is named on the lock screen.
+      final label = voiceModeStateLabel(_state);
+      _shownOnPlatform = (
+        label: label,
+        muted: false,
+        startedAt: _state.startedAt,
       );
+      unawaited(_platform.begin(owner: hold, title: 'Voice mode', text: label));
+      // Events can arrive before the hold: show where the call is now.
+      _syncPlatform();
       final started = await _service.start(
         callId: callId,
         offerSdp: offer,
@@ -296,12 +408,17 @@ final class VoiceModeController extends ChangeNotifier {
       }
       return;
     }
-    switch (reduceVoiceEvent(_state, event, callId)) {
+    _followEvent(event, callId);
+    switch (reduceVoiceEvent(_state, event, callId, nowMs: _now())) {
       case VoiceModeShow(:final state):
         _set(state);
+        _syncMeter();
+        _syncPlatform();
+        // Once per call: a reconnect plays nothing.
         if (state.live && !_connectedCue) {
           _connectedCue = true;
           _cue(VoiceCue.connected);
+          unawaited(_connectedHaptic().catchError((Object _) {}));
         }
       case final VoiceModeEnded ended:
         unawaited(_teardown(ended.issue, false));
@@ -310,9 +427,52 @@ final class VoiceModeController extends ChangeNotifier {
     }
   }
 
+  /// Feeds this call's events to the thinking pulse.
+  void _followEvent(VoiceEventView event, String callId) {
+    switch (event) {
+      case VoiceEventView_State(callId: final id, :final state)
+          when id == callId && state != 'ended':
+        _thinkingPolicy.state(state);
+      case VoiceEventView_Caption(
+            callId: final id,
+            :final assistant,
+            :final isFinal,
+          )
+          when id == callId:
+        _thinkingPolicy.caption(assistant: assistant, isFinal: isFinal);
+      case VoiceEventView_Handoff(
+            callId: final id,
+            :final handoffId,
+            :final status,
+          )
+          when id == callId:
+        _thinkingPolicy.handoff(handoffId, status);
+      default:
+        break;
+    }
+  }
+
   void _cue(VoiceCue cue) {
     _cuePlayed = true;
     unawaited(_platform.playCue(_cueSound(cue)));
+  }
+
+  /// A soft pulse repeats while [VoiceModeThinking] says the call is
+  /// thinking, as on desktop and web: none for a quick reply, and one
+  /// already sounding fades out on its own.
+  void _followThinking(bool thinking) {
+    if (!thinking) {
+      _thinkingPulse?.cancel();
+      _thinkingPulse = null;
+      return;
+    }
+    if (_thinkingPulse != null) return;
+    void pulse() {
+      unawaited(_platform.playCue(_thinkingSound));
+      _thinkingPulse = Timer(thinkingPulsePeriod, pulse);
+    }
+
+    _thinkingPulse = Timer(thinkingPulseDelay, pulse);
   }
 
   Future<void> _addRemoteCandidates(List<IceCandidateView> candidates) async {
@@ -379,10 +539,15 @@ final class VoiceModeController extends ChangeNotifier {
 
   /// Answers the proposed handoff with a tap instead of a spoken yes or no.
   /// The computer's voice agent sends it, or says it won't.
+  /// A second tap, or a tap while the answer is on its way, does nothing;
+  /// the card goes when the computer reports the handoff's next status.
   Future<void> answerProposal({required bool send}) async {
     final callId = _callId;
     final proposal = _state.proposal;
     if (callId == null || proposal == null || !_state.live) return;
+    if (_answering == proposal.id) return;
+    _answering = proposal.id;
+    if (!_disposed) notifyListeners();
     try {
       await _service.answerHandoff(
         callId: callId,
@@ -390,7 +555,13 @@ final class VoiceModeController extends ChangeNotifier {
         answer: send ? VoiceHandoffAnswer.confirm : VoiceHandoffAnswer.decline,
       );
     } on CoreFailure catch (failure) {
+      // Answered by voice already, or refused: the call goes on, and the
+      // card can be answered again.
       debugPrint('Voice handoff answer failed: ${failure.code}');
+      if (_answering == proposal.id) {
+        _answering = null;
+        if (!_disposed) notifyListeners();
+      }
     }
   }
 
@@ -439,6 +610,17 @@ final class VoiceModeController extends ChangeNotifier {
     _started = false;
     _cuePlayed = false;
     _connectedCue = false;
+    _answering = null;
+    // Every end releases the same things: the pulse and its work timers,
+    // the level polling, the screen and the lock screen.
+    _thinkingPolicy.reset();
+    _followThinking(false);
+    _meter?.stop();
+    _meter = null;
+    _shownOnPlatform = null;
+    final screenKeptOn = _screenKeptOn;
+    _screenKeptOn = false;
+    if (screenKeptOn) unawaited(_platform.keepScreenOn(false));
     _routeIds = null;
     final download = _download;
     _download = null;
@@ -491,7 +673,10 @@ final class VoiceModeController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     unawaited(end());
-    unawaited(_hangUps.cancel());
+    for (final subscription in _platformRequests) {
+      unawaited(subscription.cancel());
+    }
+    unawaited(_shows.close());
     super.dispose();
   }
 }

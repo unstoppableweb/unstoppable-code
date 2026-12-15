@@ -4,11 +4,9 @@ import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 
-/// The composer's `+` control: a circle the size of Send, drawn as a 1px
-/// border with no fill so it reads as secondary to the filled Send action.
-///
-/// Like [CanopyComposerAction], its touch target matches the visible circle
-/// so it sits on the composer row's own spacing.
+/// The composer's `+` control: a circle the size of Send with the muted fill,
+/// so it reads as secondary to the solid Send action. Like
+/// [CanopyComposerAction], it takes a 48px touch target.
 class CanopyComposerActionsButton extends StatelessWidget {
   const CanopyComposerActionsButton({
     super.key,
@@ -34,17 +32,20 @@ class CanopyComposerActionsButton extends StatelessWidget {
           fixedSize: const Size.square(CanopyComposerAction.diameter),
           minimumSize: const Size.square(CanopyComposerAction.diameter),
           padding: EdgeInsets.zero,
-          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          tapTargetSize: MaterialTapTargetSize.padded,
           visualDensity: VisualDensity.standard,
-          backgroundColor: Colors.transparent,
-          disabledBackgroundColor: Colors.transparent,
+          backgroundColor: colors['bg-muted'],
+          disabledBackgroundColor: colors['bg-muted'],
           foregroundColor: tint,
           disabledForegroundColor: tint,
           highlightColor: colors.foreground.withValues(alpha: 0.12),
-          side: BorderSide(color: colors.border),
           shape: const CircleBorder(),
         ),
-        icon: CanopyIcon(glyph: CanopyGlyph.plusSmall, size: 20, tint: tint),
+        icon: CanopyIcon(
+          glyph: CanopyGlyph.plusSmall,
+          size: CanopyComposerAction.iconSize,
+          tint: tint,
+        ),
       ),
     );
   }

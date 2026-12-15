@@ -8,6 +8,9 @@ import '../../chats_view_model.dart';
 /// Dart catalog builds too.
 typedef OrchestratorEntry = core.OrchestratorEntryView;
 
+/// The Orchestrator's Primary chat, which the list pins above its Tasks.
+typedef OrchestratorPrimary = core.OrchestratorPrimaryView;
+
 /// One computer's Orchestrator as its screen reads it: the work entries,
 /// the questions the desktop asks, the window visibility and the
 /// Orchestrator chat. Implemented in Dart (`ComputerOrchestratorController`,
@@ -18,6 +21,10 @@ abstract interface class ComputerOrchestrator implements Listenable {
 
   /// In the desktop's registry order.
   List<OrchestratorEntry> get entries;
+
+  /// The Primary chat while the computer names one (Bots on), as of the
+  /// last list read; null otherwise.
+  OrchestratorPrimary? get primary;
 
   /// The questions the desktop asks in [chatId].
   List<AskUserQuestionState> pendingFor(String chatId);
@@ -31,6 +38,11 @@ abstract interface class ComputerOrchestrator implements Listenable {
   /// Opens [entry]'s active chat (a new tab when it has none), or a new
   /// chat when [entry] is null. Whether a chat is open.
   Future<bool> open(OrchestratorEntry? entry);
+
+  /// Opens the Orchestrator's Primary chat, the one the desktop's
+  /// Orchestrator page lands on while Bots are on; a new chat when the
+  /// computer names none. Whether a chat is open.
+  Future<bool> openPrimary();
 
   /// Leaves the open chat; [refreshCatalog] reads the list again.
   Future<void> leaveChat({bool refreshCatalog = true});

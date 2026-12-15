@@ -97,6 +97,13 @@ abstract class AccountService implements RustOpaqueInterface {
   /// Lives until its `HomeIntent.close`.
   HomeService home({required String computerId});
 
+  /// The device's network changed (for example, Wi-Fi came back or the
+  /// default network switched). In the foreground, computers that are
+  /// reconnecting try again now and discovery starts over, instead of
+  /// waiting out the backoff they reached while the network was gone.
+  /// Ignored in the background.
+  Future<AccountView> networkChanged();
+
   /// The computer's Orchestrator and its chat on the `app-advisor`
   /// surface (P9). Lives until its `OrchestratorIntent.close` (and the
   /// chat's `ChatIntent.close`).
@@ -289,6 +296,10 @@ class ConnectionView {
   /// The computer's hello announced voice calls for this phone.
   final bool voiceCall;
 
+  /// The name the person gave the computer's Orchestrator, from its
+  /// hello (CAN-10102); none means "Orchestrator".
+  final String? orchestratorName;
+
   const ConnectionView({
     required this.computerId,
     required this.phase,
@@ -300,6 +311,7 @@ class ConnectionView {
     required this.reconnectNoticeVisible,
     required this.session,
     required this.voiceCall,
+    this.orchestratorName,
   });
 
   @override
@@ -313,7 +325,8 @@ class ConnectionView {
       recoveryExpired.hashCode ^
       reconnectNoticeVisible.hashCode ^
       session.hashCode ^
-      voiceCall.hashCode;
+      voiceCall.hashCode ^
+      orchestratorName.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -329,7 +342,8 @@ class ConnectionView {
           recoveryExpired == other.recoveryExpired &&
           reconnectNoticeVisible == other.reconnectNoticeVisible &&
           session == other.session &&
-          voiceCall == other.voiceCall;
+          voiceCall == other.voiceCall &&
+          orchestratorName == other.orchestratorName;
 }
 
 enum LinkPhase {

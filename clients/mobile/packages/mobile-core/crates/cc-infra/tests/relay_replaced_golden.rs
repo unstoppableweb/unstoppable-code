@@ -175,7 +175,7 @@ fn connector(name: &str) -> Arc<dyn RelayConnector> {
 fn closed() -> (Notify, mpsc::UnboundedReceiver<String>) {
     let (tx, rx) = mpsc::unbounded_channel();
     let notify: Notify = Arc::new(move |notice| {
-        if let Notice::Closed(reason) = notice {
+        if let Notice::Closed { reason, .. } = notice {
             let _ = tx.send(reason);
         }
     });

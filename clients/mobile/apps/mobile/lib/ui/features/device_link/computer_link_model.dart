@@ -14,6 +14,10 @@ abstract interface class ComputerLinkModel implements Listenable {
 
   /// The connected computer offers voice calls to this phone.
   bool get voiceCall;
+
+  /// The name the person gave the computer's Orchestrator, from its hello
+  /// (CAN-10102); null means "Orchestrator".
+  String? get orchestratorName;
   bool get reconnecting;
   Future<void> reconnect();
 

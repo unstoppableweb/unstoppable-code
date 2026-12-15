@@ -2,17 +2,17 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
-import 'package:mobile/core/design-system/app-bar/canopy_scaffold.dart';
 import 'package:mobile/core/design-system/icon-button/canopy_icon_button.dart';
 import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
-import 'package:mobile/core/design-system/spinner/comet_spinner.dart';
+import 'package:mobile/core/design-system/icon/canopy_icon.dart';
+import 'package:mobile/core/design-system/skeleton/canopy_skeleton.dart';
+import 'package:mobile/device_link/chats/recent_chat.dart';
 import 'package:mobile/device_link/chats/models.dart';
 import 'package:mobile/ui/core/chat/widgets/chat_overview_row.dart';
 import 'package:mobile/device_link/projects/clones.dart';
 import 'package:mobile/device_link/worktrees/models.dart';
 import 'package:mobile/ui/core/action_dialogs.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
-import 'package:mobile/ui/core/dimens.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/core/workspaces/add_project_sheet.dart';
 import 'package:mobile/ui/core/workspaces/project_clone_row.dart';
@@ -35,8 +35,12 @@ class DeviceProjectsOverview extends StatefulWidget {
     this.openError,
     required this.onOpenChat,
     this.onCreateTask,
+    this.header,
   });
   final ComputerConnectController controller;
+
+  /// Leads the list, above Projects: Home's Recent.
+  final Widget? header;
   final ValueChanged<DeviceProject>? onCreateTask;
   final bool opening;
   final String? openError;
@@ -48,6 +52,7 @@ class DeviceProjectsOverview extends StatefulWidget {
 
 class _DeviceProjectsOverviewState extends State<DeviceProjectsOverview> {
   final _expanded = <String>{};
+  bool _emptyProjectsExpanded = false;
   @override
   Widget build(BuildContext context) {
     final controller = widget.controller;
@@ -70,14 +75,19 @@ class _DeviceProjectsOverviewState extends State<DeviceProjectsOverview> {
     final standalone = allChats
         .where((chat) => coworkProjectIds.contains(chat.projectId))
         .toList();
+    final chatTitles = latestWorktreeChatTitles(
+      controller.overview.recents(
+        workspaceContext ?? const WorkspaceContext.personal(),
+      ),
+    );
     final rows = <Widget>[
+      ?widget.header,
       if (controller.error case final error?) Text(error),
       if (widget.openError case final error?) Text(error),
       if (scope.hasUnknownOwners)
         // Missing ownership is not an empty computer or a Personal project.
         ChatListNotice(
-          message:
-              'Some projects are hidden because their ownership is unavailable.',
+          message: deviceOwnershipHiddenMessage,
           onRetry: controller.refresh,
         ),
       // Worktrees belong under their projects, without a duplicate attention queue.
@@ -131,21 +141,12 @@ class _DeviceProjectsOverviewState extends State<DeviceProjectsOverview> {
               : null,
         ),
     ];
-    for (final project in projects) {
-      final branches = worktrees
-          .where((w) => w.projectId == project.id)
-          .toList();
-      final chats = standalone.where((c) => c.projectId == project.id).toList();
-      final empty = project.type == 'cowork' ? chats.isEmpty : branches.isEmpty;
-      if (!project.alwaysShow && empty) continue;
-      rows.add(
+    Widget header(DeviceProject project, String itemLabel) =>
         WorkspaceSectionHeader(
           key: ValueKey('device-project-${project.id}'),
           id: project.id,
           name: project.name,
-          itemLabel: project.type == 'cowork'
-              ? '${chats.length} ${chats.length == 1 ? 'chat' : 'chats'}'
-              : '${branches.length} ${branches.length == 1 ? 'worktree' : 'worktrees'}',
+          itemLabel: itemLabel,
           icon: workspaceTypeGlyph(project.type),
           accent: project.temporary
               ? colors.foregroundSecondary
@@ -162,77 +163,96 @@ class _DeviceProjectsOverviewState extends State<DeviceProjectsOverview> {
           onToggle: () => setState(() {
             if (!_expanded.remove(project.id)) _expanded.add(project.id);
           }),
+        );
+    // Projects shown with nothing in them fold into one row after the rest.
+    final emptyProjects = <DeviceProject>[];
+    for (final project in projects) {
+      final branches = worktrees
+          .where((w) => w.projectId == project.id)
+          .toList();
+      final chats = standalone.where((c) => c.projectId == project.id).toList();
+      final empty = project.type == 'cowork' ? chats.isEmpty : branches.isEmpty;
+      if (empty) {
+        if (project.alwaysShow) emptyProjects.add(project);
+        continue;
+      }
+      rows.add(
+        header(
+          project,
+          project.type == 'cowork'
+              ? '${chats.length} ${chats.length == 1 ? 'chat' : 'chats'}'
+              : '${branches.length} ${branches.length == 1 ? 'worktree' : 'worktrees'}',
         ),
       );
       if (!_expanded.contains(project.id)) continue;
-      if (branches.isEmpty && chats.isEmpty) {
-        rows.add(
-          Padding(
-            padding: const EdgeInsets.only(
-              left: AppDimens.navRowTitleInset,
-              bottom: 10,
-            ),
-            child: Text(
-              project.type == 'cowork' ? 'No chats' : 'No worktrees',
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                color: colors.foregroundSecondary,
-              ),
-            ),
-          ),
-        );
-      }
       for (final worktree in branches) {
-        rows.add(_worktree(worktree));
+        rows.add(_worktree(worktree, chatTitles[worktree.key]));
       }
       for (final chat in chats) {
         rows.add(_chat(chat));
       }
       rows.add(const SizedBox(height: 4));
     }
-    final nothingLoaded =
-        worktrees.isEmpty && standalone.isEmpty && projects.isEmpty;
+    if (emptyProjects.isNotEmpty) {
+      rows.add(
+        _EmptyProjectsRow(
+          key: const ValueKey('device-empty-projects'),
+          count: emptyProjects.length,
+          expanded: _emptyProjectsExpanded,
+          onToggle: () =>
+              setState(() => _emptyProjectsExpanded = !_emptyProjectsExpanded),
+        ),
+      );
+      if (_emptyProjectsExpanded) {
+        for (final project in emptyProjects) {
+          rows.add(
+            header(
+              project,
+              project.type == 'cowork' ? 'No chats' : 'No worktrees',
+            ),
+          );
+        }
+      }
+    }
     final pending =
         !controller.chats.online ||
         controller.loading ||
         controller.scopePending;
-    if (pending &&
-        !controller.overview.hasInventory &&
-        nothingLoaded &&
-        controller.error == null) {
-      // Initial loads and invalidated ownership are pending, never known empty.
-      // Refreshes behind loaded rows stay silent.
-      rows.add(
-        const Padding(
-          key: ValueKey('device-projects-loading'),
-          padding: EdgeInsets.all(24),
-          child: Center(child: LoadingSpinner(size: 22)),
-        ),
-      );
-    } else if (worktrees.isEmpty &&
-        standalone.isEmpty &&
-        clones.isEmpty &&
-        (!pending || controller.overview.hasInventory) &&
-        controller.error == null &&
-        !scope.hasUnknownOwners) {
-      rows.add(
-        const Padding(
-          padding: EdgeInsets.all(24),
-          child: Text('No worktrees are available in this context.'),
-        ),
-      );
+    // An error or unknown owners explain an empty list themselves.
+    final explained = controller.error != null || scope.hasUnknownOwners;
+    // Home's loading bar shows initial loads and invalidated ownership; the
+    // list is never known empty until they finish, and holds the shape of
+    // projects meanwhile.
+    final unread = pending && !controller.overview.hasInventory;
+    if (!explained && clones.isEmpty) {
+      if (!unread) {
+        if (worktrees.isEmpty && standalone.isEmpty) {
+          rows.add(
+            const Padding(
+              padding: EdgeInsets.all(24),
+              child: Text('No worktrees are available in this context.'),
+            ),
+          );
+        }
+      } else if (projects.isEmpty &&
+          (controller.loading || controller.scopePending)) {
+        for (final (index, sample) in _sampleProjects.indexed) {
+          rows.add(
+            _ProjectSkeleton(key: ValueKey('project-skeleton-$index'), sample),
+          );
+        }
+      }
     }
     final indexByKey = {
       for (var index = 0; index < rows.length; index++) ?rows[index].key: index,
     };
     return RefreshIndicator(
-      edgeOffset: CanopyScaffold.contentPaddingOf(context).top,
       onRefresh: controller.refresh,
       child: ListView.builder(
         key: const ValueKey('device-projects-list'),
         physics: const AlwaysScrollableScrollPhysics(),
-        padding:
-            CanopyScaffold.contentPaddingOf(context) +
-            const EdgeInsets.fromLTRB(16, 12, 16, 32),
+        // Home pins its composer below; room for Recent goes above Projects.
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
         itemCount: rows.length,
         findChildIndexCallback: (key) => indexByKey[key],
         itemBuilder: (_, index) => rows[index],
@@ -317,10 +337,96 @@ class _DeviceProjectsOverviewState extends State<DeviceProjectsOverview> {
     );
   }
 
-  Widget _worktree(DeviceWorktree worktree) => DeviceWorktreeArchiveRow(
-    key: ValueKey('device-worktree-${worktree.key}'),
-    controller: widget.controller,
-    worktree: worktree,
-    onTap: () => widget.onOpenWorktree(worktree),
+  Widget _worktree(DeviceWorktree worktree, String? chatTitle) =>
+      DeviceWorktreeArchiveRow(
+        key: ValueKey('device-worktree-${worktree.key}'),
+        controller: widget.controller,
+        worktree: worktree,
+        chatTitle: chatTitle,
+        onTap: () => widget.onOpenWorktree(worktree),
+      );
+}
+
+/// Sample projects for the loading state: a name and its item count.
+const _sampleProjects = [
+  ('canopy', '4 worktrees'),
+  ('Planning', '2 chats'),
+  ('website', '1 worktree'),
+];
+
+/// A loading project: a real header with sample data, measured into a
+/// skeleton.
+class _ProjectSkeleton extends StatelessWidget {
+  const _ProjectSkeleton(this.sample, {super.key});
+
+  final (String, String) sample;
+
+  @override
+  Widget build(BuildContext context) => CanopySkeleton(
+    child: WorkspaceSectionHeader(
+      id: 'sample',
+      name: sample.$1,
+      itemLabel: sample.$2,
+      icon: CanopyGlyph.folder1,
+      accent: AppColors.of(context).foregroundSecondary,
+      collapsed: true,
+      onToggle: () {},
+      // Holds the room Home's new-task button takes.
+      onCreateTask: () {},
+    ),
   );
+}
+
+/// One row standing for every shown project with nothing in it; a tap
+/// lists them, each with its own new chat button.
+class _EmptyProjectsRow extends StatelessWidget {
+  const _EmptyProjectsRow({
+    super.key,
+    required this.count,
+    required this.expanded,
+    required this.onToggle,
+  });
+  final int count;
+  final bool expanded;
+  final VoidCallback onToggle;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = AppColors.of(context);
+    final label =
+        '$count ${count == 1 ? 'project' : 'projects'} without worktrees';
+    return Semantics(
+      button: true,
+      expanded: expanded,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(AppRadii.md),
+        onTap: onToggle,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 44),
+          child: Row(
+            children: [
+              CanopyIcon(
+                glyph: expanded
+                    ? CanopyGlyph.chevronDownSmall
+                    : CanopyGlyph.chevronRightSmall,
+                size: 20,
+                tint: colors.foregroundSecondary,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                    color: colors.foregroundSecondary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }

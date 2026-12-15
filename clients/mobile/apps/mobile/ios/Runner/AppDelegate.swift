@@ -60,15 +60,18 @@ import UIKit
 }
 
 /// `com.unstoppabledomains.canopy/voice_call`: while a voice mode call runs,
-/// lock-screen controls that end it, and voice mode's short cues. The call's
-/// audio (WebRTC's play-and-record session) keeps running in the background
-/// through the `audio` background mode.
+/// a Now Playing card with the call's state and timer whose controls end
+/// it, the screen kept awake, and voice mode's short cues. The call's audio
+/// (WebRTC's play-and-record session) keeps running in the background
+/// through the `audio` background mode. The card never names the chat or
+/// the computer. No mute requests come from here.
 final class VoiceCallSession {
   static let shared = VoiceCallSession()
 
   private var channel: FlutterMethodChannel?
   private var targets: [(MPRemoteCommand, Any)] = []
   private var cuePlayers: [AVAudioPlayer] = []
+  private var title = ""
 
   func register(messenger: FlutterBinaryMessenger) {
     let channel = FlutterMethodChannel(
@@ -82,6 +85,14 @@ final class VoiceCallSession {
           title: arguments?["title"] as? String ?? "",
           text: arguments?["text"] as? String ?? "")
         result(true)
+      case "update":
+        self.update(
+          state: arguments?["state"] as? String ?? "",
+          startedAtMs: (arguments?["startedAtMs"] as? NSNumber)?.doubleValue)
+        result(nil)
+      case "keepScreenOn":
+        UIApplication.shared.isIdleTimerDisabled = arguments?["on"] as? Bool ?? false
+        result(nil)
       case "end":
         self.end()
         result(nil)
@@ -110,11 +121,27 @@ final class VoiceCallSession {
       }
       targets.append((command, target))
     }
-    MPNowPlayingInfoCenter.default().nowPlayingInfo = [
+    self.title = title
+    update(state: text, startedAtMs: nil)
+  }
+
+  /// The state as the artist line, and the time since the call first
+  /// connected as elapsed time at playback rate 1, so the system runs the
+  /// timer and a state change never restarts it (each update recomputes it
+  /// from the start). No timer before the first connect. Not marked a live
+  /// stream, which would hide the timer.
+  private func update(state: String, startedAtMs: Double?) {
+    // Rate 1 throughout, so the card offers pause (which hangs up).
+    var info: [String: Any] = [
       MPMediaItemPropertyTitle: title,
-      MPMediaItemPropertyArtist: text,
+      MPMediaItemPropertyArtist: state,
       MPNowPlayingInfoPropertyPlaybackRate: 1.0,
     ]
+    if let startedAtMs {
+      info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = max(
+        0, Date().timeIntervalSince1970 - startedAtMs / 1000)
+    }
+    MPNowPlayingInfoCenter.default().nowPlayingInfo = info
   }
 
   private func end() {
@@ -124,6 +151,9 @@ final class VoiceCallSession {
     }
     targets.removeAll()
     MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+    // Every end lets the screen sleep again, even if Dart's own release
+    // never arrives.
+    UIApplication.shared.isIdleTimerDisabled = false
   }
 
   /// Plays on the call's current route, mixed with the call audio.

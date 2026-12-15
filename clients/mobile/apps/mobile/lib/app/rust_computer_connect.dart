@@ -5,9 +5,12 @@ import 'dart:io';
 import 'package:computer_connect_core/computer_connect_core.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
+import 'package:mobile/data/models/computer_recent_order.dart';
 import 'package:mobile/device_link/rust_core/account_link.dart';
 import 'package:mobile/device_link/rust_core/failures.dart';
 import 'package:mobile/device_link/store.dart';
+import 'package:mobile/services/analytics/product_analytics.dart';
+import 'package:mobile/services/analytics/relay_connection_reporter.dart';
 import 'package:mobile/services/app_build_info.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/rust/rust_account.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/rust/rust_usage.dart';
@@ -24,9 +27,21 @@ import 'rust_core_store.dart';
 /// directory that is never backed up, under one OS-keystore wrapping key.
 /// The first open imports the Dart installation identity and pins. Each
 /// account imports its saved computers before restore if it has no Rust
-/// record.
+/// record. Each core reports its relay socket's opens and ends to
+/// [analytics], and hears of [networkChanges] so a dropped relay reconnects
+/// as soon as the network is back.
 final class RustComputerConnectTransport implements ComputerConnectTransport {
+  RustComputerConnectTransport({
+    required this._analytics,
+    required this._isForeground,
+    required this._networkChanges,
+  });
+
+  final ProductAnalytics _analytics;
+  final bool Function() _isForeground;
+  final Stream<void> _networkChanges;
   final _cores = <String, Future<ComputerConnectCore>>{};
+  final _watching = <StreamSubscription<Object?>>[];
   Future<({Directory root, String key})>? _store;
   bool _closed = false;
   final _links = <String, RustDesktopAccountLink>{};
@@ -60,6 +75,10 @@ final class RustComputerConnectTransport implements ComputerConnectTransport {
   Future<void> close() async {
     _closed = true;
     _adopted.clear();
+    for (final subscription in _watching) {
+      unawaited(subscription.cancel());
+    }
+    _watching.clear();
     final cores = [..._cores.values];
     _cores.clear();
     for (final core in cores) {
@@ -103,7 +122,7 @@ final class RustComputerConnectTransport implements ComputerConnectTransport {
       ),
       createUsage: (account) =>
           RustProviderUsageSource(open: core, account: account),
-      orderRecents: OverviewService.recentOrder,
+      orderRecents: rustRecentOrder,
     );
   }
 
@@ -144,6 +163,9 @@ final class RustComputerConnectTransport implements ComputerConnectTransport {
           dartStore: DeviceLinkSecureStore.desktop(),
           marker: File('${directory.path}/dart-identity-import.json'),
         );
+        // Closed meanwhile: `close` no longer holds this core to close it.
+        if (_closed) throw coreShutdown;
+        _watch(core);
         return core;
       } catch (_) {
         await core.close();
@@ -154,6 +176,29 @@ final class RustComputerConnectTransport implements ComputerConnectTransport {
       _cores.remove(origin);
       rethrow;
     }
+  }
+
+  /// Reports [core]'s relay socket, and tells it when the network changes.
+  void _watch(ComputerConnectCore core) {
+    _watching
+      ..add(
+        RelayConnectionReporter(
+          analytics: _analytics,
+          isForeground: _isForeground,
+        ).watch(core.events),
+      )
+      ..add(
+        _networkChanges.listen(
+          (_) => unawaited(
+            core.account.networkChanged().then<void>(
+              (_) {},
+              onError: (Object error) => debugPrint(
+                'Computer Connect (Rust): network change failed: $error',
+              ),
+            ),
+          ),
+        ),
+      );
   }
 
   /// The cores' root directory and wrapping key, readied once for every
@@ -284,3 +329,18 @@ Future<void> importDartSavedComputersOnce(
     );
   }
 }
+
+/// [ComputerRecentOrder] over the core's ordering.
+List<int> rustRecentOrder({
+  required List<List<ComputerRecentOrderKey>> computers,
+  required int limit,
+}) => OverviewService.recentOrder(
+  computers: [
+    for (final keys in computers)
+      [
+        for (final key in keys)
+          RecentOrderKey(activityAtMs: key.activityAt, needsYou: key.needsYou),
+      ],
+  ],
+  limit: limit,
+);

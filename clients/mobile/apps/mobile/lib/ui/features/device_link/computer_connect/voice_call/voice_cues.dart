@@ -12,7 +12,18 @@ enum VoiceCue {
 
   /// The same pair, falling: voice mode ended.
   ended,
+
+  /// One slow, quiet low swell, repeated while the voice agent works on a
+  /// reply ([thinkingPulseDelay], then every [thinkingPulsePeriod]).
+  thinking,
 }
+
+/// How long a reply may take before the first thinking pulse: most quick
+/// replies play none. As `THINKING_PULSE_DELAY_MS` in `voice-mode-cues.ts`.
+const thinkingPulseDelay = Duration(milliseconds: 700);
+
+/// From one thinking pulse's start to the next.
+const thinkingPulsePeriod = Duration(milliseconds: 1500);
 
 typedef _Note = ({
   double from,
@@ -23,6 +34,7 @@ typedef _Note = ({
   double level,
 });
 
+const _d4 = 293.66;
 const _a4 = 440.0;
 const _d5 = 587.33;
 const _a5 = 880.0;
@@ -56,6 +68,9 @@ const Map<VoiceCue, List<_Note>> _notes = {
       attack: _attack,
       level: 1,
     ),
+  ],
+  VoiceCue.thinking: [
+    (from: _d4, to: _d4, at: 0, length: 0.8, attack: 0.22, level: 0.45),
   ],
 };
 

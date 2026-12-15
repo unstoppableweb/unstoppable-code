@@ -35,6 +35,7 @@ class DeviceNewTaskScreen extends StatefulWidget {
     this.workspaceContext,
     this.attachments = const [],
     this.onAttachmentsSent,
+    this.startVoiceMode = false,
   });
   final ComputerConnectController controller;
   final DeviceProject project;
@@ -50,6 +51,10 @@ class DeviceNewTaskScreen extends StatefulWidget {
   /// See [DeviceNewTaskModel.attachments].
   final List<ChatAttachmentDraft> attachments;
   final ValueChanged<List<ChatAttachmentDraft>>? onAttachmentsSent;
+
+  /// Starts voice mode in the new chat once it exists: Home's voice button
+  /// with a new chat in a code project as its target.
+  final bool startVoiceMode;
   @override
   State<DeviceNewTaskScreen> createState() => _DeviceNewTaskScreenState();
 }
@@ -101,6 +106,7 @@ class _DeviceNewTaskScreenState extends State<DeviceNewTaskScreen> {
     if (_model.ready) {
       return DeviceChatScreen(
         model: model,
+        startVoiceMode: widget.startVoiceMode,
         locationLabel:
             _model.created?.name ??
             widget.worktree?.name ??

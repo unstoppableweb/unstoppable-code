@@ -34,6 +34,7 @@ use cc_domain::{
     dart::{Dv, DvMap},
 };
 use cc_protocol::{
+    FailureKind,
     desktop::{self, Fallbacks, WorkEntry},
     dto,
 };
@@ -49,6 +50,9 @@ use tokio::{
 
 /// `orchestratorProjectId`.
 pub(crate) const PROJECT: &str = "app-advisor";
+/// `BOT_PRIMARY_SCOPE_ID`: the Bot-level scope that holds the Orchestrator's
+/// Primary chat. Never a work entry.
+const PRIMARY_SCOPE: &str = "home";
 /// `_event`'s single delay: one bounded refresh, not a debounce that busy
 /// chats can starve.
 const REFRESH: Duration = Duration::from_millis(500);
@@ -106,6 +110,8 @@ pub(crate) struct Published {
     pub(crate) questions: Vec<Pending>,
     /// Bumped when the delayed refresh fires; the host refreshes then.
     pub(crate) refreshes: u64,
+    /// The Primary chat as `(id, title)` as of the last list read.
+    pub(crate) primary: Option<(String, String)>,
 }
 
 /// What the host asks.
@@ -116,6 +122,8 @@ pub(crate) enum Intent {
     Shown,
     Watch,
     Enter(Option<String>),
+    /// The Orchestrator's Primary chat, else a new chat.
+    EnterPrimary,
     Leave,
     Answer {
         chat: String,
@@ -179,6 +187,15 @@ enum Msg {
     Read {
         generation: u64,
         result: std::result::Result<(Vec<cc_domain::overview::ChatRef>, Vec<WorkEntry>), Failure>,
+        /// The Primary read beside it; `Err` keeps the last one shown.
+        primary: std::result::Result<Option<(String, String)>, ()>,
+        waiter: Option<Waiter>,
+    },
+    /// The Primary-chat read of the open `enter_primary`: `(id, title)`,
+    /// `None` when there is none to open, or `Err` when a read failed.
+    Primary {
+        attempt: OpenAttempt,
+        result: std::result::Result<Option<(String, String)>, ()>,
         waiter: Option<Waiter>,
     },
     /// The active-chat read of the open `enter`.
@@ -250,6 +267,7 @@ impl Handle {
             generation: 0,
             entries: Arc::default(),
             entries_rev: 0,
+            primary: None,
             catalog_generation: 0,
             watched: None,
             timer: None,
@@ -302,6 +320,8 @@ struct Actor {
     entries: Arc<Vec<Entry>>,
     /// Bumped whenever `entries` is replaced (Dart: a new list identity).
     entries_rev: u64,
+    /// The Primary chat the list pins, as `(id, title)`.
+    primary: Option<(String, String)>,
     catalog_generation: u64,
     /// `_watchedEntries`: the entries whose scopes were claimed.
     watched: Option<u64>,
@@ -362,6 +382,7 @@ impl Actor {
             && Arc::ptr_eq(&current.entries, &self.entries)
             && current.questions == self.questions
             && current.refreshes == self.refreshes
+            && current.primary == self.primary
         {
             return;
         }
@@ -371,6 +392,7 @@ impl Actor {
             entries: self.entries.clone(),
             questions: self.questions.clone(),
             refreshes: self.refreshes,
+            primary: self.primary.clone(),
         }));
     }
 
@@ -382,6 +404,7 @@ impl Actor {
             Msg::Read {
                 generation,
                 result,
+                primary,
                 waiter,
             } => {
                 let outcome = match result {
@@ -390,6 +413,9 @@ impl Actor {
                             self.entries =
                                 Arc::new(rows.into_iter().map(|r| entry_view(r, &chats)).collect());
                             self.entries_rev += 1;
+                            if let Ok(primary) = primary {
+                                self.primary = primary;
+                            }
                         }
                         Outcome::Catalog {
                             chats,
@@ -399,6 +425,35 @@ impl Actor {
                     Err(failure) => Outcome::Failed(failure),
                 };
                 settle(done, waiter, outcome);
+            }
+            Msg::Primary {
+                attempt,
+                result,
+                waiter,
+            } => {
+                if !self.current_open(attempt) {
+                    return self.finish_open(attempt, waiter, None, None, done);
+                }
+                match result {
+                    Err(()) => self.finish_open(
+                        attempt,
+                        waiter,
+                        Some(Failure::link_text(copy::text(CopyKey::LoadFailed))),
+                        None,
+                        done,
+                    ),
+                    Ok(Some((id, title))) => self.open_chat(
+                        attempt,
+                        ChatRef {
+                            project_id: PROJECT.into(),
+                            worktree_id: PRIMARY_SCOPE.into(),
+                            id,
+                            title,
+                        },
+                        waiter,
+                    ),
+                    Ok(None) => self.create_chat(attempt, waiter),
+                }
             }
             Msg::Active {
                 attempt,
@@ -537,6 +592,7 @@ impl Actor {
             }
             Intent::Watch => self.watch(waiter),
             Intent::Enter(entry) => self.enter(entry, waiter, done),
+            Intent::EnterPrimary => self.enter_primary(waiter, done),
             Intent::Leave => {
                 self.in_chat = false;
                 self.entering = None;
@@ -666,10 +722,14 @@ impl Actor {
             return;
         };
         tokio::spawn(async move {
-            let result = read_catalog(&inner, &computer).await;
+            let (result, primary) = tokio::join!(
+                read_catalog(&inner, &computer),
+                read_primary(&inner, &computer)
+            );
             let _ = inbox.send(Msg::Read {
                 generation,
                 result,
+                primary,
                 waiter,
             });
         });
@@ -745,12 +805,11 @@ impl Actor {
         );
     }
 
-    fn enter(&mut self, entry: Option<String>, waiter: Option<Waiter>, done: &mut Done) {
-        let Some(chat) = self.chats.view().current().filter(|chat| chat.connected) else {
-            return settle(done, waiter, Outcome::Done);
-        };
+    /// Claims the route for a new open, or `None` when nothing may open now.
+    fn begin_open(&mut self) -> Option<OpenAttempt> {
+        let chat = self.chats.view().current().filter(|chat| chat.connected)?;
         if !self.online || self.in_chat {
-            return settle(done, waiter, Outcome::Done);
+            return None;
         }
         self.in_chat = true;
         self.timer = None;
@@ -761,18 +820,28 @@ impl Actor {
             selection: chat.generation,
         };
         self.entering = Some(attempt.id);
+        Some(attempt)
+    }
+
+    fn create_chat(&self, attempt: OpenAttempt, waiter: Option<Waiter>) {
+        self.chat_step(
+            attempt,
+            OpenStage::Create { tab: false },
+            chats::Intent::CreateChat {
+                expected: Some(attempt.selection),
+                workspace: PROJECT.into(),
+                title: None,
+            },
+            waiter,
+        );
+    }
+
+    fn enter(&mut self, entry: Option<String>, waiter: Option<Waiter>, done: &mut Done) {
+        let Some(attempt) = self.begin_open() else {
+            return settle(done, waiter, Outcome::Done);
+        };
         let Some(entry) = entry else {
-            self.chat_step(
-                attempt,
-                OpenStage::Create { tab: false },
-                chats::Intent::CreateChat {
-                    expected: Some(attempt.selection),
-                    workspace: PROJECT.into(),
-                    title: None,
-                },
-                waiter,
-            );
-            return;
+            return self.create_chat(attempt, waiter);
         };
         let (Some(inner), inbox, computer) = (
             self.inner.upgrade(),
@@ -796,6 +865,33 @@ impl Actor {
             let _ = inbox.send(Msg::Active {
                 attempt,
                 entry,
+                result,
+                waiter,
+            });
+        });
+    }
+
+    /// Opens the Orchestrator's Primary chat in its Bot-level scope
+    /// `(app-advisor, home)`, as the desktop's Orchestrator page lands there
+    /// (BOTS-20): only while `bots:list` names it and that scope still holds
+    /// it. Bots off, a missing tab, or an older desktop that refuses
+    /// `bots:list` to a phone starts a new chat, as before; a failed read
+    /// fails the open, so a slow link never makes a second chat.
+    fn enter_primary(&mut self, waiter: Option<Waiter>, done: &mut Done) {
+        let Some(attempt) = self.begin_open() else {
+            return settle(done, waiter, Outcome::Done);
+        };
+        let (Some(inner), inbox, computer) = (
+            self.inner.upgrade(),
+            self.inbox.clone(),
+            self.computer.clone(),
+        ) else {
+            return self.finish_open(attempt, waiter, None, None, done);
+        };
+        tokio::spawn(async move {
+            let result = read_primary(&inner, &computer).await;
+            let _ = inbox.send(Msg::Primary {
+                attempt,
                 result,
                 waiter,
             });
@@ -1053,6 +1149,35 @@ async fn call(inner: &Inner, computer: &Peer, channel: &str, args: Vec<Value>) -
     let rx = inner.request(computer, channel, args)?;
     rx.await
         .unwrap_or_else(|_| Err(cc_protocol::rpc::ended("session_ended")))
+}
+
+/// The Orchestrator's Primary chat as `(id, title)` when `bots:list` names
+/// one and its scope still holds it. An older desktop refuses `bots:list` to
+/// a phone, which reads as none; any other failure is `Err`.
+async fn read_primary(
+    inner: &Inner,
+    computer: &Peer,
+) -> std::result::Result<Option<(String, String)>, ()> {
+    let bots = match call(inner, computer, "bots:list", vec![]).await {
+        Err(e) if e.kind == FailureKind::Refused && e.code == "remote_channel_unavailable" => {
+            return Ok(None);
+        }
+        reply => reply.map_err(|_| ())?,
+    };
+    let Some(id) = desktop::orchestrator_primary_chat_id(&bots).map_err(|_| ())? else {
+        return Ok(None);
+    };
+    let state = call(
+        inner,
+        computer,
+        "chat:get-state",
+        vec![json!({"projectId": PROJECT, "worktreeId": PRIMARY_SCOPE})],
+    )
+    .await
+    .map_err(|_| ())?;
+    // A Primary replaced or archived between the two reads is no longer open:
+    // that reads as none, a new chat, as with Bots off.
+    desktop::open_tab(&state, &id, &fallbacks()).map_err(|_| ())
 }
 
 /// `OrchestratorCatalog.read`: the work entries, then the search catalog,

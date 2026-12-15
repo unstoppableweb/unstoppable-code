@@ -3,6 +3,9 @@
          profile manifests also declare this, but those are not merged into
          release builds, so the release app needs it declared here. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Default-network callbacks, so Computer Connect reconnects when the
+         network comes back (NetworkChangesBridge). -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Required to display push notifications on Android 13+ (API 33+); the
          runtime request happens on the Dart side via
          firebase_messaging's requestPermission() — no extra native code. -->

@@ -35,15 +35,19 @@ final class VoiceHandoffProposal {
   final String? request;
 }
 
-/// Voice mode's view of one chat: its phase, the words being heard now,
-/// the speech model download and a proposal awaiting an answer. Finished
-/// turns aren't kept here: the computer saves them in the chat.
+/// Voice mode's view of one chat: its phase, the words being heard and
+/// spoken now, the speech model download, a proposal awaiting an answer and
+/// the handed-off work still running. Finished turns aren't kept here: the
+/// computer saves them in the chat.
 final class VoiceModeState {
   const VoiceModeState({
     this.phase = VoiceModePhase.idle,
     this.liveText = '',
+    this.agentText = '',
+    this.startedAt,
     this.speechModels,
     this.proposal,
+    this.workingHandoffs = const {},
     this.issue,
   });
 
@@ -52,15 +56,29 @@ final class VoiceModeState {
   /// What the person is saying, before it is final.
   final String liveText;
 
+  /// What the voice agent is saying, or last said. The person talking again
+  /// clears it; their final words don't bring it back.
+  final String agentText;
+
+  /// When the call first connected, in epoch milliseconds. A reconnect
+  /// keeps it; null until the first connect.
+  final int? startedAt;
+
   /// The computer's speech model download while [phase] is `preparing`.
   final SpeechModelsView? speechModels;
   final VoiceHandoffProposal? proposal;
 
-  /// Why voice mode last stopped or couldn't start, to tell the person
-  /// once; null when it ended because they ended it.
+  /// Handoffs the voice agent sent that the chat's agent hasn't finished.
+  final Set<String> workingHandoffs;
+
+  /// Why voice mode last stopped or couldn't start, until the next start or
+  /// a dismiss; null when it ended because the person ended it.
   final VoiceModeIssue? issue;
 
   bool get active => phase != VoiceModePhase.idle;
+
+  /// Work the voice agent handed off is running.
+  bool get handoffWorking => workingHandoffs.isNotEmpty;
 
   /// Connected to the computer, so controls apply.
   bool get live => switch (phase) {
@@ -81,14 +99,21 @@ final class VoiceModeState {
   VoiceModeState copyWith({
     VoiceModePhase? phase,
     String? liveText,
+    String? agentText,
+    int? startedAt,
     SpeechModelsView? speechModels,
     VoiceHandoffProposal? Function()? proposal,
+    Set<String>? workingHandoffs,
+    VoiceModeIssue? Function()? issue,
   }) => VoiceModeState(
     phase: phase ?? this.phase,
     liveText: liveText ?? this.liveText,
+    agentText: agentText ?? this.agentText,
+    startedAt: startedAt ?? this.startedAt,
     speechModels: speechModels ?? this.speechModels,
     proposal: proposal == null ? this.proposal : proposal(),
-    issue: issue,
+    workingHandoffs: workingHandoffs ?? this.workingHandoffs,
+    issue: issue == null ? this.issue : issue(),
   );
 }
 
@@ -146,13 +171,18 @@ final class VoiceModeUnchanged extends VoiceModeStep {
   const VoiceModeUnchanged();
 }
 
-/// Applies one call event. ICE and speech model events are the
-/// controller's, not the view's.
+/// Handoff statuses while the chat's agent works on what it was sent.
+const _workingStatuses = {'sent', 'working'};
+
+/// Applies one call event at [nowMs] (epoch milliseconds). ICE and speech
+/// model events are the controller's, not the view's. Events for another
+/// call change nothing.
 VoiceModeStep reduceVoiceEvent(
   VoiceModeState state,
   VoiceEventView event,
-  String callId,
-) {
+  String callId, {
+  required int nowMs,
+}) {
   switch (event) {
     case VoiceEventView_State(callId: final id, state: 'ended', :final reason)
         when id == callId:
@@ -163,22 +193,30 @@ VoiceModeStep reduceVoiceEvent(
       if (phase == null || phase == state.phase) {
         return const VoiceModeUnchanged();
       }
-      // Muting stops listening, so the words heard so far go with it.
-      return VoiceModeShow(
-        state.copyWith(
-          phase: phase,
-          liveText: phase == VoiceModePhase.muted ? '' : null,
-        ),
+      final shown = state.copyWith(
+        phase: phase,
+        // Muting stops listening, so the words heard so far go with it.
+        liveText: phase == VoiceModePhase.muted ? '' : null,
       );
-    case VoiceEventView_Caption(
-          callId: final id,
-          assistant: false,
-          :final text,
-          :final isFinal,
-        )
+      // The timer starts at the first connect; a reconnect keeps it.
+      return VoiceModeShow(
+        shown.live && state.startedAt == null
+            ? shown.copyWith(startedAt: nowMs)
+            : shown,
+      );
+    case VoiceEventView_Caption(callId: final id, assistant: true, :final text)
         when id == callId:
-      // A final caption becomes a saved turn in the chat.
-      return VoiceModeShow(state.copyWith(liveText: isFinal ? '' : text));
+      if (text == state.agentText) return const VoiceModeUnchanged();
+      return VoiceModeShow(state.copyWith(agentText: text));
+    case VoiceEventView_Caption(callId: final id, :final text, :final isFinal)
+        when id == callId:
+      // A final caption becomes a saved turn in the chat. The person talking
+      // clears what the agent said, and a final caption doesn't restore it.
+      return VoiceModeShow(
+        isFinal
+            ? state.copyWith(liveText: '')
+            : state.copyWith(liveText: text, agentText: ''),
+      );
     case VoiceEventView_Handoff(
           callId: final id,
           :final handoffId,
@@ -187,7 +225,17 @@ VoiceModeStep reduceVoiceEvent(
           :final request,
         )
         when id == callId:
+      final working = _workingStatuses.contains(status);
+      final workingHandoffs =
+          working == state.workingHandoffs.contains(handoffId)
+          ? null
+          : Set<String>.unmodifiable(
+              working
+                  ? {...state.workingHandoffs, handoffId}
+                  : state.workingHandoffs.difference({handoffId}),
+            );
       if (status == 'proposed') {
+        // A newer proposal replaces the one on screen.
         return VoiceModeShow(
           state.copyWith(
             proposal: () => VoiceHandoffProposal(
@@ -195,12 +243,22 @@ VoiceModeStep reduceVoiceEvent(
               title: title,
               request: request,
             ),
+            workingHandoffs: workingHandoffs,
           ),
         );
       }
-      // Answered, by voice or a tap: the voice agent says what happened.
-      if (state.proposal?.id != handoffId) return const VoiceModeUnchanged();
-      return VoiceModeShow(state.copyWith(proposal: () => null));
+      // Answered, by voice or a tap: the voice agent says what happened. A
+      // status for an older proposal leaves the current one.
+      final clears = state.proposal?.id == handoffId;
+      if (!clears && workingHandoffs == null) {
+        return const VoiceModeUnchanged();
+      }
+      return VoiceModeShow(
+        state.copyWith(
+          proposal: clears ? () => null : null,
+          workingHandoffs: workingHandoffs,
+        ),
+      );
     default:
       return const VoiceModeUnchanged();
   }

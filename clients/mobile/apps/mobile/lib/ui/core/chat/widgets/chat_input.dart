@@ -6,6 +6,7 @@ import 'package:flutter/rendering.dart';
 import 'package:mobile/core/design-system/composer/canopy_composer_action.dart';
 import 'package:mobile/core/design-system/composer/canopy_composer_action_sheet.dart';
 import 'package:mobile/core/design-system/composer/canopy_composer_actions_button.dart';
+import 'package:mobile/core/design-system/composer/canopy_composer_primary_slot.dart';
 import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/typography.dart';
@@ -87,7 +88,7 @@ class ChatInput extends StatelessWidget {
   static const double _borderWidth = 1;
   // Align the outer corner center with the inset circular action's center.
   static const double _cornerRadius =
-      CanopyComposerAction.diameter / 2 + _inset + _borderWidth;
+      CanopyComposerAction.touchTarget / 2 + _inset + _borderWidth;
 
   /// How far an [attachedHeader] runs behind the composer's top edge, so the
   /// composer's rounded corners sit on top of it. A drawer pads its content
@@ -120,11 +121,14 @@ class ChatInput extends StatelessWidget {
   final VoiceDictationController? voice;
 
   /// The control that starts voice mode, beside the dictation microphone;
-  /// null where voice mode isn't offered.
+  /// null where voice mode isn't offered. It shows only in Send's slot, when
+  /// there is nothing to send, no turn runs and nothing is sending, and reads
+  /// [CanopyComposerPrimarySlot] to take Send's solid look there.
   final Widget? voiceModeButton;
 
-  /// While voice mode runs, its row replaces the draft and the toolbar, and
-  /// its own Stop takes Send's place (desktop's `ComposerVoiceModeRow`).
+  /// While voice mode runs, its bar replaces the draft and the toolbar, and
+  /// its own End takes Send's place (the shared `VoiceModeBar` on desktop
+  /// and web).
   final Widget? voiceModeRow;
 
   /// Optional feature-owned attachment presentation. The `+` sheet's
@@ -162,9 +166,9 @@ class ChatInput extends StatelessWidget {
   final Widget? header;
 
   /// An alternative header joined to the input: as wide as the composer and
-  /// running [attachedHeaderOverlap] behind its top edge. Use for a
-  /// `ComposerDrawerSurface`, such as the work drawer or Home's context
-  /// pickers; [header] keeps the separated destination-control layout.
+  /// running [attachedHeaderOverlap] behind its top edge, for a drawer that
+  /// pads its content by that much; [header] keeps the separated
+  /// destination-control layout.
   final Widget? attachedHeader;
 
   /// The chat's watchers control, after the model and effort controls like
@@ -385,14 +389,14 @@ class ChatInput extends StatelessWidget {
                           key: const ValueKey('composer-draft'),
                           controller: controller,
                           autofocus: autofocus,
-                          style: AppTypography.body.copyWith(
+                          style: AppTypography.bodyLarge.copyWith(
                             color: colors.foreground,
                           ),
                           minLines: 2,
                           maxLines: 7,
                           textInputAction: TextInputAction.newline,
                           decoration: InputDecoration(
-                            hintStyle: AppTypography.body.copyWith(
+                            hintStyle: AppTypography.bodyLarge.copyWith(
                               color: colors.foregroundMuted,
                             ),
                             hintText:
@@ -414,11 +418,9 @@ class ChatInput extends StatelessWidget {
                     ),
                   ),
                 ),
-              // Bottom alignment keeps Send in the corner when the effort
-              // trigger's taller touch target sets the row's height.
+              // Buttons and chips share one center line in 48px targets.
               if (voiceModeRow == null)
                 Row(
-                  crossAxisAlignment: CrossAxisAlignment.end,
                   spacing: 4,
                   children: [
                     // A surface with nothing to add, such as App Advisor, shows
@@ -433,7 +435,9 @@ class ChatInput extends StatelessWidget {
                       ),
                     Expanded(
                       child: switch ((controls, watchers)) {
-                        (null, _) => const SizedBox(height: 32),
+                        (null, _) => const SizedBox(
+                          height: CanopyComposerAction.touchTarget,
+                        ),
                         (final controls?, null) => ComposerToolbar(
                           data: controls,
                         ),
@@ -449,64 +453,16 @@ class ChatInput extends StatelessWidget {
                         ),
                       },
                     ),
-                    if (voice != null)
-                      ListenableBuilder(
-                        listenable: voice,
-                        builder: (context, _) => VoiceDictationButton(
-                          key: const ValueKey('composer-mic'),
-                          state: voice.state,
-                          onPressed: switch (voice.state) {
-                            _ when !(voiceEnabled ?? enabled) || sending =>
-                              null,
-                            VoiceDictationState.connecting => null,
-                            VoiceDictationState.listening => () => unawaited(
-                              voice.stop(),
-                            ),
-                            VoiceDictationState.idle ||
-                            VoiceDictationState.error => () => unawaited(
-                              voice.start(),
-                            ),
-                          },
-                        ),
-                      ),
-                    ?voiceModeButton,
-                    ValueListenableBuilder<TextEditingValue>(
-                      valueListenable: controller,
-                      builder: (context, value, _) {
-                        return ListenableBuilder(
-                          listenable: attachments?.listenable ?? controller,
-                          builder: (context, _) {
-                            final hasDraft = value.text.trim().isNotEmpty;
-                            final hasSendableAttachments =
-                                attachments?.hasSendableAttachments?.call() ??
-                                attachments?.hasAttachments() ??
-                                false;
-                            final hasComposerContent =
-                                hasDraft || hasSendableAttachments;
-                            if ((controls?.isRunning ?? false) &&
-                                !hasComposerContent) {
-                              return CanopyComposerAction(
-                                key: const ValueKey('composer-stop'),
-                                stopping: true,
-                                onPressed: enabled ? controls?.onStop : null,
-                              );
-                            }
-                            final attachmentsBlockSend =
-                                attachments != null && !attachments.canSend();
-                            return CanopyComposerAction(
-                              key: const ValueKey('composer-send'),
-                              busy: sending,
-                              onPressed:
-                                  enabled &&
-                                      !sending &&
-                                      hasComposerContent &&
-                                      !attachmentsBlockSend
-                                  ? onSend
-                                  : null,
-                            );
-                          },
-                        );
-                      },
+                    _ComposerTrailing(
+                      controller: controller,
+                      sending: sending,
+                      onSend: onSend,
+                      enabled: enabled,
+                      voiceEnabled: voiceEnabled ?? enabled,
+                      voice: voice,
+                      voiceModeButton: voiceModeButton,
+                      attachments: attachments,
+                      controls: controls,
                     ),
                   ],
                 ),
@@ -583,6 +539,278 @@ class ChatInput extends StatelessWidget {
       ),
     );
   }
+}
+
+/// A composer with no toolbar, such as Home's: the draft, dictation, voice
+/// mode and Send on one row in a 56px pill. The draft starts at one line and
+/// grows to six; past one line the pill's ends become 20px corners.
+class PillChatInput extends StatelessWidget {
+  const PillChatInput({
+    super.key,
+    required this.controller,
+    required this.sending,
+    required this.onSend,
+    this.enabled = true,
+    this.voiceEnabled,
+    this.voice,
+    this.voiceModeButton,
+    this.hintText,
+  });
+
+  static const double _inset = 3;
+  static const double _borderWidth = 1;
+
+  /// The draft's vertical padding: one line at the default text size is as
+  /// tall as a button's touch target.
+  static const double _draftPadding = 12;
+
+  final TextEditingController controller;
+  final bool sending;
+  final VoidCallback onSend;
+
+  /// As for [ChatInput.enabled].
+  final bool enabled;
+
+  /// As for [ChatInput.voiceEnabled].
+  final bool? voiceEnabled;
+
+  /// As for [ChatInput.voice].
+  final VoiceDictationController? voice;
+
+  /// As for [ChatInput.voiceModeButton].
+  final Widget? voiceModeButton;
+  final String? hintText;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = AppColors.of(context);
+    final lineHeight = MediaQuery.textScalerOf(
+      context,
+    ).scale(AppTypography.bodyLarge.fontSize!);
+    final draftLine =
+        lineHeight * AppTypography.bodyLarge.height! + 2 * _draftPadding;
+    // One draft line or one button, whichever is taller, in the border.
+    final oneLine =
+        (draftLine > CanopyComposerAction.touchTarget
+            ? draftLine
+            : CanopyComposerAction.touchTarget) +
+        2 * (_inset + _borderWidth);
+    return Padding(
+      padding: const EdgeInsets.all(8),
+      child: Container(
+        key: const ValueKey('chat-composer'),
+        padding: const EdgeInsets.all(_inset),
+        decoration: ShapeDecoration(
+          color: colors.surface,
+          shape: _DraftPillBorder(
+            side: BorderSide(color: colors.border, width: _borderWidth),
+            oneLineHeight: oneLine,
+          ),
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.end,
+          spacing: 4,
+          children: [
+            Expanded(
+              child: TextField(
+                key: const ValueKey('composer-draft'),
+                controller: controller,
+                style: AppTypography.bodyLarge.copyWith(
+                  color: colors.foreground,
+                ),
+                minLines: 1,
+                maxLines: 6,
+                textInputAction: TextInputAction.newline,
+                decoration: InputDecoration(
+                  hintStyle: AppTypography.bodyLarge.copyWith(
+                    color: colors.foregroundMuted,
+                  ),
+                  hintText: hintText,
+                  hintMaxLines: 1,
+                  border: InputBorder.none,
+                  enabledBorder: InputBorder.none,
+                  focusedBorder: InputBorder.none,
+                  filled: false,
+                  isDense: true,
+                  contentPadding: const EdgeInsetsDirectional.fromSTEB(
+                    16,
+                    _draftPadding,
+                    0,
+                    _draftPadding,
+                  ),
+                ),
+              ),
+            ),
+            _ComposerTrailing(
+              controller: controller,
+              sending: sending,
+              onSend: onSend,
+              enabled: enabled,
+              voiceEnabled: voiceEnabled ?? enabled,
+              voice: voice,
+              voiceModeButton: voiceModeButton,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// The composer's trailing buttons: dictation, then one action. The action
+/// is voice mode when there is nothing to send, no turn runs and nothing is
+/// sending, Stop while a turn runs with nothing to send, and Send otherwise. While a send is in
+/// flight or Stop shows, the action stands alone; dictation stays only while
+/// it is listening, so it can still be ended.
+class _ComposerTrailing extends StatelessWidget {
+  const _ComposerTrailing({
+    required this.controller,
+    required this.sending,
+    required this.onSend,
+    required this.enabled,
+    required this.voiceEnabled,
+    required this.voice,
+    required this.voiceModeButton,
+    this.attachments,
+    this.controls,
+  });
+
+  final TextEditingController controller;
+  final bool sending;
+  final VoidCallback onSend;
+  final bool enabled;
+  final bool voiceEnabled;
+  final VoiceDictationController? voice;
+  final Widget? voiceModeButton;
+  final ChatInputAttachments? attachments;
+  final ComposerControlsData? controls;
+
+  @override
+  Widget build(BuildContext context) {
+    final voice = this.voice;
+    final attachments = this.attachments;
+    final controls = this.controls;
+    return ListenableBuilder(
+      listenable: Listenable.merge([
+        controller,
+        attachments?.listenable,
+        voice,
+      ]),
+      builder: (context, _) {
+        final hasDraft = controller.text.trim().isNotEmpty;
+        final hasSendableAttachments =
+            attachments?.hasSendableAttachments?.call() ??
+            attachments?.hasAttachments() ??
+            false;
+        final hasComposerContent = hasDraft || hasSendableAttachments;
+        final running = controls?.isRunning ?? false;
+        final showStop = running && !hasComposerContent;
+        final actionOnly = showStop || sending;
+        final voiceMode = voiceModeButton;
+        final voicePrimary =
+            voiceMode != null && !hasComposerContent && !running && !sending;
+        final attachmentsBlockSend =
+            attachments != null && !attachments.canSend();
+        final dictationActive = switch (voice?.state) {
+          VoiceDictationState.listening ||
+          VoiceDictationState.connecting => true,
+          _ => false,
+        };
+        final Widget action = switch (voiceMode) {
+          _ when showStop => CanopyComposerAction(
+            key: const ValueKey('composer-stop'),
+            stopping: true,
+            onPressed: enabled ? controls?.onStop : null,
+          ),
+          final voiceMode? when voicePrimary => CanopyComposerPrimarySlot(
+            primary: true,
+            child: voiceMode,
+          ),
+          _ => CanopyComposerAction(
+            key: const ValueKey('composer-send'),
+            busy: sending,
+            onPressed:
+                enabled &&
+                    !sending &&
+                    hasComposerContent &&
+                    !attachmentsBlockSend
+                ? onSend
+                : null,
+          ),
+        };
+        return Row(
+          mainAxisSize: MainAxisSize.min,
+          spacing: 4,
+          children: [
+            if (voice != null && (!actionOnly || dictationActive))
+              VoiceDictationButton(
+                key: const ValueKey('composer-mic'),
+                state: voice.state,
+                onPressed: switch (voice.state) {
+                  VoiceDictationState.listening => () => unawaited(
+                    voice.stop(),
+                  ),
+                  _ when !voiceEnabled || sending => null,
+                  VoiceDictationState.connecting => null,
+                  VoiceDictationState.idle ||
+                  VoiceDictationState.error => () => unawaited(voice.start()),
+                },
+              ),
+            action,
+          ],
+        );
+      },
+    );
+  }
+}
+
+/// A pill while its box is one line tall, 20px corners once it grows.
+class _DraftPillBorder extends OutlinedBorder {
+  const _DraftPillBorder({super.side, required this.oneLineHeight});
+
+  /// The box's height with one line of draft.
+  final double oneLineHeight;
+
+  static const double _grownRadius = 20;
+
+  RoundedRectangleBorder _shape(Rect rect) => RoundedRectangleBorder(
+    side: side,
+    borderRadius: BorderRadius.circular(
+      rect.height <= oneLineHeight + 0.5 ? rect.height / 2 : _grownRadius,
+    ),
+  );
+
+  @override
+  EdgeInsetsGeometry get dimensions => EdgeInsets.all(side.strokeInset);
+
+  @override
+  Path getInnerPath(Rect rect, {TextDirection? textDirection}) =>
+      _shape(rect).getInnerPath(rect, textDirection: textDirection);
+
+  @override
+  Path getOuterPath(Rect rect, {TextDirection? textDirection}) =>
+      _shape(rect).getOuterPath(rect, textDirection: textDirection);
+
+  @override
+  void paint(Canvas canvas, Rect rect, {TextDirection? textDirection}) =>
+      _shape(rect).paint(canvas, rect, textDirection: textDirection);
+
+  @override
+  _DraftPillBorder scale(double t) =>
+      _DraftPillBorder(side: side.scale(t), oneLineHeight: oneLineHeight * t);
+
+  @override
+  _DraftPillBorder copyWith({BorderSide? side}) =>
+      _DraftPillBorder(side: side ?? this.side, oneLineHeight: oneLineHeight);
+
+  @override
+  bool operator ==(Object other) =>
+      other is _DraftPillBorder &&
+      other.side == side &&
+      other.oneLineHeight == oneLineHeight;
+
+  @override
+  int get hashCode => Object.hash(side, oneLineHeight);
 }
 
 /// Lays its child out at full height but takes [overlap] less space below,

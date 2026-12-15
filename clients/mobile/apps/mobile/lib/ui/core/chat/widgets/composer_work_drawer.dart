@@ -5,6 +5,7 @@ import 'package:mobile/core/design-system/button/canopy_button.dart';
 import 'package:mobile/core/design-system/icon-button/canopy_icon_button.dart';
 import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/core/design-system/icon/canopy_icon.dart';
+import 'package:mobile/core/design-system/overlay-action/canopy_overlay_action.dart';
 import 'package:mobile/core/design-system/spinner/comet_spinner.dart';
 import 'package:mobile/data/models/composer_work.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
@@ -13,10 +14,10 @@ import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/core/format.dart';
 import 'package:mobile/ui/core/navigation/home_back_handlers.dart';
 import 'package:mobile/ui/core/navigation/home_navigation_scope.dart';
-import 'package:mobile/ui/core/chat/widgets/composer_drawer.dart';
 
-/// Mobile rendering of ComposerWorkDrawer. Hosts supply facts and actions;
-/// rows never decide which machine or transport owns the work.
+/// Mobile rendering of ComposerWorkDrawer, floating just above the composer.
+/// Hosts supply facts and actions; rows never decide which machine or
+/// transport owns the work.
 class ComposerWorkDrawer extends StatefulWidget {
   const ComposerWorkDrawer({
     super.key,
@@ -39,6 +40,9 @@ class ComposerWorkDrawer extends StatefulWidget {
 }
 
 class _ComposerWorkDrawerState extends State<ComposerWorkDrawer> {
+  /// Fully rounded while collapsed, like the tabs button beside it.
+  static const double _radius = CanopyOverlayAction.tapTargetSize / 2;
+
   bool _expanded = false;
   String? _open;
   final _toggle = FocusNode();
@@ -92,8 +96,20 @@ class _ComposerWorkDrawerState extends State<ComposerWorkDrawer> {
       },
       child: CallbackShortcuts(
         bindings: {const SingleActivator(LogicalKeyboardKey.escape): _collapse},
-        child: ComposerDrawerSurface(
+        // It floats over the transcript's overlay row, beside the tabs
+        // button, so its arrival never moves the composer or the messages.
+        child: Material(
           key: const ValueKey('composer-work-drawer'),
+          color: colors.surfaceRaised,
+          shape: RoundedRectangleBorder(
+            side: BorderSide(color: colors.border),
+            borderRadius: BorderRadius.circular(
+              _expanded ? AppRadii.xl : _radius,
+            ),
+          ),
+          elevation: 2,
+          shadowColor: Theme.of(context).shadowColor,
+          clipBehavior: Clip.antiAlias,
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -188,9 +204,12 @@ class _ComposerWorkDrawerState extends State<ComposerWorkDrawer> {
                   focusNode: _toggle,
                   onTap: () => setState(() => _expanded = !_expanded),
                   child: Padding(
-                    padding: const EdgeInsets.fromLTRB(14, 8, 8, 8),
+                    padding: const EdgeInsets.fromLTRB(14, 6, 12, 6),
                     child: ConstrainedBox(
-                      constraints: const BoxConstraints(minHeight: 32),
+                      // The overlay row's height, matching the tabs button.
+                      constraints: const BoxConstraints(
+                        minHeight: CanopyOverlayAction.tapTargetSize - 12,
+                      ),
                       child: Row(
                         children: [
                           if (state.count(WorkGroup.running) > 0) ...[
@@ -207,35 +226,43 @@ class _ComposerWorkDrawerState extends State<ComposerWorkDrawer> {
                             ),
                             const SizedBox(width: 8),
                           ],
+                          // One line, so the bar keeps the overlay row's
+                          // height however much work it lists.
                           Expanded(
-                            child: Wrap(
-                              spacing: 8,
-                              runSpacing: 4,
-                              children: [
-                                if (state.summary.isEmpty)
-                                  Text(
-                                    summary,
-                                    style: AppTypography.bodySmall.copyWith(
-                                      color: colors.foregroundSecondary,
-                                    ),
-                                  ),
-                                for (final group in [
-                                  WorkGroup.queued,
-                                  WorkGroup.running,
-                                  WorkGroup.pullRequests,
-                                  WorkGroup.watching,
-                                  WorkGroup.needsYou,
-                                ])
-                                  if (state.count(group) > 0)
-                                    Text(
-                                      '${group.label} ${state.count(group)}',
-                                      style: AppTypography.bodySmall.copyWith(
-                                        color: group == WorkGroup.needsYou
-                                            ? statuses.warning
-                                            : colors.foregroundSecondary,
+                            child: Text.rich(
+                              TextSpan(
+                                style: AppTypography.bodySmall.copyWith(
+                                  color: colors.foregroundSecondary,
+                                ),
+                                children: [
+                                  if (state.summary.isEmpty)
+                                    TextSpan(text: summary),
+                                  for (final (i, group) in [
+                                    for (final group in [
+                                      WorkGroup.queued,
+                                      WorkGroup.running,
+                                      WorkGroup.pullRequests,
+                                      WorkGroup.watching,
+                                      WorkGroup.needsYou,
+                                    ])
+                                      if (state.count(group) > 0) group,
+                                  ].indexed) ...[
+                                    if (i > 0)
+                                      const WidgetSpan(
+                                        child: SizedBox(width: 8),
                                       ),
+                                    TextSpan(
+                                      text:
+                                          '${group.label} ${state.count(group)}',
+                                      style: group == WorkGroup.needsYou
+                                          ? TextStyle(color: statuses.warning)
+                                          : null,
                                     ),
-                              ],
+                                  ],
+                                ],
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
                             ),
                           ),
                           const SizedBox(width: 8),

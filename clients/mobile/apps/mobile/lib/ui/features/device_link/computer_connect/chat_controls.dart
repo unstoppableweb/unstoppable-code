@@ -33,7 +33,7 @@ ComposerControlsData deviceComposerControls(
     isRunning: model.state?.running == true,
     onSelectModel: null,
     onToggleFast: () {},
-    catalogStatus: ModelCatalogStatus.absent,
+    catalogStatus: _expectedStatus(ModelCatalogStatus.absent, model),
     onStop: stop,
     onRetryCatalog: model.loadSettings,
   );
@@ -121,8 +121,21 @@ ComposerControlsData _coreControls(
       }
     },
     onStop: stop,
-    catalogStatus: sameName(ModelCatalogStatus.values, c.catalogStatus),
+    catalogStatus: _expectedStatus(
+      sameName(ModelCatalogStatus.values, c.catalogStatus),
+      model,
+    ),
     onRetryCatalog: model.loadSettings,
     lockedHarness: c.lockedHarness,
   );
 }
+
+/// An online computer loads the chat's catalog as it opens, so a catalog that
+/// is still absent is on its way: the composer shows a placeholder rather
+/// than a raw model id. Offline, nothing is coming.
+ModelCatalogStatus _expectedStatus(
+  ModelCatalogStatus status,
+  DeviceChatsViewModel model,
+) => status == ModelCatalogStatus.absent && model.online
+    ? ModelCatalogStatus.loading
+    : status;

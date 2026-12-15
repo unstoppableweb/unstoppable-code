@@ -60,6 +60,8 @@ final class RustComputerLink extends ChangeNotifier
   @override
   String? get hostName => _view?.hostName;
   @override
+  String? get orchestratorName => _view?.orchestratorName;
+  @override
   bool get voiceCall =>
       phase == LinkPhase.connected && _view?.voiceCall == true;
   @override

@@ -149,6 +149,13 @@ final class WebRtcVoicePeer implements VoicePeer {
   Stream<void> get audioRoutesChanged => _routes.stream;
 
   @override
+  Future<VoiceLevels> readLevels() async {
+    final connection = _connection;
+    if (connection == null) return (input: 0.0, output: 0.0);
+    return voiceLevelsFromStats(await connection.getStats());
+  }
+
+  @override
   Future<void> releaseRoute() => Helper.setSpeakerphoneOn(false);
 
   @override
@@ -171,4 +178,41 @@ final class WebRtcVoicePeer implements VoicePeer {
     await _states.close();
     await _routes.close();
   }
+}
+
+/// Speech sits well below full scale; desktop and web use the same factor.
+const _levelScale = 6;
+
+/// The microphone's level from its `media-source` report and the computer's
+/// from its `inbound-rtp` report, as WebRTC's statistics name them. Builds
+/// that report levels only on the older `track` reports fall back to those.
+/// iOS and Android don't report the same fields, so a level missing on one
+/// reads 0. Levels are scaled the way desktop and web scale theirs, so speech
+/// moves the ring the same amount on every platform.
+@visibleForTesting
+VoiceLevels voiceLevelsFromStats(List<StatsReport> reports) {
+  double? input, output, trackInput, trackOutput;
+  for (final report in reports) {
+    final values = report.values;
+    final level = values['audioLevel'];
+    if (level is! num) continue;
+    final audio = values['kind'] == 'audio' || values['mediaType'] == 'audio';
+    switch (report.type) {
+      case 'media-source' when audio:
+        input ??= level.toDouble();
+      case 'inbound-rtp' when audio:
+        output ??= level.toDouble();
+      case 'track':
+        if (values['remoteSource'] == true) {
+          trackOutput ??= level.toDouble();
+        } else {
+          trackInput ??= level.toDouble();
+        }
+    }
+  }
+  double clamp(double? value) => ((value ?? 0) * _levelScale).clamp(0.0, 1.0);
+  return (
+    input: clamp(input ?? trackInput),
+    output: clamp(output ?? trackOutput),
+  );
 }

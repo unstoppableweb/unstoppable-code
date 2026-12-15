@@ -41,6 +41,10 @@ enum CanopyGlyph {
   bell('assets/icons/canopy/bell.svg'),
   bell2('assets/icons/canopy/bell-2.svg'),
   board('assets/icons/canopy/board.svg'),
+  botModeAsksFirst('assets/icons/canopy/bot-mode-asks-first.svg'),
+  botModeAutopilot('assets/icons/canopy/bot-mode-autopilot.svg'),
+  botModeDecides('assets/icons/canopy/bot-mode-decides.svg'),
+  botModeReadOnly('assets/icons/canopy/bot-mode-read-only.svg'),
   bottombarHiddenBottomWide(
     'assets/icons/canopy/bottombar-hidden-bottom-wide.svg',
   ),

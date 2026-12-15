@@ -3,6 +3,9 @@ import 'package:mobile/core/design-system/app-bar/canopy_app_bar.dart';
 import 'package:mobile/core/design-system/app-bar/canopy_scaffold.dart';
 import 'package:mobile/core/design-system/icon-button/canopy_icon_button.dart';
 import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
+import 'package:mobile/core/design-system/icon/canopy_icon.dart';
+import 'package:mobile/ui/core/navigation/home_recent_chat_row.dart';
+import 'package:mobile/ui/core/navigation/home_recent_chats.dart';
 import 'package:mobile/ui/core/widgets/chat_list_notice.dart';
 
 class ChatSearchItem {
@@ -10,15 +13,25 @@ class ChatSearchItem {
     required this.id,
     required this.title,
     required this.subtitle,
-    required this.worktree,
+    required this.kind,
     required this.onOpen,
+    this.terms = const [],
   });
   final String id, title, subtitle;
-  final bool worktree;
+  final RecentChatKind kind;
   final VoidCallback onOpen;
+
+  /// Other text the search matches besides the title and subtitle, such as
+  /// the worktree's branch.
+  final List<String> terms;
+
+  bool matches(String query) =>
+      query.isEmpty ||
+      [title, subtitle, ...terms].any((t) => t.toLowerCase().contains(query));
 }
 
-/// The shared Remote Control and Computer connect title-search screen.
+/// The shared Computer connect chat list: every chat in [items] order, and
+/// a search across titles, projects and branches.
 class ChatSearchView extends StatefulWidget {
   const ChatSearchView({
     super.key,
@@ -27,12 +40,16 @@ class ChatSearchView extends StatefulWidget {
     this.loading = false,
     this.error,
     this.onRetry,
+    this.autofocus = true,
   });
   final List<ChatSearchItem> items;
   final String contextLabel;
   final bool loading;
   final String? error;
   final VoidCallback? onRetry;
+
+  /// Opens the keyboard on the search field.
+  final bool autofocus;
   @override
   State<ChatSearchView> createState() => _ChatSearchViewState();
 }
@@ -48,9 +65,7 @@ class _ChatSearchViewState extends State<ChatSearchView> {
   @override
   Widget build(BuildContext context) {
     final query = _query.text.trim().toLowerCase();
-    final results = widget.items
-        .where((row) => row.title.toLowerCase().contains(query))
-        .toList();
+    final results = widget.items.where((row) => row.matches(query)).toList();
     final notice = widget.error != null
         ? ChatListNotice(message: widget.error!, onRetry: widget.onRetry)
         : widget.loading
@@ -62,7 +77,7 @@ class _ChatSearchViewState extends State<ChatSearchView> {
         content: TextField(
           key: const ValueKey('chat-search-field'),
           controller: _query,
-          autofocus: true,
+          autofocus: widget.autofocus,
           textInputAction: TextInputAction.search,
           decoration: const InputDecoration(
             hintText: 'Search chats',
@@ -88,13 +103,13 @@ class _ChatSearchViewState extends State<ChatSearchView> {
           final Widget body;
           if (results.isEmpty && (widget.error != null || widget.loading)) {
             body = const SizedBox.shrink();
-          } else if (query.isEmpty || results.isEmpty) {
+          } else if (results.isEmpty) {
             body = Center(
               child: Padding(
                 padding: insets + const EdgeInsets.all(24),
                 child: Text(
                   query.isEmpty
-                      ? 'Search every chat by title.'
+                      ? 'No chats in ${widget.contextLabel}.'
                       : 'No chats match your search in ${widget.contextLabel}.',
                   textAlign: TextAlign.center,
                   style: Theme.of(context).textTheme.bodyMedium,
@@ -109,10 +124,10 @@ class _ChatSearchViewState extends State<ChatSearchView> {
                 final result = results[index];
                 return ListTile(
                   key: ValueKey('chat-search-result-${result.id}'),
-                  leading: Icon(
-                    result.worktree
-                        ? Icons.account_tree_outlined
-                        : Icons.chat_bubble_outline,
+                  leading: CanopyIcon(
+                    glyph: recentChatGlyph(result.kind),
+                    size: 20,
+                    tint: Theme.of(context).colorScheme.onSurfaceVariant,
                   ),
                   title: Text(
                     result.title,

@@ -1,10 +1,13 @@
 import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:mobile/core/design-system/icon-button/canopy_icon_button.dart';
 import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/core/design-system/overlay-action/canopy_overlay_action.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/features/home/home_tab.dart';
+import 'package:mobile/ui/core/navigation/home_orchestrator_destination.dart';
+
 import 'home_navigation_drawer.dart';
 
 class HomeNavigationRail extends StatelessWidget {
@@ -17,17 +20,13 @@ class HomeNavigationRail extends StatelessWidget {
     required this.onToggleList,
     required this.onSearch,
     this.onNewChat,
-    this.extraLabel,
-    this.onExtra,
-    this.extraSelected = false,
   });
   final List<HomeTab> tabs;
   final HomeTab? selectedTab;
   final ValueChanged<HomeTab> onSelected;
-  final bool listVisible, extraSelected;
+  final bool listVisible;
   final VoidCallback onToggleList, onSearch;
-  final VoidCallback? onNewChat, onExtra;
-  final String? extraLabel;
+  final VoidCallback? onNewChat;
 
   @override
   Widget build(BuildContext context) {
@@ -116,26 +115,17 @@ class HomeNavigationRail extends StatelessWidget {
                                     : HomeNavigationDrawer.glyphFor(tab),
                                 tab == HomeTab.chat
                                     ? 'Chats'
-                                    : HomeNavigationDrawer.labelFor(tab),
+                                    : HomeNavigationDrawer.labelFor(
+                                        tab,
+                                        orchestratorName:
+                                            HomeOrchestratorDestination.maybeOf(
+                                              context,
+                                            )?.name,
+                                      ),
                                 () => onSelected(tab),
-                                selected: !extraSelected && selectedTab == tab,
+                                selected: selectedTab == tab,
                               ),
-                              if (tab == HomeTab.chat && onExtra != null)
-                                action(
-                                  CanopyGlyph.macbook,
-                                  extraLabel!,
-                                  onExtra,
-                                  selected: extraSelected,
-                                ),
                             ],
-                            if (!destinations.contains(HomeTab.chat) &&
-                                onExtra != null)
-                              action(
-                                CanopyGlyph.macbook,
-                                extraLabel!,
-                                onExtra,
-                                selected: extraSelected,
-                              ),
                           ],
                         ),
                       ),

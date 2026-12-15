@@ -1,13 +1,15 @@
 import 'package:flutter/widgets.dart';
 import 'package:mobile/data/models/computer_recent_order.dart';
 import 'package:mobile/data/models/workspace_context.dart';
+import 'package:mobile/device_link/chats/recent_chat.dart';
 import 'package:mobile/ui/core/navigation/home_recent_chats.dart';
 import 'account_model.dart';
 import 'computer_chat_row.dart';
+import 'controller.dart';
 
-/// The drawer's Recents across every connected computer, newest first. Rows
-/// follow the phone's selected context, whatever context each computer has
-/// selected.
+/// Recents from connected computers and saved copies, needs-you first.
+/// Rows follow the phone's selected context, whatever context each computer
+/// has selected.
 final class ComputerRecentChats implements HomeRecentChatsSource {
   ComputerRecentChats(this.account, {required this.order})
     : rows = ComputerChatRows(account);
@@ -35,40 +37,71 @@ final class ComputerRecentChats implements HomeRecentChatsSource {
   }
 
   @override
-  HomeRecentChatsSnapshot read(WorkspaceContext context) {
-    final computers = [
-      for (final computer in account.connectedComputers)
-        if (account.sessions.sessions[computer.id] case final controller?)
-          (id: computer.id, name: computer.name, controller: controller),
-    ];
+  HomeRecentChatsSnapshot read(WorkspaceContext context) => _read([
+    for (final computer in account.computers)
+      if (account.sessions.sessions[computer.id] case final controller?
+          when account.connectedComputers.any((c) => c.id == computer.id) ||
+              controller.overview.showingSaved)
+        (id: computer.id, name: computer.name, controller: controller),
+  ], context);
+
+  /// [computerId]'s Recents only, as Home lists them.
+  HomeRecentChatsSnapshot readComputer(
+    String computerId,
+    WorkspaceContext context,
+  ) {
+    return _read([
+      for (final computer in account.computers)
+        if (computer.id == computerId)
+          if (account.sessions.sessions[computer.id] case final controller?
+              when account.connectedComputers.any((c) => c.id == computer.id) ||
+                  controller.overview.showingSaved)
+            (id: computer.id, name: computer.name, controller: controller),
+    ], context);
+  }
+
+  HomeRecentChatsSnapshot _read(
+    List<({String id, String name, ComputerConnectController controller})>
+    computers,
+    WorkspaceContext context,
+  ) {
+    final connected = {for (final c in account.connectedComputers) c.id};
     final groups = [
       for (final computer in computers)
-        [
-          for (final chat in computer.controller.overview.recents(context))
-            rows.row(computer.id, computer.name, chat),
-        ],
+        computer.controller.overview.recents(context),
+    ];
+    final flat = [
+      for (final (index, computer) in computers.indexed)
+        for (final chat in groups[index])
+          rows.row(computer.id, computer.name, chat),
     ];
     return (
-      chats: _ordered(groups),
+      chats: flat.isEmpty
+          ? const []
+          : List.unmodifiable([
+              for (final index in order(
+                computers: [
+                  for (final group in groups)
+                    [
+                      for (final chat in group)
+                        (
+                          activityAt: chat.activityAt?.microsecondsSinceEpoch,
+                          needsYou:
+                              chat.attention ==
+                              DeviceRecentAttention.awaitingAnswer,
+                        ),
+                    ],
+                ],
+                limit: recentChatsLimit,
+              ))
+                flat[index],
+            ]),
       loading: computers.any(
         (computer) =>
             !computer.controller.overview.hasRecents &&
             (computer.controller.loading || computer.controller.scopePending),
       ),
-      connected: computers.isNotEmpty,
+      connected: computers.any((c) => connected.contains(c.id)),
     );
-  }
-
-  List<HomeRecentChat> _ordered(List<List<HomeRecentChat>> groups) {
-    final flat = groups.expand((group) => group).toList(growable: false);
-    if (flat.isEmpty) return const [];
-    final indexes = order(
-      computers: [
-        for (final group in groups)
-          [for (final row in group) row.activityAt?.microsecondsSinceEpoch],
-      ],
-      limit: recentChatsLimit,
-    );
-    return List.unmodifiable([for (final index in indexes) flat[index]]);
   }
 }

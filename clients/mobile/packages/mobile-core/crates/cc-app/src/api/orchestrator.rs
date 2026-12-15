@@ -30,6 +30,13 @@ pub struct OrchestratorEntryView {
     pub unread: bool,
 }
 
+/// The Orchestrator's Primary chat, which the list pins above its Tasks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrchestratorPrimaryView {
+    pub chat_id: String,
+    pub title: String,
+}
+
 /// A tool request the desktop asks the user to answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolQuestionView {
@@ -46,6 +53,9 @@ pub struct OrchestratorView {
     pub questions: Vec<ToolQuestionView>,
     /// Bumped when pushes call for a fresh list; the host refreshes then.
     pub refreshes: u64,
+    /// The Primary chat while the desktop names one (the Bots experiment
+    /// is on) and its scope holds it open, as of the last list read.
+    pub primary: Option<OrchestratorPrimaryView>,
 }
 
 /// An Orchestrator intent. Each variant's doc ends with when it resolves.
@@ -79,6 +89,9 @@ pub enum OrchestratorIntent {
     WatchEntries,
     /// Opens the entry's active tab or creates one. With no entry, starts a new chat.
     Enter { entry_id: Option<String> },
+    /// Opens the Orchestrator's Primary chat while the desktop names one
+    /// (the Bots experiment is on), else starts a new chat.
+    EnterPrimary,
     /// The chat was left.
     ///
     /// Resolves when applied.
@@ -172,6 +185,13 @@ fn view(p: &Published) -> OrchestratorView {
             })
             .collect(),
         refreshes: p.refreshes,
+        primary: p
+            .primary
+            .as_ref()
+            .map(|(chat_id, title)| OrchestratorPrimaryView {
+                chat_id: chat_id.clone(),
+                title: title.clone(),
+            }),
     }
 }
 
@@ -266,6 +286,7 @@ fn intent(i: OrchestratorIntent) -> Intent {
         I::CatalogShown => Intent::Shown,
         I::WatchEntries => Intent::Watch,
         I::Enter { entry_id } => Intent::Enter(entry_id),
+        I::EnterPrimary => Intent::EnterPrimary,
         I::Leave => Intent::Leave,
         I::Answer {
             chat_id,

@@ -14,6 +14,10 @@ import 'overview_model.dart';
 const deviceScopeRefreshingMessage =
     'Projects are refreshing. Try opening this task again when they finish.';
 
+// Missing ownership is not an empty computer or a Personal project.
+const deviceOwnershipHiddenMessage =
+    'Some projects are hidden because their ownership is unavailable.';
+
 /// One computer's writes the overview and Home drive (P8): worktree creation
 /// and archive, project clones, and Home's launcher options.
 typedef ComputerConnectWrites = ({

@@ -67,6 +67,8 @@ pub(crate) enum Intent {
         command: Command,
     },
     Lifecycle(AppLifecycle),
+    /// The device's network changed.
+    NetworkChanged,
     /// Releases binding `binding`, unless a newer one exists.
     Close {
         binding: u64,
@@ -228,6 +230,8 @@ struct Link {
     host_name: Option<String>,
     /// The hello announced voice calls (`features.voiceCall`).
     voice_call: bool,
+    /// The Orchestrator's custom name from the hello (CAN-10102).
+    orchestrator_name: Option<String>,
     /// `_target != null`: a computer to reconnect to.
     target: bool,
     recovery_expired: bool,
@@ -255,6 +259,7 @@ impl Link {
             error: None,
             host_name: None,
             voice_call: false,
+            orchestrator_name: None,
             target: false,
             recovery_expired: false,
             revision: 0,
@@ -576,6 +581,7 @@ impl Actor {
             // is bound, so a restore that binds one later starts hidden.
             Intent::Lifecycle(state) => self.lifecycle(state),
             _ if self.account.is_none() => {}
+            Intent::NetworkChanged => self.network_changed(),
             Intent::Close { binding } => {
                 if binding == self.binding {
                     self.reset(true);
@@ -789,6 +795,7 @@ impl Actor {
         if !recovering {
             link.host_name = None;
             link.voice_call = false;
+            link.orchestrator_name = None;
         }
         let (abort, aborted) = watch::channel(false);
         link.connecting = Some(Connecting {
@@ -864,6 +871,7 @@ impl Actor {
         link.sessions += 1;
         link.host_name = hello["name"].as_str().map(String::from);
         link.voice_call = hello["features"]["voiceCall"] == true;
+        link.orchestrator_name = rules::orchestrator_name(hello["orchestratorName"].as_str());
         link.code = None;
         link.phase = LinkPhase::Connected;
         self.recovery_cancel(id);
@@ -894,6 +902,7 @@ impl Actor {
                 link.error = Some(failures::connection_failure(e));
                 link.host_name = None;
                 link.voice_call = false;
+                link.orchestrator_name = None;
                 link.phase = LinkPhase::Failed;
                 link.recovery_expired = true;
                 link.code = None;
@@ -950,6 +959,7 @@ impl Actor {
         link.code = None;
         link.host_name = None;
         link.voice_call = false;
+        link.orchestrator_name = None;
         self.stop_session(id);
     }
 
@@ -1728,6 +1738,7 @@ impl Actor {
             .ok_or_else(|| Error::new("account_changed"))?;
         inner.in_scope(&scope, || {
             inner.cache.clear_computer(&account, id);
+            crate::saved::forget(&inner, &account, id)?;
             inner.store.forget_pin(id)
         })
     }
@@ -1792,7 +1803,7 @@ impl Actor {
                     self.retry_returned(returned);
                 }
             }
-            RelayNotice::Closed(_) => {
+            RelayNotice::Closed { .. } => {
                 self.relay_open = false;
                 self.peers.clear();
             }
@@ -1939,25 +1950,50 @@ impl Actor {
             if away < policy::BACKGROUND_GRACE {
                 self.reset_recovery();
                 // The socket may have died silently, as on a network change.
-                if self.relay_open
-                    && let Some(inner) = self.inner.upgrade()
-                {
-                    self.flows += 1;
-                    let (epoch, flow) = (self.epoch, self.flows);
-                    let inbox = self.inbox.clone();
-                    tokio::spawn(async move {
-                        let _ = inner.relay_probe(Some(3000)).await;
-                        let _ = inbox.send(Msg::Probed { epoch, flow });
-                    });
-                } else {
-                    self.find_computers();
-                }
+                self.probe_or_find();
                 return;
             }
             self.close_sessions(AfterClose::Resume);
             return;
         }
         self.foreground_resume();
+    }
+
+    /// Probes an open relay, whose socket may have died silently, then
+    /// rediscovers; with none open, rediscovers now.
+    fn probe_or_find(&mut self) {
+        if self.relay_open
+            && let Some(inner) = self.inner.upgrade()
+        {
+            self.flows += 1;
+            let (epoch, flow) = (self.epoch, self.flows);
+            let inbox = self.inbox.clone();
+            tokio::spawn(async move {
+                let _ = inner.relay_probe(Some(3000)).await;
+                let _ = inbox.send(Msg::Probed { epoch, flow });
+            });
+        } else {
+            self.find_computers();
+        }
+    }
+
+    /// The device's network changed, so sockets on the old one may be gone
+    /// and a network that was missing may be back. In the foreground,
+    /// recovering computers try again now and discovery restarts its
+    /// backoff instead of waiting out the delays it reached while offline.
+    fn network_changed(&mut self) {
+        // While a suspend is still closing the sessions, the resume after it
+        // rediscovers anyway.
+        if self.hidden || !self.foreground || self.suspending.is_some() || !self.live() {
+            return;
+        }
+        self.attempt = 0;
+        self.reset_recovery();
+        let ids: Vec<String> = self.links.iter().map(|(id, _)| id.clone()).collect();
+        for id in &ids {
+            self.link_retry_now(id);
+        }
+        self.probe_or_find();
     }
 
     fn foreground_resume(&mut self) {
@@ -2175,6 +2211,7 @@ impl Actor {
                     reconnect_notice_visible: l.notice_visible,
                     session: l.sessions,
                     voice_call: l.voice_call && l.phase == LinkPhase::Connected,
+                    orchestrator_name: l.orchestrator_name.clone(),
                 })
                 .collect(),
         }

@@ -56,15 +56,52 @@ pub(crate) fn replaced_error() -> Error {
 }
 
 /// Why a socket ended: replaced by another connection of this device, or
-/// anything else (`relay_closed`), with its reason.
+/// anything else (`relay_closed`), with its reason and a payload-free
+/// `cause` code that tells the endings apart (see [`Notice::Closed`]).
 enum Ending {
     Replaced,
-    Closed(String),
+    Closed { reason: String, cause: String },
 }
 
-impl From<&'static str> for Ending {
-    fn from(reason: &'static str) -> Self {
-        Self::Closed(reason.into())
+impl Ending {
+    fn closed(reason: impl Into<String>, cause: impl Into<String>) -> Self {
+        Self::Closed {
+            reason: reason.into(),
+            cause: cause.into(),
+        }
+    }
+}
+
+/// A stable name for a socket error, without its message: `io_` and the
+/// I/O error kind (`io_connection_reset`), or the WebSocket error's kind.
+/// Names are spelled out rather than derived from `Debug`, so a toolchain
+/// update can't rename the codes analytics group by.
+fn error_kind(error: &tokio_tungstenite::tungstenite::Error) -> &'static str {
+    use std::io::ErrorKind as K;
+    use tokio_tungstenite::tungstenite::{Error as E, error::ProtocolError};
+    match error {
+        E::Io(error) => match error.kind() {
+            K::ConnectionReset => "io_connection_reset",
+            K::ConnectionAborted => "io_connection_aborted",
+            K::ConnectionRefused => "io_connection_refused",
+            K::BrokenPipe => "io_broken_pipe",
+            K::TimedOut => "io_timed_out",
+            K::UnexpectedEof => "io_unexpected_eof",
+            K::NotConnected => "io_not_connected",
+            K::NetworkDown => "io_network_down",
+            K::NetworkUnreachable => "io_network_unreachable",
+            K::HostUnreachable => "io_host_unreachable",
+            K::AddrNotAvailable => "io_addr_not_available",
+            _ => "io_other",
+        },
+        E::Tls(_) => "tls",
+        // The peer ended the TCP stream without a close frame.
+        E::Protocol(ProtocolError::ResetWithoutClosingHandshake) => "reset_without_close",
+        E::Protocol(_) => "protocol",
+        E::Capacity(_) => "capacity",
+        E::Utf8(_) => "utf8",
+        E::ConnectionClosed | E::AlreadyClosed => "closed",
+        _ => "other",
     }
 }
 
@@ -165,7 +202,7 @@ impl Shared {
 
 enum Control {
     Probe(oneshot::Sender<bool>),
-    Close(String),
+    Close { reason: String, cause: &'static str },
 }
 
 pub(crate) struct Relay {
@@ -398,8 +435,14 @@ impl Relay {
         })
     }
     pub(crate) fn close(&self, reason: &str) {
+        self.close_for(reason, "closed_by_device");
+    }
+    fn close_for(&self, reason: &str, cause: &'static str) {
         self.shared.closing.store(true, Ordering::SeqCst);
-        let _ = self.control.send(Control::Close(reason.into()));
+        let _ = self.control.send(Control::Close {
+            reason: reason.into(),
+            cause,
+        });
     }
     /// Checks the socket still reaches the relay. Closes it when no matching
     /// pong arrives in time.
@@ -414,7 +457,10 @@ impl Relay {
         match timeout(limit, answered).await {
             Ok(answer) => answer.unwrap_or(false),
             Err(_) => {
-                self.close("The relay did not answer a liveness check.");
+                self.close_for(
+                    "The relay did not answer a liveness check.",
+                    "liveness_failed",
+                );
                 false
             }
         }
@@ -439,7 +485,7 @@ type Stream = futures_util::stream::SplitStream<
 async fn write(
     mut sink: Sink,
     mut rx: mpsc::Receiver<Message>,
-    done: oneshot::Sender<&'static str>,
+    done: oneshot::Sender<Ending>,
     mut ended: watch::Receiver<bool>,
 ) {
     let reason = tokio::select! {
@@ -447,31 +493,33 @@ async fn write(
         () = async {
             let _ = ended.wait_for(|ended| *ended).await;
             sleep(CLOSE_LIMIT).await;
-        } => CLOSED,
+        } => Ending::closed(CLOSED, "write_ended"),
     };
     drop(rx);
     let _ = timeout(CLOSE_LIMIT, sink.close()).await;
     let _ = done.send(reason);
 }
 
-async fn flush(sink: &mut Sink, rx: &mut mpsc::Receiver<Message>) -> &'static str {
+async fn flush(sink: &mut Sink, rx: &mut mpsc::Receiver<Message>) -> Ending {
     while let Some(message) = rx.recv().await {
         let last = matches!(message, Message::Close(_));
         match timeout(WRITE_LIMIT, sink.send(message)).await {
-            Err(_) => return STALLED,
-            Ok(Err(_)) => return CLOSED,
+            Err(_) => return Ending::closed(STALLED, "write_stalled"),
+            Ok(Err(error)) => {
+                return Ending::closed(CLOSED, format!("write_failed_{}", error_kind(&error)));
+            }
             Ok(Ok(())) if last => break,
             Ok(Ok(())) => {}
         }
     }
-    CLOSED
+    Ending::closed(CLOSED, "write_ended")
 }
 
 async fn run(
     mut stream: Stream,
     tx: mpsc::Sender<Message>,
     mut control: mpsc::UnboundedReceiver<Control>,
-    mut writer_done: oneshot::Receiver<&'static str>,
+    mut writer_done: oneshot::Receiver<Ending>,
     end: watch::Sender<bool>,
     shared: Arc<Shared>,
     replacement: Replacement,
@@ -493,20 +541,20 @@ async fn run(
             message = stream.next() => {
                 last_inbound = Instant::now();
                 match message {
-                    Some(Ok(Message::Binary(b))) => if let Err(reason) = route(&shared, &b) { break reason.into(); },
+                    Some(Ok(Message::Binary(b))) => if let Err(reason) = route(&shared, &b) { break Ending::closed(reason, "invalid_frame"); },
                     Some(Ok(Message::Text(t))) => match text(&shared, &t, &mut probe) {
                         Ok(()) => {}
                         Err(ending) => break ending,
                     },
                     Some(Ok(Message::Close(frame))) => break match frame {
                         Some(f) if u16::from(f.code) == REPLACED_CODE => Ending::Replaced,
-                        Some(f) if !f.reason.is_empty() => Ending::Closed(format!("Relay closed the socket (code {}, {}).", u16::from(f.code), f.reason)),
-                        Some(f) => Ending::Closed(format!("Relay closed the socket (code {}).", u16::from(f.code))),
-                        None => CLOSED.into(),
+                        Some(f) if !f.reason.is_empty() => Ending::closed(format!("Relay closed the socket (code {}, {}).", u16::from(f.code), f.reason), format!("relay_close_{}", u16::from(f.code))),
+                        Some(f) => Ending::closed(format!("Relay closed the socket (code {}).", u16::from(f.code)), format!("relay_close_{}", u16::from(f.code))),
+                        None => Ending::closed(CLOSED, "relay_close_no_status"),
                     },
                     Some(Ok(_)) => {}
-                    Some(Err(_)) => break STREAM_FAILED.into(),
-                    None => break CLOSED.into(),
+                    Some(Err(error)) => break Ending::closed(STREAM_FAILED, format!("read_failed_{}", error_kind(&error))),
+                    None => break Ending::closed(CLOSED, "read_ended"),
                 }
             }
             command = control.recv() => match command {
@@ -521,25 +569,27 @@ async fn run(
                         }
                     }
                 },
-                Some(Control::Close(reason)) => break Ending::Closed(reason),
-                None => break "Closed by this device.".into(),
+                Some(Control::Close { reason, cause }) => break Ending::closed(reason, cause),
+                None => break Ending::closed("Closed by this device.", "closed_by_device"),
             },
             _ = ping.tick() => {
                 if last_inbound.elapsed() > Duration::from_secs(30) {
-                    break "No relay traffic for 30 seconds.".into();
+                    break Ending::closed("No relay traffic for 30 seconds.", "no_traffic");
                 }
                 let at = sent_at();
                 let _ = tx.try_send(Message::Text(json!({"type":"ping","sentAt":at}).to_string().into()));
             }
-            reason = &mut writer_done => break Ending::from(reason.unwrap_or(CLOSED)),
+            reason = &mut writer_done => break reason.unwrap_or_else(|_| Ending::closed(CLOSED, "write_ended")),
         }
     };
     shared.closing.store(true, Ordering::SeqCst);
     // Terminal: reconnecting would replace the other connection in turn.
-    let (code, reason) = match ending {
-        Ending::Replaced if replacement.record() => ("relay_replaced", REPLACED.to_owned()),
-        Ending::Replaced => ("relay_closed", REPLACED.to_owned()),
-        Ending::Closed(reason) => ("relay_closed", reason),
+    let (code, reason, cause) = match ending {
+        Ending::Replaced if replacement.record() => {
+            ("relay_replaced", REPLACED.to_owned(), "replaced".to_owned())
+        }
+        Ending::Replaced => ("relay_closed", REPLACED.to_owned(), "replaced".to_owned()),
+        Ending::Closed { reason, cause } => ("relay_closed", reason, cause),
     };
     let channels: Vec<_> = shared
         .channels
@@ -558,7 +608,7 @@ async fn run(
     if let Ok(mut life) = shared.life.lock() {
         life.ended = true;
         if life.announced {
-            (shared.notify)(Notice::Closed(reason));
+            (shared.notify)(Notice::Closed { reason, cause });
         }
     }
     let _ = tx.try_send(Message::Close(None));
@@ -580,18 +630,19 @@ fn text(
     raw: &str,
     probe: &mut Option<(u64, Vec<oneshot::Sender<bool>>)>,
 ) -> std::result::Result<(), Ending> {
+    let unreadable = || Ending::closed(UNREADABLE, "unreadable_message");
     if utf16_len(raw) > MAX_TEXT_UNITS {
-        return Err(UNREADABLE.into());
+        return Err(unreadable());
     }
-    let value: Value = serde_json::from_str(raw).map_err(|_| UNREADABLE)?;
+    let value: Value = serde_json::from_str(raw).map_err(|_| unreadable())?;
     if !value.is_object() {
-        return Err(INVALID_MESSAGE.into());
+        return Err(Ending::closed(INVALID_MESSAGE, "invalid_message"));
     }
     match value["type"].as_str() {
         Some("peer.online") => {
             if is_computer(&value["peer"]) {
                 if let Some(reason) = unreadable_peer(&value["peer"]) {
-                    return Err(reason.into());
+                    return Err(Ending::closed(reason, "unreadable_peer"));
                 }
                 if let Ok(mut peers) = shared.peers.lock() {
                     let id = &value["peer"]["deviceId"];
@@ -630,8 +681,13 @@ fn text(
         }
         // The relay sends the error, then closes 4409.
         Some("error") if value["code"] == "replaced" => return Err(Ending::Replaced),
-        Some("error") => return Err("The relay refused this connection.".into()),
-        _ => return Err(UNREADABLE.into()),
+        Some("error") => {
+            return Err(Ending::closed(
+                "The relay refused this connection.",
+                "relay_error",
+            ));
+        }
+        _ => return Err(unreadable()),
     }
     Ok(())
 }

@@ -8,77 +8,231 @@ import 'package:mobile/device_link/chats/models.dart';
 import 'package:mobile/device_link/chats/recent_chat.dart';
 import 'package:mobile/ui/core/chat/widgets/cached_chat_transcript.dart';
 import 'package:mobile/ui/core/chat/widgets/chat_provisioning.dart';
+import 'package:mobile/ui/core/chat/widgets/saved_chat_transcript.dart';
+import 'package:mobile/ui/core/navigation/home_recent_chat_loading.dart';
 import 'package:mobile/ui/core/navigation/home_recent_chats.dart';
+import 'package:mobile/ui/core/orchestrator_name.dart';
+
 import '../chats_screen.dart';
 import 'account_model.dart';
+import 'controller.dart';
 
-/// Builds the shell's row for one computer chat. The drawer's Recents and
-/// notification taps share it, so a chat opens the same way from either.
+/// Builds the shell's row for one computer chat. Recents and notification
+/// taps share it, so a chat opens the same way from either.
 final class ComputerChatRows {
   ComputerChatRows(this.account);
   final ComputerAccountModel account;
   bool _opening = false;
 
+  /// A row's [HomeRecentChat.key].
+  static String keyFor(String computerId, DeviceChatRef ref) =>
+      'computer-$computerId-${ref.key}';
+
   HomeRecentChat row(
     String computerId,
     String computerName,
     DeviceRecentChat chat,
-  ) => HomeRecentChat(
-    key: 'computer-$computerId-${chat.ref.key}',
-    isCurrent: () =>
-        account.sessions.selectedId == computerId &&
-        account.sessions.sessions[computerId]?.chats.state?.ref.key ==
-            chat.ref.key,
-    title: chat.ref.title,
-    computerName: computerName,
-    locationLabel: chat.worktreeName,
-    activityAt: chat.activityAt,
-    attention: switch (chat.attention) {
-      DeviceRecentAttention.none => RecentChatAttention.none,
-      DeviceRecentAttention.unread => RecentChatAttention.unread,
-      DeviceRecentAttention.awaitingAnswer =>
-        RecentChatAttention.awaitingAnswer,
-    },
-    open: (context, showChat) =>
-        _open(context, computerId, chat.ref, chat.worktreeName, showChat),
-    cachedTranscript: () {
-      final cached = _cachedTranscript(computerId, chat.ref);
-      if (cached == null) return null;
-      return Padding(
-        padding: EdgeInsets.only(bottom: cached.bottomInset),
-        child: cached.preview,
-      );
-    },
+  ) {
+    late final HomeRecentChat row;
+    return row = HomeRecentChat(
+      key: keyFor(computerId, chat.ref),
+      isCurrent: () =>
+          account.sessions.selectedId == computerId &&
+          (chat.kind == DeviceRecentKind.orchestrator
+                      ? account.sessions.orchestrator?.chats
+                      : account.sessions.sessions[computerId]?.chats)
+                  ?.state
+                  ?.ref
+                  .key ==
+              chat.ref.key,
+      title: chat.ref.title,
+      computerName: computerName,
+      kind: switch (chat.kind) {
+        DeviceRecentKind.worktree => RecentChatKind.worktree,
+        DeviceRecentKind.cowork => RecentChatKind.cowork,
+        DeviceRecentKind.orchestrator => RecentChatKind.orchestrator,
+      },
+      subtitle: _subtitle(computerId, chat),
+      locationLabel: switch (chat.kind) {
+        DeviceRecentKind.orchestrator => _orchestratorName(computerId),
+        _ => chat.worktreeName,
+      },
+      activityAt: chat.activityAt,
+      attention: switch (chat.attention) {
+        DeviceRecentAttention.none => RecentChatAttention.none,
+        DeviceRecentAttention.unread => RecentChatAttention.unread,
+        DeviceRecentAttention.awaitingAnswer =>
+          RecentChatAttention.awaitingAnswer,
+      },
+      open: (context, showChat) => switch (chat.kind) {
+        DeviceRecentKind.orchestrator => _openOrchestrator(
+          context,
+          computerId,
+          chat.ref,
+          showChat,
+        ),
+        _ => _open(
+          context,
+          computerId,
+          chat.ref,
+          chat.worktreeName,
+          showChat,
+          saved: HomeRecentChatLoading(chat: row),
+        ),
+      },
+      cachedTranscript: () {
+        // The Orchestrator's chats keep no transcript on the phone.
+        if (chat.kind == DeviceRecentKind.orchestrator) return null;
+        return _cachedTranscript(computerId, chat.ref);
+      },
+    );
+  }
+
+  /// The computer's name for its Orchestrator, where its chats are listed
+  /// (CAN-10102).
+  String _orchestratorName(String computerId) => orchestratorDisplayName(
+    account.sessions.sessions[computerId]?.chats.connection.orchestratorName,
   );
 
-  ({Widget preview, double bottomInset})? _cachedTranscript(
-    String computerId,
-    DeviceChatRef ref,
-  ) {
+  /// The chat's project, with its worktree's name for a worktree chat, or
+  /// the Orchestrator.
+  String? _subtitle(String computerId, DeviceRecentChat chat) {
+    if (chat.kind == DeviceRecentKind.orchestrator) {
+      return _orchestratorName(computerId);
+    }
+    final overview = account.sessions.sessions[computerId]?.overview;
+    final project =
+        overview?.projects
+            .where((p) => p.id == chat.ref.projectId)
+            .map((p) => p.name)
+            .firstOrNull ??
+        overview?.catalogWorkspaces
+            .where((w) => w.id == chat.ref.projectId)
+            .map((w) => w.name)
+            .firstOrNull;
+    return switch ((project, chat.worktreeName)) {
+      (final project?, final worktree?) => '$project · $worktree',
+      (final project, final worktree) => project ?? worktree,
+    };
+  }
+
+  Widget? _cachedTranscript(String computerId, DeviceChatRef ref) {
     final owner = account.sessions.sessions[computerId];
-    final transcript = owner?.chats.feed.cachedTranscript(ref.key);
-    if (owner == null || transcript == null || transcript.rows.isEmpty) {
+    final feed = owner?.chats.feed;
+    if (owner == null ||
+        feed == null ||
+        feed.cachedTranscript(ref.key) == null) {
       return null;
     }
-    final preview = ListenableBuilder(
+    return ListenableBuilder(
       listenable: account,
       builder: (context, _) {
+        final transcript = feed.cachedTranscript(ref.key);
+        // A copy saved before this launch shows while the computer connects;
+        // one shown since launch only while it is connected.
+        final saved = feed.isSavedTranscript(ref.key);
         final workspaceContext =
             context.watch<WorkspaceContext?>() ??
             const WorkspaceContext.personal();
-        if (!identical(account.sessions.sessions[computerId], owner) ||
-            !owner.chats.online ||
-            owner.scopePending ||
+        if (transcript == null ||
+            transcript.rows.isEmpty ||
+            !identical(account.sessions.sessions[computerId], owner) ||
+            !(owner.chats.online || saved) ||
+            // The saved copy's scope is the saved roster's, which shows until
+            // the live roster replaces it: it stays up while the computer
+            // re-reads ownership after connecting.
+            (owner.scopePending && !saved) ||
             !owner.overview.scope(workspaceContext).includesChat(ref)) {
           return const ChatTranscriptLoading(label: 'Loading conversation…');
         }
-        return CachedChatTranscript(rows: transcript.rows);
+        // The chat screen always reserves its overlay row, so the preview
+        // does too and the messages stay put when the chat lands.
+        return saved
+            ? SavedChatTranscript(rows: transcript.rows)
+            : Padding(
+                padding: const EdgeInsets.only(
+                  bottom: CanopyOverlayAction.stackOffset,
+                ),
+                child: CachedChatTranscript(rows: transcript.rows),
+              );
       },
     );
-    return (
-      preview: preview,
-      bottomInset: transcript.hasTabs ? CanopyOverlayAction.stackOffset : 0,
-    );
+  }
+
+  /// Switches to the chat's computer, then opens [ref]'s Orchestrator Work
+  /// Entry at its active chat, as the Orchestrator list does.
+  Future<void> _openOrchestrator(
+    BuildContext context,
+    String computerId,
+    DeviceChatRef ref,
+    Future<void> Function(Widget page) showChat,
+  ) async {
+    final controller = account.sessions.sessions[computerId];
+    if (_opening || controller == null || !controller.chats.online) return;
+    _opening = true;
+    try {
+      final selecting = account.select(computerId);
+      if (!identical(account.sessions.selected, controller)) await selecting;
+      final orchestrator = account.sessions.orchestrator;
+      if (!context.mounted ||
+          !identical(account.sessions.selected, controller) ||
+          orchestrator == null) {
+        return;
+      }
+      var opened = false;
+      orchestrator.setVisible(true);
+      try {
+        await orchestrator.refresh();
+        final entry = orchestrator.entries
+            .where((entry) => entry.id == ref.worktreeId)
+            .firstOrNull;
+        if (entry == null || !context.mounted) return;
+        opened = await orchestrator.open(entry);
+        if (!opened || !context.mounted) return;
+        await showChat(
+          DeviceChatScreen(
+            model: orchestrator.chats,
+            locationLabel: _orchestratorName(computerId),
+          ),
+        );
+      } finally {
+        orchestrator.setVisible(false);
+        await orchestrator.leaveChat(refreshCatalog: opened);
+      }
+    } finally {
+      _opening = false;
+    }
+  }
+
+  /// Shows [saved], the chat as the phone saved it, until [controller]'s
+  /// computer connects (true) or the page closes first (false). On true,
+  /// [_open] hands [showChat] the live chat screen, which replaces this page
+  /// in the shell: the shell keeps one page, so Back leaves the chat as from
+  /// any other, and closing it completes only the live page's future. This
+  /// page's future is then never completed, which nothing awaits any more.
+  Future<bool> _savedUntilOnline(
+    ComputerConnectController controller,
+    Future<void> Function(Widget page) showChat,
+    Widget saved,
+  ) async {
+    final online = Completer<bool>();
+    void check() {
+      if (controller.chats.online && !online.isCompleted) online.complete(true);
+    }
+
+    // The overview and the chats notify apart; either may report the
+    // connection first.
+    final changes = Listenable.merge([controller, controller.chats]);
+    changes.addListener(check);
+    try {
+      _opening = true;
+      final closed = showChat(saved).then((_) => false);
+      check();
+      return await Future.any([online.future, closed]);
+    } finally {
+      _opening = false;
+      changes.removeListener(check);
+    }
   }
 
   /// Switches to the chat's computer, so its overview and Home follow, then
@@ -88,10 +242,18 @@ final class ComputerChatRows {
     String computerId,
     DeviceChatRef ref,
     String? worktreeName,
-    Future<void> Function(Widget page) showChat,
-  ) async {
+    Future<void> Function(Widget page) showChat, {
+    required Widget saved,
+  }) async {
     final controller = account.sessions.sessions[computerId];
-    if (_opening || controller == null || !controller.chats.online) return;
+    if (_opening || controller == null) return;
+    final fromSaved = !controller.chats.online;
+    if (fromSaved &&
+        !(controller.chats.feed.isSavedTranscript(ref.key) &&
+            await _savedUntilOnline(controller, showChat, saved) &&
+            context.mounted)) {
+      return;
+    }
     final workspaceContext = context.read<WorkspaceContext?>();
     _opening = true;
     try {
@@ -102,11 +264,15 @@ final class ComputerChatRows {
       if (!identical(account.sessions.selected, controller)) await selecting;
       // Open only what the current context still shows after switching
       // computers; selection listeners may have changed the shell, and a
-      // later selection may have replaced this one.
+      // later selection may have replaced this one. A saved page already on
+      // screen opens the live chat even when the live roster no longer lists
+      // it, so the computer's answer replaces the saved copy rather than
+      // leaving it up for good.
       if (!context.mounted ||
           !identical(account.sessions.selected, controller) ||
           context.read<WorkspaceContext?>() != workspaceContext ||
-          !controller.scopeFor(workspaceContext).includesChat(ref)) {
+          (!fromSaved &&
+              !controller.scopeFor(workspaceContext).includesChat(ref))) {
         return;
       }
       controller.enterChat();
@@ -121,11 +287,7 @@ final class ComputerChatRows {
             worktree: controller.activityContext(ref),
             cachedTranscript: preview == null
                 ? null
-                : (
-                    chatKey: ref.key,
-                    preview: preview.preview,
-                    bottomInset: preview.bottomInset,
-                  ),
+                : (chatKey: ref.key, preview: preview),
           ),
         );
         // The page owned the selection, including tab switches and reconnects

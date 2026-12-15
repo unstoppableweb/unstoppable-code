@@ -306,7 +306,10 @@ impl RelayPort for TestRelay {
     }
     fn close(&self, reason: &str) {
         if !self.closed.swap(true, Ordering::SeqCst) {
-            (self.notify)(Notice::Closed(reason.to_owned()));
+            (self.notify)(Notice::Closed {
+                reason: reason.to_owned(),
+                cause: "closed_by_device".to_owned(),
+            });
         }
     }
     fn probe(&self, _limit: Duration) -> BoxFuture<'_, bool> {

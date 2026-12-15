@@ -55,7 +55,7 @@ extension OrchestratorIntentPatterns on OrchestratorIntent {
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( OrchestratorIntent_SetOnline value)?  setOnline,TResult Function( OrchestratorIntent_SetVisible value)?  setVisible,TResult Function( OrchestratorIntent_ReadCatalog value)?  readCatalog,TResult Function( OrchestratorIntent_CatalogShown value)?  catalogShown,TResult Function( OrchestratorIntent_WatchEntries value)?  watchEntries,TResult Function( OrchestratorIntent_Enter value)?  enter,TResult Function( OrchestratorIntent_Leave value)?  leave,TResult Function( OrchestratorIntent_Answer value)?  answer,TResult Function( OrchestratorIntent_Dismiss value)?  dismiss,TResult Function( OrchestratorIntent_Close value)?  close,required TResult orElse(),}){
+@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( OrchestratorIntent_SetOnline value)?  setOnline,TResult Function( OrchestratorIntent_SetVisible value)?  setVisible,TResult Function( OrchestratorIntent_ReadCatalog value)?  readCatalog,TResult Function( OrchestratorIntent_CatalogShown value)?  catalogShown,TResult Function( OrchestratorIntent_WatchEntries value)?  watchEntries,TResult Function( OrchestratorIntent_Enter value)?  enter,TResult Function( OrchestratorIntent_EnterPrimary value)?  enterPrimary,TResult Function( OrchestratorIntent_Leave value)?  leave,TResult Function( OrchestratorIntent_Answer value)?  answer,TResult Function( OrchestratorIntent_Dismiss value)?  dismiss,TResult Function( OrchestratorIntent_Close value)?  close,required TResult orElse(),}){
 final _that = this;
 switch (_that) {
 case OrchestratorIntent_SetOnline() when setOnline != null:
@@ -64,7 +64,8 @@ return setVisible(_that);case OrchestratorIntent_ReadCatalog() when readCatalog 
 return readCatalog(_that);case OrchestratorIntent_CatalogShown() when catalogShown != null:
 return catalogShown(_that);case OrchestratorIntent_WatchEntries() when watchEntries != null:
 return watchEntries(_that);case OrchestratorIntent_Enter() when enter != null:
-return enter(_that);case OrchestratorIntent_Leave() when leave != null:
+return enter(_that);case OrchestratorIntent_EnterPrimary() when enterPrimary != null:
+return enterPrimary(_that);case OrchestratorIntent_Leave() when leave != null:
 return leave(_that);case OrchestratorIntent_Answer() when answer != null:
 return answer(_that);case OrchestratorIntent_Dismiss() when dismiss != null:
 return dismiss(_that);case OrchestratorIntent_Close() when close != null:
@@ -86,7 +87,7 @@ return close(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( OrchestratorIntent_SetOnline value)  setOnline,required TResult Function( OrchestratorIntent_SetVisible value)  setVisible,required TResult Function( OrchestratorIntent_ReadCatalog value)  readCatalog,required TResult Function( OrchestratorIntent_CatalogShown value)  catalogShown,required TResult Function( OrchestratorIntent_WatchEntries value)  watchEntries,required TResult Function( OrchestratorIntent_Enter value)  enter,required TResult Function( OrchestratorIntent_Leave value)  leave,required TResult Function( OrchestratorIntent_Answer value)  answer,required TResult Function( OrchestratorIntent_Dismiss value)  dismiss,required TResult Function( OrchestratorIntent_Close value)  close,}){
+@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( OrchestratorIntent_SetOnline value)  setOnline,required TResult Function( OrchestratorIntent_SetVisible value)  setVisible,required TResult Function( OrchestratorIntent_ReadCatalog value)  readCatalog,required TResult Function( OrchestratorIntent_CatalogShown value)  catalogShown,required TResult Function( OrchestratorIntent_WatchEntries value)  watchEntries,required TResult Function( OrchestratorIntent_Enter value)  enter,required TResult Function( OrchestratorIntent_EnterPrimary value)  enterPrimary,required TResult Function( OrchestratorIntent_Leave value)  leave,required TResult Function( OrchestratorIntent_Answer value)  answer,required TResult Function( OrchestratorIntent_Dismiss value)  dismiss,required TResult Function( OrchestratorIntent_Close value)  close,}){
 final _that = this;
 switch (_that) {
 case OrchestratorIntent_SetOnline():
@@ -95,7 +96,8 @@ return setVisible(_that);case OrchestratorIntent_ReadCatalog():
 return readCatalog(_that);case OrchestratorIntent_CatalogShown():
 return catalogShown(_that);case OrchestratorIntent_WatchEntries():
 return watchEntries(_that);case OrchestratorIntent_Enter():
-return enter(_that);case OrchestratorIntent_Leave():
+return enter(_that);case OrchestratorIntent_EnterPrimary():
+return enterPrimary(_that);case OrchestratorIntent_Leave():
 return leave(_that);case OrchestratorIntent_Answer():
 return answer(_that);case OrchestratorIntent_Dismiss():
 return dismiss(_that);case OrchestratorIntent_Close():
@@ -113,7 +115,7 @@ return close(_that);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( OrchestratorIntent_SetOnline value)?  setOnline,TResult? Function( OrchestratorIntent_SetVisible value)?  setVisible,TResult? Function( OrchestratorIntent_ReadCatalog value)?  readCatalog,TResult? Function( OrchestratorIntent_CatalogShown value)?  catalogShown,TResult? Function( OrchestratorIntent_WatchEntries value)?  watchEntries,TResult? Function( OrchestratorIntent_Enter value)?  enter,TResult? Function( OrchestratorIntent_Leave value)?  leave,TResult? Function( OrchestratorIntent_Answer value)?  answer,TResult? Function( OrchestratorIntent_Dismiss value)?  dismiss,TResult? Function( OrchestratorIntent_Close value)?  close,}){
+@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( OrchestratorIntent_SetOnline value)?  setOnline,TResult? Function( OrchestratorIntent_SetVisible value)?  setVisible,TResult? Function( OrchestratorIntent_ReadCatalog value)?  readCatalog,TResult? Function( OrchestratorIntent_CatalogShown value)?  catalogShown,TResult? Function( OrchestratorIntent_WatchEntries value)?  watchEntries,TResult? Function( OrchestratorIntent_Enter value)?  enter,TResult? Function( OrchestratorIntent_EnterPrimary value)?  enterPrimary,TResult? Function( OrchestratorIntent_Leave value)?  leave,TResult? Function( OrchestratorIntent_Answer value)?  answer,TResult? Function( OrchestratorIntent_Dismiss value)?  dismiss,TResult? Function( OrchestratorIntent_Close value)?  close,}){
 final _that = this;
 switch (_that) {
 case OrchestratorIntent_SetOnline() when setOnline != null:
@@ -122,7 +124,8 @@ return setVisible(_that);case OrchestratorIntent_ReadCatalog() when readCatalog 
 return readCatalog(_that);case OrchestratorIntent_CatalogShown() when catalogShown != null:
 return catalogShown(_that);case OrchestratorIntent_WatchEntries() when watchEntries != null:
 return watchEntries(_that);case OrchestratorIntent_Enter() when enter != null:
-return enter(_that);case OrchestratorIntent_Leave() when leave != null:
+return enter(_that);case OrchestratorIntent_EnterPrimary() when enterPrimary != null:
+return enterPrimary(_that);case OrchestratorIntent_Leave() when leave != null:
 return leave(_that);case OrchestratorIntent_Answer() when answer != null:
 return answer(_that);case OrchestratorIntent_Dismiss() when dismiss != null:
 return dismiss(_that);case OrchestratorIntent_Close() when close != null:
@@ -143,7 +146,7 @@ return close(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( bool online)?  setOnline,TResult Function( bool visible)?  setVisible,TResult Function()?  readCatalog,TResult Function()?  catalogShown,TResult Function()?  watchEntries,TResult Function( String? entryId)?  enter,TResult Function()?  leave,TResult Function( String chatId,  String requestId,  List<QuestionAnswerView> answers)?  answer,TResult Function( String chatId,  String requestId)?  dismiss,TResult Function()?  close,required TResult orElse(),}) {final _that = this;
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( bool online)?  setOnline,TResult Function( bool visible)?  setVisible,TResult Function()?  readCatalog,TResult Function()?  catalogShown,TResult Function()?  watchEntries,TResult Function( String? entryId)?  enter,TResult Function()?  enterPrimary,TResult Function()?  leave,TResult Function( String chatId,  String requestId,  List<QuestionAnswerView> answers)?  answer,TResult Function( String chatId,  String requestId)?  dismiss,TResult Function()?  close,required TResult orElse(),}) {final _that = this;
 switch (_that) {
 case OrchestratorIntent_SetOnline() when setOnline != null:
 return setOnline(_that.online);case OrchestratorIntent_SetVisible() when setVisible != null:
@@ -151,7 +154,8 @@ return setVisible(_that.visible);case OrchestratorIntent_ReadCatalog() when read
 return readCatalog();case OrchestratorIntent_CatalogShown() when catalogShown != null:
 return catalogShown();case OrchestratorIntent_WatchEntries() when watchEntries != null:
 return watchEntries();case OrchestratorIntent_Enter() when enter != null:
-return enter(_that.entryId);case OrchestratorIntent_Leave() when leave != null:
+return enter(_that.entryId);case OrchestratorIntent_EnterPrimary() when enterPrimary != null:
+return enterPrimary();case OrchestratorIntent_Leave() when leave != null:
 return leave();case OrchestratorIntent_Answer() when answer != null:
 return answer(_that.chatId,_that.requestId,_that.answers);case OrchestratorIntent_Dismiss() when dismiss != null:
 return dismiss(_that.chatId,_that.requestId);case OrchestratorIntent_Close() when close != null:
@@ -173,7 +177,7 @@ return close();case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( bool online)  setOnline,required TResult Function( bool visible)  setVisible,required TResult Function()  readCatalog,required TResult Function()  catalogShown,required TResult Function()  watchEntries,required TResult Function( String? entryId)  enter,required TResult Function()  leave,required TResult Function( String chatId,  String requestId,  List<QuestionAnswerView> answers)  answer,required TResult Function( String chatId,  String requestId)  dismiss,required TResult Function()  close,}) {final _that = this;
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( bool online)  setOnline,required TResult Function( bool visible)  setVisible,required TResult Function()  readCatalog,required TResult Function()  catalogShown,required TResult Function()  watchEntries,required TResult Function( String? entryId)  enter,required TResult Function()  enterPrimary,required TResult Function()  leave,required TResult Function( String chatId,  String requestId,  List<QuestionAnswerView> answers)  answer,required TResult Function( String chatId,  String requestId)  dismiss,required TResult Function()  close,}) {final _that = this;
 switch (_that) {
 case OrchestratorIntent_SetOnline():
 return setOnline(_that.online);case OrchestratorIntent_SetVisible():
@@ -181,7 +185,8 @@ return setVisible(_that.visible);case OrchestratorIntent_ReadCatalog():
 return readCatalog();case OrchestratorIntent_CatalogShown():
 return catalogShown();case OrchestratorIntent_WatchEntries():
 return watchEntries();case OrchestratorIntent_Enter():
-return enter(_that.entryId);case OrchestratorIntent_Leave():
+return enter(_that.entryId);case OrchestratorIntent_EnterPrimary():
+return enterPrimary();case OrchestratorIntent_Leave():
 return leave();case OrchestratorIntent_Answer():
 return answer(_that.chatId,_that.requestId,_that.answers);case OrchestratorIntent_Dismiss():
 return dismiss(_that.chatId,_that.requestId);case OrchestratorIntent_Close():
@@ -199,7 +204,7 @@ return close();}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( bool online)?  setOnline,TResult? Function( bool visible)?  setVisible,TResult? Function()?  readCatalog,TResult? Function()?  catalogShown,TResult? Function()?  watchEntries,TResult? Function( String? entryId)?  enter,TResult? Function()?  leave,TResult? Function( String chatId,  String requestId,  List<QuestionAnswerView> answers)?  answer,TResult? Function( String chatId,  String requestId)?  dismiss,TResult? Function()?  close,}) {final _that = this;
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( bool online)?  setOnline,TResult? Function( bool visible)?  setVisible,TResult? Function()?  readCatalog,TResult? Function()?  catalogShown,TResult? Function()?  watchEntries,TResult? Function( String? entryId)?  enter,TResult? Function()?  enterPrimary,TResult? Function()?  leave,TResult? Function( String chatId,  String requestId,  List<QuestionAnswerView> answers)?  answer,TResult? Function( String chatId,  String requestId)?  dismiss,TResult? Function()?  close,}) {final _that = this;
 switch (_that) {
 case OrchestratorIntent_SetOnline() when setOnline != null:
 return setOnline(_that.online);case OrchestratorIntent_SetVisible() when setVisible != null:
@@ -207,7 +212,8 @@ return setVisible(_that.visible);case OrchestratorIntent_ReadCatalog() when read
 return readCatalog();case OrchestratorIntent_CatalogShown() when catalogShown != null:
 return catalogShown();case OrchestratorIntent_WatchEntries() when watchEntries != null:
 return watchEntries();case OrchestratorIntent_Enter() when enter != null:
-return enter(_that.entryId);case OrchestratorIntent_Leave() when leave != null:
+return enter(_that.entryId);case OrchestratorIntent_EnterPrimary() when enterPrimary != null:
+return enterPrimary();case OrchestratorIntent_Leave() when leave != null:
 return leave();case OrchestratorIntent_Answer() when answer != null:
 return answer(_that.chatId,_that.requestId,_that.answers);case OrchestratorIntent_Dismiss() when dismiss != null:
 return dismiss(_that.chatId,_that.requestId);case OrchestratorIntent_Close() when close != null:
@@ -512,6 +518,38 @@ as String?,
 
 
 }
+
+/// @nodoc
+
+
+class OrchestratorIntent_EnterPrimary extends OrchestratorIntent {
+  const OrchestratorIntent_EnterPrimary(): super._();
+  
+
+
+
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is OrchestratorIntent_EnterPrimary);
+}
+
+
+@override
+int get hashCode => runtimeType.hashCode;
+
+@override
+String toString() {
+  return 'OrchestratorIntent.enterPrimary()';
+}
+
+
+}
+
+
+
 
 /// @nodoc
 

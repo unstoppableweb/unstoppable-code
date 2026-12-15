@@ -329,7 +329,7 @@ final class RustChatReader implements DeviceChatReader {
       current = _state = DeviceChatState(ref);
     }
     current.header = selected.header;
-    feed._apply(selected.feed, ref, hasTabs: selected.header.tabs.isNotEmpty);
+    feed._apply(selected.feed, ref);
     _seen
       ..remove(ref.key)
       ..[ref.key] = (state: current, composer: _composer);
@@ -373,7 +373,7 @@ final class RustReadMarker implements DeviceChatReadMarker {
   void dispose() {}
 }
 
-const ComputerTranscript _noFeed = (messages: [], rows: [], hasTabs: false);
+const ComputerTranscript _noFeed = (messages: [], rows: []);
 
 /// The Rust-grouped feed: applies the core's keyed feed ops to an immutable
 /// row list, keeping each unchanged row (and message) the same object so
@@ -402,10 +402,53 @@ final class RustChatFeed implements ComputerChatFeed {
   /// The last view of each recent chat, by key.
   final _shown = <String, ComputerTranscript>{};
 
+  /// What the phone saved of recent chats before this launch, by key: each
+  /// chat read from the core and built, apart from the selection's rows, only
+  /// when it is first asked for.
+  final _saved = <String, ComputerTranscript?>{};
+
+  /// Chats shown live with messages this launch: their saved copy is older
+  /// than what was shown, even once [_shown] evicts them.
+  final _shownLive = <String>{};
+
+  ComputerTranscript? _savedTranscript(String chatKey) =>
+      _shownLive.contains(chatKey) ? null : _savedEntry(chatKey);
+
+  ComputerTranscript? _savedEntry(String chatKey) => _saved.putIfAbsent(
+    chatKey,
+    () {
+      final saved = service.savedTranscript(chatKey: chatKey);
+      if (saved == null) return null;
+      final chat = DeviceChatRef(
+        projectId: saved.chat.projectId,
+        worktreeId: saved.chat.worktreeId,
+        id: saved.chat.id,
+        title: saved.chat.title,
+      );
+      final transcript = (RustChatFeed(
+        service,
+        () => chat.key,
+      ).._apply(saved.feed, chat))._shown[chat.key];
+      return transcript == null || transcript.rows.isEmpty ? null : transcript;
+    },
+  );
+
+  /// What this launch showed of [chatKey], once it has rows: a hydrating
+  /// chat's empty feed never replaces the saved copy.
+  ComputerTranscript? _shownRows(String chatKey) => switch (_shown[chatKey]) {
+    final shown? when shown.rows.isNotEmpty => shown,
+    _ => null,
+  };
+
   ComputerTranscript get _view => _shown[_selected()] ?? _noFeed;
 
   @override
-  ComputerTranscript? cachedTranscript(String chatKey) => _shown[chatKey];
+  ComputerTranscript? cachedTranscript(String chatKey) =>
+      _shownRows(chatKey) ?? _savedTranscript(chatKey);
+
+  @override
+  bool isSavedTranscript(String chatKey) =>
+      _shownRows(chatKey) == null && _savedTranscript(chatKey) != null;
 
   @override
   List<ChatMessage> get messages => _view.messages;
@@ -439,19 +482,16 @@ final class RustChatFeed implements ComputerChatFeed {
     _rows = const [];
   }
 
-  void _apply(
-    core.FeedFrame frame,
-    DeviceChatRef chat, {
-    required bool hasTabs,
-  }) {
+  void _apply(core.FeedFrame frame, DeviceChatRef chat) {
     if (frame.reset || chat.key != _key) _clear();
     _key = chat.key;
     _chatId = chat.id;
     _build(frame, chat.id);
     _shown
       ..remove(chat.key)
-      ..[chat.key] = (messages: _order, rows: _rows, hasTabs: hasTabs);
+      ..[chat.key] = (messages: _order, rows: _rows);
     if (_shown.length > _cachedChats) _shown.remove(_shown.keys.first);
+    if (_rows.isNotEmpty) _shownLive.add(chat.key);
   }
 
   void _build(core.FeedFrame frame, String chatId) {

@@ -26,6 +26,13 @@ pub struct OrchestratorEntryView {
     pub unread: bool,
 }
 
+/// The Orchestrator's Primary chat, which the list pins above its Tasks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrchestratorPrimaryView {
+    pub chat_id: String,
+    pub title: String,
+}
+
 /// A tool request the desktop asks the user to answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolQuestionView {
@@ -42,6 +49,9 @@ pub struct OrchestratorView {
     pub questions: Vec<ToolQuestionView>,
     /// Bumped when pushes call for a fresh list; the host refreshes then.
     pub refreshes: u64,
+    /// The Primary chat while the desktop names one (the Bots experiment
+    /// is on) and its scope holds it open, as of the last list read.
+    pub primary: Option<OrchestratorPrimaryView>,
 }
 
 /// An Orchestrator intent. Each variant's doc ends with when it resolves.
@@ -75,6 +85,9 @@ pub enum OrchestratorIntent {
     WatchEntries,
     /// Opens the entry's active tab or creates one. With no entry, starts a new chat.
     Enter { entry_id: Option<String> },
+    /// Opens the Orchestrator's Primary chat while the desktop names one
+    /// (the Bots experiment is on), else starts a new chat.
+    EnterPrimary,
     /// The chat was left.
     ///
     /// Resolves when applied.
@@ -150,6 +163,10 @@ impl From<cc_core::OrchestratorView> for OrchestratorView {
             entries: v.entries.into_iter().map(Into::into).collect(),
             questions: v.questions.into_iter().map(Into::into).collect(),
             refreshes: v.refreshes,
+            primary: v.primary.map(|p| OrchestratorPrimaryView {
+                chat_id: p.chat_id,
+                title: p.title,
+            }),
         }
     }
 }
@@ -164,6 +181,7 @@ impl From<OrchestratorIntent> for cc_core::OrchestratorIntent {
             I::CatalogShown => Self::CatalogShown,
             I::WatchEntries => Self::WatchEntries,
             I::Enter { entry_id } => Self::Enter { entry_id },
+            I::EnterPrimary => Self::EnterPrimary,
             I::Leave => Self::Leave,
             I::Answer {
                 chat_id,

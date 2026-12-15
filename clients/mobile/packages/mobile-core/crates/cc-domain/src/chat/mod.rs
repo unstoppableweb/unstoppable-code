@@ -8,6 +8,7 @@
 //! Dart cast keeps its outcome: a `deviceLinkObject` or `deviceLinkString`
 //! failure is [`Thrown::Invalid`] (a `DeviceLinkException`), any other cast
 //! [`Thrown::Cast`] (a `TypeError`).
+pub mod bot;
 mod scope;
 pub mod send;
 

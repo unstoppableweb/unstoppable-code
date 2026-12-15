@@ -183,6 +183,9 @@ pub(crate) struct Inner {
     pub(crate) store: Arc<dyn StorePort>,
     relays: Arc<dyn RelayConnector>,
     pub(crate) cache: Cache,
+    /// A sign-out's delete of the saved copies failed and is retried before
+    /// any is read or written (`saved::clear`).
+    pub(crate) clear_pending: std::sync::atomic::AtomicBool,
     relay: Mutex<RelaySlot>,
     reporting: Mutex<Reporting>,
     relay_open: tokio::sync::Mutex<()>,
@@ -454,6 +457,7 @@ impl Inner {
             store,
             relays,
             cache: Cache::default(),
+            clear_pending: Default::default(),
             relay: Mutex::new(RelaySlot::default()),
             reporting: Mutex::default(),
             relay_open: tokio::sync::Mutex::new(()),
@@ -508,7 +512,7 @@ impl Inner {
         } else if reporting.opening != opening {
             return;
         }
-        if matches!(notice, Notice::Closed(_)) {
+        if matches!(notice, Notice::Closed { .. }) {
             // An announced relay's last notice.
             reporting.opening = 0;
         }
@@ -520,8 +524,9 @@ impl Inner {
             Notice::Peers(peers) => BridgeEvent::Peers {
                 peers_json: Value::from(self.annotate(peers.clone())).to_string(),
             },
-            Notice::Closed(reason) => BridgeEvent::RelayClosed {
+            Notice::Closed { reason, cause } => BridgeEvent::RelayClosed {
                 reason: reason.clone(),
+                cause: cause.clone(),
             },
         };
         self.signal(Signal::Relay(reporting.seq, notice));
@@ -890,7 +895,13 @@ impl Inner {
         if taken.relay.is_some() {
             let opening = lock(&self.reporting).opening;
             if opening != 0 {
-                self.notice(opening, Notice::Closed(LOCAL_CLOSE.into()));
+                self.notice(
+                    opening,
+                    Notice::Closed {
+                        reason: LOCAL_CLOSE.into(),
+                        cause: "closed_by_device".into(),
+                    },
+                );
             }
         }
         taken
@@ -1626,6 +1637,9 @@ impl Inner {
                 self.cache.clear_computer(&account, peer);
             }
             if forget {
+                if let Some(account) = scope.account() {
+                    crate::saved::forget(self, &account, peer)?;
+                }
                 self.store.forget_pin(peer)?;
             }
             Ok(())

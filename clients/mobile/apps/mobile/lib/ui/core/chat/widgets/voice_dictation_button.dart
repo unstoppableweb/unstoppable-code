@@ -1,11 +1,12 @@
 import 'package:flutter/material.dart';
+import 'package:mobile/core/design-system/composer/canopy_composer_action.dart';
 import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/chat/view_models/voice_dictation_controller.dart';
 
-/// Composer microphone, sized and shaped like the toolbar's plan and fast
-/// controls. State styling mirrors desktop `VoiceInputButton`: a plain mic
+/// Composer microphone, a circle the size of Send with the muted fill and a
+/// 48px touch target. State styling mirrors desktop `VoiceInputButton`: a mic
 /// while idle, a progress ring while the microphone opens, the stop tint
 /// while listening, and a faded error tint after a failure so the next tap
 /// reads as a retry. [tooltip] doubles as the accessible label.
@@ -16,7 +17,7 @@ class VoiceDictationButton extends StatelessWidget {
     required this.onPressed,
   });
 
-  static const double dimension = 32;
+  static const double dimension = CanopyComposerAction.diameter;
 
   final VoiceDictationState state;
   final VoidCallback? onPressed;
@@ -48,10 +49,10 @@ class VoiceDictationButton extends StatelessWidget {
         style: IconButton.styleFrom(
           backgroundColor: listening
               ? error.withValues(alpha: 0.1)
-              : Colors.transparent,
+              : colors['bg-muted'],
           disabledBackgroundColor: listening
               ? error.withValues(alpha: 0.1)
-              : Colors.transparent,
+              : colors['bg-muted'],
           foregroundColor: foreground,
           disabledForegroundColor: colors.disabledTint,
           highlightColor: colors.foreground.withValues(alpha: 0.12),
@@ -60,15 +61,13 @@ class VoiceDictationButton extends StatelessWidget {
           padding: EdgeInsets.zero,
           minimumSize: const Size.square(dimension),
           fixedSize: const Size.square(dimension),
-          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          tapTargetSize: MaterialTapTargetSize.padded,
           visualDensity: VisualDensity.standard,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(AppRadii.md),
-          ),
+          shape: const CircleBorder(),
         ).copyWith(splashFactory: InkRipple.splashFactory),
         icon: state == VoiceDictationState.connecting
             ? SizedBox.square(
-                dimension: 16,
+                dimension: CanopyComposerAction.iconSize,
                 child: CircularProgressIndicator(
                   strokeWidth: 2,
                   color: foreground,
@@ -76,7 +75,7 @@ class VoiceDictationButton extends StatelessWidget {
               )
             : CanopyIcon(
                 glyph: CanopyGlyph.microphone,
-                size: 16,
+                size: CanopyComposerAction.iconSize,
                 tint: enabled ? foreground : colors.disabledTint,
               ),
       ),

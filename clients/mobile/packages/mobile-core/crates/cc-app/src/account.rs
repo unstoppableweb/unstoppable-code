@@ -511,13 +511,19 @@ impl Inner {
     /// reports a sign-in by then, a session taken after the one dropped
     /// (an adoption or sign-in that enters its own account), this leaves
     /// nothing, so it never ends that session's scope.
+    ///
+    /// What the phone saved to show before its computers answer is deleted
+    /// under the same lock: a write of the ended scope either landed before
+    /// and is deleted, or finds the scope ended and writes nothing.
     pub(crate) async fn leave_account(&self, code: &'static str) {
         let retired = {
             let mut writers = lock(&self.writers);
             if self.reported().is_some() {
                 return;
             }
-            self.retire(&mut writers, Some(None), code)
+            let retired = self.retire(&mut writers, Some(None), code);
+            crate::saved::clear(self);
+            retired
         };
         self.left_scope(retired).await;
     }

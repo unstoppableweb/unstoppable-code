@@ -10,7 +10,7 @@ import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'overview.freezed.dart';
 
 // These functions are ignored because they are not marked as `pub`: `new`, `overviewed`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
 
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner< OverviewService>>
 abstract class OverviewService implements RustOpaqueInterface {
@@ -44,9 +44,10 @@ abstract class OverviewService implements RustOpaqueInterface {
   /// Resolves when settled, with the catalog read.
   Future<CatalogView> readCatalog();
 
-  /// Indexes of recent rows, newest first, with a cap per computer.
+  /// Indexes of recent rows: those that need the person first, then
+  /// newest first, with a cap per computer.
   static Uint32List recentOrder({
-    required List<List<int?>> computers,
+    required List<List<RecentOrderKey>> computers,
     required int limit,
   }) => CoreBridge.instance.api.crateApiOverviewOverviewServiceRecentOrder(
     computers: computers,
@@ -381,6 +382,10 @@ class OverviewView {
   final String? errorChannel;
   final bool hasInventory;
 
+  /// Some of what this view shows (the roster or Recents) is the copy
+  /// the phone saved, not yet replaced by what the computer answers.
+  final bool saved;
+
   /// How many refreshes started: hosts that read beside the overview
   /// (clone jobs) re-read on each.
   final int refreshes;
@@ -418,6 +423,7 @@ class OverviewView {
     this.errorCode,
     this.errorChannel,
     required this.hasInventory,
+    required this.saved,
     required this.refreshes,
     required this.projects,
     required this.worktrees,
@@ -445,6 +451,7 @@ class OverviewView {
       errorCode.hashCode ^
       errorChannel.hashCode ^
       hasInventory.hashCode ^
+      saved.hashCode ^
       refreshes.hashCode ^
       const DeepCollectionEquality().hash(projects) ^
       const DeepCollectionEquality().hash(worktrees) ^
@@ -474,6 +481,7 @@ class OverviewView {
           errorCode == other.errorCode &&
           errorChannel == other.errorChannel &&
           hasInventory == other.hasInventory &&
+          saved == other.saved &&
           refreshes == other.refreshes &&
           const DeepCollectionEquality().equals(projects, other.projects) &&
           const DeepCollectionEquality().equals(worktrees, other.worktrees) &&
@@ -641,12 +649,16 @@ enum RecentAttention { none, unread, awaitingAnswer }
 
 class RecentChatView {
   final ChatRefView chat;
+  final RecentKind kind;
+
+  /// The worktree's name; null for Cowork and Orchestrator chats.
   final String? worktreeName;
   final int? activityAtMs;
   final RecentAttention attention;
 
   const RecentChatView({
     required this.chat,
+    required this.kind,
     this.worktreeName,
     this.activityAtMs,
     required this.attention,
@@ -655,6 +667,7 @@ class RecentChatView {
   @override
   int get hashCode =>
       chat.hashCode ^
+      kind.hashCode ^
       worktreeName.hashCode ^
       activityAtMs.hashCode ^
       attention.hashCode;
@@ -665,9 +678,34 @@ class RecentChatView {
       other is RecentChatView &&
           runtimeType == other.runtimeType &&
           chat == other.chat &&
+          kind == other.kind &&
           worktreeName == other.worktreeName &&
           activityAtMs == other.activityAtMs &&
           attention == other.attention;
+}
+
+/// Where a recent chat lives.
+enum RecentKind { worktree, cowork, orchestrator }
+
+/// A recent row as [`OverviewService::recent_order`] reads it.
+class RecentOrderKey {
+  final int? activityAtMs;
+
+  /// A question to answer or a tool call to approve.
+  final bool needsYou;
+
+  const RecentOrderKey({this.activityAtMs, required this.needsYou});
+
+  @override
+  int get hashCode => activityAtMs.hashCode ^ needsYou.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is RecentOrderKey &&
+          runtimeType == other.runtimeType &&
+          activityAtMs == other.activityAtMs &&
+          needsYou == other.needsYou;
 }
 
 class RecentsView {

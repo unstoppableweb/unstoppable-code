@@ -47,12 +47,12 @@ pub use bridge::{
     PublicIdentity, RelayStatus, SessionCall, TransportBridge,
 };
 pub use chats::{
-    AttachmentView, ChatFailure, ChatFailureKind, ChatFrame, ChatFrames, ChatHeaderView,
-    ChatIntent, ChatOutcome, ChatRole, ChatSettled, ChatTabView, ChatsService, DraftView,
-    FeedFrame, FeedItem, FeedOp, FeedRow, FeedbackSeedView, FeedbackTurnView, MessageRef,
-    MessageStatus, MessageView, PartView, PendingSendView, ResultsRef, SelectionFrame,
-    StepCategoryView, StepCountView, StepRef, TimerView, ToolResultView, ToolResultsView,
-    WatcherEntryView, WatcherFiredView,
+    AttachmentView, BotColorView, BotGlyphView, BotIdentityView, ChatFailure, ChatFailureKind,
+    ChatFrame, ChatFrames, ChatHeaderView, ChatIntent, ChatOutcome, ChatRole, ChatSettled,
+    ChatTabView, ChatsService, DraftView, FeedFrame, FeedItem, FeedOp, FeedRow, FeedbackSeedView,
+    FeedbackTurnView, MessageRef, MessageStatus, MessageView, PartView, PendingSendView,
+    ResultsRef, SelectionFrame, StepCategoryView, StepCountView, StepRef, TimerView,
+    ToolResultView, ToolResultsView, WatcherEntryView, WatcherFiredView,
 };
 pub use composer::{
     AgentModelView, AgentSelectionView, AutoRowView, AvailabilityView, CatalogStatusView,
@@ -82,15 +82,16 @@ pub use home::{
     TaskFailure, TaskFailureKind, TaskModelView, TaskStep, TaskStepResult,
 };
 pub use orchestrator::{
-    OrchestratorEntryView, OrchestratorIntent, OrchestratorOutcome, OrchestratorService,
-    OrchestratorSettled, OrchestratorView, OrchestratorViews, ToolQuestionView,
+    OrchestratorEntryView, OrchestratorIntent, OrchestratorOutcome, OrchestratorPrimaryView,
+    OrchestratorService, OrchestratorSettled, OrchestratorView, OrchestratorViews,
+    ToolQuestionView,
 };
 pub use overview::{
     AttentionEntryView, AttentionView, CatalogView, CatalogWorkspaceView, ChatRefView,
     ContextScopeView, CoworkChatView, CoworkScopeView, MergeQueueView, NotificationSpaceView,
     OverviewService, OverviewView, OwnerView, PrStatusView, ProjectView, RecentAttention,
-    RecentChatView, RecentsView, SkippedWorktreeView, WorktreeChatsView, WorktreeLoad,
-    WorktreeRowView, WorktreeStatus, WorktreeView,
+    RecentChatView, RecentKind, RecentOrderKey, RecentsView, SkippedWorktreeView,
+    WorktreeChatsView, WorktreeLoad, WorktreeRowView, WorktreeStatus, WorktreeView,
 };
 pub use pipelines::{
     ChatActivityView, ChatActivityViews, DispatchFormView, FormRulesView, PipelineAction,
