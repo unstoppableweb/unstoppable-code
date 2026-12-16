@@ -92,7 +92,7 @@ export async function resolveGitHubCliScope(
 }
 
 /** The header GitHub expects: a JWT as bearer, any other token as `token`. */
-function authorizationFor(material: Uint8Array): string {
+export function authorizationFor(material: Uint8Array): string {
   const bare = new TextDecoder()
     .decode(material)
     .replace(/^(token|bearer) +/i, '');

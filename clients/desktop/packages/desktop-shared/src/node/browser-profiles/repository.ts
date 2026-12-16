@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readdir, rm } from 'node:fs/promises';
 import { isDeepStrictEqual } from 'node:util';
-import { dirname, join } from 'node:path';
+import { basename, dirname, isAbsolute, join, sep } from 'node:path';
 import { StorageOutcomeUnknownError } from '@canopy/core-runtime/storage';
 import {
   browserTaskScopeTuple,
@@ -28,6 +28,7 @@ import {
 } from '@canopy/execution-engine/node/lib/atomic-file';
 import {
   errorCode,
+  resolveOnDisk,
   isProfileJsonTemporary,
   readProfileJson,
   withProfileWriter,
@@ -293,6 +294,41 @@ function assertCatalog(value: unknown): asserts value is Catalog {
 function validateCatalog(value: unknown): Catalog {
   assertCatalog(value);
   return value;
+}
+
+/**
+ * The same partition directory name under a different session data root.
+ * The roots are compared on disk, so a root linked to the other one is the
+ * same root and never re-homed.
+ */
+async function isOtherSessionRootLocator(
+  recorded: unknown,
+  current: string,
+): Promise<boolean> {
+  if (
+    typeof recorded !== 'string' ||
+    !isAbsolute(recorded) ||
+    !isAbsolute(current) ||
+    basename(recorded) !== basename(current) ||
+    dirname(recorded) === dirname(current)
+  )
+    return false;
+  const [recordedRoot, currentRoot, recordedStore, currentStore] =
+    await Promise.all([
+      resolveOnDisk(dirname(recorded)),
+      resolveOnDisk(dirname(current)),
+      resolveOnDisk(recorded),
+      resolveOnDisk(current),
+    ]);
+  // The recorded store may be linked to this app's one, or into or around it.
+  const within = (inner: string, outer: string): boolean =>
+    inner === outer ||
+    inner.startsWith(outer.endsWith(sep) ? outer : outer + sep);
+  return (
+    recordedRoot !== currentRoot &&
+    !within(recordedStore, currentStore) &&
+    !within(currentStore, recordedStore)
+  );
 }
 
 /** Async, process-crash recoverable metadata. All methods serialize desktop/CLI writers. */
@@ -932,16 +968,27 @@ export class BrowserProfileRepository {
       return slots;
     });
   }
+  /**
+   * Records where the runtime keeps a profile generation's storage. Resolves
+   * true when an earlier locator was re-homed: it named the same partition
+   * directory under another session data root on disk. That happens when
+   * this metadata was written by another app identity (the Internal build's
+   * data root is cloned from the shared root, but each app keeps its own
+   * Electron session data) or this app's session data moved. The caller has
+   * already verified `nativePath` is this app's own directory for the
+   * partition; the old directory is never adopted or deleted. Any other
+   * change still requires recovery.
+   */
   async recordNativePath(
     profileId: string,
     generation: number,
     nativePath: string,
-  ): Promise<void> {
-    await this.mutate(
+  ): Promise<boolean> {
+    return this.mutate(
       randomUUID(),
       ['nativePath', profileId, generation, nativePath],
       undefined,
-      (catalog) => {
+      async (catalog) => {
         const stored = activeProfile(catalog, profileId);
         if (
           !stored ||
@@ -952,13 +999,20 @@ export class BrowserProfileRepository {
             'profile_unavailable',
             'Browser storage generation is no longer active.',
           );
-        if (stored.nativePath && stored.nativePath !== nativePath)
+        const rehomed = !!stored.nativePath && stored.nativePath !== nativePath;
+        if (
+          rehomed &&
+          !(await isOtherSessionRootLocator(
+            stored.nativePath ?? '',
+            nativePath,
+          ))
+        )
           throw new BrowserProfileError(
             'recovery_required',
             'Browser native storage moved unexpectedly.',
           );
         stored.nativePath = nativePath;
-        return null;
+        return rehomed;
       },
     );
   }

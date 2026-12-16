@@ -57,7 +57,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { ChatTabPluginSelections } from '@canopy/protocol/plugins/selections';
-import { BotHomeUnavailableError, customBotLifecycleProbe } from '../bot-home';
+import { BotHomeUnavailableError, getBotHomeService } from '../bot-home';
 import { resetResolvedCanopyDataDirForTests } from '@canopy/desktop-shared/canopy-paths';
 import { getCustomBotSettingsFilePath } from '../../lib/paths';
 import { projectIdForBotId, type BotId } from '@canopy/protocol/chat-targets';
@@ -130,8 +130,6 @@ import {
   AgentSharingHostError,
   toAgentSharingOperationError,
 } from '@canopy/core-runtime/node/agent/sharing';
-import type * as ResourceContextErrorModule from '../../lib/resource-context-error';
-import { BRAND as CURRENT_BRAND } from '@canopy/brand/current';
 import {
   SHARED_BOT_WORKFLOW_HASH_MESSAGE,
   SHARED_BOT_WORKFLOW_INPUT_NAME_MESSAGE,
@@ -277,7 +275,6 @@ import {
   type BotShareImportRequest,
   type BotShareImportResponse,
   type BotShareInspectImportResponse,
-  type BotShareRecordState,
   type BotShareState,
   type BotSharePublishResponse,
   type BotShareStopResponse,
@@ -286,21 +283,15 @@ import {
 } from '@canopy/desktop-shared/lib/bot-share';
 import { buildSync } from 'esbuild';
 import {
-  createBotShareHandlers,
-  type BotShareHandlerDependencies,
-} from '../../ipc/bot-share';
+  createBotShareHandlers as createCoreBotShareHandlers,
+  type BotShareErrorClasses,
+  type BotShareHandlerDependencies as CoreBotShareHandlerDependencies,
+  type BotShareHandlers as CoreBotShareHandlers,
+} from '@canopy/core-runtime/node/bots/share/handlers';
 import type * as BotShareModule from '../../ipc/bot-share';
-import {
-  BOT_SHARE_MAIN_ERRORS,
-  getRegisteredBotShareHandlers,
-  registerBotShareHandlers,
-  registerBotShareImportHandlers,
-  type BotShareModuleLoader,
-} from '../../ipc/bot-share-lazy';
-import { isBotShareServedByDaemon } from '../../lib/daemon-bots-share-route';
+import { registerBotShareImportHandlers } from '../../ipc/bot-share-lazy';
 import { createBotSettingsHandlers } from '../../ipc/bot-settings';
 import { createDesktopRuntime } from '../../canopy-runtime/desktop-runtime';
-import { BOT_ARCHIVE_SHARE_REFUSALS } from '../../canopy-runtime/core-bots-adapter';
 import {
   REMOTE_BRIDGE_CLIENT_INSTANCE_PREFIX,
   REMOTE_DEVICE_PRINCIPAL_PREFIX,
@@ -317,12 +308,14 @@ import {
   type BotDeletionService,
 } from '../deletion';
 import {
+  BotShareNotAllowedError,
+  BotShareSettingsUnreadableError,
   buildSharedBotDocument,
   type BuildSharedBotDocumentDependencies,
   type BuiltSharedBotDocument,
   type SharedBotInclude,
 } from '../share/build-shared-bot-document';
-import { buildMainSharedBotDocument } from '../share/main-bot-share';
+import { buildMainSharedBotDocuments } from '../share/main-bot-share';
 import {
   chatAutomationToPipeline,
   type ChatAutomationTrigger,
@@ -355,8 +348,6 @@ import {
   normalizeBotSettings,
   parseBotShareForCleanup,
   readBotSettings,
-  readBotShareForCleanup,
-  recordBotShare,
   updateBotSettings,
   getBotSettingsStore,
   dismissedInstalledFrom,
@@ -516,6 +507,45 @@ function catalogMarketplace(
  * CAN-10047: the IPC handler main registered for `channel`, from the
  * electron mock, called as the renderer's invoke would.
  */
+/**
+ * CAN-9910: Share, Publish update and Stop sharing run in core-daemon, on
+ * core-runtime's share state machine (`node/bots/share/handlers`); main
+ * registers only the daemon channels. These goldens drive that state machine
+ * on main's settings store, cloud client and error classes.
+ */
+type BotShareHandlerDependencies = CoreBotShareHandlerDependencies<
+  IpcMainInvokeEvent,
+  CanopyCloudCredentialContext
+>;
+const BOT_SHARE_MAIN_ERRORS: BotShareErrorClasses = {
+  BotHomeUnavailableError,
+  BotShareNotAllowedError,
+  BotShareSettingsUnreadableError,
+  CanopyCloudClientError,
+};
+const createBotShareHandlers = (
+  dependencies: BotShareHandlerDependencies,
+): CoreBotShareHandlers<IpcMainInvokeEvent> =>
+  createCoreBotShareHandlers(dependencies);
+const customBotLifecycleProbe = (): ReturnType<
+  BotShareHandlerDependencies['lifecycleProbe']
+> => getBotHomeService().customBotLifecycleProbe();
+const readBotShareForCleanup = (botId: BotId): Promise<BotShareCleanupRead> =>
+  getBotSettingsStore().readShareForCleanup(botId);
+const recordBotShare = (
+  ...args: Parameters<ReturnType<typeof getBotSettingsStore>['recordShare']>
+): Promise<BotSettingsFile> => getBotSettingsStore().recordShare(...args);
+/** One copy, as the daemon share call's builds make it. */
+async function buildMainSharedBotDocument(
+  botId: BotId,
+  include: SharedBotInclude,
+): Promise<BuiltSharedBotDocument> {
+  const [only] = await buildMainSharedBotDocuments(botId, [include]);
+  if (only === undefined) throw new Error('No copy was built.');
+  if (only.built.status === 'rejected') throw only.built.reason;
+  return only.built.value;
+}
+
 function ipcChannel(
   channel: string,
 ): (event: IpcMainInvokeEvent, request: unknown) => Promise<unknown> {
@@ -533,46 +563,6 @@ function ipcChannel(
   if (handler === undefined) throw new Error(`${channel} is not registered`);
   return (event, request) =>
     Promise.resolve().then(() => handler(event, request));
-}
-
-/**
- * CAN-10047: the share handlers as main registers them: thin channels that
- * load the handlers module with `load` on their first call. These are the
- * in-process channels, main's path where core-daemon doesn't serve sharing
- * (CAN-9910): `servedByDaemon` says which, never the build's selection.
- */
-function throughChannels(
-  dependencies: Omit<BotShareHandlerDependencies, 'errors'>,
-  load: BotShareModuleLoader,
-  servedByDaemon: boolean,
-): ReturnType<typeof createBotShareHandlers> {
-  registerBotShareHandlers(dependencies, load, () => servedByDaemon);
-  const state = ipcChannel(IPC_CHANNELS.botsShareGetState);
-  const publish = ipcChannel(IPC_CHANNELS.botsSharePublish);
-  const stop = ipcChannel(IPC_CHANNELS.botsShareStop);
-  // getState and getRecord both go through the one state channel, which
-  // routes by the request's shape, as the renderer's calls do.
-  return {
-    getState: async (event, request) =>
-      (await state(event, request)) as BotShareState,
-    getRecord: async (event, request) =>
-      (await state(event, request)) as BotShareRecordState,
-    stateOrRecord: async (event, request) =>
-      (await state(event, request)) as BotShareState | BotShareRecordState,
-    publish: async (event, request) =>
-      (await publish(event, request)) as BotSharePublishResponse,
-    stop: async (event, request) =>
-      (await stop(event, request)) as BotShareStopResponse,
-    // CAN-9594: main's delete reaches the same loaded handlers.
-    stopForDelete: (botId, accept) =>
-      getRegisteredBotShareHandlers().stopForDelete(botId, accept),
-    takeDeleteAcceptance: (botId) =>
-      getRegisteredBotShareHandlers().takeDeleteAcceptance(botId),
-    runIfUnshared: (botId, run) =>
-      getRegisteredBotShareHandlers().runIfUnshared(botId, run),
-    stopThenRun: (botId, run) =>
-      getRegisteredBotShareHandlers().stopThenRun(botId, run),
-  };
 }
 
 describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', () => {
@@ -757,16 +747,6 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
         readonly plugins: boolean;
         readonly routines: boolean;
       }) => Promise<BuiltSharedBotDocument>;
-      /**
-       * CAN-10047: runs the handlers through the channels main registers,
-       * loading them with `load` on the first call.
-       */
-      load?: BotShareModuleLoader;
-      /**
-       * CAN-9910: with `load`, whether core-daemon serves sharing; off
-       * unless set, so `load` drives the in-process channels.
-       */
-      servedByDaemon?: boolean;
     } = {},
   ): ShareHarness {
     const realBot = start.realBot;
@@ -922,17 +902,10 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       client,
       webUrl: (path) => `https://cloud.test${path}`,
     };
-    const handlers =
-      start.load === undefined
-        ? createBotShareHandlers({
-            ...dependencies,
-            errors: BOT_SHARE_MAIN_ERRORS,
-          })
-        : throughChannels(
-            dependencies,
-            start.load,
-            start.servedByDaemon ?? false,
-          );
+    const handlers = createBotShareHandlers({
+      ...dependencies,
+      errors: BOT_SHARE_MAIN_ERRORS,
+    });
     return {
       handlers,
       client,
@@ -3315,7 +3288,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
           }
         });
 
-        describe('CAN-9988: an archive stops the share in main first, unless this computer’s person keeps it', () => {
+        describe('CAN-9988, CAN-9910: an archive that stops the share is core-daemon’s; main keeps only an unticked archive by this computer’s person', () => {
           const PERSON: CanopyCallerDescriptor = {
             principalId: 'local-desktop-user',
             clientInstanceId: 'renderer:main',
@@ -3328,126 +3301,66 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
             principalId: `${REMOTE_DEVICE_PRINCIPAL_PREFIX}phone`,
             clientInstanceId: `${REMOTE_BRIDGE_CLIENT_INSTANCE_PREFIX}1`,
           };
-          /** The real dispatcher, archive service and share handlers. */
-          function archiving(
-            f: ShareHarness,
-            beforeArchive?: () => void,
-          ): ReturnType<typeof createDesktopRuntime> {
-            const service = createBotArchiveService({
-              store: getBotRegistryStore(),
-              isEnabled: () => true,
-              log: () => undefined,
-              beginStops: () => [],
-            });
+          /** The real dispatcher and archive service; no share queue in main. */
+          function archiving(): ReturnType<typeof createDesktopRuntime> {
             return createDesktopRuntime({
               botsHost: {
                 store: getBotRegistryStore(),
                 visibility: getBotVisibility(),
                 postCreate: [],
-                archive: {
-                  ...service,
-                  archive: (botId, options) => {
-                    beforeArchive?.();
-                    return service.archive(botId, options);
-                  },
-                },
-                share: f.handlers,
+                archive: createBotArchiveService({
+                  store: getBotRegistryStore(),
+                  isEnabled: () => true,
+                  log: () => undefined,
+                  beginStops: () => [],
+                }),
               },
             });
           }
 
-          it('ticked or no choice stops the share, then archives; unticked keeps it; Remote Control can’t keep it', async () => {
-            const cases = [
-              { name: 'Archive kept', stopSharing: false, caller: PERSON },
-              { name: 'Archive ticked', stopSharing: true, caller: PERSON },
-              { name: 'Archive older', stopSharing: undefined, caller: PERSON },
-              { name: 'Archive RC', stopSharing: false, caller: CONTROLLER },
-            ] as const;
-            for (const { name, stopSharing, caller } of cases) {
+          // The daemon's refusal words for these archives are pinned in the
+          // daemon bots route seam (bot-proposals-golden.test.ts).
+          it('unticked by this computer’s person archives and keeps the share; ticked, no choice or Remote Control goes to core-daemon, which isn’t here: refused, with the Bot active and the share untouched', async () => {
+            for (const [name, stopSharing] of [
+              ['Archive ticked', true],
+              ['Archive older', undefined],
+              ['Archive kept', false],
+            ] as const) {
               const botId = await realBot(name);
               const f = share({ realBot: botId });
               const cloud = keyedCloud(f, []);
               expect((await shareNow(f, botId)).ok).toBe(true);
-              const keeps = name === 'Archive kept';
-              let liveAtArchive = -1;
-              const runtime = archiving(f, () => {
-                liveAtArchive = cloud.live.size;
-              });
-              await runtime.instruction(
+              const recorded = await readBotShareForCleanup(botId);
+              expect(recorded).toMatchObject({ share: { audience: 'team' } });
+              const runtime = archiving();
+              const before = bot(botId);
+              const archived = runtime.instruction(
                 'core.bots.archive',
                 stopSharing === undefined ? { botId } : { botId, stopSharing },
-                { caller },
-              );
-              // The share is gone before the archive starts.
-              expect(liveAtArchive).toBe(keeps ? 1 : 0);
-              expect(cloud.live.size).toBe(keeps ? 1 : 0);
-              expect(bot(botId).archive?.state).toBe('archived');
-            }
-          });
-
-          it('a stop that fails leaves the Bot active and says why in fixed words, here and over Remote Control', async () => {
-            const botId = await realBot('Archive refused');
-            await updateBotSettings(botId, { share: record() });
-            const f = share({ realBot: botId });
-            const runtime = archiving(f);
-            const before = bot(botId);
-            f.client.remove.mockRejectedValueOnce(lostReply());
-            await expect(
-              runtime.instruction(
-                'core.bots.archive',
-                { botId, stopSharing: true },
                 { caller: PERSON },
-              ),
-            ).rejects.toMatchObject({
-              payload: {
-                code: 'core.bots.sharingNotStopped',
-                message: BOT_ARCHIVE_SHARE_REFUSALS.sharing_not_stopped,
-              },
-            });
-            expect(bot(botId)).toEqual(before);
-            f.client.remove.mockRejectedValueOnce(notFound());
-            expect(
-              await writeBotArchiveForIpc(
-                runtime,
-                event,
-                () => CONTROLLER,
-                'core.bots.archive',
-                { botId },
-              ),
-            ).toEqual({
-              ok: false,
-              reason: 'share_unconfirmed',
-              message: BOT_ARCHIVE_SHARE_REFUSALS.share_unconfirmed,
-            });
-            expect(bot(botId)).toEqual(before);
-            expect(await readBotShareForCleanup(botId)).toMatchObject({
-              share: { sharedBotId: SHARED_ID },
-            });
-          });
-
-          it('another window’s Share asked for during the archive waits for it and is refused; nothing stays shared', async () => {
-            const botId = await realBot('Archive raced');
-            const f = share({ realBot: botId });
-            const cloud = keyedCloud(f, []);
-            expect((await shareNow(f, botId)).ok).toBe(true);
-            const preview = await f.handlers.getState(event, { botId });
-            let late: Promise<BotSharePublishResponse> | undefined;
-            const runtime = archiving(f, () => {
-              late = f.handlers.publish(event, {
-                ...TEAM_SHARE,
-                botId,
-                previewContentHash: preview.currentContentHash,
-              });
-            });
-            await runtime.instruction(
-              'core.bots.archive',
-              { botId, stopSharing: true },
-              { caller: PERSON },
-            );
-            expect((await late)?.ok).toBe(false);
-            expect(cloud.live.size).toBe(0);
-            expect(f.client.create).toHaveBeenCalledTimes(1);
-            expect(bot(botId).archive?.state).toBe('archived');
+              );
+              if (stopSharing === false) {
+                await archived;
+                expect(bot(botId).archive?.state).toBe('archived');
+              } else {
+                await expect(archived).rejects.toBeInstanceOf(Error);
+                expect(bot(botId)).toEqual(before);
+                // Remote Control can't keep it, so it goes the same way.
+                const remote = await writeBotArchiveForIpc(
+                  runtime,
+                  event,
+                  () => CONTROLLER,
+                  'core.bots.archive',
+                  { botId, stopSharing: false },
+                );
+                expect(remote.ok).toBe(false);
+                expect(bot(botId)).toEqual(before);
+              }
+              // Main never stopped the share itself.
+              expect(f.client.remove).not.toHaveBeenCalled();
+              expect(cloud.live.size).toBe(1);
+              expect(await readBotShareForCleanup(botId)).toEqual(recorded);
+            }
           });
         });
       });
@@ -5271,85 +5184,34 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       result.reason instanceof Error &&
       result.reason.message.includes(`Error: ${loadFailure}`);
 
-    it('Share, update and Stop run through the channels main registers; registering loads nothing, and two first calls at once load the handlers once', async () => {
-      const load = jest.fn(() => leaf);
-      const f = share({ load });
-      expect(load).not.toHaveBeenCalled();
-      const cloud = keyedCloud(f, ['ok']);
-      const [preview, again] = await Promise.all([f.preview(), f.preview()]);
-      expect(load).toHaveBeenCalledTimes(1);
-      expect(again).toBe(preview);
-      // Share: the first Team share of this Bot.
-      const shared = await f.handlers.publish(event, {
-        ...TEAM_SHARE,
-        previewContentHash: preview,
+    // CAN-9910 (Ruling 21:41 Q2): the share channels are core-daemon's on
+    // every OS, with no in-process arm. Each channel's daemon send, and the
+    // refusals of a daemon that doesn't serve sharing, are pinned in the
+    // daemon bots route seam (bot-proposals-golden.test.ts).
+    it('CAN-9910: Share, update and Stop register only as core-daemon channels: a stranger is refused, and a request that isn’t one is refused in main before anything is sent', async () => {
+      const trusted = { sender: 'own window' } as unknown as IpcMainInvokeEvent;
+      const stranger = { sender: 'other' } as unknown as IpcMainInvokeEvent;
+      const botId = 'bot_01m989c9m0zc6vwdz24r4730bx';
+      const channels = [
+        IPC_CHANNELS.botsShareGetState,
+        IPC_CHANNELS.botsSharePublish,
+        IPC_CHANNELS.botsShareStop,
+      ];
+      const { registerBotShareHandlers } =
+        await import('../../ipc/bot-share-lazy');
+      registerBotShareHandlers({
+        isTrustedSender: (sender) => sender === trusted,
       });
-      expect(shared.ok).toBe(true);
-      expect(cloud.live.size).toBe(1);
-      const id = f.settings().share?.sharedBotId ?? '';
-      // Stop sharing it.
-      expect(
-        stopReason(
-          await f.handlers.stop(event, {
-            botId: SHARE_BOT,
-            expectedSharedBotId: id,
-          }),
-        ),
-      ).toBe('ok');
-      expect(cloud.live.size).toBe(0);
-      expect(f.settings().share).toBeNull();
-      expect(load).toHaveBeenCalledTimes(1);
-      // Update a live share it reviewed (rule U′'s control).
-      const h = share({ stored: record({ externalId: LINK_ID }), load });
-      h.reads.push(row({ publicShare: link }));
-      h.client.update.mockResolvedValueOnce(
-        row({ updatedAt: T2, publicShare: link }),
-      );
-      const updated = await h.handlers.publish(event, {
-        botId: SHARE_BOT,
-        expectedAccountId: ACCOUNT_ID,
-        audience: 'public',
-        include: { plugins: true, routines: false },
-        update: true,
-        expectedSharedBotId: SHARED_ID,
-        expectedContentHash: 'h1',
-        expectedUpdatedAt: T1,
-        expectedPublicShareId: LINK_ID,
-        previewContentHash: await h.preview(),
-      });
-      expect(updated.ok).toBe(true);
-      expect(h.client.update).toHaveBeenCalledTimes(1);
-      expect(h.client.create).not.toHaveBeenCalled();
-      // One load for each registration.
-      expect(load).toHaveBeenCalledTimes(2);
-    });
-
-    it('CAN-9910: where core-daemon serves sharing (this build selects it), registering never loads or makes the in-process handlers', () => {
-      expect(isBotShareServedByDaemon()).toBe(true);
-      const load = jest.fn(() => leaf);
-      share({ load, servedByDaemon: true });
-      expect(load).not.toHaveBeenCalled();
-      expect(() => getRegisteredBotShareHandlers()).toThrow(
-        'Bot sharing is not ready.',
-      );
-      expect(load).not.toHaveBeenCalled();
-    });
-
-    it('a load that throws fails each call with its own error and keeps nothing: the next call loads again', async () => {
-      let failing = true;
-      const load = jest.fn((): typeof BotShareModule => {
-        if (failing) throw new Error(loadFailure);
-        return leaf;
-      });
-      const f = share({ load });
-      const first = await Promise.allSettled([f.preview(), f.preview()]);
-      expect(first.map(carriesLoadFailure)).toEqual([true, true]);
-      expect(f.client.get).not.toHaveBeenCalled();
-      failing = false;
-      const [preview, again] = await Promise.all([f.preview(), f.preview()]);
-      expect(preview).toMatch(/^[0-9a-f]{64}$/);
-      expect(again).toBe(preview);
-      expect(load).toHaveBeenCalledTimes(3);
+      for (const channel of channels) {
+        await expect(
+          ipcChannel(channel)(stranger, { botId, recordOnly: true }),
+        ).rejects.toThrow(
+          'Bots are shared only in this computer’s app window.',
+        );
+        await expect(
+          ipcChannel(channel)(trusted, { botId, extra: true }),
+        ).rejects.toThrow('Invalid Bot share request.');
+      }
     });
 
     it('Add from a link (inspect, then import) runs through the channels main registers; an Add whose load fails still answers once and the next loads again', async () => {
@@ -5423,7 +5285,6 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       const allowed = [
         /^packages\/protocol\/src\//,
         /^packages\/core-runtime\/src\/node\/type-guards\.ts$/,
-        /^packages\/core-runtime\/src\/node\/bots\/share\/handlers\.ts$/,
         /^apps\/desktop-app\/src\/main\/lib\/type-guards\.ts$/,
         /^apps\/desktop-app\/src\/main\/ipc\/bot-share\.ts$/,
       ];
@@ -10547,11 +10408,11 @@ describe("Sharing a Bot's routines (CAN-9528)", () => {
      * the real converter, saved to the real store and marked owned by it.
      * `edit` changes the saved pipeline, as a hand edit would.
      */
-    function owned(
+    async function owned(
       native: ScheduledActivity,
       edit?: (pipeline: Pipeline) => Pipeline,
       triggers?: readonly ChatAutomationTrigger[],
-    ): ScheduledActivity {
+    ): Promise<ScheduledActivity> {
       const converted = chatAutomationToPipeline(
         native,
         triggers === undefined ? {} : { triggers },
@@ -10566,8 +10427,8 @@ describe("Sharing a Bot's routines (CAN-9528)", () => {
       });
       if (!saved.success || !saved.data) throw new Error('Not saved.');
       const pipelineId = saved.data.id;
-      setUserPipelineOwnerAutomation(pipelineId, native.id);
-      setUserPipelineChatPluginDefaults(
+      await setUserPipelineOwnerAutomation(pipelineId, native.id);
+      await setUserPipelineChatPluginDefaults(
         pipelineId,
         converted.pluginDefaults ?? null,
       );
@@ -10676,7 +10537,9 @@ describe("Sharing a Bot's routines (CAN-9528)", () => {
         routinesOn,
         shareDeps(natives(), new Set()),
       );
-      listOnMain(natives().map((activity) => owned(activity)));
+      const activities: ScheduledActivity[] = [];
+      for (const activity of natives()) activities.push(await owned(activity));
+      listOnMain(activities);
       const shared = await buildMainSharedBotDocument(OWN_BOT, routinesOn);
       expect(shared.document.routines).toEqual(native.document.routines);
       expect(shared.excluded).toEqual(native.excluded);
@@ -10697,17 +10560,17 @@ describe("Sharing a Bot's routines (CAN-9528)", () => {
 
     it('a hand-edited pipeline, one another schedule runs, one missing at read time, one the target read refuses (never read) and one that never fires here never share as chat routines', async () => {
       const secret = 'Summarize the Personal release notes.';
-      const edited = owned(chatRoutine(1), (pipeline) => ({
+      const edited = await owned(chatRoutine(1), (pipeline) => ({
         ...pipeline,
         description: 'Edited by hand.',
       }));
-      const twice = owned(chatRoutine(2));
+      const twice = await owned(chatRoutine(2));
       // Another context's schedule of the same pipeline.
       shareSchedules.all = [{ ...twice, id: 'routine-99' }];
-      const missing = owned(chatRoutine(3));
-      const refused = owned(chatRoutine(4, { prompt: secret }));
+      const missing = await owned(chatRoutine(3));
+      const refused = await owned(chatRoutine(4, { prompt: secret }));
       // An agent's schedule of a pipeline without Manual never fires here.
-      const stopped = owned(
+      const stopped = await owned(
         {
           ...chatRoutine(5),
           agentAuthor: {
@@ -10766,7 +10629,10 @@ describe("Sharing a Bot's routines (CAN-9528)", () => {
     });
 
     it('an edit while Share is open changes the hash, so Publish is refused until the preview is refreshed', async () => {
-      const activities = [owned(chatRoutine(1)), owned(chatRoutine(2))];
+      const activities = [
+        await owned(chatRoutine(1)),
+        await owned(chatRoutine(2)),
+      ];
       listOnMain(activities);
       const { handlers, created } = shareHandlers([], {
         build: () => buildMainSharedBotDocument(OWN_BOT, routinesOn),
@@ -10777,7 +10643,7 @@ describe("Sharing a Bot's routines (CAN-9528)", () => {
       });
       expect(seen.document.routines).toHaveLength(2);
       // Saved again from the routine form in another window.
-      activities[1] = owned(
+      activities[1] = await owned(
         chatRoutine(2, { prompt: 'Mail bob@example.com.' }),
       );
       listOnMain(activities);
@@ -10844,7 +10710,13 @@ describe("Installing a shared Bot's missing skills and plugins (CAN-9774)", () =
     recordSharedPluginRefs: jest.fn(() => Promise.resolve()),
   };
 
-  /** The real modules, with the network replaced by `download`. */
+  /**
+   * The real modules, with the network replaced by `download`. Each call
+   * builds them in a fresh registry, measured at 2.9-8.1 s on a loaded
+   * machine (CAN-9924), and the production installer's first call then
+   * imports its install module lazily, another 3.6-4.1 s: the cases that
+   * call it get 30 s, as the cases below that load the real modules do.
+   */
   function load(download: (url: string) => Promise<Buffer>): {
     installer: typeof SkillInstaller;
     templates: typeof TemplateImport;
@@ -11001,7 +10873,7 @@ describe("Installing a shared Bot's missing skills and plugins (CAN-9774)", () =
     } finally {
       rmSync(sourceDir, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 
   it('Rule M1: approving only a skill registers no marketplace', async () => {
     const { templates } = load(() => Promise.reject(new Error('offline')));
@@ -11017,7 +10889,7 @@ describe("Installing a shared Bot's missing skills and plugins (CAN-9774)", () =
     expect(calls.skills).toEqual([['release_notes']]);
     expect(calls.keepExisting).toEqual([true]);
     expect(calls.marketplaces).toEqual([]);
-  });
+  }, 30_000);
 
   it('Rule N1: a shared folder name finds its one mixed-case skill; two skills sharing a folder are reported, never skipped', async () => {
     const { installer, templates } = load(() =>
@@ -11044,7 +10916,7 @@ describe("Installing a shared Bot's missing skills and plugins (CAN-9774)", () =
       dependencies,
     );
     expect(outcome).toMatchObject({ outcome: 'failed', reason: 'ambiguous' });
-  });
+  }, 30_000);
 
   it('installs a missing plugin and skill from one repository, each reported installed', async () => {
     const { templates } = load(() => Promise.reject(new Error('offline')));
@@ -11066,7 +10938,7 @@ describe("Installing a shared Bot's missing skills and plugins (CAN-9774)", () =
       plugins: ['Changelog'],
       keepExisting: [true],
     });
-  });
+  }, 30_000);
 
   it('CAN-9924: a plugin hosted in its marketplace is installed once the marketplace is added; one the marketplace doesn’t list is not offered', async () => {
     const { templates } = load(() => Promise.reject(new Error('offline')));
@@ -11098,7 +10970,7 @@ describe("Installing a shared Bot's missing skills and plugins (CAN-9774)", () =
       }),
     ]);
     expect(calls.plugins).toEqual([]);
-  });
+  }, 30_000);
 
   it('CAN-9924: the production installer never clones an address a shared plugin’s marketplace names outside the strict source rule', async () => {
     const { templates } = load(() => Promise.reject(new Error('offline')));
@@ -11146,7 +11018,7 @@ describe("Installing a shared Bot's missing skills and plugins (CAN-9774)", () =
     expect(productionPlugins.installPlugin.mock.calls).toEqual([
       ['acme', 'Changelog', url, { disableRedirects: true }],
     ]);
-  });
+  }, 30_000);
 
   it('CAN-9924: a shared reference naming anything but a GitHub repository adds no marketplace and downloads no skill', async () => {
     const { templates } = load(() => Promise.reject(new Error('offline')));
@@ -11171,7 +11043,7 @@ describe("Installing a shared Bot's missing skills and plugins (CAN-9774)", () =
         ).map((entry) => entry.outcome === 'failed' && entry.reason),
       ).toEqual(['unsupported_source', 'unsupported_source']);
     expect(calls).toMatchObject({ marketplaces: [], skills: [], plugins: [] });
-  });
+  }, 30_000);
 
   it('Rule O1: a skill install error rejects only after every repository was tried, with every outcome', async () => {
     const { templates } = load(() => Promise.reject(new Error('offline')));
@@ -11200,7 +11072,7 @@ describe("Installing a shared Bot's missing skills and plugins (CAN-9774)", () =
     ]);
     expect(rejected.outcomes[0]).toMatchObject({ reason: 'install_failed' });
     expect(calls.plugins).toEqual(['Changelog']);
-  });
+  }, 30_000);
 
   // CAN-9968: the real plugin service, import and chat-start install over
   // real files; only the marketplace's download and the clone are replaced.
@@ -17045,17 +16917,11 @@ describe('A share kind this build cannot open asks for an update (CAN-9636)', ()
 
   beforeAll(() => {
     jest.isolateModules(() => {
-      // The error class of the isolated graph, so the resolver's
-      // `instanceof` sees a real cloud 404.
-      const client = jest.requireActual<typeof CanopyCloudClient>(
-        '../../canopy-cloud/client',
-      );
-      jest.doMock('../../canopy-cloud/public-share-client', (): object => ({
-        getPublicSkillShareSnapshot: (id: string) => {
-          skillReads.push(id);
-          return Promise.reject(
-            new client.CanopyCloudClientError('http-error', 'Not found', 404),
-          );
+      // Core-daemon reads the share (CAN-9913 L7); its answer for a gone one.
+      jest.doMock('../../lib/daemon-share-resolve-route', (): object => ({
+        resolveShareInDaemon: ({ externalId }: { externalId: string }) => {
+          skillReads.push(externalId);
+          return Promise.resolve({ ok: false, reason: 'not-found' });
         },
       }));
       ({ resolveShareSnapshot } = jest.requireActual<typeof DeepLinkModule>(
@@ -17063,7 +16929,7 @@ describe('A share kind this build cannot open asks for an update (CAN-9636)', ()
       ));
     });
     // The isolated graph holds the mock; keep it out of later registries.
-    forgetDoMock('../../canopy-cloud/public-share-client');
+    forgetDoMock('../../lib/daemon-share-resolve-route');
   });
   beforeEach(() => {
     skillReads.length = 0;
@@ -17120,7 +16986,6 @@ describe('An organization share opened in another scope offers that organization
   const ORG_ID = '1b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e';
   const OTHER_ORG_ID = '9e8d7c6b-5a4f-4e3d-8c2b-1a0f9e8d7c6b';
   const PERSONAL_ORG_ID = '2c3d4e5f-6a7b-4c8d-9e0f-1a2b3c4d5e6f';
-  const BRAND_NAMESPACE = CURRENT_BRAND.web.apiNamespace;
   const BRAND = { appName: 'Zebra Desk', serverName: 'Zebra Cloud' };
   let refusal = 'Agent unavailable (context-mismatch)';
   let cloudOwner: unknown = {
@@ -17133,6 +16998,8 @@ describe('An organization share opened in another scope offers that organization
     | { kind: 'personal' }
     | { kind: 'organization'; organizationId: string } = { kind: 'personal' };
   const cloudReads: string[] = [];
+  const daemonReads: unknown[] = [];
+  let daemonAnswer: unknown = { ok: false, reason: 'not-found' };
   let resolveShareSnapshot: typeof DeepLinkModule.resolveShareSnapshot;
 
   beforeAll(() => {
@@ -17140,24 +17007,17 @@ describe('An organization share opened in another scope offers that organization
       const client = jest.requireActual<typeof CanopyCloudClient>(
         '../../canopy-cloud/client',
       );
-      // The getters raise the production refusal shapes: the agent's crosses
-      // the daemon as a plain message; the main-side kinds raise the typed
-      // error of the isolated graph.
-      const { ResourceContextUnavailableError } = jest.requireActual<
-        typeof ResourceContextErrorModule
-      >('../../lib/resource-context-error');
-      const refuse = (): Promise<never> =>
-        Promise.reject(
-          refusal.startsWith('typed:')
-            ? new ResourceContextUnavailableError(refusal.slice(6))
-            : new Error(refusal),
-        );
+      // The scoped Agent arm raises the production refusal shape: it crosses
+      // the daemon (`core.agentSharing.get`) as a plain message.
       jest.doMock('../../canopy-cloud/public-share-client', (): object => ({
-        getScopedAgentShareSnapshot: refuse,
-        getScopedSkillShareSnapshot: refuse,
-        getScopedPluginShareSnapshot: refuse,
-        getScopedCollectionShareSnapshot: refuse,
-        getPublicAgentShareSnapshot: refuse,
+        getScopedAgentShareSnapshot: () => Promise.reject(new Error(refusal)),
+      }));
+      // Every other kind is core-daemon's `core.share.resolve` (CAN-9913 L7).
+      jest.doMock('../../lib/daemon-share-resolve-route', (): object => ({
+        resolveShareInDaemon: (params: unknown) => {
+          daemonReads.push(params);
+          return Promise.resolve(daemonAnswer);
+        },
       }));
       jest.doMock('../../canopy-cloud/client', (): object => ({
         ...client,
@@ -17188,6 +17048,7 @@ describe('An organization share opened in another scope offers that organization
       ));
     });
     forgetDoMock('../../canopy-cloud/public-share-client');
+    forgetDoMock('../../lib/daemon-share-resolve-route');
     forgetDoMock('../../canopy-cloud/client');
     forgetDoMock('../../lib/workspace-context-service');
   });
@@ -17197,6 +17058,8 @@ describe('An organization share opened in another scope offers that organization
     cloudFails = false;
     context = { kind: 'personal' };
     cloudReads.length = 0;
+    daemonReads.length = 0;
+    daemonAnswer = { ok: false, reason: 'not-found' };
   });
 
   it('a member is offered a switch named from their own organization list, never the share', async () => {
@@ -17229,40 +17092,38 @@ describe('An organization share opened in another scope offers that organization
     );
   });
 
-  it('a main-side kind and a team share of the organization get the same offer', async () => {
-    refusal = 'typed:context-mismatch';
-    cloudOwner = {
-      type: 'team',
-      id: OTHER_ORG_ID,
-      name: 'Team',
-      organization: { id: ORG_ID, name: 'Share Name' },
-    };
-    await expect(
-      resolveShareSnapshot({
-        entity: 'skill',
-        externalId: SHARE_ID,
-        audience: 'TEAM',
-      }),
-    ).resolves.toEqual({
+  it('every other kind asks core-daemon, whose offer or outage main passes on without reading the cloud', async () => {
+    const offer = {
       ok: false,
       reason: 'context-mismatch',
       organization: { id: ORG_ID, name: 'Acme Robotics' },
-    });
-    expect(cloudReads).toEqual([expect.stringMatching(/\/skills\/7a2b3c4d-/)]);
-    refusal = 'Plugin unavailable (context-mismatch)';
-    for (const entity of ['plugin', 'collection']) {
+    };
+    for (const entity of ['skill', 'plugin', 'collection', 'automation']) {
+      daemonAnswer = offer;
       await expect(
         resolveShareSnapshot({
           entity,
           externalId: SHARE_ID,
           audience: 'TEAM',
         }),
-      ).resolves.toMatchObject({ reason: 'context-mismatch' });
+      ).resolves.toEqual(offer);
+      // No Electron fallback: an unavailable daemon is the landing's outage.
+      daemonAnswer = { ok: false, reason: 'cloud-unreachable' };
+      await expect(
+        resolveShareSnapshot({
+          entity,
+          externalId: SHARE_ID,
+          audience: 'TEAM',
+        }),
+      ).resolves.toEqual({ ok: false, reason: 'cloud-unreachable' });
     }
-    expect(cloudReads.slice(1)).toEqual([
-      `/api/v1/${BRAND_NAMESPACE}/plugins/${SHARE_ID}`,
-      `/api/v1/${BRAND_NAMESPACE}/collections/${SHARE_ID}`,
-    ]);
+    expect(daemonReads).toHaveLength(8);
+    expect(daemonReads[0]).toEqual({
+      entity: 'skill',
+      externalId: SHARE_ID,
+      audience: 'TEAM',
+    });
+    expect(cloudReads).toEqual([]);
   });
 
   it('a non-member, an active owner, another refusal, a failed read or a public link stay not found', async () => {
@@ -18929,7 +18790,6 @@ describe('a team or organization plugin link pins the commit its sharer reviewed
     plugin_name: 'reviewer',
   };
   const reads: { path: string; headers: unknown }[] = [];
-  let getScopedPluginShareSnapshot: typeof PublicShareClient.getScopedPluginShareSnapshot;
   let getSharedPlugin: typeof CanopyServerClient.getSharedPlugin;
 
   const spies: jest.SpyInstance[] = [];
@@ -18976,9 +18836,6 @@ describe('a team or organization plugin link pins the commit its sharer reviewed
           });
         }),
     );
-    ({ getScopedPluginShareSnapshot } = jest.requireActual<
-      typeof PublicShareClient
-    >('../../canopy-cloud/public-share-client'));
     ({ getSharedPlugin } = jest.requireActual<typeof CanopyServerClient>(
       '../../plugins/canopy-server-client',
     ));
@@ -18990,22 +18847,8 @@ describe('a team or organization plugin link pins the commit its sharer reviewed
     reads.length = 0;
   });
 
-  // deep-link:resolve-share (IPC_CHANNELS.deepLinkResolveShare) answers the
-  // landing with this snapshot for a TEAM or ORGANIZATION plugin link.
-  it('S2: the scoped link reads as a pin reader and hands the pinned ref to the landing', async () => {
-    expect(await getScopedPluginShareSnapshot(SHARE_ID)).toMatchObject({
-      entity: 'plugin',
-      ref: { ...ref, revision: COMMIT },
-      sharedBy: { name: 'Author', shareScope: 'team' },
-    });
-    expect(
-      reads.map(({ path }) => path.endsWith(`/plugins/${SHARE_ID}`)),
-    ).toEqual([true]);
-    expect(reads.map(({ headers }) => headers)).toEqual([
-      { [SHARED_PLUGIN_READER_VERSION_HEADER]: '2' },
-    ]);
-  });
-
+  // The landing's own pin-reader read of a TEAM or ORGANIZATION plugin link
+  // is core-daemon's (`core.share.resolve`, CAN-9913 L7): share-resolve-suite.ts.
   it('S2: every other read of the plugin stays a reader 1, unpinned', async () => {
     expect((await getSharedPlugin(SHARE_ID)).ref).toEqual(ref);
     expect(

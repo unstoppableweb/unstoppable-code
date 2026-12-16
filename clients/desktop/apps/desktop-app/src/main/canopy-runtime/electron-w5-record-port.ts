@@ -1,3 +1,4 @@
+import { waitForElectronDaemonRetryLease } from './electron-daemon-retry-lease';
 import { electronW5RecoveryObservations } from './w5-recovery-observations';
 import type { W5RecordPortRunner } from '../lib/w5-daemon-record-store';
 import { randomUUID } from 'node:crypto';
@@ -122,7 +123,8 @@ export function leaseElectronW5RecordPort(): ElectronW5RecordPortLease {
     (await session()).client;
   const retry = async (): Promise<boolean> => {
     if (owner.signal.aborted) return true;
-    return (await session(true)).lease.state === 'active';
+    await waitForElectronDaemonRetryLease(await session(true));
+    return true;
   };
   // While leased, the background service notice covers W5 records too; its
   // reachability comes from this lease's own `get` calls.

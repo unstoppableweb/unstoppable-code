@@ -1,5 +1,6 @@
 import { PIPELINE_REVISION_CHANGED_MESSAGE } from '@canopy/desktop-shared/constants/pipeline-revision';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
+import { useSyncExternalStore } from 'react';
 import { create } from 'zustand';
 import type {
   Pipeline,
@@ -43,6 +44,10 @@ import { resetStepLogsForExecution } from './pipelineStepLogStore';
 import { useChatStore } from './chatStore';
 import { useNavigationStore } from './navigationStore';
 import { useProjectsStore } from './projectsStore';
+import {
+  createFrameBatchedStoreView,
+  windowFrameScheduler,
+} from './chat/frame-batched-store-view';
 
 const MAX_FAILED_QUEUED_EXECUTIONS_PER_WORKTREE = 5;
 let executionListInFlight: {
@@ -752,7 +757,7 @@ function loadExecutionSnapshot(executionId: string): {
             read.latestState)
           : snapshot;
 
-      usePipelineRunsStore.setState((prev) => {
+      publishExecutionRead(executionId, (prev) => {
         const latest = read.latestState;
         const current = prev.statesById[executionId];
         if (read.superseded && current) {
@@ -2433,6 +2438,40 @@ export const usePipelineRunsStore = create<PipelineRunsState>((set, get) => ({
     });
   },
 }));
+
+// Opening a worktree starts one detail read per visible workflow. Installing
+// each result must stay synchronous for actions, leases, and event ordering.
+// Only the list's initial row projections share a render until the next frame
+// or the last read. A scope change, live event or other write publishes at once.
+const pipelineRowView = createFrameBatchedStoreView(usePipelineRunsStore);
+const rowFrameScheduler = windowFrameScheduler();
+
+function getPipelineRunRows(): PipelineRunsState['rowStatesById'] {
+  return usePipelineRunsStore.getState().rowStatesById;
+}
+
+export function usePipelineRunRows(): PipelineRunsState['rowStatesById'] {
+  // A render for another reason always sees every result already received.
+  return useSyncExternalStore(pipelineRowView.subscribe, getPipelineRunRows);
+}
+
+function publishExecutionRead(
+  executionId: string,
+  update: (state: PipelineRunsState) => Partial<PipelineRunsState>,
+): void {
+  const install = (): void => usePipelineRunsStore.setState(update);
+  if (
+    executionDetailReads.size > 1 &&
+    !isPipelineExecutionLeased(executionId) &&
+    !usePipelineRunsStore.getState().rowStatesById[executionId] &&
+    typeof window !== 'undefined' &&
+    typeof window.requestAnimationFrame === 'function'
+  ) {
+    pipelineRowView.deferNotifications(rowFrameScheduler, install);
+  } else {
+    install();
+  }
+}
 
 let pipelineInterestPrunePending = false;
 

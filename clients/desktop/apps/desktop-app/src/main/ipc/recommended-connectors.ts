@@ -16,6 +16,7 @@ import {
   type CatalogRecommendedConnectorsUseHereResult,
 } from '@canopy/protocol/canopy-core';
 import { CanopyClientError } from '@canopy/core-client';
+import { readErrorClassification } from '@canopy/protocol/app-errors/classification';
 import { CanopyOperationError } from '@canopy/core-runtime';
 import { z } from 'zod';
 import {
@@ -171,6 +172,10 @@ async function useRecommendedConnectorHereInDaemon(
         message: error.message,
         retry: { kind: 'never' },
       });
+    // A plugins save that may have landed stays refresh-first, even when its
+    // lost connection also tagged it unreachable (CAN-10276).
+    if (readErrorClassification(error)?.code === 'external.state_changed')
+      throw error;
     const reason = daemonUnreachableReason(error);
     if (reason !== null)
       getElectronDaemonHealth().noteFallback('catalog_mcp_curated', reason);
@@ -203,6 +208,10 @@ async function reply<T extends object>(
     return { ...(await call()), ok: true };
   } catch (error) {
     if (typeof error !== 'object' || error === null || !('payload' in error))
+      throw error;
+    // A save main marked refresh-first (a lost reply that may have landed,
+    // CAN-10276) keeps its mark: rebuilt below, it would read as failed.
+    if (readErrorClassification(error)?.code === 'external.state_changed')
       throw error;
     const payload = CanopyErrorPayloadSchema.safeParse(error.payload);
     if (!payload.success) throw error;

@@ -32,9 +32,7 @@ import {
   REVEAL_FILE_FAILED,
 } from '@/lib/file-reveal';
 import { AttachmentIcon as CentralAttachmentIcon } from '@canopy/ui-shared/icons/AppIcons';
-import { AttachmentPreviewPopover } from '@/components/shared/AttachmentPreviewPopover';
 import { useDesktopMediaViewer } from '@/components/shared/useDesktopMediaViewer';
-import { useAttachmentHover } from '@/hooks/useAttachmentHover';
 import {
   PanelSection,
   type CollapsedIconColor,
@@ -64,8 +62,7 @@ const EMPTY_ATTACHMENTS: readonly WorkspaceAttachmentItem[] = [];
  * Documents a row click may hand to their default app. A click opens only
  * these: another file there could be a script, an app or a bare executable,
  * which its default app (Terminal, for a `.command` or an extensionless
- * binary) runs. Any other file shows its preview card on hover, whose Open
- * action is a deliberate second step, as every attachment row's was.
+ * binary) runs. Any other file stays where it is; its row's menu reveals it.
  */
 const OPENS_IN_DEFAULT_APP =
   /\.(pdf|txt|md|markdown|rtf|csv|tsv|json|ya?ml|xml|log|docx?|xlsx?|pptx?|odt|ods|odp|pages|numbers|key|epub|mp3|m4a|wav|aiff?|flac|ogg|opus|aac|heic|heif|tiff?|psd|ai|eps|sketch|fig|zip)$/i;
@@ -177,20 +174,6 @@ function AuthenticatedAttachmentsSection({
     { canOpenExternal: !readOnly },
   );
   const openMediaViewer = mediaViewer.open;
-  // A read-only folder's document cannot be opened where it is (see `open`
-  // below), so resting on its row shows its preview.
-  const {
-    hoveredPath,
-    anchorRef,
-    handleMouseEnter,
-    handleMouseLeave,
-    popoverMouseEnter,
-    popoverMouseLeave,
-  } = useAttachmentHover();
-  const hoveredAttachment = hoveredPath
-    ? attachments.find((attachment) => attachment.absolutePath === hoveredPath)
-    : undefined;
-
   useEffect(() => {
     void useWorkspaceItemsStore
       .getState()
@@ -324,40 +307,11 @@ function AuthenticatedAttachmentsSection({
         });
         return `${size} · ${date}`;
       },
-      // A document that a click does not open shows its preview on hover:
-      // every document of a read-only folder, and elsewhere any file that
-      // is not a known document type.
-      ...(readOnly || attachments.some((item) => !opensOnClick(item.filename))
-        ? {
-            hover: {
-              shows: (row: AttachmentListRow): boolean =>
-                attachmentKind(row.filename) === 'file' &&
-                (readOnly || !opensOnClick(row.filename)),
-              onEnter: (row: AttachmentListRow, anchor: HTMLElement): void => {
-                const absolutePath = pathOf(row);
-                if (absolutePath !== undefined) {
-                  handleMouseEnter(absolutePath, anchor);
-                }
-              },
-              onLeave: handleMouseLeave,
-              overlay: hoveredPath ? (
-                <AttachmentPreviewPopover
-                  absolutePath={hoveredPath}
-                  filename={hoveredAttachment?.filename}
-                  sizeBytes={hoveredAttachment?.sizeBytes}
-                  anchorRef={anchorRef}
-                  onMouseEnter={popoverMouseEnter}
-                  onMouseLeave={popoverMouseLeave}
-                />
-              ) : null,
-            },
-          }
-        : {}),
       // Images and videos open in the in-app viewer; known document types
       // in their default app (OPENS_IN_DEFAULT_APP). A read-only folder
       // may not hand a file to another app, and the app's file viewer has
       // no root for that folder to read it through, so there only media
-      // opens; a document shows its preview on hover instead.
+      // opens.
       open: {
         canOpen: (row): boolean =>
           byFilename.has(row.id) &&
@@ -432,19 +386,12 @@ function AuthenticatedAttachmentsSection({
           }),
     };
   }, [
-    anchorRef,
     attachments,
     gate,
     handleImport,
-    handleMouseEnter,
-    handleMouseLeave,
-    hoveredAttachment,
-    hoveredPath,
     importFiles,
     key,
     openMediaViewer,
-    popoverMouseEnter,
-    popoverMouseLeave,
     projectId,
     readOnly,
     worktreeId,

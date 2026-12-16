@@ -3,16 +3,19 @@ import type * as LegacyPipelineDefinitionStorage from '@canopy/execution-engine/
 import type * as InProcessCollectionStore from '../../collections/__tests__/in-process-collection-store';
 import type * as CollectionStoreModule from '../../collections/collection-store';
 import type * as CollectionStorePaths from '../../lib/paths';
+import { EventEmitter } from 'node:events';
 import { Duplex } from 'node:stream';
 import { registerDaemonProcessPidsRouteSuite } from './daemon-process-pids-route-suite';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   chmodSync,
   cpSync,
+  mkdirSync,
   mkdtempSync as mkdtempSyncOp,
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { readFile } from 'node:fs/promises';
@@ -158,6 +161,13 @@ import {
 jest.setTimeout(120_000);
 
 const posix = process.platform === 'win32' ? describe.skip : describe;
+// Main's pipeline-definition queries: the owner's metadata read is the
+// daemon's alone, so main neither declares nor serves it (CAN-9910 O3a).
+const {
+  'core.pipeline.definition.metadata.read': daemonOnlyMetadataRead,
+  ...MAIN_PIPELINE_DEFINITION_QUERIES
+} = PIPELINE_DEFINITION_QUERY_DEFINITIONS;
+void daemonOnlyMetadataRead;
 const CALLER: CanopyCallerDescriptor = {
   principalId: 'local-desktop-user',
   clientInstanceId: 'definition-route',
@@ -271,6 +281,16 @@ const SEEDED_RECEIPT = {
 beforeEach(keepPipelineStartsInProcess);
 
 beforeAll(async () => {
+  // Rebuilding the protocol schemas in each isolated host exhausts the heap.
+  // Share both real entry points across isolates and jest.resetModules().
+  // Treat their exports as read-only. Host modules and mocks stay isolated.
+  const protocol = jest.requireActual<object>('@canopy/protocol/canopy-core');
+  const protocolCore = jest.requireActual<object>(
+    '@canopy/protocol/canopy-core/core',
+  );
+  jest.doMock('@canopy/protocol/canopy-core', () => protocol);
+  jest.doMock('@canopy/protocol/canopy-core/core', () => protocolCore);
+
   world = await createPipelineGoldenWorld();
   chmodSync(world.dataDir, 0o700);
   writeFileSync(
@@ -913,7 +933,7 @@ function uncachedHost(): CorePipelineDefinitionHost {
 function electron(
   host: CorePipelineDefinitionHost = desktopPipelineDefinitionHost,
 ): CanopyDispatcher<
-  typeof PIPELINE_DEFINITION_QUERY_DEFINITIONS,
+  typeof MAIN_PIPELINE_DEFINITION_QUERIES,
   typeof PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS,
   Record<never, never>
 > {
@@ -921,7 +941,7 @@ function electron(
   return createCanopyDispatcher({
     profile: 'core',
     definitions: {
-      queries: PIPELINE_DEFINITION_QUERY_DEFINITIONS,
+      queries: MAIN_PIPELINE_DEFINITION_QUERIES,
       instructions: PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS,
       streams: {},
     },
@@ -3875,6 +3895,7 @@ describe('the daemon pipeline definition route goldens (CAN-7524)', () => {
 
 import type * as MigrationLaunchNodeFs from 'node:fs';
 import type * as MigrationLaunchNodeOs from 'node:os';
+import type * as MigrationLaunchNodeStream from 'node:stream';
 import type * as MigrationLaunchChannel from '../migration-channel';
 import type * as MigrationLaunchHost from '../electron-daemon-host';
 import type * as MigrationLaunchPlatform from '@canopy/core-platform';
@@ -4036,11 +4057,13 @@ posix('CAN-9055 Electron migration launch', () => {
   /**
    * Spawns once per answer on one launch, each spawn over a fresh channel to
    * a daemon that offers the device key slot and answers its import. Returns
-   * the frames each spawn sent.
+   * the frames each spawn sent. The daemon holds its prelude for preludeDelayMs,
+   * as it does while its vault read runs.
    */
   async function spawnEach(
     deviceKey: DeviceKey,
     answers: readonly Answer[],
+    preludeDelayMs = 0,
   ): Promise<LauncherFrame[][]> {
     const sent: LauncherFrame[][] = [];
     let answer: Answer = 'exists';
@@ -4140,18 +4163,26 @@ posix('CAN-9055 Electron migration launch', () => {
         frames = [];
         const [daemon, launcher] = bytePair();
         channel = launcher;
-        const framing = migrationFirstFrame(
-          daemon,
-          'daemon',
-          () => true,
-          AbortSignal.timeout(2000),
+        const framing = new Promise((resolve) =>
+          setTimeout(resolve, preludeDelayMs),
+        ).then(() =>
+          migrationFirstFrame(
+            daemon,
+            'daemon',
+            () => true,
+            AbortSignal.timeout(2000),
+          ),
         );
         const serving = Promise.resolve(
           serveCanopyControlStream({
             stream: {
               signal: new AbortController().signal,
               read: async (options) => (await framing).read(options?.signal),
-              write: (bytes) => daemon.write(bytes),
+              // The daemon's prelude goes first, as in the daemon's own framing.
+              write: async (bytes) => {
+                await framing;
+                return daemon.write(bytes);
+              },
               close: (): Promise<void> => {
                 daemon.close();
                 return Promise.resolve();
@@ -4209,6 +4240,15 @@ posix('CAN-9055 Electron migration launch', () => {
     },
   );
 
+  // CAN-9055 B3: the prelude shares the launch deadline; no shorter clock
+  // fails a daemon whose startup and vault read run long.
+  it('migrates when the daemon prelude arrives after 2 s, inside the launch deadline', async () => {
+    const read = savedKey();
+    const [frames] = await spawnEach({ read }, ['imported'], 2_500);
+    expect(types(frames)).toEqual(['hello', 'import']);
+    expect(read).toHaveBeenCalledTimes(1);
+  }, 15_000);
+
   it('keeps the key after a refused import, so a re-spawn sends it again', async () => {
     const read = savedKey();
     const [one, two] = await spawnEach({ read }, ['refused', 'exists']);
@@ -4218,66 +4258,78 @@ posix('CAN-9055 Electron migration launch', () => {
   });
 
   // CAN-9055 B1: the expected cdhash is what admits the daemon (migration-admission code:binding).
-  it('refuses a daemon whose captured cdhash is not the expected one, and reads no key', async () => {
-    const capture = jest
-      .spyOn(platform, 'peerCaptureFor')
-      .mockReturnValue(daemonCapture('b'.repeat(40)));
-    const read = savedKey();
-    const [daemon, launcher] = bytePair();
-    const child = {
-      pid: token.pid,
-      exited: new Promise<{ code: number | null; signal: string | null }>(
-        () => undefined,
-      ),
-      commit: jest.fn(),
-      terminate: jest.fn((): Promise<void> => Promise.resolve()),
-    };
-    const launch = createElectronMigrationLaunch({
-      enabled: true,
-      children: {
-        spawn: jest.fn(),
-        spawnWithChannel: () => Promise.resolve({ child, channel: launcher }),
-      },
-      peerIdentity: {
-        claimLauncherChannel: jest.fn(),
-        captureLauncherEvidence: jest.fn(),
-        captureDaemonEvidence: () => ({
-          ok: true,
-          evidence: { role: 'daemon', ...token },
-        }),
-        readStaticCdhash: jest.fn(),
-        readSealedDaemonCdhash: jest.fn(),
-      },
-      expected,
-      deviceKey: { read },
-    });
-    if (!launch) throw new Error('No launch.');
-    const prelude = migrationFirstFrame(
-      daemon,
-      'daemon',
-      () => true,
-      AbortSignal.timeout(2000),
-    ).catch(() => undefined);
-    try {
-      await expect(
-        launch.spawn(
-          {
-            executable: '/test/daemon',
-            args: ['--migration-channel'],
-            environment: {},
-          },
-          auth,
-          new AbortController().signal,
+  // B3: an uncaptured peer is unproven too, so the launch fails closed, not declined.
+  it.each([
+    [
+      'whose captured cdhash is not the expected one',
+      'b'.repeat(40),
+      { ok: true, evidence: { role: 'daemon', ...token } } as const,
+    ],
+    [
+      'whose peer evidence cannot be captured',
+      'a'.repeat(40),
+      { ok: false, reason: 'not_running' } as const,
+    ],
+  ])(
+    'refuses a daemon %s, and reads no key',
+    async (_label, cdhash, evidence) => {
+      const capture = jest
+        .spyOn(platform, 'peerCaptureFor')
+        .mockReturnValue(daemonCapture(cdhash));
+      const read = savedKey();
+      const [daemon, launcher] = bytePair();
+      const child = {
+        pid: token.pid,
+        exited: new Promise<{ code: number | null; signal: string | null }>(
+          () => undefined,
         ),
-      ).rejects.toThrow('Migration peer refused.');
-      expect(read).not.toHaveBeenCalled();
-      expect(child.terminate).toHaveBeenCalledTimes(1);
-    } finally {
-      daemon.close();
-      await prelude;
-      capture.mockRestore();
-    }
-  });
+        commit: jest.fn(),
+        terminate: jest.fn((): Promise<void> => Promise.resolve()),
+      };
+      const launch = createElectronMigrationLaunch({
+        enabled: true,
+        children: {
+          spawn: jest.fn(),
+          spawnWithChannel: () => Promise.resolve({ child, channel: launcher }),
+        },
+        peerIdentity: {
+          claimLauncherChannel: jest.fn(),
+          captureLauncherEvidence: jest.fn(),
+          captureDaemonEvidence: () => evidence,
+          readStaticCdhash: jest.fn(),
+          readSealedDaemonCdhash: jest.fn(),
+        },
+        expected,
+        deviceKey: { read },
+      });
+      if (!launch) throw new Error('No launch.');
+      const prelude = migrationFirstFrame(
+        daemon,
+        'daemon',
+        () => true,
+        AbortSignal.timeout(2000),
+      ).catch(() => undefined);
+      try {
+        await expect(
+          launch.spawn(
+            {
+              executable: '/test/daemon',
+              args: ['--migration-channel'],
+              environment: {},
+            },
+            auth,
+            new AbortController().signal,
+          ),
+        ).rejects.toThrow('Migration peer refused.');
+        expect(read).not.toHaveBeenCalled();
+        expect(child.terminate).toHaveBeenCalledTimes(1);
+      } finally {
+        daemon.close();
+        await prelude;
+        capture.mockRestore();
+      }
+    },
+  );
 
   // CAN-9055 B3-pre: a daemon whose slot cannot open closes the channel before
   // any prelude; the launch goes on owned, with no migration and no key read.
@@ -4339,7 +4391,7 @@ posix('CAN-9055 Electron migration launch', () => {
     forceOn = false,
   ): Promise<{ launch: jest.Mock; mint: jest.Mock }> {
     const launch = jest.fn(createElectronMigrationLaunch);
-    const mint = jest.fn();
+    const mint = jest.fn(() => ({ read: jest.fn() }));
     jest.doMock('../migration-channel', () => ({
       ...jest.requireActual<object>('../migration-channel'),
       ...(forceOn && {
@@ -4369,8 +4421,9 @@ posix('CAN-9055 Electron migration launch', () => {
     return { launch, mint };
   }
 
-  it('composes no launch and reads no key with the shipped role, even given facts', async () => {
-    expect(ELECTRON_MIGRATION_ROLE.enabled).toBe(false);
+  // CAN-9055 B3: the shipped role is on; facts exist only where it migrates.
+  it('composes the launch and mints its key source with the shipped role, given facts', async () => {
+    expect(ELECTRON_MIGRATION_ROLE.enabled).toBe(true);
     const { launch, mint } = await composeHost({
       peerIdentity: {
         claimLauncherChannel: jest.fn(),
@@ -4381,8 +4434,10 @@ posix('CAN-9055 Electron migration launch', () => {
       },
       expected,
     });
-    expect(launch.mock.calls).toEqual([[{ enabled: false }]]);
-    expect(mint).not.toHaveBeenCalled();
+    expect(launch.mock.calls).toEqual([
+      [expect.objectContaining({ enabled: true, expected })],
+    ]);
+    expect(mint).toHaveBeenCalledTimes(1);
   });
 
   it('composes no launch and reads no key without facts, even with the role on', async () => {
@@ -4391,21 +4446,269 @@ posix('CAN-9055 Electron migration launch', () => {
     expect(mint).not.toHaveBeenCalled();
   });
 
-  /** CAN-9055 B1: the real builder over a stand-in static read, as a packaged darwin main. */
+  // CAN-9055 B3: getHost reads the migration facts off main's thread; a
+  // failed read launches the daemon without migration and reports nothing.
+  it.each([
+    ['launches without migration when the facts read rejects', false],
+    ['launches with the facts it reads', true],
+  ])('getHost %s', async (_label, read) => {
+    const facts = { peerIdentity: {}, expected };
+    const host = { name: 'trusted host' };
+    const migration = jest.fn(
+      (): Promise<typeof facts> =>
+        read
+          ? Promise.resolve(facts)
+          : Promise.reject(new Error('Sealed read failed.')),
+    );
+    const create = jest.fn<
+      Promise<typeof host>,
+      [{ readonly migration?: unknown }]
+    >(() => Promise.resolve(host));
+    const report = jest.fn();
+    jest.doMock('../migration-channel', () => ({
+      ...jest.requireActual<object>('../migration-channel'),
+      packagedDaemonMigration: migration,
+    }));
+    jest.doMock('../electron-daemon-host', () => ({
+      ...jest.requireActual<object>('../electron-daemon-host'),
+      createElectronDaemonHost: create,
+    }));
+    jest.doMock('../daemon-setup-failure-report', () => ({
+      ...jest.requireActual<object>('../daemon-setup-failure-report'),
+      reportDaemonSetupFailure: report,
+    }));
+    try {
+      await jest.isolateModulesAsync(async () => {
+        const access = await import('../electron-daemon-access');
+        const pending = access.getElectronDaemonHost();
+        const settled = await Promise.race([
+          pending.then((resolved): unknown => resolved),
+          new Promise((resolve) => setTimeout(resolve, 1000, 'pending')),
+        ]);
+        expect(settled).toBe(host);
+        expect(access.getElectronDaemonHost()).toBe(pending);
+        expect(migration).toHaveBeenCalledTimes(1);
+        expect(create).toHaveBeenCalledTimes(1);
+        expect(create.mock.calls[0]?.[0].migration).toBe(
+          read ? facts : undefined,
+        );
+        expect(access.peekElectronDaemonHost()).toBe(host);
+        expect(report).not.toHaveBeenCalled();
+      });
+    } finally {
+      jest.dontMock('../migration-channel');
+      jest.dontMock('../electron-daemon-host');
+      jest.dontMock('../daemon-setup-failure-report');
+    }
+  });
+
+  // CAN-9055 B3 over B3-pre: the real host's spawn of an internal migration
+  // launch hands the daemon its owner and records the spawn, so it is owned.
+  type MigrationSpawn = NonNullable<
+    ReturnType<typeof createElectronMigrationLaunch>
+  >['spawn'];
+  it('owns its migration launch: the handoff carries the owner and the spawn is recorded', async () => {
+    const child = {
+      pid: 4321,
+      exited: new Promise<never>(() => undefined),
+      commit: jest.fn(),
+      terminate: jest.fn(() => Promise.resolve()),
+    };
+    const spawn = jest.fn<
+      ReturnType<MigrationSpawn>,
+      Parameters<MigrationSpawn>
+    >(() => Promise.resolve(child));
+    jest.doMock('../migration-channel', () => ({
+      ...jest.requireActual<object>('../migration-channel'),
+      createElectronMigrationLaunch: (options: {
+        readonly enabled: boolean;
+      }): { spawn: typeof spawn } | undefined =>
+        options.enabled ? { spawn } : undefined,
+    }));
+    jest.doMock('../../remote-control/remote-access-store', () => ({
+      ...jest.requireActual<object>('../../remote-control/remote-access-store'),
+      createMigrationDeviceKeySource: jest.fn(() => ({ read: jest.fn() })),
+    }));
+    const dataRoot = mkdtempSync(join(tmpdir(), 'can-9055-owned-'));
+    try {
+      await jest.isolateModulesAsync(async () => {
+        const { createElectronDaemonHost } =
+          await import('../electron-daemon-host');
+        const host = await createElectronDaemonHost({
+          dataRoot,
+          executable: '/usr/bin/false',
+          migration: {
+            peerIdentity: {
+              claimLauncherChannel: jest.fn(),
+              captureLauncherEvidence: jest.fn(),
+              captureDaemonEvidence: jest.fn(),
+              readStaticCdhash: jest.fn(),
+              readSealedDaemonCdhash: jest.fn(),
+            },
+            expected,
+          },
+        });
+        expect(host.owner.hasSpawned()).toBe(false);
+        await host.launch.ports.supervisor.spawnDaemon({
+          executable: '/usr/bin/false',
+          args: [],
+          signal: new AbortController().signal,
+        });
+        expect(spawn).toHaveBeenCalledTimes(1);
+        const [request] = spawn.mock.calls[0];
+        expect(request.environment.CANOPY_DAEMON_CLAIM_HANDOFF).toBe(
+          'stdin-migration-v1',
+        );
+        const handoff: unknown = JSON.parse(request.stdin ?? '');
+        const anySecret: unknown = expect.stringMatching(/^[0-9a-f]{64}$/);
+        expect(handoff).toMatchObject({ owner: { secret: anySecret } });
+        expect(host.owner.hasSpawned()).toBe(true);
+      });
+    } finally {
+      jest.dontMock('../migration-channel');
+      jest.dontMock('../../remote-control/remote-access-store');
+      rmSync(dataRoot, { recursive: true, force: true });
+    }
+  });
+
+  // CAN-9055 B3: the migration launch's channel spawn is diagnosed as the
+  // ordinary spawn is (CAN-10181), so a daemon that exits before its prelude
+  // leaves its attempt, exit and stderr tail in the start diagnostics.
+  it('records a migration launch that exits before its prelude in the start diagnostics', async () => {
+    const fs = jest.requireActual<typeof MigrationLaunchNodeFs>('node:fs');
+    const { Readable } =
+      jest.requireActual<typeof MigrationLaunchNodeStream>('node:stream');
+    const [daemonEnd, launcherEnd] = bytePair();
+    const spawnWithChannel = jest.fn(() =>
+      Promise.resolve({
+        child: {
+          pid: 4242,
+          exited: Promise.resolve({ code: 1, signal: null }),
+          stderr: Readable.from([Buffer.from('daemon boom\n')]),
+          commit: jest.fn(),
+          terminate: jest.fn((): Promise<void> => Promise.resolve()),
+        },
+        channel: launcherEnd,
+      }),
+    );
+    const services = { spawn: jest.fn(), spawnWithChannel };
+    let captured:
+      | Parameters<typeof createElectronMigrationLaunch>[0]
+      | undefined;
+    jest.doMock('@canopy/core-platform', () => ({
+      ...jest.requireActual<object>('@canopy/core-platform'),
+      createOwnedChildServices: (): typeof services => services,
+    }));
+    jest.doMock('../migration-channel', () => ({
+      ...jest.requireActual<object>('../migration-channel'),
+      createElectronMigrationLaunch: (
+        options: Parameters<typeof createElectronMigrationLaunch>[0],
+      ): undefined => {
+        captured = options;
+        return undefined;
+      },
+    }));
+    jest.doMock('../../remote-control/remote-access-store', () => ({
+      ...jest.requireActual<object>('../../remote-control/remote-access-store'),
+      createMigrationDeviceKeySource: jest.fn(() => ({ read: jest.fn() })),
+    }));
+    const dataRoot = mkdtempSync(join(tmpdir(), 'can-9055-diagnosed-'));
+    const logs = join(dataRoot, 'logs');
+    try {
+      await jest.isolateModulesAsync(async () => {
+        const { createElectronDaemonHost } =
+          await import('../electron-daemon-host');
+        await createElectronDaemonHost({
+          dataRoot,
+          executable: '/usr/bin/false',
+          diagnosticsDirectory: logs,
+          migration: {
+            peerIdentity: {
+              claimLauncherChannel: jest.fn(),
+              captureLauncherEvidence: jest.fn(),
+              captureDaemonEvidence: jest.fn(),
+              readStaticCdhash: jest.fn(),
+              readSealedDaemonCdhash: jest.fn(),
+            },
+            expected,
+          },
+        });
+      });
+      // The host's launch options, through the real launch: a declined prelude.
+      const launch = captured && createElectronMigrationLaunch(captured);
+      if (!launch) throw new Error('No migration launch.');
+      daemonEnd.close();
+      const spawned = await launch.spawn(
+        {
+          executable: '/test/daemon',
+          args: ['--migration-channel'],
+          environment: {},
+        },
+        auth,
+        new AbortController().signal,
+      );
+      expect(spawned.pid).toBe(4242);
+      expect(spawnWithChannel).toHaveBeenCalledWith(
+        expect.objectContaining({ captureStderr: true }),
+      );
+      const log = join(logs, 'background-service.log');
+      let lines: unknown[] = [];
+      for (let tries = 0; tries < 200 && lines.length === 0; tries++) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        // The writer creates the file before it appends its line.
+        const text = fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : '';
+        if (text.endsWith('\n'))
+          lines = text
+            .trim()
+            .split('\n')
+            .map((line): unknown => JSON.parse(line));
+      }
+      const tail: unknown = expect.stringContaining('daemon boom');
+      expect(lines).toEqual([
+        expect.objectContaining({
+          kind: 'attempt',
+          daemonPid: 4242,
+          stderrTail: tail,
+        }),
+      ]);
+    } finally {
+      jest.dontMock('@canopy/core-platform');
+      jest.dontMock('../migration-channel');
+      jest.dontMock('../../remote-control/remote-access-store');
+      rmSync(dataRoot, { recursive: true, force: true });
+    }
+  });
+
+  /** CAN-9055 B1: the real builder over a stand-in sealed read, as a packaged darwin main. */
   async function packagedMigration(
-    read: () => unknown,
+    read: (...args: unknown[]) => unknown,
     {
-      forceOn = true,
+      role,
+      flavor = 'internal',
       packaged = true,
       teamId = 'ABCDE12345',
       resourcesIn = 'Canopy.app/Contents/Resources',
+      worker,
+      binDir,
+      binDirFor,
+      sealReadTimeoutMs,
     }: {
-      forceOn?: boolean;
+      /** Undefined uses the shipped role. */
+      role?: { enabled: boolean };
+      /** The compiled product flavor (CAN-9055 B3). */
+      flavor?: string;
       packaged?: boolean;
       /** `null` calls the builder with no team, as main does. */
       teamId?: string | null;
       /** Where process.resourcesPath sits under the temporary root. */
       resourcesIn?: string;
+      /** Runs the shipped off-thread read over a stand-in worker that this drives. */
+      worker?: (worker: EventEmitter) => void;
+      /** What getBundledBinDir() answers; the app's own bin/ by default. */
+      binDir?: string;
+      /** Or the answer computed from the resources path. */
+      binDirFor?: (resources: string) => string;
+      sealReadTimeoutMs?: number;
     } = {},
   ): Promise<{
     migration: HostMigration;
@@ -4413,16 +4716,45 @@ posix('CAN-9055 Electron migration launch', () => {
     resources: string;
     services: jest.Mock;
     readStatic: jest.Mock;
+    natives: string[];
+    workers: unknown[][];
+    terminated: number;
   }> {
     const readStatic = jest.fn(read);
-    const services = jest.fn(() => ({ readSealedDaemonCdhash: readStatic }));
+    const services = jest.fn(() => ({ readSealedDaemonCdhash: jest.fn() }));
+    const natives: string[] = [];
+    const workers: unknown[][] = [];
+    let terminated = 0;
     jest.doMock('@canopy/core-platform', () => ({
       ...jest.requireActual<object>('@canopy/core-platform'),
       createPeerIdentityServices: services,
     }));
+    if (worker) {
+      const drive = worker;
+      jest.doMock('node:worker_threads', () => ({
+        Worker: class extends EventEmitter {
+          constructor(...args: unknown[]) {
+            super();
+            workers.push(args);
+            setImmediate(() => drive(this));
+          }
+          terminate(): Promise<number> {
+            terminated += 1;
+            return Promise.resolve(1);
+          }
+        },
+      }));
+    }
     const root = mkdtempSync(join(tmpdir(), 'can-9055-resources-'));
     const resources = join(root, resourcesIn);
-    const decoy = mkdtempSync(join(tmpdir(), 'can-9055-decoy-'));
+    mkdirSync(join(resources, 'bin'), { recursive: true });
+    const answer = binDir ?? binDirFor?.(resources) ?? join(resources, 'bin');
+    jest.doMock('@canopy/desktop-shared/pipelines/config-paths', () => ({
+      ...jest.requireActual<object>(
+        '@canopy/desktop-shared/pipelines/config-paths',
+      ),
+      getBundledBinDir: (): string => answer,
+    }));
     const platformDescriptor = Object.getOwnPropertyDescriptor(
       process,
       'platform',
@@ -4431,24 +4763,28 @@ posix('CAN-9055 Electron migration launch', () => {
       process,
       'resourcesPath',
     );
-    const override = process.env.CANOPY_CLAUDE_BINARY_PATH;
     Object.defineProperty(process, 'platform', { value: 'darwin' });
     Object.defineProperty(process, 'resourcesPath', {
       value: resources,
       configurable: true,
     });
-    // Redirects getBundledBinDir(), which the launch itself uses.
-    process.env.CANOPY_CLAUDE_BINARY_PATH = join(decoy, 'claude');
     let migration: HostMigration;
     try {
       await jest.isolateModulesAsync(async () => {
         const electron = await import('electron');
         Reflect.set(electron.app, 'isPackaged', packaged);
         const channel = await import('../migration-channel');
-        // forceOn stands in for the switch; without it the shipped role applies.
-        migration = channel.packagedDaemonMigration({
-          ...(forceOn && { role: { enabled: true } }),
+        migration = await channel.packagedDaemonMigration({
+          ...(role && { role }),
           ...(teamId !== null && { teamId }),
+          flavor,
+          ...(sealReadTimeoutMs !== undefined && { sealReadTimeoutMs }),
+          ...(!worker && {
+            readSealed: (nativePath, bundle, requirement): Promise<unknown> => {
+              natives.push(nativePath);
+              return Promise.resolve(readStatic(bundle, requirement));
+            },
+          }),
         });
       });
     } finally {
@@ -4457,19 +4793,30 @@ posix('CAN-9055 Electron migration launch', () => {
       if (resourcesDescriptor)
         Object.defineProperty(process, 'resourcesPath', resourcesDescriptor);
       else Reflect.deleteProperty(process, 'resourcesPath');
-      if (override === undefined) delete process.env.CANOPY_CLAUDE_BINARY_PATH;
-      else process.env.CANOPY_CLAUDE_BINARY_PATH = override;
       jest.dontMock('@canopy/core-platform');
+      jest.dontMock('node:worker_threads');
+      jest.dontMock('@canopy/desktop-shared/pipelines/config-paths');
       rmSync(root, { recursive: true, force: true });
-      rmSync(decoy, { recursive: true, force: true });
     }
-    return { migration, root, resources, services, readStatic };
+    return {
+      migration,
+      root,
+      resources,
+      services,
+      readStatic,
+      natives,
+      workers,
+      terminated,
+    };
   }
 
   it('expects the packaged daemon by the cdhash its app bundle seals, read from that bundle only (CAN-9055 B1, CAN-9921)', async () => {
     const cdhash = 'c'.repeat(40);
-    const { migration, root, resources, services, readStatic } =
+    const { migration, root, resources, services, readStatic, natives } =
       await packagedMigration(() => ({ ok: true, cdhash }));
+    expect(natives).toEqual([
+      join(resources, 'bin', 'core-peer-identity.node'),
+    ]);
     expect(services.mock.calls).toEqual([
       [
         {
@@ -4517,7 +4864,7 @@ posix('CAN-9055 Electron migration launch', () => {
     ])
       expect((await packagedMigration(read)).migration).toBeUndefined();
     const ok = (): unknown => ({ ok: true, cdhash: 'c'.repeat(40) });
-    for (const options of [{ packaged: false }, { forceOn: false }]) {
+    for (const options of [{ packaged: false }, { role: { enabled: false } }]) {
       const { migration, readStatic } = await packagedMigration(ok, options);
       expect(migration).toBeUndefined();
       // Inert: the strict check hashes the whole daemon, so none runs.
@@ -4537,6 +4884,158 @@ posix('CAN-9055 Electron migration launch', () => {
       expect(readStatic).not.toHaveBeenCalled();
     }
   });
+
+  // CAN-9055 B3: rc and stable have no release order until B4.
+  it.each(['rc', 'stable', 'dev', ''])(
+    'reads nothing and has no packaged daemon expectation in a %p build',
+    async (flavor) => {
+      const ok = (): unknown => ({ ok: true, cdhash: 'c'.repeat(40) });
+      const { migration, services, readStatic } = await packagedMigration(ok, {
+        flavor,
+      });
+      expect(migration).toBeUndefined();
+      expect(services).not.toHaveBeenCalled();
+      expect(readStatic).not.toHaveBeenCalled();
+    },
+  );
+
+  // CAN-9055 B3: the strict check hashes the whole app, so main's thread
+  // posts it to the bundled worker beside index.js and only awaits it.
+  it('reads the seal on the bundled worker thread, and takes only its satisfied answer', async () => {
+    const cdhash = 'c'.repeat(40);
+    const { migration, root, resources, workers } = await packagedMigration(
+      () => undefined,
+      { worker: (worker) => worker.emit('message', { ok: true, cdhash }) },
+    );
+    expect(workers).toEqual([
+      [
+        join(__dirname, '..', 'daemon-seal-worker.js'),
+        {
+          workerData: {
+            nativePath: join(resources, 'bin', 'core-peer-identity.node'),
+            bundle: join(root, 'Canopy.app'),
+            team: 'ABCDE12345',
+            identifier: 'canopyd',
+          },
+        },
+      ],
+    ]);
+    expect(migration?.expected.binding).toEqual({ kind: 'cdhash', cdhash });
+    for (const answer of [
+      (worker: EventEmitter): boolean =>
+        worker.emit('message', { ok: false, reason: 'seal' }),
+      (worker: EventEmitter): boolean =>
+        worker.emit('message', { ok: true, cdhash: 42 }),
+      (worker: EventEmitter): boolean =>
+        worker.emit('error', new Error('addon missing')),
+      (worker: EventEmitter): boolean => worker.emit('exit', 1),
+    ])
+      expect(
+        (await packagedMigration(() => undefined, { worker: answer }))
+          .migration,
+      ).toBeUndefined();
+  });
+
+  // CAN-9055 B3 (R2): a stalled native read never holds the daemon's launch.
+  it('gives up on a seal read that never answers, and stops its worker', async () => {
+    const { migration, terminated } = await packagedMigration(() => undefined, {
+      worker: () => undefined,
+      sealReadTimeoutMs: 20,
+    });
+    expect(migration).toBeUndefined();
+    expect(terminated).toBe(1);
+    // An answer after the deadline is ignored.
+    const late = await packagedMigration(() => undefined, {
+      worker: (worker) => {
+        setTimeout(
+          () => worker.emit('message', { ok: true, cdhash: 'c'.repeat(40) }),
+          100,
+        );
+      },
+      sealReadTimeoutMs: 20,
+    });
+    expect(late.migration).toBeUndefined();
+    expect(late.terminated).toBe(1);
+  });
+
+  // CAN-9055 B3 (R2): the seal covers only the bundled daemon; an override
+  // that launches another one launches it the ordinary way.
+  it('reads nothing and has no packaged daemon expectation when the launch uses another bin directory', async () => {
+    const ok = (): unknown => ({ ok: true, cdhash: 'c'.repeat(40) });
+    const other = mkdtempSync(join(tmpdir(), 'pipeline-override-bin-'));
+    try {
+      for (const binDir of [other, join(other, 'absent')]) {
+        const { migration, services, readStatic } = await packagedMigration(
+          ok,
+          { binDir },
+        );
+        expect(migration).toBeUndefined();
+        expect(services).not.toHaveBeenCalled();
+        expect(readStatic).not.toHaveBeenCalled();
+      }
+    } finally {
+      rmSync(other, { recursive: true, force: true });
+    }
+  });
+
+  it('has the packaged daemon expectation when the launch reaches the app bin directory by another path', async () => {
+    const ok = (): unknown => ({ ok: true, cdhash: 'c'.repeat(40) });
+    const links = mkdtempSync(join(tmpdir(), 'can-9055-bin-link-'));
+    try {
+      const forms = [
+        // On macOS the temporary directory sits behind /var -> /private/var.
+        (resources: string): string => realpathSync(join(resources, 'bin')),
+        (resources: string): string => {
+          const link = join(links, randomBytes(4).toString('hex'));
+          symlinkSync(join(resources, 'bin'), link);
+          return link;
+        },
+      ];
+      for (const form of forms) {
+        const { migration } = await packagedMigration(ok, { binDirFor: form });
+        expect(migration?.expected.binding).toEqual({
+          kind: 'cdhash',
+          cdhash: 'c'.repeat(40),
+        });
+      }
+    } finally {
+      rmSync(links, { recursive: true, force: true });
+    }
+  });
+
+  // CAN-9055 B3: Remote Control writes the public record the daemon's copy
+  // reads only where that copy runs, so no other host gains a file.
+  it.each([
+    ['darwin', 'internal', true],
+    ['darwin', 'rc', false],
+    ['darwin', 'stable', false],
+    ['darwin', 'dev', false],
+    ['win32', 'internal', false],
+    ['linux', 'internal', false],
+  ])(
+    'writes the device ID record on %s in a %s build: %p',
+    async (os, build, enabled) => {
+      jest.doMock('@canopy/core-platform/host-platform', () => ({
+        ...jest.requireActual<object>('@canopy/core-platform/host-platform'),
+        hostOperatingSystem: (): string => os,
+      }));
+      jest.doMock('@canopy/core-runtime/node/build-identity', () => ({
+        compiledBuildIdentity: (
+          brandId: string,
+        ): { brandId: string; build: string } => ({ brandId, build }),
+      }));
+      try {
+        await jest.isolateModulesAsync(async () => {
+          const store =
+            await import('../../remote-control/remote-access-store');
+          expect(store.REMOTE_CONTROL_DEVICE_ID_RECORD.enabled).toBe(enabled);
+        });
+      } finally {
+        jest.dontMock('@canopy/core-platform/host-platform');
+        jest.dontMock('@canopy/core-runtime/node/build-identity');
+      }
+    },
+  );
 });
 
 posix('daemon agent definitions route and store contract (CAN-3166)', () => {
@@ -9925,7 +10424,8 @@ describe('every definition source and prepared imports once the daemon owns the 
   const { routedRemoteImports } = jest.requireActual<
     typeof C9910InstalledWritesModule
   >('../../pipelines/installed-definition-writes');
-  type Handlers = C9910CoreRuntimeNodePipeline.CorePipelineDefinitionHandlers;
+  type Handlers =
+    C7524CorePipelineDefinitionAdapter.DesktopPipelineDefinitionHandlers;
   type ImportHandler =
     Handlers['instructions']['core.pipeline.definition.import'];
   type ListHandler = Handlers['queries']['core.pipeline.definition.list'];
@@ -10176,7 +10676,8 @@ describe('main sends the runtime writes, keys their receipts and keeps its sessi
     jest.requireActual<typeof C9910CoreRuntimeNodePipeline>(
       '@canopy/core-runtime/node/pipeline',
     );
-  type Handlers = C9910CoreRuntimeNodePipeline.CorePipelineDefinitionHandlers;
+  type Handlers =
+    C7524CorePipelineDefinitionAdapter.DesktopPipelineDefinitionHandlers;
   type UpsertHandler =
     Handlers['instructions']['core.pipeline.definition.upsert'];
   type HandlerContext = Parameters<UpsertHandler>[1];
@@ -10299,7 +10800,7 @@ describe('main sends the runtime writes, keys their receipts and keeps its sessi
       const dispatcher = createCanopyDispatcher({
         profile: 'core',
         definitions: {
-          queries: PIPELINE_DEFINITION_QUERY_DEFINITIONS,
+          queries: MAIN_PIPELINE_DEFINITION_QUERIES,
           instructions: PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS,
           streams: {},
         },
@@ -10375,7 +10876,7 @@ describe('main sends the runtime writes, keys their receipts and keeps its sessi
       const dispatcher = createCanopyDispatcher({
         profile: 'core',
         definitions: {
-          queries: PIPELINE_DEFINITION_QUERY_DEFINITIONS,
+          queries: MAIN_PIPELINE_DEFINITION_QUERIES,
           instructions: PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS,
           streams: {},
         },
@@ -10469,7 +10970,7 @@ describe('main sends the runtime writes, keys their receipts and keeps its sessi
       const dispatcher = createCanopyDispatcher({
         profile: 'core',
         definitions: {
-          queries: PIPELINE_DEFINITION_QUERY_DEFINITIONS,
+          queries: MAIN_PIPELINE_DEFINITION_QUERIES,
           instructions: PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS,
           streams: {},
         },

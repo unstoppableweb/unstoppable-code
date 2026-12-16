@@ -127,6 +127,7 @@ export {
   type ChatComposerSendOptions,
   type ChatComposerHostControls,
   type ChatTranscriptHostControls,
+  type ChatTranscriptView,
 } from './code/ChatPanel';
 export {
   ChatTranscript,

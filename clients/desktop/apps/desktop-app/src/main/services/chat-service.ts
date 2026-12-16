@@ -1300,10 +1300,11 @@ export async function dispatchHostQueuedWorktreeChatMessage(
 
 /**
  * A root agent's queued message to a project chat, or an agent-originated
- * pipeline run's, runs with that chat's current approval settings, the ones
- * its dispatch-time admission checks, never the copy captured when it was
- * queued. They are also its admitted approval, so the turn never runs with
- * authority gained after this read.
+ * pipeline run's, runs with that chat's current approval settings, never the
+ * copy captured when it was queued. A root agent's message is re-admitted
+ * against them at dispatch; an agent-originated run's runs with them, with no
+ * approval override. They are also its admitted approval, so the turn never
+ * runs with authority gained after this read.
  */
 async function withCurrentTargetApprovalSettings(
   request: ChatSendMessageRequest,
@@ -1311,7 +1312,8 @@ async function withCurrentTargetApprovalSettings(
   const provenance = request.agentSenderProvenance;
   if (!provenance || isBotProjectId(request.projectId)) return request;
   // A pipeline run a user started keeps the approval override it was
-  // admitted with (D2); one an agent started runs as that agent's (D11).
+  // admitted with (D2); one an agent wrote or started runs with the target
+  // chat's current approvals, and can't override them (D11).
   const agentOriginated =
     provenance.sender.kind === 'project' ||
     ('agentOrigin' in provenance && provenance.agentOrigin !== undefined);

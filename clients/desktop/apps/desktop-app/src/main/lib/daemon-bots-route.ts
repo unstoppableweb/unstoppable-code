@@ -28,7 +28,6 @@ import type {
 import {
   BotProposalError,
   createBotProposalStore,
-  type BotAlwaysAllowWriter,
   type BotProposalFailure,
   type BotProposalStore,
 } from '@canopy/core-runtime/node/bots/proposal-store';
@@ -161,7 +160,6 @@ import {
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import { writeFileAtomically } from './atomic-file';
 import { logMainProcessInfo, logMainProcessWarn } from './main-process-logging';
-import { botProposalsLogic } from './bot-proposals-lazy';
 import { isErrnoException } from './type-guards';
 import type { BotApprovalNoticeDelivery } from '@canopy/core-runtime/node/bots/approval-notices';
 import type { BotApprovalStore } from '@canopy/core-runtime/node/bots/approval-store';
@@ -956,11 +954,10 @@ const BOT_PROPOSAL_BRIEFS: BotProposalBriefPort = {
 
 /**
  * CAN-9953: this process's handle on the proposal store's files, for the
- * Always allow switch and the undo of routine changes: routines live in
- * Electron main. The daemon's store and this one take the same file lock.
- * CAN-9910 S-B: main writes only the switch and the routine undo through it
- * (bot-always-allow.json, bot-change-undo.json); bot-proposals.json is the
- * daemon's alone.
+ * undo of routine changes: routines live in Electron main. The daemon's
+ * store and this one take the same file lock. CAN-9910: main writes only
+ * the routine undo through it (bot-change-undo.json); the Always allow
+ * switch in Settings and bot-proposals.json are the daemon's.
  */
 export function getFallbackBotProposalStore(): BotProposalStore {
   return (fallbackProposalStore ??= createBotProposalStore({
@@ -3794,32 +3791,57 @@ export async function listBotModeExceptionsInDaemon(): Promise<
 }
 
 /**
- * CAN-9953: the person's Always allow switch, for Settings. While any change
- * can skip its card, they can see that it is on and turn it off: main reads
- * and writes the switch's file itself, as it does for routine changes, and
- * never waits for a daemon that is gone, another build's or not answering.
- * This is the read a routine change decides by, and every store reads the
- * file again once it changed.
+ * CAN-9953, CAN-9910: the person's Always allow switch, for Settings, on
+ * core-daemon (`core.bots.proposals.get` / `.answer`). A daemon that can't
+ * be reached, is another build's or doesn't answer refuses the switch: main
+ * never reads or writes its file for Settings (fail closed). Named residual:
+ * main's routine changes still read the switch and write their undo there
+ * (automations/routine-change-undo.ts), under the same Bot file lock, until
+ * routines leave main.
  */
+const alwaysAllowUnavailable = (): never => {
+  throw daemonB2UnavailableError(
+    'Always allow isn’t available right now. Try again.',
+  );
+};
+
 export async function readBotAlwaysAllow(): Promise<boolean> {
   if (!isBotsExperimentEnabled()) {
     throw new BotProposalError('experiment_off');
   }
-  return (await getFallbackBotProposalStore().alwaysAllowRevision()) !== null;
+  return runDaemonBotsRead(
+    getReadyOwnerClient,
+    'core.bots.proposals.get',
+    async (client) => {
+      const result = await client.query('core.bots.proposals.get', {
+        kind: 'always_allow',
+      });
+      return result.kind === 'always_allow'
+        ? result.enabled
+        : alwaysAllowUnavailable();
+    },
+    alwaysAllowUnavailable,
+    throwOperationError,
+  );
 }
 
-/** The person's change of it, from Settings or on a routine's card. */
-export async function setBotAlwaysAllow(
-  enabled: boolean,
-  by: BotAlwaysAllowWriter = 'settings',
-): Promise<void> {
+/** The person's change of it, from Settings. */
+export async function setBotAlwaysAllow(enabled: boolean): Promise<void> {
   if (!isBotsExperimentEnabled()) {
     throw new BotProposalError('experiment_off');
   }
-  await botProposalsLogic().writeBotAlwaysAllow(
-    getFallbackBotProposalStore(),
-    enabled,
-    by,
+  await runDaemonBotsWrite(
+    getReadyOwnerClient,
+    'core.bots.proposals.answer',
+    (client) =>
+      client.instruction(
+        'core.bots.proposals.answer',
+        { answer: 'set_always_allow', enabled },
+        { signal: client.signal },
+      ),
+    alwaysAllowUnavailable,
+    throwOperationError,
+    throwPostSendWriteError,
   );
 }
 

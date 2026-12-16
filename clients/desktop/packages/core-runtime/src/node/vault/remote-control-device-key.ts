@@ -7,8 +7,6 @@ import type {
 } from '../../vault/contracts';
 import type {
   MigrationFamilyPorts,
-  MigrationHostOs,
-  MigrationSlotDefinition,
   MigrationSnapshotPort,
 } from './migration-ports';
 import { remoteControlDeviceIdForPublicKey } from './remote-control-device-id-record';
@@ -52,18 +50,6 @@ export async function readRemoteControlDeviceKey(
       return { kind: 'unavailable' };
   }
 }
-
-/**
- * The device key's ADR 7 copy slot on darwin. Not on MIGRATION_ENABLED_SLOTS:
- * tests and qualification pass it explicitly, and enabling it is its own PR
- * after #11704's Known limits are fixed.
- */
-export const REMOTE_CONTROL_DEVICE_KEY_SLOT: MigrationSlotDefinition =
-  Object.freeze({
-    id: REMOTE_CONTROL_DEVICE_KEY_FAMILY,
-    platforms: Object.freeze<MigrationHostOs[]>(['darwin']),
-    copy: true as const,
-  });
 
 /**
  * Electron's device ID: base64url of the first 16 bytes of SHA-256 over the

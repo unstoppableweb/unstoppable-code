@@ -26,6 +26,10 @@ import {
   getElectronDaemonConnections,
   getElectronDaemonFilesContext,
 } from '../canopy-runtime/electron-daemon-access';
+import {
+  assertMcpHarnessCommitCurrent,
+  McpHarnessInstallUnconfirmedError,
+} from '../canopy-runtime/mcp-harness-commit';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 import {
@@ -101,19 +105,9 @@ function withoutMeta<T extends { readonly _meta?: unknown }>(
   return rest;
 }
 
-const owner = new AbortController();
+export { McpHarnessInstallUnconfirmedError };
 
-/** Thrown when the daemon connection drops after a call was sent. */
-export class McpHarnessInstallUnconfirmedError extends Error {
-  constructor(write = true) {
-    super(
-      write
-        ? "The app's background service stopped before it confirmed this change. Reopen this connection and try again."
-        : "The app's background service stopped before it finished this request. Try again.",
-    );
-    this.name = 'McpHarnessInstallUnconfirmedError';
-  }
-}
+const owner = new AbortController();
 
 /** The setup stage: nothing has been sent when this resolves or throws. */
 async function acquireSession(
@@ -230,8 +224,13 @@ export function withDaemonMcpHarnessInstalls(): {
 } {
   return {
     queries: {
-      [OP_LIST]: () =>
-        runOnDaemon(OP_LIST, (s) => s.query(OP_LIST, {}), true, false),
+      [OP_LIST]: (p) =>
+        runOnDaemon(
+          OP_LIST,
+          (s) => s.query(OP_LIST, withoutMeta(p)),
+          true,
+          false,
+        ),
       [OP_CONNECTORS]: async (p) => {
         const codexHomeHash = await mainCodexHomeHash();
         if (codexHomeHash === null) {
@@ -310,7 +309,10 @@ export function withDaemonMcpHarnessInstalls(): {
       [OP_COMMIT]: (p) =>
         runOnDaemon(
           OP_COMMIT,
-          (s) => s.instruction(OP_COMMIT, { lease: p.lease }),
+          (s) => {
+            assertMcpHarnessCommitCurrent(p.lease);
+            return s.instruction(OP_COMMIT, { lease: p.lease });
+          },
           true,
         ),
       [OP_FORGET]: (p) =>

@@ -1,5 +1,6 @@
 import { isSlackAmbientMessageId } from '@canopy/protocol/remote-control/channels';
 import { DELEGATION_NOTICE_KIND } from '@canopy/protocol/delegation';
+import { isBotTriggerWatcherKind } from '@canopy/protocol/bots/bot-triggers';
 import {
   isSteerTurnId,
   readAutoResumeMetadata,
@@ -107,6 +108,23 @@ function isGeneratedInputRequest(
   request: Parameters<typeof classifyInputRequest>[0],
 ): boolean {
   return classifyInputRequest(request) !== 'ordinary';
+}
+
+/**
+ * CAN-10217: generated input that steers into the running turn or merges
+ * with other queued watcher rows. A Bot trigger event never does: each
+ * event waits as its own row and runs as its own turn.
+ */
+function steersAsGenerated(
+  request: Parameters<typeof classifyInputRequest>[0],
+): boolean {
+  return (
+    isGeneratedInputRequest(request) &&
+    !(
+      request.watcherFired !== undefined &&
+      isBotTriggerWatcherKind(request.watcherFired.kind)
+    )
+  );
 }
 
 const STEER_RESTORE_INTENT = 'steer-restore:';
@@ -1173,7 +1191,8 @@ function watcherPartFromRequest(
     request.asyncQuestionId !== undefined ||
     request.initiationSource === 'automation' ||
     request.automationName !== undefined ||
-    classifyInputRequest(request) !== 'watcher'
+    classifyInputRequest(request) !== 'watcher' ||
+    !steersAsGenerated(request)
   )
     return undefined;
   if (
@@ -1739,7 +1758,7 @@ function queuedMessageView(
     ...(entry.worktreeSetupHold !== undefined
       ? { forceLocked: true as const }
       : {}),
-    ...(turnPhase === 'foreground' && isGeneratedInputRequest(message.request)
+    ...(turnPhase === 'foreground' && steersAsGenerated(message.request)
       ? { waitingReason: 'steer_unavailable' }
       : {}),
     ...(turnPhase === 'foreground' && message.typedSteerBlockedReason
@@ -2088,7 +2107,7 @@ export class ChatQueueService {
           message.ordinaryOnly !== true &&
           !entry.backgroundWorkHold?.has(message.id) &&
           entry.externalRetryParked !== message.id &&
-          isGeneratedInputRequest(message.request),
+          steersAsGenerated(message.request),
       ) ||
       entry.steeringTimer ||
       entry.recoveryOwner ||
@@ -2126,7 +2145,7 @@ export class ChatQueueService {
         candidate.watcherDeliveryHeld !== undefined ||
         entry.backgroundWorkHold?.has(candidate.id) === true ||
         entry.externalRetryParked === candidate.id ||
-        !isGeneratedInputRequest(candidate.request)
+        !steersAsGenerated(candidate.request)
       )
         return false;
       const refusedAt = entry.steeringRefusalRevisions?.get(candidate.id);
@@ -2329,7 +2348,7 @@ export class ChatQueueService {
       !entry.backgroundWorkHold?.has(message.id) &&
       entry.externalRetryParked !== message.id &&
       message.requiredAccountProxyConnectionId === undefined &&
-      isGeneratedInputRequest(message.request) &&
+      steersAsGenerated(message.request) &&
       !this.isEffectivelyLocked(message) &&
       entry.dispatchInFlight !== true &&
       entry.recoveryInFlight !== true &&
@@ -2386,7 +2405,7 @@ export class ChatQueueService {
       message.watcherDeliveryHeld === undefined &&
       !entry.backgroundWorkHold?.has(message.id) &&
       entry.externalRetryParked !== message.id &&
-      isGeneratedInputRequest(message.request) &&
+      steersAsGenerated(message.request) &&
       !this.isEffectivelyLocked(message) &&
       entry.dispatchInFlight !== true &&
       (claimed || (entry.pendingQueuePersistenceCount ?? 0) === 0) &&
@@ -4230,7 +4249,7 @@ export class ChatQueueService {
     const internal = isInternalChatRequest(request);
     if (
       existingEntry?.creditHold !== undefined ||
-      !isGeneratedInputRequest(request) ||
+      !steersAsGenerated(request) ||
       (internal && this.generatedSubmissions.has(key)) ||
       !this.#dependencies.steerGenerated ||
       options.requiredAccountProxyConnectionId
@@ -6681,7 +6700,7 @@ export class ChatQueueService {
     this.armHeldWatcherRetry(request, entry);
     if (this.getTurnPhase(request, entry) !== 'foreground')
       this.scheduleDrain(request, entry, 0);
-    if (options?.ordinaryOnly !== true && isGeneratedInputRequest(request))
+    if (options?.ordinaryOnly !== true && steersAsGenerated(request))
       this.markSteeringEligibility(entry);
   }
 
@@ -6745,7 +6764,7 @@ export class ChatQueueService {
       },
       options?.atHead ? 0 : undefined,
     );
-    if (options?.ordinaryOnly !== true && isGeneratedInputRequest(request))
+    if (options?.ordinaryOnly !== true && steersAsGenerated(request))
       this.markSteeringEligibility(entry);
   }
 
@@ -10166,10 +10185,7 @@ export class ChatQueueService {
         entry.arrivingRowIds?.delete(message.id);
       }
     }
-    if (
-      message.ordinaryOnly !== true &&
-      isGeneratedInputRequest(message.request)
-    )
+    if (message.ordinaryOnly !== true && steersAsGenerated(message.request))
       this.markSteeringEligibility(entry);
     this.refreshRestartHold(target);
   }

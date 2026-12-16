@@ -9,6 +9,7 @@ import {
   CORE_COWORK_FOLDER_QUERIES,
   type CoworkFolderStatus,
 } from '@canopy/protocol/canopy-core';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { isOrgTeamsLapsed } from '@canopy/protocol/canopy-server/org-billing-state-parsing';
 import { readCoworkWorkspaceId } from './chat-host-fork';
 
@@ -96,6 +97,8 @@ export async function checkCoworkFolderInDaemon(
   } catch {
     throw unavailable();
   }
+  // Main assigns Bot projects the owner kind `none`, even with a saved manifest.
+  if (isBotProjectId(workspaceId)) throw notFound();
   const index = await options.records.index.read();
   const entry = index.entries.find(({ id }) => id === workspaceId);
   if (!entry) {

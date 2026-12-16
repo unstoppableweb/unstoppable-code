@@ -171,7 +171,10 @@ export class VoiceService {
     if (this.activeSession) {
       const prior = this.activeSession;
       const stillAlive =
-        prior.child && prior.child.exitCode === null && !prior.closed;
+        prior.child &&
+        prior.child.exitCode === null &&
+        prior.child.signalCode === null &&
+        !prior.closed;
       if (stillAlive) {
         throw new Error('Voice session already active');
       }
@@ -273,7 +276,9 @@ export class VoiceService {
       });
       this.closeSession(session);
     });
-    child.on('exit', (code, signal) => {
+    // A fast helper can exit before its stdout is consumed. Wait for stdio
+    // to close so transcripts arrive before the terminal event.
+    child.on('close', (code, signal) => {
       this.drainStdout(session);
       if (session.closed) return;
       session.closed = true;
@@ -347,7 +352,7 @@ export class VoiceService {
     try {
       session.child.stdin.end();
     } catch {
-      // ignore — will be reaped by exit handler
+      // ignore — will be reaped by close handler
     }
   }
 
@@ -407,28 +412,22 @@ export class VoiceService {
     for (const raw of lines) {
       const line = raw.trim();
       if (!line) continue;
-      this.dispatchLine(session.sessionId, line);
+      this.dispatchLine(session, line);
     }
   }
 
-  private dispatchLine(sessionId: string, line: string): void {
-    const event = parseHelperEvent(sessionId, line);
+  private dispatchLine(session: ActiveSession, line: string): void {
+    const event = parseHelperEvent(session.sessionId, line);
     if (event) {
       if (event.type === 'error') {
-        const session = this.activeSession;
-        if (session && session.sessionId === sessionId) {
-          if (session.sawErrorEvent) return;
-          session.sawErrorEvent = true;
-        }
+        if (session.sawErrorEvent) return;
+        session.sawErrorEvent = true;
       }
       if (event.type === 'stopped') {
-        const session = this.activeSession;
-        if (session && session.sessionId === sessionId) {
-          if (session.sawStoppedEvent) {
-            return;
-          }
-          session.sawStoppedEvent = true;
+        if (session.sawStoppedEvent) {
+          return;
         }
+        session.sawStoppedEvent = true;
       }
       this.emit(event);
     }

@@ -25,13 +25,13 @@ import {
   CORE_HOOK_RUN_QUERY_DEFINITIONS,
   CORE_HOOK_RUN_SCHEMA_REVISIONS,
   CORE_HOOK_RUN_STREAM_DEFINITIONS,
-  CoreHookActionSchema,
   CoreScriptCommandShellSchema,
   MUTATION_FENCE_RESERVED_WORKSPACE_IDS,
   type CoreHookAction,
   type CoreHookChatPluginDependencyItem,
   type CoreHookChatPluginDependencyUsage,
   type CoreHookDescriptor,
+  type CoreHookQueueHostAnswer,
   type CoreHookInstalledCatalogSummary,
   type CoreHookInspectChatPluginDependenciesParams,
   type CoreHookInspectChatPluginDependenciesResult,
@@ -47,6 +47,7 @@ import {
   type CoreHookRunStopResult,
   type CoreHookRunTarget,
   type CoreHookSourceTarget,
+  type InitiatedWorkGateOutcome,
 } from '@canopy/protocol/canopy-core';
 import { CanopyOperationError } from '../../runtime/errors';
 import {
@@ -88,18 +89,28 @@ import {
   parseGitHubRepoFromUrl,
   readDaemonHookDiskCatalogSummary,
 } from './daemon-hook-catalog';
+import { LOCAL_DESKTOP_AUTHORITY_ID } from '../ledger/host-ports';
+import type {
+  DaemonHookActionRequest,
+  DaemonHookHostActions,
+  DaemonHookManualRun,
+} from './daemon-hook-queue';
+import { planHookAction, type PlannedHookAction } from './hook-action-plan';
 import { HookInvocationStore } from './hook-invocation-store';
 import {
   collectHookSourceLayers,
-  effectiveHookSourceActions,
+  resolveLayeredHookSources,
   type HookSourceLayer,
 } from './hook-sources';
 
 /*
  * CAN-3166: Daemon-hosted hook runner (`core.initiatedWork.hookRun.*`).
  *
- * Runs manual hook command actions, and automatic command-only firings Electron
- * main already admitted (CAN-9909 H1), as child processes in `core-daemon`,
+ * Runs manual hook command actions, and automatic firings Electron main
+ * already admitted (CAN-9909 H1), as child processes in `core-daemon`, except
+ * interactive ones. A firing's chat, workflow and interactive terminal actions
+ * are launched by main when the daemon asks with a `hookAction` step on the
+ * hook queue (CAN-9913 H1, H2b), carrying the planned action (H3a),
  * persists run logs to `worktree-data/<key>/hook-invocations/<runId>/` via
  * `HookInvocationStore`, streams live `started`, `output` and `complete`
  * events over `core.initiatedWork.hookRun.events`, stops active runs cleanly
@@ -130,6 +141,13 @@ const MAX_COMPLETE_FAILURE_OUTPUT_CHARS = 1_200;
 const MAX_QUEUE_ENTRY_ID_LENGTH = 128;
 const QUEUE_REMOVAL_REASON_PATTERN = /^[a-z0-9_-]{1,64}$/;
 
+const CANCELLED_ACTION = {
+  success: false,
+  stopped: true,
+  exitCode: null,
+  output: 'Hook run cancelled.',
+} as const;
+
 const NOOP_SUCCESS: CoreHookRunResult = {
   success: true,
   stopped: false,
@@ -149,6 +167,8 @@ export interface DaemonHookRunsOptions {
   readonly envPrefixes?: readonly string[];
   readonly defaultTimeoutSeconds?: number | null;
   readonly onProcessShutdown?: () => Promise<void>;
+  /** The owner's chat and workflow launches (CAN-9913 H1). */
+  readonly hostActions?: DaemonHookHostActions;
 }
 
 interface PersistedPrSnapshotSummary {
@@ -301,6 +321,17 @@ function commandActionLogLabel(command: string): string {
   return firstLine.length > 0 ? firstLine : command;
 }
 
+/** Main's run log label for a chat or workflow action. */
+function hostActionLogLabel(action: CoreHookAction): string {
+  const text = (key: string): string | undefined =>
+    typeof action[key] === 'string' ? action[key] : undefined;
+  if (action.type === 'pipeline')
+    return `Workflow action (${text('source')}/${text('id')})`;
+  const model = text('model');
+  const label = model ? `Chat action (${model})` : 'Chat action';
+  return text('if-command') ? `${label} [if-command]` : label;
+}
+
 function summarizeFailureOutput(output: string): string {
   const trimmed = output.trim();
   if (!trimmed) return '';
@@ -412,10 +443,40 @@ function isCommandHookAction(
   );
 }
 
-function toCoreHookAction(action: HookAction): CoreHookAction {
-  const parsed = CoreHookActionSchema.safeParse(action);
-  if (parsed.success) return parsed.data;
-  return { type: action.type };
+/**
+ * What main launches on the daemon's ask: a chat or workflow (CAN-9913 H1)
+ * or an interactive terminal (H2b); the daemon runs anything else.
+ */
+function hostLaunchKind(
+  action: CoreHookAction,
+): DaemonHookActionRequest['kind'] | undefined {
+  if (action.type === 'chat' || action.type === 'pipeline') return action.type;
+  return action.type === 'command' &&
+    typeof action.command === 'string' &&
+    action.interactive === true
+    ? 'terminal'
+    : undefined;
+}
+
+/** As main's run of an action that threw: failed with exit code 1. */
+function hookRunFailure(output: string): CoreHookRunResult {
+  return {
+    success: false,
+    stopped: false,
+    exitCode: 1,
+    output,
+    timedOut: false,
+    durationMs: 0,
+  };
+}
+
+/** As main plans it (H3a); an action with no valid type keeps its type. */
+function toPlannedHookAction(action: HookAction): PlannedHookAction {
+  try {
+    return planHookAction(action);
+  } catch {
+    return { action: { type: action.type } };
+  }
 }
 
 function buildHookEnv(args: {
@@ -943,6 +1004,9 @@ export function createDaemonHookRunsService(
     hook: CoreHookDescriptor | null;
     cwd: string;
     repoStorageKey: string;
+    digests?: ReadonlyArray<string | undefined>;
+    /** Each chat's full if-command; the wire plan may drop an oversized one. */
+    ifCommands?: ReadonlyArray<string | undefined>;
   }> {
     let config: WorkspaceConfigFile;
     try {
@@ -1025,13 +1089,26 @@ export function createDaemonHookRunsService(
       mapValidationError(error);
     }
 
-    const layers = collectHookSourceLayers(layerRead.layers, triggerName);
-    const effective = effectiveHookSourceActions(layers);
+    // Resolved as main resolves it, local overlays applied, so the action
+    // planned at each index is the one main holds there (H3a).
+    const effective = (
+      await resolveLayeredHookSources(
+        layerRead.layers,
+        layerRead.bindLocalHooks,
+      )
+    )[triggerName]?.actions;
     if (!effective || effective.length === 0) {
       return { hook: null, cwd, repoStorageKey };
     }
-    const actions = effective.map(toCoreHookAction);
+    const planned = effective.map(toPlannedHookAction);
+    const actions = planned.map(({ action }) => action);
     return {
+      digests: planned.map(({ actionDigest }) => actionDigest),
+      ifCommands: effective.map((action) =>
+        action.type === 'chat' && typeof action['if-command'] === 'string'
+          ? action['if-command']
+          : undefined,
+      ),
       hook: createHookDescriptor(target, triggerName, actions, repoName),
       cwd,
       repoStorageKey,
@@ -1066,7 +1143,11 @@ export function createDaemonHookRunsService(
   ): Promise<CoreHookRunStartResult> {
     const { target, triggerName, firing } = params;
     // A firing without a PR (a pre-commit failure) neither reads nor needs one.
-    const needsPullRequest = firing?.pullRequest ?? true;
+    const needsPullRequest =
+      firing?.invocation !== 'automatic' || firing.pullRequest;
+    let manualRun: DaemonHookManualRun | undefined;
+    // Its command gates, in order; the last one ends the run unless passed.
+    const gates: InitiatedWorkGateOutcome[] = [];
     try {
       validateId(target.workspaceId, 'projectId');
       validateId(target.worktreeId, 'worktreeId');
@@ -1141,8 +1222,24 @@ export function createDaemonHookRunsService(
       }
 
       // Refuse before creating any log or spawning any process if any action
-      // needs Electron main's chat, pipeline or interactive terminal host.
-      if (!plan.hook.actions.every(isCommandHookAction)) {
+      // needs Electron main's host and main cannot launch it here: a chat,
+      // workflow or interactive terminal outside a firing (an automatic one
+      // main holds the run of, or a manual one this daemon records, CAN-9913
+      // H1b), or with no owner that launches them (terminals: revision 3).
+      const hostLaunch =
+        firing !== undefined &&
+        options.hostActions?.available() === true &&
+        (firing.invocation === 'automatic' ||
+          options.hostActions.openRun !== undefined);
+      if (
+        !plan.hook.actions.every(
+          (action) =>
+            isCommandHookAction(action) ||
+            (hostLaunch === true &&
+              hostLaunchKind(action) !== undefined &&
+              options.hostActions?.available(hostLaunchKind(action)) === true),
+        )
+      ) {
         throw new CanopyOperationError({
           kind: 'failed_precondition',
           code: 'core.initiatedWork.hookRun.hostActionRequired',
@@ -1175,6 +1272,37 @@ export function createDaemonHookRunsService(
           retry: { kind: 'never' },
         });
       }
+      // The run main launches a manual run's chats, workflows and terminals under.
+      if (
+        firing?.invocation === 'manual' &&
+        plan.hook.actions.some((action) => hostLaunchKind(action))
+      ) {
+        const { projectOwner } = firing;
+        manualRun = await options.hostActions?.openRun?.({
+          origin: {
+            kind: 'hook',
+            sourceId: plan.hook.hookKey,
+            context: {
+              triggerName,
+              target: target.kind,
+              ...(target.kind === 'workspace-repo' && {
+                repoId: target.repoId,
+              }),
+              invocation: 'manual',
+              pause: 'bypass',
+              projectOwner,
+            },
+          },
+          owner:
+            projectOwner.kind === 'organization'
+              ? { kind: 'organization', id: projectOwner.organizationId }
+              : { kind: 'system', id: LOCAL_DESKTOP_AUTHORITY_ID },
+          scope: {
+            workspaceId: target.workspaceId,
+            worktreeId: target.worktreeId,
+          },
+        });
+      }
     } catch (error) {
       resolveExit(cancelledBeforeStart);
       unregister();
@@ -1203,7 +1331,12 @@ export function createDaemonHookRunsService(
     const timeoutMs =
       timeoutSeconds === null ? null : Math.max(1, timeoutSeconds) * 1_000;
 
+    const runOperationId =
+      firing?.invocation === 'automatic'
+        ? firing.operationId
+        : manualRun?.operationId;
     let finalOutcome: CoreHookRunResult = cancelledBeforeStart;
+    let stoppedBy: 'commandGate' | undefined;
     const runPromise = (async (): Promise<CoreHookRunResult> => {
       try {
         await Promise.race([
@@ -1228,7 +1361,7 @@ export function createDaemonHookRunsService(
           worktreeId: target.worktreeId,
           hook,
           invocation: firing?.invocation ?? 'manual',
-          ...(firing ? { operationId: firing.operationId } : {}),
+          ...(runOperationId !== undefined && { operationId: runOperationId }),
           runId,
         });
 
@@ -1290,8 +1423,185 @@ export function createDaemonHookRunsService(
           }
 
           const totalActions = hook.actions.length;
+          // A terminal's lines (`strict`) fail its ask if they can't be written.
+          const log = async (
+            lines: string[],
+            index: number,
+            strict = false,
+          ): Promise<void> => {
+            const write = invocationStore.appendLines({
+              ref: logRef,
+              lines,
+              activeActionIndex: index,
+            });
+            await (strict ? write : write.catch(() => undefined));
+            emitLines({
+              runId,
+              workspaceId: target.workspaceId,
+              worktreeId: target.worktreeId,
+              hook,
+              lines,
+              activeActionIndex: index,
+            });
+          };
+          // Main's chat gate: exit 0 runs the chat, exit 2 stops the hook.
+          const runChatGate = async (
+            script: string,
+            index: number,
+          ): Promise<CoreHookRunResult | null> => {
+            await log(['Running chat if-command gate.'], index);
+            const record = (
+              decision: 'passed' | 'skipped' | 'failed' | 'cancelled',
+              message = '',
+            ): number =>
+              gates.push({
+                gate: 'commandGate',
+                decision,
+                decidedAt: new Date().toISOString(),
+                actionIndex: index,
+                ...(message && { message: message.slice(0, 4_096) }),
+              });
+            const gate = await runScriptProcess(processHost, scriptRegistry, {
+              script,
+              cwd: plan.cwd,
+              shellStartup: 'login',
+              timeoutMs,
+              signal: runController.signal,
+              env,
+              onChunk: (lines): void => void log(lines, index),
+              tracking: {
+                projectId: target.workspaceId,
+                worktreeId: target.worktreeId,
+                scriptKey: hook.hookKey,
+                kind: 'hook',
+              },
+            });
+            if (gate.success) {
+              record('passed');
+              return null;
+            }
+            const stop = !gate.timedOut && gate.exitCode === 2;
+            const output = gate.output.trim()
+              ? gate.output
+              : stop
+                ? 'Chat if-command exited with code 2 and intentionally stopped the hook.'
+                : gate.timedOut
+                  ? 'Chat if-command timed out.'
+                  : gate.exitCode === null
+                    ? 'Chat if-command failed without an exit code.'
+                    : `Chat if-command failed with exit code ${gate.exitCode}.`;
+            if (output !== gate.output) await log([output], index);
+            record(
+              stop
+                ? 'skipped'
+                : runController.signal.aborted
+                  ? 'cancelled'
+                  : 'failed',
+              output.trim(),
+            );
+            return {
+              success: false,
+              stopped: stop || runController.signal.aborted,
+              exitCode: stop ? 2 : gate.exitCode,
+              output,
+              timedOut: gate.timedOut,
+              durationMs: gate.durationMs,
+            };
+          };
+          // Main launches the chat, workflow or terminal under the run it
+          // holds; a missing or departed owner fails it typed, never in process.
+          const launchOnHost = async (
+            host: DaemonHookHostActions,
+            runOperationId: string,
+            kind: DaemonHookActionRequest['kind'],
+            index: number,
+          ): Promise<CoreHookRunResult> => {
+            if (runController.signal.aborted)
+              return { ...NOOP_SUCCESS, ...CANCELLED_ACTION };
+            let answer: CoreHookQueueHostAnswer;
+            try {
+              answer = await host.ask(
+                {
+                  kind,
+                  runOperationId,
+                  actionIndex: index,
+                  runId,
+                  hookKey: hook.hookKey,
+                  scope: {
+                    workspaceId: target.workspaceId,
+                    worktreeId: target.worktreeId,
+                  },
+                  // Main launches only this action (H3a).
+                  action: hook.actions[index],
+                  actionDigest: plan.digests?.[index],
+                },
+                runController.signal,
+                // A terminal's lines go to the log in order, before its exit.
+                (lines) => log([...lines], index, true),
+              );
+            } catch (error) {
+              if (runController.signal.aborted)
+                return { ...NOOP_SUCCESS, ...CANCELLED_ACTION };
+              const message =
+                error instanceof Error ? error.message : String(error);
+              await log([message], index);
+              return hookRunFailure(message);
+            }
+            // A Stop that won is a cancel, whatever main answered.
+            if (answer.status !== 'finished' && runController.signal.aborted)
+              return { ...NOOP_SUCCESS, ...CANCELLED_ACTION };
+            if (answer.status !== 'finished') {
+              const message =
+                answer.status === 'invalidated'
+                  ? answer.message
+                  : 'The desktop could not launch this hook action.';
+              await log([message], index);
+              return hookRunFailure(message);
+            }
+            if (answer.lines.length > 0) await log(answer.lines, index);
+            if (kind !== 'terminal')
+              return { ...answer.result, stopped: false, output: '' };
+            // A Stop wins over an exit it raced with; a close is cancelled.
+            const { success, exitCode, timedOut, output = '' } = answer.result;
+            const stopped =
+              runController.signal.aborted || (exitCode === null && !timedOut);
+            return {
+              ...answer.result,
+              success: success && !stopped,
+              stopped,
+              output,
+            };
+          };
           for (let index = 0; index < totalActions; index++) {
             const action = hook.actions[index];
+            const kind = hostLaunchKind(action);
+            if (kind && runOperationId !== undefined && options.hostActions) {
+              const label =
+                kind === 'terminal'
+                  ? commandActionLogLabel(action.command as string)
+                  : hostActionLogLabel(action);
+              await log([`$ [${index + 1}/${totalActions}] ${label}`], index);
+              // The full gate, never the wire copy: dropped, it would not run.
+              const ifCommand = plan.ifCommands?.[index];
+              const gate =
+                action.type === 'chat' && ifCommand !== undefined
+                  ? await runChatGate(ifCommand, index)
+                  : null;
+              if (gate) {
+                finalResult = gate;
+                if (gate.stopped && gate.exitCode === 2)
+                  stoppedBy = 'commandGate';
+                break;
+              }
+              finalResult = await launchOnHost(
+                options.hostActions,
+                runOperationId,
+                kind,
+                index,
+              );
+              if (!finalResult.success) break;
+              continue;
+            }
             if (!isCommandHookAction(action)) continue;
             const boundary = `$ [${index + 1}/${totalActions}] ${commandActionLogLabel(action.command)}`;
             await invocationStore
@@ -1383,7 +1693,11 @@ export function createDaemonHookRunsService(
           });
         } finally {
           await invocationStore
-            .complete({ ref: logRef, response: finalResult })
+            .complete({
+              ref: logRef,
+              response: finalResult,
+              ...(stoppedBy && finalResult.stopped && { stoppedBy }),
+            })
             .catch(() => undefined);
           emitEvent({
             kind: 'complete',
@@ -1397,6 +1711,29 @@ export function createDaemonHookRunsService(
         finalOutcome = finalResult;
         return finalResult;
       } finally {
+        const result = finalOutcome;
+        await manualRun
+          ?.finish(
+            result.stopped && !stoppedBy
+              ? null
+              : {
+                  disposition: stoppedBy ? 'skipped' : 'ran',
+                  gates,
+                  artifacts: [{ kind: 'runLog', id: runId }],
+                  result: {
+                    status: result.success
+                      ? 'succeeded'
+                      : result.timedOut
+                        ? 'timedOut'
+                        : stoppedBy
+                          ? 'stopped'
+                          : 'failed',
+                    exitCode: result.exitCode,
+                    durationMs: Math.round(result.durationMs),
+                  },
+                },
+          )
+          .catch(() => undefined);
         resolveExit(finalOutcome);
         unregister();
         releaseQueue();
@@ -1407,7 +1744,21 @@ export function createDaemonHookRunsService(
     })();
 
     const result = await runPromise;
-    return { runId, result };
+    const ended = gates[gates.length - 1];
+    return {
+      runId,
+      result,
+      // Asked for only by a caller that reads it (revision 4, H3a).
+      ...(params.gateOutcome &&
+        ended &&
+        ended.decision !== 'passed' && {
+          gate: {
+            actionIndex: ended.actionIndex ?? 0,
+            decision: ended.decision as 'skipped' | 'failed' | 'cancelled',
+            ...(ended.message && { message: ended.message }),
+          },
+        }),
+    };
   }
 
   function scopedIdempotencyKey(

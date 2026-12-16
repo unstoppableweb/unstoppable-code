@@ -10,6 +10,7 @@ import {
   type WorkerAgentTurnControlParams,
   type WorkerAgentTurnEvent,
   type WorkerAgentTurnOutcome,
+  type WorkerAgentTurnQuestion,
   type WorkerAgentTurnRunParams,
   type WorkerAgentTurnScope,
   type WorkerAgentTurnWaitKind,
@@ -54,7 +55,12 @@ export interface ChatTurnRunRef {
 export interface ChatTurnWaitObserver {
   opened(
     run: ChatTurnRunRef,
-    wait: { waitId: string; waitKind: WorkerAgentTurnWaitKind },
+    wait: {
+      waitId: string;
+      waitKind: WorkerAgentTurnWaitKind;
+      /** What a `question` wait asks, when its worker sent it (CAN-9909 S2). */
+      question?: WorkerAgentTurnQuestion;
+    },
   ): void;
   resolved(
     run: ChatTurnRunRef,
@@ -576,6 +582,28 @@ export class CoreChatTurnRuns<Admitted = never> {
     });
   }
 
+  /**
+   * Answers or dismisses one open question wait of a live run (CAN-9909
+   * S2): a `worker.agent.turn.control{answerWait}` child of the run. Its
+   * result is `{ kind: 'answerWait', outcome: 'settled' | 'not_open' }`.
+   * Null when the run is unknown or settled.
+   */
+  answerWait(
+    turnRunId: string,
+    waitId: string,
+    response: Extract<
+      WorkerAgentTurnControlParams['control'],
+      { kind: 'answerWait' }
+    >['response'],
+    idempotencyKey: string,
+  ): Promise<LocalWorkerDispatchResult> | null {
+    return this.control(
+      turnRunId,
+      { kind: 'answerWait', waitId, response },
+      idempotencyKey,
+    );
+  }
+
   observeWaits(observer: ChatTurnWaitObserver): () => void {
     this.waitObservers.add(observer);
     return (): void => {
@@ -672,6 +700,7 @@ export class CoreChatTurnRuns<Admitted = never> {
             observer.opened(live.ref, {
               waitId: event.waitId,
               waitKind: event.waitKind,
+              ...(event.question && { question: event.question }),
             }),
           );
         }

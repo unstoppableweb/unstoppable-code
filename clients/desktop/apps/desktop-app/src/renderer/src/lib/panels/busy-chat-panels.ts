@@ -7,9 +7,9 @@
  * The click paths re-check the live state (`closePanelTab`), so this snapshot
  * only has to be current enough to render.
  */
-import { useMemo } from 'react';
+import { useCallback, useMemo } from 'react';
 import type { PanelTabModel } from '@canopy/ui-shared/panels';
-import { useChatTabStrip } from '@/stores/chatStore';
+import { useChatTabStripSelector } from '@/stores/chatStore';
 import {
   isChatTabBusy,
   type ChatTabCloseFields,
@@ -51,21 +51,22 @@ export function useBusyChatIds(
 ): ReadonlySet<string> {
   const delegationState = useDelegationActivityStore((state) => state);
   const liveTaskByChat = useLiveBackgroundTaskStore((state) => state.byChat);
-  // The strip projection changes only when a strip-visible field does, which
-  // includes everything closeability reads, never on streamed content.
-  const tabs = useChatTabStrip(
-    projectId === null || worktreeId === null
-      ? null
-      : `${projectId}/${worktreeId}`,
-  );
-  const signature = useMemo(
-    (): string =>
+  // The grid needs closeability, not every title, preview or unread change.
+  // Select before subscribing so a new strip with the same busy ids is silent.
+  const selectBusyIds = useCallback(
+    (tabs: readonly ChatTabCloseFields[]): string =>
       projectId === null || worktreeId === null
         ? ''
         : busyChatSignature(tabs, projectId, worktreeId, delegationState, {
             byChat: liveTaskByChat,
           }),
-    [tabs, projectId, worktreeId, delegationState, liveTaskByChat],
+    [projectId, worktreeId, delegationState, liveTaskByChat],
+  );
+  const signature = useChatTabStripSelector(
+    projectId === null || worktreeId === null
+      ? null
+      : `${projectId}/${worktreeId}`,
+    selectBusyIds,
   );
   return useMemo(
     (): ReadonlySet<string> =>

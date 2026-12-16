@@ -1763,37 +1763,16 @@ export async function revalidateAgentSenderRequest(
       // The run's owner is the evidence: nothing reads the execution, which
       // may have finished or been deleted while the message waited.
       // Preserve the provenance's saved address; use this view only for routing.
-      const currentAgentOrigin = pipeline.agentOrigin
-        ? await resolvePipelineAgentOrigin(
-            pipeline.agentOrigin,
-            pipeline.owner,
-            request.projectId,
-          )
-        : undefined;
-      await revalidateTarget(request, options.allowMissingTarget === true);
-      if (
-        currentAgentOrigin &&
-        !isBotProjectId(currentAgentOrigin.projectId) &&
-        !isBotProjectId(request.projectId) &&
-        request.chatId !== undefined
-      ) {
-        // D11: an agent-originated run's message is admitted as its agent's.
-        const { readmitQueuedProjectMessage } =
-          await import('../agent-actions/desktop-project-bot-port');
-        await readmitQueuedProjectMessage(
-          {
-            workspaceId: currentAgentOrigin.projectId,
-            worktreeId: currentAgentOrigin.worktreeId,
-            chatId: currentAgentOrigin.chatId,
-          },
-          {
-            workspaceId: request.projectId,
-            worktreeId: request.worktreeId,
-            chatId: request.chatId,
-          },
-          request.agentSendSetup?.startedChat === true,
+      // D11: the agent that wrote or started the run must still be current
+      // and keep the run's owner. Its message is sent with the step's target
+      // and approvals, never admitted against the agent's.
+      if (pipeline.agentOrigin)
+        await resolvePipelineAgentOrigin(
+          pipeline.agentOrigin,
+          pipeline.owner,
+          request.projectId,
         );
-      }
+      await revalidateTarget(request, options.allowMissingTarget === true);
       return;
     }
     if (evidence.sender.kind === 'pipeline')

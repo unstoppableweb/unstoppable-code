@@ -102,6 +102,8 @@ export const desktopTurnControlWorker: TurnControlWorker = {
         return { kind: 'interrupt' };
       }
       case 'withdraw':
+      // Desktop chats answer their questions in process (CAN-9909 S2).
+      case 'answerWait':
         throw steeringUnavailableError();
       case 'approvalMode':
         return inApprovalOrder(

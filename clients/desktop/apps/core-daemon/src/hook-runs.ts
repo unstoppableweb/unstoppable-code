@@ -3,6 +3,7 @@ import type {
   PlatformOperatingSystem,
   RuntimeModule,
 } from '@canopy/core-runtime';
+import type { DaemonHookHostActions } from '@canopy/core-runtime/node/initiated-work/daemon-hook-queue';
 import { createCoreInitiatedWorkHookRunModule } from '@canopy/core-runtime/node/initiated-work/daemon-hook-runs';
 import type { ReferenceRepoRoot } from '@canopy/core-runtime/node/workspace/repo-shadow-baseline';
 import {
@@ -32,6 +33,8 @@ export interface DaemonHookRunsModuleOptions {
   readonly accounting?: DaemonExecutionAccounting;
   readonly repoRoot?: ReferenceRepoRoot;
   readonly envPrefixes?: readonly string[];
+  /** The owner's chat and workflow launches (CAN-9913 H1). */
+  readonly hostActions?: DaemonHookHostActions;
 }
 
 /**
@@ -56,6 +59,7 @@ export function createDaemonHookRunsModule(
     environment: options.environment,
     envPrefixes: options.envPrefixes ?? brandEnvPrefixesFor(options.brandId),
     ...(options.repoRoot && { repoRoot: options.repoRoot }),
+    ...(options.hostActions && { hostActions: options.hostActions }),
     onProcessShutdown: () => options.processes.shutdown(),
   });
 }

@@ -3,8 +3,10 @@
  * Electron main: data root, platform, brand, logging, atomic writes and the
  * GitHub reads the lock and installer use. Main stays the only writer; the
  * core runs in this process. Every port resolves its module at call time, so
- * a rebind, or a test's mock of these modules, still applies. The skill
- * service's own ports are bound by ./skill-service-host.
+ * tests can stub these dependencies after binding. For calls between moved
+ * modules, spy on the core-runtime export the service imports. Main's
+ * re-export shims only intercept callers in main. The service's own ports
+ * are bound by ./skill-service-host.
  */
 import { BRAND } from '@canopy/brand/current';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';

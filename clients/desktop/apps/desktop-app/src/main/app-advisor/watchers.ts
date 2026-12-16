@@ -10495,6 +10495,8 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
    *   row and doesn't count.
    * - `pending`: an active or firing row with no pending cancellation, or a
    *   firing row still holding its undelivered chat event.
+   * - `armedPendingThisTurn`: one row that is both, so the turn's own arm
+   *   will still wake the chat. An older watcher still pending doesn't count.
    */
   async chatDestinationFacts(
     destination: Pick<
@@ -10502,18 +10504,22 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       'projectId' | 'worktreeId' | 'chatId'
     >,
     window: { readonly from: number; readonly to?: number },
-  ): Promise<{ armedThisTurn: boolean; pending: boolean }> {
+  ): Promise<{
+    armedThisTurn: boolean;
+    pending: boolean;
+    armedPendingThisTurn: boolean;
+  }> {
     let armedThisTurn = false;
     let pending = false;
+    let armedPendingThisTurn = false;
     for (const watcher of await this.readSharedWatchers()) {
       if (!isSameDestination(watcher, { ...destination })) continue;
       const createdAt = Date.parse(watcher.createdAt);
-      if (
+      const armedInWindow =
         Number.isFinite(createdAt) &&
         createdAt >= window.from &&
-        (window.to === undefined || createdAt < window.to)
-      )
-        armedThisTurn = true;
+        (window.to === undefined || createdAt < window.to);
+      if (armedInWindow) armedThisTurn = true;
       const cancelling =
         watcher.runtimeState?.kind === 'local_watcher' &&
         watcher.runtimeState.cancellationPending !== undefined;
@@ -10521,11 +10527,13 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         ((watcher.status === 'active' || watcher.status === 'firing') &&
           !cancelling) ||
         (watcher.status === 'firing' && watcher.pendingChatEvent !== undefined)
-      )
+      ) {
         pending = true;
-      if (armedThisTurn && pending) break;
+        if (armedInWindow) armedPendingThisTurn = true;
+      }
+      if (armedPendingThisTurn) break;
     }
-    return { armedThisTurn, pending };
+    return { armedThisTurn, pending, armedPendingThisTurn };
   }
 
   /**

@@ -901,7 +901,8 @@ function isSuccessfulCheck(check: GitHubCheckSnapshot): boolean {
   return check.status === 'passing';
 }
 
-function isFailingCheck(check: GitHubCheckSnapshot): boolean {
+/** A check that ended failed, as the check hooks read it. */
+export function isFailingCheck(check: GitHubCheckSnapshot): boolean {
   const conclusion = getCheckConclusion(check);
   if (conclusion !== null) {
     return FAILING_CHECK_CONCLUSIONS.has(conclusion);
@@ -1271,6 +1272,13 @@ export async function advancePrTrackingState(args: {
    * any later one, including an advance that fires no hooks.
    */
   committedHead?: PrAdvanceCommit['committedHead'];
+  /**
+   * Sees each advance past a tracked PR's baseline (CAN-10219), after its
+   * triggers are known and before any tracking file is written, so what it
+   * stores is kept before the snapshot moves. A throw is logged and never
+   * holds up the advance.
+   */
+  observe?: (advance: PrAdvanceObservation) => Promise<void>;
 }): Promise<{
   triggers: HookTriggerName[];
   currentSnapshot: PersistedPrSnapshotFileV1 | null;
@@ -1483,6 +1491,25 @@ async function advanceUnlocked(
     }
   }
 
+  if (args.observe && nextCurrentSnapshot) {
+    try {
+      await args.observe({
+        triggers,
+        previousSnapshot:
+          storedCurrentSnapshot?.pr.id === nextCurrentSnapshot.pr.id
+            ? storedCurrentSnapshot
+            : null,
+        previousCapturedAt: storedCurrentSnapshot?.capturedAt ?? null,
+        currentSnapshot: nextCurrentSnapshot,
+      });
+    } catch (error) {
+      logMainProcessWarn(
+        '[github-pr-hook-state] a PR advance observer failed',
+        error,
+      );
+    }
+  }
+
   const files = {
     statePath,
     currentPath,
@@ -1591,6 +1618,16 @@ export interface PrAdvanceCommit {
     triggers: HookTriggerName[];
     currentSnapshot: PersistedPrSnapshotFileV1 | null;
   }) => Promise<void>;
+}
+
+/** One advance past the baseline, as `observe` sees it. */
+export interface PrAdvanceObservation {
+  triggers: readonly HookTriggerName[];
+  /** The stored snapshot of the same PR; null when the PR is new here. */
+  previousSnapshot: PersistedPrSnapshotFileV1 | null;
+  /** When the stored snapshot, of any PR, was read; null when none. */
+  previousCapturedAt: string | null;
+  currentSnapshot: PersistedPrSnapshotFileV1;
 }
 
 interface StagedPrAdvance {

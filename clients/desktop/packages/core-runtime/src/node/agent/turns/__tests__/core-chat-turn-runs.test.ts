@@ -426,6 +426,54 @@ it('a wait keeps the run running and reaches the observer once', async () => {
   }
 });
 
+it("CAN-9909 S2: a question wait's body reaches the observer, and answerWait is a keyed control child of the run", async () => {
+  const control = controlledWorker();
+  const h = compose(join(root, 'ledger.sqlite'), control.worker);
+  const opened = jest.fn();
+  h.turns.observeWaits({ opened, resolved: jest.fn() });
+  try {
+    const run = await h.turns.begin(request());
+    const { sink } = await control.started;
+    const question = { questions: [{ question: 'Which?' }], toolUseId: 't' };
+    await sink({
+      turnRunId: 'run',
+      sequence: 0,
+      kind: 'wait_opened',
+      waitId: 'wait',
+      waitKind: 'question',
+      question,
+    });
+    expect(opened).toHaveBeenCalledWith(run.ref, {
+      waitId: 'wait',
+      waitKind: 'question',
+      question,
+    });
+    // Only the control child is stubbed; the run was dispatched for real.
+    const dispatch = jest
+      .spyOn(h.localWorker, 'dispatch')
+      .mockResolvedValue(
+        {} as Awaited<ReturnType<typeof h.localWorker.dispatch>>,
+      );
+    const response = { kind: 'answer' as const, answers: { '0': {} } };
+    await h.turns.answerWait('run', 'wait', response, 'command-1');
+    expect(dispatch).toHaveBeenCalledWith({
+      parentOperationId: run.ref.operationId,
+      operation: 'worker.agent.turn.control',
+      params: {
+        turnRunId: 'run',
+        control: { kind: 'answerWait', waitId: 'wait', response },
+      },
+      idempotencyKey: 'command-1',
+    });
+    expect(h.turns.answerWait('other', 'wait', response, 'k')).toBeNull();
+    dispatch.mockRestore();
+    control.finish({ turnRunId: 'run', eventCount: 1, status: 'completed' });
+    await run.settled;
+  } finally {
+    h.close();
+  }
+});
+
 it('late transcript frames still reach the transcript port after settlement', async () => {
   const control = controlledWorker();
   const h = compose(join(root, 'ledger.sqlite'), control.worker);

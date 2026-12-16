@@ -108,6 +108,15 @@ export function isDraftAttachmentStagingTarget(
   return !isRemoteWindow();
 }
 
+/**
+ * Whether this renderer staged the file at this exact path into a Cowork
+ * draft's private app data. Such a file sits outside every workspace's file
+ * roots, so only the preview reader can read it.
+ */
+export function isStagedDraftAttachment(absolutePath: string): boolean {
+  return registry.has(absolutePath);
+}
+
 function reportDiscardFailure(error: unknown): void {
   reportClientAppError(error, {
     source: 'chat_input.draft_attachment_discard',

@@ -13,6 +13,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -26,7 +27,23 @@ import {
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import type * as BackgroundServiceStatusModule from '@canopy/desktop-shared/lib/background-service-status';
 import type { ElectronDaemonHealth } from '../../canopy-runtime/electron-daemon-health';
+import type * as InProcessPlanWrites from '../../__tests__/helpers/in-process-plan-writes';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 
+// No daemon process here: the tracked-plans clear runs the daemon's own
+// writer in process, as the daemon is the plans file's only writer (CAN-9910).
+// The record write is a mock so a case can have the daemon refuse it.
+jest.mock('../daemon-plan-write-route', () => {
+  const route = jest
+    .requireActual<
+      typeof InProcessPlanWrites
+    >('../../__tests__/helpers/in-process-plan-writes')
+    .inProcessPlanWriteRoute();
+  return {
+    ...route,
+    writePlanRecordOnDaemon: jest.fn(route.writePlanRecordOnDaemon),
+  };
+});
 jest.mock('../worktree-live-cleanup', () => ({
   cleanupLiveWorktreeState: (): Promise<void> => Promise.resolve(),
   purgeLiveWorktreeObservabilityData: (): Promise<void> => Promise.resolve(),
@@ -148,6 +165,12 @@ import {
   sweepPendingWorktreeDataPurges,
   type ListWorktreePage,
 } from '../worktree-data-purge-queue';
+import { writePlanRecordOnDaemon } from '../daemon-plan-write-route';
+import {
+  createTrackedPlan,
+  readTrackedPlansFileForIndex,
+} from '../plan-persistence';
+import { migrateSplitChatsAndPlans } from '../split-temporary-workspace-items';
 
 const PROJECT = 'fence-project';
 const WORKTREE = 'fence-worktree';
@@ -362,6 +385,107 @@ const LIVE = '22222222-2222-4222-8222-222222222222';
 function listWorktrees(ids: readonly string[]): void {
   listed = ids;
 }
+
+// CAN-9910: the daemon is the plans file's only writer. When a split has
+// installed the moved plans at their destination but the daemon can't take
+// the source's clear, the split no longer fails and main writes nothing: the
+// source is queued, and the sweep clears its plans once it is gone and the
+// daemon is back.
+it("queues a split source's plans clear when the daemon is down, and the sweep clears it", async () => {
+  const SOURCE = 'split-source';
+  const DESTINATION = 'split-destination';
+  await createTrackedPlan({
+    projectId: PROJECT,
+    worktreeId: SOURCE,
+    source: 'claude',
+    content: '# Moves with its repo',
+  });
+  const sourcePlans = (await readTrackedPlansFileForIndex(PROJECT, SOURCE))
+    .plans;
+  expect(sourcePlans).toHaveLength(1);
+  const [moved] = sourcePlans;
+  const kept = readFileSync(plansFile(SOURCE), 'utf8');
+  const empty = {
+    chatTabs: [],
+    fileTabs: [],
+    archivedChats: [],
+    executions: [],
+    plans: [],
+    attachmentNames: [],
+  };
+  const write = jest.mocked(writePlanRecordOnDaemon);
+  const daemonWrite = write.getMockImplementation();
+  const refused = new CanopyOperationError({
+    kind: 'unavailable',
+    message:
+      "Couldn't save the plan because the app's background service is unavailable. Try again in a moment.",
+    retry: { kind: 'never' },
+  });
+  write.mockClear();
+  write.mockImplementation((params) =>
+    params.write.kind === 'clear'
+      ? Promise.reject(refused)
+      : (daemonWrite as typeof writePlanRecordOnDaemon)(params),
+  );
+  try {
+    await expect(
+      migrateSplitChatsAndPlans({
+        workspaceId: PROJECT,
+        worktreeId: SOURCE,
+        analysis: {
+          perRepo: new Map([['repo-a', { ...empty, plans: sourcePlans }]]),
+          root: empty,
+        },
+        targets: [
+          {
+            repoId: 'repo-a',
+            destinationWorkspaceId: PROJECT,
+            destinationWorktreeId: DESTINATION,
+            oldCheckoutPath: join(root, 'old', 'repo-a'),
+            newCheckoutPath: join(root, 'new', 'repo-a'),
+          },
+        ],
+      }),
+    ).resolves.toMatchObject({ workspaceId: PROJECT, worktreeId: SOURCE });
+  } finally {
+    write.mockImplementation(daemonWrite);
+  }
+  expect(write).toHaveBeenCalledWith({
+    scope: { projectId: PROJECT, worktreeId: SOURCE },
+    write: { kind: 'clear' },
+  });
+  expect(
+    (await readTrackedPlansFileForIndex(PROJECT, DESTINATION)).plans.map(
+      (plan) => plan.id,
+    ),
+  ).toEqual([moved?.id]);
+  // Nothing written in main: the source file is as it was.
+  expect(readFileSync(plansFile(SOURCE), 'utf8')).toBe(kept);
+  await expect(pendingWorktreeDataPurges()).resolves.toEqual([
+    {
+      projectId: PROJECT,
+      worktreeId: SOURCE,
+      storageKey: SOURCE,
+      checkoutName: SOURCE,
+    },
+  ]);
+
+  // While the source is still listed the entry stays queued, untouched.
+  listWorktrees([SOURCE, DESTINATION]);
+  const events: string[] = [];
+  recordingConfirmer(events);
+  await sweepPendingWorktreeDataPurges(listedPage);
+  expect(readFileSync(plansFile(SOURCE), 'utf8')).toBe(kept);
+  await expect(pendingWorktreeDataPurges()).resolves.toHaveLength(1);
+
+  // Split teardown removed the source; the daemon is back and clears it.
+  listWorktrees([DESTINATION]);
+  await sweepPendingWorktreeDataPurges(listedPage);
+  expect(events[0]).toMatch(`hold dataCleanup ${PROJECT}/${SOURCE}`);
+  expect(existsSync(plansFile(SOURCE))).toBe(false);
+  expect(existsSync(plansFile(DESTINATION))).toBe(true);
+  await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
+});
 
 it("keeps a worktree's plans when its cleanup aborts after the purge was queued", async () => {
   listWorktrees([LIVE]);

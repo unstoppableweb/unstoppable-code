@@ -676,6 +676,9 @@ export async function startSplitAgent(
             worktreeId,
             chatId,
             text: 'Continue',
+            // The fork carries on its source chat's work; its own completion
+            // is not something a person is waiting on.
+            turnSource: 'agent',
             ...(botModeOrigins === undefined ? {} : { botModeOrigins }),
           },
           {

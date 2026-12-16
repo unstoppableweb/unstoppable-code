@@ -11,12 +11,14 @@ export type FilePreviewState =
 
 /**
  * Reads a local file's preview (`window.api.readFilePreview`): an image as a
- * data URL, a text file's content. Re-reads when the path changes; stays
- * `loading` while `enabled` is false.
+ * data URL, a text file's content. With `videoFrame`, a video's preview is
+ * its first frame, where the OS can draw one. Re-reads when the path
+ * changes; stays `loading` while `enabled` is false.
  */
 export function useFilePreview(
   absolutePath: string,
   enabled = true,
+  { videoFrame = false }: { readonly videoFrame?: boolean } = {},
 ): FilePreviewState {
   const [state, setState] = useState<FilePreviewState>({ status: 'loading' });
   const chatTarget = useContext(ChatMarkdownFileTargetContext);
@@ -37,7 +39,9 @@ export function useFilePreview(
     let cancelled = false;
     setState({ status: 'loading' });
     void window.api
-      .readFilePreview({ absolutePath })
+      .readFilePreview(
+        videoFrame ? { absolutePath, videoFrame } : { absolutePath },
+      )
       .then((preview) => {
         if (!cancelled) setState({ status: 'ready', preview });
       })
@@ -47,6 +51,6 @@ export function useFilePreview(
     return (): void => {
       cancelled = true;
     };
-  }, [absolutePath, enabled, isPairedScope]);
+  }, [absolutePath, enabled, isPairedScope, videoFrame]);
   return state;
 }

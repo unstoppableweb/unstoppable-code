@@ -47,7 +47,6 @@ import {
   orderTurnOutcomeSteps,
   resolveTurnCompletionStatus,
   STEP_GROUP_BODY_CLASS,
-  useChatDetail,
   useTurnCollapse,
   useGroupToolCalls,
   type TurnSummary,
@@ -66,8 +65,6 @@ import {
 import {
   cleanLiveActivity,
   describeCleanTurnSteps,
-  recentStepWindow,
-  stepParts,
   segmentCleanTurn,
 } from './clean-turn-steps';
 import { ChatVisualBlock } from './ChatVisualBlock';
@@ -354,11 +351,7 @@ function TurnGroupViewImpl({
   // two replies is one line; the running turn's tail shimmers what it does.
 
   const groupToolCalls = useGroupToolCalls();
-  // Chat detail `recent`: the run the turn is still adding to keeps its
-  // newest steps in view under its line.
-  const chatDetail = useChatDetail();
-  const recentSteps = chatDetail === 'recent';
-  const [collapsed, setCollapsed] = useTurnCollapse(complete, chatDetail);
+  const [collapsed, setCollapsed] = useTurnCollapse(complete);
   const workingStatus = useTurnWorkingStatus();
 
   const user = messagesById[turnGroup.userMessageId];
@@ -634,23 +627,21 @@ function TurnGroupViewImpl({
       lastPart.kind === 'thinking');
   // The timer row is the live line's slot while the turn runs; empty while
   // a step line above already says what the turn does.
-  const liveLineInSteps =
-    (!groupToolCalls || recentSteps) && lastCleanSegment?.kind === 'steps';
-  const compact = groupToolCalls && !recentSteps;
+  const liveLineInSteps = !groupToolCalls && lastCleanSegment?.kind === 'steps';
   // A paused turn is not working, so it shows no "Thinking".
   const turnPaused = isTurnTimerPaused({
     pausedAt: timer.pausedAt,
     resumedAt: timer.resumedAt,
   });
   // Compact: one line a run, in the run's own place. The run the turn is
-  // adding to says what the turn does now (and where a held call says it
-  // waits); after a reply the same place reads "Thinking" until the next run
+  // adding to says what the turn does now. A held call stays on its own
+  // run. After a reply the same place reads "Thinking" until the next run
   // takes it over, so the work never swaps a row under the turn for one
   // inside it. The row under the turn then holds no line.
   // A starting turn already reads "Starting…", and the transcript's own
   // fallback row covers the gap before the turn's timer: one status at a time.
   const liveLineAfterSteps =
-    compact &&
+    groupToolCalls &&
     !showStarting &&
     workingSlot == null &&
     liveRun === undefined &&
@@ -661,28 +652,30 @@ function TurnGroupViewImpl({
   // over when the first call arrives.
   const lineKeyAfter = (index: number): string =>
     `clean-run-after-${index === 0 ? 'start' : cleanSegments[index - 1].key}`;
-  const timerRowHoldsNoLine = compact || liveLineInSteps || turnPaused;
-  // Recent and Detailed: the "Thinking" line stands apart from the steps
+  const timerRowHoldsNoLine = groupToolCalls || liveLineInSteps || turnPaused;
+  // In Detailed mode the "Thinking" line stands apart from the steps
   // and shows only after a quiet moment with none running, so it does not
   // flash between two quick calls. A wait the host names ("Compacting
   // context…") shows at once.
-  const thinkingDue = useLiveThinkingDue(!complete && !stepShimmersOnScreen);
+  const thinkingDue = useLiveThinkingDue(
+    !complete && !turnPaused && !stepShimmersOnScreen,
+  );
   const liveLine =
     !complete &&
-    (compact
+    (groupToolCalls
       ? liveLineAfterSteps
       : thinkingDue || (workingStatus !== null && !stepShimmersOnScreen)) ? (
       <ChatToolStepGroup
         // A line of its own after each reply, so the words it held for the
         // run before never follow it down the turn.
         key={
-          compact
+          groupToolCalls
             ? lineKeyAfter(cleanSegments.length)
             : `clean-live-${lastCleanSegment?.key ?? 'start'}`
         }
         summary=""
         // The timer row sits inside its message's text inset already.
-        inset={liveLineInSteps || compact}
+        inset={liveLineInSteps || groupToolCalls}
         live={cleanLiveActivity(undefined, workingStatus, approvalWait)}
       />
     ) : null;
@@ -847,20 +840,13 @@ function TurnGroupViewImpl({
                   />
                 );
               }
-              const recent =
-                recentSteps && segment === liveRun
-                  ? recentStepWindow(segment)
-                  : undefined;
-              const renderSteps = (
-                messages: typeof segment.messages,
-              ): JSX.Element[] =>
-                messages.map(({ key, message }) => (
-                  <ChatMessageView
-                    key={key}
-                    message={message}
-                    appIcon={appIcon}
-                  />
-                ));
+              const steps = segment.messages.map(({ key, message }) => (
+                <ChatMessageView
+                  key={key}
+                  message={message}
+                  appIcon={appIcon}
+                />
+              ));
               if (!groupToolCalls) {
                 return (
                   <div
@@ -868,22 +854,15 @@ function TurnGroupViewImpl({
                     className={STEP_GROUP_BODY_CLASS}
                     data-testid="chat-tool-step-detailed"
                   >
-                    {renderSteps(segment.messages)}
+                    {steps}
                     {segment === lastCleanSegment &&
                       liveLineInSteps &&
                       liveLine}
                   </div>
                 );
               }
-              // The line counts only the steps the window hides, so the
-              // running step is said once, in its own row.
-              const done = describeCleanTurnSteps(
-                recent?.hidden ?? segment,
-                outcomeEvidence,
-              );
-              // Compact: the run the turn is adding to says what the turn
-              // does now, in the place its count takes once it is done.
-              const liveHere = compact && segment === liveRun;
+              const done = describeCleanTurnSteps(segment, outcomeEvidence);
+              const liveHere = segment === liveRun;
               // A call reveal opens the folded line that holds the call.
               const holdsRevealedCall =
                 revealRequest !== undefined &&
@@ -897,54 +876,22 @@ function TurnGroupViewImpl({
                 );
               return (
                 <ChatToolStepGroup
-                  key={
-                    compact ? lineKeyAfter(index) : `clean-steps-${segment.key}`
-                  }
+                  key={lineKeyAfter(index)}
                   summary={done.label}
-                  trailingActivity={recent !== undefined ? liveLine : undefined}
                   failedCount={done.failed}
                   blockedCount={done.blocked}
-                  collapsedStepCount={
-                    // Compact keeps a run one closed line, except a finished
-                    // run that only thought: its thoughts stay their own
-                    // rows. The running turn's tail is a line even then, so
-                    // a thought never swaps a row for a line when the first
-                    // call follows it.
-                    compact
-                      ? liveHere ||
-                        stepParts(segment).some(
-                          (part) => part.kind !== 'thinking',
-                        )
-                        ? undefined
-                        : 0
-                      : recent !== undefined && recent.hidden === undefined
-                        ? 0
-                        : stepParts(recent?.hidden ?? segment).filter(
-                            (part) => part.kind !== 'thinking',
-                          ).length
-                  }
-                  hiddenSteps={
-                    recent?.hidden
-                      ? renderSteps(recent.hidden.messages)
-                      : undefined
-                  }
+                  thoughtsOnly={done.thoughtsOnly}
                   interruptedCount={done.interrupted}
                   icon={done.icon}
                   openRequest={holdsRevealedCall ? revealRequest : undefined}
-                  {...(recent !== undefined
-                    ? { liveSteps: renderSteps(recent.shown) }
-                    : {})}
-                  {...(liveHere
-                    ? {
-                        live: cleanLiveActivity(
-                          segment,
-                          workingStatus,
-                          approvalWait,
-                        ),
-                      }
-                    : {})}
+                  live={cleanLiveActivity(
+                    segment,
+                    workingStatus,
+                    approvalWait,
+                    liveHere,
+                  )}
                 >
-                  {renderSteps(segment.messages)}
+                  {steps}
                 </ChatToolStepGroup>
               );
             })}
@@ -1000,7 +947,7 @@ function TurnGroupViewImpl({
             {/* Compact: a live run's line already says what the turn does,
                 so the transcript's fallback row steps aside for it. */}
             {!showStarting &&
-              !(compact && liveRun !== undefined) &&
+              !(groupToolCalls && liveRun !== undefined) &&
               workingSlot}
 
             {/* Without a timer row, Copy, the actions and thumbs get a row of

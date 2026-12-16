@@ -833,6 +833,23 @@ export function HomeComposerControls({
     isCowork,
     branchTarget,
   );
+  // The media viewer reads a staged video under the scope it was imported
+  // into: a branch change keeps the draft's files, so the current target
+  // need not be theirs. A restored draft's files have no recorded scope;
+  // they read under the draft's current one.
+  const attachmentImportTargets = useHomeComposerStore(
+    (s) => s.attachmentImportTargets,
+  );
+  const attachmentViewerTargetFor = useCallback(
+    (
+      absolutePath: string,
+    ): { projectId: string; worktreeId: string } | undefined =>
+      attachmentImportTargets[absolutePath] ??
+      (workspaceId
+        ? { projectId: workspaceId, worktreeId: draftWorktreeId }
+        : undefined),
+    [attachmentImportTargets, workspaceId, draftWorktreeId],
+  );
 
   // Cloud targets take their own path above the gate; files for this
   // computer need no account.
@@ -870,7 +887,7 @@ export function HomeComposerControls({
       const store = useHomeComposerStore.getState();
       if (!isCurrent() || store.draftGeneration !== importToken.draftGeneration)
         return;
-      addAttachments(imported);
+      addAttachments(imported, target);
       setSendError(null);
     } catch {
       // Surface the failure instead of letting the fire-and-forget `void`
@@ -1148,6 +1165,7 @@ export function HomeComposerControls({
         <AttachmentPillCarousel
           attachments={attachments}
           onRemove={removeAttachment}
+          viewerTargetFor={attachmentViewerTargetFor}
         />
       )}
       {cloudTarget && (

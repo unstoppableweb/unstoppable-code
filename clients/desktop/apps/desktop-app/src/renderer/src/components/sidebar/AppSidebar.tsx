@@ -87,10 +87,14 @@ import {
   AppAdvisorSidebarEntries,
   useAppAdvisorActiveEntryId,
   useAppAdvisorSidebarEntries,
+  useEntriesSavedUnread,
 } from '@/components/app-advisor/AppAdvisorSidebarEntries';
 import { botsNavHiddenKeys } from '@/components/bots/bots-nav';
 import { DesktopBotsSidebarProvider } from '@/components/bots/desktopBotsSidebarContext';
-import { useDesktopBotsSidebar } from '@/components/bots/useDesktopBotsSidebar';
+import {
+  useBotsSectionVisible,
+  useDesktopBotsSidebar,
+} from '@/components/bots/useDesktopBotsSidebar';
 import { useBotChatsTracked } from '@/lib/bots/bot-chats-tracked';
 import { botAwaitsQuestion } from '@/lib/bots/question-waiting';
 import { useChatStore } from '@/stores/chatStore';
@@ -2866,8 +2870,14 @@ export function AppSidebar({
     (s) => s.open && s.layout === 'docked',
   );
   // The Orchestrator's chats list under its row like a project's; with
-  // chats, its row collapses and expands them, as a project row does.
-  const appAdvisorEntries = useAppAdvisorSidebarEntries(appAdvisorDocked);
+  // chats, its row collapses and expands them, as a project row does. With
+  // Bots on they have no rows here (CAN-10248): the list only feeds the Bot
+  // row's saved unread, so it is not polled while docked, where the Bot
+  // page lists them itself.
+  const botsSectionVisible = useBotsSectionVisible();
+  const appAdvisorEntries = useAppAdvisorSidebarEntries(
+    appAdvisorDocked && !botsSectionVisible,
+  );
   const appAdvisorActiveEntryId = useAppAdvisorActiveEntryId();
   const appAdvisorCollapsed = useSidebarStore((s) => s.orchestratorCollapsed);
 
@@ -2878,13 +2888,11 @@ export function AppSidebar({
     (): void => onNavigate('bots'),
     [onNavigate],
   );
+  const appAdvisorSavedUnread = useEntriesSavedUnread(appAdvisorEntries);
   const botsSidebar = useDesktopBotsSidebar({
-    appAdvisorEntries,
-    appAdvisorActiveEntryId,
-    appAdvisorDocked,
     appAdvisorOpen,
     appAdvisorThinking,
-    appAdvisorUnread,
+    appAdvisorUnread: appAdvisorUnread || appAdvisorSavedUnread,
     appAdvisorQuestionWaiting,
     onOpenAppAdvisor: onAppAdvisorClick,
     onOpenBotsList: openBotsList,

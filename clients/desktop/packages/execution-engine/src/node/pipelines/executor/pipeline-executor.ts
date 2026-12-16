@@ -412,11 +412,12 @@ async function readParentWorkflowScratch(
 
 async function bindPipelineSandbox(
   target: ResolvedPipelineExecutionTarget,
-  executionsDir: string,
+  runtime: Pick<ExecutionRuntime, 'executionsDir' | 'admitLocalSandboxWrite'>,
   executionId: string,
   globalWorkspaceDir: string | undefined,
   parentExecutionId?: string,
 ): Promise<string | undefined> {
+  const { executionsDir } = runtime;
   const dataRoot = getCanopyDataDir();
   if (!(await readLocalSandboxEnabled(dataRoot))) return globalWorkspaceDir;
   const kind =
@@ -432,7 +433,12 @@ async function bindPipelineSandbox(
       'sandbox_worktree_required',
       'Choose a worktree to run this workflow with Local sandbox.',
     );
-  const store = createLocalSandboxStore({ dataRoot });
+  const store = createLocalSandboxStore({
+    dataRoot,
+    ...(runtime.admitLocalSandboxWrite && {
+      admitWrite: runtime.admitLocalSandboxWrite,
+    }),
+  });
   if (target.scope === 'worktree') {
     const { workspace_id: projectId, worktree_id: worktreeId } = target;
     const { createdAt: worktreeCreatedAt, rootDir } = await readSandboxWorktree(
@@ -465,9 +471,9 @@ async function bindPipelineSandbox(
   return scratch;
 }
 
-async function cleanupExecutionTempDir(
+export async function cleanupExecutionTempDir(
   state: ExecutionState,
-  runtime: ExecutionRuntime,
+  runtime: Pick<ExecutionRuntime, 'tempRootDir'>,
 ): Promise<void> {
   const ownedDir = path.join(runtime.tempRootDir, state.id);
   const planPath = getEventPlanPath(state.event_data);
@@ -631,13 +637,24 @@ function markRemainingJobsCancelled(state: ExecutionState): void {
                 }
               : attempt,
         );
+        // The step's log and the child run it started stay linked, so a
+        // cancelled run still leads to what its interrupted step produced.
         job.steps[step.id] = {
           status: 'cancelled',
           conclusion: 'cancelled',
           outcome: 'cancelled',
           outputs: {},
           dynamic_env: {},
+          ...(currentStep.started_at !== undefined && {
+            started_at: currentStep.started_at,
+          }),
           completed_at: new Date().toISOString(),
+          ...(currentStep.log_file !== undefined && {
+            log_file: currentStep.log_file,
+          }),
+          ...(currentStep.child_execution_id !== undefined && {
+            child_execution_id: currentStep.child_execution_id,
+          }),
           ...(recoveryHistory?.length
             ? { agent_recovery_history: recoveryHistory }
             : {}),
@@ -3204,7 +3221,7 @@ export async function executePipeline(
   });
   const globalWorkspaceDir = await bindPipelineSandbox(
     resolvedExecution.target,
-    options.runtime.executionsDir,
+    options.runtime,
     executionId,
     resolvedExecution.target.scope === 'global'
       ? (options.globalWorkspaceDir ?? topLevelScratch)
@@ -3919,7 +3936,7 @@ export async function rerunPipelineExecution(
   );
   const globalWorkspaceDir = await bindPipelineSandbox(
     replayTarget.target,
-    options.runtime.executionsDir,
+    options.runtime,
     executionId,
     replayTarget.globalWorkspaceDir,
   );
@@ -4110,16 +4127,70 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/**
+ * The cancelled image of a paused or pending run: its unfinished jobs and
+ * input steps cancelled, its open pause window closed, and its reasons
+ * cleared. Completed steps, logs and child links stay.
+ */
+export function cancelPausedExecutionState(
+  state: ExecutionState,
+): ExecutionState {
+  const cancelledState = cloneState(state);
+  // The incarnation that recorded a save failure reported it (CAN-7095).
+  delete cancelledState.persist_failure_code;
+  markPendingInputStepsCancelled(cancelledState);
+  markRemainingJobsCancelled(cancelledState);
+  refreshAllJobGroups(cancelledState);
+  cancelledState.report_outputs = collectReportOutputs(cancelledState);
+  cancelledState.status = 'cancelled';
+  cancelledState.completed_at = new Date().toISOString();
+  // Cancelling from `paused` closes the open pause window, so the run's
+  // final duration never bills the wait as work.
+  endExecutionPause(cancelledState, cancelledState.completed_at);
+  cancelledState.pending_input = undefined;
+  cancelledState.status_reasons = [];
+  return cancelledState;
+}
+
+/** A run that has ended: success, failure or cancelled. */
+export function isTerminalExecutionStatus(
+  status: ExecutionState['status'],
+): boolean {
+  return status === 'success' || status === 'failure' || status === 'cancelled';
+}
+
+/** The child runs a run's steps and reasons name. */
+export function childExecutionIdsOf(state: ExecutionState): string[] {
+  const ids = new Set<string>();
+  for (const job of Object.values(state.jobs))
+    for (const step of Object.values(job.steps))
+      if (step.child_execution_id) ids.add(step.child_execution_id);
+  for (const reason of state.status_reasons)
+    if (reason.source.child_execution_id)
+      ids.add(reason.source.child_execution_id);
+  return [...ids];
+}
+
 export async function cancelPipelineExecution(
   executionId: string,
   runtime: ExecutionRuntime,
-  options?: { allowRecoveredFallback?: boolean },
+  options?: {
+    allowRecoveredFallback?: boolean;
+    /**
+     * Told of each child run, at any depth, that a paused run's cancel also
+     * cancelled, so its host can report it as it reports the run. A running
+     * child is only asked to stop and reports through its own executor.
+     */
+    onDescendantSettled?: (state: ExecutionState) => void;
+  },
 ): Promise<ExecutionState> {
   const allowRecoveredFallback = options?.allowRecoveredFallback !== false;
   const settled = await settleCancelledExecution(
     executionId,
     runtime,
     allowRecoveredFallback,
+    options?.onDescendantSettled,
+    new Set([executionId]),
   );
   if (
     !allowRecoveredFallback &&
@@ -4139,6 +4210,14 @@ async function settleCancelledExecution(
   executionId: string,
   runtime: ExecutionRuntime,
   allowRecoveredFallback: boolean,
+  onDescendantSettled: ((state: ExecutionState) => void) | undefined,
+  visited: Set<string>,
+  /**
+   * False for a cascaded child: a paused or pending child is finalized, and a
+   * running one is only asked to stop, so the parent's cancel never waits on
+   * it. Its own executor settles it from the request.
+   */
+  waitForLive = true,
 ): Promise<ExecutionState> {
   const loadedState = await loadExecutionState(
     executionId,
@@ -4167,20 +4246,7 @@ async function settleCancelledExecution(
     const loadedState = observed.state;
     if (loadedState.status !== 'paused' && loadedState.status !== 'pending')
       return undefined;
-    const cancelledState = cloneState(loadedState);
-    // The incarnation that recorded a save failure reported it (CAN-7095).
-    delete cancelledState.persist_failure_code;
-    markPendingInputStepsCancelled(cancelledState);
-    markRemainingJobsCancelled(cancelledState);
-    refreshAllJobGroups(cancelledState);
-    cancelledState.report_outputs = collectReportOutputs(cancelledState);
-    cancelledState.status = 'cancelled';
-    cancelledState.completed_at = new Date().toISOString();
-    // Cancelling from `paused` closes the open pause window, so the run's
-    // final duration never bills the wait as work.
-    endExecutionPause(cancelledState, cancelledState.completed_at);
-    cancelledState.pending_input = undefined;
-    cancelledState.status_reasons = [];
+    const cancelledState = cancelPausedExecutionState(loadedState);
     try {
       if (
         !(await saveExecutionStateIfUnchanged(
@@ -4197,12 +4263,54 @@ async function settleCancelledExecution(
       runtime.lifecycle?.onExecutionStart?.(loadedState);
       runtime.lifecycle?.onExecutionSettled?.(cancelledState);
       await cleanupExecutionTempDir(cancelledState, runtime);
-      return cancelledState;
     } catch (error) {
       if (!isExecutionStateWriteRefusal(error, 'owned_by_other_process'))
         throw error;
+      return undefined;
     }
-    return undefined;
+    await cancelUnfinishedChildren(loadedState);
+    return cancelledState;
+  };
+  // A paused run's child waits on its parent; once the parent is cancelled
+  // nothing could take its result, so it is cancelled too (any depth).
+  const cancelUnfinishedChildren = async (
+    parent: ExecutionState,
+  ): Promise<void> => {
+    for (const childId of childExecutionIdsOf(parent)) {
+      if (visited.has(childId)) continue;
+      visited.add(childId);
+      // The parent's cancel stands whatever its child's does; a child that
+      // cannot be read or cancelled stays as it is, visible, and is reported.
+      try {
+        const child = await loadExecutionState(childId, runtime.executionsDir);
+        if (
+          !child ||
+          child.parent_execution_id !== parent.id ||
+          isTerminalExecutionStatus(child.status)
+        )
+          continue;
+        const settledChild = await settleCancelledExecution(
+          childId,
+          runtime,
+          allowRecoveredFallback,
+          onDescendantSettled,
+          visited,
+          false,
+        );
+        if (settledChild.status === 'cancelled')
+          onDescendantSettled?.(settledChild);
+      } catch (error) {
+        reportExecutionEngineError(runtime, error, 'execution');
+        // Its durable request stays, so the next orphan recovery or cancel
+        // of that child settles it.
+        await requestExecutionCancellation(
+          childId,
+          runtime.executionsDir,
+        ).catch((requestError: unknown) => {
+          reportExecutionEngineError(runtime, requestError, 'execution');
+        });
+      }
+    }
   };
   if (loadedState.status === 'paused' || loadedState.status === 'pending') {
     const cancelled = await finalizePaused();
@@ -4210,6 +4318,7 @@ async function settleCancelledExecution(
   }
 
   await requestExecutionCancellation(executionId, runtime.executionsDir);
+  if (!waitForLive) return loadedState;
 
   for (let attempt = 0; attempt < 60; attempt += 1) {
     await sleep(EXTERNAL_CANCEL_POLL_MS);

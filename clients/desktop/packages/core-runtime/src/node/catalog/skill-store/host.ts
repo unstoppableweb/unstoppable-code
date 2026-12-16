@@ -8,8 +8,8 @@
  * every call throws, so nothing writes against an unbound data root.
  *
  * Each function below keeps the name and signature of the host export it
- * stands for. Calls go through the binding on every use, never a copy taken
- * at load, so a host can rebind (and its tests can mock) at any time.
+ * stands for. Calls resolve the port on every use so the host can supply
+ * current values without replacing a binding.
  */
 import type { AppError } from '@canopy/protocol/app-errors';
 import type { InstallReceipt } from '@canopy/protocol/install-receipt';
@@ -192,13 +192,26 @@ export interface SkillStoreHostPorts {
 let bound: Partial<SkillStoreHostPorts> = {};
 
 /**
- * Binds host ports; a later call replaces the ports it names. A host may bind
- * them in parts, so each entry module loads only what its own exports use.
+ * Main binds the store and service separately. Reject the entire batch if
+ * any port is already bound so the writer never mixes two configurations.
  */
 export function configureSkillStoreHost(
   ports: Partial<SkillStoreHostPorts>,
 ): void {
-  bound = { ...bound, ...ports };
+  const additions = { ...ports };
+  for (const name of Object.keys(additions)) {
+    if (Object.getOwnPropertyDescriptor(bound, name)?.value !== undefined) {
+      throw new Error(`The skill store host has already bound ${name}.`);
+    }
+  }
+  bound = { ...bound, ...additions };
+}
+
+export function resetSkillStoreHostForTests(): void {
+  if (process.env.NODE_ENV !== 'test') {
+    throw new Error('Only tests can reset the skill store host.');
+  }
+  bound = {};
 }
 
 type Port = keyof SkillStoreHostPorts;

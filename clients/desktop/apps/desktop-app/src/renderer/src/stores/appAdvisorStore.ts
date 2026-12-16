@@ -45,7 +45,11 @@ import { useCurrentUiStateStore } from '@/stores/currentUiStateStore';
 import { activeBotProjectId } from '@/lib/bots/active-bot';
 import { useChatStore } from '@/stores/chatStore';
 import { questionWindowOpen } from '@/lib/bots/question-window-open';
-import { seenBotChat } from '@/lib/bots/bot-chat-seen';
+import {
+  botScopeLandingChatId,
+  seenBotChat,
+  seenPrimaryScopeChatId,
+} from '@/lib/bots/bot-chat-seen';
 import { configuredBotStartSelection } from '@/stores/chat/defaults';
 import { useNavigationStore } from '@/stores/navigationStore';
 import {
@@ -335,18 +339,29 @@ function rememberCachedQuestionAnswer(
  * Clears unread on every tab of the seen Bot chat (CAN-9868,
  * `bot-chat-seen.ts`): the selected entry of the Bot the open, on-screen page
  * shows, whatever has keyboard focus. Entries not on screen stay unread. A
- * Bot chat's canonical unread clears only by this read command, never by a
- * new turn. The chat-store helper's `__chatStoreSurface` guard decides
- * whether the clear is durable: the Bot renderer issues the canonical read
- * command; the main renderer only updates its in-memory mirror so the
- * Sidebar amber treatment drops immediately.
+ * Bot's Primary scope holds its Primary and the chats added beside it, so
+ * only its chat on screen is read there: opening a Bot on its Primary leaves
+ * the others unread (CAN-10248). A Bot chat's canonical unread clears only by
+ * this read command, never by a new turn. The chat-store helper's
+ * `__chatStoreSurface` guard decides whether the clear is durable: the Bot
+ * renderer issues the canonical read command; the main renderer only updates
+ * its in-memory mirror so the Sidebar amber treatment drops immediately.
  */
 export function markSeenBotChatRead(): void {
   const seen = seenBotChat();
   if (seen === null) return;
-  useChatStore.getState().markTargetRead(seen.projectId, seen.worktreeId, {
-    allTabs: true,
-  });
+  const chats = useChatStore.getState();
+  if (seen.worktreeId !== BOT_PRIMARY_SCOPE_ID) {
+    chats.markTargetRead(seen.projectId, seen.worktreeId, { allTabs: true });
+    return;
+  }
+  const scope = chats.worktreeChats[`${seen.projectId}/${seen.worktreeId}`];
+  // While the page moves onto one of its chats, that chat is what it shows.
+  const tabId =
+    botScopeLandingChatId(seen.projectId, scope) ??
+    seenPrimaryScopeChatId(scope?.activeTabId);
+  if (tabId !== null)
+    chats.markTargetRead(seen.projectId, seen.worktreeId, { tabId });
 }
 
 /**

@@ -1415,6 +1415,13 @@ export interface ExecutionState {
   transient_retry?: PipelineTransientRetryState;
   /** Resume token when shutdown precedes materialization of any physical step. */
   shutdown_checkpoint?: { id: string; detected_at: string };
+  /**
+   * Set when a newer run of a pipeline with `interrupted_runs: supersede`
+   * cancelled this run, or the parent run it belongs to, while only an
+   * interruption (an app stop or crash, or a lost desktop core) had paused
+   * it. Its logs and completed steps stay.
+   */
+  superseded_by?: { execution_id: string; superseded_at: string };
 
   /**
    * Persistence-format version.

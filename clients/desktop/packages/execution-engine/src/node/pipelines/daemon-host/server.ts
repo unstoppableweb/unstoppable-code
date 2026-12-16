@@ -14,6 +14,7 @@ import type {
 import {
   pausedPipelineSurvivalAssessment,
   pipelineHostErrorFacts,
+  pipelineHostLocalSandboxWriteCheck,
   unadmittedPipelineSetupFailure,
 } from '@canopy/core-runtime/node/pipeline/host';
 import { WorkerPipelineSurvivalAssessmentSchema } from '@canopy/protocol/canopy-core';
@@ -385,6 +386,8 @@ interface LiveRun {
 export function servePipelineHost(options: ServePipelineHostOptions): void {
   const { channel } = options;
   let executionsDir: string | null = null;
+  /** The configured check of each local sandbox write (CAN-8965). */
+  let admitLocalSandboxWrite: ExecutionRuntime['admitLocalSandboxWrite'];
   let admissionOpen = true;
   /** Set once the core is lost (CAN-6481): step groups are kept for the kill pass. */
   let coreLossStarted = false;
@@ -592,6 +595,7 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
       executionsDir: dir,
       bundledActionsDir: lastBundledActionsDir,
       processEnvironment: {},
+      ...(admitLocalSandboxWrite && { admitLocalSandboxWrite }),
     });
 
   const start = async (
@@ -684,6 +688,7 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
       executionsDir: dir,
       bundledActionsDir: launch.bundledActionsDir,
       processEnvironment,
+      ...(admitLocalSandboxWrite && { admitLocalSandboxWrite }),
       ...(pluginCollections && { pluginCollections }),
       ...(childCapabilities && { childCapabilities }),
       onStepNotifications: (stepId, notifications): void => {
@@ -1220,7 +1225,10 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
         const cancelled = await cancelPipelineExecution(
           executionId,
           runtimeFor(dir, executionId),
-          { allowRecoveredFallback: false },
+          {
+            allowRecoveredFallback: false,
+            onDescendantSettled: (child) => publish(child.id, child),
+          },
         );
         publish(executionId, cancelled);
         return respond(id, projectPipelineExecution(cancelled));
@@ -1254,6 +1262,7 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
       const cancelled = await cancelPipelineExecution(
         executionId,
         runtimeFor(dir, executionId),
+        { onDescendantSettled: (child) => publish(child.id, child) },
       );
       // A live executor reports its own terminal state, but a pause finalized
       // here needs its own terminal publication after the checkpoint event.
@@ -1754,9 +1763,14 @@ export function servePipelineHost(options: ServePipelineHostOptions): void {
     request: PipelineHostRequest,
   ): Promise<void> => {
     if (request.op === 'configure') {
+      const sandboxWrites = pipelineHostLocalSandboxWriteCheck(
+        request.localSandboxWrites,
+      );
+      if (sandboxWrites === null) return fail(id, 'closed');
       ledgerOwner.setAvailable(request.ledgerOwnerAvailable ?? true);
       // The host never overrides its data root: it refuses another one.
       if (!(await isOwnDataRoot(request.dataRoot))) return fail(id, 'closed');
+      admitLocalSandboxWrite = sandboxWrites.check;
       executionsDir = path.join(request.dataRoot, 'pipeline-executions');
       // A cloud runner fences with its delegation lease epoch, since every
       // incarnation runs as the same PIDs in its own container (CAN-6198).

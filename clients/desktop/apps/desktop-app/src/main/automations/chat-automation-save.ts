@@ -514,7 +514,7 @@ export async function updateAutomationFromForm(
     owned !== undefined &&
     ownedPipelineId(updated.activity) !== owned
   ) {
-    if (replacesInstalled) setUserPipelineOwnerAutomation(owned, null);
+    if (replacesInstalled) await setUserPipelineOwnerAutomation(owned, null);
     else await deleteOwnedPipeline(stored, current?.info.revision ?? null);
   }
   // A convertible chat action runs only as its workflow (deferred item 2), so
@@ -748,9 +748,10 @@ async function updateAutomationAs(
           ownedChatPipelineState(stored.action, owned),
         )
       : null;
-  // CAN-5479: the authority the automation has, which an agent's write
-  // keeps: its native grant's, and only while the workflow is the one it was
-  // given for (CAN-9959), never what an agent put in its pipeline.
+  // CAN-5479: the plugins and Orchestrator model the automation has, which an
+  // agent's write keeps: its native grant's, and only while the workflow is
+  // the one it was given for (CAN-9959), never what an agent put in its
+  // pipeline. Its approval mode is the action's own and needs no grant.
   const authority =
     fromPipeline === null || current === undefined
       ? undefined

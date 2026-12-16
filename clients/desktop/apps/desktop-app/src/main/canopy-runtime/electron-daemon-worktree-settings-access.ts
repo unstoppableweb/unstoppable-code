@@ -13,6 +13,7 @@ import {
 } from './electron-daemon-access';
 import {
   daemonUnreachableReason,
+  isElectronDaemonRefusal,
   markUnreachable,
 } from './electron-daemon-connection';
 import { getElectronDaemonHealth } from './electron-daemon-health';
@@ -109,11 +110,11 @@ export async function afterSave({
 }
 
 /**
- * Registers the production worktree settings route (CAN-9912): macOS and
- * Linux send the local window's own worktree update and move and retention
- * saves to the daemon. `track` receives each routed save, so the runtime's
- * shutdown waits for it before the daemon sessions close. Registering makes
- * no contact.
+ * Registers the production worktree settings route (CAN-9912): macOS, Linux
+ * and Windows send the local window's own worktree update and move to the
+ * daemon, and every retention save, which only the daemon decides (CAN-4414).
+ * `track` receives each routed save, so the runtime's shutdown waits for it
+ * before the daemon sessions close. Registering makes no contact.
  */
 export function registerDesktopDaemonWorktreeSettingsRoute(
   track: (pending: Promise<unknown>) => void,
@@ -124,6 +125,7 @@ export function registerDesktopDaemonWorktreeSettingsRoute(
       session,
       pluginsSession,
       unreachableReason: daemonUnreachableReason,
+      refused: isElectronDaemonRefusal,
       onFallback: (reason) =>
         getElectronDaemonHealth().noteFallback('worktree_settings', reason),
       readWorktreeRevision: async (workspaceId, worktreeId) =>

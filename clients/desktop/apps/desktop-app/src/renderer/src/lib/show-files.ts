@@ -559,6 +559,7 @@ export async function showFilesInRenderer(
 
   const openedPages: Array<{ resultIndex: number; browserId: string }> = [];
   for (const page of pages) {
+    let failure: string | undefined;
     const browserId = await openFileInBrowserPanel(
       projectId,
       worktreeId,
@@ -569,6 +570,9 @@ export async function showFilesInRenderer(
         awaitReady: true,
         ...options,
         ...(presentsInBackground(payload) ? { preserveSelection: true } : {}),
+        onFailure: (reason) => {
+          failure = reason;
+        },
       },
     );
     const result = results[page.resultIndex];
@@ -584,7 +588,10 @@ export async function showFilesInRenderer(
         path: result.path,
         ok: false,
         absolutePath: page.absolutePath,
-        error: 'The page could not be opened in the browser.',
+        // Main's reason tells the agent what to do next.
+        error: failure
+          ? `The page could not be opened in the browser. ${failure}`
+          : 'The page could not be opened in the browser.',
       };
     }
   }

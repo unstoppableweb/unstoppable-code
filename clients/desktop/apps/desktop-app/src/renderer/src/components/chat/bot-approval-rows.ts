@@ -14,7 +14,7 @@ export function useBotApprovalRowsEnabled(): boolean {
 
 /**
  * A held call's "Waiting for you" row (CAN-10159 U10) keeps its own row when
- * the turn folds and in the compact and recent looks, as a Decided row does,
+ * the turn folds or groups its steps, as a Decided row does,
  * so the person sees what waits without opening the turn. It reads a call
  * through the same check as the row (`readBotApprovalRefusal`).
  */

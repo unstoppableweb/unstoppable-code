@@ -12,10 +12,21 @@ import {
   SkillStoreReadRefusedError,
 } from '@canopy/core-runtime/node/catalog/skill-store-reads';
 import {
+  CORE_CATALOG_SKILL_PEER_QUERY_DEFINITIONS,
   CORE_CATALOG_SKILL_QUERY_DEFINITIONS,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
 import { discoverSkills } from '@canopy/core-runtime/node/catalog/skill-discovery-reads';
+import {
+  PUBLISHER_SKILL_CATALOG_MAX_BYTES,
+  parsePublisherSkillCatalog,
+} from '@canopy/core-runtime/node/catalog/skill-publisher-reads';
+import { readSkillDependencyReadiness } from '@canopy/core-runtime/node/catalog/skill-dependency-readiness';
+import {
+  McpServerProbeService,
+  type McpServerDiskRepository,
+} from '@canopy/core-runtime/node/catalog/mcp-servers';
+import type { DaemonCloudEndpoint } from '@canopy/core-runtime/node/cloud-account/daemon';
 import { createAllowlistedHttpsClient } from './allowlisted-https';
 import { createDaemonEgressPolicy } from './egress-policy';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
@@ -85,15 +96,129 @@ async function stagedFolder(dir: string): Promise<string | undefined> {
   }
 }
 
+/** What the dependency readiness read takes from the daemon's other modules. */
+export interface DaemonSkillReadinessInputs {
+  /** The MCP server store the daemon's MCP module serves. */
+  readonly mcpRepository: McpServerDiskRepository;
+  /** The invocable inventory module, read as main's `loadCachedInventory` reads it. */
+  readonly inventory: RuntimeModule;
+}
+
+/** Main's `installedPluginNames`, over the daemon's own inventory load. */
+async function inventoryPluginNames(
+  readiness: DaemonSkillReadinessInputs,
+  ctx: Parameters<RuntimeModule['handlers']['queries'][string]>[1],
+): Promise<Set<string> | null> {
+  const load =
+    readiness.inventory.handlers.queries[
+      'core.catalog.invocableInventory.load'
+    ];
+  if (!load) return null;
+  const reply: unknown = await load(
+    {
+      providerType: null,
+      allowBackgroundRebuild: false,
+      includeDisabled: true,
+    },
+    ctx,
+  );
+  if (
+    !reply ||
+    typeof reply !== 'object' ||
+    !('builtAt' in reply) ||
+    !reply.builtAt ||
+    !('entries' in reply) ||
+    !Array.isArray(reply.entries)
+  )
+    return null;
+  const entries: unknown[] = reply.entries;
+  return new Set(
+    entries.flatMap((entry) => {
+      const ref: unknown =
+        entry && typeof entry === 'object' && 'enableRef' in entry
+          ? entry.enableRef
+          : undefined;
+      return ref &&
+        typeof ref === 'object' &&
+        'kind' in ref &&
+        ref.kind === 'plugin' &&
+        'pluginName' in ref &&
+        typeof ref.pluginName === 'string'
+        ? [ref.pluginName.toLowerCase()]
+        : [];
+    }),
+  );
+}
+
+const PUBLISHER_SKILLS_PATH = '/api/v1/marketplace/skills';
+const PUBLISHER_SKILLS_TIMEOUT_MS = 15_000;
+
+/**
+ * The public publisher catalog: one credential-free GET to the build's Cloud
+ * endpoint, no redirects, the body capped while it streams. Any failure,
+ * an over-bound body or a catalog main's checks refuse throws, so the daemon
+ * declines and main reads the catalog itself.
+ */
+async function fetchPublisherCatalog(
+  cloud: DaemonCloudEndpoint,
+  fetcher: typeof fetch,
+  signal: AbortSignal,
+): Promise<NonNullable<ReturnType<typeof parsePublisherSkillCatalog>>> {
+  const response = await fetcher(`${cloud.baseUrl}${PUBLISHER_SKILLS_PATH}`, {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+    redirect: 'error',
+    signal: AbortSignal.any([
+      signal,
+      AbortSignal.timeout(PUBLISHER_SKILLS_TIMEOUT_MS),
+    ]),
+  });
+  const body = response.body;
+  if (!response.ok || !body) {
+    await body?.cancel().catch(() => undefined);
+    throw new Error('The publisher catalog could not be read.');
+  }
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  const reader = body.getReader();
+  for (;;) {
+    const chunk = await reader.read();
+    if (chunk.done) break;
+    size += chunk.value.byteLength;
+    if (size > PUBLISHER_SKILL_CATALOG_MAX_BYTES) {
+      await reader.cancel().catch(() => undefined);
+      throw new Error('The publisher catalog is too large.');
+    }
+    chunks.push(chunk.value);
+  }
+  const rows = parsePublisherSkillCatalog(
+    JSON.parse(Buffer.concat(chunks).toString('utf8')),
+  );
+  if (!rows) throw new Error('Invalid publisher skill catalog.');
+  return rows;
+}
+
 export function createDaemonSkillCatalogList(options: {
   dataRoot: string;
   /** Test seam: the staged bundled skills; defaults to the folder beside the daemon. */
   bundledSkillsDir?: string;
+  /** The build's Cloud endpoint for the public publisher catalog; null or absent declines. */
+  cloud?: DaemonCloudEndpoint | null;
+  /** Test seam: the publisher catalog's fetch. */
+  fetch?: typeof fetch;
+  /** Skill dependency readiness inputs; absent declines. */
+  readiness?: DaemonSkillReadinessInputs;
 }): RuntimeModule {
   const bundledSkillsDir = options.bundledSkillsDir ?? daemonBundledSkillsDir();
+  const fetcher = options.fetch ?? globalThis.fetch;
+  const { cloud, readiness } = options;
+  // Health-free on purpose: main reads its status-by-name from files and its
+  // own health, and declines whenever it holds health for a matched server,
+  // so both sides read the same files the same way (CAN-9911).
+  let mcpStatus: McpServerProbeService | undefined;
   const github = createAllowlistedHttpsClient({
     policy: createDaemonEgressPolicy(),
-    callId: 'marketplace.manifest-preview',
+    callId: 'skill.discover',
     allowedHosts: ['api.github.com', 'raw.githubusercontent.com'],
     userAgent: 'skill-discovery',
   });
@@ -140,7 +265,11 @@ export function createDaemonSkillCatalogList(options: {
     name: 'core.catalog.skill.list',
     plane: 'core',
     definitions: {
-      queries: CORE_CATALOG_SKILL_QUERY_DEFINITIONS,
+      queries: {
+        ...CORE_CATALOG_SKILL_QUERY_DEFINITIONS,
+        // CAN-9911: the publisher catalog and dependency readiness, peer only.
+        ...CORE_CATALOG_SKILL_PEER_QUERY_DEFINITIONS,
+      },
       instructions: {},
       streams: {},
     },
@@ -176,6 +305,27 @@ export function createDaemonSkillCatalogList(options: {
               }),
             true,
           ),
+        'core.catalog.skill.publisher.list': (_, ctx) =>
+          serve(ctx.caller, async () => {
+            if (!cloud) throw new Error('No Cloud endpoint.');
+            return {
+              skills: await fetchPublisherCatalog(cloud, fetcher, ctx.signal),
+            };
+          }),
+        'core.catalog.skill.dependencyReadiness.get': ({ dependencies }, ctx) =>
+          serve(ctx.caller, () => {
+            if (!readiness) throw new Error('No readiness inputs.');
+            const repository = readiness.mcpRepository;
+            const statuses = (mcpStatus ??= new McpServerProbeService(
+              repository,
+              { platform: store.platform },
+            ));
+            return readSkillDependencyReadiness(dependencies, {
+              mcpIndex: async () => (await repository.readIndexRaw()).servers,
+              mcpStatuses: () => statuses.listStatuses(),
+              pluginNames: () => inventoryPluginNames(readiness, ctx),
+            });
+          }),
       },
       instructions: {},
       streams: {},

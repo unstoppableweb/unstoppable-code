@@ -310,7 +310,10 @@ export interface McpHarnessStagingOnCore {
   stage(
     request: Omit<CatalogMcpHarnessStageParams, '_meta'>,
   ): Promise<CatalogMcpHarnessStageResult>;
-  commit(lease: string): Promise<McpServerHarnessInstalls | null>;
+  commit(
+    lease: string,
+    assertCurrent?: () => void,
+  ): Promise<McpServerHarnessInstalls | null>;
 }
 
 /** A keyed Add stays bound to its original account and saved configuration. */
@@ -349,7 +352,7 @@ export async function installMcpServerForHarnessesOnCore(
   admission?.assertCurrent();
   await admission?.revalidate?.();
   admission?.assertCurrent();
-  const record = await core.commit(staged.lease);
+  const record = await core.commit(staged.lease, admission?.assertCurrent);
   admission?.assertCurrent();
   return record;
 }

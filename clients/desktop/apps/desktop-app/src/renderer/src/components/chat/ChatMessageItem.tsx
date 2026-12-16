@@ -75,10 +75,7 @@ export const ChatMessageItem = memo(function ChatMessageItem({
   onJumpToMessage?: (element: HTMLElement) => void;
   /** Brings a wake's spawning tool call (or its prompt) into view. */
   onShowSpawningCall?: (target: SpawningCallTarget) => void;
-  /**
-   * Index of `message.blocks[0]` in the transcript message it was cut from
-   * (live step window rows), so block keys stay put as the cut moves.
-   */
+  /** Offset of the first block in the original message after splitting at a reply. */
   blockKeyOffset?: number;
 }): ReactNode {
   // The message menu (CAN-4277) copies a selection inside the row. User

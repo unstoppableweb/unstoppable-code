@@ -1,2 +1,2 @@
-// Compatibility path; the catalog host owns the lazy removal host.
-export { createDesktopMcpRemovalHost } from './core-catalog-host';
+// Compatibility path; the catalog host owns the lazy forced-removal entry.
+export { forceDesktopMcpRemoval } from './core-catalog-host';

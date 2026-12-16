@@ -23,7 +23,11 @@ import {
 } from '../../workspace/guarded-commands';
 import type { CanopyHandlerContext } from '../../../runtime/types';
 import type { CoreWorktreeRow } from '../../workspace/core-workspace-projection';
-import { CoreGuardedRefusedError } from '../../workspace/guarded-wire-errors';
+import {
+  CoreGuardedRefusedError,
+  toCoreGuardedWireError,
+} from '../../workspace/guarded-wire-errors';
+import type { WorkspaceLifecycleSerializer } from '../workspace-lifecycle-serializer';
 import { CoreWorkspaceAddressRefusedError } from '../../workspace/metadata-wire-errors';
 import {
   createW5DaemonMetadataBinding,
@@ -387,6 +391,26 @@ export interface W5HostedWorktreeSettingsModuleOptions extends W5DaemonMetadataB
   readonly guard?: RuntimeInstructionGuard;
   /** The sidebar group reconcile's host (CAN-9912); gates revision 3. */
   readonly sidebarGroupHost?: W5WorktreeSidebarGroupHost;
+  /**
+   * The daemon's workspace lifecycle serializer (CAN-9912 L6 D3-0): a
+   * retention change holds its workspace's turn, so no daemon archive,
+   * delete or purge of that workspace runs beside it.
+   */
+  readonly lifecycle?: W5RetentionLifecycle;
+}
+
+/** Main's split-lease refusal, as the daemon gives it (CAN-9912 L6 D3-0). */
+export const W5_RETENTION_SPLIT_LOCKED_MESSAGE =
+  'Cannot change deletion retention while this project is being split.';
+
+export interface W5RetentionLifecycle {
+  readonly serializer: WorkspaceLifecycleSerializer;
+  /**
+   * Why a retention change of this workspace is refused now (a split lock
+   * the owner published on one of its worktrees), or undefined. Asked once
+   * the turn is held, before anything is read or a key is reserved.
+   */
+  readonly retentionBusy: (workspaceId: string) => string | undefined;
 }
 
 type GuardedCall = <T>(
@@ -544,8 +568,28 @@ export function createW5HostedWorktreeSettingsModule(
               message: 'This retention change is unavailable on this host.',
               retry: { kind: 'never' },
             });
-          return guarded(RETENTION, params, context, async (handlers) =>
-            handlers[RETENTION](params, context),
+          const save = (): ReturnType<
+            CoreWorkspaceGuardedHandlers[typeof RETENTION]
+          > =>
+            guarded(RETENTION, params, context, async (handlers) =>
+              handlers[RETENTION](params, context),
+            );
+          const lifecycle = options.lifecycle;
+          if (!lifecycle) return save();
+          return lifecycle.serializer.run(
+            params.workspaceId,
+            'retention',
+            async () => {
+              const busy = lifecycle.retentionBusy(params.workspaceId);
+              if (busy !== undefined)
+                throw toCoreGuardedWireError(
+                  CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS[RETENTION],
+                  RETENTION,
+                  new CoreGuardedRefusedError('retention-busy', busy),
+                );
+              return save();
+            },
+            context.signal,
           );
         },
         [COWORK]: async (params, context) => {

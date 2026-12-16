@@ -1,4 +1,6 @@
+import { realpath } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { Worker } from 'node:worker_threads';
 import { app } from 'electron';
 import { BRAND } from '@canopy/brand/current';
 import {
@@ -7,6 +9,7 @@ import {
   hostPlatformOperatingSystem,
   PEER_IDENTITY_FILE,
   peerCaptureFor,
+  type OwnedChildLaunch,
   type OwnedChildServices,
   type PeerIdentityServices,
 } from '@canopy/core-platform';
@@ -14,10 +17,13 @@ import {
   authenticateMigrationDestination,
   encodeMigrationFrame,
   parseMigrationCoreFrame,
+  MIGRATION_RELEASE_FLAVORS,
   REMOTE_CONTROL_DEVICE_KEY_SLOT,
   type MigrationDaemonExpectation,
   type MigrationWireFrame,
 } from '@canopy/core-runtime/node/vault';
+import { compiledBuildIdentity } from '@canopy/core-runtime/node/build-identity';
+import { getBundledBinDir } from '@canopy/desktop-shared/pipelines/config-paths';
 import { createCanopyFramedConnection } from '@canopy/core-transport';
 import {
   migrationChannelDuplex,
@@ -35,9 +41,57 @@ import { daemonName } from '@canopy/protocol/brand';
 declare const __CANOPY_SIGNING_TEAM_ID__: string | undefined;
 
 export const ELECTRON_MIGRATION_ROLE = Object.freeze({
-  enabled: false,
-  reason: 'release-gate-and-v5-ports',
+  enabled: true,
+  reason: 'device-key-copy',
 } as const);
+
+/** This build's compiled product flavor; none when it can't be read. */
+function compiledFlavor(): string {
+  try {
+    return compiledBuildIdentity(BRAND.id).build;
+  } catch {
+    return '';
+  }
+}
+
+/** The strict check takes about a second; a read still running after this is none. */
+const SEAL_READ_TIMEOUT_MS = 10_000;
+
+/** The bundled worker beside main's index.js (electron.vite.config.ts). */
+function readSealedOffThread(
+  nativePath: string,
+  bundle: string,
+  requirement: { readonly team: string; readonly identifier: string },
+  timeoutMs = SEAL_READ_TIMEOUT_MS,
+): Promise<unknown> {
+  return new Promise((resolve) => {
+    const worker = new Worker(join(__dirname, 'daemon-seal-worker.js'), {
+      workerData: { nativePath, bundle, ...requirement },
+    });
+    // A stalled native read never holds the launch: it goes on without migration.
+    const timer = setTimeout(() => {
+      resolve(undefined);
+      void worker.terminate().catch(() => undefined);
+    }, timeoutMs);
+    // The first settles it; an error or a silent exit is no read.
+    const settle = (answer: unknown): void => {
+      clearTimeout(timer);
+      resolve(answer);
+    };
+    worker.once('message', settle);
+    worker.once('error', () => settle(undefined));
+    worker.once('exit', () => settle(undefined));
+  });
+}
+
+/** The real path of `path`, or none when it can't be resolved. */
+async function realPath(path: string): Promise<string | undefined> {
+  try {
+    return await realpath(path);
+  } catch {
+    return undefined;
+  }
+}
 
 /** What a migration launch authenticates the daemon by (CAN-9055). */
 export interface ElectronMigrationDaemonFacts {
@@ -52,19 +106,29 @@ export interface ElectronMigrationDaemonFacts {
  * app strictly validates under the compiled team, its seal records the
  * daemon's content, and the daemon validates under the team and its own
  * name. Anything else, or no compiled team, yields none, so no migration.
- * Inert: only an enabled role reads, since the strict check hashes the app.
+ * Only an enabled role in a MIGRATION_RELEASE_FLAVORS build reads (CAN-9055
+ * B3: internal until B4), and on a worker thread: the strict check hashes the
+ * whole app, about a second that main's thread must not wait on.
  */
-export function packagedDaemonMigration({
+export async function packagedDaemonMigration({
   role = ELECTRON_MIGRATION_ROLE,
   teamId = typeof __CANOPY_SIGNING_TEAM_ID__ === 'string'
     ? __CANOPY_SIGNING_TEAM_ID__
     : '',
+  flavor = compiledFlavor(),
+  readSealed = readSealedOffThread,
+  sealReadTimeoutMs = SEAL_READ_TIMEOUT_MS,
 }: {
   readonly role?: { readonly enabled: boolean };
   readonly teamId?: string;
-} = {}): ElectronMigrationDaemonFacts | undefined {
+  readonly flavor?: string;
+  /** The addon's readSealedDaemonCdhash result, read off main's thread. */
+  readonly readSealed?: typeof readSealedOffThread;
+  readonly sealReadTimeoutMs?: number;
+} = {}): Promise<ElectronMigrationDaemonFacts | undefined> {
   if (
     !role.enabled ||
+    !MIGRATION_RELEASE_FLAVORS.includes(flavor) ||
     hostPlatformOperatingSystem() !== 'darwin' ||
     !app.isPackaged ||
     teamId === ''
@@ -78,23 +142,37 @@ export function packagedDaemonMigration({
     join(bundle, 'Contents', 'Resources') !== resources
   )
     return undefined;
+  // The host launches getBundledBinDir()'s daemon: an override picks one this
+  // seal doesn't cover, which launches the ordinary way. Either side unresolved
+  // is no facts.
+  const bin = await realPath(join(resources, 'bin'));
+  if (bin === undefined || (await realPath(getBundledBinDir())) !== bin)
+    return undefined;
   const identifier = daemonName(BRAND);
-  const peerIdentity = createPeerIdentityServices({
-    os: 'darwin',
-    nativePath: join(resources, 'bin', PEER_IDENTITY_FILE),
-  });
-  let read: ReturnType<PeerIdentityServices['readSealedDaemonCdhash']>;
+  const nativePath = join(resources, 'bin', PEER_IDENTITY_FILE);
+  let read: unknown;
   try {
-    read = peerIdentity.readSealedDaemonCdhash(bundle, {
-      team: teamId,
-      identifier,
-    });
+    read = await readSealed(
+      nativePath,
+      bundle,
+      { team: teamId, identifier },
+      sealReadTimeoutMs,
+    );
   } catch {
     return undefined;
   }
-  if (!read.ok) return undefined;
+  // Across the thread boundary: only a satisfied read with its cdhash counts.
+  if (
+    typeof read !== 'object' ||
+    read === null ||
+    !('ok' in read) ||
+    read.ok !== true ||
+    !('cdhash' in read) ||
+    typeof read.cdhash !== 'string'
+  )
+    return undefined;
   return {
-    peerIdentity,
+    peerIdentity: createPeerIdentityServices({ os: 'darwin', nativePath }),
     expected: {
       teamId,
       identifier,
@@ -189,6 +267,10 @@ export function createElectronMigrationLaunch(
     | {
         readonly enabled: true;
         readonly children: OwnedChildServices;
+        /** The start diagnostics' wrap, so the channel spawn is recorded as spawn is. */
+        readonly diagnose?: (
+          services: Pick<OwnedChildServices, 'spawn'>,
+        ) => Pick<OwnedChildServices, 'spawn'>;
         readonly peerIdentity: PeerIdentityServices;
         readonly expected: MigrationDaemonExpectation;
         readonly deviceKey?: ElectronMigrationDeviceKey;
@@ -203,19 +285,33 @@ export function createElectronMigrationLaunch(
     },
     true,
   );
+  const { children, diagnose } = options;
+  const spawnWithChannel = async (
+    request: Parameters<OwnedChildServices['spawn']>[0],
+  ): Promise<OwnedChildLaunch> => {
+    if (!diagnose) return children.spawnWithChannel(request);
+    const held: { launch?: OwnedChildLaunch } = {};
+    const child = await diagnose({
+      spawn: async (diagnosed) => {
+        held.launch = await children.spawnWithChannel(diagnosed);
+        return held.launch.child;
+      },
+    }).spawn(request);
+    if (!held.launch) throw new Error('Launcher channel missing.');
+    return { child, channel: held.launch.channel };
+  };
   // One-shot (CAN-9055 Q8): dropped once the daemon holds the key, so a re-spawn sends nothing.
   let deviceKey = options.deviceKey;
   return {
     async spawn(request, auth, signal): Promise<CanopyOwnedDaemonChild> {
       signal.throwIfAborted();
-      const { child, channel } =
-        await options.children.spawnWithChannel(request);
+      const { child, channel } = await spawnWithChannel(request);
       let transport: MigrationByteChannel = channel;
       const close = (): void => transport.close();
       signal.addEventListener('abort', close, { once: true });
       try {
         signal.throwIfAborted();
-        const bounded = AbortSignal.any([signal, AbortSignal.timeout(2000)]);
+        // One clock: the launch deadline bounds the prelude, as every startup step.
         transport = await migrationFirstFrame(
           channel,
           'launcher',
@@ -229,7 +325,7 @@ export function createElectronMigrationLaunch(
               expected: options.expected,
             }).authenticated;
           },
-          bounded,
+          signal,
         );
         const duplex = migrationChannelDuplex(transport);
         const connection = await createCanopyFramedConnection(duplex, {

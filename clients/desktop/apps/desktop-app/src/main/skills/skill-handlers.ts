@@ -56,13 +56,14 @@ import {
   saveCustomSkillThroughCore,
   updateSkillThroughCore,
 } from '../canopy-runtime/skill-catalog-dispatch';
-import { listDesktopPublisherSkills } from './publisher-marketplace';
+import {
+  listDesktopPublisherSkills,
+  overlayPublisherSkillInstalls,
+} from './publisher-marketplace';
+import { listPublisherSkills } from '../canopy-cloud/publisher-skill-catalog';
 import {
   createSharedSkill,
   deleteSharedSkill,
-  listSharedSkills,
-  publishSkillPublicShare,
-  revokeSkillPublicShare,
   updateSharedSkill,
 } from './canopy-server-client';
 import { insertCapabilityPackageInstallIfAbsent } from '../pipelines/pipeline-package-install-store';
@@ -155,8 +156,15 @@ export async function recordSkillShareOriginForCaller(
 }
 
 export function registerSkillHandlers(): void {
-  registerIpcHandler(SKILLS_CHANNELS.MARKETPLACE_LIST, () =>
-    listDesktopPublisherSkills(),
+  // CAN-9911: main's own windows read the public rows from core-daemon.
+  registerIpcHandler(SKILLS_CHANNELS.MARKETPLACE_LIST, async (event) =>
+    (await ownWindow(event))
+      ? overlayPublisherSkillInstalls(
+          await (
+            await import('../lib/daemon-skill-catalog-route')
+          ).listWindowPublisherSkills(listPublisherSkills),
+        )
+      : listDesktopPublisherSkills(),
   );
   const progressFor = (
     event: IpcMainInvokeEvent,
@@ -250,22 +258,33 @@ export function registerSkillHandlers(): void {
     (_event, payload: SaveCustomSkillRequest) =>
       saveCustomSkillThroughCore(payload),
   );
-  registerIpcHandler(SKILLS_CHANNELS.READ_RAW, (_event, skillId: string) =>
-    service.readRawSkill(skillId),
+  registerIpcHandler(
+    SKILLS_CHANNELS.READ_RAW,
+    async (event, skillId: string) =>
+      (await ownWindow(event))
+        ? (
+            await import('../lib/daemon-skill-catalog-route')
+          ).readWindowRawSkill(skillId, () => service.readRawSkill(skillId))
+        : service.readRawSkill(skillId),
   );
   registerIpcHandler(
     SKILLS_CHANNELS.WRITE_RAW,
     (_event, input: WriteRawSkillRequest) => writeRawSkillForCaller(input),
   );
+  // CAN-9911 S2: through core-daemon; main keeps the checks and fallback.
   registerIpcHandler(
     SKILLS_CHANNELS.SHARED_LIST,
-    async (_event, request: ListSharedSkillsRequest) => {
-      await assertSkillsSupported();
-      return listSharedSkills(request);
-    },
+    async (event, request: ListSharedSkillsRequest) =>
+      (
+        await import('../lib/daemon-skill-shared-route')
+      ).listSharedSkillsViaDaemon(event, request),
   );
-  registerIpcHandler(SKILLS_CHANNELS.SHARED_GET, (_event, skillId: string) =>
-    getSharedSkillForCaller(skillId),
+  registerIpcHandler(
+    SKILLS_CHANNELS.SHARED_GET,
+    async (event, skillId: string) =>
+      (
+        await import('../lib/daemon-skill-shared-route')
+      ).getSharedSkillViaDaemon(event, skillId),
   );
   registerIpcHandler(
     SKILLS_CHANNELS.SHARED_CREATE,
@@ -366,17 +385,17 @@ export function registerSkillHandlers(): void {
   );
   registerIpcHandler(
     SKILLS_CHANNELS.SHARED_PUBLISH_PUBLIC,
-    async (_event, skillId: string) => {
-      await assertSkillsSupported();
-      return publishSkillPublicShare(skillId);
-    },
+    async (event, skillId: string) =>
+      (
+        await import('../lib/daemon-skill-shared-route')
+      ).publishSkillPublicShareViaDaemon(event, skillId),
   );
   registerIpcHandler(
     SKILLS_CHANNELS.SHARED_REVOKE_PUBLIC,
-    async (_event, skillId: string) => {
-      await assertSkillsSupported();
-      await revokeSkillPublicShare(skillId);
-    },
+    async (event, skillId: string) =>
+      (
+        await import('../lib/daemon-skill-shared-route')
+      ).revokeSkillPublicShareViaDaemon(event, skillId),
   );
 
   // ---- Capability package -------------------------------------------------
@@ -410,10 +429,16 @@ export function registerSkillHandlers(): void {
   // this machine before deciding to install it, signed in or not.
   registerIpcHandler(
     SKILLS_CHANNELS.DEPENDENCY_READINESS,
-    (_event, request: unknown) =>
-      getSkillDependencyReadiness(
-        normalizeSkillDependencyReadinessRequest(request),
-      ),
+    async (event, request: unknown) => {
+      const normalized = normalizeSkillDependencyReadinessRequest(request);
+      return (await ownWindow(event))
+        ? (
+            await import('../lib/daemon-skill-catalog-route')
+          ).readWindowSkillDependencies(normalized, () =>
+            getSkillDependencyReadiness(normalized),
+          )
+        : getSkillDependencyReadiness(normalized);
+    },
   );
   registerIpcHandler(
     SKILLS_CHANNELS.PACKAGE_COMMIT,

@@ -1,4 +1,4 @@
-import type { CorePipelineDefinitionHandlers } from '@canopy/core-runtime/node/pipeline';
+import type { DesktopPipelineDefinitionHandlers } from './core-pipeline-definition-adapter';
 
 /**
  * The in-process `core.pipeline.definition.*` handlers a runtime serves where
@@ -8,6 +8,6 @@ import type { CorePipelineDefinitionHandlers } from '@canopy/core-runtime/node/p
  * test setup that switches the daemon route off replaces this module with
  * the in-process adapter.
  */
-export function localPipelineDefinitionAdapter(): CorePipelineDefinitionHandlers | null {
+export function localPipelineDefinitionAdapter(): DesktopPipelineDefinitionHandlers | null {
   return null;
 }

@@ -2,6 +2,7 @@ import {
   codexPersistentPromptText,
   isCodexPersistentComposerPrompt,
 } from '@canopy/protocol/remote-control';
+import { classifyTurnSource } from '@canopy/desktop-shared/lib/input-request-kind';
 import {
   admitCodexPersistentPrompt,
   persistentPromptProof,
@@ -1598,6 +1599,10 @@ interface AdmittedHeldDispatch {
   readonly admissionCheck: ChatSendAdmissionCheck | undefined;
   readonly legacyCodexEffort?: true;
   readonly persistentModel?: string;
+  readonly agentSelection?: {
+    request: ChatSendMessageRequest;
+    verify: Awaited<ReturnType<typeof preparePersistentSettings>>;
+  };
   /** A remote sender's pairing check, in memory only (CAN-7877). */
   readonly canCommit?: ChatPairingCheck;
 }
@@ -4550,6 +4555,7 @@ export class ChatStateService implements ChatStateCommandPort {
               fileReferences: payload.fileReferences,
               planMode: payload.planMode ?? false,
               initiationSource: payload.initiationSource ?? 'user',
+              turnSource: classifyTurnSource(payload),
               ...(payload.internalRow !== undefined
                 ? { internalRow: payload.internalRow }
                 : {}),
@@ -16086,8 +16092,23 @@ export class ChatStateService implements ChatStateCommandPort {
         );
       }
     }
+    // Agent sends inherit the saved effort. Pin the account and billing
+    // selection while setup holds the input, without a composer override.
+    const verifyAgentSelection =
+      command.agentSenderProvenance &&
+      !command.turnOverride &&
+      admissionTab &&
+      hasPersistentEffort(admissionTab) &&
+      !isSendReplay(
+        admissionTab,
+        stateBeforeAuthorization.runtimeByChatId[command.chatId],
+        command,
+      )
+        ? await preparePersistentSettings(scope, command.chatId, admissionTab)
+        : undefined;
     const verifyPersistent =
       verifyPrompt ??
+      verifyAgentSelection ??
       (command.modelConfig?.thinkingLevel === 'persistent' &&
       tabBeforeAuthorization &&
       !options.legacyCodexEffort
@@ -16530,6 +16551,11 @@ export class ChatStateService implements ChatStateCommandPort {
             throw new PersistentSettingsRefusal();
           }
           verifyPrompt?.(acceptedTab);
+          if (verifyAgentSelection) {
+            if (!hasPersistentEffort(acceptedTab))
+              throw new PersistentSettingsRefusal();
+            verifyAgentSelection(acceptedTab);
+          }
           if (hasPersistentEffort(acceptedTab))
             assertPersistentSelection(acceptedTab);
           if (command.modelConfig?.thinkingLevel === 'persistent') {
@@ -16786,6 +16812,14 @@ export class ChatStateService implements ChatStateCommandPort {
                     command,
                     revision: commit.revision,
                     admissionCheck,
+                    ...(verifyAgentSelection
+                      ? {
+                          agentSelection: {
+                            request,
+                            verify: verifyAgentSelection,
+                          },
+                        }
+                      : {}),
                     ...(hasPersistentEffort(request)
                       ? { persistentModel: request.model }
                       : {}),
@@ -17139,11 +17173,20 @@ export class ChatStateService implements ChatStateCommandPort {
     const { dispatch } = held;
     const promptRequest =
       dispatch.kind === 'local' ? dispatch.request : dispatch.command;
+    const agentSelection =
+      dispatch.kind === 'admitted' ? dispatch.agentSelection : undefined;
     if (
+      agentSelection ||
       promptRequest.turnOverride?.modelConfig?.thinkingLevel === 'persistent'
     ) {
       try {
-        await refreshPersistentPromptEvidence();
+        if (agentSelection)
+          await preparePersistentSettings(
+            scope,
+            command.chatId,
+            agentSelection.request,
+          );
+        else await refreshPersistentPromptEvidence();
       } catch {
         if (held.state !== 'held' || this.draining) return;
         await this.settleHeldSend(
@@ -17182,6 +17225,7 @@ export class ChatStateService implements ChatStateCommandPort {
     }
     try {
       persistentPromptProof(promptRequest)?.(tab);
+      agentSelection?.verify(tab);
     } catch (error) {
       if (!(error instanceof PersistentSettingsRefusal)) throw error;
       await this.settleHeldSend(held, 'failed', error.message);

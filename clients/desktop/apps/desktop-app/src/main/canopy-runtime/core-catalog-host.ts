@@ -16,8 +16,11 @@ import {
   type CatalogSnapshotRead,
   type CatalogSourceRecord,
   type CoreCatalogHost,
-  type CoreMcpRemovalHost,
 } from '@canopy/core-runtime/node/catalog';
+import type {
+  ForceMcpRemovalRequest,
+  ForceMcpRemovalResult,
+} from '@canopy/protocol/mcp-removal';
 import {
   pluginEntryId,
   type CanopyCallerDescriptor,
@@ -532,25 +535,15 @@ export function createDesktopCatalogHost(
   };
 }
 
-/** Lazy imports keep catalog startup independent of MCP inventory and OAuth state. */
-export function createDesktopMcpRemovalHost(): CoreMcpRemovalHost {
-  return {
-    candidates: async () => {
-      const { listDeviceMcpRemovalCandidates } =
-        await import('../ipc/mcp-servers');
-      return listDeviceMcpRemovalCandidates();
-    },
-    inspect: async (request) => {
-      const { inspectDeviceMcpRemoval } = await import('../ipc/mcp-servers');
-      return inspectDeviceMcpRemoval(request);
-    },
-    force: async (request, caller) => {
-      const { forceDeviceMcpRemoval } = await import('../ipc/mcp-servers');
-      return forceDeviceMcpRemoval(
-        request,
-        caller,
-        currentMcpRemovalAdmission(),
-      );
-    },
-  };
+/**
+ * Forced removal for main's dispatcher (CAN-10223): the daemon serves it and
+ * main clears the OAuth tokens between its steps. A lazy import keeps catalog
+ * startup independent of MCP inventory and OAuth state. Discovery and
+ * inspection route to the daemon in the catalog adapter.
+ */
+export async function forceDesktopMcpRemoval(
+  request: ForceMcpRemovalRequest,
+): Promise<ForceMcpRemovalResult> {
+  const { forceDeviceMcpRemoval } = await import('../ipc/mcp-servers');
+  return forceDeviceMcpRemoval(request, currentMcpRemovalAdmission());
 }

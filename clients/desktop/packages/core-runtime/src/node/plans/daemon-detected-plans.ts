@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { types } from 'node:util';
 import {
+  CORE_PLAN_DETECTED_STORE_INSTRUCTION_DEFINITIONS,
   CORE_PLAN_INSTRUCTION_DEFINITIONS,
   CORE_PLAN_QUERY_DEFINITIONS,
   DetectedPlanSchema,
@@ -26,10 +27,16 @@ import {
   canopyDeadlineExceededError,
 } from '../../runtime/errors';
 import type { CanopyHandlerContext } from '../../runtime/types';
+import { worktreeDataFenceKey } from '../filesystem/worktree-fence-key';
 import { validateId } from '../identifiers';
 import { KeyedOutcomes } from '../operations/keyed-outcomes';
 import { isErrnoException } from '../w5/maintenance-guards';
-import { worktreeStorageKey } from '../w5/worktree-storage-keys';
+import {
+  readEveryWorktreeRow,
+  worktreeIdOfRow,
+  worktreeStorageKey,
+  worktreeStorageKeyOfRow,
+} from '../w5/worktree-storage-keys';
 import type {
   WorktreeDataScope,
   WorktreeDataWrite,
@@ -113,14 +120,60 @@ export function createDaemonDetectedPlansPathResolver(
   return (projectId, worktreeId) => {
     const sentinel = CHAT_SENTINEL_REFUSALS.get(projectId);
     if (sentinel !== undefined) throw new Error(sentinel);
-    return join(
+    return detectedPlansFile(
       dataRoot,
-      'workspaces',
       projectId,
-      'detected-plans',
-      `${worktreeStorageKey(projectId, worktreeId)}.json`,
+      worktreeStorageKey(projectId, worktreeId),
     );
   };
+}
+
+function detectedPlansFile(
+  dataRoot: string,
+  projectId: string,
+  storageKey: string,
+): string {
+  return join(
+    dataRoot,
+    'workspaces',
+    projectId,
+    'detected-plans',
+    `${storageKey}.json`,
+  );
+}
+
+/**
+ * A storage key another listed worktree of the workspace owns names that
+ * worktree's file, not this one's: refused. A key no row lists, the row
+ * being gone, is the caller's captured key. A list that can't be read, or
+ * holds a row that doesn't decode, can't show whose key it is: refused too.
+ */
+function assertOwnStorageKey(
+  scope: WorktreeDataScope,
+  storageKey: string,
+): void {
+  const rows = readEveryWorktreeRow(scope.projectId);
+  if (rows === undefined)
+    throw new CanopyOperationError({
+      kind: 'failed_precondition',
+      code: PLAN_ERROR_CODES.DAMAGED_STATE,
+      message:
+        "This workspace's worktree list could not be read, so this worktree's detected plans were left unchanged.",
+      details: { reason: 'DAMAGED_STATE' },
+      retry: { kind: 'never' },
+    });
+  const other = rows.find(
+    (row) =>
+      worktreeStorageKeyOfRow(row) === storageKey &&
+      worktreeIdOfRow(row) !== scope.worktreeId,
+  );
+  if (other === undefined) return;
+  throw new CanopyOperationError({
+    kind: 'invalid_argument',
+    message:
+      'This storage key belongs to another worktree, so its detected plans were left unchanged.',
+    retry: { kind: 'never' },
+  });
 }
 
 /** What the detected-plan writes read beside the detected-plans file. */
@@ -283,13 +336,19 @@ function portable(entries: readonly DetectedPlanEntry[]): DetectedPlan[] {
 /**
  * `core.plan.detected.list` over `dataRoot`; cowork projects have none. With
  * `writes`, also `core.plan.detected.scan` and `core.plan.detected.update`,
- * this process being the detected-plans file's only writer (CAN-9910).
+ * this process being the detected-plans file's only writer (CAN-9910); with
+ * `assertDataCleanupHeld` as well, `core.plan.detected.clear` (CAN-4494).
  */
 export function createCorePlanDetectedModule(options: {
   dataRoot: string;
   writes?: CorePlanDetectedWriteSources;
   /** The host's file replace; without one a rename runs once. */
   rename?: DetectedPlansRename;
+  /**
+   * Throws unless desktop holds the data behind this data fence key for
+   * deletion (the fence's dataCleanup hold) and nothing else fences it.
+   */
+  assertDataCleanupHeld?: (key: string) => void;
 }): RuntimeModule {
   const statePath = createDaemonDetectedPlansPathResolver(options.dataRoot);
   const writer = createDetectedPlansWriter(
@@ -428,6 +487,61 @@ export function createCorePlanDetectedModule(options: {
     forget,
     max: 256,
   });
+  const clears = new KeyedOutcomes<{ removed: boolean }>({
+    reusedError: keyReused,
+    forget,
+    max: 256,
+  });
+
+  /** Whether the scope keeps a detected-plans file a clear could remove. */
+  async function keepsFile(scope: WorktreeDataScope): Promise<boolean> {
+    if (scope.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID) return false;
+    try {
+      statePath(scope.projectId, scope.worktreeId);
+    } catch {
+      return false;
+    }
+    return !(await isCoworkProject(options.dataRoot, scope.projectId));
+  }
+
+  /**
+   * Removes a deleted worktree's whole file, named by the storage key desktop
+   * captured from its row (the row may be gone). Only while desktop holds the
+   * worktree's data for deletion and no other listed worktree owns the key:
+   * checked before the read and again right before the removal.
+   */
+  async function clear(
+    assertHeld: (key: string) => void,
+    scope: WorktreeDataScope,
+    storageKey: string,
+    call: CallEnd,
+  ): Promise<{ removed: boolean }> {
+    // Cowork, chat sentinel and read-only scopes keep no file, and the fence
+    // can hold none of them.
+    if (!(await keepsFile(scope))) return { removed: false };
+    const key = worktreeDataFenceKey(scope.projectId, scope.worktreeId);
+    const guard = (): void => {
+      assertCallLive(call);
+      try {
+        assertHeld(key);
+      } catch (cause) {
+        throw admissionRefusal(cause);
+      }
+      assertOwnStorageKey(scope, storageKey);
+      // The list read is synchronous I/O: the deadline may pass during it.
+      assertCallLive(call);
+    };
+    const file = detectedPlansFile(
+      options.dataRoot,
+      scope.projectId,
+      storageKey,
+    );
+    try {
+      return { removed: await writer.clear(file, guard) };
+    } catch (cause) {
+      throw await damagedError(cause, file);
+    }
+  }
 
   const listDetected = async ({
     scope,
@@ -468,7 +582,7 @@ export function createCorePlanDetectedModule(options: {
       },
     });
 
-  return defineRuntimeModule({
+  const writesModule = defineRuntimeModule({
     name: 'core.plan.detected',
     plane: 'core',
     definitions: {
@@ -542,4 +656,51 @@ export function createCorePlanDetectedModule(options: {
       streams: {},
     },
   });
+
+  const assertHeld = options.assertDataCleanupHeld;
+  if (!assertHeld) return writesModule;
+  const clearModule = defineRuntimeModule({
+    name: 'core.plan.detected',
+    plane: 'core',
+    definitions: {
+      queries: {},
+      instructions: CORE_PLAN_DETECTED_STORE_INSTRUCTION_DEFINITIONS,
+      streams: {},
+    },
+    handlers: {
+      queries: {},
+      instructions: {
+        'core.plan.detected.clear': (params, context) =>
+          clears.run(context, params, async () => {
+            validateId(params.scope.projectId, 'projectId');
+            validateId(params.scope.worktreeId, 'worktreeId');
+            validateId(params.storageKey, 'storageKey');
+            return clear(
+              assertHeld,
+              params.scope,
+              params.storageKey,
+              callEnd(context),
+            );
+          }),
+      },
+      streams: {},
+    },
+  });
+  return {
+    ...writesModule,
+    definitions: {
+      ...writesModule.definitions,
+      instructions: {
+        ...writesModule.definitions.instructions,
+        ...clearModule.definitions.instructions,
+      },
+    },
+    handlers: {
+      ...writesModule.handlers,
+      instructions: {
+        ...writesModule.handlers.instructions,
+        ...clearModule.handlers.instructions,
+      },
+    },
+  };
 }

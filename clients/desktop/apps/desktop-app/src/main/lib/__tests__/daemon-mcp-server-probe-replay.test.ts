@@ -1,15 +1,21 @@
 // CAN-9911 Run 1: an MCP probe (health.check, connection.test) that may have
 // reached the daemon never runs again in Electron main. Only a failure before
 // the send falls back in process, once.
+import type { listSkillLanes } from '../../skills/resource-lanes';
 import type * as SkillRoute from '../daemon-skill-catalog-route';
 import type { CanopyHandlerContext } from '@canopy/core-runtime';
+import { createCoreMcpServerHandlers } from '@canopy/core-runtime/node/catalog/mcp-servers';
+import {
+  CORE_CATALOG_MCP_SERVER_QUERY_DEFINITIONS,
+  McpServerStatusConfigSchema,
+} from '@canopy/protocol/canopy-core';
 import { CanopyClientError } from '@canopy/core-client';
 import { DAEMON_LEASE_REQUIRED_MESSAGE } from '@canopy/core-runtime/runtime/errors';
 import { markUnreachable } from '../../canopy-runtime/electron-daemon-connection';
-import {
-  checkMcpServerHealthInDaemon,
-  testMcpServerConnectionInDaemon,
-} from '../daemon-mcp-server-route';
+import type * as McpRoute from '../daemon-mcp-server-route';
+
+const loadMcpRoute = (): Promise<typeof McpRoute> =>
+  import('../daemon-mcp-server-route');
 
 const mockGet = jest.fn<Promise<{ client: unknown }>, [unknown, unknown]>();
 const mockFilesContext = jest.fn<Promise<unknown>, []>();
@@ -43,8 +49,8 @@ jest.mock('../main-process-logging', () => ({
 let mockDataDir = '/data';
 const SERVER_ID = '66666666-6666-4666-8666-666666666666';
 const PROBES = [
-  ['health.check', checkMcpServerHealthInDaemon],
-  ['connection.test', testMcpServerConnectionInDaemon],
+  ['health.check', 'checkMcpServerHealthInDaemon'],
+  ['connection.test', 'testMcpServerConnectionInDaemon'],
 ] as const;
 
 function session(
@@ -65,10 +71,257 @@ beforeEach(() => {
   });
 });
 
+describe('MCP server auth facts (CAN-9911)', () => {
+  const operation = 'core.catalog.mcpServer.status.list';
+  const statusList = CORE_CATALOG_MCP_SERVER_QUERY_DEFINITIONS[operation];
+  const detectedList =
+    CORE_CATALOG_MCP_SERVER_QUERY_DEFINITIONS[
+      'core.catalog.mcpServer.detected.list'
+    ];
+  const server = {
+    serverId: SERVER_ID,
+    transport: 'http',
+    connectionStatus: 'unknown',
+    reachability: 'unknown',
+  } as const;
+  const detected = {
+    key: SERVER_ID,
+    source: 'standalone',
+    serverName: 'example',
+    displayName: 'Example',
+    type: 'http',
+    enabled: true,
+    authStatusLabel: 'Example',
+    canConnect: true,
+  };
+  const expiresAt = '2026-12-15T12:00:00.000Z';
+
+  it('takes no filters and permits JSON extensions to status results', () => {
+    expect(statusList.params.parse({})).toStrictEqual({});
+    expect(statusList.params.safeParse({ serverId: SERVER_ID }).success).toBe(
+      false,
+    );
+    const config = {
+      configId: 'a',
+      authStatus: 'connected',
+      extra: { revision: 1 },
+    };
+    const result = {
+      statuses: [{ ...server, configs: [config], extra: 1 }],
+      extra: true,
+    };
+    expect(statusList.result.parse(result)).toStrictEqual(result);
+  });
+
+  it.each([
+    ['missing authStatus', {}],
+    ['unknown authStatus', { authStatus: 'unknown' }],
+    ['string canRefresh', { authStatus: 'expired', canRefresh: 'false' }],
+    ['null canRefresh', { authStatus: 'expired', canRefresh: null }],
+    ['numeric expiresAt', { authStatus: 'connected', expiresAt: 123 }],
+    ['null expiresAt', { authStatus: 'connected', expiresAt: null }],
+    [
+      'oversized expiresAt',
+      { authStatus: 'connected', expiresAt: 'x'.repeat(513) },
+    ],
+    [
+      'non-JSON extension',
+      { authStatus: 'error', extra: (): boolean => false },
+    ],
+  ] as const)('rejects %s in status and detected results', (_name, facts) => {
+    const config = { configId: 'a', ...facts };
+    expect(
+      statusList.result.safeParse({
+        statuses: [{ ...server, configs: [config] }],
+      }).success,
+    ).toBe(false);
+    expect(
+      detectedList.result.safeParse({
+        servers: [{ ...detected, ...facts }],
+        warnings: [],
+      }).success,
+    ).toBe(false);
+  });
+
+  type StorageFailure =
+    McpRoute.DesktopMcpServerStatusConfig['secureStorageFailure'];
+
+  // A desktop consumer needs no credential read or clock comparison. A newer
+  // status unknown to the consumer must never trigger a sign-in prompt.
+  function authDecision(facts: {
+    authStatus: string;
+    canRefresh?: boolean;
+    secureStorageFailure?: StorageFailure;
+  }): { valid: boolean; needsSignIn: boolean } {
+    const { authStatus, canRefresh, secureStorageFailure } = facts;
+    return {
+      valid:
+        authStatus === 'connected' ||
+        (authStatus === 'expired' && canRefresh === true),
+      needsSignIn:
+        authStatus === 'not_connected' ||
+        (authStatus === 'expired' && !canRefresh) ||
+        (authStatus === 'error' && !secureStorageFailure),
+    };
+  }
+
+  it('keeps an unfamiliar status non-actionable', () => {
+    expect(authDecision({ authStatus: 'unknown', canRefresh: true })).toEqual({
+      valid: false,
+      needsSignIn: false,
+    });
+  });
+
+  const secureStorageFailure = {
+    version: 1,
+    code: 'SECURE_STORAGE_READ_UNAVAILABLE',
+    operation: 'read',
+    state: 'locked',
+    backend: null,
+    retryable: true,
+  } satisfies StorageFailure;
+  it.each([
+    {
+      facts: { authStatus: 'connected', expiresAt },
+      valid: true,
+      needsSignIn: false,
+    },
+    {
+      facts: { authStatus: 'expired', canRefresh: true, expiresAt },
+      valid: true,
+      needsSignIn: false,
+    },
+    {
+      facts: { authStatus: 'expired', canRefresh: false },
+      valid: false,
+      needsSignIn: true,
+    },
+    { facts: { authStatus: 'expired' }, valid: false, needsSignIn: true },
+    { facts: { authStatus: 'not_connected' }, valid: false, needsSignIn: true },
+    { facts: { authStatus: 'error' }, valid: false, needsSignIn: true },
+    {
+      facts: { authStatus: 'error', secureStorageFailure },
+      valid: false,
+      needsSignIn: false,
+    },
+    {
+      facts: { authStatus: 'not_configured' },
+      valid: false,
+      needsSignIn: false,
+    },
+    { facts: { authStatus: 'unsupported' }, valid: false, needsSignIn: false },
+  ] as const)(
+    'forwards $facts through the daemon and desktop route',
+    async ({ facts, valid, needsSignIn }) => {
+      const {
+        listMcpServerStatusesInDaemon,
+        projectDesktopMcpServerStatusConfig,
+      } = await loadMcpRoute();
+      const detectedResult = {
+        servers: [{ ...detected, ...facts }],
+        warnings: [],
+      };
+      expect(detectedList.result.parse(detectedResult)).toStrictEqual(
+        detectedResult,
+      );
+
+      const input = { configId: 'a', ...facts };
+      const config = McpServerStatusConfigSchema.parse(input);
+      expect(config).toStrictEqual(input);
+      const { queries } = createCoreMcpServerHandlers({
+        listStatuses: () =>
+          Promise.resolve([{ ...server, configs: [{ ...config }] }]),
+        loadIndex: jest.fn(),
+        loadServer: jest.fn(),
+        saveServer: jest.fn(),
+        deleteServer: jest.fn(),
+        checkHealth: jest.fn(),
+        testConnection: jest.fn(),
+        getTools: jest.fn(),
+        listDetected: jest.fn(),
+      });
+      const signal = new AbortController().signal;
+      const query = jest.fn(async (name: typeof operation, params: unknown) => {
+        const reply = await queries[name](statusList.params.parse(params), {
+          requestId: 'status',
+          metadata: {},
+          signal,
+          caller: {
+            authorityId: 'local',
+            interfaceKind: 'desktop',
+            clientInstanceId: 'electron-main:mcp-servers',
+            principalId: 'local-desktop-user',
+            grants: ['core.catalog.read'],
+          },
+        });
+        const wire = statusList.result.parse(reply);
+        expect(wire).toStrictEqual({
+          statuses: [{ ...server, configs: [input] }],
+        });
+        const desktop = projectDesktopMcpServerStatusConfig(
+          wire.statuses[0].configs[0],
+          'main',
+        );
+        expect(desktop).toStrictEqual(input);
+        expect(authDecision(desktop)).toEqual({
+          valid,
+          needsSignIn,
+        });
+        return wire;
+      });
+      mockGet.mockResolvedValue({
+        client: { query, signal, manifest: { has: () => true } },
+      });
+      const inProcess = jest.fn();
+      const result = await listMcpServerStatusesInDaemon(inProcess);
+      expect(query).toHaveBeenCalledWith(operation, {});
+      expect(inProcess).not.toHaveBeenCalled();
+      expect(result.servedByDaemon).toBe(true);
+      const projected = result.value[0].configs[0];
+      expect(projected).not.toHaveProperty('secureStorageFailure');
+      expect(projected).toMatchObject({
+        configId: 'a',
+        authStatus: facts.authStatus,
+      });
+      for (const key of ['canRefresh', 'expiresAt'] as const) {
+        if (key in config) expect(projected).toHaveProperty(key, config[key]);
+        else expect(projected).not.toHaveProperty(key);
+      }
+    },
+  );
+
+  it('omits explicitly undefined refresh and expiry fields on the desktop', async () => {
+    const { listMcpServerStatusesInDaemon } = await loadMcpRoute();
+    const config = { configId: 'a', authStatus: 'expired' };
+    const query = jest.fn().mockResolvedValue({
+      statuses: [
+        {
+          ...server,
+          configs: [{ ...config, canRefresh: undefined, expiresAt: undefined }],
+        },
+      ],
+    });
+    mockGet.mockResolvedValue({
+      client: {
+        query,
+        signal: new AbortController().signal,
+        manifest: { has: () => true },
+      },
+    });
+    await expect(
+      listMcpServerStatusesInDaemon(jest.fn()),
+    ).resolves.toStrictEqual({
+      servedByDaemon: true,
+      value: [{ ...server, configs: [config] }],
+    });
+  });
+});
+
 describe('MCP probes after an ambiguous daemon send (CAN-9911)', () => {
   it.each(PROBES)(
     '%s: a reply lost after the send never replays the probe in main',
-    async (name, probe) => {
+    async (name, method) => {
+      const probe = (await loadMcpRoute())[method];
       const instruction = jest.fn(() =>
         Promise.reject(
           markUnreachable(new Error('socket closed'), 'connection_lost'),
@@ -86,7 +339,8 @@ describe('MCP probes after an ambiguous daemon send (CAN-9911)', () => {
 
   it.each(PROBES)(
     '%s: a session that closes while the probe is in flight never replays it in main',
-    async (_name, probe) => {
+    async (_name, method) => {
+      const probe = (await loadMcpRoute())[method];
       const closed = new AbortController();
       const instruction = jest.fn(() => {
         closed.abort();
@@ -103,7 +357,8 @@ describe('MCP probes after an ambiguous daemon send (CAN-9911)', () => {
 
   it.each(PROBES)(
     '%s: a daemon unreachable before the send still runs the probe in main exactly once',
-    async (_name, probe) => {
+    async (_name, method) => {
+      const probe = (await loadMcpRoute())[method];
       const inProcess = jest.fn(() => Promise.resolve({ serverId: SERVER_ID }));
       mockFilesContext.mockRejectedValueOnce(
         new Error('daemon is not running'),
@@ -131,7 +386,8 @@ describe('MCP probes after an ambiguous daemon send (CAN-9911)', () => {
   // probe may already have run, so only the pre-admission refusal falls back.
   it.each(PROBES)(
     '%s: a lease that expires while the probe is in flight never replays it in main',
-    async (_name, probe) => {
+    async (_name, method) => {
+      const probe = (await loadMcpRoute())[method];
       const instruction = jest.fn(() =>
         Promise.reject(
           new CanopyClientError({
@@ -153,7 +409,8 @@ describe('MCP probes after an ambiguous daemon send (CAN-9911)', () => {
 
   it.each(PROBES)(
     '%s: a lease refused before admission still runs the probe in main exactly once',
-    async (_name, probe) => {
+    async (_name, method) => {
+      const probe = (await loadMcpRoute())[method];
       const instruction = jest.fn(() =>
         Promise.reject(
           new CanopyClientError({
@@ -178,6 +435,18 @@ describe('MCP probes after an ambiguous daemon send (CAN-9911)', () => {
 
 jest.mock('../../skills/resource-lanes', () => ({
   skillResourceContextEnabled: (): boolean => mockGate,
+  listSkillLanes: async (
+    _request: unknown,
+    fetch: Parameters<typeof listSkillLanes>[1],
+  ): ReturnType<typeof listSkillLanes> => {
+    const page = await fetch(
+      { kind: 'organization', organizationId: 'org-7' },
+      'lane+cursor',
+      '"v1"',
+    );
+    if (page.status !== 'fresh') throw new Error('Expected a fresh page');
+    return page.body;
+  },
 }));
 jest.mock('../../skills/lock-file', () => ({
   skillLockMigrationSettled: (): Promise<void> => Promise.resolve(),
@@ -357,6 +626,62 @@ describe('CAN-9911 skill reads on the Windows desktop route', () => {
     } finally {
       mockDataDir = '/data';
       fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('uses the main shared-skill lane request when the daemon lacks list (CAN-9911)', async () => {
+    const page = { skills: [], nextCursor: 'next' };
+    const conditional = jest
+      .fn()
+      .mockResolvedValue({ status: 'fresh', body: page });
+    mockGate = true;
+    mockGet.mockResolvedValue({ client: { manifest: { has: () => false } } });
+    // A list needs neither the installed skill store nor the resource policy service.
+    jest.doMock('../../skills/paths', () => ({}));
+    jest.doMock('../resource-context', () => ({}));
+    jest.doMock('../../skills/skill-install-context', () => ({}));
+    jest.doMock('../canopy-cloud-account-store', () => ({
+      peekCanopyCloudAccountId: (): string => 'account',
+    }));
+    jest.doMock('../../canopy-cloud/client', () => ({
+      ...jest.requireActual<object>('../../canopy-cloud/client'),
+      assertCanopyCloudCapability: (): Promise<void> => Promise.resolve(),
+      requestCanopyCloudJsonConditional: conditional,
+    }));
+    try {
+      await jest.isolateModulesAsync(async () => {
+        const { listSharedSkillsViaDaemon } =
+          await import('../daemon-skill-shared-route');
+        const { listSharedSkills } =
+          await import('../../skills/canopy-server-client');
+        const request = {
+          serverId: 'server',
+          limit: 5,
+          cursor: 'merged',
+          query: 'a & b',
+          createdBy: 'me',
+        } as const;
+        await listSharedSkills(request);
+        await expect(
+          listSharedSkillsViaDaemon({ sender: { id: 7 } }, request),
+        ).resolves.toEqual(page);
+        expect(mockGet).toHaveBeenCalledTimes(1);
+        expect(conditional).toHaveBeenCalledTimes(2);
+        expect(conditional.mock.calls[1]).toEqual(conditional.mock.calls[0]);
+        expect(conditional).toHaveBeenCalledWith(
+          expect.stringContaining(
+            '/skills?limit=5&cursor=lane%2Bcursor&q=a+%26+b&createdBy=me&shareScope=organization&organizationId=org-7',
+          ),
+          { etag: '"v1"' },
+        );
+      });
+    } finally {
+      mockGate = false;
+      jest.dontMock('../../skills/paths');
+      jest.dontMock('../resource-context');
+      jest.dontMock('../../skills/skill-install-context');
+      jest.dontMock('../canopy-cloud-account-store');
+      jest.dontMock('../../canopy-cloud/client');
     }
   });
 });

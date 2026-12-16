@@ -6,6 +6,7 @@ export {
 } from './daemon-environment';
 export { type DurableInstallClaim } from './atomic-install';
 export {
+  DAEMON_PIPELINE_LOCAL_METADATA_CODEC,
   DAEMON_PIPELINE_LOCAL_METADATA_MODULE,
   createDaemonPipelineLocalMetadataEnvironment,
   pipelineLocalMetadataPath,

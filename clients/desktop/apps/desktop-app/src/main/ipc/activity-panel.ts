@@ -15,9 +15,12 @@ import {
 } from '../canopy-runtime/daemon-checkout-write-route';
 import { logMainProcessError } from '../lib/main-process-logging';
 import { realpathSync } from 'node:fs';
+import {
+  readActivityOutputTail,
+  resolveActivityOutputPath,
+} from '@canopy/core-runtime/node/worktree/activity-full-output';
 import { open, realpath, stat } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, sep } from 'node:path';
 import type { BrowserWindow } from 'electron';
 import {
   IPC_CHANNELS,
@@ -144,6 +147,7 @@ type DesktopCanopyTranscriptPages = Pick<
 import { REMOTE_DEVICE_PRINCIPAL_PREFIX } from '../canopy-runtime/desktop-ipc-caller';
 import {
   readActivityFileDiffInDaemon,
+  readActivityFullOutputInDaemon,
   readActivityTurnFileDiffInDaemon,
   readActivityWorkflowAgentTranscriptInDaemon,
   readActivityWorkflowRunInDaemon,
@@ -151,8 +155,6 @@ import {
 import { guardBotEntry } from '../bots/bot-entry-guard';
 
 const SAFE_TASK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
-const MAX_FULL_OUTPUT_BYTES = 1024 * 1024;
-const MAX_FULL_OUTPUT_LINES = 5000;
 let unsubscribeLiveBackgroundTasks: (() => void) | null = null;
 const pendingLiveBackgroundTaskKeys = new Set<string>();
 
@@ -195,23 +197,6 @@ function validateTaskId(value: string, label: string): void {
 }
 
 /**
- * The real path, or null for a missing file or a link that leads nowhere.
- * Resolved as the system opens it: the JavaScript resolver collapses `..` in
- * a link's target as text, past a link before it (CAN-9017).
- */
-function tryRealpath(p: string): string | null {
-  try {
-    return realpathSync.native(p);
-  } catch {
-    return null;
-  }
-}
-
-function safeRealpath(p: string): string {
-  return tryRealpath(p) ?? p;
-}
-
-/**
  * The folder the Claude CLI writes background output into when a person sets
  * CLAUDE_CODE_TMPDIR, as on a machine whose /tmp is RAM-backed (CAN-9017):
  * only its own `claude-<uid>` subfolder of the real folder. An unset or
@@ -223,43 +208,25 @@ function claudeTmpdirOutputRoot(): string | null {
   const configured = process.env.CLAUDE_CODE_TMPDIR;
   const uid = process.getuid?.();
   if (!configured || !isAbsolute(configured) || uid === undefined) return null;
-  return join(safeRealpath(configured), `claude-${uid}`);
-}
-
-function isInsideRoot(root: string, real: string): boolean {
-  const rel = relative(root, real);
-  return !rel.startsWith('..') && !isAbsolute(rel);
-}
-
-function assertAllowedOutputPath(filePath: string, local: boolean): string {
-  const resolved = resolve(filePath);
-  const realResolved = safeRealpath(resolved);
-
-  const claudeRoot = local ? claudeTmpdirOutputRoot() : null;
-  const real = claudeRoot ? tryRealpath(resolved) : null;
-  // The poller opens the path as written, where `..` follows a link's target
-  // rather than the checked path, so the Claude root takes none.
-  const plain = !filePath.split(/[\\/]/).includes('..');
-  if (claudeRoot && plain && real && isInsideRoot(claudeRoot, real))
-    return resolved;
-
-  // On macOS /tmp is a symlink to /private/tmp, but os.tmpdir() returns
-  // /var/folders/.../T/ — a completely different directory.  Allow both.
-  const allowedRoots = [
-    safeRealpath(resolve(tmpdir())),
-    safeRealpath('/tmp'),
-    safeRealpath('/private/tmp'),
-  ];
-
-  const isAllowed = allowedRoots.some((root) =>
-    isInsideRoot(root, realResolved),
-  );
-
-  if (!isAllowed) {
-    throw new Error('outputFile must be under a temp directory');
+  let real = configured;
+  try {
+    real = realpathSync.native(configured);
+  } catch {
+    // A missing folder matches nothing below it anyway.
   }
+  return join(real, `claude-${uid}`);
+}
 
-  return resolved;
+async function assertAllowedOutputPath(
+  filePath: string,
+  local: boolean,
+): Promise<string> {
+  return (
+    await resolveActivityOutputPath(
+      filePath,
+      local ? claudeTmpdirOutputRoot() : null,
+    )
+  ).path;
 }
 
 const MAX_LIVE_PROMPT_PREFIX_BYTES = 16 * 1024;
@@ -494,45 +461,6 @@ async function buildLiveWorkflowRun(
     agentDetails,
     journalModifiedAt,
   );
-}
-
-async function readOutputTail(filePath: string): Promise<{
-  lines: string[];
-  truncated: boolean;
-}> {
-  const fileStat = await stat(filePath);
-  const start = Math.max(0, fileStat.size - MAX_FULL_OUTPUT_BYTES);
-  const length = fileStat.size - start;
-  if (length <= 0) {
-    return { lines: [], truncated: false };
-  }
-
-  const file = await open(filePath, 'r');
-  try {
-    const buffer = Buffer.alloc(length);
-    const result = await file.read(buffer, 0, length, start);
-    const content = buffer
-      .subarray(0, result.bytesRead)
-      .toString('utf8')
-      .replace(/\r\n/g, '\n');
-    const lines = content.split('\n');
-    if (lines.length > 0 && lines[lines.length - 1] === '') {
-      lines.pop();
-    }
-    const cappedLines =
-      lines.length > MAX_FULL_OUTPUT_LINES
-        ? lines.slice(-MAX_FULL_OUTPUT_LINES)
-        : lines;
-    return {
-      lines: cappedLines,
-      truncated:
-        start > 0 ||
-        cappedLines.length < lines.length ||
-        result.bytesRead < length,
-    };
-  } finally {
-    await file.close();
-  }
 }
 
 function validateFilePath(filePath: string): void {
@@ -1292,7 +1220,7 @@ export function registerActivityPanelHandlers(
 
   registerIpcHandler<[ActivityStartOutputPollingRequest], void>(
     IPC_CHANNELS.activityStartOutputPolling,
-    (event, request) => {
+    async (event, request) => {
       // Refused inputs (including a subagent transcript symlinked out of the
       // temp directory) are expected rejections, not unexpected errors.
       try {
@@ -1301,7 +1229,7 @@ export function registerActivityPanelHandlers(
         validateId(request.worktreeId, 'worktreeId');
         validateId(request.chatId, 'chatId');
         validateTaskId(request.taskId, 'taskId');
-        assertAllowedOutputPath(request.outputFile, isLocalCaller(event));
+        await assertAllowedOutputPath(request.outputFile, isLocalCaller(event));
       } catch (error) {
         throw classifyError(error, 'input.not_accepted');
       }
@@ -1348,21 +1276,31 @@ export function registerActivityPanelHandlers(
       return { lines: [], truncated: false };
     }
 
-    let validatedPath: string;
+    let validated: Awaited<ReturnType<typeof resolveActivityOutputPath>>;
     try {
-      validatedPath = assertAllowedOutputPath(
+      validated = await resolveActivityOutputPath(
         request.outputFile,
-        isLocalCaller(event),
+        isLocalCaller(event) ? claudeTmpdirOutputRoot() : null,
       );
     } catch (error) {
       throw classifyError(error, 'input.not_accepted');
     }
 
-    try {
-      return await readOutputTail(validatedPath);
-    } catch {
-      return { lines: [], truncated: false };
-    }
+    const readInProcess = async (): Promise<ActivityReadFullOutputResponse> => {
+      try {
+        return await readActivityOutputTail(validated.path);
+      } catch {
+        return { lines: [], truncated: false };
+      }
+    };
+    // The daemon reads only its own temp folders and takes no caller flag;
+    // a CLAUDE_CODE_TMPDIR path, which only this computer's window may
+    // name, stays in process (CAN-8398).
+    if (validated.root === 'claude') return readInProcess();
+    return readActivityFullOutputInDaemon(
+      { outputFile: validated.path },
+      readInProcess,
+    );
   });
 
   // A task's output by its ids alone, from its provider's record (CAN-8752).

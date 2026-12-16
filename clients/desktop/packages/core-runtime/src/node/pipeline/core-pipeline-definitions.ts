@@ -30,6 +30,7 @@ import {
   type PipelineDefinitionValidateResult,
 } from '@canopy/protocol/canopy-core';
 import { parseShareRemoteMetadata } from '@canopy/protocol/sharing';
+import type { PipelineLocalMetadataService } from './daemon-local-metadata-service';
 import {
   CanopyOperationError,
   canopyPermissionDeniedError,
@@ -98,6 +99,10 @@ export interface CorePipelineDefinitionHandlers {
       'core.pipeline.definition.receipt.get',
       CanopyHandlerContext
     >;
+    'core.pipeline.definition.metadata.read': CanopyQueryHandler<
+      'core.pipeline.definition.metadata.read',
+      CanopyHandlerContext
+    >;
   };
   instructions: {
     'core.pipeline.definition.upsert': CanopyInstructionHandler<
@@ -126,6 +131,10 @@ export interface CorePipelineDefinitionHandlers {
     >;
     'core.pipeline.definition.receipt.recordRecovered': CanopyInstructionHandler<
       'core.pipeline.definition.receipt.recordRecovered',
+      CanopyHandlerContext
+    >;
+    'core.pipeline.definition.metadata.update': CanopyInstructionHandler<
+      'core.pipeline.definition.metadata.update',
       CanopyHandlerContext
     >;
     'core.pipeline.definition.remote.set': CanopyInstructionHandler<
@@ -201,6 +210,24 @@ export interface CorePipelineDefinitionHost {
   readonly beforeAdmitWrite?: (
     operation: PipelineDefinitionWriteOperation,
   ) => Promise<void>;
+  /**
+   * The user definitions' local metadata (CAN-9910 O3a), owner only; absent
+   * where this host doesn't keep it, which answers sourceUnavailable.
+   */
+  readonly localMetadata?: () => Promise<PipelineLocalMetadataService>;
+}
+
+async function localMetadataOf(
+  host: CorePipelineDefinitionHost,
+  caller: CanopyHandlerContext['caller'],
+): Promise<PipelineLocalMetadataService> {
+  assertReceiptOwner(caller);
+  if (!host.localMetadata)
+    throw pipelineDefinitionError(
+      'core.pipeline.sourceUnavailable',
+      'This host does not keep workflow metadata.',
+    );
+  return host.localMetadata();
 }
 
 function assertServingAuthority(
@@ -2046,6 +2073,8 @@ export function createCorePipelineDefinitionHandlers(
           params.key,
         )) as PipelineDefinitionReceiptGetResult;
       },
+      'core.pipeline.definition.metadata.read': async (params, { caller }) =>
+        (await localMetadataOf(host, caller)).read(params.definitionIds),
     },
     instructions: {
       'core.pipeline.definition.upsert': (
@@ -2161,6 +2190,10 @@ export function createCorePipelineDefinitionHandlers(
         });
         return {};
       },
+      // Owner only (CAN-9910 O3a). Its patches set values, so a resend
+      // under the same key writes nothing new.
+      'core.pipeline.definition.metadata.update': async (params, { caller }) =>
+        (await localMetadataOf(host, caller)).update(params),
       'core.pipeline.definition.setEnabled': (
         params,
         context,

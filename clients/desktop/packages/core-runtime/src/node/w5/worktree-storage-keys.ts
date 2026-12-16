@@ -247,6 +247,38 @@ export function worktreeRowsForWorkspace(
   }
 }
 
+/**
+ * Every row of the workspace's list, read now and past the cache, for a check
+ * that must not miss one: none when no list file exists; undefined when there
+ * is no list to consult, it can't be read, or a row of it doesn't decode.
+ */
+export function readEveryWorktreeRow(
+  workspaceId: string,
+): readonly WorktreeRow[] | undefined {
+  const source = currentRowSource;
+  if (!source || !isW5CaptureWorkspaceId(workspaceId)) return undefined;
+  try {
+    const path = source.worktreeListPath(workspaceId);
+    if (!path) return undefined;
+    const stat = (source.statSync ?? statSyncFromDisk)(path, {
+      throwIfNoEntry: false,
+    });
+    if (!stat) return [];
+    const list = readWorktreeList(
+      {
+        state: 'present',
+        raw: (source.readFileSync ?? readFileSyncFromDisk)(path, 'utf8'),
+      },
+      workspaceId,
+    );
+    return list.authority === 'ok' && list.complete
+      ? list.worktrees
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Captured worktree ID for an owned-storage key, when cleanup is in scope. */
 export function capturedWorktreeIdForStorageKey(
   workspaceId: string,

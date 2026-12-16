@@ -30,9 +30,14 @@ import {
   BotResumeAfterUsageLimitsSetting,
   BotTriggersPanel,
   BotWorkAtOnceSetting,
+  linearConnectionPort,
+  SIGNED_OUT_LINEAR_CONNECTION,
+  useLinearTriggerConnection,
   type BotDeleteStopSharing,
   type BotWorkAtOnceValue,
+  type LinearTriggerConnection,
 } from '@canopy/ui-app/bots';
+import type { AccountOrganizationSettingsClient } from '@canopy/app-core/settings';
 import type { ChatTabPluginSelections } from '@canopy/desktop-shared/types';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
@@ -56,6 +61,13 @@ import {
   useDesktopBotTriggers,
   useDesktopBotTriggersEnabled,
 } from '@/lib/bots/desktop-bot-triggers';
+import { useDesktopBotWebhook } from '@/lib/bots/desktop-bot-webhook';
+import { useCanopyCloudAccountId } from '@/hooks/useCanopyCloudConnected';
+import { useRemoteControlSubscription } from '@/hooks/useRemoteControlSubscription';
+import {
+  getRemoteControlApi,
+  useRemoteControlStore,
+} from '@/stores/remoteControlStore';
 
 export interface DesktopBotSettingsModalProps {
   readonly botId: string;
@@ -264,7 +276,28 @@ function BotTriggersTab({
   readonly repositories: readonly string[];
 }): JSX.Element {
   const state = useDesktopBotTriggers(botId);
-  return (
+  const webhook = useDesktopBotWebhook(
+    botId,
+    state.triggers?.webhook?.webhookId ?? null,
+    state.change,
+  );
+  const canopy = useOptionalCanopyClient();
+  const accountId = useCanopyCloudAccountId();
+  const client =
+    canopy?.capabilities.accountOrganizationSettings === true
+      ? (canopy.settings ?? null)
+      : null;
+  // This computer's relay device id, which names it among the person's
+  // computers: undefined until main's remote access state has loaded (the
+  // tab waits), null when it has none (Remote Control never used here).
+  useRemoteControlSubscription();
+  const deviceId = useRemoteControlStore(
+    (store) => store.state.thisDevice?.deviceId ?? null,
+  );
+  const hydrated = useRemoteControlStore((store) => store.hydrated);
+  const thisDeviceId =
+    hydrated || getRemoteControlApi() === null ? deviceId : undefined;
+  const panel = (linear: LinearTriggerConnection): JSX.Element => (
     <BotTriggersPanel
       botId={botId}
       botName={botName}
@@ -276,9 +309,45 @@ function BotTriggersTab({
       hasPinnedProjects={hasPinnedProjects}
       repositories={repositories}
       linearAppUser={BRAND.shortName}
+      linear={linear}
+      webhook={webhook}
       testIdPrefix="bot-settings"
     />
   );
+  if (client === null || accountId === null || accountId === '')
+    return panel(SIGNED_OUT_LINEAR_CONNECTION);
+  // Keyed by the account, so nothing read for one account shows for another.
+  return (
+    <DesktopLinearConnection
+      key={accountId}
+      client={client}
+      thisDeviceId={thisDeviceId}
+      render={panel}
+    />
+  );
+}
+
+/** Linear sign-in opens in the person's browser. */
+function openLinearInBrowser(url: string): void {
+  void window.api.browser.openExternal({ url });
+}
+
+function DesktopLinearConnection({
+  client,
+  thisDeviceId,
+  render,
+}: {
+  readonly client: AccountOrganizationSettingsClient;
+  readonly thisDeviceId: string | null | undefined;
+  readonly render: (linear: LinearTriggerConnection) => JSX.Element;
+}): JSX.Element {
+  const port = useMemo(() => linearConnectionPort(client), [client]);
+  const linear = useLinearTriggerConnection({
+    client: port,
+    thisDeviceId,
+    openExternal: openLinearInBrowser,
+  });
+  return render(linear);
 }
 
 /**

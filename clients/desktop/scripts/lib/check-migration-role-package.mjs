@@ -25,6 +25,7 @@ import {
   teamRequirement,
 } from '../../packages/core-platform/src/peer-identity/static-requirements.ts';
 import { MIGRATION_SIGNING_PATTERNS } from '../../packages/core-runtime/src/node/vault/migration-evidence.ts';
+import { MIGRATION_RELEASE_FLAVORS } from '../../packages/core-runtime/src/node/vault/migration-ports.ts';
 import {
   brandBuildIdentity,
   buildIdentityDefines,
@@ -197,6 +198,18 @@ export const FORBIDDEN_DAEMON_ENTITLEMENTS = Object.freeze([
   'com.apple.security.cs.allow-dyld-environment-variables',
 ]);
 
+// CAN-9055 B3: hardened V8 needs both (entitlements.daemon.mac.plist).
+export const MIGRATION_DAEMON_ENTITLEMENTS = Object.freeze([
+  'com.apple.security.cs.allow-jit',
+  'com.apple.security.cs.allow-unsigned-executable-memory',
+]);
+
+// CAN-9055 B3 (va-3): a debugger attach injects as surely as a dyld variable.
+const FORBIDDEN_TEAM_APP_ENTITLEMENTS = Object.freeze([
+  ...FORBIDDEN_DAEMON_ENTITLEMENTS,
+  'com.apple.security.get-task-allow',
+]);
+
 function plistJson(input, path) {
   return JSON.parse(
     execFileSync('plutil', ['-convert', 'json', '-o', '-', path], {
@@ -336,10 +349,23 @@ function inspectDaemon(
         `daemon build ${identity.buildId} differs from bundle build ${bundle.buildId}`,
       );
     const claimed = identity.teamId ?? '';
+    if (isMigrationIdentity(identity)) {
+      // CAN-9055 Q9a: without a release order its daemon declines the copy.
+      if (!identity.buildNumber) disabled.push('daemon:no-build-number');
+      for (const key of MIGRATION_DAEMON_ENTITLEMENTS)
+        if (entitlements[key] !== true)
+          violations.push(`migration daemon needs ${key}`);
+    }
     if (typeof claimed !== 'string')
       violations.push('daemon identity teamId is not a string');
     // CAN-9921: a team on either side needs the seal; neither is unsigned packaging.
-    else if (claimed !== '' || signingTeamId !== '') {
+    // CAN-9055 B3: a migration-flavor app's own codesign team is a side too.
+    else if (
+      claimed !== '' ||
+      signingTeamId !== '' ||
+      (MIGRATION_RELEASE_FLAVORS.includes(bundle.flavor?.flavor) &&
+        appTeamId() !== null)
+    ) {
       // CAN-9055: a daemon compiled for one signing team must ship in its app.
       if (appTeamId() !== claimed)
         violations.push(
@@ -429,6 +455,7 @@ export function inspectMigrationRolePackage({
   signingTeamId = compiledSigningTeamId(),
 }) {
   const info = readInfoPlist(join(appPath, 'Contents', 'Info.plist'));
+  const appTeamId = readTeamId(appPath);
   const identifier = String(info.CFBundleIdentifier ?? '');
   const flavors = bundleFlavors(identifier, brands);
   const bundle = {
@@ -445,14 +472,14 @@ export function inspectMigrationRolePackage({
     if (fuses.states[name] !== required) disabled.push(`fuse:${name}`);
 
   // CAN-9055 B0: a team-signed app never carries LV-off or dyld; ad-hoc may.
-  if (readTeamId(appPath) !== null) {
+  if (appTeamId !== null) {
     let main = {};
     try {
       main = readEntitlements(appPath);
     } catch (error) {
       violations.push(`app entitlements are unreadable: ${error.message}`);
     }
-    for (const key of FORBIDDEN_DAEMON_ENTITLEMENTS)
+    for (const key of FORBIDDEN_TEAM_APP_ENTITLEMENTS)
       if (Object.hasOwn(main, key))
         violations.push(`team-signed app carries ${key}`);
   }
@@ -482,6 +509,7 @@ export function inspectMigrationRolePackage({
   return {
     appPath,
     bundle,
+    appTeamId,
     fuses,
     daemon,
     migrationRole:
@@ -540,6 +568,41 @@ export function assertMigrationRolePackage(report) {
     );
 }
 
+/** A build that migrates: a migrating release flavor and a signing team. */
+function isMigrationIdentity(identity) {
+  return (
+    MIGRATION_RELEASE_FLAVORS.includes(identity?.flavor) &&
+    typeof identity.teamId === 'string' &&
+    identity.teamId !== ''
+  );
+}
+
+/**
+ * afterSign's gate (CAN-9055 B3). A migration build ships only when its
+ * finished app proves the device key's prerequisites, so the daemon lists
+ * none: va-3-injection-closure (Node fuses, no LV-off, dyld or get-task-allow
+ * on the team-signed app) and can-4507-entitlements (the daemon's
+ * entitlements, its build identity matching the bundle, and the app's seal).
+ */
+export function assertSignedMigrationPackage(report) {
+  assertMigrationRolePackage(report);
+  // The bundle's flavor and signing team decide, so a missing daemon still fails.
+  if (
+    !isMigrationIdentity({
+      flavor: report.bundle.flavor?.flavor,
+      teamId: report.appTeamId,
+    })
+  )
+    return;
+  // A release daemon with no build number declines the copy: nothing to prove.
+  const identity = report.daemon?.identity;
+  if (isMigrationIdentity(identity) && identity.buildNumber === '') return;
+  if (!isMigrationRolePackageEligible(report))
+    throw new Error(
+      `Migration build is not migration-eligible:\n${report.disabledReasons.map((reason) => `- ${reason}`).join('\n')}`,
+    );
+}
+
 if (
   process.argv[1] &&
   import.meta.url === pathToFileURL(resolve(process.argv[1])).href
@@ -549,7 +612,7 @@ if (
     if (!appPath.endsWith('.app')) throw new Error('Usage: <App.app>');
     const report = inspectFinishedApp(appPath);
     console.log(formatMigrationRoleReport(report));
-    assertMigrationRolePackage(report);
+    assertSignedMigrationPackage(report);
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;

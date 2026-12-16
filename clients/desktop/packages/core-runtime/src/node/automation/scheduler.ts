@@ -5,6 +5,7 @@ import {
 } from '@canopy/protocol/canopy-core';
 import type { AutomationStore } from './store';
 import { skipWhileHostUnavailable } from './host-unavailable-skip';
+import { notLiveEnd, staleRunCandidates } from './settlement';
 
 /** The longest the scheduler waits between two reads of the store. */
 export const AUTOMATION_SCHEDULER_TICK_MS = 30_000;
@@ -18,6 +19,8 @@ const RECENT_TERMINAL_RUNS = 100;
 export interface AutomationExecuteAnswer {
   readonly status: 'done' | 'busy' | 'not_ready';
   readonly unconfirmed: readonly { activityId: string; runId: string }[];
+  /** Every run main holds in flight; absent from a desktop too old to say. */
+  readonly live?: readonly string[];
 }
 
 /** Electron main, over the daemon's owner channel. */
@@ -249,7 +252,14 @@ export class AutomationScheduler {
         if (next !== undefined && next > now)
           delay = Math.min(delay, next - now);
       }
-      if (due.length === 0) return;
+      // CAN-9910 A2-core: a run still `running` that main no longer holds
+      // (its end could not be saved) is ended here, never left to hold its
+      // routine and skip later occurrences as already running.
+      const stale =
+        presence === 'attached'
+          ? staleRunCandidates(state.recentRuns, now)
+          : [];
+      if (due.length === 0 && stale.length === 0) return;
       if (presence === 'attached') {
         const answer = await this.host.execute(
           { activityIds: due.slice(0, 1_000), revision },
@@ -257,6 +267,18 @@ export class AutomationScheduler {
         );
         if (answer.unconfirmed.length > 0)
           await failUnconfirmedStarts(this.store, answer.unconfirmed, signal);
+        if (answer.live) {
+          const live = new Set(answer.live);
+          for (const run of stale) {
+            if (live.has(run.id)) continue;
+            await this.store.settle(
+              { run: notLiveEnd(run, this.now()) },
+              signal,
+            );
+            // Main held the routine's due occurrence: run it now.
+            this.again = true;
+          }
+        }
       } else if (
         presence === 'detached' &&
         now - (this.detachedSince ?? now) >= this.graceMs

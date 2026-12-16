@@ -48,8 +48,9 @@ export type WorkspaceStartPageChange =
  * replaces one persisted field; an absent field is unchanged.
  */
 export interface WorkspaceMetadataPatch<Section extends string = string> {
+  /** At most 256 characters, trimmed, for a code project. */
   name?: string;
-  /** One of the project palette colors. */
+  /** One of the project palette colors for a code project. */
   color?: string;
   /** Pin within the top-level Projects section; persisted only when true. */
   pinned?: boolean;
@@ -101,6 +102,11 @@ export interface WorkspaceMetadataUpdateRequest<
   source: WorkspaceMetadataSource;
   /** Revision of this workspace (index entry plus manifest). */
   expectedRevision?: number;
+  /**
+   * A Cowork save's precondition (CAN-10226): the index row and the manifest
+   * must both be Cowork, or the update is `not-found` before any write.
+   */
+  requireKind?: 'cowork';
 }
 
 export interface WorkspaceMetadataUpdateOutcome {
@@ -271,6 +277,32 @@ function manifestChange(
   return change;
 }
 
+/** A code project's name bound (#13245); a Cowork name is unbounded. */
+const CODE_PROJECT_NAME_MAX_LENGTH = 256;
+
+/**
+ * A code project's name and color rules. A Cowork project keeps any name and
+ * color string its settings save always stored, `""` included (CAN-10226).
+ */
+function admitCodeProjectPresentation(
+  patch: CanonicalWorkspaceMetadataPatch,
+): void {
+  if (
+    patch.color !== undefined &&
+    !PROJECT_COLORS.some((c) => c === patch.color)
+  ) {
+    throw invalid('Invalid project color.');
+  }
+  if (
+    patch.name !== undefined &&
+    patch.name.length > CODE_PROJECT_NAME_MAX_LENGTH
+  ) {
+    throw invalid(
+      `Project names can be at most ${CODE_PROJECT_NAME_MAX_LENGTH} characters.`,
+    );
+  }
+}
+
 /**
  * `core.workspace.update` and `core.workspace.reorder` (CAN-3807) over the
  * host's index repository and manifest editor.
@@ -319,7 +351,7 @@ export function createWorkspaceMetadataCommands<Section extends string>(
       throw invalid('Project name cannot be empty.');
     }
     const { color, pinned, collapsed, itemSortMode, alwaysShow } = patch;
-    if (color !== undefined && !PROJECT_COLORS.some((c) => c === color)) {
+    if (color !== undefined && typeof color !== 'string') {
       throw invalid('Invalid project color.');
     }
     if (pinned !== undefined && typeof pinned !== 'boolean') {
@@ -379,6 +411,7 @@ export function createWorkspaceMetadataCommands<Section extends string>(
       source: WorkspaceMetadataSource;
       patch: Patch;
       expectedRevision: number | undefined;
+      requireKind: 'cowork' | undefined;
     },
     options: W5CommitOptions,
     /** Records the outcome in the decision; called inside the commit scope. */
@@ -386,7 +419,8 @@ export function createWorkspaceMetadataCommands<Section extends string>(
       outcome: WorkspaceMetadataUpdateOutcome,
     ) => WorkspaceMetadataUpdateOutcome,
   ): Promise<WorkspaceMetadataUpdateOutcome> {
-    const { workspaceId, source, patch, expectedRevision } = request;
+    const { workspaceId, source, patch, expectedRevision, requireKind } =
+      request;
     const resource = { kind: 'workspace', workspaceId } as const;
     const decided = async (
       outcome: WorkspaceMetadataUpdateOutcome,
@@ -435,21 +469,30 @@ export function createWorkspaceMetadataCommands<Section extends string>(
         (candidate) => candidate.id === workspaceId,
       );
       if (!entry) throw notFound(workspaceId);
+      if (requireKind === 'cowork' && entry.type !== 'cowork')
+        throw notFound(workspaceId);
       if (patch.startPage !== undefined && entry.type === 'cowork') {
         throw new WorkspaceMetadataRefusedError(
           'unsupported-for-cowork',
           'Cowork start pages are managed through cowork settings',
         );
       }
+      if (entry.type !== 'cowork') admitCodeProjectPresentation(patch);
 
-      if (writesManifest) {
+      // A required kind reads the manifest's type even when no manifest field
+      // changes; such an edit writes nothing.
+      if (writesManifest || requireKind !== undefined) {
         // A missing manifest would be read as the default configuration, of
         // another workspace type; never create one from a metadata edit.
         if ((await host.manifest.readAuthority(workspaceId)) === 'absent')
           throw configurationUnavailable();
-        const edit = await host.manifest.edit(workspaceId, (_view, read) => {
+        const edit = await host.manifest.edit(workspaceId, (view, read) => {
           if (read.authority === 'absent') throw configurationUnavailable();
-          return { result: undefined, change: manifestChange(patch) };
+          if (requireKind !== undefined && view.type !== requireKind)
+            throw notFound(workspaceId);
+          return writesManifest
+            ? { result: undefined, change: manifestChange(patch) }
+            : { result: undefined };
         });
         if (edit.status === 'unreadable')
           throw configurationUnavailable(edit.message);
@@ -496,19 +539,31 @@ export function createWorkspaceMetadataCommands<Section extends string>(
     const { workspaceId, source, expectedRevision, idempotencyKey } = request;
     host.validateId(workspaceId, 'workspaceId');
     const patch = validatePatch(request.patch);
+    const requireKind = request.requireKind;
     return run(
       {
         operation: 'core.workspace.update',
         // Fixed: `request.source` is fingerprinted and drives telemetry only.
         source: 'workspace-metadata',
         idempotencyKey,
-        parameters: () => ({ workspaceId, source, patch }),
+        parameters: () => ({
+          workspaceId,
+          source,
+          patch,
+          ...(requireKind !== undefined && { requireKind }),
+        }),
       },
       () => Promise.resolve(patch),
       (outcome) => host.updateOutcome.parse(outcome),
       async (admitted, options, save) => {
         const outcome = await writeWorkspaceMetadata(
-          { workspaceId, source, patch: admitted, expectedRevision },
+          {
+            workspaceId,
+            source,
+            patch: admitted,
+            expectedRevision,
+            requireKind,
+          },
           options,
           save,
         );

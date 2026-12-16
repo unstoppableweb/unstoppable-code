@@ -143,6 +143,11 @@ if (!fresh || process.argv[2] === '--test') {
       );
       const phases = [
         ...(arch === 'arm64' ? ['73', '74', '75', '76'] : []),
+        // CAN-10259: a blocked File query refuses when the test build's 6 s budget runs out;
+        // one answering after 3 s (past the old flat 2 s bound) completes.
+        '77',
+        '78',
+        '79',
         '71',
         '72',
         '67',
@@ -234,6 +239,10 @@ if (!fresh || process.argv[2] === '--test') {
           .replace(fixtureFacts, '')
           .replace(
             /^fixture-file-type phase=7[12] errors=1 handle-queries=1 tracked-duplicates=1\r?\n/gm,
+            '',
+          )
+          .replace(
+            /^fixture-blocked-query phase=7[789] blocked=[01] stage=[a-z-]+\r?\n/gm,
             '',
           )
           .replace(/^fixture-(?:mapping|image)-queries [1-7]\r?\n/gm, '')
@@ -409,6 +418,11 @@ if (!fresh || process.argv[2] === '--test') {
             throw new Error(
               `ARM64 ProcessMachineTypeInfo refusal phase ${phase} cannot run because the observer's TokenOwner and TokenUser SIDs differ; rerun with an observer where TokenOwner == TokenUser.`,
             );
+          // CAN-10259: the only proof of the bounded File queries; never skip it.
+          if (['77', '78', '79'].includes(phase))
+            throw new Error(
+              `Bounded File query phase ${phase} cannot run because the observer's TokenOwner and TokenUser SIDs differ; rerun with an observer where TokenOwner == TokenUser.`,
+            );
           if (
             stdout !== '' ||
             !stderr.includes(
@@ -445,6 +459,35 @@ if (!fresh || process.argv[2] === '--test') {
           arm64RefusalReceipts.add(phase);
           process.stdout.write(
             `cold-arm64-machine-refusal phase=${phase} pid=${receipt[1]} stage=ProcessMachineTypeInfo win32=${expectedWin32}\n`,
+          );
+        }
+        if (['77', '78', '79'].includes(phase)) {
+          const blocked = phase !== '79';
+          const stage = phase === '77' ? 'file-type' : 'final-path';
+          const fact = `fixture-blocked-query phase=${phase} blocked=${blocked ? 1 : 0} stage=${blocked ? stage : 'none'}`;
+          const typed = [
+            ...stderr.matchAll(
+              /^canopy-cold-handle-blocked-v1 ([1-9]\d*) (\d{20}) ([a-z-]+) (\d+) ([0-9a-f]+)\r?\n/gm,
+            ),
+          ];
+          if (
+            !rawStderr.includes(`${fact}\r\n`) ||
+            receipt[2] !== (blocked ? 'refused' : 'observed') ||
+            typed.length !== (blocked ? 1 : 0) ||
+            (blocked &&
+              (typed[0][1] !== receipt[1] ||
+                typed[0][3] !== stage ||
+                !(Number(typed[0][4]) > 0 && Number(typed[0][4]) < 14000) ||
+                !stdout.includes(`p ${receipt[1]} `) ||
+                !stdout.includes(` ${typed[0][2]}\r\n`) ||
+                !stderr.includes(`(pid ${receipt[1]}) and retry`) ||
+                /complete /m.test(stdout)))
+          )
+            throw new Error(
+              `Native bounded File query evidence mismatch (phase ${phase}): ${rawStderr}`,
+            );
+          process.stdout.write(
+            `cold-handle-bound ${fact}${blocked ? ` ${typed[0][0].trim()}` : ''}\n`,
           );
         }
         if (['71', '72'].includes(phase)) {
@@ -606,6 +649,8 @@ if (!fresh || process.argv[2] === '--test') {
             '29',
             '30',
             '31',
+            // CAN-10259: answers after 3 s, inside the test budget, and completes.
+            '79',
           ].includes(phase)
         ) {
           if (

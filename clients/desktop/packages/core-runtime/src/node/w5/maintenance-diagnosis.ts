@@ -245,6 +245,8 @@ export async function diagnoseW5State(
       'commit-log.sqlite-shm',
       'backups',
       'restore-evidence',
+      // CAN-9912 D3-3a: the journal writer's backups and temporary files.
+      'destructive-lifecycles-backup',
     ]);
     const logArtifacts = await readdir(join(dataRoot, 'w5'), {
       withFileTypes: true,

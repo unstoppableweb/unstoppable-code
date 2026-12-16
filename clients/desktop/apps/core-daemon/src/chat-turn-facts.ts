@@ -225,6 +225,11 @@ export function createDaemonChatTurnFacts(
  * as a fact: owner, route and credential come from the chat's own tab, the
  * daemon's preferences and auth state; secrets from main's files. What
  * can't be read fails closed in the gate.
+ *
+ * `turnRunId`, `scope` and `cwdRootId` are echoed from the run and its
+ * resolved launch, so the gate's match on them is a binding check (these
+ * facts were read for this run), not an independent proof of scope. The
+ * substantive facts are keyed reads of that same chat.
  */
 export function createDaemonHostedClaudeFacts(
   options: DaemonChatTurnFactsOptions & {
@@ -258,6 +263,9 @@ export function createDaemonHostedClaudeFacts(
         : 'organization';
     const claude = tab?.provider === 'claude';
     return {
+      // Echoed from the run and its launch, not read: the gate's scope check
+      // only binds these facts to the run they were read for. The reads
+      // below are what prove anything, from the chat this scope names.
       turnRunId: params.turnRunId,
       scope: params.scope,
       cwdRootId: launch.cwdRootId,

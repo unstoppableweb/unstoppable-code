@@ -1,9 +1,13 @@
-import { requestsCodexPersistentEffort } from '@canopy/protocol/remote-control';
+import {
+  requestsCodexPersistentEffort,
+  type PhoneOrchestratorIdentity,
+} from '@canopy/protocol/remote-control';
 import {
   LEGACY_PERSISTENT_EFFORT_REFUSAL,
   legacyPersistentEffortProjection,
 } from './persistent-effort-compatibility';
 import { WORKFLOW_WEBHOOK_COMPUTER_CHANNELS } from '@canopy/protocol/workflow-webhooks';
+import { BOT_TRIGGERS_DELIVER_CHANNEL } from '@canopy/protocol/bots/bot-trigger-delivery';
 import { assertLegacyWorktreeBaseRequest } from '../worktree-base-capability';
 import {
   pairedPullRequestRefreshThrottled,
@@ -46,8 +50,12 @@ import {
 } from './controller-bot-memory';
 import {
   orchestratorHelloGlyph,
+  phoneOrchestratorIdentity,
   projectControllerBotIdentity,
   type ControllerBotIdentityRead,
+  type ControllerBotImageUrlRead,
+  type ControllerBotIdentityExtras,
+  type ControllerBotRegistryRefresh,
 } from './controller-bot-identity';
 import {
   projectPhoneChatPush,
@@ -263,6 +271,13 @@ export interface HostSessionOptions {
     channel: string,
     request: unknown,
   ) => Promise<unknown>;
+  /**
+   * Takes the cloud's Bot trigger events (CAN-10221), served on this
+   * computer to a session whose verified delegation names the
+   * `bot-triggers` client. Without it, or for any other session,
+   * `bot-triggers:deliver` is refused.
+   */
+  hostedBotTriggers?: (request: unknown) => Promise<unknown>;
   /** This computer's version; a controller on another protocol is refused. */
   version: RemoteVersion;
   hello: () => Pick<HelloResult, 'name' | 'platform'>;
@@ -279,9 +294,27 @@ export interface HostSessionOptions {
    */
   chatBotIdentity?: ControllerBotIdentityRead;
   /**
+   * Where the cloud stores a Bot's image avatar, for the identity a phone
+   * reads (CAN-10020); never waits on the upload. Absent, phones get no
+   * picture and keep their own marks.
+   */
+  botImageUrl?: ControllerBotImageUrlRead;
+  /**
+   * Reloads the Bots registry when it changed on disk, before a phone's
+   * identity read, so an edit the core daemon committed (a new avatar, a
+   * Reset, a rename) reaches the phone without a reconnect. Absent in tests.
+   */
+  refreshBotRegistry?: ControllerBotRegistryRefresh;
+  /**
+   * Calls the listener when what `botImageUrl` answers may have changed (an
+   * upload finished, the sign-in changed), so a phone's session cues it to
+   * read again (`bots:changed`). Returns the unsubscribe.
+   */
+  botImageChanges?: (listener: () => void) => () => void;
+  /**
    * The Orchestrator's Primary chat ID a person's send may address, null
-   * while the Bots experiment is off: the whole of a phone's `bots:list`
-   * reply. Absent in tests, where it reads null.
+   * while the Bots experiment is off, for a phone's `bots:list` reply.
+   * Absent in tests, where it reads null.
    */
   orchestratorPrimaryChatId?: () => Promise<string | null>;
   onClose: (reason: SessionCloseReason) => void;
@@ -588,7 +621,29 @@ export class RemoteHostSession {
     else {
       this.options.core?.attach?.(this.controllerDeviceId);
       this.attachedCore = true;
+      // Before the hello, so a picture stored while it is answered still
+      // reaches the phone (CAN-10020).
+      if (options.kind === 'mobile' && options.botImageChanges)
+        this.unsubscribers.push(
+          options.botImageChanges(() => this.cueBotIdentities()),
+        );
     }
+  }
+
+  /**
+   * Tells a phone to read its Bots' names and avatars again (`bots:changed`,
+   * CAN-10020): the Orchestrator's from `bots:list` and its open Bot chat's
+   * from `chat:get-state`. Only once its hello agreed a session; before that,
+   * the phone's own read after its hello covers it.
+   */
+  cueBotIdentities(): void {
+    if (
+      this.closed ||
+      !this.compatible ||
+      !this.allows(IPC_CHANNELS.botsChanged)
+    )
+      return;
+    this.forwardPush(IPC_CHANNELS.botsChanged, []);
   }
 
   get controllerDeviceId(): string {
@@ -1228,6 +1283,17 @@ export class RemoteHostSession {
           if (!serve) throw new RemoteChannelUnavailableError(channel);
           return serve(channel, args[0]);
         }
+        if (this.servesBotTriggers(channel)) {
+          // Served here, never through the bridge, and only to a
+          // `bot-triggers` session.
+          const serve =
+            this.options.kind === 'hosted' &&
+            this.options.hostedProfile?.firstPartyClient === 'bot-triggers'
+              ? this.options.hostedBotTriggers
+              : undefined;
+          if (!serve) throw new RemoteChannelUnavailableError(channel);
+          return serve(args[0]);
+        }
         const orchestratorRead = await this.orchestratorReadArgs(channel, args);
         if (orchestratorRead === null)
           throw new RemoteChannelUnavailableError(channel);
@@ -1291,12 +1357,13 @@ export class RemoteHostSession {
           channel,
           this.options.kind,
           args,
-          projectControllerBotIdentity(
+          await projectControllerBotIdentity(
             channel,
             this.options.kind,
             args,
             remoteLiveTaskResult(channel, urlResult),
             this.options.chatBotIdentity,
+            this.botIdentityExtras(),
           ),
         );
         const projected =
@@ -1916,16 +1983,39 @@ export class RemoteHostSession {
 
   /**
    * A phone's `bots:list`: only the Orchestrator and its Primary chat ID,
-   * which Home opens. It never reaches the registry handler, so a phone
-   * reads no custom Bot and starts no Primary repair. A failed read throws,
-   * so the phone reports it instead of opening a new chat.
+   * which Home opens, and how the phone names and draws it
+   * (`PhoneOrchestratorIdentity`, CAN-10020). It never reaches the registry
+   * handler, so a phone reads no custom Bot and starts no Primary repair. A
+   * failed Primary read throws, so the phone reports it instead of opening
+   * a new chat; a failed identity read sends an empty identity.
    */
   private async phoneBotList(): Promise<{
     bots: Pick<BotRecord, 'botId' | 'primaryChatId'>[];
+    orchestrator: PhoneOrchestratorIdentity;
   }> {
-    const primaryChatId =
-      (await this.options.orchestratorPrimaryChatId?.()) ?? null;
-    return { bots: [{ botId: APP_ADVISOR_BOT_ID, primaryChatId }] };
+    const [primaryChatId, orchestrator] = await Promise.all([
+      this.options.orchestratorPrimaryChatId?.() ?? Promise.resolve(null),
+      phoneOrchestratorIdentity(
+        () => this.readOrchestratorName(),
+        this.options.chatBotIdentity,
+        this.botIdentityExtras(),
+      ),
+    ]);
+    return {
+      bots: [{ botId: APP_ADVISOR_BOT_ID, primaryChatId }],
+      orchestrator,
+    };
+  }
+
+  private botIdentityExtras(): ControllerBotIdentityExtras {
+    return {
+      ...(this.options.botImageUrl
+        ? { imageUrl: this.options.botImageUrl }
+        : {}),
+      ...(this.options.refreshBotRegistry
+        ? { refresh: this.options.refreshBotRegistry }
+        : {}),
+    };
   }
 
   /** No name, rather than a failed hello, when the registry can't be read. */
@@ -1989,6 +2079,15 @@ export class RemoteHostSession {
    */
   private servesWorkflowWebhook(channel: string): boolean {
     return WORKFLOW_WEBHOOK_CHANNEL_SET.has(channel);
+  }
+
+  /**
+   * The cloud's Bot trigger call. This computer serves it itself, as an
+   * invoke from a `bot-triggers` session only; it never reaches the bridge
+   * (it has no main handler or preload method).
+   */
+  private servesBotTriggers(channel: string): boolean {
+    return channel === BOT_TRIGGERS_DELIVER_CHANNEL;
   }
 
   /** A hosted transcript read in the Orchestrator project. */
@@ -2185,11 +2284,13 @@ export class RemoteHostSession {
       return;
     }
     // Reads have no effect as sends; an Orchestrator one never reaches the
-    // bridge, nor does a workflow webhook call, which is invoke-only.
+    // bridge, nor does a workflow webhook or Bot trigger call, which are
+    // invoke-only.
     if (
       this.servesTurnStatus(channel) ||
       channel === IPC_CHANNELS.appAdvisorSlackRelevance ||
       this.servesWorkflowWebhook(channel) ||
+      this.servesBotTriggers(channel) ||
       this.namesOrchestrator(channel, args)
     )
       return;

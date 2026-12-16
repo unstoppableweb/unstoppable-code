@@ -154,6 +154,24 @@ export const STORAGE_OWNERSHIP = [
     ]
   },
   {
+    "id": "code_graph_language_snapshots",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": "none",
+    "backupPolicy": "none"
+  },
+  {
+    "id": "code_graph_workspace_fingerprints",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": "none",
+    "backupPolicy": "none"
+  },
+  {
     "id": "code_review_chats_dir",
     "transitionOwner": "legacy",
     "currentWriters": [
@@ -220,7 +238,7 @@ export const STORAGE_OWNERSHIP = [
   },
   {
     "id": "collection_configs",
-    "transitionOwner": "legacy",
+    "transitionOwner": "daemon",
     "currentWriters": [
       "daemon"
     ],
@@ -232,7 +250,7 @@ export const STORAGE_OWNERSHIP = [
   },
   {
     "id": "collections_index",
-    "transitionOwner": "legacy",
+    "transitionOwner": "daemon",
     "currentWriters": [
       "daemon"
     ],
@@ -244,7 +262,7 @@ export const STORAGE_OWNERSHIP = [
   },
   {
     "id": "collections_root",
-    "transitionOwner": "legacy",
+    "transitionOwner": "daemon",
     "currentWriters": [
       "daemon"
     ],
@@ -373,6 +391,15 @@ export const STORAGE_OWNERSHIP = [
     "admittedWriters": [
       "main/ipc/preferences"
     ]
+  },
+  {
+    "id": "default_panel_layout",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none"
   },
   {
     "id": "entry_cost_live",
@@ -524,15 +551,35 @@ export const STORAGE_OWNERSHIP = [
     ]
   },
   {
+    "id": "local_sandbox_state",
+    "transitionOwner": "legacy",
+    "currentWriters": [
+      "daemon",
+      "desktop_cli",
+      "electron_main"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none"
+  },
+  {
+    "id": "mcp_harness_installs",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none"
+  },
+  {
     "id": "mcp_removal_evidence",
     "transitionOwner": "legacy",
     "currentWriters": [
-      "electron_main"
+      "daemon"
     ],
     "schemaVersion": 1,
     "backupPolicy": "none",
     "admittedWriters": [
-      "main/mcp/config-removal-disk"
+      "packages/core-runtime/src/node/catalog/mcp-removal-evidence-disk.ts"
     ]
   },
   {
@@ -546,7 +593,7 @@ export const STORAGE_OWNERSHIP = [
     "admittedWriters": [
       "main/mcp/config-repository",
       "main/mcp/config-store",
-      "main/mcp/config-removal-disk",
+      "packages/core-runtime/src/node/catalog/mcp-removal-evidence-disk.ts",
       "packages/core-runtime/src/node/catalog/mcp-server-repository.ts"
     ]
   },
@@ -632,14 +679,19 @@ export const STORAGE_OWNERSHIP = [
   },
   {
     "id": "pipeline_local_metadata",
-    "transitionOwner": "legacy",
+    "transitionOwner": "daemon",
     "currentWriters": [
+      "daemon",
       "electron_main"
     ],
     "schemaVersion": 1,
     "backupPolicy": "none",
     "admittedWriters": [
-      "main/pipelines/pipeline-local-metadata-store"
+      "main/pipelines/pipeline-local-metadata-store",
+      "packages/core-runtime/src/node/pipeline/store/daemon-local-metadata.ts"
+    ],
+    "transitionalWriters": [
+      "electron_main"
     ]
   },
   {
@@ -881,6 +933,27 @@ export const STORAGE_OWNERSHIP = [
     "backupPolicy": "required_before_flip",
     "workPackage": "W5",
     "backupShape": "namespace_backup"
+  },
+  {
+    "id": "w5_destructive_lifecycles",
+    "transitionOwner": "legacy",
+    "currentWriters": [
+      "daemon",
+      "electron_main"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none",
+    "workPackage": "W5"
+  },
+  {
+    "id": "w5_destructive_lifecycles_backup",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none",
+    "workPackage": "W5"
   },
   {
     "id": "work_entries",

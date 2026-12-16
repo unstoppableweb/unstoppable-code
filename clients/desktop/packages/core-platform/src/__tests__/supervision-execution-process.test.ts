@@ -216,6 +216,25 @@ async function start(
   return child;
 }
 
+/**
+ * The 'crash' fixture. On POSIX it runs with RLIMIT_CORE 0 (`exec` keeps the
+ * PID and the SIGSEGV): a core dump of a whole Node process can hold the
+ * dying child unreaped for seconds on a loaded host.
+ */
+function crash(): Promise<Runtime.PlatformExecutionProcess> {
+  if (windows) return start('crash');
+  return start('crash', [], {
+    executable: '/bin/sh',
+    args: [
+      '-c',
+      'ulimit -c 0 && exec "$0" "$@"',
+      process.execPath,
+      fixture,
+      'crash',
+    ],
+  });
+}
+
 /** Reads to the end, acknowledging each chunk. */
 async function collect(
   output: Runtime.PlatformExecutionOutput | null,
@@ -631,7 +650,7 @@ describe('execution processes', () => {
   });
 
   it('reports a crash distinctly from an exit', async () => {
-    const child = await start('crash');
+    const child = await crash();
     await expect(child.outcome).resolves.toEqual(
       windows
         ? {
@@ -661,7 +680,7 @@ describe('execution processes', () => {
     );
     expect(error).toBeInstanceOf(ExecutionProcessError);
     expect(error).toEqual(typed('failed_precondition'));
-    const child = await start('crash');
+    const child = await crash();
     await expect(child.outcome).resolves.toMatchObject({ kind: 'crashed' });
   });
 

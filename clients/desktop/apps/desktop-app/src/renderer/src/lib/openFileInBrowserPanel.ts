@@ -1,4 +1,5 @@
 import { requestBrowserPanel } from '@/lib/browserPanelActivation';
+import { extractIpcErrorMessage } from '@/lib/errors';
 import { useBrowserStore } from '@/stores/browserStore';
 
 /**
@@ -60,8 +61,10 @@ export function isBrowserRenderedFile(filename: string): boolean {
  * report the outcome, like agent tools) resolves only after the session
  * exists, removing the tab when it could not be opened; otherwise a failed
  * open stays in the tab with a Retry. Resolves to the browser id, or `null`
- * when the page could not be opened. `reuseBrowserId` may select a browser
- * returned by an earlier activation; URL equality alone never chooses an account.
+ * when the page could not be opened; `onFailure` then receives main's reason,
+ * when the browser reported one, so a caller can say why. `reuseBrowserId`
+ * may select a browser returned by an earlier activation; URL equality alone
+ * never chooses an account.
  */
 export async function openFileInBrowserPanel(
   projectId: string,
@@ -73,6 +76,7 @@ export async function openFileInBrowserPanel(
     awaitReady?: boolean;
     reuseBrowserId?: string;
     preserveSelection?: boolean;
+    onFailure?: (reason: string) => void;
   } = {},
 ): Promise<string | null> {
   const url = absolutePathToFileUrl(absolutePath);
@@ -114,6 +118,11 @@ export async function openFileInBrowserPanel(
     !activated ||
     (options.awaitReady === true && (await opened.ready) === null)
   ) {
+    // The open's error lives on the tab, which is discarded below.
+    const reason =
+      useBrowserStore.getState().worktrees[`${projectId}/${worktreeId}`]
+        ?.browsers[opened.browserId]?.lastError;
+    if (reason) options.onFailure?.(extractIpcErrorMessage(reason));
     const { discardOpenedBrowser } =
       await import('@/lib/panels/browser-panel-sync');
     await discardOpenedBrowser(projectId, worktreeId, opened.browserId);

@@ -120,7 +120,7 @@ export async function deleteOwnedPipeline(
   if (schedules.isSharedByOtherSchedules(activities, activity, pipelineId)) {
     // Callers that can still refuse release it before the owner goes
     // (CAN-5782); this is the fallback, which can only log a failure.
-    if (!schedules.releaseOwnedPipeline(activity, pipelineId))
+    if (!(await schedules.releaseOwnedPipeline(activity, pipelineId)))
       logMainProcessError('Failed to keep a shared workflow', {
         operation: 'release-owned-pipeline',
       });

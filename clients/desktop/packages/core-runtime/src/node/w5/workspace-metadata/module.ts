@@ -323,6 +323,9 @@ function createW5DaemonWorkspaceMetadataHost(
       }).metadata.update({
         workspaceId: input.workspaceId,
         patch: input.patch,
+        ...(input.requireKind !== undefined && {
+          requireKind: input.requireKind,
+        }),
         // The wire source, as the desktop's registered command names it.
         source: 'desktop_canopy_client',
         ...boundary(input, call),
@@ -508,7 +511,8 @@ export function createW5HostedMetadata(
         ),
         streams: {},
       },
-      // Revision 2 of `core.workspace.reorder`: the whole-order form.
+      // Revision 2 of `core.workspace.reorder` (the whole-order form) and of
+      // `core.workspace.update` (`requireKind`, CAN-10226).
       schemaRevisions: CORE_WORKSPACE_METADATA_SCHEMA_REVISIONS,
     }),
   };

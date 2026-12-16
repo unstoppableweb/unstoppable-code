@@ -30,6 +30,9 @@ export function createAutomationSchedulerHost(
     },
     onPresenceChange: (listener) => owner.onOwnerChange(() => listener()),
     async execute({ activityIds, revision }, signal) {
+      // Revision 2 answers with its live runs and takes an empty list.
+      if (activityIds.length === 0 && !owner.broker.servesOwner(ACTION, 2))
+        return { status: 'not_ready', unconfirmed: [] };
       const settlement = await owner.broker
         .raiseOwner(
           {
@@ -60,6 +63,7 @@ export function createAutomationSchedulerHost(
       return {
         status: result.value.status,
         unconfirmed: result.value.unconfirmed,
+        ...(result.value.live && { live: result.value.live }),
       };
     },
   };

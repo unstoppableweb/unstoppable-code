@@ -8,6 +8,7 @@ import type {
   CollectionConfigFile,
   CollectionIndexFile,
 } from '@canopy/desktop-shared/types/collections';
+import { CatalogCollectionStoreIdSchema } from '@canopy/protocol/canopy-core';
 import type * as CollectionStoreModule from '../collection-store';
 
 /**
@@ -28,6 +29,7 @@ export function inProcessCollectionStoreModule(
   | 'readCollectionIndex'
   | 'readCollectionConfig'
   | 'readCollectionConfigForBackgroundAuthorization'
+  | 'readCollectionForBackgroundInventory'
   | 'readPersonalCollectionConfig'
   | 'readPersonalCollectionIndex'
   | 'saveCollectionConfig'
@@ -78,6 +80,19 @@ export function inProcessCollectionStoreModule(
     readCollectionIndex: readListed,
     readCollectionConfig: (id) => readConfig(id),
     readCollectionConfigForBackgroundAuthorization: readConfig,
+    readCollectionForBackgroundInventory: async (id) => {
+      if (!CatalogCollectionStoreIdSchema.safeParse(id).success)
+        return { status: 'missing' };
+      const { read } = await store().readConfig(id, true);
+      if (read.status === 'found')
+        return {
+          status: 'found',
+          file: { version: 2, collection: read.collection },
+        };
+      return read.status === 'missing'
+        ? { status: 'missing' }
+        : { status: 'unreadable' };
+    },
     readPersonalCollectionConfig: readPersonal,
     readPersonalCollectionIndex: async () => {
       const index = await readListed();

@@ -1,3 +1,4 @@
+import { isBornBeforeLaterDirectories } from '@canopy/core-runtime/node/w5/destructive-journal-move-aside';
 import { lifecycleJournalSlotName } from '@canopy/core-runtime/node/w5/destructive-journal';
 import { matchesRecordedDirectoryIdentity } from '@canopy/core-runtime/node/w5/recorded-directory-identity';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
@@ -21,14 +22,13 @@ import type { RmOptions, Stats } from 'node:fs';
 import {
   link,
   lstat,
-  mkdir,
   open,
   readFile,
   readdir,
   rm,
   rmdir,
 } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { z } from 'zod';
 import {
   LIFECYCLE_JOURNAL_DIRECTORY_UNREADABLE_REFUSAL,
@@ -37,7 +37,11 @@ import {
 } from '@canopy/protocol/remote-control/shell/lifecycle-journal';
 import { W5CommitRefusedError } from '@canopy/desktop-shared/node/w5-commit-log/errors';
 import { syncDirectory } from '@canopy/execution-engine/node/lib/atomic-file';
-import { writeFileAtomically } from './atomic-file';
+import {
+  removeDestructiveJournalEntry,
+  settleJournalMove,
+  writeDestructiveJournalEntry,
+} from '../canopy-runtime/daemon-destructive-journal-client';
 import {
   getW5DestructiveLifecycleDir,
   getW5QuarantinedLifecycleDir,
@@ -260,6 +264,7 @@ async function withSharedJournalAccess<T>(work: () => Promise<T>): Promise<T> {
   while (journalAccess.exclusive) await journalAccess.exclusive;
   journalAccess.shared += 1;
   try {
+    await settleJournalMove();
     return await work();
   } finally {
     journalAccess.shared -= 1;
@@ -286,6 +291,7 @@ export async function withExclusiveLifecycleJournalAccess<T>(
     release = resolve;
   });
   try {
+    await settleJournalMove();
     return await work();
   } finally {
     journalAccess.exclusive = undefined;
@@ -418,9 +424,6 @@ function hasErrorCode(error: unknown, code: string): boolean {
  * the stat identity while it runs.
  */
 const UNVERIFIABLE_IDENTITY = 'unverifiable:';
-/** Covers coarse timestamp ticks; only a path born just before protection waits. */
-const BIRTH_ORDER_TIMEOUT_MS = 1_000;
-const BIRTH_ORDER_RETRY_MS = 10;
 async function protectedPathIdentity(
   path: string,
   workspaceId: string,
@@ -428,49 +431,12 @@ async function protectedPathIdentity(
   const { stat, verified } = await isBornBeforeLaterDirectories(
     path,
     getWorkspaceDir(workspaceId),
+    directoryStats,
   );
   if (!stat) return null;
   return verified
     ? statIdentity(stat)
     : `${UNVERIFIABLE_IDENTITY}${statIdentity(stat)}`;
-}
-/** Probes in the Canopy-owned `probeParent` and removes each probe. */
-async function isBornBeforeLaterDirectories(
-  path: string,
-  probeParent: string,
-  readStats: (path: string) => Promise<Stats | null> = directoryStats,
-): Promise<{ stat: Stats | null; verified: boolean }> {
-  let stat = await readStats(path);
-  if (!stat || !(stat.birthtimeMs > 0)) return { stat, verified: false };
-  const deadline = performance.now() + BIRTH_ORDER_TIMEOUT_MS;
-  for (;;) {
-    const probe = join(probeParent, `.w5-birth-order-${randomUUID()}`);
-    let born: Stats;
-    let created = false;
-    try {
-      await mkdir(probe);
-      created = true;
-      born = await lstat(probe);
-    } catch {
-      return { stat, verified: false };
-    } finally {
-      if (created)
-        await rmdir(probe).catch((error: unknown) => {
-          if (!missing(error)) throw error;
-        });
-    }
-    // Probe first: after a successful proof, directories born after this stat cannot match it.
-    stat = await readStats(path);
-    if (!stat || !(stat.birthtimeMs > 0) || born.dev !== stat.dev)
-      return { stat, verified: false };
-    if (born.birthtimeMs > stat.birthtimeMs) return { stat, verified: true };
-    if (performance.now() >= deadline) return { stat, verified: false };
-    // With valid same-device birth times, only a target born within a filesystem
-    // tick of protection waits; an older target passes the first probe.
-    await new Promise<void>((resolve) =>
-      setTimeout(resolve, BIRTH_ORDER_RETRY_MS),
-    );
-  }
 }
 /** What the lifecycle that recorded a protected path compares while it runs. */
 function recordedStatIdentity(identity: string | null): string | null {
@@ -595,81 +561,9 @@ async function parseJournalEntry(
   }
 }
 
-/**
- * Whether the scanners would refuse on this recognized entry. Missing is
- * neither; any other read or parse failure is unreadable.
- */
-export async function lifecycleJournalEntryState(
-  name: string,
-): Promise<'readable' | 'unreadable' | 'missing'> {
-  try {
-    journalSchema.parse(
-      JSON.parse(await readFile(join(journalDirectory(), name), 'utf8')),
-    );
-    return 'readable';
-  } catch (error) {
-    if (missing(error)) {
-      // A dangling link at the name still refuses every scanner.
-      const stat = await lstat(join(journalDirectory(), name)).catch(
-        () => null,
-      );
-      return stat ? 'unreadable' : 'missing';
-    }
-    return 'unreadable';
-  }
-}
-
-/**
- * CAN-5024's birth-order identity for a journal entry of any kind, probed in
- * `probeParent` on the entry's device. `unverifiable:` when unproven.
- */
-export async function lifecycleJournalEntryIdentity(
-  path: string,
-  probeParent: string,
-): Promise<{ identity: string; verified: boolean; stat: Stats } | null> {
-  const { stat, verified } = await isBornBeforeLaterDirectories(
-    path,
-    probeParent,
-    entryStats,
-  );
-  if (!stat) return null;
-  return {
-    identity: verified
-      ? journalEntryIdentity(stat)
-      : `${UNVERIFIABLE_IDENTITY}${journalEntryIdentity(stat)}`,
-    verified,
-    stat,
-  };
-}
-/**
- * A file also adds its size and mtime, which a rename keeps, so an in-place
- * rewrite after review reads as changed. A directory's mtime changes with
- * its listing, so its physical identity stands alone.
- */
-function journalEntryIdentity(stat: Stats): string {
-  return stat.isFile()
-    ? `${statIdentity(stat)}:${stat.size}:${stat.mtimeMs}`
-    : statIdentity(stat);
-}
 export function isUnverifiableLifecycleIdentity(identity: string): boolean {
   return identity.startsWith(UNVERIFIABLE_IDENTITY);
 }
-/** Stat identity without the birth-order proof, for re-checks against a proven one. */
-export async function lifecycleJournalEntryStatIdentity(
-  path: string,
-): Promise<string | null> {
-  const stat = await entryStats(path);
-  return stat && journalEntryIdentity(stat);
-}
-async function entryStats(path: string): Promise<Stats | null> {
-  try {
-    return await lstat(path);
-  } catch (error) {
-    if (missing(error)) return null;
-    throw error;
-  }
-}
-
 /** Outside the deleted workspace: namespace backups cannot recover erased payloads. */
 export interface ExactArchiveJournal {
   record: DestructiveRecoveryRecord;
@@ -714,10 +608,9 @@ export function exactArchiveJournal(
         const written = journalSchema.parse(JSON.parse(serialized));
         // A crash between copies leaves conflicting evidence and fails closed on retry.
         for (const name of names)
-          await writeFileAtomically(
+          await writeDestructiveJournalEntry(
             join(journalDirectory(), name),
             serialized,
-            { durable: true, mode: 0o600 },
           );
         expected = written;
       }),
@@ -729,27 +622,13 @@ async function save(record: DestructiveRecoveryRecord): Promise<void> {
   if (exact && exact.record.operationId === record.operationId)
     await exact.persist(record);
   else
-    await withSharedJournalAccess(async () => {
-      const created = await mkdir(journalDirectory(), {
-        recursive: true,
-        mode: 0o700,
-      });
-      if (created) {
-        for (
-          let directory = journalDirectory();
-          ;
-          directory = dirname(directory)
-        ) {
-          await syncDirectory(directory);
-          if (directory === dirname(created)) break;
-        }
-      }
-      await writeFileAtomically(
+    // The daemon creates and flushes the directory with the entry.
+    await withSharedJournalAccess(() =>
+      writeDestructiveJournalEntry(
         journalPath(record.workspaceId, record.worktreeId),
         JSON.stringify(record),
-        { durable: true, mode: 0o600 },
-      );
-    });
+      ),
+    );
   if (record.state === 'completed')
     await withExclusiveLifecycleJournalAccess(() =>
       archiveRecoveryStore().normalizeWorkspace(record.workspaceId),
@@ -2588,10 +2467,7 @@ export async function replayJournaledTerminalRetirements(
           continue;
         }
         delete record.terminalRecordRetirement;
-        await writeFileAtomically(path, JSON.stringify(record), {
-          durable: true,
-          mode: 0o600,
-        });
+        await writeDestructiveJournalEntry(path, JSON.stringify(record));
       } catch (error) {
         complete = false;
         logMainProcessWarn(
@@ -2635,10 +2511,7 @@ async function repairCleanupDebt(
       .parse(journal.stored);
     repaired.steps.push({ phase: repair.phase, state: 'done' });
     repaired.cleanupRequired = false;
-    await writeFileAtomically(journal.path, JSON.stringify(repaired), {
-      durable: true,
-      mode: 0o600,
-    });
+    await writeDestructiveJournalEntry(journal.path, JSON.stringify(repaired));
     record.steps.push({ phase: repair.phase, state: 'done' });
     record.cleanupRequired = false;
     logMainProcessInfo('W5 completed journal cleanup debt repaired', {
@@ -2735,14 +2608,12 @@ async function runDestructiveStep<T>(
       if (lifecycle.previous) {
         // Keep B5's original outcome when a later incarnation reuses this id.
         const previous = lifecycle.previous;
-        await withSharedJournalAccess(async () => {
-          await mkdir(journalDirectory(), { recursive: true, mode: 0o700 });
-          await writeFileAtomically(
+        await withSharedJournalAccess(() =>
+          writeDestructiveJournalEntry(
             join(journalDirectory(), `${previous.operationId}.json`),
             JSON.stringify(previous),
-            { durable: true, mode: 0o600 },
-          );
-        });
+          ),
+        );
         lifecycle.previous = undefined;
       }
       if (lifecycle.takesOver) {
@@ -2966,13 +2837,11 @@ async function withdrawJournal(lifecycle: Lifecycle): Promise<boolean> {
   if (before.record) {
     await save(before.record);
   } else {
-    await withSharedJournalAccess(async () => {
-      await rm(
+    await withSharedJournalAccess(() =>
+      removeDestructiveJournalEntry(
         journalPath(lifecycle.record.workspaceId, lifecycle.record.worktreeId),
-        { force: true },
-      );
-      await syncDirectory(journalDirectory());
-    });
+      ),
+    );
   }
   lifecycle.record.steps = [];
   return true;
@@ -3163,10 +3032,10 @@ export async function acknowledgeArchiveRecoveryCleanup(
       if (!selected) throw recoveryRequired(record);
       selected.done = true;
       settleArchiveRecoveryCleanupStep(copy.record);
-      await writeFileAtomically(copy.path, JSON.stringify(copy.record), {
-        durable: true,
-        mode: 0o600,
-      });
+      await writeDestructiveJournalEntry(
+        copy.path,
+        JSON.stringify(copy.record),
+      );
     }
     member.done = true;
     settleArchiveRecoveryCleanupStep(record);
@@ -3432,10 +3301,9 @@ export async function withdrawInterruptedWorkspaceDeletion(
       steps: record.steps,
     },
   );
-  await withSharedJournalAccess(async () => {
-    await rm(journalPath(workspaceId), { force: true });
-    await syncDirectory(journalDirectory());
-  });
+  await withSharedJournalAccess(() =>
+    removeDestructiveJournalEntry(journalPath(workspaceId)),
+  );
   return true;
 }
 
@@ -3521,8 +3389,7 @@ export async function retireSupersededDestructiveRecord(
     !isSavedWorktreeReference(workspaceId, worktreeId, record.worktreeId)
   )
     throw recoveryRequired(record);
-  await rm(path, { force: true });
-  await syncDirectory(journalDirectory());
+  await removeDestructiveJournalEntry(path);
 }
 
 /**
@@ -3558,8 +3425,7 @@ async function retireStaleDiscardCopy(
     copy.state === 'completed'
   )
     return;
-  await rm(path, { force: true });
-  await syncDirectory(journalDirectory());
+  await removeDestructiveJournalEntry(path);
 }
 
 /**
@@ -3709,15 +3575,13 @@ export async function withWorktreeDiscardLifecycle<T>(
         if (!resumed) {
           // Copy aside first: a crash before the claim leaves both files with
           // the same record, which a retry supersedes again.
-          await mkdir(journalDirectory(), { recursive: true, mode: 0o700 });
           // A completed earlier incarnation keeps its outcome, as B5's does.
           const completed = previous?.state === 'completed' ? previous : null;
           for (const kept of [input.supersede, completed])
             if (kept)
-              await writeFileAtomically(
+              await writeDestructiveJournalEntry(
                 join(journalDirectory(), `${kept.operationId}.json`),
                 JSON.stringify(kept),
-                { durable: true, mode: 0o600 },
               );
           await lifecycle.checkIdentity();
           record.steps.push({

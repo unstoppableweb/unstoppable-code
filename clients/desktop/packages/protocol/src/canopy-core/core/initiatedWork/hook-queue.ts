@@ -18,6 +18,7 @@ import { CoreAgentPluginSelectionsSchema } from '../agentDefinitions/operations'
 import { OperationRecordSchema } from '../operation/schemas';
 import { inherentOperationErrorSchema } from '../shared';
 import { InitiatedWorkQueuedHookOutcomeSchema } from './runs';
+import { CoreHookActionSchema } from './sources';
 
 /*
  * CAN-9909 H2 Part A: the hook queue and hook chat start claims on
@@ -32,6 +33,38 @@ import { InitiatedWorkQueuedHookOutcomeSchema } from './runs';
  * Every operation requires `core.initiatedWork.hookQueue.own`, granted only
  * to the daemon's proven owner connection and bound to its lease.
  */
+
+/**
+ * Minor schema revision 2 of `queue.hostRequests` and `queue.resume`
+ * (CAN-9913 H1): the daemon runs a hook's commands itself and asks main, with
+ * a `hookAction` step, to launch one chat or workflow action of a run main
+ * holds; main answers `finished`. An owner opts in by opening the stream with
+ * `revision: 2` (or 3), and only such an owner is asked.
+ */
+export const CORE_HOOK_QUEUE_HOOK_ACTION_REVISION = 2;
+/**
+ * Minor schema revision 3 (CAN-9913 H2a): a `hookAction` may also ask for an
+ * interactive `terminal`, which main streams back as ordered `terminalOutput`
+ * answers before `finished` (with its raw `output`), and the daemon may stop
+ * it with the same ask carrying `cancel: true`. Only an owner that opens
+ * with `revision: 3` is asked for a terminal. Advertised since H2b.
+ */
+export const CORE_HOOK_QUEUE_TERMINAL_REVISION = 3;
+/**
+ * Minor schema revision 4 (CAN-9913 H3a): every `hookAction` carries the
+ * `action` the daemon planned, and main launches only that action. Only an
+ * owner that opens with `revision: 4` gets the field.
+ */
+export const CORE_HOOK_QUEUE_PLAN_REVISION = 4;
+/** One `terminalOutput` answer: at most this many lines and characters. */
+export const CORE_HOOK_QUEUE_TERMINAL_BATCH = { lines: 500, chars: 524_288 };
+const BATCH = CORE_HOOK_QUEUE_TERMINAL_BATCH;
+export const CORE_HOOK_QUEUE_SCHEMA_REVISIONS: Readonly<
+  Record<string, number>
+> = {
+  'core.initiatedWork.queue.hostRequests': CORE_HOOK_QUEUE_PLAN_REVISION,
+  'core.initiatedWork.queue.resume': CORE_HOOK_QUEUE_TERMINAL_REVISION,
+};
 
 export const CORE_HOOK_QUEUE_GRANTS = {
   owner: 'core.initiatedWork.hookQueue.own',
@@ -347,6 +380,29 @@ export const CoreHookQueueHostRequestSchema = z.discriminatedUnion('step', [
     saved: SavedSchema,
   }),
   HostEntrySchema.extend({ step: z.literal('cancel'), ...Correlated }),
+  /** Revision 2: launch action `actionIndex` of the owner's run `runOperationId`. */
+  z.strictObject({
+    step: z.literal('hookAction'),
+    ...Correlated,
+    /** `terminal`: revision 3 owners only. */
+    kind: z.enum(['chat', 'pipeline', 'terminal']),
+    /** Revision 3: stop the terminal this same ask launched; never answered. */
+    cancel: z.literal(true).optional(),
+    runOperationId: ID,
+    actionIndex: INDEX,
+    /** The daemon's run log. */
+    runId: ID,
+    hookKey: SHORT,
+    scope: ScopeSchema,
+    /** Revision 4: the action the daemon planned at this index. */
+    action: CoreHookActionSchema.optional(),
+    /** Revision 4: for an action too large to carry whole, the SHA-256 of
+     * its key-sorted JSON; `action` then holds the keys that fit. */
+    actionDigest: z
+      .string()
+      .regex(/^[0-9a-f]{64}$/)
+      .optional(),
+  }),
 ]);
 export type CoreHookQueueHostRequest = z.output<
   typeof CoreHookQueueHostRequestSchema
@@ -356,6 +412,8 @@ export const CoreHookQueueHostRequestsParamsSchema = z.strictObject({
   /** This desktop process's run; a new run takes over every entry. */
   ownerRun: ID,
   cursor: z.null().optional(),
+  /** 2: this owner launches `hookAction` steps; 3: terminals too; 4: planned actions. Sent only when advertised. */
+  revision: z.number().int().min(2).max(4).optional(),
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
 export const CoreHookQueueHostRequestsOpenResultSchema = z.strictObject({
@@ -375,6 +433,28 @@ export const CoreHookQueueHostAnswerSchema = z.discriminatedUnion('status', [
   z.strictObject({ status: z.literal('lost') }),
   z.strictObject({ status: z.literal('cancelled') }),
   z.strictObject({ status: z.literal('cancel_refused'), message: SHORT }),
+  /** Revision 2: how a `hookAction` ended, and the lines for the run log. */
+  z.strictObject({
+    status: z.literal('finished'),
+    result: z.strictObject({
+      success: z.boolean(),
+      exitCode: z.number().int().nullable(),
+      timedOut: z.boolean(),
+      durationMs: z.number().min(0),
+      /** Revision 3, terminal only: its raw output, as the worker capped it. */
+      output: z.string().max(262_144).optional(),
+    }),
+    lines: z.array(SHORT).max(32),
+  }),
+  /** Revision 3: the next lines of a pending terminal, numbered from 0; not final. */
+  z.strictObject({
+    status: z.literal('terminalOutput'),
+    sequence: z.number().int().min(0),
+    lines: z
+      .array(z.string().max(BATCH.chars))
+      .max(BATCH.lines)
+      .refine((lines) => lines.join('').length <= BATCH.chars),
+  }),
 ]);
 export type CoreHookQueueHostAnswer = z.output<
   typeof CoreHookQueueHostAnswerSchema
@@ -490,7 +570,8 @@ export const CORE_HOOK_QUEUE_INSTRUCTION_DEFINITIONS =
     'core.initiatedWork.queue.resume': defineCanopyInstruction({
       plane: 'core',
       domain: 'initiatedWork',
-      version: 1,
+      // 2: `terminalOutput` answers and `finished.result.output` (CAN-9913 H2b).
+      version: 2,
       placement: 'core-only',
       idempotency: 'inherent',
       requiredGrants: ['core.initiatedWork.hookQueue.own'],
@@ -506,7 +587,10 @@ export const CORE_HOOK_QUEUE_STREAM_DEFINITIONS = defineCanopyStreamRegistry(
     'core.initiatedWork.queue.hostRequests': defineCanopyStream({
       plane: 'core',
       domain: 'initiatedWork',
-      version: 1,
+      // 2: `hookAction` step on chat and pipeline items (CAN-9913 H1).
+      // 3: terminal `hookAction` and its `cancel` (CAN-9913 H2a).
+      // 4: the planned `action` on `hookAction` (CAN-9913 H3a).
+      version: 4,
       placement: 'core-only',
       idempotency: 'inherent',
       requiredGrants: ['core.initiatedWork.hookQueue.own'],

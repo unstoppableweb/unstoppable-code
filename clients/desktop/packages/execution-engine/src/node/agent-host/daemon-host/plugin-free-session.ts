@@ -27,10 +27,30 @@ export interface PluginFreeSdkOptions {
   readonly settingSources?: readonly string[];
   readonly strictMcpConfig?: boolean;
   readonly plugins?: readonly unknown[];
-  readonly settings?: Record<string, unknown>;
+  /** A settings path is never kept: only an object's allowlisted keys are. */
+  readonly settings?: unknown;
   readonly mcpServers?: Readonly<Record<string, unknown>>;
-  readonly [key: string]: unknown;
 }
+
+/** The flag-tier settings an isolated invocation gets. */
+export type PluginFreeSdkSettings = {
+  readonly env: { readonly CLAUDE_CODE_PLUGIN_DIRS: '' };
+  readonly autoMemoryEnabled: false;
+  readonly ultracode?: boolean;
+  readonly permissions?: { readonly deny?: string[]; readonly ask?: string[] };
+  readonly useAutoModeDuringPlan?: boolean;
+};
+
+/** The fields the isolation rebuilds for every SDK attempt. */
+export type PluginFreeIsolatedSdkOptions = {
+  readonly env: Record<string, string>;
+  readonly extraArgs?: Record<string, string | null>;
+  readonly settingSources: [];
+  readonly strictMcpConfig: true;
+  readonly plugins: [];
+  readonly settings: PluginFreeSdkSettings;
+  readonly mcpServers: Record<string, PluginFreeCanopyServer>;
+};
 
 /** Standalone isolation contract for plugin-free Claude turns in the daemon host. */
 export interface PluginFreeSessionIsolation {
@@ -51,18 +71,51 @@ export interface PluginFreeSessionIsolation {
     isolateSdkOptions(
       options: PluginFreeSdkOptions,
       canopy: PluginFreeCanopyRoute | undefined,
-    ): PluginFreeSdkOptions;
+    ): PluginFreeIsolatedSdkOptions;
   };
   readonly process: {
     admitClaudeSessionMods(): Promise<never>;
   };
 }
 
+// The harness overlays isolation on the session's original QueryOptions.
+// Reject new keys before that merge can forward them, even if the SDK later
+// adds options the plugin-free session has never reviewed.
+const ALLOWED_SDK_OPTIONS = new Set<PropertyKey>([
+  'abortController',
+  'allowDangerouslySkipPermissions',
+  'canUseTool',
+  'cwd',
+  'disallowedTools',
+  'effort',
+  'env',
+  'extraArgs',
+  'hooks',
+  'managedSettings',
+  'maxTurns',
+  'mcpServers',
+  'model',
+  'pathToClaudeCodeExecutable',
+  'perTaskStopAffordance',
+  'permissionMode',
+  'plugins',
+  'promptSuggestions',
+  'sandbox',
+  'settingSources',
+  'settings',
+  'spawnClaudeCodeProcess',
+  'strictMcpConfig',
+  'systemPrompt',
+  'thinking',
+]);
+
 /** Safe OS/process environment keys permitted on an isolated SDK invocation. */
 const ALLOWED_SDK_ENV_KEYS = new Set<string>([
   'APPDATA',
+  'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
   'COLORTERM',
   'COMSPEC',
+  'DISABLE_TELEMETRY',
   'HOME',
   'HOMEDRIVE',
   'HOMEPATH',
@@ -143,11 +196,13 @@ function filterAllowedEnv(
   const filtered: Record<string, string> = {};
   for (const [key, value] of Object.entries(env)) {
     const upper = key.toUpperCase();
+    // Only a kept key is ambiguous (Windows env is case-insensitive); every
+    // other key is dropped, whatever its case.
+    if (!ALLOWED_SDK_ENV_KEYS.has(upper)) continue;
     if (seen.has(upper))
       throw new Error('Duplicate environment variable key is not allowed.');
     seen.add(upper);
-    if (ALLOWED_SDK_ENV_KEYS.has(upper) && typeof value === 'string')
-      filtered[key] = value;
+    if (typeof value === 'string') filtered[key] = value;
   }
   return filtered;
 }
@@ -160,6 +215,36 @@ function filterAllowedExtraArgs(
     if (ALLOWED_SDK_EXTRA_ARGS.has(key)) filtered[key] = value;
   }
   return filtered;
+}
+
+function stringList(value: unknown): string[] | undefined {
+  return Array.isArray(value) &&
+    value.every((entry) => typeof entry === 'string')
+    ? [...value]
+    : undefined;
+}
+
+/**
+ * The session's settings, reduced to the keys that can only narrow what the
+ * CLI may do (Ultra, native rules, Plan mode); auto-memory is always off.
+ */
+function isolatedSettings(settings: unknown): PluginFreeSdkSettings {
+  const kept = isRecord(settings) ? settings : {};
+  const { ultracode, permissions, useAutoModeDuringPlan } = kept;
+  const rules = isRecord(permissions) ? permissions : {};
+  const deny = stringList(rules.deny);
+  const ask = stringList(rules.ask);
+  return {
+    env: { CLAUDE_CODE_PLUGIN_DIRS: '' },
+    autoMemoryEnabled: false,
+    ...(typeof ultracode === 'boolean' && { ultracode }),
+    ...((deny || ask) && {
+      permissions: { ...(deny && { deny }), ...(ask && { ask }) },
+    }),
+    ...(typeof useAutoModeDuringPlan === 'boolean' && {
+      useAutoModeDuringPlan,
+    }),
+  };
 }
 
 /**
@@ -181,17 +266,21 @@ export const pluginFreeSession: PluginFreeSessionIsolation = {
     isolateSdkOptions(options, canopy) {
       const server = registeredCanopyServer(canopy);
       if (!server) throw new Error('The worktree tool route is unavailable.');
-      const { env, extraArgs, ...rest } = options;
+      for (const key of Reflect.ownKeys(options)) {
+        if (!ALLOWED_SDK_OPTIONS.has(key))
+          throw new Error('Unsupported plugin-free SDK option.');
+      }
+      const { env, extraArgs, settings } = options;
       return {
-        ...rest,
-        ...(env !== undefined ? { env: filterAllowedEnv(env) } : {}),
+        // Omitting env would let the SDK inherit the daemon's process.env.
+        env: filterAllowedEnv(env ?? {}),
         ...(extraArgs !== undefined
           ? { extraArgs: filterAllowedExtraArgs(extraArgs) }
           : {}),
         settingSources: [],
         strictMcpConfig: true,
         plugins: [],
-        settings: { env: { CLAUDE_CODE_PLUGIN_DIRS: '' } },
+        settings: isolatedSettings(settings),
         mcpServers: { [BRAND.tools.namespace]: server },
       };
     },

@@ -2906,7 +2906,8 @@ function parseCustomSkillId(skillId: string): string | null {
   return skillName;
 }
 
-function parseRawSkillIdentity(
+/** `readRawSkill`'s identity rule: custom, built-in or a local-folder install (CAN-9911). */
+export function parseRawSkillIdentity(
   skillId: string,
 ): { sourceId: string; skillName: string } | null {
   const lastSlash = skillId.lastIndexOf('/');

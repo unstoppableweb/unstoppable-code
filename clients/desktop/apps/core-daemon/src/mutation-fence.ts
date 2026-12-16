@@ -116,6 +116,20 @@ export interface MutationFenceRegistry {
    */
   assertReady(): void;
   /**
+   * Refuses unless an owner's set holds `hold` on `key`, and refuses as
+   * `admit` does while the owner isn't ready or any other hold fences the
+   * key: a write only that hold permits, such as removing data held for
+   * deletion. Nothing is admitted, counted in flight or reported, so call it
+   * again right before the write lands.
+   */
+  assertHeld(key: string, hold: MutationFenceHold): void;
+  /**
+   * Whether any owner's set holds `hold` on a worktree of `workspaceId`, as
+   * write admission sees the sets: a workspace's retention change is refused
+   * while one of its worktrees is split-locked (CAN-9912 L6 D3-0).
+   */
+  workspaceHeld(workspaceId: string, hold: MutationFenceHold): boolean;
+  /**
    * Opens an activity stream for an owner's client instance. `emit` returns
    * false once the stream has ended. Call the returned close when it ends.
    */
@@ -142,6 +156,16 @@ const HELD_MESSAGES: Record<MutationFenceHold, string> = {
   splitLock: 'This worktree is locked while a pull request is being split.',
   dataCleanup:
     "This worktree's data is being deleted. Retry after deletion finishes.",
+};
+
+/** The refusal of a write only its hold permits, while that hold is absent. */
+const NOT_HELD_MESSAGES: Record<MutationFenceHold, string> = {
+  autoDelete:
+    'This workspace target is not being automatically deleted, so nothing was changed.',
+  archive: 'This worktree is not being archived, so nothing was changed.',
+  splitLock: 'This worktree is not locked for a split, so nothing was changed.',
+  dataCleanup:
+    "This worktree's data is not being deleted, so nothing was changed.",
 };
 
 /** Several holds on one key: the refusal names Auto Delete, then archive, then data cleanup, then a split lock. */
@@ -658,6 +682,33 @@ export function createMutationFenceRegistry(
       };
     },
     assertReady,
+    assertHeld: (key, hold) => {
+      assertReady();
+      const holds = new Set<MutationFenceHold>();
+      for (const fences of owners.values())
+        for (const held of fences.keys.get(key) ?? []) holds.add(held);
+      if (!holds.delete(hold))
+        throw new CanopyOperationError({
+          kind: 'failed_precondition',
+          message: NOT_HELD_MESSAGES[hold],
+          details: { fence: 'notHeld' },
+          retry: { kind: 'never' },
+        });
+      if (holds.size > 0) throw refusal('held', HELD_MESSAGES[heldBy(holds)]);
+    },
+    workspaceHeld: (workspaceId, hold) => {
+      for (const fences of owners.values())
+        for (const [id, key] of fences.placed) {
+          const [placedWorkspaceId, , placedHold] = id.split('\0');
+          if (
+            placedWorkspaceId === workspaceId &&
+            placedHold === hold &&
+            fences.keys.get(key)?.has(hold) === true
+          )
+            return true;
+        }
+      return false;
+    },
     admit: (key, scope, mode = 'write', passing) => {
       if (mode === 'write' && passing !== undefined)
         throw new Error('Only a fence-only admission can pass holds.');

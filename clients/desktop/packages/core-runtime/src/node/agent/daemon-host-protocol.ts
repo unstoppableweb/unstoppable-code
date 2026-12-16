@@ -18,12 +18,16 @@ import {
   type CoreAgentClaudeProcessRecord,
   WorkerAgentSubagentRunParamsSchema,
   WorkerAgentSubagentRunResultSchema,
+  WorkerAgentTurnControlResultSchema,
+  WorkerAgentTurnControlSchema,
   WorkerAgentTurnEventSchema,
   WorkerAgentTurnRunParamsSchema,
   WorkerAgentTurnRunResultSchema,
   type WorkerAgentSubagentRunParams,
   type WorkerAgentSubagentRunResult,
   type WorkerAgentHarness,
+  type WorkerAgentTurnControlParams,
+  type WorkerAgentTurnControlResult,
   type WorkerAgentTurnEvent,
   type WorkerAgentTurnRunParams,
   type WorkerAgentTurnRunResult,
@@ -145,6 +149,25 @@ export interface DaemonAgentHostTurnCancelRequest {
   readonly kind: 'turn.cancel';
   readonly turnRunId: string;
 }
+
+/**
+ * A control for a running turn (CAN-9909 S2). The host answers each one with
+ * `turn.control.result` naming its `requestId`; it serves `answerWait` only.
+ */
+export interface DaemonAgentHostTurnControlRequest {
+  readonly protocol: typeof DAEMON_AGENT_HOST_PROTOCOL;
+  readonly kind: 'turn.control';
+  readonly turnRunId: string;
+  readonly requestId: string;
+  readonly control: WorkerAgentTurnControlParams['control'];
+}
+
+/** Why a host could not apply a control; no text crosses. */
+export const DAEMON_AGENT_HOST_CONTROL_ERRORS = [
+  'run_not_found',
+  'unavailable',
+  'invalid_answers',
+] as const;
 
 /**
  * A subagent run (CAN-9909): always from its portable launch, since the
@@ -286,6 +309,7 @@ export interface DaemonAgentHostRefusal {
 export type DaemonAgentHostServingMessage =
   | DaemonAgentHostTurnRunRequest
   | DaemonAgentHostTurnCancelRequest
+  | DaemonAgentHostTurnControlRequest
   | DaemonAgentHostTurnConsumeRequest
   | DaemonAgentHostTurnRevokeRequest
   | DaemonAgentHostSubagentRunRequest
@@ -338,6 +362,18 @@ export type DaemonAgentHostServingReply =
       readonly kind: 'turn.result';
       readonly turnRunId: string;
       readonly result: WorkerAgentTurnRunResult;
+    }
+  | {
+      readonly kind: 'turn.control.result';
+      readonly turnRunId: string;
+      readonly requestId: string;
+      readonly result: WorkerAgentTurnControlResult;
+    }
+  | {
+      readonly kind: 'turn.control.result';
+      readonly turnRunId: string;
+      readonly requestId: string;
+      readonly error: (typeof DAEMON_AGENT_HOST_CONTROL_ERRORS)[number];
     }
   | {
       readonly kind: 'subagent.result';
@@ -592,6 +628,30 @@ export function parseDaemonAgentHostServingMessage(
           turnRunId: value.turnRunId,
         }
       : null;
+  if (value.kind === 'turn.control') {
+    // Answers are JSON values: read them as this realm's JSON.
+    const control = WorkerAgentTurnControlSchema.safeParse(
+      asJson(value.control),
+    );
+    return hasOnlyKeys(value, [
+      'protocol',
+      'kind',
+      'turnRunId',
+      'requestId',
+      'control',
+    ]) &&
+      isId(value.turnRunId) &&
+      isId(value.requestId) &&
+      control.success
+      ? {
+          protocol: DAEMON_AGENT_HOST_PROTOCOL,
+          kind: 'turn.control',
+          turnRunId: value.turnRunId,
+          requestId: value.requestId,
+          control: control.data,
+        }
+      : null;
+  }
   if (value.kind === 'turn.consume')
     return hasOnlyKeys(value, [
       'protocol',
@@ -765,6 +825,31 @@ export function parseDaemonAgentHostServingReply(
     const result = parseHelperResult(value.result);
     return result
       ? { kind: 'helper.result', helperRunId: value.helperRunId, result }
+      : null;
+  }
+  if (
+    value.kind === 'turn.control.result' &&
+    isId(value.turnRunId) &&
+    isId(value.requestId)
+  ) {
+    const { turnRunId, requestId } = value;
+    if (hasOnlyKeys(value, ['kind', 'turnRunId', 'requestId', 'error'])) {
+      const error = DAEMON_AGENT_HOST_CONTROL_ERRORS.find(
+        (known) => known === value.error,
+      );
+      return error
+        ? { kind: 'turn.control.result', turnRunId, requestId, error }
+        : null;
+    }
+    const result = WorkerAgentTurnControlResultSchema.safeParse(value.result);
+    return hasOnlyKeys(value, ['kind', 'turnRunId', 'requestId', 'result']) &&
+      result.success
+      ? {
+          kind: 'turn.control.result',
+          turnRunId,
+          requestId,
+          result: result.data,
+        }
       : null;
   }
   if (

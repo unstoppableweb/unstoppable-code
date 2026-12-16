@@ -85,6 +85,7 @@ export async function diagnoseInternalRootW5(
     const history = (await readdir(join(source, 'w5'))).filter(
       (name) =>
         name !== 'destructive-lifecycles' &&
+        name !== 'destructive-lifecycles-backup' &&
         !diagnosis.files.some(
           (issue) =>
             issue.path === `w5/${name}` &&

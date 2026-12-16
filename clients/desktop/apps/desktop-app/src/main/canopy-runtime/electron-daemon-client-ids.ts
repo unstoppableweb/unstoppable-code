@@ -64,6 +64,7 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   'electron-main:automation-shared': shared(),
   'electron-main:catalog-blueprints': shared(),
   'electron-main:catalog-cache': shared(),
+  'electron-main:share-resolve': shared(READS),
   'electron-main:catalog-claude-mods': shared(),
   'electron-main:catalog-plugin-writes': shared(),
   'electron-main:catalog-source-list': shared(READS),
@@ -82,6 +83,8 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   'electron-main:collection-shared-write': shared(),
   'electron-main:plugin-shared-read': shared(),
   'electron-main:plugin-shared-write': shared(),
+  'electron-main:skill-shared-read': shared(),
+  'electron-main:skill-shared-write': shared(),
   'electron-main:config-reads': shared(READS),
   'electron-main:config-updates': shared(),
   'electron-main:cost-reads': shared(READS),
@@ -166,6 +169,8 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   'electron-main:org-project-catalog': events(),
   // CAN-9912 L6: the external project import's provider presence query.
   'electron-main:external-provider-presence': shared(READS),
+  // CAN-9912 L6: github:list-user-repos and the resource.list GitHub port.
+  'electron-main:github-repositories': shared(READS),
   'electron-main:operation-reads': events(),
   // CAN-9905 S2: the space notification policy and campaign config mirrors
   // (streams) plus the spaces publish, refresh and set it relays (unary).

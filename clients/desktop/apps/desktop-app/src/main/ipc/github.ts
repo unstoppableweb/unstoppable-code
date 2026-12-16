@@ -3486,6 +3486,8 @@ export function registerGitHubHandlers(
                   prUrl: deferred.prUrl,
                 },
                 getWindow,
+                // The person's own PR status bar action.
+                turnSource: 'person',
               });
               mergeQueueChats.push({
                 repoId,
@@ -3715,6 +3717,8 @@ export function registerGitHubHandlers(
           branchName: request.branchName,
         },
         getWindow,
+        // The person's own PR status bar action.
+        turnSource: 'person',
       });
     },
   );
@@ -3742,6 +3746,8 @@ export function registerGitHubHandlers(
           branchName: request.branchName,
         },
         getWindow,
+        // The person's own PR status bar action.
+        turnSource: 'person',
       });
     },
   );
@@ -3769,17 +3775,22 @@ export function registerGitHubHandlers(
           branchName: request.branchName,
         },
         getWindow,
+        // The person's own PR status bar action.
+        turnSource: 'person',
       });
     },
   );
 
-  // core.integration.resource.list (CAN-4109).
+  // core.integration.github.repositories.read (CAN-9912 L6).
   registerIpcHandler(
     IPC_CHANNELS.githubListUserRepos,
-    async (event: IpcMainInvokeEvent): Promise<GitHubRepoSummary[]> =>
-      listUserReposForIpc(runtime.dispatcher, () =>
-        runtime.resolveCaller(event),
-      ),
+    // core-daemon answers (CAN-9912 L6); main reads no GitHub listing.
+    // The sender is still checked first: only a tracked app window's main
+    // frame may ask, before any daemon query.
+    async (event: IpcMainInvokeEvent): Promise<GitHubRepoSummary[]> => {
+      runtime.resolveCaller(event);
+      return listUserReposForIpc();
+    },
   );
 
   // core.pullRequest.get (CAN-4109).

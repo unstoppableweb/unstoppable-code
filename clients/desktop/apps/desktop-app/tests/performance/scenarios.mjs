@@ -9612,7 +9612,18 @@ async function runFrameSmoothness({
   const area = (name, label, operation) =>
     recordFrameWindow(tasks, name, label, operation);
 
+  const setChatDetail = async (chatDetail) => {
+    await page.evaluate(
+      (value) => window.api.savePreferences({ chatDetail: value }),
+      chatDetail,
+    );
+    await nextPaint(page);
+    await nextPaint(page);
+  };
+
   await openMainPage(page);
+  // The default differs between builds. Pin both before opening the transcript.
+  await setChatDetail('compact');
   await openStressEntry(page);
   await area('chat', 'open_long_transcript', () =>
     recordResponsiveTask(
@@ -9839,22 +9850,14 @@ async function runFrameSmoothness({
       await nextPaint(page);
     }
   };
-  const setChatDetail = async (chatDetail) => {
-    await page.evaluate(
-      (value) => window.api.savePreferences({ chatDetail: value }),
-      chatDetail,
-    );
-    await nextPaint(page);
-    await nextPaint(page);
-  };
   // A sidebar section collapsed and expanded over a loaded sidebar.
   await optionalArea('reveal', 'sidebar_section', () =>
     clickTwice(page.getByTestId('sidebar-section-code-toggle').first()),
   );
-  // The chat detail level changed under an open long transcript.
-  await optionalArea('state', 'chat_detail', async () => {
+  // Two switches per iteration. Keep this separate from the old three-level run.
+  await optionalArea('state', 'chat_detail_two_levels', async () => {
     for (let iteration = 0; iteration < iterations; iteration += 1) {
-      for (const chatDetail of ['detailed', 'compact', 'recent']) {
+      for (const chatDetail of ['detailed', 'compact']) {
         await setChatDetail(chatDetail);
       }
     }

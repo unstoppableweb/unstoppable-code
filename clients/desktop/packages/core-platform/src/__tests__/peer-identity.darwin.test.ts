@@ -1287,8 +1287,12 @@ describe('consumer boundary', () => {
     // Exact membership excludes CLI, renderer, preload, agent, Portal, relay and remote exposure.
     expect(hits).toEqual([
       'apps/core-daemon/src/main.ts',
+      // CAN-9055 B3: main's sealed daemon read, on its bundled worker thread.
+      'apps/desktop-app/src/main/canopy-runtime/daemon-seal-worker.ts',
       'apps/desktop-app/src/main/canopy-runtime/migration-channel.ts',
       'scripts/build-peer-identity.mjs',
+      // CAN-9055 B3: the signed-build smoke that runs those on the real addons.
+      'scripts/smoke-signed-daemon-addon.mjs',
     ]);
   });
 

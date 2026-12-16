@@ -14,10 +14,7 @@ import {
   readPullRequestsOnDaemon,
 } from '../lib/daemon-pull-request-route';
 import { writePullRequestLifecycleOnDaemon } from '../lib/daemon-pull-request-write-route';
-import {
-  isDaemonRoutableCaller,
-  isDaemonRoutableWindowCaller,
-} from './daemon-routable-caller';
+import { isDaemonRoutableCaller } from './daemon-routable-caller';
 import type { CanopyHandlerContext } from '@canopy/core-runtime';
 import type { ElectronDaemonClient } from './electron-daemon-host';
 import type { DaemonPullRequestWriteOperation } from '../lib/daemon-pull-request-write-route';
@@ -151,10 +148,12 @@ export function routePullRequestReadsToDaemon<
 }
 
 /**
- * Routes `core.pullRequest.close` and `.reopen` to the daemon for window IPC
- * callers (CAN-9912). Falls back to the in-process handler on an unselected
- * host, a latched daemon, or a daemon that cannot be reached. Any other
- * refusal is the answer.
+ * Routes `core.pullRequest.close` and `.reopen` to the daemon for every
+ * caller main admitted (CAN-9912; CAN-9913 R1). A latched or unreachable
+ * daemon refuses as `unavailable` when the route fails closed. Only an
+ * unselected host, a write the daemon does not advertise to this peer, and
+ * its no-credential or not-sent refusal write in process. Any other refusal
+ * is the answer.
  *
  * Merge is not routed here: `dispatchedPullRequestMerge` sends a window's
  * merge through the pull request write route before its in-process
@@ -182,11 +181,12 @@ export function routePullRequestLifecycleWritesToDaemon<
       params: P,
       context: CanopyHandlerContext,
     ) => Promise<CorePullRequest>) =>
-    (params, context) => {
-      const fallback = (): Promise<CorePullRequest> =>
-        Promise.resolve(inProcess(params, context));
-      if (!isDaemonRoutableWindowCaller(context.caller)) return fallback();
-      return writePullRequestLifecycleOnDaemon(
+    (params, context) =>
+      // DEBT(R1, CAN-9913): main forwards every caller its dispatcher admitted
+      // (window, relay, Remote Control, agent action, wire) on its own
+      // proven-peer session; remove before Dec 24, once callers bind their
+      // own daemon identity.
+      writePullRequestLifecycleOnDaemon(
         operation,
         params.pullRequestId,
         (session) =>
@@ -194,10 +194,9 @@ export function routePullRequestLifecycleWritesToDaemon<
             signal: session.signal,
             metadata: context.metadata,
           }),
-        fallback,
+        () => Promise.resolve(inProcess(params, context)),
         context.metadata?.idempotencyKey,
       );
-    };
   return {
     ...adapter,
     instructions: {

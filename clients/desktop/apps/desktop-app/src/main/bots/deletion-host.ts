@@ -16,7 +16,6 @@ import {
 } from './deletion';
 import { isBotsExperimentEnabled } from './gate';
 import { getBotRegistryStore } from './store-runtime';
-import type { BotShareHandlers } from '../ipc/bot-share';
 import type * as DaemonBotShareRoute from '../lib/daemon-bots-share-route';
 import { getAllActiveSessionInfos } from '@canopy/core-runtime/node/agent/session';
 
@@ -46,16 +45,9 @@ async function removeTree(path: string): Promise<void> {
   await rm(path, { recursive: true, force: true });
 }
 
-/** CAN-9910: the daemon share route, when core-daemon serves sharing. */
-async function daemonShareRoute(): Promise<typeof DaemonBotShareRoute | null> {
-  const route = await import('../lib/daemon-bots-share-route');
-  return route.isBotShareServedByDaemon() ? route : null;
-}
-
-async function shareHandlers(): Promise<BotShareHandlers> {
-  return (
-    await import('../ipc/bot-share-lazy')
-  ).getRegisteredBotShareHandlers();
+/** CAN-9910: core-daemon's share route; main has no share handlers. */
+function daemonShareRoute(): Promise<typeof DaemonBotShareRoute> {
+  return import('../lib/daemon-bots-share-route');
 }
 
 /**
@@ -75,30 +67,21 @@ export const MAIN_BOT_DELETION_HOST: Pick<
   | 'retentionDays'
   | 'removeBotFiles'
 > = {
-  // CAN-9594: the share IPC's own handlers, so a delete waits in their
-  // per-Bot queue. CAN-9910: where core-daemon serves sharing, that queue
-  // is the daemon's, and main never writes the share record.
+  // CAN-9594, CAN-9910: a delete's share steps run in core-daemon's per-Bot
+  // share queue, the share record's one writer. A daemon that can't be
+  // reached refuses the acceptance and fails the stop, so the delete stops.
   share: {
-    takeDeleteAcceptance: async (botId) => {
-      const daemon = await daemonShareRoute();
-      return daemon
-        ? daemon.takeBotShareDeleteAcceptanceInDaemon(botId)
-        : (await shareHandlers()).takeDeleteAcceptance(botId);
-    },
-    stopForDelete: async (botId, acceptUnreadable) => {
-      const daemon = await daemonShareRoute();
-      return daemon
-        ? daemon.stopBotShareForDeleteInDaemon(botId, acceptUnreadable)
-        : (await shareHandlers()).stopForDelete(botId, acceptUnreadable);
-    },
+    takeDeleteAcceptance: async (botId) =>
+      (await daemonShareRoute()).takeBotShareDeleteAcceptanceInDaemon(botId),
+    stopForDelete: async (botId, acceptUnreadable) =>
+      (await daemonShareRoute()).stopBotShareForDeleteInDaemon(
+        botId,
+        acceptUnreadable,
+      ),
     // A failed restore's undo writes the tombstone back only inside the
-    // share queue. Main can't run it in the daemon's queue, so where the
-    // daemon serves sharing the Bot stays restored (the deletion owner logs
-    // it), as on core-daemon's own delete.
-    runIfUnshared: async (botId, run) =>
-      (await daemonShareRoute())
-        ? false
-        : (await shareHandlers()).runIfUnshared(botId, run),
+    // share queue. Main can't run it in the daemon's queue, so the Bot stays
+    // restored (the deletion owner logs it), as on core-daemon's own delete.
+    runIfUnshared: () => Promise.resolve(false),
   },
   hasRunningTurns: (projectId) =>
     Promise.resolve().then(() =>

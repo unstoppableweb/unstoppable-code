@@ -5,7 +5,7 @@ import {
   trackedCodexMarketplaces,
 } from './codex-load-errors';
 import { z } from 'zod';
-import { readFile, stat } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { isMissingFileError } from '@canopy/desktop-shared/node/lib/fs-utils';
 import { recordedListingName } from '@canopy/desktop-shared/lib/plugin-listing-name';
@@ -37,11 +37,7 @@ import {
   readPreferencesFile,
   updatePreferencesFile,
 } from '../lib/preferences-store';
-import {
-  getMcpServersIndexFilePath,
-  getMcpServerFilePath,
-  getCollectionConfigFilePath,
-} from '../lib/paths';
+import { getMcpServersIndexFilePath, getMcpServerFilePath } from '../lib/paths';
 import {
   runSerializedPluginMutation,
   setRemoteControlMcpConfigEnabled,
@@ -74,6 +70,7 @@ import {
   readCollectionIndex,
   readCollectionIndexForContext,
   readCollectionConfig,
+  readCollectionForBackgroundInventory,
   readCollectionConfigForContext,
   readLocalCollectionSnapshot,
   saveCollectionConfig,
@@ -589,8 +586,10 @@ export const installedItemService = createInstalledItemStatusService({
     );
   },
   async reconcileDeviceRemoval(serverId, recovery, reconcile) {
-    const { mcpConfigRepository } = await import('../mcp/config-store');
-    return mcpConfigRepository.reconcileRemoved(
+    // CAN-10223: the daemon reads the receipt; main holds the server lease.
+    const { reconcileForcedDeviceMcpRemoval } =
+      await import('../ipc/mcp-servers');
+    return reconcileForcedDeviceMcpRemoval(
       serverId,
       recovery.recoveryId,
       reconcile,
@@ -631,18 +630,10 @@ export const installedItemService = createInstalledItemStatusService({
           );
         return;
       }
-      const exists = await stat(getCollectionConfigFilePath(ref.collectionId))
-        .then(() => true)
-        .catch((error: unknown) => {
-          if (
-            error instanceof Error &&
-            'code' in error &&
-            error.code === 'ENOENT'
-          )
-            return false;
-          throw error;
-        });
-      if (exists)
+      // The daemon owns <data>/collections (CAN-10233): a config it can't
+      // read still exists, and a store outage throws.
+      const read = await readCollectionForBackgroundInventory(ref.collectionId);
+      if (read.status !== 'missing')
         throw new Error(
           'Installed item is unavailable in the current account context.',
         );

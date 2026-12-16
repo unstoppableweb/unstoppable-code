@@ -2,20 +2,19 @@
  * The shared Bots section in the desktop sidebar (BOTS-08). While the `bots`
  * Labs experiment is on and the registry has loaded, the section replaces
  * the Orchestrator nav row (decision D1): the default Bot is its first row
- * unless the person pins another above it. The Orchestrator's existing chats
- * list under its row exactly as under the nav row while Bots is off; its
- * row opens its Primary chat. Custom Bot rows list no Tasks; a custom Bot's
- * page holds its chats as tabs. Each Orchestrator chat row offers Archive,
- * run by the Orchestrator page that owns it (CAN-9018). Bot rows carry
+ * unless the person pins another above it. Each Bot is one row (CAN-10248):
+ * its row opens its Primary chat, for the Orchestrator and custom Bots alike,
+ * and the Bot page's Conversations lists its other chats, Tasks and channel
+ * conversations. Only a migration main still holds is listed under the
+ * Orchestrator's row, until it finishes (CAN-9556 Rule P). Bot rows carry
  * the person's placement menus (Pin to top, Pin to project, Hide from
  * sidebar), written through the registry; the
  * header's ••• lists hidden Bots. Hide from sidebar hides the row only: the
  * Bot keeps running. Archive (BOTS-56) opens the Bots list to confirm it.
  * The header's **+** opens New Bot (BOTS-26) over the current page and opens
  * the Bot once created. Off, the sidebar is exactly as before.
- * Every row shows its Bot's working spinner and unread dot (CAN-8950). The
- * Orchestrator's row also shows a question any of its chats waits on, its
- * Primary's included (CAN-9517).
+ * Every row shows its Bot's working spinner and unread dot across all its
+ * chats (CAN-8950), and a question any of them waits on (CAN-9517).
  */
 import {
   useCallback,
@@ -48,13 +47,10 @@ import {
   type BotRowStatus,
   type BotsMenuProject,
 } from '@canopy/ui-app/bots';
-import type { CoworkWorkEntryMeta } from '@canopy/desktop-shared/types';
 import {
-  AppAdvisorSidebarEntries,
   refreshAppAdvisorSidebarEntries,
   useAppAdvisorEntryListRevision,
 } from '@/components/app-advisor/AppAdvisorSidebarEntries';
-import { CHATS_SECTION_VISIBLE_ENTRIES } from '@canopy/ui-app';
 import { useAutomationScope } from '@/hooks/useAutomationScope';
 import { useBotsListFocusStore } from '@/stores/botsListFocusStore';
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
@@ -67,6 +63,7 @@ import { isRemoteWindow } from '@/client/relay-call';
 import { useDesktopSuggestedBots } from './useDesktopSuggestedBots';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 import { useBotOpeningStore } from '@/stores/botOpeningStore';
+import { setBotConversationsMigrate } from '@/stores/botConversationsStore';
 import {
   useChatSidebarStore,
   type ChatSidebarState,
@@ -130,11 +127,6 @@ function customBotsWaiting(
 }
 
 export interface DesktopBotsSidebarInput {
-  /** The Orchestrator's listed chats (`useAppAdvisorSidebarEntries`). */
-  readonly appAdvisorEntries: readonly CoworkWorkEntryMeta[];
-  readonly appAdvisorActiveEntryId: string | null;
-  /** The Orchestrator page shows docked in this window. */
-  readonly appAdvisorDocked: boolean;
   /** The Orchestrator is open in any layout. */
   readonly appAdvisorOpen: boolean;
   readonly appAdvisorThinking: boolean;
@@ -222,9 +214,6 @@ export function useDesktopBotsSidebar(
     [projectsInContext],
   );
   const {
-    appAdvisorEntries,
-    appAdvisorActiveEntryId,
-    appAdvisorDocked,
     appAdvisorOpen,
     appAdvisorThinking,
     appAdvisorUnread,
@@ -241,31 +230,10 @@ export function useDesktopBotsSidebar(
     readonly botId: string;
     readonly pinnedProjectId: string;
   } | null>(null);
-  const showChats = appAdvisorEntries.length > 0;
-  // Docked, an Orchestrator chat listed under its row that is active carries
-  // the selection, as under the nav row; otherwise (its Primary chat, or the
-  // Orchestrator open elsewhere) the Orchestrator row is selected. A custom
-  // Bot shown carries the selection on its own row.
-  const selectedBotId = useMemo((): string | null => {
-    if (shownCustomBotId !== null) return shownCustomBotId;
-    if (!appAdvisorOpen) return null;
-    if (appAdvisorDocked) {
-      const chatSelected =
-        showChats &&
-        !collapsed &&
-        appAdvisorEntries.some((entry) => entry.id === appAdvisorActiveEntryId);
-      return chatSelected ? null : APP_ADVISOR_BOT_ID;
-    }
-    return APP_ADVISOR_BOT_ID;
-  }, [
-    appAdvisorActiveEntryId,
-    appAdvisorDocked,
-    appAdvisorEntries,
-    appAdvisorOpen,
-    collapsed,
-    shownCustomBotId,
-    showChats,
-  ]);
+  // The shown Bot's row carries the selection, whichever of its
+  // conversations the page shows: its row is the one way into it (CAN-10248).
+  const selectedBotId =
+    shownCustomBotId ?? (appAdvisorOpen ? APP_ADVISOR_BOT_ID : null);
   const selectedPinnedProjectId =
     openedFrom !== null && openedFrom.botId === selectedBotId
       ? openedFrom.pinnedProjectId
@@ -363,8 +331,15 @@ export function useDesktopBotsSidebar(
     onSettled: refreshAppAdvisorSidebarEntries,
     listRevision: useAppAdvisorEntryListRevision(),
   });
-  const onMigrate = migration.available ? migration.open : undefined;
   const { pending: pendingMigrations, open: resumeMigration } = migration;
+  // The Bot page's Conversations offers Migrate into a Bot on the
+  // Orchestrator's conversations; this section owns the migration's dialog.
+  const migrateAvailable = visible && migration.available;
+  useEffect(() => {
+    if (!migrateAvailable) return undefined;
+    setBotConversationsMigrate(resumeMigration);
+    return (): void => setBotConversationsMigrate(null);
+  }, [migrateAvailable, resumeMigration]);
   // CAN-9818: the organization's suggestions the member hasn't added. None in
   // a window that controls another computer: the Bots here are that
   // computer's, which serves its suggestions to browsers only (CAN-9877).
@@ -377,38 +352,19 @@ export function useDesktopBotsSidebar(
   const onCollapsedChange = useCallback((next: boolean): void => {
     useSidebarStore.getState().setOrchestratorCollapsed(next);
   }, []);
-  // The Orchestrator's existing chats list under its row, as they do under
-  // the nav row while Bots is off: the newest five, the rest behind More,
-  // like the Chats section (CAN-9031). A migration main still holds is
-  // listed above them, even once its task's row is gone (CAN-9556 Rule P).
-  const renderBotChildren = useCallback(
+  // A migration main still holds is listed under the Orchestrator's row
+  // until it finishes, even once its task left the Orchestrator's
+  // conversations (CAN-9556 Rule P). Migrate into a Bot itself is offered on
+  // those conversations in the Bot page's Conversations.
+  const renderBotNotices = useCallback(
     (botId: string): ReactNode =>
-      botId === APP_ADVISOR_BOT_ID &&
-      (showChats || pendingMigrations.length > 0) ? (
-        <>
-          <LegacyTaskMigrationPendingEntries
-            pending={pendingMigrations}
-            onResume={resumeMigration}
-          />
-          {showChats ? (
-            <AppAdvisorSidebarEntries
-              entries={appAdvisorEntries}
-              docked={appAdvisorDocked}
-              maxEntries={CHATS_SECTION_VISIBLE_ENTRIES}
-              archiveOnHover
-              {...(onMigrate === undefined ? {} : { onMigrate })}
-            />
-          ) : null}
-        </>
+      botId === APP_ADVISOR_BOT_ID && pendingMigrations.length > 0 ? (
+        <LegacyTaskMigrationPendingEntries
+          pending={pendingMigrations}
+          onResume={resumeMigration}
+        />
       ) : null,
-    [
-      appAdvisorDocked,
-      appAdvisorEntries,
-      onMigrate,
-      pendingMigrations,
-      resumeMigration,
-      showChats,
-    ],
+    [pendingMigrations, resumeMigration],
   );
   const section = visible ? (
     <>
@@ -422,7 +378,7 @@ export function useDesktopBotsSidebar(
         onOpenBotSettings={onOpenBotSettings}
         onShareBot={onShareBot}
         statusFor={statusFor}
-        renderBotChildren={renderBotChildren}
+        renderBotNotices={renderBotNotices}
         actions={actions}
         projects={projects}
         writeFailure={writeFailure}

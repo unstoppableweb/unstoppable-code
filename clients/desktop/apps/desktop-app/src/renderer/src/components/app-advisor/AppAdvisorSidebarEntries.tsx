@@ -28,6 +28,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type JSX,
   type ReactNode,
@@ -43,13 +44,26 @@ import {
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { CHAT_UNIT_LABEL_PLURAL } from '@canopy/protocol';
 import {
+  ActionMenuItems,
+  ActionMenuRowStyle,
+  Button,
+  Menu,
   SidebarMoreRow,
+  Tooltip,
   WorkEntryRow,
   WorkEntryRowMenuItems,
+  type ActionMenuItem,
   type WorkEntryRowMenuContext,
 } from '@canopy/ui-shared/components';
-import { AgentIcon } from '@canopy/ui-shared/icons/AppIcons';
-import { MIGRATE_TO_BOT_COPY } from '@canopy/ui-app/bots';
+import {
+  AgentIcon,
+  ArchiveIcon,
+  MoreHorizontalIcon,
+} from '@canopy/ui-shared/icons/AppIcons';
+import {
+  BOT_CONVERSATIONS_COPY,
+  MIGRATE_TO_BOT_COPY,
+} from '@canopy/ui-app/bots';
 import {
   ARCHIVE_TOOLTIP,
   SidebarListMemoryContext,
@@ -164,24 +178,60 @@ function hasUnmirroredUnread(
 }
 
 /**
+ * Whether a listed chat holds a saved unread this window's mirror hasn't
+ * loaded yet (left unread before a restart, or changed in the Bot window):
+ * the Bot's one sidebar row shows it too, now that its chats have no rows
+ * there (CAN-10248).
+ */
+export function useEntriesSavedUnread(
+  entries: readonly CoworkWorkEntryMeta[],
+  botId: BotId = APP_ADVISOR_BOT_ID,
+): boolean {
+  const prefix = entryKeyPrefix(botId);
+  return useChatSidebarStore((s) =>
+    entries.some((entry) =>
+      hasUnmirroredUnread(entry, s.worktrees[`${prefix}${entry.id}`]),
+    ),
+  );
+}
+
+const NO_ENTRIES: readonly CoworkWorkEntryMeta[] = [];
+
+/**
  * A Bot's listed chats: the Orchestrator's by default, or a custom Bot's
- * Tasks from its own workspace (CAN-8614).
+ * Tasks from its own workspace (CAN-8614). `enabled` false lists nothing,
+ * for a host that has no Bot to list yet. It polls while `docked`, and,
+ * unless `pollUnmirrored` is false, while a listed chat holds a saved unread
+ * this window's mirror hasn't loaded; a host that decides polling itself
+ * turns that off.
  */
 export function useAppAdvisorSidebarEntries(
   docked: boolean,
   botId: BotId = APP_ADVISOR_BOT_ID,
+  enabled = true,
+  pollUnmirrored = true,
 ): readonly CoworkWorkEntryMeta[] {
   const prefix = entryKeyPrefix(botId);
-  const [entries, setEntries] = useState<CoworkWorkEntryMeta[]>([]);
+  // Tagged with their Bot, so a switch never shows one Bot's chats as
+  // another's while the new list loads.
+  const [listed, setListed] = useState<{
+    readonly botId: BotId;
+    readonly entries: readonly CoworkWorkEntryMeta[];
+  } | null>(null);
+  const entries =
+    enabled && listed !== null && listed.botId === botId
+      ? listed.entries
+      : NO_ENTRIES;
   const listRevision = useEntryListRevision((s) => s.revision);
   // A read in the separate Orchestrator window can change the list summary
   // without changing any of this window's mirror tabs.
   const pollEntries = useChatSidebarStore(
     (s) =>
       docked ||
-      entries.some((entry) =>
-        hasUnmirroredUnread(entry, s.worktrees[`${prefix}${entry.id}`]),
-      ),
+      (pollUnmirrored &&
+        entries.some((entry) =>
+          hasUnmirroredUnread(entry, s.worktrees[`${prefix}${entry.id}`]),
+        )),
   );
   // Changes when an Orchestrator chat is added, starts or stops, or turns
   // unread: the moments its list can change while its page is elsewhere.
@@ -199,6 +249,7 @@ export function useAppAdvisorSidebarEntries(
   );
 
   useEffect(() => {
+    if (!enabled) return undefined;
     let cancelled = false;
     let loading = false;
     const load = (): void => {
@@ -208,7 +259,10 @@ export function useAppAdvisorSidebarEntries(
         .list({ projectId: projectIdForBotId(botId) })
         .then((response): void => {
           if (!cancelled) {
-            setEntries(orderEntries(response.entries.filter(isListedEntry)));
+            setListed({
+              botId,
+              entries: orderEntries(response.entries.filter(isListedEntry)),
+            });
           }
         })
         .catch((error: unknown) => {
@@ -226,7 +280,7 @@ export function useAppAdvisorSidebarEntries(
       cancelled = true;
       if (timer !== undefined) window.clearInterval(timer);
     };
-  }, [docked, chatsSignature, pollEntries, botId, listRevision]);
+  }, [docked, chatsSignature, pollEntries, botId, listRevision, enabled]);
 
   return entries;
 }
@@ -474,5 +528,155 @@ export function AppAdvisorSidebarEntries({
         />
       )}
     </div>
+  );
+}
+
+const CONVERSATION_ACTIONS_LABEL = BOT_CONVERSATIONS_COPY.rowActions;
+
+/**
+ * The actions an Orchestrator conversation offered under its sidebar row,
+ * beside its row in the Bot page's Conversations instead (CAN-10248):
+ * Migrate into a Bot, while the Bots section offers it (CAN-9556), and
+ * Archive, with the same confirmation, run by the Orchestrator page
+ * (CAN-9018). Both are held with the reason while the chat has live work.
+ */
+export function OrchestratorConversationActions(
+  props: OrchestratorConversationActionsProps,
+): JSX.Element {
+  // A long list keeps one button per row; the removal state and its store
+  // reads start only once the person opens that row's menu.
+  const [activated, setActivated] = useState(false);
+  if (activated) return <LiveOrchestratorConversationActions {...props} />;
+  return (
+    <Tooltip label={CONVERSATION_ACTIONS_LABEL}>
+      <Button
+        variant="ghost"
+        size="compact"
+        iconOnly
+        iconShape="nested-menu"
+        aria-label={CONVERSATION_ACTIONS_LABEL}
+        aria-haspopup="menu"
+        aria-expanded={false}
+        onClick={(): void => setActivated(true)}
+        data-testid={`${props.testIdPrefix}-actions-${props.entry.id}`}
+      >
+        <MoreHorizontalIcon size={16} aria-hidden="true" />
+      </Button>
+    </Tooltip>
+  );
+}
+
+interface OrchestratorConversationActionsProps {
+  readonly entry: Pick<CoworkWorkEntryMeta, 'id' | 'title'>;
+  readonly onMigrate: ((task: LegacyTask) => void) | null;
+  readonly testIdPrefix: string;
+}
+
+function LiveOrchestratorConversationActions({
+  entry,
+  onMigrate,
+  testIdPrefix,
+}: OrchestratorConversationActionsProps): JSX.Element {
+  const workspaceId = projectIdForBotId(APP_ADVISOR_BOT_ID);
+  // Mounted by the click that opens the menu.
+  const [open, setOpen] = useState(true);
+  const anchorRef = useRef<HTMLButtonElement>(null);
+  const {
+    removalDisabledReason,
+    confirmingRemoval,
+    begin,
+    cancel,
+    confirm,
+    busy,
+    blockedReason,
+    confirmDisabled,
+  } = useWorkEntryRemovalConfirmation({
+    workspaceId,
+    entryId: entry.id,
+    onDelete: archiveOrchestratorEntry,
+  });
+  const testId = `${testIdPrefix}-actions-${entry.id}`;
+  const items: ActionMenuItem[] = [
+    ...(onMigrate === null
+      ? []
+      : [
+          {
+            key: 'migrate',
+            label: MIGRATE_TO_BOT_COPY.action,
+            icon: <AgentIcon />,
+            disabled: removalDisabledReason !== undefined,
+            ...(removalDisabledReason === undefined
+              ? {}
+              : { tooltip: removalDisabledReason }),
+            testId: `${testId}-migrate`,
+            onSelect: (): void =>
+              onMigrate({ id: entry.id, title: entry.title }),
+          },
+        ]),
+    {
+      key: 'archive',
+      label: BOT_CONVERSATIONS_COPY.archive,
+      icon: <ArchiveIcon />,
+      disabled: removalDisabledReason !== undefined || busy,
+      tooltip: removalDisabledReason ?? ARCHIVE_TOOLTIP,
+      separatorBefore: onMigrate !== null,
+      testId: `${testId}-archive`,
+      onSelect: (): void => begin('archive'),
+    },
+  ];
+  return (
+    <>
+      <Tooltip label={CONVERSATION_ACTIONS_LABEL}>
+        <Button
+          ref={anchorRef}
+          variant="ghost"
+          size="compact"
+          iconOnly
+          iconShape="nested-menu"
+          aria-label={CONVERSATION_ACTIONS_LABEL}
+          aria-haspopup="menu"
+          aria-expanded={open}
+          onClick={(): void => setOpen(!open)}
+          data-testid={testId}
+        >
+          <MoreHorizontalIcon size={16} aria-hidden="true" />
+        </Button>
+      </Tooltip>
+      <Menu
+        open={open}
+        onOpenChange={setOpen}
+        anchorRef={anchorRef}
+        placement="bottom-right"
+        className="w-56"
+        aria-label={CONVERSATION_ACTIONS_LABEL}
+        data-testid={`${testId}-menu`}
+      >
+        <ActionMenuRowStyle>
+          <ActionMenuItems
+            items={items}
+            onSelect={(item): void => {
+              setOpen(false);
+              item.onSelect?.();
+            }}
+          />
+        </ActionMenuRowStyle>
+      </Menu>
+      {confirmingRemoval !== null && (
+        <WorkEntryRemovalConfirmDialog
+          projectId={workspaceId}
+          entryId={entry.id}
+          mode={confirmingRemoval}
+          entryTitle={entry.title}
+          // Archive keeps the chat until it is deleted; no retention applies.
+          retentionDays={resolveArchiveRetentionDays('app-advisor', undefined)}
+          rowTestId={testId}
+          busy={busy}
+          blockedReason={blockedReason}
+          confirmDisabled={confirmDisabled}
+          onCancel={cancel}
+          onConfirm={(): void => void confirm()}
+        />
+      )}
+    </>
   );
 }

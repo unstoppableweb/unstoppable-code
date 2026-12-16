@@ -21,6 +21,13 @@ import {
 } from '@canopy/core-runtime/node';
 import { worktreeStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { readCodeGraphWorkspaceBases } from '@canopy/core-runtime/node/code-graph/workspace-bases';
+import {
+  evaluateDaemonStorageWrite,
+  STORAGE_OWNERSHIP,
+  StorageWriteRefusedError,
+  type StorageOwnershipRow,
+} from '@canopy/core-runtime/storage';
+import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import { desktopSharedCanopyJsonSource } from './canopy-json-source';
 import {
   codeGraphBuildFailedError,
@@ -243,6 +250,8 @@ export interface DaemonCodeGraphOptions {
   readonly preferences?: CodeGraphPreferenceSource;
   /** The shadow writer base builds pin in process; absent, none builds. */
   readonly repoShadow?: () => WorkerGitRepoShadowHost | undefined;
+  /** The rows worktree graph writes are checked against; the compiled manifest by default. */
+  readonly ownership?: readonly StorageOwnershipRow[];
 }
 
 interface ResolvedWorktree {
@@ -312,6 +321,27 @@ export async function createDaemonCodeGraphModule(
   const dbPath = (workspaceId: string, worktreeId: string): string =>
     join(graphDir(workspaceId, worktreeId), 'graph.db');
   const launchSignal = new AbortController();
+
+  /**
+   * The daemon's check of its own worktree graph writes (CAN-8965): builds,
+   * seeds, summary repairs and snapshot imports, refused before any host
+   * runs, as Electron's build runner refuses its own. Workspace base graphs
+   * are another store and are not checked here.
+   */
+  const worktreeGraphWriteRefusal = (): StorageWriteRefusedError | null => {
+    const decision = evaluateDaemonStorageWrite(
+      'worktree_code_graph',
+      options.ownership ?? STORAGE_OWNERSHIP,
+      hostOperatingSystem(),
+    );
+    return decision.allowed
+      ? null
+      : new StorageWriteRefusedError(
+          'worktree_code_graph',
+          'daemon',
+          decision.reason,
+        );
+  };
 
   const accounted = (
     host: ExecutionHostProcess,
@@ -1012,14 +1042,22 @@ export async function createDaemonCodeGraphModule(
   }
 
   const queueWorker = createCodeGraphBuildQueueWorker({
-    build: (graphScope) =>
-      graphScope.kind !== 'worktree'
-        ? buildBases(graphScope)
-        : graphScope.background?.trigger === 'summary-repair'
-          ? repairWorktree(graphScope)
-          : graphScope.mode === 'seed'
-            ? seedWorktree(graphScope)
-            : buildWorktree(graphScope),
+    build: (graphScope) => {
+      if (graphScope.kind !== 'worktree') return buildBases(graphScope);
+      const refusal = worktreeGraphWriteRefusal();
+      if (refusal)
+        return Promise.reject(
+          new CanopyOperationError(
+            codeGraphUnavailableError().payload,
+            refusal,
+          ),
+        );
+      return graphScope.background?.trigger === 'summary-repair'
+        ? repairWorktree(graphScope)
+        : graphScope.mode === 'seed'
+          ? seedWorktree(graphScope)
+          : buildWorktree(graphScope);
+    },
     queueStatus: () => builds.queueStatus(),
     reorderQueue: (request) => builds.reorderQueue(request),
     cancelQueueItem: (queueItemId) => builds.cancelQueueItem(queueItemId),
@@ -1073,7 +1111,15 @@ export async function createDaemonCodeGraphModule(
     exportSnapshot: (params, signal) =>
       scoped(params.scope, () => snapshotWorker.exportSnapshot(params, signal)),
     importSnapshot: (params, signal) =>
-      scoped(params.scope, () => snapshotWorker.importSnapshot(params, signal)),
+      worktreeGraphWriteRefusal()
+        ? Promise.resolve({
+            ok: false,
+            request: 'failed-precondition',
+            message: 'Code graph imports are unavailable for this worktree.',
+          })
+        : scoped(params.scope, () =>
+            snapshotWorker.importSnapshot(params, signal),
+          ),
   });
 
   return defineRuntimeModule({

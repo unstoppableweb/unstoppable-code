@@ -16,6 +16,7 @@ import {
 } from '@/lib/bots/bot-chat-seen';
 import { markSeenBotChatRead } from '@/stores/appAdvisorStore';
 import { useChatSidebarStore } from '@/stores/chatSidebarStore';
+import { useChatStore } from '@/stores/chatStore';
 import { useCurrentUiStateStore } from '@/stores/currentUiStateStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
@@ -39,6 +40,13 @@ setBotRendererShownEntrySource(() => {
     : null;
 });
 
+/** The chat the Bot page last reported it shows, when it reports one. */
+function readReportedChat(slice: unknown): string {
+  if (typeof slice !== 'object' || slice === null) return '';
+  const chatId: unknown = Reflect.get(slice, 'activeChatId');
+  return typeof chatId === 'string' ? chatId : '';
+}
+
 /** The seen Bot chat, re-rendering when any input of the rule changes. */
 function useSeenBotChat(): SeenBotChat | null {
   // Subscribed for their changes; the rule reads them itself.
@@ -58,13 +66,26 @@ export function useSeenBotChatRead(): void {
   const loaded = useChatSidebarStore((state) =>
     key === null ? false : key in state.worktrees,
   );
-  // A hydration that lands after the slice exists can still bring an unread.
-  const anyUnread = useChatSidebarStore(
-    (state) =>
-      key !== null &&
-      (state.worktrees[key]?.tabs.some((tab) => tab.unread === true) ?? false),
+  // A hydration that lands after the slice exists can still bring an unread,
+  // and in a Bot's Primary scope a chat left unread beside the shown one must
+  // not hide a new unread on the shown one (CAN-10248).
+  const unreadTabs = useChatSidebarStore((state) =>
+    key === null
+      ? ''
+      : (state.worktrees[key]?.tabs ?? [])
+          .filter((tab) => tab.unread === true)
+          .map((tab) => tab.id)
+          .join(','),
+  );
+  // Only the chat on screen is read in a Primary scope: switching to another
+  // of its chats reads that one.
+  const shownTab = useChatStore((state) =>
+    key === null ? null : (state.worktreeChats[key]?.activeTabId ?? null),
+  );
+  const reportedChat = useCurrentUiStateStore((state) =>
+    readReportedChat(state.slices['appAdvisor.window']),
   );
   useEffect(() => {
     if (key !== null) markSeenBotChatRead();
-  }, [key, loaded, anyUnread]);
+  }, [key, loaded, unreadTabs, shownTab, reportedChat]);
 }

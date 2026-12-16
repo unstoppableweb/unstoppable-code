@@ -58,9 +58,10 @@ function routedStore(
     readCopilotAuthority: () => store.readCopilotAuthority(),
     writeCopilotAuthority: (update) => store.writeCopilotAuthority(update),
     readMigrationJournal: () => store.readMigrationJournal(),
+    readMigrationSnapshot: (slot) => store.readMigrationSnapshot(slot),
     writeMigrationJournal: (update) => store.writeMigrationJournal(update),
-    commitEntry: (sequence, draft) =>
-      routed(sequence, () => store.commitEntry(sequence, draft)),
+    commitEntry: (sequence, draft, admit) =>
+      routed(sequence, () => store.commitEntry(sequence, draft, admit)),
     commitTombstone: (sequence, revision) =>
       routed(sequence, () => store.commitTombstone(sequence, revision)),
     pruneTombstones: (entryIds) => store.pruneTombstones(entryIds),

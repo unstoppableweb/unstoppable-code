@@ -68,6 +68,11 @@ export const HOSTED_DELEGATION_MAX_MS = 10 * 60_000;
  * `linear` is not a messaging channel either: it names the first-party
  * connection a member's Linear account link holds (CAN-10227), which never
  * opens a session; its call profile allows nothing.
+ *
+ * `bot-triggers` is not a messaging channel either: it is the web's Bot
+ * trigger delivery (CAN-10230), which may only hand the member's queued
+ * trigger events to their computer (`bot-triggers:deliver`), never reach the
+ * Orchestrator or name a Bot. An older desktop refuses it at the handshake.
  */
 export const HOSTED_FIRST_PARTY_CLIENTS = [
   'slack',
@@ -76,6 +81,7 @@ export const HOSTED_FIRST_PARTY_CLIENTS = [
   'webhook',
   'webhook-workflow',
   'linear',
+  'bot-triggers',
 ] as const;
 export type HostedFirstPartyClient =
   (typeof HOSTED_FIRST_PARTY_CLIENTS)[number];

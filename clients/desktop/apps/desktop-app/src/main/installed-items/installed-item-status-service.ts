@@ -31,6 +31,7 @@ import type {
   ForceMcpRemovalResult,
   McpRemovalRecovery,
 } from '@canopy/protocol/mcp-removal';
+import { readErrorClassification } from '@canopy/protocol/app-errors/classification';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import { disabledInstalledItemIntentKeys } from './disabled-installed-item-intents';
 import { McpOrdinaryRemovalError } from '../mcp/config-removal-service';
@@ -269,6 +270,34 @@ function rejectedAfterServerUnlink(error: unknown): boolean {
   );
 }
 
+/**
+ * A classified background-service outage keeps the route's own reason
+ * (CAN-10223, q-69); forced removal's route raises it before anything is
+ * sent. Any other cause keeps generic text. Structural, like the diagnostic
+ * above.
+ */
+function serviceOutageMessage(error: unknown): string | undefined {
+  if (
+    readErrorClassification(error)?.code !== 'external.service_unavailable' ||
+    typeof error !== 'object' ||
+    error === null ||
+    !('payload' in error)
+  )
+    return undefined;
+  const { payload } = error;
+  if (
+    typeof payload !== 'object' ||
+    payload === null ||
+    !('kind' in payload) ||
+    payload.kind !== 'unavailable' ||
+    !('message' in payload) ||
+    typeof payload.message !== 'string' ||
+    payload.message.length === 0
+  )
+    return undefined;
+  return payload.message;
+}
+
 function selectionFor(
   ref: InstalledItemRef,
   record?: InstalledItemRecord,
@@ -437,6 +466,11 @@ function sameReceipt(
 export function createInstalledItemStatusService(
   port: InstalledItemStatusPort,
 ): {
+  /**
+   * Reconciles the saved uninstall bound to `recoveryId` after the caller's
+   * own force completed. It never resumes force: the receipt fence re-reads
+   * the receipt and requires the definition still absent before pruning.
+   */
   finishDeviceMcpRemoval(
     this: void,
     serverId: string,
@@ -1175,6 +1209,9 @@ export function createInstalledItemStatusService(
             recoveryReceipt = migrated;
           };
           // Receipt-bound retries confirm inside their fenced reconciliation.
+          // A finishing call (`expectedRecoveryId`) reconciles the outcome its
+          // own force already produced: it never forces, clears or confirms
+          // again, and the fence below still requires a complete receipt.
           let serverRemoved = false;
           let legacyAbsenceConfirmed = false;
           try {
@@ -1187,25 +1224,27 @@ export function createInstalledItemStatusService(
             )
               throw new Error('Invalid device MCP uninstall references.');
             if (recoveryReceipt.mcpRemoval?.version === 1) {
-              const recovery = recoveryReceipt.mcpRemoval;
-              const outcome = await authorizedEffect(admission, () =>
-                port.resumeDeviceRemoval
-                  ? port.resumeDeviceRemoval(
-                      deviceTarget.serverId,
-                      recovery,
-                      admission?.validateCurrent,
-                    )
-                  : Promise.resolve(undefined),
-              );
-              if (
-                outcome?.status !== 'complete' ||
-                outcome.serverId !== deviceTarget.serverId ||
-                outcome.recoveryId !== recovery.recoveryId ||
-                !outcome.custody ||
-                !outcome.credentials ||
-                outcome.index !== 'complete'
-              )
-                throw new Error('Device MCP removal is incomplete.');
+              if (expectedRecoveryId === undefined) {
+                const recovery = recoveryReceipt.mcpRemoval;
+                const outcome = await authorizedEffect(admission, () =>
+                  port.resumeDeviceRemoval
+                    ? port.resumeDeviceRemoval(
+                        deviceTarget.serverId,
+                        recovery,
+                        admission?.validateCurrent,
+                      )
+                    : Promise.resolve(undefined),
+                );
+                if (
+                  outcome?.status !== 'complete' ||
+                  outcome.serverId !== deviceTarget.serverId ||
+                  outcome.recoveryId !== recovery.recoveryId ||
+                  !outcome.custody ||
+                  !outcome.credentials ||
+                  outcome.index !== 'complete'
+                )
+                  throw new Error('Device MCP removal is incomplete.');
+              }
             } else if (recoveryReceipt.mcpRemoval?.version === 2) {
               const recovery = recoveryReceipt.mcpRemoval;
               await authorizedEffect(admission, () =>
@@ -1312,8 +1351,8 @@ export function createInstalledItemStatusService(
                 serverRemoved = false;
               }
             }
-            // The result keeps generic text; only an allowlisted summary of
-            // the cause is logged.
+            // The result keeps generic text unless the service reported its
+            // own outage; only an allowlisted summary of the cause is logged.
             port.logError?.(
               `[installed-items] Saved uninstall of device MCP server ${loggableDeviceServerId(deviceTarget.serverId)} is incomplete`,
               uninstallFailureDiagnostic(error),
@@ -1322,6 +1361,7 @@ export function createInstalledItemStatusService(
               target: deviceTarget,
               code: 'uninstall_incomplete',
               message:
+                serviceOutageMessage(error) ??
                 'Uninstall is incomplete. Retry to reconcile remaining installations and saved references.',
               retryable: true,
               ...(serverRemoved ? { serverRemoved: true } : {}),

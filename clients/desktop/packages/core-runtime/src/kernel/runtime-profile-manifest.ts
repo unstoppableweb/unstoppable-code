@@ -53,10 +53,13 @@ import {
   CORE_CONFIG_GIT_EXECUTABLE_INSTRUCTION_DEFINITIONS,
   CORE_VAULT_QUERY_DEFINITIONS,
   CORE_VAULT_INSTRUCTION_DEFINITIONS,
+  CORE_VAULT_EXECUTION_SECRET_QUERY_DEFINITIONS,
+  CORE_VAULT_EXECUTION_SECRET_INSTRUCTION_DEFINITIONS,
   CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
   CORE_MIGRATION_INSTRUCTION_DEFINITIONS,
   CORE_MUTATION_FENCE_INSTRUCTION_DEFINITIONS,
   CORE_REPO_SHADOW_PIN_INSTRUCTION_DEFINITIONS,
+  CORE_WORKTREE_RECOVERY_JOURNAL_INSTRUCTION_DEFINITIONS,
   CORE_OPERATION_LEDGER_INSTRUCTION_DEFINITIONS,
   BOT_PRIMARY_INSTRUCTION_DEFINITIONS,
   CORE_OPERATION_LEDGER_QUERY_DEFINITIONS,
@@ -125,6 +128,7 @@ import {
   CORE_MEMORY_INSTRUCTION_DEFINITIONS,
   CORE_MEMORY_SYNC_STREAM_DEFINITIONS,
   CORE_MEMORY_STREAM_DEFINITIONS,
+  CORE_PLAN_DETECTED_STORE_INSTRUCTION_DEFINITIONS,
   CORE_PLAN_INSTRUCTION_DEFINITIONS,
   CORE_PLAN_STORE_INSTRUCTION_DEFINITIONS,
   CORE_PLAN_QUERY_DEFINITIONS,
@@ -133,6 +137,7 @@ import {
   CORE_CATALOG_MCP_ACCOUNT_QUERY_DEFINITIONS,
   CORE_CATALOG_SOURCE_QUERY_DEFINITIONS,
   CORE_CATALOG_SKILL_QUERY_DEFINITIONS,
+  CORE_CATALOG_SKILL_PEER_QUERY_DEFINITIONS,
   CORE_CATALOG_SOURCE_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_QUERY_DEFINITIONS,
   CORE_CATALOG_INSTRUCTION_DEFINITIONS,
@@ -164,6 +169,8 @@ import {
   CORE_CATALOG_COLLECTION_STORE_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_COLLECTION_SHARED_QUERY_DEFINITIONS,
   CORE_CATALOG_COLLECTION_SHARED_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_SKILL_SHARED_QUERY_DEFINITIONS,
+  CORE_CATALOG_SKILL_SHARED_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_COLLECTION_QUERY_DEFINITIONS,
   CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS,
   CORE_AUTOMATION_STORE_QUERY_DEFINITIONS,
@@ -175,6 +182,8 @@ import {
   CORE_CATALOG_MCP_CURATED_QUERY_DEFINITIONS,
   CORE_CATALOG_MCP_CURATED_STREAM_DEFINITIONS,
   CORE_CATALOG_MCP_REMOVAL_QUERY_DEFINITIONS,
+  CORE_CATALOG_MCP_REMOVAL_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_MCP_REMOVAL_DAEMON_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_CAPABILITY_SETUP_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_CAPABILITY_SETUP_QUERY_DEFINITIONS,
   CORE_CATALOG_RECOMMENDED_CONNECTORS_INSTRUCTION_DEFINITIONS,
@@ -204,7 +213,9 @@ import {
   CORE_ORG_PROJECT_CATALOG_INSTRUCTION_DEFINITIONS,
   CORE_WORKSPACE_CONTEXT_QUERY_DEFINITIONS,
   CORE_ORG_PROJECT_CATALOG_QUERY_DEFINITIONS,
+  CORE_SHARE_RESOLVE_QUERY_DEFINITIONS,
   CORE_WORKSPACE_EXTERNAL_PROVIDER_PRESENCE_QUERY_DEFINITIONS,
+  CORE_INTEGRATION_GITHUB_REPOSITORIES_QUERY_DEFINITIONS,
   CORE_WORKSPACE_CONTEXT_STREAM_DEFINITIONS,
   CORE_ORG_PROJECT_CATALOG_STREAM_DEFINITIONS,
   CORE_WORKSPACE_METADATA_INSTRUCTION_DEFINITIONS,
@@ -237,6 +248,7 @@ import {
   WORKER_AGENT_HOST_REQUEST_STREAM_DEFINITIONS,
   WORKER_AGENT_SESSION_EVENT_STREAM_DEFINITIONS,
   WORKER_AGENT_RUN_INSTRUCTION_DEFINITIONS,
+  WORKER_AGENT_TURN_CONTROL_INSTRUCTION_DEFINITIONS,
   WORKER_AGENT_RUN_STREAM_DEFINITIONS,
 } from '@canopy/protocol/canopy-core';
 import { LEDGER_E2E_INSTRUCTION_DEFINITIONS } from '@canopy/protocol/canopy-core/core/ledger/e2e-operations';
@@ -266,6 +278,8 @@ const CATALOG = {
     ...CORE_TRANSPORT_QUERY_DEFINITIONS,
     // Admission only: the daemon explicitly installs these, never Electron.
     ...CORE_VAULT_QUERY_DEFINITIONS,
+    // CAN-10238 CF-0r: the inert execution read; daemon-only, like the vault.
+    ...CORE_VAULT_EXECUTION_SECRET_QUERY_DEFINITIONS,
     // CAN-6997: only a daemon holding the Cloud account installs these.
     ...CORE_CLOUD_ACCOUNT_CUSTODY_QUERY_DEFINITIONS,
     // CAN-9911: the org shared connections reads, relayed (not session.issue).
@@ -317,6 +331,8 @@ const CATALOG = {
     'core.catalog.source.list':
       CORE_CATALOG_SOURCE_QUERY_DEFINITIONS['core.catalog.source.list'],
     ...CORE_CATALOG_SKILL_QUERY_DEFINITIONS,
+    // Admission only: the daemon's peer-only skill reads (CAN-9911).
+    ...CORE_CATALOG_SKILL_PEER_QUERY_DEFINITIONS,
     // Admission only: the daemon's catalog snapshot and selection reads (CAN-9911 T05).
     'core.catalog.snapshot.get':
       CORE_CATALOG_QUERY_DEFINITIONS['core.catalog.snapshot.get'],
@@ -347,6 +363,8 @@ const CATALOG = {
     ...CORE_CATALOG_COLLECTION_STORE_QUERY_DEFINITIONS,
     // Admission only: the daemon's hosted Collection share reads (CAN-9911 T04).
     ...CORE_CATALOG_COLLECTION_SHARED_QUERY_DEFINITIONS,
+    // Admission only: the daemon's hosted shared-skill reads (CAN-9911 S2).
+    ...CORE_CATALOG_SKILL_SHARED_QUERY_DEFINITIONS,
     // Admission only: the daemon's Collection entry management read (CAN-9911 S-E1).
     ...CORE_CATALOG_COLLECTION_QUERY_DEFINITIONS,
     ...CORE_AUTOMATION_STORE_QUERY_DEFINITIONS,
@@ -417,7 +435,7 @@ const CATALOG = {
     ...CORE_CATALOG_BLUEPRINT_QUERY_DEFINITIONS,
     // Admission only: the daemon's hook-config reads (CAN-9909).
     ...CORE_HOOK_CONFIG_QUERY_DEFINITIONS,
-    // Curated catalog and both removal reads. Force stays in main.
+    // Curated catalog and both removal reads (forced removal: instructions).
     ...CORE_CATALOG_MCP_CURATED_QUERY_DEFINITIONS,
     ...CORE_CATALOG_MCP_REMOVAL_QUERY_DEFINITIONS,
     'core.catalog.recommendedConnectors.list':
@@ -437,8 +455,12 @@ const CATALOG = {
     // Admission only: the daemon's workspace context authority (CAN-9912).
     ...CORE_WORKSPACE_CONTEXT_QUERY_DEFINITIONS,
     ...CORE_ORG_PROJECT_CATALOG_QUERY_DEFINITIONS,
+    // Admission only: the deep-link landing's share read (CAN-9913 L7).
+    ...CORE_SHARE_RESOLVE_QUERY_DEFINITIONS,
     // Admission only: the daemon's provider presence probe (CAN-9912).
     ...CORE_WORKSPACE_EXTERNAL_PROVIDER_PRESENCE_QUERY_DEFINITIONS,
+    // Admission only: the daemon's GitHub repository listing (CAN-9912 L6).
+    ...CORE_INTEGRATION_GITHUB_REPOSITORIES_QUERY_DEFINITIONS,
     // Admission only: the daemon's hook run reads (CAN-3166).
     ...CORE_HOOK_RUN_QUERY_DEFINITIONS,
     // Admission only: the daemon's hook queue, owner mode (CAN-9909 H2 A).
@@ -473,6 +495,7 @@ const CATALOG = {
     ...CORE_MIGRATION_INSTRUCTION_DEFINITIONS,
     ...CORE_W5_RECOVERY_INSTRUCTIONS,
     ...CORE_VAULT_INSTRUCTION_DEFINITIONS,
+    ...CORE_VAULT_EXECUTION_SECRET_INSTRUCTION_DEFINITIONS,
     // CAN-6997: the daemon's account authority; never composed by Electron.
     ...CORE_CLOUD_ACCOUNT_INSTRUCTION_DEFINITIONS,
     ...CORE_CLOUD_ACCOUNT_CUSTODY_INSTRUCTION_DEFINITIONS,
@@ -486,6 +509,9 @@ const CATALOG = {
     // (CAN-9910 S1), for its proven desktop peer; never Electron.
     ...PIPELINE_PROJECT_INSTRUCTION_DEFINITIONS,
     ...CORE_REPO_SHADOW_PIN_INSTRUCTION_DEFINITIONS,
+    // Admission only: the destructive journal writer (CAN-9912 D3-3a), for
+    // the proven desktop owner; never Electron.
+    ...CORE_WORKTREE_RECOVERY_JOURNAL_INSTRUCTION_DEFINITIONS,
     // Admission only: the ledger owner's internal writes (CAN-6986 L3); the
     // daemon installs these, never Electron, and no interface profile.
     ...CORE_OPERATION_LEDGER_INSTRUCTION_DEFINITIONS,
@@ -519,6 +545,8 @@ const CATALOG = {
     'core.plan.update': CORE_PLAN_INSTRUCTION_DEFINITIONS['core.plan.update'],
     'core.plan.delete': CORE_PLAN_INSTRUCTION_DEFINITIONS['core.plan.delete'],
     ...CORE_PLAN_STORE_INSTRUCTION_DEFINITIONS,
+    // Admission only: the daemon's detected-plans clear (CAN-4494).
+    ...CORE_PLAN_DETECTED_STORE_INSTRUCTION_DEFINITIONS,
     // The worktree setup cancel the daemon's scripts compose (CAN-4737).
     ...CORE_WORKTREE_SETUP_INSTRUCTIONS,
     // The hook settings save the daemon's W5 host composes (CAN-4413).
@@ -575,6 +603,7 @@ const CATALOG = {
     ...CORE_CATALOG_COLLECTION_STORE_INSTRUCTION_DEFINITIONS,
     // Admission only: the daemon's hosted Collection share writes (CAN-9911 T04).
     ...CORE_CATALOG_COLLECTION_SHARED_INSTRUCTION_DEFINITIONS,
+    ...CORE_CATALOG_SKILL_SHARED_INSTRUCTION_DEFINITIONS,
     // Admission only: the daemon's Collection entry delete (CAN-9911 S-E1)
     // and upsert (S-E2).
     'core.catalog.entry.delete':
@@ -682,6 +711,12 @@ const CATALOG = {
     // (CAN-6995 S5c-1); the gate is closed in every build.
     'worker.agent.turn.run':
       WORKER_AGENT_RUN_INSTRUCTION_DEFINITIONS['worker.agent.turn.run'],
+    // Admission only: the daemon's controls of those runs, for their question
+    // waits (CAN-9909 S2).
+    'worker.agent.turn.control':
+      WORKER_AGENT_TURN_CONTROL_INSTRUCTION_DEFINITIONS[
+        'worker.agent.turn.control'
+      ],
     // Admission only: the daemon's pipeline package dismissal write (CAN-9910 S6).
     ...PIPELINE_PACKAGE_INSTRUCTION_DEFINITIONS,
     // Admission only: the daemon's approval rule and mode mutations (CAN-3166).
@@ -700,6 +735,9 @@ const CATALOG = {
     ...CORE_CATALOG_BLUEPRINT_INSTRUCTION_DEFINITIONS,
     // Admission only: the daemon's MCP curated refresh and recommended connectors (CAN-3166 S11b).
     ...CORE_CATALOG_MCP_CURATED_INSTRUCTION_DEFINITIONS,
+    // Forced device MCP removal and its daemon-only confirm step (CAN-10223).
+    ...CORE_CATALOG_MCP_REMOVAL_INSTRUCTION_DEFINITIONS,
+    ...CORE_CATALOG_MCP_REMOVAL_DAEMON_INSTRUCTION_DEFINITIONS,
     'core.catalog.recommendedConnectors.dismiss':
       CORE_CATALOG_RECOMMENDED_CONNECTORS_INSTRUCTION_DEFINITIONS[
         'core.catalog.recommendedConnectors.dismiss'

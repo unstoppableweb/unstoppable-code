@@ -78,7 +78,7 @@ import {
   NO_TOOL_APPROVAL_WAIT,
   isStartingTurnOutput,
   extractExitPlanModePlan,
-  useChatDetail,
+  useGroupToolCalls,
   useTurnCollapse,
   RevertedTurnHeader,
   Button,
@@ -150,10 +150,8 @@ import {
 } from './agent-sent-drawn-rows';
 import { readStickyUserHeight } from './sticky-user-height';
 import {
-  liveStepWindow,
   segmentCleanSteps,
   stepPieceOf,
-  stepsBeforeLiveWindow,
   turnStepCounts,
 } from './tool-step-groups';
 import type { DisplayMessage, TurnGroup, TurnSummaryCounts } from './types';
@@ -895,7 +893,7 @@ const TurnGroupContent = memo(function TurnGroupContent({
   );
   const [showChoosingModel, setShowChoosingModel] = useState(false);
 
-  const chatDetail = useChatDetail();
+  const groupToolCalls = useGroupToolCalls();
   useEffect(() => {
     if (modelRoutingStartedAt === undefined) {
       setShowChoosingModel(false);
@@ -961,10 +959,7 @@ const TurnGroupContent = memo(function TurnGroupContent({
     !hideBranchActions &&
     selectedWorktreeProjectId !== undefined &&
     !isCoworkChatTarget(selectedWorktreeProjectId);
-  const [collapsed, setIsCollapsed] = useTurnCollapse(
-    group.isComplete,
-    chatDetail,
-  );
+  const [collapsed, setIsCollapsed] = useTurnCollapse(group.isComplete);
   // A search hit opens the turn without changing its saved state, until the
   // person folds it again: their click wins over the hit that opened it.
   const [searchFoldedFor, setSearchFoldedFor] = useState<string>();
@@ -1511,17 +1506,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
     progressiveMountEligible,
     visibleMessages,
   ]);
-  // Chat detail: `compact` folds back-to-back tool calls into one row ("Ran
-  // 3 commands"); `recent` (CAN-4274) also keeps the newest steps of the run
-  // a turn is still adding to in view; `detailed` keeps every step its own
-  // row.
-  const groupToolCalls = chatDetail === 'compact';
-  const liveStepWindowEnabled = chatDetail === 'recent';
-  // Clean chat look with grouping on: every step between two replies is one
-  // closed line, and the running turn's tail is a live line that shimmers
-  // what it does, in the run's own place. "Show only recent steps" also
-  // keeps the work on one line.
-  const cleanGrouping = groupToolCalls || liveStepWindowEnabled;
   const cleanSegments = useMemo(
     () => segmentCleanSteps(renderedVisibleMessages, keepsOwnRow),
     [renderedVisibleMessages, keepsOwnRow],
@@ -1561,8 +1545,7 @@ const TurnGroupContent = memo(function TurnGroupContent({
     [cleanSegments, rendersVisualOnly],
   );
   const renderMessageItem = (msg: DisplayMessage): JSX.Element => {
-    // With the live step window a row can be part of a message, or a trimmed
-    // copy of one; key, settle and place it by the message it came from.
+    // A reply can split a message across rows. Keep its original block keys.
     const piece = stepPieceOf(msg);
     return (
       <ChatMessageItem
@@ -2126,9 +2109,7 @@ const TurnGroupContent = memo(function TurnGroupContent({
       lastShownBlock.result === undefined) ||
       lastShownBlock.type === 'thinking');
   const lastCleanSegment = cleanSegments[cleanSegments.length - 1];
-  const liveLineInSteps =
-    (!cleanGrouping || liveStepWindowEnabled) &&
-    lastCleanSegment?.kind === 'steps';
+  const liveLineInSteps = !groupToolCalls && lastCleanSegment?.kind === 'steps';
   // A paused turn is not working, so it shows no "Thinking".
   const turnPaused = isTurnTimerPaused({
     finishedAt: timerBlock?.completedAt,
@@ -2160,12 +2141,12 @@ const TurnGroupContent = memo(function TurnGroupContent({
     }`;
   };
   const timerRowHoldsNoLine = groupToolCalls || liveLineInSteps || turnPaused;
-  // Recent and Detailed: the "Thinking" line stands apart from the steps
+  // In Detailed mode the "Thinking" line stands apart from the steps
   // and shows only after a quiet moment with none running, so it does not
   // flash between two quick calls. A wait the host names ("Choosing a
   // model…") follows "Starting…" at once, so the turn never shows nothing.
   const thinkingDue = useLiveThinkingDue(
-    !group.isComplete && !stepShimmersOnScreen,
+    !group.isComplete && !turnPaused && !stepShimmersOnScreen,
   );
   const cleanLiveLine =
     !showStarting &&
@@ -2364,7 +2345,7 @@ const TurnGroupContent = memo(function TurnGroupContent({
               ) : null
             ) : segment.kind === 'message' ? (
               renderMessageItem(segment.message)
-            ) : !cleanGrouping ? (
+            ) : !groupToolCalls ? (
               <div
                 key={`clean-steps-${segment.key}`}
                 className={STEP_GROUP_BODY_CLASS}
@@ -2377,18 +2358,8 @@ const TurnGroupContent = memo(function TurnGroupContent({
               </div>
             ) : (
               <CleanToolStepGroup
-                key={
-                  groupToolCalls
-                    ? lineKeyAfter(index)
-                    : `clean-steps-${segment.key}`
-                }
+                key={lineKeyAfter(index)}
                 segment={segment}
-                trailingActivity={
-                  liveStepWindowEnabled && segment === lastCleanSegment
-                    ? cleanLiveLine
-                    : undefined
-                }
-                alwaysFolded={groupToolCalls}
                 live={!group.isComplete && index === cleanSegments.length - 1}
                 outcomeEvidence={outcomeEvidence}
                 deniedToolUseIds={cleanDeniedToolUseIds}
@@ -2412,22 +2383,6 @@ const TurnGroupContent = memo(function TurnGroupContent({
                     : undefined
                 }
                 isCodeReviewChat={isCodeReviewChat}
-                liveSteps={
-                  liveStepWindowEnabled &&
-                  !group.isComplete &&
-                  index === cleanSegments.length - 1
-                    ? liveStepWindow(segment.messages).map(renderMessageItem)
-                    : undefined
-                }
-                hiddenSteps={
-                  liveStepWindowEnabled &&
-                  !group.isComplete &&
-                  index === cleanSegments.length - 1
-                    ? stepsBeforeLiveWindow(segment.messages).map(
-                        renderMessageItem,
-                      )
-                    : undefined
-                }
               >
                 {segment.messages.map(renderMessageItem)}
               </CleanToolStepGroup>

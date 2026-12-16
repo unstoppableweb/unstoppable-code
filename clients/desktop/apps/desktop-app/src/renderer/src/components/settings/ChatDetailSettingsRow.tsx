@@ -15,9 +15,7 @@ import { SettingsRow } from './SettingsLayout';
 const SAVE_ERROR_MESSAGE = 'Could not save this setting. Try again.';
 
 /**
- * Appearance → "Chat detail": how much of an agent's work chats show, as
- * one segmented control with the chosen level described under the label. The picker is shared with web Account →
- * Appearance; this row saves the choice to this computer's preferences, so
+ * Desktop saves the shared Chat detail picker on this computer, so
  * open chats change as soon as it does, and a change saved in another window
  * shows here too. Saves are optimistic and roll back to the last saved level
  * if they fail.

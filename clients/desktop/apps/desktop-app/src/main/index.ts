@@ -65,6 +65,8 @@ import {
 import { isBotsExperimentEnabled } from './bots/gate';
 import { isBotModesEnabled } from './bots/bot-modes-rollout';
 import { isBotTriggersEnabled } from './bots/bot-triggers-rollout';
+import { startBotTriggerDelivery } from './bots/bot-trigger-delivery';
+import { startBotTriggerReplies } from './bots/bot-trigger-reply';
 import { registerBotDecisionOverrideHandler } from './ipc/bot-decision-override';
 import { registerBotApprovalHandlers } from './ipc/bot-approvals';
 import {
@@ -79,6 +81,7 @@ import {
   runLegacyTaskMigrationInDaemon,
   setBotAlwaysAllow,
 } from './lib/daemon-bots-route';
+import { registerDaemonLiveStateOwnerHandler } from './canopy-runtime/live-state-owner-responder';
 import {
   createBotAsPerson,
   registerBotCreateHandler,
@@ -92,11 +95,6 @@ import {
   registerBotShareHandlers,
   registerBotShareImportHandlers,
 } from './ipc/bot-share-lazy';
-import {
-  botShareClient,
-  botShareWebUrl,
-  resolveBotShareCredential,
-} from './bots/share/bot-share-client';
 import type { SharedBotImporter } from './bots/share/import-shared-bot';
 import {
   admitBotWindowTarget,
@@ -862,6 +860,7 @@ import {
   getTelemetrySyncService,
   initializeTelemetrySyncService,
   setTelemetryRelayDeviceIdSource,
+  setTelemetryTurnWakeSource,
 } from './services/telemetry-sync-service';
 import { handleChatTabsWritten } from './services/worktree-runtime-status-service';
 import {
@@ -1109,6 +1108,8 @@ let disposeCloudReachBack: (() => void) | null = null;
 let disposeNativeAccountChangeTracking: (() => void) | null = null;
 let disposeProviderUsageLock: (() => void) | null = null;
 let disposeBotRunUsageResume: (() => void) | null = null;
+let disposeBotTriggerDelivery: (() => void) | null = null;
+let disposeBotTriggerReplies: (() => void) | null = null;
 let disposeProviderAccountConnectTelemetry: (() => void) | null = null;
 let aiGatewayModelCatalogService: AiGatewayModelCatalogFollower | null = null;
 let startupUnlocked = false;
@@ -2308,6 +2309,11 @@ function unlockStartupWork(): void {
   // clears (CAN-9815). Attached right after the lock starts, before any
   // release can happen.
   disposeBotRunUsageResume ??= startAppBotRunUsageResume(getMainWindow);
+  // Bot trigger events waiting on a usage limit or a restart are sent once
+  // it clears and once the lock has started (CAN-10217).
+  disposeBotTriggerDelivery ??= startBotTriggerDelivery();
+  // Linear answers still to post back after a restart (CAN-10221).
+  disposeBotTriggerReplies ??= startBotTriggerReplies();
 }
 
 function getAppAdvisorWindow(): BrowserWindow | null {
@@ -2522,6 +2528,10 @@ async function cleanupRuntimeResources(
     disposeNativeAccountChangeTracking = null;
     disposeBotRunUsageResume?.();
     disposeBotRunUsageResume = null;
+    disposeBotTriggerDelivery?.();
+    disposeBotTriggerDelivery = null;
+    disposeBotTriggerReplies?.();
+    disposeBotTriggerReplies = null;
     disposeProviderUsageLock?.();
     disposeProviderUsageLock = null;
     disposeProviderAccountConnectTelemetry?.();
@@ -2823,7 +2833,11 @@ async function cleanupRuntimeResources(
     );
     // The Agent Ledger store and journals live on the daemon (CAN-9905
     // LG-2a), so the Ledger stops before its daemon session closes below.
-    // Sync first, so a purge waiting at quit does not wait on the network.
+    // Ledger tools depend on the Ledger storage, so they unbind before the
+    // Ledger stages: a tool call made during quit gets the typed
+    // ledger_runtime_unavailable refusal.
+    // Sync next, so a purge waiting at quit does not wait on the network.
+    bindLedgerToolsDispatcher(null);
     await stages.run('ledger-sync', () => stopLedgerSync());
     await stages.run('ledger-lifecycle', () => drainLedgerLifecycle());
     await stages
@@ -2847,7 +2861,6 @@ async function cleanupRuntimeResources(
       },
     );
     bindConfiguredPromptFilesystemDispatcher(null);
-    bindLedgerToolsDispatcher(null);
     // The last chat-storage summary counts the commits made while chat state
     // drained, and is recorded before observability is disposed below.
     stopChatStorageActivityDiagnostics?.({ flush: true });
@@ -5512,6 +5525,24 @@ void app.whenReady().then(async (): Promise<void> => {
     (): string | null =>
       getRemoteControlRuntime()?.service.loadedDeviceId() ?? null,
   );
+  // A turn that armed a watcher or wakeup for its own chat, still waiting to
+  // fire or deliver, is not the end of its work, so its completion sends no
+  // push. One that already fired into the same turn leaves nothing to wait on.
+  setTelemetryTurnWakeSource(async (turn): Promise<boolean> => {
+    const from = Date.parse(turn.startedAt);
+    const to =
+      turn.completedAt === undefined ? undefined : Date.parse(turn.completedAt);
+    if (!Number.isFinite(from)) return false;
+    const facts = await getAppAdvisorWatcherService().chatDestinationFacts(
+      {
+        projectId: turn.projectId,
+        worktreeId: turn.worktreeId,
+        chatId: turn.chatId,
+      },
+      to === undefined || !Number.isFinite(to) ? { from } : { from, to },
+    );
+    return facts.armedPendingThisTurn;
+  });
   void initializeTelemetrySyncService().catch((error: unknown): void => {
     // eslint-disable-next-line no-console
     console.error('Failed to initialize telemetry sync service:', error);
@@ -6147,6 +6178,8 @@ void app.whenReady().then(async (): Promise<void> => {
     answer: (params, chat) => answerBotApprovalInDaemon(params, chat),
   });
   registerDaemonBotOwnerHandler();
+  // CAN-9912 D3-2: the daemon's live-state fence, drain, release and commit.
+  void registerDaemonLiveStateOwnerHandler();
   registerBotCreateHandler({
     isTrustedSender: isOwnAppWindowSender,
     isEnabled: isBotsExperimentEnabled,
@@ -6157,37 +6190,8 @@ void app.whenReady().then(async (): Promise<void> => {
     isTrustedSender: isOwnAppWindowSender,
     isEnabled: isBotsExperimentEnabled,
   });
-  registerBotShareHandlers({
-    isTrustedSender: isOwnAppWindowSender,
-    isEnabled: isBotsExperimentEnabled,
-    // Loaded on first use: sharing is not on the startup path.
-    build: async (botId, include) =>
-      (await import('./bots/share/main-bot-share')).buildMainSharedBotDocument(
-        botId,
-        include,
-      ),
-    readSettings: async (botId) =>
-      (await import('./bots/bot-settings')).readBotSettings(botId),
-    lifecycleProbe: async () =>
-      (await import('./bots/bot-home')).customBotLifecycleProbe(),
-    readShareForCleanup: async (botId) =>
-      (await import('./bots/bot-settings')).readBotShareForCleanup(botId),
-    updateSettings: async (botId, patch, options) =>
-      (await import('./bots/bot-settings')).updateBotSettings(
-        botId,
-        patch,
-        options,
-      ),
-    recordShare: async (botId, share, options) =>
-      (await import('./bots/bot-settings')).recordBotShare(
-        botId,
-        share,
-        options,
-      ),
-    resolveCredential: resolveBotShareCredential,
-    client: botShareClient,
-    webUrl: botShareWebUrl,
-  });
+  // CAN-9910: Share, Publish update and Stop sharing are core-daemon's.
+  registerBotShareHandlers({ isTrustedSender: isOwnAppWindowSender });
   let sharedBotImporter: Promise<SharedBotImporter> | null = null;
   registerBotShareImportHandlers({
     onImportAnswered: () => {

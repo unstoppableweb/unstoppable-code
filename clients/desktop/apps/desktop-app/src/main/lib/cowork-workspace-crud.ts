@@ -99,6 +99,8 @@ import {
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import { sendToAllWindows } from './window-send';
 import { IdentifierValidationError, validateId } from './validation';
+import { isWritableScope, READ_ONLY_SCOPE_ERROR } from './read-only-scope';
+import { MUTATION_FENCE_RESERVED_WORKSPACE_IDS } from '@canopy/protocol/canopy-core';
 import { cleanupPersistedWorktreeData } from './worktree-data-cleanup';
 import { withArchivedWorkspaceOperationLock } from './archived-containers';
 import { serializeWorkspaceMutation } from './chat-project-operation-queue';
@@ -706,6 +708,23 @@ export function withCoworkSettingsHold<T>(
   return serializeWorkspaceMutation(() =>
     withArchivedWorkspaceOperationLock(workspaceId, work),
   );
+}
+
+/**
+ * Refuses a read-only or reserved workspace's Cowork settings save before
+ * either decision path, with nothing sent or written (CAN-9913).
+ */
+export function refuseUnwritableCoworkScope(projectId: string): void {
+  if (!isWritableScope(projectId))
+    throw new CoworkWorkspaceRecordRefusedError(
+      'invalid-request',
+      READ_ONLY_SCOPE_ERROR,
+    );
+  if (MUTATION_FENCE_RESERVED_WORKSPACE_IDS.has(projectId))
+    throw new CoworkWorkspaceRecordRefusedError(
+      'invalid-request',
+      `Project ${projectId} can't be changed this way.`,
+    );
 }
 
 /**

@@ -7,7 +7,10 @@ import {
   type RuntimeModule,
 } from '@canopy/core-runtime';
 import { QUEUE_ENTRY_REVISION_CONFLICT_REASON } from '@canopy/core-runtime/node/chat/host/queue/receipt-reasons';
-import { CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE } from '@canopy/core-runtime/node/chat/queue/chat-dispatch-authorization';
+import {
+  CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE,
+  ChatDispatchAuthorizationRegistry,
+} from '@canopy/core-runtime/node/chat/queue/chat-dispatch-authorization';
 import {
   ChatScopePathEscapeError,
   validateChatScopeIds,
@@ -248,10 +251,11 @@ export interface DaemonChatQueueHandle {
 type ChatQueueDependencies = ConstructorParameters<typeof ChatQueueService>[0];
 
 /**
- * CAN-9199 CQ-1: the live turn execution the daemon queue drains into. Until
- * L3 composes the daemon agent worker nothing passes one, and the queue keeps
- * its fail-closed defaults: dispatch and cancel refuse
- * `execution_uncomposed`, no provider turn reads active, and drains stay held.
+ * CAN-9199 CQ-1: the live turn execution the daemon queue drains into. The
+ * chat host passes one only where it composes turn attempts (CAN-9199
+ * L2-1'); without one the queue keeps its fail-closed defaults: dispatch and
+ * cancel refuse `execution_uncomposed`, no provider turn reads active, and
+ * drains stay held.
  */
 export interface DaemonChatQueueExecutionSeam {
   readonly dispatch: ChatQueueDependencies['dispatch'];
@@ -298,6 +302,19 @@ export interface DaemonChatCommandFingerprints {
 }
 
 export interface DaemonChatQueueModuleOptions {
+  /**
+   * CAN-9199 L2-1': the queue runs with live execution (the host composed
+   * its turn attempts), so Run now / Send now force the row once the chat's
+   * turn ownership is known; absent, force refuses `execution_uncomposed`
+   * after its row checks.
+   */
+  readonly liveExecution?: {
+    readonly ownershipKnown: (target: {
+      readonly projectId: string;
+      readonly worktreeId: string;
+      readonly chatId: string;
+    }) => Promise<boolean>;
+  };
   readonly getRepository: () => ChatStateV2Repository | undefined;
   readonly getQueue: () => ChatQueueService | undefined;
   readonly dataRoot: string;
@@ -1907,6 +1924,12 @@ export function createDaemonChatQueueService(
       releaseWatcherAuthority: options.releaseWatcherAuthority,
     }),
     ...(options.ownership && { ownership: options.ownership }),
+    // L2-1': a composed queue issues its dispatch capabilities over the
+    // host's own turn ownership, never Electron main's process registry.
+    ...(options.execution &&
+      options.ownership && {
+        authorization: new ChatDispatchAuthorizationRegistry(options.ownership),
+      }),
     persistRuntime: reconcileDaemonHostQueue(options.repository, now),
     hasCommittedMessage: (target, userMessageId): Promise<boolean> =>
       options.repository.hasMessage(
@@ -2476,9 +2499,9 @@ export function createDaemonChatQueueModule(
       },
       instructions: {
         /**
-         * Run now / Send now. The row is found and fenced as in process, then
-         * refused before any change: dispatching it needs live turn
-         * execution, which this daemon does not compose yet.
+         * Run now / Send now. The row is found and fenced as in process;
+         * with live execution composed (L2-1') the queue forces it, else it
+         * is refused before any change.
          */
         'core.chat.queue.entry.force': async (
           params,
@@ -2518,8 +2541,35 @@ export function createDaemonChatQueueModule(
                     'conflict',
                     false,
                   );
-                throw executionUncomposedError(
-                  'Sending a queued message now requires live turn execution, which is not composed on this daemon.',
+                if (!options.liveExecution)
+                  throw executionUncomposedError(
+                    'Sending a queued message now requires live turn execution, which is not composed on this daemon.',
+                  );
+                // Its dispatch authorization reads the chat's ownership.
+                const known = await options.liveExecution.ownershipKnown({
+                  ...scope,
+                  chatId: params.chatId,
+                });
+                const outcome = !known
+                  ? 'busy'
+                  : await queue.force(
+                      { ...scope, chatId: params.chatId },
+                      params.entryId,
+                      {
+                        commandId: params.commandId,
+                        outcome: 'applied',
+                        entityId: params.chatId,
+                        queueRequestFingerprint: fingerprint,
+                      },
+                      guard,
+                    );
+                return mapQueueOutcome(
+                  repository,
+                  scope,
+                  params.commandId,
+                  params.chatId,
+                  outcome,
+                  false,
                 );
               },
             ),

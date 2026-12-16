@@ -922,10 +922,17 @@ export function createDefaultBotRecord(): BotRecord {
   });
 }
 
+/** Whether `record` names a Primary chat: an ID at a revision of at least 1. */
+export function botHasPrimary<
+  R extends Pick<BotRecord, 'primaryChatId' | 'primaryRevision'>,
+>(record: R): record is R & { primaryChatId: string } {
+  return record.primaryChatId !== null && record.primaryRevision >= 1;
+}
+
 function defaultBotPrimary(
   record: BotRecord,
 ): Pick<BotRecord, 'primaryChatId' | 'primaryRevision'> {
-  return record.primaryChatId !== null && record.primaryRevision >= 1
+  return botHasPrimary(record)
     ? {
         primaryChatId: record.primaryChatId,
         primaryRevision: record.primaryRevision,

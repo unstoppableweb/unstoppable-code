@@ -111,6 +111,8 @@ jest.mock('../lib/org-member-multi-repo-sync-deps', () => ({
 
 import { createDesktopRuntime } from '../canopy-runtime/desktop-runtime';
 import { registerProjectHandlers } from '../ipc/projects';
+import { registerChatProjectHandlers } from '../ipc/chat-projects';
+import { sendWorkspaceUpdate } from '../lib/daemon-workspace-metadata-route';
 import { registerWorkspaceHandlers } from '../ipc/workspaces';
 import { registerWorkspaceTypes } from '../lib/workspace-registry';
 import { createWorktree, removeWorktree, pruneWorktrees } from '../lib/git';
@@ -129,7 +131,7 @@ import type {
 } from '@canopy/desktop-shared/workspace-read-revisions';
 import * as codeGraphBaseMaintenance from '../code-graph/base-maintenance-runs';
 import * as githubPoller from '../lib/github-poller';
-import { getWorkspaceDir } from '../lib/paths';
+import { getWorkspaceDir, getWorkspaceIndexFilePath } from '../lib/paths';
 import { projectsLoadRevisions } from '../lib/projects-load-revisions';
 import { toIpcRejection } from '../ipc/app-error-rejection';
 import {
@@ -1000,6 +1002,179 @@ describe('projects:load revisions (CAN-3798)', () => {
     expect(after.items.map(({ id }) => id)).toEqual(
       [...delivered].reverse().map(({ id }) => id),
     );
+  }, 60_000);
+
+  /** chat-project:* for a local window and the paired controller's bridge. */
+  function registerChatProjects(): void {
+    if (!revisionsRuntime) throw new Error('runtime not started');
+    registerChatProjectHandlers({
+      dispatcher: revisionsRuntime,
+      resolveCaller: (event: { sender: { id: number } }) =>
+        event.sender.id === remoteSender.id
+          ? remoteBridgeCaller(
+              {
+                controllerDeviceId: 'paired-mobile',
+                bridgeId: remoteSender.id,
+              },
+              writer.grants,
+            )
+          : {
+              ...writer,
+              clientInstanceId: `electron-web-contents:${event.sender.id}`,
+            },
+    });
+  }
+
+  // CAN-10226: chat-project:update's name, color and Always show reach the
+  // hosted core.workspace.update from a window and a bridge, and a Cowork
+  // project keeps every name and color its settings save always stored. A
+  // code project keeps the palette and its 256-character name bound.
+  it('saves a Cowork rename, recolor and Always show through the hosted module, with no new refusal', async () => {
+    registerChatProjects();
+    const created = (await call(IPC_CHANNELS.chatProjectCreate, localSender, {
+      name: 'Notes',
+    })) as { project: { id: string } };
+    const cowork = created.project.id;
+    const storedEntry = (): Record<string, unknown> | undefined => {
+      const index = JSON.parse(
+        readFileSync(getWorkspaceIndexFilePath(), 'utf8'),
+      ) as { workspaces: Record<string, unknown>[] };
+      return index.workspaces.find(({ id }) => id === cowork);
+    };
+    const storedManifest = (): Record<string, unknown> =>
+      JSON.parse(
+        readFileSync(join(getWorkspaceDir(cowork), 'workspace.json'), 'utf8'),
+      ) as Record<string, unknown>;
+    const longName = 'n'.repeat(300);
+    const saves: [{ id: number }, Record<string, unknown>][] = [
+      [
+        localSender,
+        { name: '  Renamed  ', color: '#7C3AED', alwaysShow: true },
+      ],
+      [remoteSender, { color: '#7c3aed', alwaysShow: false }],
+      [localSender, { color: 'purple' }],
+      [remoteSender, { name: longName, color: '' }],
+    ];
+    metadataSent.length = 0;
+    for (const [sender, save] of saves) {
+      await call(IPC_CHANNELS.chatProjectUpdate, sender, {
+        projectId: cowork,
+        ...save,
+      });
+      const { name, color, alwaysShow } = save;
+      expect(storedEntry()).toMatchObject({
+        ...(typeof name === 'string' && { name: name.trim() }),
+        ...(typeof color === 'string' && { color }),
+      });
+      if (typeof alwaysShow === 'boolean')
+        expect(storedManifest().alwaysShow).toBe(alwaysShow);
+    }
+    expect(metadataSent.map(([operation]) => operation)).toEqual(
+      saves.map(() => 'core.workspace.update'),
+    );
+    expect(storedEntry()).toMatchObject({ name: longName, color: '' });
+
+    // A code project's save is decided by the same module, unchanged.
+    await expect(
+      call(IPC_CHANNELS.workspaceUpdateMetadata, localSender, {
+        workspaceId: alpha,
+        color: '#123456',
+      }),
+    ).rejects.toThrow('Invalid project color.');
+    await expect(
+      sendWorkspaceUpdate({ workspaceId: alpha, patch: { name: longName } }),
+    ).rejects.toThrow('Project names can be at most 256 characters.');
+    expect((await load()).items.find(({ id }) => id === alpha)?.name).toBe(
+      'Alpha',
+    );
+  }, 60_000);
+
+  // CAN-10226: a Cowork save names its kind, so the hosted module refuses a
+  // project that isn't Cowork in the index or in workspace.json, as the
+  // in-process Cowork writer did, before any write.
+  it('refuses a Cowork presentation save aimed at a code project, with nothing written', async () => {
+    registerChatProjects();
+    const records = (id: string): { index: string; manifest: string } => ({
+      index: readFileSync(getWorkspaceIndexFilePath(), 'utf8'),
+      manifest: readFileSync(
+        join(getWorkspaceDir(id), 'workspace.json'),
+        'utf8',
+      ),
+    });
+    const before = records(alpha);
+    metadataSent.length = 0;
+    for (const sender of [localSender, remoteSender])
+      for (const save of [
+        { name: 'Hijacked', alwaysShow: true },
+        { color: '#7C3AED' },
+        {
+          name: 'Hijacked',
+          defaultPluginSelections: {
+            collectionIds: [],
+            skillRefs: [],
+            pluginRefs: [],
+          },
+        },
+      ])
+        await expect(
+          call(IPC_CHANNELS.chatProjectUpdate, sender, {
+            projectId: alpha,
+            ...save,
+          }),
+        ).rejects.toThrow(`Project ${alpha} not found.`);
+    expect(metadataSent).toHaveLength(6);
+    for (const [operation, params] of metadataSent) {
+      expect(operation).toBe('core.workspace.update');
+      expect(params).toMatchObject({ requireKind: 'cowork' });
+    }
+    expect(records(alpha)).toEqual(before);
+
+    // A wire caller's requireKind is forwarded as sent and refused the same way.
+    if (!revisionsRuntime) throw new Error('runtime not started');
+    const key = 'cowork-precondition-wire';
+    await expect(
+      revisionsRuntime.instruction(
+        'core.workspace.update',
+        {
+          workspaceId: alpha,
+          requireKind: 'cowork',
+          patch: { name: 'Hijacked' },
+          _meta: { idempotencyKey: key },
+        },
+        { caller: writer, metadata: { idempotencyKey: key } },
+      ),
+    ).rejects.toMatchObject({
+      payload: { kind: 'not_found', code: 'core.workspace.notFound' },
+    });
+    expect(metadataSent.at(-1)?.[1]).toMatchObject({
+      workspaceId: alpha,
+      requireKind: 'cowork',
+    });
+    expect(records(alpha)).toEqual(before);
+
+    // A Cowork row whose workspace.json isn't Cowork is refused the same way,
+    // also when the save changes no manifest field.
+    const created = (await call(IPC_CHANNELS.chatProjectCreate, localSender, {
+      name: 'Notes',
+    })) as { project: { id: string } };
+    const cowork = created.project.id;
+    const manifestPath = join(getWorkspaceDir(cowork), 'workspace.json');
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as Record<
+      string,
+      unknown
+    >;
+    writeFileSync(
+      manifestPath,
+      JSON.stringify({ ...manifest, type: 'multi-repo', repos: [] }),
+    );
+    const mismatched = records(cowork);
+    await expect(
+      call(IPC_CHANNELS.chatProjectUpdate, remoteSender, {
+        projectId: cowork,
+        name: 'Renamed',
+      }),
+    ).rejects.toThrow(`Project ${cowork} not found.`);
+    expect(records(cowork)).toEqual(mismatched);
   }, 60_000);
 
   it('publishes the revisions core.workspace.list publishes after a logged change', async () => {

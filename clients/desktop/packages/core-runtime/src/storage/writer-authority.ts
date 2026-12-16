@@ -58,7 +58,23 @@ export interface StorageOwnershipRow<Id extends string = string> {
    * (CAN-7524).
    */
   readonly legacyWriters?: readonly string[];
+  /**
+   * TRANSITIONAL (CAN-9910 O3a, Ruling 23:11): legacy principals that still
+   * write a daemon-owned row beside the daemon, under the row's shared
+   * writer lock. The daemon stays the row's one owner. Honored only for
+   * {@link TRANSITIONAL_WRITER_NAMESPACES}; O3b removes the entry before
+   * 2026-12-24, and this field with it when no row uses it.
+   */
+  readonly transitionalWriters?: readonly LegacyStorageWriter[];
 }
+
+/**
+ * TRANSITIONAL: the only rows whose `transitionalWriters` are honored (the
+ * census refuses the key on any other row). O3b (CAN-9910) empties it.
+ */
+export const TRANSITIONAL_WRITER_NAMESPACES: readonly string[] = [
+  'pipeline_local_metadata',
+];
 
 export type StorageWriteRefusalReason =
   | 'invalid_writer'
@@ -158,7 +174,11 @@ export function evaluateStorageWrite<Id extends string>(
       reportPlatformRequired(namespaceId);
       return refuse('platform_required');
     case 'daemon':
-      return writer === 'daemon' ? ALLOWED : refuse('daemon_owned');
+      return writer === 'daemon' ||
+        (TRANSITIONAL_WRITER_NAMESPACES.includes(row.id) &&
+          row.transitionalWriters?.includes(writer) === true)
+        ? ALLOWED
+        : refuse('daemon_owned');
     case 'offline':
       return refuse('offline');
     case 'legacy':
@@ -180,6 +200,40 @@ export function assertStorageWriteAllowed<Id extends string>(
   const decision = evaluateStorageWrite(namespaceId, writer, rows, platform);
   if (!decision.allowed)
     throw new StorageWriteRefusedError(namespaceId, writer, decision.reason);
+}
+
+/**
+ * The daemon's check of its own write, including to a shared row (CAN-8965).
+ * It admits what `evaluateStorageWrite` admits for `daemon`, plus a `legacy`
+ * row that lists `daemon` in `currentWriters`, which that function refuses so
+ * its daemon answer stays "is the row handed to the daemon yet". A daemon row
+ * still legacy on this host's `legacyPlatforms` stays refused: those
+ * platforms are written by their current writers, never the daemon.
+ */
+export function evaluateDaemonStorageWrite<Id extends string>(
+  namespaceId: NoInfer<Id>,
+  rows: readonly StorageOwnershipRow<Id>[],
+  platform?: StorageHostPlatform,
+): StorageWriteDecision {
+  const decision = evaluateStorageWrite(namespaceId, 'daemon', rows, platform);
+  if (decision.allowed || decision.reason !== 'unlisted_writer')
+    return decision;
+  const row = rows.find((candidate) => candidate.id === namespaceId);
+  return row?.transitionOwner === 'legacy' &&
+    row.currentWriters.includes('daemon')
+    ? ALLOWED
+    : decision;
+}
+
+/** Throws `StorageWriteRefusedError` unless `evaluateDaemonStorageWrite` admits the write. */
+export function assertDaemonStorageWriteAllowed<Id extends string>(
+  namespaceId: NoInfer<Id>,
+  rows: readonly StorageOwnershipRow<Id>[],
+  platform?: StorageHostPlatform,
+): void {
+  const decision = evaluateDaemonStorageWrite(namespaceId, rows, platform);
+  if (!decision.allowed)
+    throw new StorageWriteRefusedError(namespaceId, 'daemon', decision.reason);
 }
 
 /**

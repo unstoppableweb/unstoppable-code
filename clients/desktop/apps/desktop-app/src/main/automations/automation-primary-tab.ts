@@ -70,19 +70,19 @@ export async function readOpenPrimaryChatId(): Promise<string | null> {
 /**
  * Whether `chatId` is still a live chat tab beside the Primary: not closed or
  * archived (both leave the tab list), not read-only or stale, not a file tab
- * and not the Primary itself.
+ * and not the Primary itself. The Orchestrator's, or `projectId`'s Bot's
+ * (CAN-10217's Events tab).
  */
 export async function isLivePrimaryScopeTab(
   chatId: string,
   primaryChatId: string,
+  projectId: string = APP_ADVISOR_PROJECT_ID,
 ): Promise<boolean> {
   if (chatId === primaryChatId) return false;
   const { readChatTabsFile } = await import('../lib/chat-tabs-reader');
-  const { tabs } = await readChatTabsFile(
-    APP_ADVISOR_PROJECT_ID,
-    BOT_PRIMARY_SCOPE_ID,
-    { chatIds: [chatId] },
-  );
+  const { tabs } = await readChatTabsFile(projectId, BOT_PRIMARY_SCOPE_ID, {
+    chatIds: [chatId],
+  });
   return tabs.some(
     (tab) =>
       tab.id === chatId &&

@@ -20,7 +20,6 @@ import {
   forwardedMetadataSave,
   runWorkspaceMetadataProjection,
   takeWorkspaceMetadataProjection,
-  WorkspaceMetadataProjectionAnswered,
 } from '../canopy-runtime/workspace-metadata-dispatch';
 import {
   forwardedIdempotencyKey,
@@ -177,14 +176,8 @@ export const desktopWorkspaceMetadataHost: CoreWorkspaceMetadataHost = {
   // #3 and #4 are decided only by the daemon (CAN-9912 C1): a wire caller
   // (the renderer relay, an agent) the dispatcher admitted with
   // `core.workspace.write` is forwarded on main's session with its own key,
-  // scoped to its principal. Only the Cowork save's projection of its name,
-  // color and Always show still runs its own host request here.
+  // scoped to its principal.
   async update(input, call) {
-    const projection = takeWorkspaceMetadataProjection('core.workspace.update');
-    if (projection) {
-      await runWorkspaceMetadataProjection(projection);
-      throw new WorkspaceMetadataProjectionAnswered();
-    }
     const send = (): Promise<unknown> =>
       sendWorkspaceUpdate({
         readResult: true,
@@ -192,6 +185,9 @@ export const desktopWorkspaceMetadataHost: CoreWorkspaceMetadataHost = {
         patch: wirePatch(input.patch),
         ...(input.expectedRevision !== undefined && {
           expectedRevision: input.expectedRevision,
+        }),
+        ...(input.requireKind !== undefined && {
+          requireKind: input.requireKind,
         }),
         idempotencyKey: forwardedIdempotencyKey(
           call.caller,

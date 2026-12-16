@@ -124,12 +124,29 @@ export interface VaultMigrationUpdate {
    * is removed with the journal write that cancels it, so it never lands.
    */
   readonly retire?: number;
+  /**
+   * A family's custody record (r6 §6 C′): binds to an ordinary put or delete
+   * of the slot's own family, never an import, with none of the import rules.
+   * Its CAS is on {@link VaultStore.readMigrationSnapshot}; a `next` equal to
+   * `expected` fences without writing.
+   */
+  readonly custody?: true;
+}
+
+/**
+ * The record a {@link VaultStore.readMigrationSnapshot} value holds, or null
+ * when its rows are malformed (a missing or unknown marker, a missing record).
+ */
+export function vaultMigrationSnapshotRecord(snapshot: string): string | null {
+  return snapshot.startsWith('\0') ? null : snapshot;
 }
 
 const MIGRATION_KEY = 'copilot_migration_v1';
 const MIGRATION_MARKER = 'copilot_migration_format';
 const COPILOT_SLOT = 'copilot-account';
-const SLOT_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
+// A custody slot is its family's name, which may carry a dotted suffix
+// (`github-pat.owned`); pre-slot and v1.28+ builds never read another slot's rows.
+const SLOT_ID = /^[a-z0-9][a-z0-9-]{0,63}(?:\.[a-z0-9][a-z0-9-]{0,62})?$/;
 /** Copilot keeps its original two rows; every other slot gets its own pair. */
 function journalRows(slot = COPILOT_SLOT): readonly [string, string] {
   if (slot === COPILOT_SLOT) return [MIGRATION_KEY, MIGRATION_MARKER];
@@ -155,11 +172,22 @@ export interface VaultStore {
   readCopilotAuthority(): string | null;
   writeCopilotAuthority(update: VaultMigrationUpdate): VaultStoreWrite<void>;
   readMigrationJournal(slot?: string): string | null;
+  /**
+   * A slot's two rows as one CAS value, which never throws on their shape:
+   * null when absent, the record when well-formed, otherwise a NUL-prefixed
+   * token of both rows (a well-formed record starting with NUL is tokenized
+   * too), so a damaged or newer build's marker can still be replaced.
+   */
+  readMigrationSnapshot(slot: string): string | null;
   writeMigrationJournal(update: VaultMigrationUpdate): VaultStoreWrite<void>;
-  /** Writes the revision and settles its pending put intent. */
+  /**
+   * Writes the revision and settles its pending put intent; `admit`, run in
+   * the same transaction, refuses a commit its intent no longer authorizes.
+   */
   commitEntry(
     sequence: number,
     draft: VaultEntryDraft,
+    admit?: (intent: VaultStoredIntent, revision: number) => boolean,
   ): VaultStoreWrite<VaultStoredEntry>;
   /**
    * Erases the entry's row and settles its pending delete intent (Q5 rule 5),
@@ -556,13 +584,34 @@ function createVaultStore(
     return journal;
   }
 
+  function readMigrationSnapshot(slot: string): string | null {
+    const [key, markerKey] = journalRows(slot);
+    const rows = readable()
+      .prepare('SELECT key, value FROM vault_meta WHERE key IN (?, ?)')
+      .all(key, markerKey);
+    if (rows.length === 0) return null;
+    const journal = rows.find((row) => row.key === key)?.value;
+    const marker = rows.find((row) => row.key === markerKey)?.value;
+    if (
+      rows.length === 2 &&
+      marker === '1' &&
+      typeof journal === 'string' &&
+      !journal.startsWith('\0')
+    )
+      return journal;
+    return `\0${JSON.stringify([journal ?? null, marker ?? null])}`;
+  }
+
   function updateMigration(update: VaultMigrationUpdate): boolean {
     const [key, markerKey] = journalRows(update.slot);
-    if (
-      header === null ||
-      readMigrationJournal(update.slot) !== update.expected
-    )
-      return false;
+    const custody = update.custody === true ? update.slot : undefined;
+    if (header === null) return false;
+    const current =
+      custody !== undefined
+        ? readMigrationSnapshot(custody)
+        : readMigrationJournal(update.slot);
+    if (current !== update.expected) return false;
+    if (custody !== undefined && update.next === update.expected) return true;
     if (typeof update.next !== 'string' || update.next.length > 1_048_576)
       throw new TypeError('Invalid migration metadata.');
     if (update.retire !== undefined) {
@@ -585,8 +634,11 @@ function createVaultStore(
     db.prepare(
       'INSERT OR REPLACE INTO vault_meta (key, value) VALUES (?, ?)',
     ).run(key, update.next);
+    // A custody record replaces a malformed or newer build's marker with its own.
     db.prepare(
-      'INSERT OR IGNORE INTO vault_meta (key, value) VALUES (?, ?)',
+      custody !== undefined
+        ? 'INSERT OR REPLACE INTO vault_meta (key, value) VALUES (?, ?)'
+        : 'INSERT OR IGNORE INTO vault_meta (key, value) VALUES (?, ?)',
     ).run(markerKey, '1');
     // A pre-slot reader's hasRecords() counts a used intent sequence, never these rows;
     // seq 0 leaves the next sequence where it was.
@@ -667,6 +719,7 @@ function createVaultStore(
     },
     isIntentRunning: (sequence) => runningIntents.has(sequence),
     readMigrationJournal,
+    readMigrationSnapshot,
     writeMigrationJournal(update): VaultStoreWrite<void> {
       return write(() => (updateMigration(update) ? undefined : REFUSED));
     },
@@ -675,10 +728,32 @@ function createVaultStore(
       const intent = snapshotIntent(draft);
       const idempotencyKey = storedText(intent.idempotencyKey);
       const entryId = storedText(intent.entryId);
+      const importKey =
+        (intent.family === COPILOT_SLOT &&
+          intent.idempotencyKey.startsWith('copilot-migration:')) ||
+        intent.idempotencyKey.startsWith(`migration:${intent.family}:`);
       return write((): VaultStoredIntent | typeof REFUSED => {
         if (header === null) return REFUSED;
-        // A migration import binds its minted ID in the same intent transaction.
-        if (migration !== undefined) {
+        if (migration?.custody === true) {
+          // The family's custody record commits with its own put or delete;
+          // a create only while the family has no entry (one per family).
+          if (
+            migration.slot === undefined ||
+            migration.slot === COPILOT_SLOT ||
+            migration.slot !== intent.family ||
+            migration.copy !== undefined ||
+            migration.retire !== undefined ||
+            importKey ||
+            (intent.kind === 'put' &&
+              intent.expectedRevision === null &&
+              db
+                .prepare('SELECT 1 FROM vault_entries WHERE family = ?')
+                .get(intent.family) !== undefined) ||
+            !updateMigration(migration)
+          )
+            return REFUSED;
+        } else if (migration !== undefined) {
+          // A migration import binds its minted ID in the same intent transaction.
           const existing = db
             .prepare('SELECT entry_id FROM vault_entries WHERE family = ?')
             .all(intent.family);
@@ -728,13 +803,7 @@ function createVaultStore(
           )
             return REFUSED;
         }
-        if (
-          migration === undefined &&
-          ((intent.family === COPILOT_SLOT &&
-            intent.idempotencyKey.startsWith('copilot-migration:')) ||
-            intent.idempotencyKey.startsWith(`migration:${intent.family}:`))
-        )
-          return REFUSED;
+        if (migration === undefined && importKey) return REFUSED;
         const recordedAt = now();
         const { lastInsertRowid } = db
           .prepare(
@@ -761,7 +830,7 @@ function createVaultStore(
       });
     },
 
-    commitEntry(sequence, draft): VaultStoreWrite<VaultStoredEntry> {
+    commitEntry(sequence, draft, admit): VaultStoreWrite<VaultStoredEntry> {
       if (!isRevision(sequence))
         throw new TypeError('Invalid intent sequence.');
       if (header === null) return writeFailure('not_written', 'precondition');
@@ -775,7 +844,8 @@ function createVaultStore(
           intent.entryId !== entry.entryId ||
           intent.family !== entry.family ||
           isTombstoned(entryId) ||
-          hasCommittedDelete(entryId)
+          hasCommittedDelete(entryId) ||
+          (admit !== undefined && !admit(intent, entry.revision))
         )
           return REFUSED;
         const at = now();

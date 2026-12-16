@@ -10,16 +10,18 @@ export * from './migration-module';
 export {
   createRemoteControlDeviceKeyPorts,
   deriveRemoteControlDeviceId,
-  REMOTE_CONTROL_DEVICE_KEY_SLOT,
 } from './remote-control-device-key';
 export * from './remote-control-device-id-record';
 export * from './daemon-vault';
+export * from './families';
 export * from './paths';
 export * from './vault-module';
 export * from './github-credential-authority';
 export * from './github-credential-fence-store';
 export * from './legacy-pat-generation';
 export * from './credential-module';
+export * from './execution-read-module';
+export * from './execution-secret-reader';
 
 export * from './migration-windows-verifier';
 export * from './migration-linux-verifier';

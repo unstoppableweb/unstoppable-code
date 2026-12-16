@@ -1013,6 +1013,39 @@ describe('a turn gate whose accepted prompt died with its session (CAN-9948)', (
     expect(steered).toEqual(['watcher-2']);
   });
 
+  // CAN-10217: a Bot trigger event is its own turn: it never steers into the
+  // reply that is running and two of them never merge into one row.
+  it('never steers or merges a Bot trigger event, so each one runs as its own turn', async () => {
+    await harness.service.submit(queuedRequest(target, 'watcher-1'), 'desktop');
+    await harness.flush();
+    for (const id of ['trigger-1', 'trigger-2'])
+      await harness.service.submit(
+        {
+          ...queuedRequest(target, id),
+          watcherFired: { kind: 'bot-trigger:v1:linear:live' },
+        },
+        'desktop',
+      );
+    startProviderTurn();
+    for (let wake = 0; wake < 3; wake += 1) {
+      harness.service.refreshTurnPhases();
+      await harness.flush();
+    }
+    expect(steered).toEqual([]);
+    expect(queuedRowIds(harness)).toHaveLength(2);
+
+    // The running turn ends: the first event runs alone, the second waits.
+    runTurnToItsEnd('watcher-1');
+    sessionLive = false;
+    clock += 6_000;
+    await harness.flush();
+    expect(dispatched()).toEqual(['watcher-1', 'trigger-1']);
+    expect(harness.dispatches[1]?.request.watcherFired).toEqual({
+      kind: 'bot-trigger:v1:linear:live',
+    });
+    expect(queuedRowIds(harness)).toHaveLength(1);
+  });
+
   /*
    * CAN-9965: a prompt started without the queue (a hook, a rebase, Resume, the
    * continuation after a tools reload) that died with its session kept its D

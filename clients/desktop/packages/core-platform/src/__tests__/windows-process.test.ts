@@ -1,5 +1,6 @@
 import { createWindowsClosureWitness } from '../supervision/windows-closure';
 import { ChildProcess } from 'node:child_process';
+import { PassThrough } from 'node:stream';
 import { LocalAuthorityIdentityError } from '../local-authority';
 import {
   createWindowsTerminator,
@@ -11,6 +12,7 @@ import {
   windowsPrincipalSid,
   windowsStartIdentity,
   windowsProcessObserver,
+  WindowsColdInspectionError,
 } from '../supervision/windows-process';
 
 const FILE = 'C:\\trusted\\canopy-process-identity.exe';
@@ -763,4 +765,141 @@ describe('Windows proven termination (CAN-9905)', () => {
       }),
     ).rejects.toBe(reason);
   });
+});
+
+// CAN-10259: a File query on a foreign handle can wait forever on that object's
+// lock (an idle console prompt). The helper bounds it and refuses with a typed
+// receipt that names the process; anything malformed stays an untyped refusal.
+it('reads a blocked File query receipt as a typed refusal naming the process', async () => {
+  const image = 'C:\\Windows\\System32\\conhost.exe';
+  const hex = Array.from(image, (char) =>
+    char.charCodeAt(0).toString(16).padStart(4, '0'),
+  ).join('');
+  const ticks = '00134359142061234569';
+  const receipt = `canopy-cold-handle-blocked-v1 4242 ${ticks} final-path 13654 ${hex}\nclose ${image} (pid 4242) and retry\n`;
+  const refuse = async (stderr: string): Promise<unknown> => {
+    const work = pending();
+    const result = runWindowsProcess(
+      FILE,
+      { mode: 'cold-snapshot', pid: 4242 },
+      undefined,
+      work.execute,
+    ).catch((error: unknown) => error);
+    work.finish(
+      Object.assign(new Error('helper exited 1'), { code: 1 }),
+      'canopy-cold-v1\n',
+      stderr,
+    );
+    close(work.child);
+    return result;
+  };
+  const typed = await refuse(receipt);
+  expect(typed).toBeInstanceOf(WindowsColdInspectionError);
+  expect(typed).toMatchObject({
+    reason: 'handle-blocked',
+    stage: 'final-path',
+    pid: 4242,
+    image,
+    startIdentity: `win32:v1:4242:${ticks}`,
+    message: `close ${image} (pid 4242) and retry`,
+    elapsedMs: 13654,
+  });
+  for (const malformed of [
+    receipt.replace('final-path', 'image-name'),
+    receipt.replace(' 13654 ', ' 0 '),
+    receipt.replace(' 13654 ', ' 123456 '),
+    receipt.replace(` ${ticks} `, ' 00000000000000000009 '),
+    receipt.replace('\nclose', 'close'),
+    receipt + receipt,
+  ]) {
+    const error = await refuse(malformed);
+    expect(error).not.toBeInstanceOf(WindowsColdInspectionError);
+    expect(String(error)).toContain('Windows process observation unavailable');
+  }
+});
+
+// CAN-10259: the helper exits right after its receipt; if that exit lags past
+// the caller's 30 s deadline, the receipt already read is still the refusal.
+it('reads a blocked File query receipt written before the deadline as the refusal', async () => {
+  jest.useFakeTimers();
+  try {
+    const image =
+      'C:\\Program Files\\Microsoft OneDrive\\OneDrive.Sync.Service.exe';
+    const hex = Array.from(image, (char) =>
+      char.charCodeAt(0).toString(16).padStart(4, '0'),
+    ).join('');
+    const receipt = `canopy-cold-handle-blocked-v1 19792 00134359142061234569 file-type 24000 ${hex}\n`;
+    const deadline = async (written: string): Promise<unknown> => {
+      const work = pending();
+      const stderr = new PassThrough();
+      work.child.stderr = stderr;
+      const result = runWindowsProcess(
+        FILE,
+        { mode: 'cold-snapshot', pid: 4242 },
+        undefined,
+        work.execute,
+      ).catch((error: unknown) => error);
+      if (written) stderr.write(written);
+      await jest.advanceTimersByTimeAsync(30_000);
+      const error = await result;
+      close(work.child);
+      return error;
+    };
+    await expect(deadline(receipt)).resolves.toMatchObject({
+      reason: 'handle-blocked',
+      pid: 19792,
+      image,
+      stage: 'file-type',
+      elapsedMs: 24000,
+    });
+    // The helper writes the close-and-retry line after the receipt; the
+    // deadline can land while that line is still partial.
+    await expect(
+      deadline(`${receipt}close ${image} (pid 19792) and re`),
+    ).resolves.toMatchObject({ reason: 'handle-blocked', pid: 19792 });
+    for (const written of ['', receipt.slice(0, -1), receipt + receipt])
+      expect(String(await deadline(written))).toContain(
+        'helper code=ETIMEDOUT',
+      );
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+// CAN-10259: helper validation can be slow; the helper still gets its whole
+// 30 s after spawn to write the receipt, as its 24 s budget starts there too.
+it('starts the cold helper deadline at spawn, after a slow validation', async () => {
+  jest.useFakeTimers();
+  try {
+    const image =
+      'C:\\Program Files\\Microsoft OneDrive\\OneDrive.Sync.Service.exe';
+    const hex = Array.from(image, (char) =>
+      char.charCodeAt(0).toString(16).padStart(4, '0'),
+    ).join('');
+    const work = pending();
+    const stderr = new PassThrough();
+    work.child.stderr = stderr;
+    const result = runWindowsProcess(
+      FILE,
+      { mode: 'cold-snapshot', pid: 4242 },
+      undefined,
+      work.execute,
+      () => new Promise<void>((resolve) => setTimeout(resolve, 20_000)),
+    ).catch((error: unknown) => error);
+    await jest.advanceTimersByTimeAsync(20_000);
+    expect(work.execute).toHaveBeenCalledTimes(1);
+    await jest.advanceTimersByTimeAsync(11_000);
+    stderr.write(
+      `canopy-cold-handle-blocked-v1 19792 00134359142061234569 file-type 24000 ${hex}\n`,
+    );
+    await jest.advanceTimersByTimeAsync(19_000);
+    await expect(result).resolves.toMatchObject({
+      reason: 'handle-blocked',
+      pid: 19792,
+      stage: 'file-type',
+    });
+    close(work.child);
+  } finally {
+    jest.useRealTimers();
+  }
 });

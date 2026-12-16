@@ -7,6 +7,7 @@ import {
   type BotId,
 } from '@canopy/protocol/chat-targets';
 import type { BotRow } from '@canopy/desktop-shared/lib/bot-discovery';
+import type { BotImageGlyph } from '@canopy/protocol/bot-glyph';
 import type { RemoteChatBotIdentity } from '@canopy/protocol/remote-control';
 import {
   admitBotEffect,
@@ -158,10 +159,27 @@ export function orchestratorCustomName(): string | undefined {
 }
 
 /**
+ * A Bot's image avatar as the registry last read it, for the cloud URL a
+ * phone loads it from (CAN-10020): undefined with Bots off, for an unknown,
+ * deleted or archived Bot, or any other glyph. The same Bots as
+ * {@link remoteChatBotIdentity} names.
+ */
+export function remoteBotImageGlyph(botId: BotId): BotImageGlyph | undefined {
+  if (!isBotsExperimentEnabled()) return undefined;
+  if (!registeredBots().some((candidate) => candidate.botId === botId))
+    return undefined;
+  const glyph = getBotRegistryStore()
+    .snapshot()
+    .find((record) => record.botId === botId)?.glyph;
+  return glyph?.kind === 'image' ? glyph : undefined;
+}
+
+/**
  * A chat's Bot as the registry last read it, for a phone's `chat:get-state`
  * (display only): undefined with Bots off or for an unknown, deleted or
  * archived Bot. An image avatar goes out as the default glyph, never its
- * bytes (`RemoteChatBotIdentity`).
+ * bytes (`RemoteChatBotIdentity`); its cloud URL is read separately
+ * ({@link remoteBotImageGlyph}).
  */
 export function remoteChatBotIdentity(
   botId: BotId,

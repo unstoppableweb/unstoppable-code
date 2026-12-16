@@ -24,6 +24,10 @@ export const CORE_WORKTREE_ACTIVITY_WORKFLOW_TRANSCRIPT_LINES_MAX = 20_000;
 /** The tail of a workflow agent transcript a read takes, in bytes. */
 export const CORE_WORKTREE_ACTIVITY_WORKFLOW_TRANSCRIPT_BYTES_MAX =
   4 * 1024 * 1024;
+/** The newest lines a background output tail read returns (CAN-8398). */
+export const CORE_WORKTREE_ACTIVITY_FULL_OUTPUT_LINES_MAX = 5000;
+/** The tail of a background output file a read takes, in bytes. */
+export const CORE_WORKTREE_ACTIVITY_FULL_OUTPUT_BYTES_MAX = 1024 * 1024;
 
 export const CoreWorktreeActivityFileDiffSourceSchema = z.enum([
   'uncommitted',
@@ -192,6 +196,30 @@ export type CoreWorktreeActivityWorkflowAgentTranscriptReadResult = z.output<
   typeof CoreWorktreeActivityWorkflowAgentTranscriptReadResultSchema
 >;
 
+/**
+ * A background task's output file, by the path its provider wrote
+ * (`activity:read-full-output`, CAN-8398). The daemon reads it only under
+ * its own temp folders; the path carries no other authority.
+ */
+export const CoreWorktreeActivityFullOutputReadParamsSchema = z.strictObject({
+  outputFile: z.string().min(1).max(4096),
+  _meta: CanopyQueryRequestMetadataSchema.optional(),
+});
+export type CoreWorktreeActivityFullOutputReadParams = z.output<
+  typeof CoreWorktreeActivityFullOutputReadParamsSchema
+>;
+
+/** The newest lines of the file; `truncated` when earlier ones were left out. */
+export const CoreWorktreeActivityFullOutputReadResultSchema = z.strictObject({
+  lines: z
+    .array(z.string().max(CORE_WORKTREE_ACTIVITY_FULL_OUTPUT_BYTES_MAX))
+    .max(CORE_WORKTREE_ACTIVITY_FULL_OUTPUT_LINES_MAX),
+  truncated: z.boolean(),
+});
+export type CoreWorktreeActivityFullOutputReadResult = z.output<
+  typeof CoreWorktreeActivityFullOutputReadResultSchema
+>;
+
 export const CoreWorktreeActivityEntityTypeSchema = z.enum([
   'plan',
   'script_descriptor',
@@ -314,6 +342,20 @@ export const CORE_WORKTREE_ACTIVITY_QUERY_DEFINITIONS =
       ],
       params: CoreWorktreeActivityWorkflowAgentTranscriptReadParamsSchema,
       result: CoreWorktreeActivityWorkflowAgentTranscriptReadResultSchema,
+      error: CoreWorktreeReadErrorSchema,
+    }),
+    'core.worktree.activityFullOutput.read': defineCanopyQuery({
+      plane: 'core',
+      domain: 'worktree',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: [
+        'core.worktree.read',
+        CORE_WORKTREE_ACTIVITY_GRANTS.read,
+      ],
+      params: CoreWorktreeActivityFullOutputReadParamsSchema,
+      result: CoreWorktreeActivityFullOutputReadResultSchema,
       error: CoreWorktreeReadErrorSchema,
     }),
   });

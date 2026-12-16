@@ -18,6 +18,7 @@ import type {
   AgentObservedCostComponent,
 } from '@canopy/protocol/observability';
 import {
+  AGENT_TURN_SOURCES,
   parseAgentAuditBillingBasis,
   parseAgentAuditEventType,
 } from '@canopy/protocol/observability';
@@ -812,6 +813,12 @@ export function normalizeAuditEntry(value: unknown): AgentAuditEntry | null {
   readOptionalStringField(value, 'providerPlanType', (providerPlanType) => {
     entry.providerPlanType = providerPlanType;
   });
+  const turnSource = AGENT_TURN_SOURCES.find(
+    (source) => source === value.turnSource,
+  );
+  if (turnSource !== undefined) {
+    entry.turnSource = turnSource;
+  }
 
   const billingBasis = readString(value, 'billingBasis');
   const parsedBillingBasis =

@@ -29,7 +29,7 @@ const rule1 = {"installed":["*"],"principals":["interface"],"modes":{"authority"
 // prettier-ignore
 const rule2 = {"installed":["*"],"principals":["interface"],"modes":{"authority":["*"],"read-only":["reads","!core.agentSharing.hostRequests"]}} as const;
 // prettier-ignore
-const rule3 = {"installed":["*"],"principals":["interface"],"modes":{"authority":["core.automation.create","core.automation.delete","core.automation.run.append","core.automation.run.delete","core.automation.run.find","core.automation.run.list","core.automation.run.migrate","core.automation.run.prune","core.automation.run.settlement","core.automation.shared.create","core.automation.shared.delete","core.automation.shared.get","core.automation.shared.list","core.automation.shared.publishToPublic","core.automation.shared.revokePublic","core.automation.shared.update","core.automation.state.commit","core.automation.state.get","core.automation.update"],"read-only":["core.automation.run.find","core.automation.run.list","core.automation.run.settlement","core.automation.shared.get","core.automation.shared.list","core.automation.state.get"]}} as const;
+const rule3 = {"installed":["*"],"principals":["interface"],"modes":{"authority":["core.automation.create","core.automation.delete","core.automation.run.append","core.automation.run.delete","core.automation.run.find","core.automation.run.list","core.automation.run.migrate","core.automation.run.prune","core.automation.run.settle","core.automation.run.settlement","core.automation.shared.create","core.automation.shared.delete","core.automation.shared.get","core.automation.shared.list","core.automation.shared.publishToPublic","core.automation.shared.revokePublic","core.automation.shared.update","core.automation.state.commit","core.automation.state.get","core.automation.update"],"read-only":["core.automation.run.find","core.automation.run.list","core.automation.run.settlement","core.automation.shared.get","core.automation.shared.list","core.automation.state.get"]}} as const;
 // prettier-ignore
 const rule4 = {"installed":["*"],"principals":["interface","owning-core"],"modes":{"authority":["*","!core.config.document.ownerUpdate","!core.config.loadError.acknowledge"],"read-only":["reads"],"owner":["core.config.document.ownerUpdate","core.config.loadError.acknowledge"]}} as const;
 // prettier-ignore
@@ -55,15 +55,17 @@ const rule14 = {"installed":["*"],"principals":["interface"],"modes":{"authority
 // prettier-ignore
 const rule15 = {"installed":["*"],"principals":["interface"],"modes":{"authority":["*"]}} as const;
 // prettier-ignore
-const rule16 = {"installed":["*"],"principals":["owning-core","delegating-primary"],"modes":{"authority":["*"],"delegated-execution":["*"],"read-only":["reads"]}} as const;
+const rule16 = {"installed":["*"],"principals":["interface","owning-core"],"modes":{"authority":["*"],"read-only":["reads"]}} as const;
 // prettier-ignore
-const rule17 = {"installed":["*"],"principals":["owning-core","delegating-primary"],"modes":{"authority":["*"],"replica":["reads"],"delegated-execution":["*"],"read-only":["reads"]}} as const;
+const rule17 = {"installed":["*"],"principals":["owning-core","delegating-primary"],"modes":{"authority":["*"],"delegated-execution":["*"],"read-only":["reads"]}} as const;
 // prettier-ignore
-const rule18 = {"installed":["*"],"principals":["interface","owning-core","delegating-primary"],"modes":{"authority":["*"],"delegated-execution":["*"],"read-only":["reads"]}} as const;
+const rule18 = {"installed":["*"],"principals":["owning-core","delegating-primary"],"modes":{"authority":["*"],"replica":["reads"],"delegated-execution":["*"],"read-only":["reads"]}} as const;
 // prettier-ignore
-const rule19 = {"installed":["*"],"principals":["interface","owning-core","delegating-primary"],"modes":{"authority":["*"],"replica":["reads"],"delegated-execution":["*"],"read-only":["reads"]}} as const;
+const rule19 = {"installed":["*"],"principals":["interface","owning-core","delegating-primary"],"modes":{"authority":["*"],"delegated-execution":["*"],"read-only":["reads"]}} as const;
 // prettier-ignore
-const rule20 = {"installed":["*"],"principals":["interface"],"modes":{}} as const;
+const rule20 = {"installed":["*"],"principals":["interface","owning-core","delegating-primary"],"modes":{"authority":["*"],"replica":["reads"],"delegated-execution":["*"],"read-only":["reads"]}} as const;
+// prettier-ignore
+const rule21 = {"installed":["*"],"principals":["interface"],"modes":{}} as const;
 
 // prettier-ignore
 export const RUNTIME_PROFILE_DOMAINS = {
@@ -123,22 +125,22 @@ export const RUNTIME_PROFILE_DOMAINS = {
     "core.workspace": rule14,
     "core.workspaceRecords": rule15,
     "core.workspaceRecovery": {"installed":["core.workspaceRecovery.execute"],"principals":["interface"],"modes":{"authority":["core.workspaceRecovery.execute"]}},
-    "core.worktree": rule1,
+    "core.worktree": rule16,
   },
   "worker": {
     "worker.agent": {"installed":["*"],"principals":["owning-core","delegating-primary"],"modes":{"authority":["*","!worker.agent.helper.run","!worker.agent.subagent.run","!worker.agent.turn.run","!worker.agent.turn.events","!worker.agent.subagent.events","!worker.agent.turn.steer","!worker.agent.turn.control","!worker.agent.signIn.run","!worker.agent.hostRequest.respond","!worker.agent.hostRequests","!worker.agent.helper.request","!worker.agent.session.events"],"delegated-execution":["*","!worker.agent.logout","!worker.agent.provider.model.install","!worker.agent.provider.model.remove","!worker.agent.signIn.run","!worker.agent.provider.antigravityRuntime.status","!worker.agent.provider.antigravityRuntime.install","!worker.agent.provider.antigravityRuntime.cancel","!worker.agent.provider.antigravityRuntime.progress"],"read-only":["reads","!worker.agent.provider.antigravityRuntime.status","!worker.agent.provider.antigravityRuntime.progress","!worker.agent.turn.events","!worker.agent.subagent.events","!worker.agent.hostRequests","!worker.agent.session.events"]}},
-    "worker.artifact": rule16,
+    "worker.artifact": rule17,
     "worker.catalog": {"installed":["*"],"principals":["owning-core","delegating-primary"],"modes":{"authority":["*","!worker.catalog.materialize","!worker.catalog.materialization.release"],"delegated-execution":["*"],"read-only":["reads"]}},
     "worker.codeGraph": {"installed":["*"],"principals":["owning-core","delegating-primary"],"modes":{"authority":["*"],"delegated-execution":["*","!worker.codeGraph.buildQueue.update"],"read-only":["reads"]}},
     "worker.events": {"installed":["*"],"principals":["owning-core","delegating-primary"],"modes":{"authority":["*"],"replica":["*"],"delegated-execution":["*"],"read-only":["*"]}},
-    "worker.filesystem": rule17,
+    "worker.filesystem": rule18,
     "worker.git": {"installed":["*"],"principals":["owning-core","delegating-primary"],"modes":{"authority":["*"],"replica":["reads","worker.git.fetch","worker.git.merge","worker.git.commit","worker.git.push"],"delegated-execution":["*","!worker.git.rebase"],"read-only":["reads"]}},
-    "worker.operation": rule17,
-    "worker.pipeline": rule16,
+    "worker.operation": rule18,
+    "worker.pipeline": rule17,
     "worker.replica": {"installed":["*"],"principals":["owning-core","delegating-primary"],"modes":{"authority":["*"],"replica":["*"],"delegated-execution":["*"],"read-only":["reads"]}},
     "worker.runtime": {"installed":["*"],"principals":["owning-core","delegating-primary"],"modes":{"authority":["*"],"replica":["reads"],"delegated-execution":["*"],"read-only":["*"]}},
-    "worker.script": rule16,
-    "worker.terminal": rule16,
+    "worker.script": rule17,
+    "worker.terminal": rule17,
   },
   "core+worker": {
     "core.agent": rule0,
@@ -180,7 +182,7 @@ export const RUNTIME_PROFILE_DOMAINS = {
     "core.operationLedger": rule9,
     "core.orgProject": rule15,
     "core.panelLayout": rule1,
-    "core.pipeline": {"installed":["*"],"principals":["interface","owning-core"],"modes":{"authority":["core.pipeline.definition.delete","core.pipeline.definition.duplicate","core.pipeline.definition.get","core.pipeline.definition.list","core.pipeline.definition.remote.clear","core.pipeline.definition.remote.set","core.pipeline.definition.setEnabled","core.pipeline.definition.upsert","core.pipeline.definition.validate","core.pipeline.execution.advisor.get","core.pipeline.execution.advisor.list","core.pipeline.execution.get","core.pipeline.execution.list","core.pipeline.execution.log.read","core.pipeline.execution.queued.list","core.pipeline.execution.report.read","core.pipeline.execution.setHidden","core.pipeline.history.get","core.pipeline.package.dismissal.list","core.pipeline.package.dismissal.set","core.pipeline.package.installs.list","core.pipeline.package.readiness.get","core.pipeline.project.discover","core.pipeline.project.shareLink.clearByRemoteId","core.pipeline.project.shareLink.get","core.pipeline.project.shareLink.list","core.pipeline.project.shareLink.set","core.pipeline.shared.create","core.pipeline.shared.delete","core.pipeline.shared.get","core.pipeline.shared.list","core.pipeline.shared.publishToPublic","core.pipeline.shared.revokePublic","core.pipeline.shared.update","core.pipeline.worktree.execution.get","core.pipeline.worktree.execution.list","core.pipeline.worktree.get","core.pipeline.worktree.list"],"read-only":["core.pipeline.definition.get","core.pipeline.definition.list","core.pipeline.definition.validate","core.pipeline.execution.advisor.get","core.pipeline.execution.advisor.list","core.pipeline.execution.get","core.pipeline.execution.list","core.pipeline.execution.log.read","core.pipeline.execution.queued.list","core.pipeline.execution.report.read","core.pipeline.history.get","core.pipeline.package.dismissal.list","core.pipeline.package.installs.list","core.pipeline.package.readiness.get","core.pipeline.project.shareLink.get","core.pipeline.project.shareLink.list","core.pipeline.shared.get","core.pipeline.shared.list","core.pipeline.worktree.execution.get","core.pipeline.worktree.execution.list","core.pipeline.worktree.get","core.pipeline.worktree.list"],"owner":["core.pipeline.definition.import","core.pipeline.definition.receipt.get","core.pipeline.definition.receipt.unpin","core.pipeline.definition.receipt.recordRecovered","core.pipeline.execution.queued.cancel"]}},
+    "core.pipeline": {"installed":["*"],"principals":["interface","owning-core"],"modes":{"authority":["core.pipeline.definition.delete","core.pipeline.definition.duplicate","core.pipeline.definition.get","core.pipeline.definition.list","core.pipeline.definition.remote.clear","core.pipeline.definition.remote.set","core.pipeline.definition.setEnabled","core.pipeline.definition.upsert","core.pipeline.definition.validate","core.pipeline.execution.advisor.get","core.pipeline.execution.advisor.list","core.pipeline.execution.get","core.pipeline.execution.list","core.pipeline.execution.log.read","core.pipeline.execution.queued.list","core.pipeline.execution.report.read","core.pipeline.execution.setHidden","core.pipeline.history.get","core.pipeline.package.dismissal.list","core.pipeline.package.dismissal.set","core.pipeline.package.installs.list","core.pipeline.package.readiness.get","core.pipeline.project.discover","core.pipeline.project.shareLink.clearByRemoteId","core.pipeline.project.shareLink.get","core.pipeline.project.shareLink.list","core.pipeline.project.shareLink.set","core.pipeline.shared.create","core.pipeline.shared.delete","core.pipeline.shared.get","core.pipeline.shared.list","core.pipeline.shared.publishToPublic","core.pipeline.shared.revokePublic","core.pipeline.shared.update","core.pipeline.worktree.execution.get","core.pipeline.worktree.execution.list","core.pipeline.worktree.get","core.pipeline.worktree.list"],"read-only":["core.pipeline.definition.get","core.pipeline.definition.list","core.pipeline.definition.validate","core.pipeline.execution.advisor.get","core.pipeline.execution.advisor.list","core.pipeline.execution.get","core.pipeline.execution.list","core.pipeline.execution.log.read","core.pipeline.execution.queued.list","core.pipeline.execution.report.read","core.pipeline.history.get","core.pipeline.package.dismissal.list","core.pipeline.package.installs.list","core.pipeline.package.readiness.get","core.pipeline.project.shareLink.get","core.pipeline.project.shareLink.list","core.pipeline.shared.get","core.pipeline.shared.list","core.pipeline.worktree.execution.get","core.pipeline.worktree.execution.list","core.pipeline.worktree.get","core.pipeline.worktree.list"],"owner":["core.pipeline.definition.import","core.pipeline.definition.receipt.get","core.pipeline.definition.receipt.unpin","core.pipeline.definition.receipt.recordRecovered","core.pipeline.definition.metadata.read","core.pipeline.definition.metadata.update","core.pipeline.execution.queued.cancel"]}},
     "core.plan": rule10,
     "core.providerAuth": rule1,
     "core.publication": {"installed":["*"],"principals":["interface"],"modes":{"authority":["*","!core.publication.comment.list","!core.publication.comment.create","!core.publication.comment.reply","!core.publication.comment.update"],"read-only":["reads","!core.publication.comment.list"]}},
@@ -190,6 +192,7 @@ export const RUNTIME_PROFILE_DOMAINS = {
     "core.runtime": rule1,
     "core.script": rule1,
     "core.search": rule1,
+    "core.share": rule15,
     "core.sidebar": rule15,
     "core.summary": rule11,
     "core.target": rule1,
@@ -200,21 +203,21 @@ export const RUNTIME_PROFILE_DOMAINS = {
     "core.voice": rule13,
     "core.workspace": rule14,
     "core.workspaceRecords": rule15,
-    "core.worktree": rule1,
+    "core.worktree": rule16,
     "worker.agent": {"installed":["*"],"principals":["interface","owning-core","delegating-primary"],"modes":{"authority":["*","!worker.agent.usageLimits.get","!worker.agent.helper.run","!worker.agent.subagent.run","!worker.agent.turn.run","!worker.agent.turn.events","!worker.agent.subagent.events","!worker.agent.turn.steer","!worker.agent.turn.control","!worker.agent.signIn.run","!worker.agent.hostRequest.respond","!worker.agent.hostRequests","!worker.agent.helper.request","!worker.agent.session.events"],"delegated-execution":["*","!worker.agent.logout","!worker.agent.provider.model.install","!worker.agent.provider.model.remove","!worker.agent.signIn.run","!worker.agent.provider.antigravityRuntime.status","!worker.agent.provider.antigravityRuntime.install","!worker.agent.provider.antigravityRuntime.cancel","!worker.agent.provider.antigravityRuntime.progress"],"read-only":["reads","!worker.agent.provider.antigravityRuntime.status","!worker.agent.provider.antigravityRuntime.progress","!worker.agent.usageLimits.get","!worker.agent.turn.events","!worker.agent.subagent.events","!worker.agent.hostRequests","!worker.agent.session.events"]}},
-    "worker.artifact": rule18,
+    "worker.artifact": rule19,
     "worker.catalog": {"installed":["*"],"principals":["interface","owning-core","delegating-primary"],"modes":{"authority":["*","!worker.catalog.materialize","!worker.catalog.materialization.release"],"delegated-execution":["*"],"read-only":["reads"]}},
     "worker.codeGraph": {"installed":["*"],"principals":["interface","owning-core","delegating-primary"],"modes":{"authority":["*"],"delegated-execution":["*","!worker.codeGraph.buildQueue.update"],"read-only":["reads"]}},
     "worker.events": {"installed":["*"],"principals":["interface","owning-core","delegating-primary"],"modes":{"authority":["*"],"replica":["*"],"delegated-execution":["*"],"read-only":["*"]}},
-    "worker.filesystem": rule19,
+    "worker.filesystem": rule20,
     "worker.git": {"installed":["*"],"principals":["interface","owning-core","delegating-primary"],"modes":{"authority":["*"],"replica":["reads","worker.git.fetch","worker.git.merge","worker.git.commit","worker.git.push"],"delegated-execution":["*","!worker.git.rebase"],"read-only":["reads"]}},
-    "worker.operation": rule19,
+    "worker.operation": rule20,
     "worker.pipeline": {"installed":["*"],"principals":["interface","owning-core","delegating-primary"],"modes":{"authority":["*","!worker.pipeline.hostRequest.respond","!worker.pipeline.hostRequests","!worker.pipeline.recovery.checkpoint","!worker.pipeline.recovery.sweep","!worker.pipeline.execution.checkpoint","!worker.pipeline.data.import","!worker.pipeline.data.export","!worker.pipeline.execution.handoff.export","!worker.pipeline.execution.handoff.import","!worker.pipeline.execution.transcript.export","!worker.pipeline.capabilities.import"],"delegated-execution":["*"],"read-only":["reads","!worker.pipeline.hostRequests"]}},
     "worker.replica": {"installed":["*"],"principals":["interface","owning-core","delegating-primary"],"modes":{"authority":["*"],"replica":["*"],"delegated-execution":["*"],"read-only":["reads"]}},
     "worker.runtime": {"installed":["*"],"principals":["interface","owning-core","delegating-primary"],"modes":{"authority":["*"],"replica":["reads"],"delegated-execution":["*"],"read-only":["*"]}},
-    "worker.script": rule18,
-    "worker.sharedArtifact": rule20,
-    "worker.terminal": rule18,
-    "worker.visual": rule20,
+    "worker.script": rule19,
+    "worker.sharedArtifact": rule21,
+    "worker.terminal": rule19,
+    "worker.visual": rule21,
   },
 } as const;

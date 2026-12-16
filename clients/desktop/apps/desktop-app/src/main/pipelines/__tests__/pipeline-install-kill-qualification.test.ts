@@ -26,6 +26,7 @@ import {
   killFixtureRecord,
   type KillBoundary,
 } from './fixtures/pipeline-install-kill-process';
+import { bundlePipelineInstallKillProcess } from './fixtures/bundle-pipeline-install-kill-process';
 import {
   daemonDefinitionStore,
   registerDaemonStoreDefinitionRoute,
@@ -50,7 +51,6 @@ import {
 jest.setTimeout(900_000);
 
 const REPOSITORY_ROOT = resolve(__dirname, '../../../../../..');
-const FIXTURE = join(__dirname, 'fixtures', 'pipeline-install-kill-process.ts');
 const PARALLEL_KILLS = 4;
 const INTENT_RECORD = /^pipeline-install-intents\/[0-9a-f-]{36}\.json$/;
 const TEMPORARY = /(^|\/)\.[^/]+\.\d+\.[0-9a-f-]{36}\.tmp$/;
@@ -64,16 +64,21 @@ interface ChildResult {
   readonly stderr: string;
 }
 
+let childScript: string | null = null;
+let bundleDirectory: string | null = null;
+
 function runChild(
   dataDir: string,
   scenario: Scenario,
   killAt: number,
 ): Promise<ChildResult> {
+  if (childScript === null) throw new Error('The kill child is not bundled.');
   const child = spawn(
     process.execPath,
-    // tsx's full loader: the install path loads the definition dispatch
-    // with import(), which the CommonJS-only hook can't resolve (CAN-9910).
-    ['--import', 'tsx', FIXTURE, scenario, String(killAt)],
+    // Bundled once per suite (beforeAll): a TypeScript loader in each of
+    // the few hundred children recompiled the install graph every start
+    // (CAN-9910).
+    [childScript, scenario, String(killAt)],
     {
       cwd: REPOSITORY_ROOT,
       env: { ...process.env, CANOPY_DATA_DIR: dataDir },
@@ -145,20 +150,31 @@ async function killAt(
   expect(result.code === 0 && result.signal === null).toBe(false);
 }
 
-/** Runs `task` for 1..count, at most {@link PARALLEL_KILLS} at once. */
+/**
+ * Runs `task` for 1..count, at most {@link PARALLEL_KILLS} at once. On the
+ * first failure no further boundary starts, the children already running
+ * close, and then that first error is thrown, so teardown never removes a
+ * data root or the bundle under a live child.
+ */
 async function forEachBoundary(
   count: number,
   task: (boundary: number) => Promise<void>,
 ): Promise<void> {
   let next = 1;
+  let failure: { readonly error: unknown } | null = null;
   const worker = async (): Promise<void> => {
-    while (next <= count) {
+    while (failure === null && next <= count) {
       const boundary = next;
       next += 1;
-      await task(boundary);
+      try {
+        await task(boundary);
+      } catch (error) {
+        failure ??= { error };
+      }
     }
   };
   await Promise.all(Array.from({ length: PARALLEL_KILLS }, worker));
+  if (failure !== null) throw (failure as { readonly error: unknown }).error;
 }
 
 let roots: string[] = [];
@@ -166,8 +182,17 @@ const previousDataDir = process.env.CANOPY_DATA_DIR;
 
 // The daemon owns the definitions (CAN-7524): a start's rollback goes out on
 // main's route, here to a daemon in this process over each case's data root.
-beforeAll(() => {
+beforeAll(async () => {
   registerDaemonStoreDefinitionRoute();
+  bundleDirectory = mkdtempSync(
+    join(tmpdir(), 'pipeline-install-kill-bundle-'),
+  );
+  childScript = await bundlePipelineInstallKillProcess(bundleDirectory);
+});
+
+afterAll(() => {
+  if (bundleDirectory !== null)
+    rmSync(bundleDirectory, { recursive: true, force: true, maxRetries: 5 });
 });
 
 function newRoot(): string {

@@ -57,7 +57,10 @@ import {
   REMOTE_CONTROL_DEVICE_KEY_FILE,
   type MigrationDaemonExpectation,
 } from '@canopy/core-runtime/node/vault';
-import type { PlatformPermissionResult } from '@canopy/core-runtime';
+import type {
+  PlatformOwnedChildServices,
+  PlatformPermissionResult,
+} from '@canopy/core-runtime';
 import {
   createCanopyStartupClaimPort,
   type CanopyStartupClaimPort,
@@ -759,18 +762,22 @@ export async function createElectronDaemonHost(
     os,
     nativePath: ownedChildPath ?? '',
   });
-  // Darwin only, so Linux's diagnostics wrap never sits under it.
+  const diagnostics = getDaemonStartDiagnostics(inputs.diagnosticsDirectory);
   const migration = createElectronMigrationLaunch(
     ELECTRON_MIGRATION_ROLE.enabled && inputs.migration
       ? {
           enabled: true,
           children: ownedChildren,
+          // CAN-9055 B3: its channel spawn is diagnosed as spawn is (CAN-10181).
+          ...(diagnostics && {
+            diagnose: (services): PlatformOwnedChildServices =>
+              diagnostics.wrap(services),
+          }),
           ...inputs.migration,
           deviceKey: deviceKeySource(),
         }
       : { enabled: false },
   );
-  const diagnostics = getDaemonStartDiagnostics(inputs.diagnosticsDirectory);
   diagnostics?.endpoint({
     endpointSelection:
       address.kind === 'unix-socket' && address.alias ? 'alias' : 'direct',

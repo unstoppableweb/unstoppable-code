@@ -1,4 +1,6 @@
 import { botModeToolRefusal } from '../app-advisor/bot-mode-gate';
+import type { AgentTurnSource } from '@canopy/protocol/observability';
+import { classifyTurnSource } from '@canopy/desktop-shared/lib/input-request-kind';
 import { isAutomationRunInput } from '../agent-messaging/automation-run-source';
 import { registerChatTurnLivenessProbe } from '@canopy/core-runtime/node/agent/session';
 import { retainedTerminalInput } from '../agent-messaging/terminal-input';
@@ -251,6 +253,8 @@ interface RuntimeRecord {
   watcherPersistenceTail?: Promise<void>;
   watcherAcceptTail?: Promise<void>;
   presentationTurnId?: string;
+  /** Who started the accepted prompt, for its audit entry. */
+  presentationTurnSource?: AgentTurnSource;
   projectId: string;
   worktreeId: string;
   chatId: string;
@@ -2847,6 +2851,11 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
           : 'user',
       );
       record.presentationTurnId = turn.turnId;
+      // Without the retained input there is nothing to tell an agent's send
+      // from a person's, so fail toward notifying.
+      record.presentationTurnSource = retainedInput
+        ? classifyTurnSource(retainedInput)
+        : 'person';
 
       if (
         !record.deferredToolsReloadContinuation &&
@@ -3503,6 +3512,7 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
       isStandalone: record.projectId === STANDALONE_CHAT_PROJECT_ID,
       assistantMode: record.assistantMode,
       initiationSource: 'user',
+      turnSource: record.presentationTurnSource ?? 'person',
       chatMode: 'terminal',
       model: record.model,
       userMessageId: record.auditUserMessageId,

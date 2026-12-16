@@ -1,7 +1,6 @@
 /**
- * The `<data>/skills` store shapes the write core reads and writes. They match
- * `@canopy/desktop-shared/types/skills` field for field, so values pass both
- * ways; desktop-shared re-exporting these is owed (DEBT, CAN-10017 B' PR2).
+ * The `<data>/skills` store owns these types. Desktop re-exports the store
+ * records and authoring types through `@canopy/desktop-shared/types/skills`.
  */
 
 export interface SourceMetadata {

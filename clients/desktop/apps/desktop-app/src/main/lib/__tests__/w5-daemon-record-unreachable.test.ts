@@ -38,6 +38,8 @@ import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import { WorktreeBranchRenameRefusedError } from '../worktree-branch-rename';
 import { WorkspaceConfigUnreadableError } from '@canopy/core-runtime/node/w5/file-store';
 import { registerW5ListFailClosedSuite } from './w5-list-fail-closed-suite';
+import { registerW5LiveStateResponderSuite } from './w5-live-state-responder-suite';
+import { registerW5DestructiveJournalUnreachableSuite } from './w5-destructive-journal-unreachable-suite';
 // GB4 (CAN-5542) PR 1: Electron main's daemon-backed W5 store when its
 // record-port connection drops, on a real commit-log worker and real files.
 // The record port runs through the unreachable guard, as the production
@@ -153,9 +155,10 @@ import {
   type SetAsideRecord,
 } from '../w5-destructive-recovery';
 import {
+  setAsideHost,
   createSetAsideRecordFolder,
   moveReadableLifecycleJournalFileIntoRecord,
-} from '../w5-lifecycle-journal-quarantine';
+} from '../w5-lifecycle-journal-review';
 import {
   getWorkspaceWorktreeCreatedAt,
   isWorkspaceWorktreeCurrent,
@@ -403,7 +406,11 @@ it('prepares the window default-plugins save against the captured daemon image, 
         prepare,
       ),
     ).rejects.toMatchObject({
-      payload: { kind: 'unavailable', retry: { kind: 'same_idempotency_key' } },
+      // Refresh-first advice (CAN-10276); main still holds the key.
+      payload: {
+        kind: 'unavailable',
+        retry: { kind: 'after_refresh', resource: 'workspaces' },
+      },
     });
     await expect(
       routeWorkspacePluginDefaultsUpdate(
@@ -1448,13 +1455,18 @@ describe('CAN-9200 quarantine writes at every crash point', () => {
     let outcome: unknown;
     try {
       outcome = await withExclusiveLifecycleJournalAccess(async () => {
-        const folderName = await createSetAsideRecordFolder(record, {
-          renamed: false,
-        });
+        const folderName = await createSetAsideRecordFolder(
+          setAsideHost(),
+          record,
+          {
+            renamed: false,
+          },
+        );
         const moved: string[] = [];
         for (const [name, contents] of copies)
           moved.push(
             await moveReadableLifecycleJournalFileIntoRecord(
+              setAsideHost(),
               folderName,
               name,
               Buffer.from(contents),
@@ -2619,3 +2631,6 @@ describe('worktree branch rename fails closed on a daemon outage (CAN-9913 PR 7.
 
 // CAN-9912 L6 D3-1: W5 list and get reads fail closed, no in-process fallback.
 registerW5ListFailClosedSuite();
+// CAN-9912 D3-2: main answers the daemon's live-state requests.
+registerW5LiveStateResponderSuite();
+registerW5DestructiveJournalUnreachableSuite();

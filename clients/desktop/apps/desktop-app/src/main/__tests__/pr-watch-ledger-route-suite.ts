@@ -1,14 +1,18 @@
 /**
  * CAN-9912 L6 P0 migration golden: Electron main's PR watcher keeps its
  * refresh ledger on core-daemon, the ledger's only reader and writer. The
- * poller's five ledger calls keep their signatures and go to
+ * poller's five ledger calls go to
  * `core.pullRequest.watchLedger.*` as the launching desktop's proven peer on
  * macOS, Linux and Windows. Main never opens the file and has no in-process
  * fallback: an unreachable daemon refuses and nothing is written.
  */
 import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { createRefreshLedgerStore } from '@canopy/core-runtime/node/github/refresh-ledger-store';
 import { join, relative } from 'node:path';
 import type * as Ledger from '../lib/github-refresh-ledger';
+import type * as Poller from '../lib/github-poller';
 
 type Platform = 'darwin' | 'linux' | 'win32';
 
@@ -22,6 +26,7 @@ interface Call {
 }
 
 interface Harness {
+  readonly recover: () => void;
   readonly ledger: typeof Ledger;
   readonly calls: Call[];
   readonly callers: unknown[];
@@ -32,6 +37,8 @@ interface HarnessOptions {
   readonly latched?: boolean;
   readonly daemonDataRoot?: string;
   readonly unreachable?: boolean;
+  /** Main's W5 worktree list, as `paths.ts` installs it in the app. */
+  readonly worktreeListPath?: (workspaceId: string) => string;
 }
 
 const ENTRY = {
@@ -43,6 +50,12 @@ const ENTRY = {
 };
 
 async function harness(options: HarnessOptions = {}): Promise<Harness> {
+  let latched = options.latched === true;
+  const listeners = new Set<(status: { state: string }) => void>();
+  const recover = (): void => {
+    latched = false;
+    for (const listener of listeners) listener({ state: 'ok' });
+  };
   const calls: Call[] = [];
   const callers: unknown[] = [];
   const answer = (name: string): unknown =>
@@ -102,7 +115,11 @@ async function harness(options: HarnessOptions = {}): Promise<Harness> {
       '../canopy-runtime/electron-daemon-health',
       (): Record<string, unknown> => ({
         getElectronDaemonHealth: () => ({
-          isLatched: () => options.latched === true,
+          isLatched: () => latched,
+          onStatusChanged: (listener: (status: { state: string }) => void) => {
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+          },
         }),
       }),
     );
@@ -114,10 +131,17 @@ async function harness(options: HarnessOptions = {}): Promise<Harness> {
           Promise.resolve(a === b),
       }),
     );
+    if (options.worktreeListPath) {
+      const keys =
+        await import('@canopy/core-runtime/node/w5/worktree-storage-keys');
+      keys.installWorktreeRowSource({
+        worktreeListPath: options.worktreeListPath,
+      });
+    }
     loaded = await import('../lib/github-refresh-ledger');
   });
   if (!loaded) throw new Error('the ledger client did not load');
-  return { ledger: loaded, calls, callers };
+  return { ledger: loaded, calls, callers, recover };
 }
 
 async function everyCall(ledger: typeof Ledger): Promise<unknown[]> {
@@ -238,6 +262,160 @@ export function registerPrWatchLedgerRouteSuite(): void {
           await expect(call()).rejects.toThrow();
         expect(calls).toEqual([]);
       });
+
+    it('replays a tracked legacy key after the worktree row is gone', async () => {
+      const dataRoot = await mkdtemp(join(tmpdir(), 'ledger-retry-'));
+      try {
+        const open = (): ReturnType<typeof createRefreshLedgerStore> =>
+          createRefreshLedgerStore({ dataRoot, platform: process.platform });
+        const projectId = 'retired-workspace';
+        const row = {
+          uuid: 'b4444444-4444-4444-8444-444444444444',
+          storageKey: 'old-key',
+          displayName: 'renamed',
+          branchName: 'branch',
+          createdAt: '2026-12-01T00:00:00Z',
+        };
+        const target = { projectId, worktreeId: row.storageKey };
+        await open().record(target, { kind: 'attempt', at: 1 });
+        const { ledger, calls, recover } = await harness({ latched: true });
+        jest.dontMock('@canopy/core-platform');
+        jest.dontMock('../canopy-runtime/electron-daemon-access');
+        jest.dontMock('../canopy-runtime/electron-daemon-health');
+        jest.dontMock('../lib/paths');
+        jest.doMock('../lib/github-refresh-ledger', () => ledger);
+        try {
+          await jest.isolateModulesAsync(async () => {
+            const poller = jest.requireActual<typeof Poller>(
+              '../lib/github-poller',
+            );
+            poller.reconcileTrackedWorkspaceWorktrees(projectId, [row]);
+            poller.reconcileTrackedWorkspaceWorktrees(projectId, []);
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            expect(calls).toEqual([]);
+            recover();
+            await new Promise<void>((resolve) => setImmediate(resolve));
+          });
+        } finally {
+          jest.dontMock('../lib/github-refresh-ledger');
+        }
+        // A fresh daemon has neither the W5 row nor a captured key scope.
+        const store = open();
+        for (const { name, params } of calls) {
+          expect(name).toBe('core.pullRequest.watchLedger.remove');
+          expect(params.projectId).toBe(projectId);
+          await store.remove(projectId, String(params.worktreeId));
+        }
+        expect(await open().read(target)).toBeNull();
+      } finally {
+        await rm(dataRoot, { recursive: true, force: true });
+      }
+    });
+
+    it("keeps another listed worktree's entries when a retired worktree's legacy key is its ID", async () => {
+      const root = await mkdtemp(join(tmpdir(), 'ledger-alias-'));
+      try {
+        const projectId = 'alias-workspace';
+        const retired = 'a5555555-5555-4555-8555-555555555555';
+        const neighbor = 'b6666666-6666-4666-8666-666666666666';
+        const listPath = (workspaceId: string): string =>
+          join(root, 'rows', workspaceId, 'worktrees.json');
+        await mkdir(join(root, 'rows', projectId), { recursive: true });
+        await writeFile(
+          listPath(projectId),
+          JSON.stringify({
+            version: 2,
+            worktrees: [
+              {
+                uuid: neighbor,
+                storageKey: 'neighbor-old',
+                displayName: 'neighbor',
+                branchName: 'neighbor',
+                createdAt: '2026-12-01T00:00:00Z',
+              },
+            ],
+          }),
+        );
+        const store = createRefreshLedgerStore({
+          dataRoot: join(root, 'data'),
+          platform: process.platform,
+        });
+        for (const worktreeId of [retired, neighbor, 'neighbor-old'])
+          await store.record(
+            { projectId, worktreeId },
+            { kind: 'attempt', at: 1 },
+          );
+        const { ledger, calls } = await harness({
+          worktreeListPath: listPath,
+        });
+        // Damaged metadata gave the retired row the neighbor's ID as its key.
+        await ledger.removeGitHubRefreshLedgerEntry(
+          projectId,
+          retired,
+          neighbor,
+        );
+        expect(calls.map(({ params }) => params.worktreeId)).toEqual([retired]);
+        for (const { params } of calls)
+          await store.remove(projectId, String(params.worktreeId));
+        await expect(
+          store.read({ projectId, worktreeId: retired }),
+        ).resolves.toBeNull();
+        for (const worktreeId of [neighbor, 'neighbor-old'])
+          await expect(
+            store.read({ projectId, worktreeId }),
+          ).resolves.not.toBeNull();
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+
+    it('bounds pending cleanup without starting a retry timer per worktree', async () => {
+      const { ledger, calls, recover } = await harness({ latched: true });
+      const timer = jest.spyOn(global, 'setTimeout');
+      try {
+        for (let id = 0; id <= 128; id++)
+          await expect(
+            ledger.removeGitHubRefreshLedgerEntry('p1', String(id)),
+          ).rejects.toThrow();
+        expect(timer).not.toHaveBeenCalled();
+      } finally {
+        timer.mockRestore();
+      }
+      recover();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(calls).toHaveLength(128);
+      expect(calls[0]?.params.worktreeId).toBe('1');
+      expect(calls.at(-1)?.params.worktreeId).toBe('128');
+    });
+
+    it('retries duplicate latched removals once on recovery, preserving a new record', async () => {
+      const { ledger, calls, recover } = await harness({
+        latched: true,
+        platform: 'win32',
+      });
+      for (const id of ['gone', 'gone', 'reused'])
+        await expect(
+          ledger.removeGitHubRefreshLedgerEntry('p1', id),
+        ).rejects.toThrow();
+      expect(calls).toEqual([]);
+      recover();
+      await ledger.recordGitHubRefreshAttempt({
+        projectId: 'p1',
+        worktreeId: 'reused',
+        createdAt: 'new',
+        attemptedAt: 20,
+      });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      recover();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(calls.filter(({ name }) => name.endsWith('.remove'))).toEqual([
+        {
+          kind: 'instruction',
+          name: 'core.pullRequest.watchLedger.remove',
+          params: { projectId: 'p1', worktreeId: 'gone' },
+        },
+      ]);
+    });
 
     it('main opens no ledger file: no file I/O in the client and no caller of the resolver', () => {
       const client = readFileSync(

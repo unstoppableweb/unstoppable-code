@@ -125,6 +125,12 @@ import {
   WorkspaceMetadataProjectionAnswered,
 } from '../canopy-runtime/workspace-metadata-dispatch';
 import { saveDefaultPluginsAndVisibility } from '../lib/workspace-default-plugins-save';
+import { createCoreWorkspaceGuardedAdapter } from '../canopy-runtime/core-workspace-guarded-adapter';
+import { projectedWorkspaceGuardedCommands } from '../canopy-runtime/workspace-guarded-dispatch';
+import {
+  createDaemonWorktreeSettingsRoute,
+  registerDaemonWorktreeSettingsRoute,
+} from '../lib/daemon-worktree-settings-route';
 import {
   createDaemonWorkspaceMetadataRoute,
   forwardedIdempotencyKey,
@@ -134,7 +140,15 @@ import {
   routeWorkspaceRepositoryRemove,
   sendWorkspaceReorder,
   sendWorkspaceUpdate,
+  WORKSPACE_METADATA_DAEMON_UNAVAILABLE_CODE,
+  WORKSPACE_METADATA_DAEMON_UNSERVED_CODE,
+  WORKSPACE_METADATA_OUTCOME_UNKNOWN_CODE,
 } from '../lib/daemon-workspace-metadata-route';
+import { READ_ONLY_SCOPE_ERROR } from '../lib/read-only-scope';
+import {
+  decodeIpcAppError,
+  formatIpcLegacyError,
+} from '@canopy/protocol/app-errors/ipc-rejection';
 import { onScriptActionsRepositoryAdd } from '../services/script-actions-lifecycle';
 import os from 'node:os';
 import path from 'node:path';
@@ -1758,6 +1772,7 @@ describe('workspace metadata decided only by the daemon (CAN-9912 C1)', () => {
     options: {
       readonly offered?: readonly string[];
       readonly reorderRevision?: number;
+      readonly updateRevision?: number;
       readonly answer?: (operation: string) => unknown;
       readonly unreachable?: boolean;
     } = {},
@@ -1781,6 +1796,7 @@ describe('workspace metadata decided only by the daemon (CAN-9912 C1)', () => {
                       ]
                     ).includes(operation),
                   schemaRevisions: new Map([
+                    ['core.workspace.update', options.updateRevision ?? 2],
                     ['core.workspace.reorder', options.reorderRevision ?? 2],
                   ]),
                 },
@@ -1898,6 +1914,9 @@ describe('workspace metadata decided only by the daemon (CAN-9912 C1)', () => {
     expect(new Set(sent.map(({ idempotencyKey }) => idempotencyKey)).size).toBe(
       sent.length,
     );
+    // Only a Cowork save names a required kind (CAN-10226).
+    for (const { params } of sent)
+      expect(params).not.toHaveProperty('requireKind');
     // An empty whole order has no slot to fill: nothing is sent.
     await commands(window).saveWorkspaceOrder([]);
     expect(sent).toHaveLength(6);
@@ -1926,6 +1945,13 @@ describe('workspace metadata decided only by the daemon (CAN-9912 C1)', () => {
 
   it('refuses with nothing sent and nothing written in process', async () => {
     const index = await readFile(getWorkspaceIndexFilePath());
+    // Coded on the IPC path, so it presents Restart app (CAN-10226).
+    const unserved = {
+      kind: 'capability_unavailable',
+      code: WORKSPACE_METADATA_DAEMON_UNSERVED_CODE,
+      details: { effects: 'none' },
+      retry: { kind: 'never' },
+    };
     const move = {
       visibleWorkspaceIds: ['alpha', 'beta'],
       activeWorkspaceId: 'beta',
@@ -1948,14 +1974,35 @@ describe('workspace metadata decided only by the daemon (CAN-9912 C1)', () => {
         patch: { pinned: true },
         source: 'desktop_canopy_client',
       }),
-    ).rejects.toMatchObject({ payload: { kind: 'capability_unavailable' } });
+    ).rejects.toMatchObject({ payload: unserved });
     expect(sent).toEqual([]);
 
     // A daemon that predates revision 2 is never sent the whole order.
     sent = daemon({ reorderRevision: 1 });
     await expect(
       commands(window).saveWorkspaceOrder(['beta', 'alpha']),
-    ).rejects.toMatchObject({ payload: { kind: 'capability_unavailable' } });
+    ).rejects.toMatchObject({ payload: unserved });
+    expect(sent).toEqual([]);
+
+    // Nor a forwarded wire call's `requireKind` (CAN-10226), never resent
+    // without it; the wire's own payload carries no main code.
+    sent = daemon({ updateRevision: 1 });
+    const wire = await sendWorkspaceUpdate({
+      workspaceId: 'alpha',
+      requireKind: 'cowork',
+      patch: { name: 'Renamed' },
+      idempotencyKey: forwardedIdempotencyKey(
+        { principalId: 'local-desktop-renderer:main' },
+        'relay-key',
+      ),
+    }).catch((error: unknown) => error);
+    expect(payload(wire)).toMatchObject({
+      kind: 'capability_unavailable',
+      message:
+        "Couldn't save this project change with this background service. Update the app and try again.",
+      retry: { kind: 'never' },
+    });
+    expect(payload(wire)).not.toHaveProperty('code');
     expect(sent).toEqual([]);
 
     // Main's own admission still runs first: a caller that is neither a
@@ -2104,8 +2151,10 @@ describe('workspace metadata decided only by the daemon (CAN-9912 C1)', () => {
       })
       .catch((error: unknown) => error);
     expect(mayHaveBeenSaved(lost)).toBe(true);
+    // Main's own code, so the IPC boundary presents the refresh-first copy.
     expect(payload(lost)).toMatchObject({
       kind: 'unavailable',
+      code: WORKSPACE_METADATA_OUTCOME_UNKNOWN_CODE,
       retry: { kind: 'after_refresh', resource: 'workspaces' },
     });
 
@@ -2127,6 +2176,8 @@ describe('workspace metadata decided only by the daemon (CAN-9912 C1)', () => {
       details: { idempotencyKey: forwarded },
       retry: { kind: 'same_idempotency_key' },
     });
+    // The wire's own payload: its declared codes don't list main's.
+    expect(payload(keyed)).not.toHaveProperty('code');
     const sent = daemon();
     await sendWorkspaceUpdate({
       workspaceId: 'alpha',
@@ -2136,6 +2187,716 @@ describe('workspace metadata decided only by the daemon (CAN-9912 C1)', () => {
     expect(sent.map(({ idempotencyKey }) => idempotencyKey)).toEqual([
       forwarded,
     ]);
+  });
+  // CAN-10226: chat-project:update's name, color and Always show are
+  // core.workspace.update, decided only by the daemon for a window and a
+  // Remote Control bridge alike. Its Cowork settings land first, and its
+  // explicit default plugins are written in process last (named debt).
+  describe('chat-project:update presentation (CAN-10226)', () => {
+    const windowSender = { id: 1, isDestroyed: (): boolean => false };
+    const bridgeSender = { id: 7, isDestroyed: (): boolean => false };
+    const agentSender = { id: 9, isDestroyed: (): boolean => false };
+    const plugins = { collectionIds: [], skillRefs: [], pluginRefs: [] };
+    let unregisterSettings: (() => void) | undefined;
+
+    type Update = (
+      sender: typeof windowSender,
+      request: Record<string, unknown>,
+    ) => Promise<unknown>;
+
+    /** The registered handler; its dispatcher is never reached. */
+    function chatProjectUpdate(): Update {
+      const handlers = new Map<string, Parameters<typeof ipcMain.handle>[1]>();
+      const handle = jest
+        .spyOn(ipcMain, 'handle')
+        .mockImplementation((channel, listener) => {
+          handlers.set(channel, listener);
+        });
+      try {
+        registerChatProjectHandlers({
+          dispatcher: {
+            instruction: () => Promise.reject(new Error('Decided in process.')),
+            query: () => Promise.reject(new Error('unexpected query')),
+          },
+          resolveCaller: (event) =>
+            event.sender.id === bridgeSender.id
+              ? bridge
+              : event.sender.id === agentSender.id
+                ? {
+                    ...window,
+                    principalId: 'agent:1',
+                    clientInstanceId: 'agent:1',
+                  }
+                : window,
+        });
+      } finally {
+        handle.mockRestore();
+      }
+      const handler = handlers.get(IPC_CHANNELS.chatProjectUpdate);
+      if (!handler) throw new Error('chat-project:update was not registered');
+      return async (sender, request): Promise<unknown> => {
+        const answer: unknown = await Reflect.apply(handler, undefined, [
+          { sender },
+          request,
+        ]);
+        return answer;
+      };
+    }
+
+    /** A fake daemon for the Cowork settings part; it writes nothing. */
+    function settingsDaemon(
+      log: string[],
+      options: { readonly reachable?: boolean } = {},
+    ): void {
+      unregisterSettings?.();
+      unregisterSettings = registerDaemonWorktreeSettingsRoute(
+        createDaemonWorktreeSettingsRoute({
+          platform: 'linux',
+          reachable: () => options.reachable !== false,
+          session: () =>
+            Promise.resolve({
+              signal: new AbortController().signal,
+              manifest: {
+                has: (_kind: string, operation: string) =>
+                  operation === 'core.workspace.cowork.update',
+              },
+              instruction: ((operation: string) => {
+                log.push(operation);
+                return Promise.resolve({ workspaceId: 'alpha' });
+              }) as never,
+            } as never),
+          unreachableReason: () => 'connect_timeout',
+          readWorktreeRevision: () => Promise.resolve(null),
+        }),
+      );
+    }
+
+    function manifest(): Record<string, unknown> {
+      const parsed: unknown = JSON.parse(
+        readFileSync(getWorkspaceConfigPath('alpha'), 'utf8'),
+      );
+      if (
+        typeof parsed !== 'object' ||
+        parsed === null ||
+        Array.isArray(parsed)
+      )
+        throw new Error('Unexpected workspace manifest');
+      return Object.fromEntries(Object.entries(parsed));
+    }
+
+    function records(): { readonly index: Buffer; readonly manifest: Buffer } {
+      return {
+        index: readFileSync(getWorkspaceIndexFilePath()),
+        manifest: readFileSync(getWorkspaceConfigPath('alpha')),
+      };
+    }
+
+    function decoded(error: unknown): ReturnType<typeof decodeIpcAppError> {
+      if (!(error instanceof Error)) throw new Error('Expected a rejection');
+      return decodeIpcAppError(
+        formatIpcLegacyError(
+          IPC_CHANNELS.chatProjectUpdate,
+          `${error.name}: ${error.message}`,
+        ),
+      );
+    }
+
+    /**
+     * The IPC rejection of a save that may have committed a part: coded, so
+     * it presents the refresh-first copy, never `app.unexpected`.
+     */
+    function expectMaybeSaved(error: unknown): void {
+      expect(error).toBeInstanceOf(Error);
+      expect(String(error)).toContain(
+        'This project change may have been saved. Check the project before trying again.',
+      );
+      expect(decoded(error)?.operationFailure).toEqual({
+        status: 'unavailable',
+        code: WORKSPACE_METADATA_OUTCOME_UNKNOWN_CODE,
+        retry: { kind: 'after_refresh', resource: 'workspaces' },
+      });
+      expect(decoded(error)?.appError).toMatchObject({
+        code: 'external.project_change_maybe_saved',
+        copy: {
+          title: 'This project change may have been saved.',
+          description: 'Check the project before trying again.',
+        },
+      });
+    }
+
+    beforeEach(() => {
+      mkdirSync(path.dirname(getWorkspaceConfigPath('alpha')), {
+        recursive: true,
+      });
+      writeFileSync(
+        getWorkspaceConfigPath('alpha'),
+        JSON.stringify({ version: 1, type: 'cowork' }),
+      );
+    });
+
+    afterEach(() => {
+      unregisterSettings?.();
+      unregisterSettings = undefined;
+    });
+
+    it('sends a rename, recolor and Always show from a window or a bridge, with nothing in process', async () => {
+      const sent = daemon();
+      const update = chatProjectUpdate();
+      const before = records();
+      const longName = 'n'.repeat(300);
+      // Every color and name the Cowork settings save always stored.
+      const saves = [
+        { name: '  Renamed  ', color: '#7C3AED', alwaysShow: true },
+        { color: '#7c3aed' },
+        { color: 'purple' },
+        { color: '' },
+        { name: longName, alwaysShow: false },
+      ];
+      for (const sender of [windowSender, bridgeSender])
+        for (const save of saves)
+          await update(sender, { projectId: 'alpha', ...save });
+      expect(sent.map(({ operation }) => operation)).toEqual(
+        Array.from({ length: 10 }, () => 'core.workspace.update'),
+      );
+      const patches = [
+        { name: 'Renamed', color: '#7C3AED', alwaysShow: true },
+        { color: '#7c3aed' },
+        { color: 'purple' },
+        { color: '' },
+        { name: longName, alwaysShow: false },
+      ];
+      expect(
+        sent.map(({ params }) =>
+          params !== null &&
+          typeof params === 'object' &&
+          'workspaceId' in params &&
+          'patch' in params
+            ? { workspaceId: params.workspaceId, patch: params.patch }
+            : params,
+        ),
+      ).toEqual(
+        [...patches, ...patches].map((patch) => ({
+          workspaceId: 'alpha',
+          patch,
+        })),
+      );
+      // The daemon refuses a project that isn't Cowork, as the Cowork writer did.
+      for (const { params } of sent)
+        expect(params).toMatchObject({ requireKind: 'cowork' });
+      expect(records()).toEqual(before);
+    });
+
+    it('refuses a save aimed at a project that is not Cowork, with nothing written', async () => {
+      const update = chatProjectUpdate();
+      const settingsSent: string[] = [];
+      settingsDaemon(settingsSent);
+      // The hosted module's answer to a code project under `requireKind`.
+      const sent = daemon({
+        answer: () => {
+          throw new CanopyOperationError({
+            kind: 'not_found',
+            code: 'core.workspace.notFound',
+            message: 'Project alpha not found.',
+            details: { reason: 'not-found' },
+            retry: { kind: 'never' },
+          });
+        },
+      });
+      const before = records();
+      for (const sender of [windowSender, bridgeSender])
+        for (const save of [
+          { name: 'Renamed', alwaysShow: true },
+          { color: '#7C3AED', defaultPluginSelections: plugins },
+        ]) {
+          const refused = await update(sender, {
+            projectId: 'alpha',
+            ...save,
+          }).catch((error: unknown) => error);
+          expect(String(refused)).toContain('Project alpha not found.');
+          expect(mayHaveBeenSaved(refused)).toBe(false);
+        }
+      expect(sent).toHaveLength(4);
+      for (const { params } of sent)
+        expect(params).toMatchObject({ requireKind: 'cowork' });
+      // The first part refused: no settings, and no plugins written after it.
+      expect(settingsSent).toEqual([]);
+      expect(records()).toEqual(before);
+    });
+
+    it('saves settings, then the presentation, then the explicit default plugins', async () => {
+      const order: string[] = [];
+      let pluginsAtPresentation: unknown = 'unread';
+      settingsDaemon(order);
+      const sent = daemon({
+        answer: (operation) => {
+          order.push(operation);
+          pluginsAtPresentation = manifest().defaultPluginSelections;
+          return workspace;
+        },
+      });
+      await chatProjectUpdate()(windowSender, {
+        projectId: 'alpha',
+        description: 'Notes',
+        name: 'Renamed',
+        color: '#7C3AED',
+        alwaysShow: true,
+        defaultPluginSelections: plugins,
+      });
+      expect(order).toEqual([
+        'core.workspace.cowork.update',
+        'core.workspace.update',
+      ]);
+      expect(sent.map(({ params }) => params)).toEqual([
+        expect.objectContaining({
+          patch: { name: 'Renamed', color: '#7C3AED', alwaysShow: true },
+        }),
+      ]);
+      // The plugins are written in process only after the presentation.
+      expect(pluginsAtPresentation).toBeUndefined();
+      expect(manifest().defaultPluginSelections).toEqual(plugins);
+    });
+
+    it('refuses an outage at the first part with nothing written', async () => {
+      const update = chatProjectUpdate();
+      const before = records();
+
+      // A settings-first save fails at the Cowork settings route, whose
+      // outage payload is CAN-9913 S1a's: no presentation is sent after it.
+      const settingsSent: string[] = [];
+      settingsDaemon(settingsSent, { reachable: false });
+      const sent = daemon();
+      const settingsOutage = await update(windowSender, {
+        projectId: 'alpha',
+        description: 'Notes',
+        name: 'Renamed',
+      }).catch((error: unknown) => error);
+      expect(decoded(settingsOutage)?.operationFailure).toEqual({
+        status: 'unavailable',
+        retry: { kind: 'same_idempotency_key' },
+      });
+      expect(settingsSent).toEqual([]);
+      expect(sent).toEqual([]);
+
+      // A presentation-only save, from either client.
+      daemon({ unreachable: true });
+      for (const sender of [windowSender, bridgeSender]) {
+        const outage = await update(sender, {
+          projectId: 'alpha',
+          name: 'Renamed',
+        }).catch((error: unknown) => error);
+        expect(decoded(outage)?.appError).toMatchObject({
+          code: 'external.background_service_unavailable',
+        });
+        expect(decoded(outage)?.operationFailure).toEqual({
+          status: 'unavailable',
+          code: WORKSPACE_METADATA_DAEMON_UNAVAILABLE_CODE,
+          retry: { kind: 'same_idempotency_key' },
+          effects: 'none',
+        });
+      }
+      expect(records()).toEqual(before);
+    });
+
+    it('reports "may have been saved" once an earlier part committed', async () => {
+      const update = chatProjectUpdate();
+      const settingsSent: string[] = [];
+      settingsDaemon(settingsSent);
+
+      // The presentation's answer is lost after the settings committed.
+      daemon({
+        answer: () => {
+          throw new Error('socket closed');
+        },
+      });
+      const lost = await update(windowSender, {
+        projectId: 'alpha',
+        description: 'Notes',
+        color: '#7C3AED',
+      }).catch((error: unknown) => error);
+      expectMaybeSaved(lost);
+
+      // A refusal of the presentation after the settings committed.
+      daemon({
+        answer: () => {
+          throw new CanopyOperationError({
+            kind: 'invalid_argument',
+            message: 'Invalid project color.',
+            details: { reason: 'invalid-patch' },
+            retry: { kind: 'never' },
+          });
+        },
+      });
+      const refused = await update(windowSender, {
+        projectId: 'alpha',
+        description: 'Notes',
+        color: '#7C3AED',
+      }).catch((error: unknown) => error);
+      expectMaybeSaved(refused);
+      expect(settingsSent).toEqual([
+        'core.workspace.cowork.update',
+        'core.workspace.cowork.update',
+      ]);
+
+      // The in-process plugins write fails after the presentation landed.
+      const sent = daemon({
+        answer: () => {
+          rmSync(getWorkspaceConfigPath('alpha'));
+          return workspace;
+        },
+      });
+      const pluginsFailure = await update(bridgeSender, {
+        projectId: 'alpha',
+        alwaysShow: true,
+        defaultPluginSelections: plugins,
+      }).catch((error: unknown) => error);
+      expect(sent).toHaveLength(1);
+      expectMaybeSaved(pluginsFailure);
+    });
+
+    it('refuses with nothing sent and nothing written', async () => {
+      const update = chatProjectUpdate();
+      const settingsSent: string[] = [];
+      settingsDaemon(settingsSent);
+      const before = records();
+      const mixed = {
+        projectId: 'alpha',
+        description: 'Notes',
+        name: 'Renamed',
+        defaultPluginSelections: plugins,
+      };
+
+      // A daemon that doesn't serve the save, and an older daemon (before
+      // revision 2), which is never sent it without its Cowork kind check:
+      // coded, so it presents Restart app, never as a defect.
+      for (const options of [{ offered: [] }, { updateRevision: 1 }]) {
+        const sent = daemon(options);
+        for (const sender of [windowSender, bridgeSender]) {
+          const unserved = await update(sender, {
+            projectId: 'alpha',
+            name: 'Renamed',
+            alwaysShow: true,
+          }).catch((error: unknown) => error);
+          expect(String(unserved)).toContain(
+            "Couldn't save this project change with this background service. Restart the app and try again.",
+          );
+          expect(mayHaveBeenSaved(unserved)).toBe(false);
+          expect(decoded(unserved)?.operationFailure).toEqual({
+            status: 'capability_unavailable',
+            code: WORKSPACE_METADATA_DAEMON_UNSERVED_CODE,
+            retry: { kind: 'never' },
+            effects: 'none',
+          });
+          expect(decoded(unserved)?.appError).toMatchObject({
+            code: 'external.background_service_unavailable',
+          });
+        }
+        expect(sent).toEqual([]);
+      }
+      // A code project's save still reaches the older daemon.
+      let sent = daemon({ updateRevision: 1 });
+      await commands(window).saveMetadata({
+        workspaceId: 'alpha',
+        patch: { pinned: true },
+        source: 'desktop_canopy_client',
+      });
+      expect(sent).toHaveLength(1);
+      expect(sent[0]?.params).not.toHaveProperty('requireKind');
+
+      // No route installed: admitted before the settings part writes.
+      unregister?.();
+      unregister = undefined;
+      await expect(update(windowSender, mixed)).rejects.toThrow(
+        "Couldn't save this project change because the background service isn't ready. Try again.",
+      );
+      expect(settingsSent).toEqual([]);
+
+      // Neither a window nor a bridge: refused before the settings part.
+      sent = daemon();
+      await expect(update(agentSender, mixed)).rejects.toThrow(
+        "This project change can't be made from here.",
+      );
+      expect(sent).toEqual([]);
+      expect(settingsSent).toEqual([]);
+
+      // A read-only scope, from either client.
+      sent = daemon();
+      for (const sender of [windowSender, bridgeSender])
+        await expect(
+          update(sender, {
+            projectId: SHARED_CONTAINER_VIEWER_PROJECT_ID,
+            alwaysShow: true,
+          }),
+        ).rejects.toThrow(READ_ONLY_SCOPE_ERROR);
+      expect(sent).toEqual([]);
+      expect(settingsSent).toEqual([]);
+      expect(records()).toEqual(before);
+    });
+  });
+});
+
+// CAN-4414: `core.workspace.retention.update` is decided only by the daemon.
+// A code project's manifest is present, so an in-process decision would
+// succeed and write it; every save here leaves its bytes as they were.
+describe('archive retention decided only by the daemon (CAN-4414)', () => {
+  let dataDir: string;
+  let originalDataDir: string | undefined;
+  let unregister: (() => void) | undefined;
+  const window: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-web-contents:1',
+    authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+    interfaceKind: 'desktop',
+    grants: [],
+  };
+  const bridge = remoteBridgeCaller(
+    { controllerDeviceId: 'phone', bridgeId: 7 },
+    [],
+  );
+  const relay: CanopyCallerDescriptor = {
+    ...window,
+    principalId: 'local-desktop-renderer:main',
+    clientInstanceId: 'electron-main:renderer-relay',
+    grants: ['core.workspace.write'],
+  };
+  const decided = { workspaceId: 'alpha', activityBaselineRecorded: true };
+
+  interface Sent {
+    readonly params: unknown;
+    readonly idempotencyKey: string;
+  }
+
+  function daemon(
+    options: {
+      readonly offered?: readonly string[];
+      readonly answer?: () => Promise<unknown>;
+      readonly unreachable?: boolean;
+    } = {},
+  ): Sent[] {
+    const sent: Sent[] = [];
+    const offered = options.offered ?? [
+      'core.workspace.retention.update',
+      'core.worktree.update',
+    ];
+    unregister?.();
+    unregister = registerDaemonWorktreeSettingsRoute(
+      createDaemonWorktreeSettingsRoute({
+        platform: 'linux',
+        session: () =>
+          options.unreachable
+            ? Promise.reject(new Error('ECONNREFUSED'))
+            : Promise.resolve({
+                signal: new AbortController().signal,
+                manifest: {
+                  has: (_kind: string, operation: string) =>
+                    offered.includes(operation),
+                },
+                instruction: ((
+                  operation: string,
+                  params: unknown,
+                  call: { metadata: { idempotencyKey: string } },
+                ): Promise<unknown> => {
+                  expect(operation).toBe('core.workspace.retention.update');
+                  sent.push({
+                    params,
+                    idempotencyKey: call.metadata.idempotencyKey,
+                  });
+                  return options.answer
+                    ? options.answer()
+                    : Promise.resolve(decided);
+                }) as never,
+              } as never),
+        unreachableReason: (error) =>
+          error instanceof Error && error.message === 'ECONNREFUSED'
+            ? 'connect_timeout'
+            : null,
+        readWorktreeRevision: () => Promise.resolve(null),
+      }),
+    );
+    return sent;
+  }
+
+  /** The IPC projection; main's own dispatcher must never be reached. */
+  const ipc = (
+    caller: CanopyCallerDescriptor,
+    request: { workspaceId?: string; idempotencyKey?: string } = {},
+  ): Promise<unknown> =>
+    projectedWorkspaceGuardedCommands({
+      dispatcher: {
+        instruction: () => {
+          throw new Error('Decided in process.');
+        },
+      } as never,
+      caller,
+    }).updateRetention({
+      workspaceId: request.workspaceId ?? 'alpha',
+      patch: { archiveRetentionDays: 14, autoArchiveDays: 30 },
+      source: 'workspace_settings',
+      ...(request.idempotencyKey !== undefined && {
+        idempotencyKey: request.idempotencyKey,
+      }),
+    });
+
+  /** A wire call main's kernel admitted, through the registered handler. */
+  const wire = async (idempotencyKey: string): Promise<unknown> =>
+    createCoreWorkspaceGuardedAdapter().instructions[
+      'core.workspace.retention.update'
+    ](
+      {
+        workspaceId: 'alpha',
+        patch: { archiveRetentionDays: 14, autoArchiveDays: 30 },
+        _meta: { idempotencyKey },
+      },
+      {
+        caller: relay,
+        metadata: { idempotencyKey },
+        signal: new AbortController().signal,
+      } as never,
+    );
+
+  function payload(error: unknown): unknown {
+    return error instanceof CanopyOperationError ? error.payload : error;
+  }
+
+  async function records(): Promise<readonly (string | null)[]> {
+    return Promise.all(
+      [
+        getWorkspaceConfigPath('alpha'),
+        getWorkspaceWorktreesFilePath('alpha'),
+      ].map((file) => readFile(file, 'utf8').catch(() => null)),
+    );
+  }
+
+  beforeEach(async () => {
+    __resetSidebarItemsStateForTests();
+    originalDataDir = process.env.CANOPY_DATA_DIR;
+    dataDir = await mkdtemp(path.join(os.tmpdir(), 'canopy-retention-'));
+    process.env.CANOPY_DATA_DIR = dataDir;
+    await writeAllSidebarItems([
+      {
+        id: 'alpha',
+        name: 'Alpha',
+        type: 'single-repo',
+        color: '#123456',
+        collapsed: false,
+        order: 0,
+        repoPath: path.join(dataDir, 'alpha'),
+        worktrees: [],
+      },
+    ]);
+  });
+
+  afterEach(async () => {
+    unregister?.();
+    unregister = undefined;
+    if (originalDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+    else process.env.CANOPY_DATA_DIR = originalDataDir;
+    __resetSidebarItemsStateForTests();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  it('sends window, bridge, keyed and relay saves and writes nothing in process', async () => {
+    const before = await records();
+    expect(before[0]).not.toBeNull();
+    const sent = daemon();
+    await expect(ipc(window)).resolves.toEqual(decided);
+    await expect(ipc(bridge)).resolves.toEqual(decided);
+    await expect(
+      ipc(window, { idempotencyKey: 'window-key' }),
+    ).resolves.toEqual(decided);
+    await expect(wire('relay-key')).resolves.toEqual(decided);
+    expect(sent).toHaveLength(4);
+    for (const { params } of sent)
+      expect(params).toMatchObject({
+        workspaceId: 'alpha',
+        patch: { archiveRetentionDays: 14, autoArchiveDays: 30 },
+      });
+    const keys = sent.map(({ idempotencyKey }) => idempotencyKey);
+    expect(new Set(keys).size).toBe(4);
+    expect(keys[2]).toBe(forwardedIdempotencyKey(window, 'window-key'));
+    expect(keys[3]).toBe(forwardedIdempotencyKey(relay, 'relay-key'));
+    expect(await records()).toEqual(before);
+  });
+
+  it('refuses with nothing sent and nothing written in process', async () => {
+    const before = await records();
+    daemon({ unreachable: true });
+    expect(
+      payload(await ipc(window).catch((error: unknown) => error)),
+    ).toMatchObject({
+      kind: 'unavailable',
+      code: 'core.worktree.settings.daemonUnavailable',
+      details: { reason: 'connect_timeout', effects: 'none' },
+      retry: { kind: 'same_request' },
+    });
+    await expect(wire('relay-key')).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        details: {
+          idempotencyKey: forwardedIdempotencyKey(relay, 'relay-key'),
+        },
+        retry: { kind: 'same_idempotency_key' },
+      },
+    });
+    for (const offered of [
+      [],
+      // An attached desktop that isn't the daemon's proven peer.
+      ['core.workspace.retention.update'],
+    ]) {
+      const sent = daemon({ offered });
+      await expect(ipc(bridge)).rejects.toMatchObject({
+        payload: { kind: 'capability_unavailable' },
+      });
+      await expect(wire('relay-key')).rejects.toMatchObject({
+        payload: { kind: 'capability_unavailable' },
+      });
+      expect(sent).toEqual([]);
+    }
+    const sent = daemon();
+    await expect(
+      ipc({
+        ...window,
+        principalId: 'remote-device:phone',
+        clientInstanceId: 'remote-core:1',
+      }),
+    ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+    await expect(
+      ipc(bridge, { workspaceId: SHARED_CONTAINER_VIEWER_PROJECT_ID }),
+    ).rejects.toMatchObject({
+      payload: { details: { reason: 'read-only-scope' } },
+    });
+    await expect(
+      ipc(window, { workspaceId: 'code-review-chat' }),
+    ).rejects.toMatchObject({
+      payload: { details: { reason: 'invalid-request' } },
+    });
+    expect(sent).toEqual([]);
+    expect(await records()).toEqual(before);
+  });
+
+  it('refuses a lost answer as "may have been saved" and decides nothing again', async () => {
+    const before = await records();
+    const sent = daemon({
+      answer: () => Promise.reject(new Error('socket closed')),
+    });
+    expect(
+      payload(await ipc(window).catch((error: unknown) => error)),
+    ).toMatchObject({
+      kind: 'unavailable',
+      message:
+        'This change may have been saved. Check the project before trying again.',
+      retry: { kind: 'after_refresh', resource: 'workspaces' },
+    });
+    await expect(wire('relay-key')).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        details: {
+          idempotencyKey: forwardedIdempotencyKey(relay, 'relay-key'),
+        },
+        retry: { kind: 'same_idempotency_key' },
+      },
+    });
+    expect(sent).toHaveLength(2);
+    expect(await records()).toEqual(before);
   });
 });
 

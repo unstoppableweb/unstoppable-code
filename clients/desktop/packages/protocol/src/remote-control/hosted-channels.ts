@@ -26,6 +26,10 @@
  * channel in {@link HOSTED_DIRECT_CHANNELS} added by CAN-7445 or CAN-7446
  * takes exactly its reviewed argument shape.
  */
+import {
+  BOT_TRIGGERS_DELIVER_CHANNEL,
+  BotTriggerDeliverRequestSchema,
+} from '../bots/bot-trigger-delivery';
 import { SIDEBAR_ITEM_GROUP_COLORS } from '../canopy-core/sidebar-values';
 import { APP_ADVISOR_PROJECT_ID, isBotProjectId } from '../chat-targets';
 import {
@@ -275,7 +279,8 @@ export const HOSTED_ARCHIVE_CHANNELS = {
  * twin, `app-advisor:messaging-turn-status`, for any messaging channel's
  * session, under the same rule. CAN-9803 adds
  * `app-advisor:slack-relevance`, a Slack session's relevance check, under
- * the same rule.
+ * the same rule. CAN-10221 adds `bot-triggers:deliver`, the cloud's Bot
+ * trigger events, for a `bot-triggers` session only, under the same rule.
  */
 export const HOSTED_DIRECT_CHANNELS: readonly string[] = [
   'activity:changed-files',
@@ -293,6 +298,7 @@ export const HOSTED_DIRECT_CHANNELS: readonly string[] = [
   HOSTED_MESSAGING_TURN_STATUS_CHANNEL,
   HOSTED_SLACK_RELEVANCE_CHANNEL,
   ...Object.values(WORKFLOW_WEBHOOK_COMPUTER_CHANNELS),
+  BOT_TRIGGERS_DELIVER_CHANNEL,
 ];
 
 /** `chat:command` envelope fields a hosted controller may set. */
@@ -1321,6 +1327,25 @@ function workflowWebhookCallAllowed(
     .success;
 }
 
+/**
+ * The Bot trigger delivery session's one call (CAN-10230, CAN-10220 R8):
+ * `bot-triggers:deliver` with exactly one `{ schemaVersion: 1, events }`
+ * request of 1-20 well-formed events with distinct keys. It names no Bot,
+ * project, chat or path, so it can't steer the Orchestrator or another
+ * Bot; the computer decides which Bot, if any, an event starts. Nothing
+ * else: no message, transcript, file, terminal, approval or pipeline call.
+ */
+function botTriggersCallAllowed(
+  channel: string,
+  args: readonly unknown[],
+): boolean {
+  return (
+    channel === BOT_TRIGGERS_DELIVER_CHANNEL &&
+    args.length === 1 &&
+    BotTriggerDeliverRequestSchema.safeParse(args[0]).success
+  );
+}
+
 /** Slack keeps the turn status name it shipped with, beside the neutral one. */
 const SLACK_TURN_STATUS_CHANNELS: ReadonlySet<string> = new Set([
   HOSTED_SLACK_TURN_STATUS_CHANNEL,
@@ -1344,6 +1369,8 @@ const MESSAGING_TURN_STATUS_CHANNELS: ReadonlySet<string> = new Set([
  * - `telegram`, `discord`, `webhook` (CAN-9004): the same three calls, each to
  *   its own reserved target (`telegram-conversations` and so on), with the
  *   neutral turn status name only. Reviewed for CAN-9004 by Aaron Quirk.
+ * - `bot-triggers` (CAN-10230): `bot-triggers:deliver` alone, see
+ *   {@link botTriggersCallAllowed}.
  */
 function firstPartyCallAllowed(
   client: HostedFirstPartyClient,
@@ -1372,6 +1399,8 @@ function firstPartyCallAllowed(
     // A Linear account link's connection (CAN-10227) never opens a session.
     case 'linear':
       return false;
+    case 'bot-triggers':
+      return botTriggersCallAllowed(channel, args);
     default: {
       // A new client fails to compile here until it has a reviewed profile,
       // and makes no calls if one ever arrives unchecked.
@@ -1409,6 +1438,7 @@ export function hostedInvocationAllowed(
     return firstPartyCallAllowed(profile.firstPartyClient, channel, args);
   if (namesBotProject(args, 0)) return false;
   if (isWorkflowWebhookComputerChannel(channel)) return false;
+  if (channel === BOT_TRIGGERS_DELIVER_CHANNEL) return false;
   switch (channel) {
     case HOSTED_SLACK_TURN_STATUS_CHANNEL:
     case HOSTED_MESSAGING_TURN_STATUS_CHANNEL:

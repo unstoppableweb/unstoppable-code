@@ -1,10 +1,10 @@
 /**
- * CAN-9910: Bot sharing (CAN-9525) on core-daemon. Where the daemon serves
- * it, the daemon is the share record's one writer: the Share dialog's read,
- * Share and Publish update, Stop sharing, and a delete's or an archive's
- * stop all run in the daemon's per-Bot share queue. Electron main never
- * makes its in-process share handlers then, and nothing falls back in
- * process when the daemon can't be reached: the call is refused.
+ * CAN-9910: Bot sharing (CAN-9525) on core-daemon. The daemon is the share
+ * record's one writer: the Share dialog's read, Share and Publish update,
+ * Stop sharing, and a delete's or an archive's stop all run in the daemon's
+ * per-Bot share queue. Electron main has no share handlers of its own, and
+ * nothing falls back in process: where the daemon doesn't serve sharing
+ * (`isBotShareServedByDaemon`) or can't be reached, the call is refused.
  *
  * - The sender is admitted here first, as main's in-process handlers admit
  *   it: only the live main frame of this computer's own app window.
@@ -55,7 +55,11 @@ export const DAEMON_BOTS_SHARE_PLATFORMS: Readonly<
   win32: true,
 };
 
-/** Whether core-daemon is this computer's one Bot share writer. */
+/**
+ * Whether core-daemon serves Bot sharing here. Where it doesn't (an E2E
+ * build without `CANOPY_E2E_DAEMON_CLOUD_ACCOUNT=1`, or a platform turned
+ * off above), every share call is refused.
+ */
 export function isBotShareServedByDaemon(): boolean {
   if (!CLOUD_ACCOUNT_AUTHORITY_COMPOSITION_SELECTED) return false;
   let platform: PlatformOperatingSystem;
@@ -77,6 +81,9 @@ const ALL_INCLUDES: readonly BotShareInclude[] = [
 
 /** The share handlers' own refusal of a request that isn't one. */
 const INVALID_REQUEST_MESSAGE = 'Invalid Bot share request.';
+
+/** The daemon route's own refusal while sharing isn't served. */
+const UNAVAILABLE_MESSAGE = 'Bot sharing isn’t available right now. Try again.';
 
 /** The daemon rebuilds a Bot guard refusal from its reason (rule N). */
 function guardRefusal(
@@ -168,6 +175,7 @@ async function call<Result>(
     | 'core.bots.share.deletion',
   invoke: (client: ElectronDaemonOwnerClient) => Promise<Result>,
 ): Promise<Result> {
+  if (!isBotShareServedByDaemon()) throw new Error(UNAVAILABLE_MESSAGE);
   const { runBotShareCallInDaemon } = await import('./daemon-bots-route');
   try {
     return await runBotShareCallInDaemon(operation, invoke);

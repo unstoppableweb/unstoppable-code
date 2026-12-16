@@ -30,6 +30,11 @@ export interface DesktopMediaSource {
   readonly name?: string;
   /** Defaults from the file's extension. */
   readonly kind?: 'image' | 'video';
+  /**
+   * The scope this video is read through, when it is not the set's (a
+   * composer file imported into another scope).
+   */
+  readonly target?: DesktopMediaTarget;
 }
 
 /** The worktree whose files the viewer reads; videos are read through it. */
@@ -480,8 +485,9 @@ export function useDesktopMediaViewer(
   const current = set ? set.sources[set.index] : undefined;
   const currentPath = current?.absolutePath;
   const currentKind = current ? kindOf(current) : undefined;
-  const projectId = set?.target?.projectId;
-  const worktreeId = set?.target?.worktreeId;
+  const currentTarget = current?.target ?? set?.target;
+  const projectId = currentTarget?.projectId;
+  const worktreeId = currentTarget?.worktreeId;
   useEffect(() => {
     if (currentPath === undefined || currentKind === undefined) {
       return undefined;

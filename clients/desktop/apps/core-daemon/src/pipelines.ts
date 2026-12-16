@@ -273,6 +273,7 @@ export function createDaemonPipelineModule(
     configure: {
       dataRoot: options.dataRoot,
       codexMcpLauncher: options.codexMcpLauncher,
+      platform: hostOperatingSystem(),
     },
     resolveLaunch: (params, execution): Promise<PipelineHostLaunch> =>
       resolveLaunch(options, params, execution),

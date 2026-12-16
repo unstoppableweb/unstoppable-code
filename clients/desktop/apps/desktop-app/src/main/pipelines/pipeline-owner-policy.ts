@@ -17,6 +17,7 @@ import {
 } from '@canopy/execution-engine/types/pipeline';
 import type { ProjectOwnerContext } from '@canopy/desktop-shared/types';
 import {
+  isSameWorkspaceContext,
   parseWorkspaceContext,
   serializeWorkspaceContext,
 } from '@canopy/protocol/workspace-context';
@@ -36,8 +37,11 @@ import type { PipelineHostTarget } from './host-task-resolution';
 import {
   isPipelineLocalMetadataReadable,
   readPipelineLocalMetadata,
-  recordUserPipelineOwner,
 } from './pipeline-local-metadata-store';
+import {
+  metadataUpdateLanded,
+  updateUserPipelineMetadata,
+} from './pipeline-local-metadata-client';
 
 /** The selected owner, or Personal while organization projects are off. */
 export async function selectedOwnerContext(): Promise<string> {
@@ -58,15 +62,30 @@ export function isLocalUserPipeline(pipelineId: string): boolean {
 export async function getUserPipelineOwner(
   pipelineId: string,
 ): Promise<string> {
-  const stored = readPipelineLocalMetadata({
-    type: 'stored',
-    source: 'user',
-    value: pipelineId,
-  }).owner;
+  const stored = readUserPipelineLocalRunOwner(pipelineId);
   if (stored !== undefined) return stored;
   const owner = await selectedOwnerContext();
-  recordUserPipelineOwner(pipelineId, owner);
+  await bindUnownedUserPipeline(pipelineId, owner);
   return owner;
+}
+
+/** A competing first use can bind the definition while main authorizes it. */
+export async function bindUnownedUserPipeline(
+  pipelineId: string,
+  requestedOwner: string,
+): Promise<void> {
+  const context = parseWorkspaceContext(requestedOwner);
+  if (!context)
+    throw new Error(backgroundExecutionDeniedMessage('unknown-provenance'));
+  const owner = serializeWorkspaceContext(context);
+  const result = await updateUserPipelineMetadata(pipelineId, [
+    { kind: 'bindOwnerIfAbsent', owner },
+  ]);
+  if (!metadataUpdateLanded(result) || result.entry?.owner === undefined)
+    throw new Error(backgroundExecutionDeniedMessage('unknown-provenance'));
+  const confirmed = parseWorkspaceContext(result.entry.owner);
+  if (!confirmed || !isSameWorkspaceContext(context, confirmed))
+    throw new PipelineNowOwnedError();
 }
 
 type OwnerResult = { owner: string } | { refusal: string };
@@ -158,24 +177,27 @@ async function resolvePersonGlobalOwner(
       value: userPipelineId,
     }).owner;
   }
+  const requested =
+    requestedOwner === undefined
+      ? undefined
+      : parseWorkspaceContext(requestedOwner);
   if (saved !== undefined) {
     // The pipeline may have become owned after the dialog read it.
-    if (requestedOwner !== undefined && requestedOwner !== saved)
+    const stored = parseWorkspaceContext(saved);
+    if (requested && (!stored || !isSameWorkspaceContext(requested, stored)))
       return {
         refusal: PIPELINE_NOW_OWNED_MESSAGE,
         code: PIPELINE_NOW_OWNED_ERROR_CODE,
       };
     return { owner: saved };
   }
-  if (requestedOwner === undefined)
-    return { refusal: CHOOSE_RUN_OWNER_MESSAGE };
+  if (!requested) return { refusal: CHOOSE_RUN_OWNER_MESSAGE };
   // Personal is only a choice when there is an organization to choose
   // instead; a fixed Personal owner runs without binding the pipeline.
   const chosen =
-    parseWorkspaceContext(requestedOwner)?.kind !== 'personal' ||
-    (await accountHasOrganizations());
+    requested.kind !== 'personal' || (await accountHasOrganizations());
   return {
-    owner: requestedOwner,
+    owner: serializeWorkspaceContext(requested),
     ...(userPipelineId === undefined || !chosen
       ? {}
       : { bindUserPipelineId: userPipelineId }),

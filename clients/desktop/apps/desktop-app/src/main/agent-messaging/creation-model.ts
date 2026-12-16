@@ -12,7 +12,10 @@ import {
 } from '@canopy/desktop-shared/types';
 import { parseAgentRouteModelId } from '@canopy/protocol/agents';
 import type { ThinkingLevel } from '@canopy/protocol/thinking';
-import type { AgentExecutionHarness } from '@canopy/protocol/models';
+import type {
+  AgentExecutionHarness,
+  ModelCatalog,
+} from '@canopy/protocol/models';
 import { supportsChatHarnessChoice } from '@canopy/desktop-shared/lib/chat-model-selection';
 import { AgentChatSendError } from './send-orchestration';
 import { pinInheritingAgentToDestination } from '../agents/agent-default-model';
@@ -230,7 +233,27 @@ export async function assertCreationThinkingLevel(
   thinkingLevel: ThinkingLevel,
   requestedModel: string | undefined,
   target: { projectId: string; taskId: string },
+  seed: CreateTabSeed,
+  executionHarness?: AgentExecutionHarness,
 ): Promise<void> {
+  if (thinkingLevel === 'persistent') {
+    // Validate before allocating a worktree. The tab writer checks again
+    // with the final worktree and chat IDs before publishing the selection.
+    const { preparePersistentSettings, PersistentSettingsRefusal } =
+      await import('../model-routing/codex-persistent-settings');
+    try {
+      await preparePersistentSettings(
+        { projectId: target.projectId, worktreeId: target.taskId },
+        undefined,
+        { ...seed, executionHarness },
+      );
+    } catch (error) {
+      if (error instanceof PersistentSettingsRefusal)
+        throw new AgentChatSendError('validation_failed', error.message);
+      throw error;
+    }
+    return;
+  }
   const [{ buildProjectedModelCatalog }, { resolveCatalogAgentDefaultModel }] =
     await Promise.all([
       import('../remote-projection/model-catalog-projection'),
@@ -272,4 +295,43 @@ export async function assertCreationThinkingLevel(
         ? `Model ${entry.id} does not support thinking levels.`
         : `Model ${entry.id} does not support thinking level ${thinkingLevel}. Supported levels: ${levels.join(', ')}.`,
     );
+}
+
+/** models.list describes a new tab, whose billing may differ from the caller's. */
+export async function projectPersistentCreationChoices(
+  models: ModelCatalog,
+  scope: { projectId: string; worktreeId: string },
+): Promise<void> {
+  const nativeModels = models.filter(
+    (option) =>
+      option.available &&
+      option.provider === 'codex' &&
+      option.kind !== 'agent',
+  );
+  if (!nativeModels.length) return;
+  const { readCodexSpeedCatalog } =
+    await import('../model-routing/codex-account-models');
+  const { preparePersistentSettings, PersistentSettingsRefusal } =
+    await import('../model-routing/codex-persistent-settings');
+  const catalog = await readCodexSpeedCatalog();
+  const candidates = new Set(
+    catalog.models
+      .filter(
+        (row) => !row.hidden && row.reasoningEfforts?.includes('persistent'),
+      )
+      .map((row) => row.model),
+  );
+  for (const option of nativeModels) {
+    if (!candidates.has(option.id)) continue;
+    const model = resolveKnownModel(option.id);
+    if (model !== option.id) continue;
+    const seed = await resolveCreationModelSeed(scope.projectId, model);
+    if ('noDispatchableModel' in seed) continue;
+    try {
+      await preparePersistentSettings(scope, undefined, seed);
+      option.codexPersistentAvailable = true;
+    } catch (error) {
+      if (!(error instanceof PersistentSettingsRefusal)) throw error;
+    }
+  }
 }

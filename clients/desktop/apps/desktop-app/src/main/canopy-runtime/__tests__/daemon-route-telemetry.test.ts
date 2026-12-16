@@ -16,6 +16,7 @@ jest.mock('../../code-graph/daemon-code-graph-route', () => ({
     error === mockUnreachable,
 }));
 
+import { registerSlashCommandsRouteSuite } from './daemon-worktree-slash-commands-route-suite';
 import { DESKTOP_OPERATIONS } from '@canopy/desktop-instrumentation/operations';
 import type * as CoreRuntimeTerminal from '@canopy/core-runtime/node/terminal';
 import {
@@ -4768,11 +4769,11 @@ import type * as PrWriteRouteModule from '../../lib/daemon-pull-request-write-ro
 import type * as PrWriteRuntimeModule from '@canopy/core-runtime';
 
 /**
- * CAN-9827: on macOS and Linux a window's pull request create and base
+ * CAN-9827: on macOS and Linux a pull request create and base
  * update go to the daemon on main's own write session, which asks for the
  * lifecycle write only. Merge is not routed. The route answers "not sent"
- * only when nothing was sent: Windows, a caller that is not a window's, a
- * latched or unreachable daemon, a daemon that doesn't offer the write, and
+ * only when nothing was sent: Windows attached but not spawned, a latched or
+ * unreachable daemon, a daemon that doesn't offer the write, and
  * the daemon's core.pullRequest.noCredential refusal, which it answers before
  * any GitHub request; those write in process. Once a write is sent, every
  * other failure is the answer and no direct writer runs. Each write sends
@@ -5293,7 +5294,7 @@ describe('pull request writes on the daemon route (CAN-9827)', () => {
   );
 
   it.each(OPS)(
-    'W4 %s: a remote device, an agent action, a relay surface or another authority never reaches the session',
+    'W4 %s: a remote device, an agent action, a relay surface or another authority writes once on the daemon, never in process (R1 DEBT, CAN-9913)',
     async (op) => {
       const callers: CanopyCallerDescriptor[] = [
         remoteBridgeCaller({ controllerDeviceId: 'phone-1', bridgeId: 7 }, []),
@@ -5313,9 +5314,12 @@ describe('pull request writes on the daemon route (CAN-9827)', () => {
       ];
       for (const caller of callers) {
         const d = daemon();
-        await expect(run(op, caller)).resolves.toBeDefined();
-        expect(d.session).not.toHaveBeenCalled();
-        expect(d.instruction).not.toHaveBeenCalled();
+        const local = inProcess();
+        await expect(run(op, caller, local.dispatcher)).resolves.toBeDefined();
+        expect(d.session).toHaveBeenCalledTimes(1);
+        expect(d.instruction).toHaveBeenCalledTimes(1);
+        expect(local.instruction).not.toHaveBeenCalled();
+        expect(directCalls()).toBe(0);
         unregister?.();
       }
     },
@@ -5510,7 +5514,7 @@ describe('pull request writes on the daemon route (CAN-9827)', () => {
     });
   });
 
-  it('W5 merge runs in process when nothing was sent: not offered, Windows attached, latched, unreachable, noCredential, a daemon that cannot read the pull request (no credential in its vault, any failure), a not-ready pull request, or a non-window caller', async () => {
+  it('W5 merge runs in process when nothing was sent: not offered, Windows attached, latched, unreachable, noCredential, a daemon that cannot read the pull request (no credential in its vault, any failure), or a not-ready pull request; a non-window caller merges on the daemon', async () => {
     const notReady: ReadonlyArray<Partial<CorePullRequest>> = [
       { draft: true },
       { state: 'closed' },
@@ -5657,11 +5661,42 @@ describe('pull request writes on the daemon route (CAN-9827)', () => {
       ),
       { ...windowCaller(), authorityId: 'another-authority' },
     ];
+    // R1 DEBT (CAN-9913): every caller main admitted merges on the daemon.
     for (const caller of callers) {
       const d = daemon({ offered: MERGE_OFFERED });
-      await expect(run('merge', caller)).resolves.toBeDefined();
-      expect(d.session).not.toHaveBeenCalled();
+      daemonReads();
+      await expect(run('merge', caller)).resolves.toEqual(DAEMON_MERGED);
+      expect(d.session).toHaveBeenCalledTimes(1);
+      expect(d.instruction).toHaveBeenCalledTimes(1);
+      expect(directCalls()).toBe(0);
+      unregister?.();
+    }
+  });
+
+  it("W5 merge: a daemon outage on the merge's own revision read refuses it for every caller, with no in-process or direct merge (CAN-9913)", async () => {
+    // A lapsed read lease is the read route's outage.
+    const callers: CanopyCallerDescriptor[] = [
+      windowCaller(),
+      remoteBridgeCaller({ controllerDeviceId: 'phone-1', bridgeId: 7 }, []),
+      agentActionCaller(
+        { scope: { chatId: 'chat-1' } } as Parameters<
+          typeof agentActionCaller
+        >[0],
+        [],
+      ),
+    ];
+    for (const caller of callers) {
+      const d = daemon({ offered: MERGE_OFFERED });
+      daemonReads(() =>
+        refusal('not_found', 'core.client.lease.notFound', { kind: 'never' }),
+      );
+      const local = inProcess();
+      await expect(
+        run('merge', caller, local.dispatcher),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
       expect(d.instruction).not.toHaveBeenCalled();
+      expect(local.instruction).not.toHaveBeenCalled();
+      expect(directCalls()).toBe(0);
       unregister?.();
     }
   });
@@ -6197,7 +6232,7 @@ describe('pull request writes on the daemon route (CAN-9827)', () => {
     }
   });
 
-  it('W12d non-window callers and pre-send daemon unavailability fall back to in-process core.pullRequest.close once', async () => {
+  it('W12d non-window callers close on the daemon (R1 DEBT, CAN-9913); pre-send daemon unavailability falls back to in-process core.pullRequest.close once', async () => {
     const d = lifecycleDaemon();
     const { dispatcher, localClose } = lifecycleDispatcher();
     for (const nonWindow of [
@@ -6220,8 +6255,8 @@ describe('pull request writes on the daemon route (CAN-9827)', () => {
         'golden-ws',
       )('/golden/checkout', 42);
     }
-    expect(d.instruction).not.toHaveBeenCalled();
-    expect(localClose).toHaveBeenCalledTimes(3);
+    expect(d.instruction).toHaveBeenCalledTimes(3);
+    expect(localClose).not.toHaveBeenCalled();
     expect(mockCloseDirect).not.toHaveBeenCalled();
 
     const unavailableCases: ReadonlyArray<
@@ -13155,7 +13190,7 @@ describe('pull request lifecycle writes on the daemon route (CAN-9912)', () => {
   });
 
   it.each(['darwin', 'linux', 'win32'] as const)(
-    'L5 routes window lifecycle and metadata writes on %s and keeps non-window writes in process',
+    'L5 routes window and relay lifecycle and metadata writes on %s, never in process (relay: R1 DEBT, CAN-9913)',
     async (platform) => {
       expect(IPC_CHANNELS.githubClosePr).toBe('github:close-pr');
       expect(IPC_CHANNELS.githubReopenPr).toBe('github:reopen-pr');
@@ -13259,7 +13294,7 @@ describe('pull request lifecycle writes on the daemon route (CAN-9912)', () => {
       expect(localClose).not.toHaveBeenCalled();
       expect(localReopen).not.toHaveBeenCalled();
 
-      // Non-window callers never hit the daemon route.
+      // A relay surface (non-window) takes the same route (R1 DEBT, CAN-9913).
       await routed.instructions['core.pullRequest.close'](
         { pullRequestId: LIFECYCLE_PR_ID, expectedRevision: 1 },
         relayContext,
@@ -13268,9 +13303,9 @@ describe('pull request lifecycle writes on the daemon route (CAN-9912)', () => {
         { pullRequestId: LIFECYCLE_PR_ID, expectedRevision: 1 },
         relayContext,
       );
-      expect(localClose).toHaveBeenCalledTimes(1);
-      expect(localReopen).toHaveBeenCalledTimes(1);
-      expect(d.instruction).toHaveBeenCalledTimes(2);
+      expect(localClose).not.toHaveBeenCalled();
+      expect(localReopen).not.toHaveBeenCalled();
+      expect(d.instruction).toHaveBeenCalledTimes(4);
 
       // Metadata writes use the same proven-peer session for window callers.
       await routed.instructions['core.pullRequest.labels.replace'](
@@ -13283,7 +13318,7 @@ describe('pull request lifecycle writes on the daemon route (CAN-9912)', () => {
       );
       expect(localLabelsReplace).not.toHaveBeenCalled();
       expect(localReviewersRequest).not.toHaveBeenCalled();
-      expect(d.instruction).toHaveBeenCalledTimes(4);
+      expect(d.instruction).toHaveBeenCalledTimes(6);
       expect(d.instruction).toHaveBeenLastCalledWith(
         'core.pullRequest.reviewers.request',
         { pullRequestId: LIFECYCLE_PR_ID, reviewers: ['octocat'] },
@@ -13297,9 +13332,14 @@ describe('pull request lifecycle writes on the daemon route (CAN-9912)', () => {
         { pullRequestId: LIFECYCLE_PR_ID, reviewers: ['octocat'] },
         relayContext,
       );
-      expect(localLabelsReplace).toHaveBeenCalledTimes(1);
-      expect(localReviewersRequest).toHaveBeenCalledTimes(1);
-      expect(d.instruction).toHaveBeenCalledTimes(4);
+      expect(localLabelsReplace).not.toHaveBeenCalled();
+      expect(localReviewersRequest).not.toHaveBeenCalled();
+      expect(d.instruction).toHaveBeenCalledTimes(8);
+      expect(d.instruction).toHaveBeenLastCalledWith(
+        'core.pullRequest.reviewers.request',
+        { pullRequestId: LIFECYCLE_PR_ID, reviewers: ['octocat'] },
+        expect.objectContaining({ metadata: { idempotencyKey: 'key-relay' } }),
+      );
     },
   );
   it.each([
@@ -15469,6 +15509,8 @@ describe('worktree reads on the daemon route (CAN-9912)', () => {
 
 import type * as WorktreeActivityRouteModule from '../../lib/daemon-worktree-activity-route';
 
+registerSlashCommandsRouteSuite();
+
 describe('daemon worktree activity route (CAN-9912)', () => {
   const mockGet = jest.fn<Promise<{ client: unknown }>, [unknown, unknown]>();
   const mockFilesContext = jest.fn<Promise<unknown>, []>();
@@ -16053,6 +16095,65 @@ describe('daemon worktree activity route (CAN-9912)', () => {
         { transcriptDir, agentId: 'agent_1' },
         inProcess,
       ),
+    ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
+    expect(inProcess).toHaveBeenCalledTimes(1);
+  });
+
+  it('routes activity:read-full-output to core.worktree.activityFullOutput.read on darwin, linux, and win32 with only the checked path, and fails closed on an outage (CAN-8398)', async () => {
+    const op = 'core.worktree.activityFullOutput.read';
+    const outputFile = '/tmp/claude-501/tasks/b1.output';
+    const reply = { lines: ['one', 'two'], truncated: false };
+    const inProcess = jest.fn(() =>
+      Promise.resolve({ lines: ['in-process'], truncated: false }),
+    );
+
+    for (const os of ['darwin', 'linux', 'win32'] as const) {
+      mockPlatform = os;
+      const query = jest.fn().mockResolvedValue(reply);
+      mockGet.mockResolvedValueOnce(makeSession(query, [op]));
+      await expect(
+        route.readActivityFullOutputInDaemon({ outputFile }, inProcess),
+      ).resolves.toEqual(reply);
+      // No caller flag crosses: the daemon decides from its own folders.
+      expect(query).toHaveBeenCalledWith(op, { outputFile });
+    }
+    expect(inProcess).not.toHaveBeenCalled();
+
+    // An older daemon that does not advertise the read: in process.
+    mockGet.mockResolvedValueOnce(makeSession(jest.fn(), []));
+    await expect(
+      route.readActivityFullOutputInDaemon({ outputFile }, inProcess),
+    ).resolves.toEqual({ lines: ['in-process'], truncated: false });
+    expect(inProcess).toHaveBeenCalledTimes(1);
+
+    // Unreachable: refused with this read's code, nothing in process.
+    mockGet.mockRejectedValueOnce(
+      markUnreachable(new Error('dial failed'), 'connect_timeout'),
+    );
+    await expect(
+      route.readActivityFullOutputInDaemon({ outputFile }, inProcess),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        code: 'core.worktree.activityFullOutput.daemonUnavailable',
+      },
+    });
+
+    // The daemon's path refusal propagates; main never reopens the path.
+    mockGet.mockResolvedValueOnce(
+      makeSession(
+        jest.fn().mockRejectedValue(
+          new CanopyClientError({
+            kind: 'invalid_argument',
+            message: 'outputFile must be under a temp directory',
+            retry: { kind: 'never' },
+          }),
+        ),
+        [op],
+      ),
+    );
+    await expect(
+      route.readActivityFullOutputInDaemon({ outputFile }, inProcess),
     ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
     expect(inProcess).toHaveBeenCalledTimes(1);
   });
@@ -17357,37 +17458,9 @@ describe('daemon hook runs route (CAN-3166)', () => {
     expect(attached.openStream).not.toHaveBeenCalled();
   });
 
-  it('falls back to in-process on hostActionRequired or non-window caller, and never falls back after disconnect mid-run', async () => {
+  it('falls back to in-process on hostActionRequired, and never falls back after disconnect mid-run', async () => {
     const { runHookInDaemon } = await import('../daemon-hooks-route');
     const { CanopyClientError } = await import('@canopy/core-client');
-
-    // Non-window caller stays in process without touching daemon.
-    const remoteInProcess = jest.fn(() =>
-      Promise.resolve({
-        success: true,
-        stopped: false,
-        exitCode: 0,
-        output: 'in-process',
-        timedOut: false,
-        durationMs: 1,
-      }),
-    );
-    const sessionFactory = jest.fn();
-    await expect(
-      runHookInDaemon(
-        {
-          target: 'project',
-          projectId: 'proj-1',
-          worktreeId: 'wt-1',
-          triggerName: 'pr:create',
-        },
-        REMOTE_CALLER,
-        {},
-        remoteInProcess,
-        { select: () => true, session: sessionFactory },
-      ),
-    ).resolves.toMatchObject({ output: 'in-process' });
-    expect(sessionFactory).not.toHaveBeenCalled();
 
     // hostActionRequired falls back cleanly before any side effects.
     const hostActionFallback = jest.fn(() =>
@@ -17506,6 +17579,509 @@ describe('daemon hook runs route (CAN-3166)', () => {
       ),
     ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
     expect(midRunFallback).not.toHaveBeenCalled();
+  });
+
+  describe('H1b manual firings (CAN-9913)', () => {
+    const REQUEST = {
+      target: 'project' as const,
+      projectId: 'proj-1',
+      worktreeId: 'wt-1',
+      triggerName: 'pr:create',
+    };
+    const CHAT_HOOK = {
+      ...HOOK_DESCRIPTOR,
+      actions: [
+        { type: 'command' as const, command: 'echo a' },
+        { type: 'chat' as const, prompt: 'review' },
+      ],
+    };
+    const OK = {
+      success: true,
+      stopped: false,
+      exitCode: 0,
+      output: '',
+      timedOut: false,
+      durationMs: 9,
+    };
+    function manualSession(
+      revision: number | undefined,
+      start: (params: { runId: string }) => Promise<unknown>,
+    ): {
+      signal: AbortSignal;
+      manifest: {
+        has: (kind: string, name: string) => boolean;
+        schemaRevisions: Map<string, number>;
+      };
+      query: jest.Mock;
+      openStream: jest.Mock;
+      instruction: jest.Mock;
+    } {
+      return {
+        signal: new AbortController().signal,
+        manifest: {
+          has: (kind: string, name: string): boolean =>
+            kind === 'streams'
+              ? name === 'core.initiatedWork.hookRun.events'
+              : name !== 'core.initiatedWork.hookRun.events',
+          schemaRevisions: new Map(
+            revision === undefined
+              ? []
+              : [['core.initiatedWork.hookRun.start', revision]],
+          ),
+        },
+        query: jest.fn(),
+        openStream: jest.fn(() =>
+          Promise.resolve({
+            onFrame: (): (() => void) => (): void => undefined,
+            close: jest.fn(),
+          }),
+        ),
+        instruction: jest.fn((_op: string, params: { runId: string }) =>
+          start(params),
+        ),
+      };
+    }
+    function manualDeps(
+      session: unknown,
+      extra: Record<string, unknown> = {},
+    ): Record<string, unknown> {
+      return {
+        select: () => true,
+        session: () => Promise.resolve(session),
+        readTimeoutSeconds: () => Promise.resolve(60),
+        buildEnv: () => ({}),
+        assertGates: () => undefined,
+        projectOwner: () => Promise.resolve({ kind: 'personal' }),
+        manualRunOptions: (
+          _request: unknown,
+          getWindow: () => null,
+        ): Promise<unknown> =>
+          Promise.resolve({
+            projectId: 'proj-1',
+            worktreeId: 'wt-1',
+            hook: CHAT_HOOK,
+            cwd: '/w',
+            invocation: 'manual',
+            pause: 'bypass',
+            getWindow,
+          }),
+        ...extra,
+      };
+    }
+
+    it('a manual chat run sends firing=manual to a revision-3 daemon and launches the chat on its ask, under the daemon run operation, never in process', async () => {
+      await jest.isolateModulesAsync(async () => {
+        const launched: unknown[] = [];
+        jest.doMock('../../lib/hook-runner', () => ({
+          ...jest.requireActual<Record<string, unknown>>(
+            '../../lib/hook-runner',
+          ),
+          launchDaemonHookAction: (
+            options: { invocation: string; getWindow: () => unknown },
+            ctl: { operationId: string; signal: AbortSignal },
+            index: number,
+          ): Promise<unknown> => {
+            launched.push([
+              ctl.operationId,
+              index,
+              options.invocation,
+              options.getWindow(),
+              ctl.signal.aborted,
+            ]);
+            return Promise.resolve({
+              response: { ...OK, durationMs: 5 },
+              lines: [],
+            });
+          },
+        }));
+        const { runHookInDaemon, answerDaemonHookAction } =
+          await import('../daemon-hooks-route');
+        const ask = (
+          runId: string,
+          runOperationId = 'op-daemon-1',
+        ): Parameters<typeof answerDaemonHookAction>[0] => ({
+          step: 'hookAction',
+          requestId: 'req-1',
+          generation: 1,
+          kind: 'chat',
+          runOperationId,
+          actionIndex: 1,
+          runId,
+          hookKey: CHAT_HOOK.hookKey,
+          scope: { workspaceId: 'proj-1', worktreeId: 'wt-1' },
+        });
+        const answers: unknown[] = [];
+        let runId = '';
+        const session = manualSession(3, async (params) => {
+          runId = params.runId;
+          answers.push(
+            await answerDaemonHookAction(ask(params.runId)),
+            // Another run operation for the same run is not this run.
+            await answerDaemonHookAction(ask(params.runId, 'op-other')),
+            await answerDaemonHookAction(ask('run-unknown')),
+          );
+          return { runId: params.runId, result: OK };
+        });
+        const inProcess = jest.fn();
+        const window = { id: 1 };
+        await expect(
+          runHookInDaemon(
+            REQUEST,
+            WINDOW_CALLER,
+            { getWindow: () => window as never },
+            inProcess,
+            manualDeps(session) as never,
+          ),
+        ).resolves.toMatchObject({ success: true });
+        expect(inProcess).not.toHaveBeenCalled();
+        expect(session.instruction).toHaveBeenCalledWith(
+          'core.initiatedWork.hookRun.start',
+          expect.objectContaining({
+            firing: {
+              invocation: 'manual',
+              projectOwner: { kind: 'personal' },
+            },
+          }),
+          expect.anything(),
+        );
+        expect(answers).toEqual([
+          {
+            status: 'finished',
+            result: {
+              success: true,
+              exitCode: 0,
+              timedOut: false,
+              durationMs: 5,
+            },
+            lines: [],
+          },
+          {
+            status: 'invalidated',
+            message: 'This hook run is not running in this app.',
+          },
+          {
+            status: 'invalidated',
+            message: 'This hook run is not running in this app.',
+          },
+        ]);
+        expect(launched).toEqual([['op-daemon-1', 1, 'manual', window, false]]);
+        // Once the run ended, its asks launch nothing.
+        await expect(answerDaemonHookAction(ask(runId))).resolves.toMatchObject(
+          { status: 'invalidated' },
+        );
+      });
+      forgetDoMock('../../lib/hook-runner');
+    });
+
+    describe('CAN-9913 H2b: manual terminals', () => {
+      it('H2b: a non-window manual run of an interactive hook runs on the daemon and main runs its terminal in front, once, under the daemon run', async () => {
+        await jest.isolateModulesAsync(async () => {
+          const ptys: Array<{
+            opts: Record<string, unknown>;
+            resolve: (result: unknown) => void;
+          }> = [];
+          forgetDoMock('../../lib/hook-runner');
+          jest.doMock('../../lib/script-runner', () => ({
+            ...jest.requireActual<Record<string, unknown>>(
+              '../../lib/script-runner',
+            ),
+            runShellScript: (opts: Record<string, unknown>): Promise<unknown> =>
+              new Promise((resolve) => {
+                ptys.push({ opts, resolve });
+              }),
+          }));
+          const { runHookInDaemon, answerDaemonHookAction } =
+            await import('../daemon-hooks-route');
+          const ttyHook = {
+            ...HOOK_DESCRIPTOR,
+            actions: [
+              { type: 'command' as const, command: 'vim', interactive: true },
+            ],
+          };
+          const answers: unknown[] = [];
+          const session = manualSession(3, async (params) => {
+            const ask = {
+              step: 'hookAction' as const,
+              requestId: 'req-1',
+              generation: 1,
+              kind: 'terminal' as const,
+              runOperationId: 'op-daemon-1',
+              actionIndex: 0,
+              runId: params.runId,
+              hookKey: ttyHook.hookKey,
+              scope: { workspaceId: 'proj-1', worktreeId: 'wt-1' },
+            };
+            const ctx = {
+              signal: new AbortController().signal,
+              onLines: (): void => undefined,
+            };
+            const running = answerDaemonHookAction(ask, ctx);
+            for (let i = 0; i < 200 && ptys.length === 0; i++)
+              await new Promise((resolve) => setImmediate(resolve));
+            answers.push(
+              await answerDaemonHookAction({ ...ask, requestId: 'req-2' }, ctx),
+            );
+            ptys[0].resolve({
+              success: true,
+              exitCode: 0,
+              output: '',
+              timedOut: false,
+              durationMs: 2,
+            });
+            answers.push(await running);
+            return { runId: params.runId, result: OK };
+          });
+          const inProcess = jest.fn();
+          await expect(
+            runHookInDaemon(
+              REQUEST,
+              REMOTE_CALLER,
+              {},
+              inProcess,
+              manualDeps(session, {
+                manualRunOptions: (): Promise<unknown> =>
+                  Promise.resolve({
+                    projectId: 'proj-1',
+                    worktreeId: 'wt-1',
+                    hook: ttyHook,
+                    cwd: '/w',
+                    invocation: 'manual',
+                    pause: 'bypass',
+                    getWindow: () => null,
+                  }),
+              }) as never,
+            ),
+          ).resolves.toMatchObject({ success: true });
+          expect(inProcess).not.toHaveBeenCalled();
+          expect(ptys).toHaveLength(1);
+          expect(ptys[0].opts).toMatchObject({
+            script: 'vim',
+            cwd: '/w',
+            focusOnSpawn: true,
+            timeoutSeconds: null,
+            interactive: true,
+          });
+          expect(answers).toEqual([
+            {
+              status: 'invalidated',
+              message: 'This hook run is not running in this app.',
+            },
+            {
+              status: 'finished',
+              result: {
+                success: true,
+                exitCode: 0,
+                timedOut: false,
+                durationMs: 2,
+                output: '',
+              },
+              lines: [],
+            },
+          ]);
+        });
+        forgetDoMock('../../lib/script-runner');
+      });
+
+      it('H2b: a manual terminal whose hook changed after the run started is refused, and nothing launches', async () => {
+        await jest.isolateModulesAsync(async () => {
+          const spawned: unknown[] = [];
+          forgetDoMock('../../lib/hook-runner');
+          jest.doMock('../../lib/script-runner', () => ({
+            ...jest.requireActual<Record<string, unknown>>(
+              '../../lib/script-runner',
+            ),
+            runShellScript: (opts: unknown): Promise<unknown> => {
+              spawned.push(opts);
+              return new Promise(() => undefined);
+            },
+          }));
+          const { runHookInDaemon, answerDaemonHookAction } =
+            await import('../daemon-hooks-route');
+          const hookWith = (command: string): unknown => ({
+            projectId: 'proj-1',
+            worktreeId: 'wt-1',
+            hook: {
+              ...HOOK_DESCRIPTOR,
+              actions: [
+                { type: 'command' as const, command: 'echo a' },
+                { type: 'command' as const, command, interactive: true },
+              ],
+            },
+            cwd: '/w',
+            invocation: 'manual',
+            pause: 'bypass',
+            getWindow: () => null,
+          });
+          // Read once as the run starts; edited before the terminal's ask.
+          let reads = 0;
+          const answers: unknown[] = [];
+          const session = manualSession(3, async (params) => {
+            answers.push(
+              await answerDaemonHookAction(
+                {
+                  step: 'hookAction',
+                  requestId: 'req-1',
+                  generation: 1,
+                  kind: 'terminal',
+                  runOperationId: 'op-daemon-1',
+                  actionIndex: 1,
+                  runId: params.runId,
+                  hookKey: HOOK_DESCRIPTOR.hookKey,
+                  scope: { workspaceId: 'proj-1', worktreeId: 'wt-1' },
+                },
+                {
+                  signal: new AbortController().signal,
+                  onLines: (): void => undefined,
+                },
+              ),
+            );
+            return { runId: params.runId, result: OK };
+          });
+          await runHookInDaemon(
+            REQUEST,
+            REMOTE_CALLER,
+            {},
+            jest.fn(),
+            manualDeps(session, {
+              manualRunOptions: (): Promise<unknown> =>
+                Promise.resolve(hookWith(reads++ === 0 ? 'vim' : 'rm -rf x')),
+            }),
+          );
+          expect(reads).toBe(2);
+          expect(answers).toEqual([
+            {
+              status: 'invalidated',
+              message: 'This hook run is not running in this app.',
+            },
+          ]);
+          expect(spawned).toEqual([]);
+        });
+        forgetDoMock('../../lib/script-runner');
+      });
+
+      it('H3a: a manual terminal the daemon planned differently is refused, and nothing launches', async () => {
+        await jest.isolateModulesAsync(async () => {
+          const spawned: unknown[] = [];
+          forgetDoMock('../../lib/hook-runner');
+          jest.doMock('../../lib/script-runner', () => ({
+            ...jest.requireActual<Record<string, unknown>>(
+              '../../lib/script-runner',
+            ),
+            runShellScript: (opts: unknown): Promise<unknown> => {
+              spawned.push(opts);
+              // Settles at once, so a launch shows as a failure, not a hang.
+              return Promise.reject(new Error('launched'));
+            },
+          }));
+          const { runHookInDaemon, answerDaemonHookAction } =
+            await import('../daemon-hooks-route');
+          const tty = {
+            type: 'command' as const,
+            command: 'vim',
+            interactive: true,
+          };
+          const answers: unknown[] = [];
+          const session = manualSession(3, async (params) => {
+            answers.push(
+              await answerDaemonHookAction(
+                {
+                  step: 'hookAction',
+                  requestId: 'req-1',
+                  generation: 1,
+                  kind: 'terminal',
+                  runOperationId: 'op-daemon-1',
+                  actionIndex: 1,
+                  runId: params.runId,
+                  hookKey: HOOK_DESCRIPTOR.hookKey,
+                  scope: { workspaceId: 'proj-1', worktreeId: 'wt-1' },
+                  // The daemon read another command than main holds.
+                  action: { ...tty, command: 'rm -rf x' },
+                },
+                {
+                  signal: new AbortController().signal,
+                  onLines: (): void => undefined,
+                },
+              ),
+            );
+            return { runId: params.runId, result: OK };
+          });
+          await runHookInDaemon(
+            REQUEST,
+            REMOTE_CALLER,
+            {},
+            jest.fn(),
+            manualDeps(session, {
+              manualRunOptions: (): Promise<unknown> =>
+                Promise.resolve({
+                  projectId: 'proj-1',
+                  worktreeId: 'wt-1',
+                  hook: {
+                    ...HOOK_DESCRIPTOR,
+                    actions: [{ type: 'command', command: 'echo a' }, tty],
+                  },
+                  cwd: '/w',
+                  invocation: 'manual',
+                  pause: 'bypass',
+                  getWindow: () => null,
+                }),
+            }),
+          );
+          expect(answers).toEqual([
+            {
+              status: 'invalidated',
+              message: 'This hook run is not running in this app.',
+            },
+          ]);
+          expect(spawned).toEqual([]);
+        });
+        forgetDoMock('../../lib/script-runner');
+      });
+    });
+
+    it('an older daemon gets no manual firing and its hostActionRequired still runs the hook in process (R5); an unreadable owner sends none', async () => {
+      const { runHookInDaemon } = await import('../daemon-hooks-route');
+      const { CanopyClientError } = await import('@canopy/core-client');
+      const refuse = (): Promise<never> =>
+        Promise.reject(
+          new CanopyClientError({
+            kind: 'failed_precondition',
+            code: 'core.initiatedWork.hookRun.hostActionRequired',
+            message: 'Needs host',
+            retry: { kind: 'never' },
+          }),
+        );
+      for (const [revision, extra] of [
+        [undefined, {}],
+        [2, {}],
+        [
+          3,
+          {
+            projectOwner: (): Promise<never> =>
+              Promise.reject(new Error('unreadable')),
+          },
+        ],
+      ] as const) {
+        const session = manualSession(revision, refuse);
+        const inProcess = jest.fn(() =>
+          Promise.resolve({ ...OK, output: 'in-process' }),
+        );
+        await expect(
+          runHookInDaemon(
+            REQUEST,
+            WINDOW_CALLER,
+            {},
+            inProcess,
+            manualDeps(session, extra) as never,
+          ),
+        ).resolves.toMatchObject({ output: 'in-process' });
+        expect(inProcess).toHaveBeenCalledTimes(1);
+        const [, params] = session.instruction.mock.calls[0] as [
+          string,
+          object,
+        ];
+        expect(params).not.toHaveProperty('firing');
+      }
+    });
   });
 
   it('routes hook:stop, hook:load-worktree-runs, and hook:chat-plugin-dependencies-inspect via core.initiatedWork.hookRun.stop, core.initiatedWork.hookRun.list, and core.initiatedWork.hookRun.inspectChatPluginDependencies with clean fallback', async () => {
@@ -17870,6 +18446,306 @@ describe('daemon hook runs route (CAN-3166)', () => {
       unsubActivity();
     }
   });
+
+  describe('S3 prime: one daemon path for every admitted caller (CAN-9913)', () => {
+    // Non-window callers main already admits (Ruling 15:41 R1/Q2/Q10).
+    const NON_WINDOW_CALLERS = [
+      REMOTE_CALLER,
+      { ...WINDOW_CALLER, clientInstanceId: 'renderer-relay:main' },
+      { ...WINDOW_CALLER, clientInstanceId: 'agent-action:chat-1' },
+      { ...WINDOW_CALLER, clientInstanceId: 'desktop-main:hooks' },
+      { ...WINDOW_CALLER, clientInstanceId: 'cli:1', interfaceKind: 'cli' },
+    ] as const;
+    const RUN_REQUEST = {
+      target: 'project' as const,
+      projectId: 'proj-1',
+      worktreeId: 'wt-1',
+      triggerName: 'pr:create',
+    };
+    const STOP_REQUEST = {
+      projectId: 'proj-1',
+      worktreeId: 'wt-1',
+      hookKey: 'project:pr:create',
+    };
+    const result = (output: string): HookRunResponseFixture => ({
+      success: true,
+      stopped: false,
+      exitCode: 0,
+      output,
+      timedOut: false,
+      durationMs: 1,
+    });
+    type HookRunResponseFixture = {
+      success: boolean;
+      stopped: boolean;
+      exitCode: number | null;
+      output: string;
+      timedOut: boolean;
+      durationMs: number;
+    };
+
+    function daemonSession(
+      overrides: {
+        has?: (kind: string, name: string) => boolean;
+        instruction?: jest.Mock;
+      } = {},
+    ): {
+      signal: AbortSignal;
+      manifest: { has: (kind: string, name: string) => boolean };
+      query: jest.Mock;
+      openStream: jest.Mock;
+      instruction: jest.Mock;
+    } {
+      return {
+        signal: new AbortController().signal,
+        manifest: { has: overrides.has ?? ((): boolean => true) },
+        query: jest.fn((op: string) =>
+          Promise.resolve(
+            op === 'core.initiatedWork.hookRun.list'
+              ? {
+                  runs: [
+                    {
+                      projectId: 'proj-1',
+                      worktreeId: 'wt-1',
+                      hook: HOOK_DESCRIPTOR,
+                      status: 'success',
+                      outputLines: ['daemon'],
+                      exitCode: 0,
+                      timedOut: false,
+                      durationMs: 1,
+                      startedAt: '2026-12-15T00:00:00.000Z',
+                    },
+                  ],
+                }
+              : { items: [] },
+          ),
+        ),
+        openStream: jest.fn(() =>
+          Promise.resolve({
+            onFrame: (): (() => void) => (): void => undefined,
+            close: jest.fn(),
+          }),
+        ),
+        instruction:
+          overrides.instruction ??
+          jest.fn((op: string) =>
+            Promise.resolve(
+              op === 'core.initiatedWork.hookRun.stop'
+                ? { result: { ...result('daemon-stop'), stopped: true } }
+                : { runId: null, result: result('daemon') },
+            ),
+          ),
+      };
+    }
+
+    function routeDeps(
+      session: () => Promise<unknown>,
+      latched = false,
+    ): {
+      select: () => boolean;
+      latched: () => boolean;
+      session: () => Promise<never>;
+      readTimeoutSeconds: () => Promise<number>;
+      buildEnv: () => NodeJS.ProcessEnv;
+      assertGates: () => void;
+      loadCatalogSummary: () => Promise<{ skills: []; marketplaces: [] }>;
+      liveRunIds: () => string[];
+    } {
+      return {
+        select: () => true,
+        latched: () => latched,
+        session: session as () => Promise<never>,
+        readTimeoutSeconds: () => Promise.resolve(60),
+        buildEnv: () => ({}),
+        assertGates: () => undefined,
+        loadCatalogSummary: () =>
+          Promise.resolve({ skills: [], marketplaces: [] }),
+        liveRunIds: () => [],
+      };
+    }
+
+    async function unreachableSession(): Promise<never> {
+      const { markUnreachable } = await import('../electron-daemon-connection');
+      const down = new Error('down');
+      markUnreachable(down, 'start_failed');
+      throw down;
+    }
+
+    it.each(NON_WINDOW_CALLERS)(
+      'run, list and inspect for $clientInstanceId take the daemon path, not in process',
+      async (caller) => {
+        const route = await import('../daemon-hooks-route');
+        const session = daemonSession();
+        const deps = routeDeps(() => Promise.resolve(session));
+        const runInProcess = jest.fn(() => Promise.resolve(result('local')));
+        await expect(
+          route.runHookInDaemon(RUN_REQUEST, caller, {}, runInProcess, deps),
+        ).resolves.toMatchObject({ output: 'daemon' });
+        expect(runInProcess).not.toHaveBeenCalled();
+        expect(session.instruction).toHaveBeenCalledWith(
+          'core.initiatedWork.hookRun.start',
+          expect.anything(),
+          expect.anything(),
+        );
+
+        const listInProcess = jest.fn(() => Promise.resolve([]));
+        const runs = await route.loadWorktreeHookRunsInDaemon(
+          { projectId: 'proj-1', worktreeId: 'wt-1' },
+          caller,
+          listInProcess,
+          deps,
+        );
+        expect(listInProcess).not.toHaveBeenCalled();
+        expect(runs.map((run) => run.outputLines)).toEqual([['daemon']]);
+
+        const inspectInProcess = jest.fn();
+        await expect(
+          route.inspectHookChatPluginDependenciesInDaemon(
+            { projectId: 'proj-1', worktreeId: 'wt-1' },
+            caller,
+            inspectInProcess,
+            deps,
+          ),
+        ).resolves.toEqual({ items: [] });
+        expect(inspectInProcess).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([WINDOW_CALLER, ...NON_WINDOW_CALLERS])(
+      'run, list and inspect for $clientInstanceId fail closed as unavailable on an outage, with nothing in process',
+      async (caller) => {
+        const route = await import('../daemon-hooks-route');
+        for (const deps of [
+          routeDeps(() => Promise.resolve(daemonSession()), true),
+          routeDeps(unreachableSession),
+        ]) {
+          const inProcess = jest.fn();
+          await expect(
+            route.runHookInDaemon(RUN_REQUEST, caller, {}, inProcess, deps),
+          ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+          await expect(
+            route.loadWorktreeHookRunsInDaemon(
+              { projectId: 'proj-1', worktreeId: 'wt-1' },
+              caller,
+              inProcess,
+              deps,
+            ),
+          ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+          await expect(
+            route.inspectHookChatPluginDependenciesInDaemon(
+              { projectId: 'proj-1', worktreeId: 'wt-1' },
+              caller,
+              inProcess,
+              deps,
+            ),
+          ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+          expect(inProcess).not.toHaveBeenCalled();
+        }
+      },
+    );
+
+    it('a non-window run stays in process only on hostActionRequired or an older/unproven-peer daemon', async () => {
+      const route = await import('../daemon-hooks-route');
+      const { CanopyClientError } = await import('@canopy/core-client');
+      const hostAction = daemonSession({
+        instruction: jest.fn(() =>
+          Promise.reject(
+            new CanopyClientError({
+              kind: 'failed_precondition',
+              code: 'core.initiatedWork.hookRun.hostActionRequired',
+              message: 'Needs host',
+              retry: { kind: 'never' },
+            }),
+          ),
+        ),
+      });
+      const hostActionInProcess = jest.fn(() =>
+        Promise.resolve(result('host-action')),
+      );
+      await expect(
+        route.runHookInDaemon(
+          RUN_REQUEST,
+          REMOTE_CALLER,
+          {},
+          hostActionInProcess,
+          routeDeps(() => Promise.resolve(hostAction)),
+        ),
+      ).resolves.toMatchObject({ output: 'host-action' });
+      expect(hostAction.instruction).toHaveBeenCalledTimes(1);
+      expect(hostActionInProcess).toHaveBeenCalledTimes(1);
+
+      const olderDaemon = daemonSession({ has: (): boolean => false });
+      const olderInProcess = jest.fn(() => Promise.resolve(result('older')));
+      await expect(
+        route.runHookInDaemon(
+          RUN_REQUEST,
+          REMOTE_CALLER,
+          {},
+          olderInProcess,
+          routeDeps(() => Promise.resolve(olderDaemon)),
+        ),
+      ).resolves.toMatchObject({ output: 'older' });
+      expect(olderDaemon.instruction).not.toHaveBeenCalled();
+      expect(olderInProcess).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([WINDOW_CALLER, ...NON_WINDOW_CALLERS])(
+      'stop for $clientInstanceId asks the daemon and cancels in-process runs while the daemon is up',
+      async (caller) => {
+        const route = await import('../daemon-hooks-route');
+        const session = daemonSession();
+        const inProcess = jest.fn(() => Promise.resolve(null));
+        await expect(
+          route.stopHookInDaemon(
+            STOP_REQUEST,
+            caller,
+            inProcess,
+            routeDeps(() => Promise.resolve(session)),
+          ),
+        ).resolves.toMatchObject({ output: 'daemon-stop', stopped: true });
+        expect(session.instruction).toHaveBeenCalledWith(
+          'core.initiatedWork.hookRun.stop',
+          expect.objectContaining({ hookKey: 'project:pr:create' }),
+          expect.anything(),
+        );
+        expect(inProcess).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it.each([WINDOW_CALLER, ...NON_WINDOW_CALLERS])(
+      'stop for $clientInstanceId on a daemon outage cancels in-process runs first, then fails as unavailable',
+      async (caller) => {
+        const route = await import('../daemon-hooks-route');
+        const { markUnreachable } =
+          await import('../electron-daemon-connection');
+        const midCall = daemonSession({
+          instruction: jest.fn(() => {
+            const down = new Error('down');
+            markUnreachable(down, 'start_failed');
+            return Promise.reject(down);
+          }),
+        });
+        for (const deps of [
+          routeDeps(() => Promise.resolve(daemonSession()), true),
+          routeDeps(unreachableSession),
+          routeDeps(() => Promise.resolve(midCall)),
+        ]) {
+          const order: string[] = [];
+          const inProcess = jest.fn(() => {
+            order.push('in-process cancel');
+            return Promise.resolve(result('local-stop'));
+          });
+          await expect(
+            route
+              .stopHookInDaemon(STOP_REQUEST, caller, inProcess, deps)
+              .finally(() => order.push('settled')),
+          ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+          expect(inProcess).toHaveBeenCalledTimes(1);
+          expect(order).toEqual(['in-process cancel', 'settled']);
+        }
+      },
+    );
+  });
 });
 
 describe('daemon automatic hook firings route (CAN-9909 H1)', () => {
@@ -18160,25 +19036,792 @@ describe('daemon automatic hook firings route (CAN-9909 H1)', () => {
     });
   });
 
-  it('G4: mixed, chat and interactive hooks stay whole in process without opening a session', async () => {
+  it('G4, H2b: an interactive hook now runs on the daemon; only an empty hook stays in process without opening a session', async () => {
     const { runFiredHookInDaemon } = await import('../daemon-hooks-route');
-    const session = jest.fn();
     for (const actions of [
-      [
-        { type: 'command', command: 'echo a' },
-        { type: 'chat', prompt: 'review' },
-      ],
       [{ type: 'command', command: 'vim', interactive: true }],
+      [
+        { type: 'chat', prompt: 'review' },
+        { type: 'command', command: 'vim', interactive: true },
+      ],
     ]) {
+      const session = fakeSession({ revision: 2 });
       await expect(
         runFiredHookInDaemon(
           options({ hook: { ...COMMAND_HOOK, actions } }),
           control().value,
-          deps(null, { session }),
+          deps(session),
         ),
-      ).resolves.toBeNull();
+      ).resolves.toMatchObject({ success: true });
+      expect(session.instruction).toHaveBeenCalledWith(
+        'core.initiatedWork.hookRun.start',
+        expect.anything(),
+        expect.anything(),
+      );
     }
+    const session = jest.fn();
+    await expect(
+      runFiredHookInDaemon(
+        options({ hook: { ...COMMAND_HOOK, actions: [] } }),
+        control().value,
+        deps(null, { session }),
+      ),
+    ).resolves.toBeNull();
     expect(session).not.toHaveBeenCalled();
+  });
+
+  it('H1: a mixed, chat or workflow firing runs on the daemon, which asks main to launch its actions', async () => {
+    await jest.isolateModulesAsync(async () => {
+      const launched: unknown[] = [];
+      jest.doMock('../../lib/hook-runner', () => ({
+        ...jest.requireActual<Record<string, unknown>>('../../lib/hook-runner'),
+        launchDaemonHookAction: (
+          _options: unknown,
+          ctl: { operationId: string },
+          index: number,
+        ): Promise<unknown> => {
+          launched.push([ctl.operationId, index]);
+          return Promise.resolve({
+            response: {
+              success: true,
+              stopped: false,
+              exitCode: 0,
+              output: '',
+              timedOut: false,
+              durationMs: 7,
+            },
+            lines: ['Started workflow "Ship".'],
+          });
+        },
+      }));
+      const { runFiredHookInDaemon, answerDaemonHookAction } =
+        await import('../daemon-hooks-route');
+      const hook = {
+        ...COMMAND_HOOK,
+        actions: [
+          { type: 'command' as const, command: 'echo a' },
+          { type: 'chat' as const, prompt: 'review' },
+          { type: 'pipeline' as const, source: 'project', id: 'ship' },
+        ],
+      };
+      const ask = {
+        step: 'hookAction' as const,
+        requestId: 'req-1',
+        generation: 1,
+        kind: 'pipeline' as const,
+        runOperationId: 'op-accepted-1',
+        actionIndex: 2,
+        runId: 'run-x',
+        hookKey: hook.hookKey,
+        scope: { workspaceId: 'proj-1', worktreeId: 'wt-1' },
+      };
+      // Not running here: nothing launches.
+      await expect(answerDaemonHookAction(ask)).resolves.toMatchObject({
+        status: 'invalidated',
+      });
+      const answers: unknown[] = [];
+      const session = fakeSession({
+        revision: 2,
+        start: async (params) => {
+          // The daemon asks while the firing runs.
+          // H2b: an ask names the run id main gave the run.
+          const own = { ...ask, runId: params.runId as string };
+          answers.push(
+            await answerDaemonHookAction({ ...own, kind: 'chat' }),
+            await answerDaemonHookAction(own),
+          );
+          return {
+            runId: params.runId,
+            result: {
+              success: true,
+              stopped: false,
+              exitCode: 0,
+              output: '',
+              timedOut: false,
+              durationMs: 9,
+            },
+          };
+        },
+      });
+      await expect(
+        runFiredHookInDaemon(options({ hook }), control().value, deps(session)),
+      ).resolves.toMatchObject({ success: true });
+      expect(answers).toEqual([
+        {
+          status: 'invalidated',
+          message: 'This hook run is not running in this app.',
+        },
+        {
+          status: 'finished',
+          result: {
+            success: true,
+            exitCode: 0,
+            timedOut: false,
+            durationMs: 7,
+          },
+          lines: ['Started workflow "Ship".'],
+        },
+      ]);
+      expect(launched).toEqual([['op-accepted-1', 2]]);
+      expect(session.instruction).toHaveBeenCalledWith(
+        'core.initiatedWork.hookRun.start',
+        expect.objectContaining({
+          firing: {
+            invocation: 'automatic',
+            operationId: 'op-accepted-1',
+            pullRequest: true,
+          },
+        }),
+        expect.anything(),
+      );
+      // Once the firing ended, its run no longer launches anything.
+      await expect(answerDaemonHookAction(ask)).resolves.toMatchObject({
+        status: 'invalidated',
+      });
+    });
+  });
+
+  const OK_RESULT = {
+    success: true,
+    stopped: false,
+    exitCode: 0,
+    output: '',
+    timedOut: false,
+    durationMs: 9,
+  };
+
+  it('H3a: main launches only the action the daemon planned, once, for an automatic firing too', async () => {
+    await jest.isolateModulesAsync(async () => {
+      const launched: unknown[] = [];
+      let release = (): void => undefined;
+      // The launch stays under way until released.
+      const running = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      jest.doMock('../../lib/hook-runner', () => ({
+        ...jest.requireActual<Record<string, unknown>>('../../lib/hook-runner'),
+        launchDaemonHookAction: async (
+          _options: unknown,
+          _ctl: unknown,
+          index: number,
+        ): Promise<unknown> => {
+          launched.push(index);
+          await running;
+          return {
+            response: {
+              success: true,
+              stopped: false,
+              exitCode: 0,
+              output: '',
+              timedOut: false,
+              durationMs: 7,
+            },
+            lines: [],
+          };
+        },
+      }));
+      const { runFiredHookInDaemon, answerDaemonHookAction } =
+        await import('../daemon-hooks-route');
+      const hook = {
+        ...COMMAND_HOOK,
+        actions: [
+          { type: 'command' as const, command: 'echo a' },
+          { type: 'chat' as const, prompt: 'review', model: 'm' },
+        ],
+      };
+      const answers: unknown[] = [];
+      const session = fakeSession({
+        revision: 2,
+        start: async (params) => {
+          const ask = {
+            step: 'hookAction' as const,
+            generation: 1,
+            kind: 'chat' as const,
+            runOperationId: 'op-accepted-1',
+            actionIndex: 1,
+            runId: params.runId as string,
+            hookKey: hook.hookKey,
+            scope: { workspaceId: 'proj-1', worktreeId: 'wt-1' },
+          };
+          answers.push(
+            // Edited after main fired it: not what main holds.
+            await answerDaemonHookAction({
+              ...ask,
+              requestId: 'req-1',
+              action: { type: 'chat', prompt: 'edited', model: 'm' },
+            }),
+            // The same action in another key order launches; asked again
+            // under other ids while it is still launching, then after: the
+            // same answer, and nothing launches again.
+            ...(await Promise.all(
+              ['req-2', 'req-3'].map((requestId, at) => {
+                const answer = answerDaemonHookAction({
+                  ...ask,
+                  requestId,
+                  action:
+                    at === 0
+                      ? { model: 'm', prompt: 'review', type: 'chat' }
+                      : { type: 'chat', prompt: 'review', model: 'm' },
+                });
+                if (at === 1) setTimeout(release, 10);
+                return answer;
+              }),
+            )),
+            await answerDaemonHookAction({
+              ...ask,
+              requestId: 'req-4',
+              action: { type: 'chat', prompt: 'review', model: 'm' },
+            }),
+          );
+          return { runId: params.runId, result: OK_RESULT };
+        },
+      });
+      await expect(
+        runFiredHookInDaemon(options({ hook }), control().value, deps(session)),
+      ).resolves.toMatchObject({ success: true });
+      expect(answers).toMatchObject([
+        { status: 'invalidated' },
+        ...Array.from({ length: 3 }, () => ({
+          status: 'finished',
+          result: { success: true },
+        })),
+      ]);
+      expect(launched).toEqual([1]);
+    });
+  });
+
+  it('H3a: an undefined key, or a chat too large to carry whole, launches only as planned', async () => {
+    await jest.isolateModulesAsync(async () => {
+      const launched: unknown[] = [];
+      jest.doMock('../../lib/hook-runner', () => ({
+        ...jest.requireActual<Record<string, unknown>>('../../lib/hook-runner'),
+        launchDaemonHookAction: (
+          _options: unknown,
+          _ctl: unknown,
+          index: number,
+        ): Promise<unknown> => {
+          launched.push(index);
+          return Promise.resolve({ response: OK_RESULT, lines: [] });
+        },
+      }));
+      const { runFiredHookInDaemon, answerDaemonHookAction } =
+        await import('../daemon-hooks-route');
+      const { planHookAction } =
+        await import('@canopy/core-runtime/node/initiated-work/hook-action-plan');
+      const big = { type: 'chat' as const, prompt: 'x'.repeat(40_000) };
+      const hook = {
+        ...COMMAND_HOOK,
+        actions: [
+          { type: 'chat' as const, prompt: 'review', model: undefined },
+          big,
+          { type: 'chat' as const, prompt: 'small' },
+          big,
+        ],
+      };
+      const answers: unknown[] = [];
+      const session = fakeSession({
+        revision: 2,
+        start: async (params) => {
+          const ask = (
+            actionIndex: number,
+            plan: { action: unknown; actionDigest?: string },
+          ): ReturnType<typeof answerDaemonHookAction> =>
+            answerDaemonHookAction({
+              step: 'hookAction' as const,
+              requestId: `req-${actionIndex}`,
+              generation: 1,
+              kind: 'chat' as const,
+              runOperationId: 'op-accepted-1',
+              actionIndex,
+              runId: params.runId as string,
+              hookKey: hook.hookKey,
+              scope: { workspaceId: 'proj-1', worktreeId: 'wt-1' },
+              action: plan.action as never,
+              ...(plan.actionDigest !== undefined && {
+                actionDigest: plan.actionDigest,
+              }),
+            });
+          answers.push(
+            await ask(0, { action: { type: 'chat', prompt: 'review' } }),
+            // Too large to carry whole: matched by its digest.
+            await ask(1, planHookAction(big)),
+            // One it can carry must match in full.
+            await ask(2, { action: { type: 'chat' } }),
+            // Edited after main read it: another digest, nothing launches.
+            await ask(
+              3,
+              planHookAction({ ...big, prompt: 'y'.repeat(40_000) }),
+            ),
+          );
+          return { runId: params.runId, result: OK_RESULT };
+        },
+      });
+      await runFiredHookInDaemon(
+        options({ hook }),
+        control().value,
+        deps(session),
+      );
+      expect(answers).toMatchObject([
+        { status: 'finished' },
+        { status: 'finished' },
+        { status: 'invalidated' },
+        { status: 'invalidated' },
+      ]);
+      expect(launched).toEqual([0, 1]);
+    });
+  });
+
+  it('H3a: asks for the gate outcome where advertised and records it on the run once', async () => {
+    const { runFiredHookInDaemon } = await import('../daemon-hooks-route');
+    const hook = {
+      ...COMMAND_HOOK,
+      actions: [{ type: 'chat' as const, prompt: 'review', 'if-command': 'x' }],
+    };
+    const gate = { actionIndex: 0, decision: 'skipped', message: 'no' };
+    for (const revision of [3, 4]) {
+      const ctl = control();
+      const session = fakeSession({
+        revision,
+        start: (params) =>
+          Promise.resolve({
+            runId: params.runId,
+            result: {
+              ...OK_RESULT,
+              success: false,
+              stopped: true,
+              exitCode: 2,
+            },
+            ...(params.gateOutcome === true && { gate }),
+          }),
+      });
+      await runFiredHookInDaemon(options({ hook }), ctl.value, deps(session));
+      const sent = session.instruction.mock.calls.find(
+        ([op]) => op === 'core.initiatedWork.hookRun.start',
+      )?.[1] as Record<string, unknown>;
+      expect(sent.gateOutcome).toBe(revision === 4 ? true : undefined);
+      expect(ctl.value.recordGate.mock.calls).toEqual(
+        revision === 4
+          ? [['commandGate', 'skipped', { actionIndex: 0, message: 'no' }]]
+          : [],
+      );
+    }
+  });
+
+  describe('CAN-9913 H2b: interactive terminals run on the owner', () => {
+    type Pty = {
+      readonly opts: Record<string, unknown>;
+      readonly resolve: (result: unknown) => void;
+    };
+    type Ask = Parameters<Route['answerDaemonHookAction']>[0];
+    const TTY_HOOK = {
+      ...COMMAND_HOOK,
+      actions: [
+        { type: 'command' as const, command: 'echo a' },
+        {
+          type: 'command' as const,
+          command: 'vim',
+          interactive: true,
+          shell: 'bash',
+        },
+      ],
+    };
+    const ptyResult = (exitCode: number | null): Record<string, unknown> => ({
+      success: exitCode === 0,
+      exitCode,
+      output: 'raw',
+      timedOut: false,
+      durationMs: 4,
+    });
+    const RAN = {
+      success: true,
+      stopped: false,
+      exitCode: 0,
+      output: 'raw',
+      timedOut: false,
+      durationMs: 9,
+    };
+    const terminalAsk = (
+      runId: string,
+      operationId = 'op-accepted-1',
+    ): Ask => ({
+      step: 'hookAction',
+      requestId: 'req-1',
+      generation: 1,
+      kind: 'terminal',
+      runOperationId: operationId,
+      actionIndex: 1,
+      runId,
+      hookKey: TTY_HOOK.hookKey,
+      scope: { workspaceId: 'proj-1', worktreeId: 'wt-1' },
+    });
+    const context = (
+      onLines: (lines: readonly string[]) => void = (): void => undefined,
+      signal = new AbortController().signal,
+    ): {
+      signal: AbortSignal;
+      onLines: (lines: readonly string[]) => void;
+    } => ({
+      signal,
+      onLines,
+    });
+    const settle = async (): Promise<void> => {
+      for (let i = 0; i < 30; i++)
+        await new Promise((resolve) => setImmediate(resolve));
+    };
+    const waitFor = async (check: () => boolean): Promise<void> => {
+      for (let i = 0; i < 400 && !check(); i++)
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      expect(check()).toBe(true);
+    };
+    /** The real route and runner; only the terminal launch is faked. */
+    async function withPty(
+      test: (ptys: Pty[], route: Route) => Promise<void>,
+    ): Promise<void> {
+      await jest.isolateModulesAsync(async () => {
+        const ptys: Pty[] = [];
+        // The real runner, whatever an earlier test mocked it as.
+        forgetDoMock('../../lib/hook-runner');
+        jest.doMock('../../lib/script-runner', () => ({
+          ...jest.requireActual<Record<string, unknown>>(
+            '../../lib/script-runner',
+          ),
+          runShellScript: (opts: Record<string, unknown>): Promise<unknown> =>
+            new Promise((resolve) => {
+              ptys.push({ opts, resolve });
+            }),
+        }));
+        await test(ptys, await import('../daemon-hooks-route'));
+      });
+      forgetDoMock('../../lib/script-runner');
+    }
+
+    it('H2b FLIP: an interactive firing runs on the daemon and main runs its terminal once, on the ask, as in process', async () => {
+      await withPty(async (ptys, route) => {
+        const { runFiredHookInDaemon, answerDaemonHookAction } = route;
+        const { DAEMON_HOOK_QUEUE_PLATFORMS } =
+          await import('../daemon-hook-queue-route');
+        expect(route.DAEMON_HOOK_RUNS_PLATFORMS.win32).toBe(true);
+        expect(DAEMON_HOOK_QUEUE_PLATFORMS.win32).toBe(true);
+        const answers: unknown[] = [];
+        const lines: string[][] = [];
+        let ask: Ask | undefined;
+        const session = fakeSession({
+          revision: 2,
+          start: async (params) => {
+            const own = terminalAsk(params.runId as string);
+            ask = own;
+            const ctx = context((batch) => lines.push([...batch]));
+            // Forged, stale or mismatched asks launch nothing.
+            for (const forged of [
+              { ...own, scope: { ...own.scope, worktreeId: 'wt-2' } },
+              { ...own, hookKey: 'project:other' },
+              { ...own, runId: 'run-x' },
+              { ...own, actionIndex: 0 },
+              { ...own, actionIndex: 7 },
+              { ...own, runOperationId: 'op-other' },
+              { ...own, kind: 'chat' as const },
+            ])
+              answers.push(await answerDaemonHookAction(forged, ctx));
+            // A terminal ask needs the terminal context.
+            answers.push(await answerDaemonHookAction(own));
+            const running = answerDaemonHookAction(own, ctx);
+            await waitFor(() => ptys.length === 1);
+            // A fresh request for the same action is not a second terminal.
+            answers.push(
+              await answerDaemonHookAction({ ...own, requestId: 'req-2' }, ctx),
+            );
+            const onChunk = ptys[0].opts.onChunk as (batch: string[]) => void;
+            onChunk(['a\r', '', 'ünï 😀']);
+            onChunk(['x'.repeat(2_000)]);
+            expect((ptys[0].opts.signal as AbortSignal).aborted).toBe(false);
+            // Its raw output fits the answer: the tail is kept.
+            ptys[0].resolve({
+              ...ptyResult(0),
+              output: `${'o'.repeat(300_000)}raw`,
+            });
+            answers.push(await running);
+            return { runId: params.runId, result: RAN };
+          },
+        });
+        await expect(
+          runFiredHookInDaemon(
+            options({ hook: TTY_HOOK }),
+            control().value,
+            deps(session),
+          ),
+        ).resolves.toMatchObject({ success: true });
+        const invalid = {
+          status: 'invalidated',
+          message: 'This hook run is not running in this app.',
+        };
+        expect(answers.slice(0, 9)).toEqual(
+          Array.from({ length: 9 }, () => invalid),
+        );
+        // Its raw output fits the answer: the tail is kept.
+        const last = answers[9] as {
+          result: { output: string };
+        } & Record<string, unknown>;
+        expect(last.result.output).toHaveLength(262_144);
+        expect(last.result.output.endsWith('oraw')).toBe(true);
+        expect(last).toEqual({
+          status: 'finished',
+          result: {
+            success: true,
+            exitCode: 0,
+            timedOut: false,
+            durationMs: 4,
+            output: last.result.output,
+          },
+          lines: [],
+        });
+        expect(answers).toHaveLength(10);
+        expect(ptys).toHaveLength(1);
+        expect(ptys[0].opts).toMatchObject({
+          script: 'vim',
+          cwd: '/unused',
+          shell: 'bash',
+          timeoutSeconds: null,
+          interactive: true,
+          terminalTitle: 'PR Created',
+          // Automatic: in the background; no window is needed.
+          focusOnSpawn: false,
+          tracking: {
+            projectId: 'proj-1',
+            worktreeId: 'wt-1',
+            scriptKey: 'project:pr:create',
+            kind: 'hook',
+          },
+        });
+        expect(
+          (ptys[0].opts.env as Record<string, string>).CANOPY_TRIGGER_VAR,
+        ).toBe('v1');
+        // Lines go back as the terminal gave them: CR, empty, multibyte, long.
+        expect(lines).toEqual([['a\r', '', 'ünï 😀'], ['x'.repeat(2_000)]]);
+        // Once the firing ended, its asks launch nothing.
+        await expect(
+          answerDaemonHookAction(ask as Ask, context()),
+        ).resolves.toEqual(invalid);
+        expect(ptys).toHaveLength(1);
+      });
+    });
+
+    it('H2b: Stop before the terminal starts launches nothing; Stop, a route cancel or the run ending first stop it, and the run waits for its exit', async () => {
+      await withPty(async (ptys, route) => {
+        const { runFiredHookInDaemon, answerDaemonHookAction } = route;
+        const answers: unknown[] = [];
+        const stopped = ptyResult(null);
+        const fire = (
+          ctl: FakeControl,
+          start: (params: Record<string, unknown>) => Promise<unknown>,
+        ): Promise<unknown> =>
+          runFiredHookInDaemon(
+            options({ hook: TTY_HOOK }),
+            ctl.value,
+            deps(fakeSession({ revision: 2, start })),
+          );
+
+        // Stopped before the ask: nothing launches.
+        const early = control('op-early');
+        await fire(early, async (params) => {
+          early.controller.abort();
+          answers.push(
+            await answerDaemonHookAction(
+              terminalAsk(params.runId as string, 'op-early'),
+              context(),
+            ),
+          );
+          return { runId: params.runId, result: RAN };
+        });
+        expect(answers).toEqual([
+          { status: 'invalidated', message: 'Hook run cancelled.' },
+        ]);
+        expect(ptys).toHaveLength(0);
+
+        // Stopped while it runs (main Stop, then a route cancel).
+        for (const by of ['stop', 'cancel'] as const) {
+          const ctl = control(`op-${by}`);
+          const cancel = new AbortController();
+          await fire(ctl, async (params) => {
+            const running = answerDaemonHookAction(
+              terminalAsk(params.runId as string, `op-${by}`),
+              context(undefined, cancel.signal),
+            );
+            await waitFor(() => ptys.length > 0);
+            const pty = ptys.at(-1) as Pty;
+            if (by === 'stop') ctl.controller.abort();
+            else cancel.abort();
+            expect((pty.opts.signal as AbortSignal).aborted).toBe(true);
+            pty.resolve(stopped);
+            answers.push(await running);
+            return { runId: params.runId, result: RAN };
+          });
+        }
+        expect(answers.slice(1)).toEqual(
+          ['stop', 'cancel'].map(() => ({
+            status: 'finished',
+            result: {
+              success: false,
+              exitCode: null,
+              timedOut: false,
+              durationMs: 4,
+              output: 'raw',
+            },
+            lines: [],
+          })),
+        );
+
+        // The run ends first: its terminal stops, and main waits for its exit.
+        let firstDone = false;
+        const first = fire(control('op-first'), async (params) => {
+          void answerDaemonHookAction(
+            terminalAsk(params.runId as string, 'op-first'),
+            context(),
+          );
+          await waitFor(() => ptys.length === 3);
+          return { runId: params.runId, result: RAN };
+        }).then(() => {
+          firstDone = true;
+        });
+        await waitFor(
+          () =>
+            ((ptys[2]?.opts.signal as AbortSignal | undefined)?.aborted ??
+              false) === true,
+        );
+        await settle();
+        expect(firstDone).toBe(false);
+        ptys[2].resolve(stopped);
+        await first;
+        expect(firstDone).toBe(true);
+      });
+    });
+
+    it('H2b: a manual terminal takes focus; a stopped one or a non-terminal action launches nothing (it throws)', async () => {
+      await withPty(async (ptys) => {
+        const { launchDaemonHookAction } =
+          await import('../../lib/hook-runner');
+        const manual = options({ hook: TTY_HOOK, invocation: 'manual' });
+        const running = launchDaemonHookAction(
+          manual,
+          control().value,
+          1,
+          context(),
+        );
+        await waitFor(() => ptys.length === 1);
+        expect(ptys[0].opts).toMatchObject({
+          focusOnSpawn: true,
+          timeoutSeconds: null,
+        });
+        ptys[0].resolve(ptyResult(2));
+        await expect(running).resolves.toEqual({
+          response: {
+            success: false,
+            stopped: false,
+            exitCode: 2,
+            output: 'raw',
+            timedOut: false,
+            durationMs: 4,
+          },
+          lines: [],
+        });
+        const gone = new AbortController();
+        gone.abort();
+        await expect(
+          launchDaemonHookAction(
+            manual,
+            control().value,
+            1,
+            context(undefined, gone.signal),
+          ),
+        ).rejects.toThrow();
+        await expect(
+          launchDaemonHookAction(manual, control().value, 0, context()),
+        ).rejects.toThrow('This hook action is not an interactive terminal.');
+        expect(ptys).toHaveLength(1);
+      });
+    });
+  });
+
+  it('H1: the queue route opens revision 2 only where advertised and answers a hookAction on resume', async () => {
+    const { createDaemonHookQueueRoute } =
+      await import('../daemon-hook-queue-route');
+    const finished = {
+      status: 'finished' as const,
+      result: { success: true, exitCode: 0, timedOut: false, durationMs: 1 },
+      lines: [],
+    };
+    for (const advertised of [undefined, 2]) {
+      const opened: unknown[] = [];
+      const resumed: unknown[] = [];
+      let push: (item: unknown) => void = () => undefined;
+      const client = {
+        signal: new AbortController().signal,
+        manifest: {
+          schemaRevisions: new Map(
+            advertised === undefined
+              ? []
+              : [['core.initiatedWork.queue.hostRequests', advertised]],
+          ),
+        },
+        openStream: (
+          _name: string,
+          params: unknown,
+          handlers: { onFrame(frame: unknown): void },
+        ): Promise<{ close(): void }> => {
+          opened.push(params);
+          push = (item): void => handlers.onFrame({ kind: 'item', item });
+          return Promise.resolve({ close: (): void => undefined });
+        },
+        instruction: (name: string, params: unknown): Promise<unknown> => {
+          resumed.push([name, params]);
+          return Promise.resolve({ status: 'ack' });
+        },
+      };
+      const hookAction = jest.fn(() => Promise.resolve(finished));
+      const route = createDaemonHookQueueRoute({
+        client: () => Promise.resolve(client as never),
+        base: () => Promise.resolve('/w'),
+        getOperation: () => Promise.resolve(null),
+        cancelQueuedPipeline: () => Promise.resolve(false),
+        onError: (): void => undefined,
+        hookAction,
+      });
+      route.queue.registerHost('chat', {
+        reserve: jest.fn(),
+        release: jest.fn(),
+        resume: jest.fn(),
+        reconcile: jest.fn(),
+        cancel: jest.fn(),
+      });
+      for (let i = 0; i < 10 && opened.length === 0; i++)
+        await new Promise((resolve) => setImmediate(resolve));
+      expect(opened).toHaveLength(1);
+      expect(Object.keys(opened[0] as object).sort()).toEqual(
+        advertised === undefined ? ['ownerRun'] : ['ownerRun', 'revision'],
+      );
+      expect((opened[0] as { revision?: number }).revision).toBe(advertised);
+      const item = {
+        step: 'hookAction',
+        requestId: 'req-9',
+        generation: 3,
+        kind: 'chat',
+        runOperationId: 'op-1',
+        actionIndex: 0,
+        runId: 'run-9',
+        hookKey: 'project:pr:create',
+        scope: { workspaceId: 'p', worktreeId: 'a' },
+      };
+      push(item);
+      push(item); // A replay joins the launch under way.
+      for (let i = 0; i < 10 && resumed.length < 2; i++)
+        await new Promise((resolve) => setImmediate(resolve));
+      expect(hookAction).toHaveBeenCalledTimes(1);
+      expect(hookAction).toHaveBeenCalledWith(item);
+      expect(resumed[0]).toEqual([
+        'core.initiatedWork.queue.resume',
+        { requestId: 'req-9', generation: 3, answer: finished },
+      ]);
+      route.close();
+    }
   });
 
   it("the daemon's pre-start hostActionRequired refusal runs the firing in process", async () => {
@@ -21767,7 +23410,7 @@ describe('daemon telemetry-sharing enable route (CAN-9905 / CAN-6997)', () => {
     const start = source.indexOf(
       'IPC_CHANNELS.telemetrySharingEnableForFeature',
     );
-    const end = source.indexOf('IPC_CHANNELS.telemetrySharingDismissOptInHint');
+    const end = source.indexOf('IPC_CHANNELS.preferencesSetPipelineDisabled');
     expect(start).toBeGreaterThan(-1);
     expect(end).toBeGreaterThan(start);
     const handlerBlock = source.slice(start, end);
@@ -29377,6 +31020,606 @@ describe('CAN-9909 H2 A: hook queue and chat claims on core-daemon', () => {
       operations.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+import type * as HookQueueRouteModule from '../daemon-hook-queue-route';
+
+describe('CAN-9913 H2a: interactive hook terminals on the queue route', () => {
+  type Answer = Record<string, unknown> & { status: string };
+  type Sent = { requestId: string; generation: number; answer: Answer };
+  type Launch = {
+    item: Record<string, unknown>;
+    signal: AbortSignal;
+    onLines: (lines: readonly string[]) => void;
+    exit: (answer: Answer) => void;
+  };
+  const terminalItem = (requestId: string): Record<string, unknown> => ({
+    step: 'hookAction',
+    requestId,
+    generation: 4,
+    kind: 'terminal',
+    runOperationId: 'op-1',
+    actionIndex: 0,
+    runId: 'run-1',
+    hookKey: 'project:pr:create',
+    scope: { workspaceId: 'p', worktreeId: 'a' },
+  });
+  const finished = (success = true): Answer => ({
+    status: 'finished',
+    result: {
+      success,
+      exitCode: success ? 0 : null,
+      timedOut: false,
+      durationMs: 3,
+      output: 'raw\r\n',
+    },
+    lines: [],
+  });
+  const flush = async (): Promise<void> => {
+    for (let i = 0; i < 30; i++)
+      await new Promise((resolve) => setImmediate(resolve));
+  };
+
+  /** A fake owner client per subscription; resume calls answer through `ack`. */
+  async function harness(
+    advertised: { hostRequests?: number; resume?: number },
+    over: { terminal?: boolean; hookAction?: boolean } = {},
+  ): Promise<{
+    route: ReturnType<typeof HookQueueRouteModule.createDaemonHookQueueRoute>;
+    opened: Record<string, unknown>[];
+    push: (item: unknown) => void;
+    end: () => void;
+    sent: Sent[][];
+    ack: { next: (sent: Sent) => Promise<{ status: string }> };
+    launches: Launch[];
+    hookAction: jest.Mock;
+    closed: number[];
+  }> {
+    const { createDaemonHookQueueRoute } =
+      await import('../daemon-hook-queue-route');
+    const opened: Record<string, unknown>[] = [];
+    const sent: Sent[][] = [];
+    const closed: number[] = [];
+    const launches: Launch[] = [];
+    let onFrame: (frame: unknown) => void = () => undefined;
+    const ack: { next: (sent: Sent) => Promise<{ status: string }> } = {
+      next: () => Promise.resolve({ status: 'ack' }),
+    };
+    const client = (): unknown => {
+      const index = sent.push([]) - 1;
+      return {
+        signal: new AbortController().signal,
+        manifest: {
+          schemaRevisions: new Map(
+            Object.entries(advertised).map(([name, revision]) => [
+              `core.initiatedWork.queue.${name}`,
+              revision,
+            ]),
+          ),
+        },
+        openStream: (
+          _name: string,
+          params: Record<string, unknown>,
+          handlers: { onFrame(frame: unknown): void },
+        ): Promise<{ close(): void }> => {
+          opened.push(params);
+          onFrame = (frame): void => handlers.onFrame(frame);
+          return Promise.resolve({ close: (): number => closed.push(index) });
+        },
+        query: (): Promise<unknown> =>
+          Promise.resolve({ lookup: { status: 'none' } }),
+        instruction: (_name: string, params: Sent): Promise<unknown> => {
+          sent[index].push(params);
+          return ack.next(params);
+        },
+      };
+    };
+    const hookAction = jest.fn(() => Promise.resolve(finished() as never));
+    const route = createDaemonHookQueueRoute({
+      client: () => Promise.resolve(client() as never),
+      base: () => Promise.resolve('/w'),
+      getOperation: () => Promise.resolve(null),
+      cancelQueuedPipeline: () => Promise.resolve(false),
+      onError: (): void => undefined,
+      ...((over.hookAction ?? true) && { hookAction }),
+      ...((over.terminal ?? true) && {
+        terminal: (
+          item: unknown,
+          signal: AbortSignal,
+          onLines: (lines: readonly string[]) => void,
+        ): Promise<never> =>
+          new Promise((resolve) => {
+            launches.push({
+              item: item as Record<string, unknown>,
+              signal,
+              onLines,
+              exit: (answer) => resolve(answer as never),
+            });
+          }),
+      }),
+    });
+    route.queue.registerHost('chat', {
+      reserve: jest.fn(),
+      release: jest.fn(),
+      resume: jest.fn(),
+      reconcile: jest.fn(),
+      cancel: jest.fn(),
+    });
+    for (let i = 0; i < 10 && opened.length === 0; i++) await flush();
+    return {
+      route,
+      opened,
+      push: (item) => onFrame({ kind: 'item', item }),
+      end: () => onFrame({ kind: 'end' }),
+      sent,
+      ack,
+      launches,
+      hookAction,
+      closed,
+    };
+  }
+
+  it.each([
+    ['absent', {}, true, undefined],
+    ['2', { hostRequests: 2, resume: 2 }, true, 2],
+    ['mismatched', { hostRequests: 3, resume: 2 }, true, 2],
+    ['3 with no terminal handler', { hostRequests: 3, resume: 3 }, false, 2],
+    [
+      '3 with no hook action handler',
+      { hostRequests: 3, resume: 3 },
+      true,
+      undefined,
+    ],
+    ['3', { hostRequests: 3, resume: 3 }, true, 3],
+  ] as const)(
+    'H2a: opens revision 3 only when both queue methods advertise it and a terminal handler is installed (%s)',
+    async (label, advertised, terminal, revision) => {
+      const h = await harness(advertised, {
+        terminal,
+        hookAction: !label.includes('hook action'),
+      });
+      expect(h.opened).toHaveLength(1);
+      expect(h.opened[0].revision).toBe(revision);
+      expect(Object.keys(h.opened[0]).sort()).toEqual(
+        revision ? ['ownerRun', 'revision'] : ['ownerRun'],
+      );
+      h.push(terminalItem('req-1'));
+      await flush();
+      expect(h.launches).toHaveLength(revision === 3 ? 1 : 0);
+      // A terminal never reaches the chat and workflow handler.
+      expect(h.hookAction).not.toHaveBeenCalled();
+      if (revision !== 3)
+        expect(h.sent[0]).toEqual([
+          {
+            requestId: 'req-1',
+            generation: 4,
+            answer: {
+              status: 'invalidated',
+              message: 'This app does not run hook terminals.',
+            },
+          },
+        ]);
+      h.route.close();
+    },
+  );
+
+  it('H3a: opens revision 4 where hostRequests advertises it; there an ask without its planned action launches nothing', async () => {
+    const h = await harness({ hostRequests: 4, resume: 3 });
+    expect(h.opened[0].revision).toBe(4);
+    const chat = { ...terminalItem('req-2'), kind: 'chat' };
+    h.push(terminalItem('req-1'));
+    h.push(chat);
+    await flush();
+    expect(h.launches).toHaveLength(0);
+    expect(h.hookAction).not.toHaveBeenCalled();
+    const unplanned = {
+      status: 'invalidated',
+      message: 'This hook action was not planned.',
+    };
+    expect(h.sent[0]).toEqual([
+      { requestId: 'req-1', generation: 4, answer: unplanned },
+      { requestId: 'req-2', generation: 4, answer: unplanned },
+    ]);
+    const tty = { type: 'command', command: 'vim', interactive: true };
+    h.push({ ...terminalItem('req-3'), action: tty });
+    h.push({ ...chat, requestId: 'req-4', action: { type: 'chat' } });
+    await flush();
+    expect(h.launches.map(({ item }) => item.action)).toEqual([tty]);
+    expect(h.hookAction).toHaveBeenCalledTimes(1);
+    h.route.close();
+  });
+
+  it('H2a: a replay joins one terminal; its lines go back in ordered, bounded batches before finished', async () => {
+    const { CORE_HOOK_QUEUE_TERMINAL_BATCH: batch } =
+      await import('@canopy/protocol/canopy-core');
+    const h = await harness({ hostRequests: 3, resume: 3 });
+    let release: () => void = () => undefined;
+    h.ack.next = (): Promise<{ status: string }> =>
+      new Promise((resolve) => {
+        release = (): void => resolve({ status: 'ack' });
+      });
+    h.push(terminalItem('req-1'));
+    h.push(terminalItem('req-1'));
+    await flush();
+    expect(h.launches).toHaveLength(1);
+    const [pty] = h.launches;
+    expect(pty.item).toEqual(terminalItem('req-1'));
+    const long = 'y'.repeat(batch.chars + 7);
+    const many = Array.from({ length: 1_200 }, (_, i) => `line ${i}`);
+    pty.onLines(['first', '', 'é😀']);
+    pty.onLines(many);
+    pty.onLines([long]);
+    await flush();
+    // One answer in flight at a time; later lines wait and coalesce.
+    expect(h.sent[0]).toHaveLength(1);
+    pty.exit(finished());
+    for (let i = 0; i < 20; i++) {
+      release();
+      await flush();
+    }
+    const answers = h.sent[0].map((entry) => entry.answer);
+    const output = answers.filter((a) => a.status === 'terminalOutput');
+    expect(answers.at(-1)).toEqual(finished());
+    expect(answers.filter((a) => a.status === 'finished')).toHaveLength(1);
+    expect(output.map((a) => a.sequence)).toEqual(
+      output.map((_a, index) => index),
+    );
+    for (const answer of output) {
+      const lines = answer.lines as string[];
+      expect(lines.length).toBeLessThanOrEqual(batch.lines);
+      expect(lines.join('').length).toBeLessThanOrEqual(batch.chars);
+    }
+    expect(output.flatMap((a) => a.lines as string[])).toEqual([
+      'first',
+      '',
+      'é😀',
+      ...many,
+      long.slice(0, batch.chars),
+      long.slice(batch.chars),
+    ]);
+    expect(h.launches).toHaveLength(1);
+    h.route.close();
+  });
+
+  it('H2a: blank output stays bounded, a stalled ack never holds the answer, and a throwing or finished launch takes no more lines', async () => {
+    const h = await harness({ hostRequests: 3, resume: 3 });
+    h.ack.next = (sent): Promise<{ status: string }> =>
+      sent.answer.status === 'terminalOutput'
+        ? new Promise(() => undefined)
+        : Promise.resolve({ status: 'ack' });
+    h.push(terminalItem('blank'));
+    await flush();
+    const [pty] = h.launches;
+    // One answer goes out and is never acknowledged.
+    pty.onLines(['first']);
+    await flush();
+    const blanks = Array.from({ length: 100_000 }, () => '');
+    for (let i = 0; i < 40 && !pty.signal.aborted; i++) pty.onLines(blanks);
+    expect(pty.signal.aborted).toBe(true);
+    // Stopped with its output unacknowledged, it still answers.
+    pty.exit(finished(false));
+    await flush();
+    expect(h.sent[0].at(-1)).toEqual({
+      requestId: 'blank',
+      generation: 4,
+      answer: {
+        ...finished(false),
+        lines: ['Terminal output was lost, so the terminal was stopped.'],
+      },
+    });
+    expect(
+      h.sent[0].filter((e) => e.answer.status === 'terminalOutput'),
+    ).toHaveLength(1);
+
+    // Lines after the launch settled are not sent after its answer.
+    h.ack.next = (): Promise<{ status: string }> =>
+      Promise.resolve({ status: 'ack' });
+    h.push(terminalItem('late'));
+    await flush();
+    const late = h.launches[1];
+    late.exit(finished());
+    await flush();
+    late.onLines(['after exit']);
+    await flush();
+    expect(h.sent[0].filter((e) => e.requestId === 'late')).toEqual([
+      { requestId: 'late', generation: 4, answer: finished() },
+    ]);
+    h.route.close();
+  });
+
+  it('H2a: a terminal handler that throws at once is answered invalidated', async () => {
+    const { createDaemonHookQueueRoute } =
+      await import('../daemon-hook-queue-route');
+    const sent: unknown[] = [];
+    let push: (item: unknown) => void = () => undefined;
+    const route = createDaemonHookQueueRoute({
+      client: () =>
+        Promise.resolve({
+          signal: new AbortController().signal,
+          manifest: {
+            schemaRevisions: new Map([
+              ['core.initiatedWork.queue.hostRequests', 3],
+              ['core.initiatedWork.queue.resume', 3],
+            ]),
+          },
+          openStream: (
+            _name: string,
+            _params: unknown,
+            handlers: { onFrame(frame: unknown): void },
+          ): Promise<{ close(): void }> => {
+            push = (item): void => handlers.onFrame({ kind: 'item', item });
+            return Promise.resolve({ close: (): void => undefined });
+          },
+          instruction: (_name: string, params: unknown): Promise<unknown> => {
+            sent.push(params);
+            return Promise.resolve({ status: 'ack' });
+          },
+        } as never),
+      base: () => Promise.resolve('/w'),
+      getOperation: () => Promise.resolve(null),
+      cancelQueuedPipeline: () => Promise.resolve(false),
+      onError: (): void => undefined,
+      hookAction: () => Promise.resolve(finished() as never),
+      terminal: (): never => {
+        throw new Error('no pty');
+      },
+    });
+    route.queue.registerHost('chat', {
+      reserve: jest.fn(),
+      release: jest.fn(),
+      resume: jest.fn(),
+      reconcile: jest.fn(),
+      cancel: jest.fn(),
+    });
+    await flush();
+    push(terminalItem('boom'));
+    await flush();
+    expect(sent).toEqual([
+      {
+        requestId: 'boom',
+        generation: 4,
+        answer: { status: 'invalidated', message: 'The hook terminal failed.' },
+      },
+    ]);
+    route.close();
+  });
+
+  it('H2a: cancel, failed delivery, queue pressure, drop and close stop only that terminal, with no late or cross-subscription answer', async () => {
+    const h = await harness({ hostRequests: 3, resume: 3 });
+    for (const id of ['a', 'b', 'c']) h.push(terminalItem(id));
+    await flush();
+    const [a, b, c] = h.launches;
+    // A cancel stops only its terminal, is never answered and launches nothing.
+    h.push({ ...terminalItem('a'), cancel: true });
+    h.push({ ...terminalItem('zzz'), cancel: true });
+    await flush();
+    expect([a, b, c].map((pty) => pty.signal.aborted)).toEqual([
+      true,
+      false,
+      false,
+    ]);
+    expect(h.launches).toHaveLength(3);
+    expect(h.sent[0]).toEqual([]);
+    a.exit(finished(false));
+    await flush();
+    expect(h.sent[0]).toEqual([
+      { requestId: 'a', generation: 4, answer: finished(false) },
+    ]);
+
+    // A failed send stops that terminal and says so in its answer.
+    h.ack.next = (sent): Promise<{ status: string }> =>
+      sent.requestId === 'b'
+        ? Promise.reject(new Error('socket closed'))
+        : Promise.resolve({ status: 'ack' });
+    b.onLines(['lost']);
+    await flush();
+    expect(b.signal.aborted).toBe(true);
+    expect(c.signal.aborted).toBe(false);
+    h.ack.next = (): Promise<{ status: string }> =>
+      Promise.resolve({ status: 'ack' });
+    b.onLines(['after']);
+    b.exit(finished(false));
+    await flush();
+    const bAnswers = h.sent[0].filter((entry) => entry.requestId === 'b');
+    expect(bAnswers.map((entry) => entry.answer.status)).toEqual([
+      'terminalOutput',
+      'finished',
+    ]);
+    expect(bAnswers[1].answer.lines).toEqual([
+      'Terminal output was lost, so the terminal was stopped.',
+    ]);
+
+    // Output nobody acknowledges stops the terminal past its backlog.
+    h.push(terminalItem('d'));
+    await flush();
+    const d = h.launches[3];
+    h.ack.next = (): Promise<{ status: string }> =>
+      new Promise(() => undefined);
+    const chunk = 'z'.repeat(100_000);
+    for (let i = 0; i < 25 && !d.signal.aborted; i++) d.onLines([chunk]);
+    expect(d.signal.aborted).toBe(true);
+    expect(c.signal.aborted).toBe(false);
+
+    // The subscription ends: its terminals stop, and nothing reaches the next.
+    h.ack.next = (): Promise<{ status: string }> =>
+      Promise.resolve({ status: 'ack' });
+    h.end();
+    await flush();
+    expect(c.signal.aborted).toBe(true);
+    await h.route.queue.lookup('chat', 'q', 'op', 0);
+    expect(h.opened).toHaveLength(2);
+    c.onLines(['late']);
+    c.exit(finished());
+    d.exit(finished(false));
+    await flush();
+    expect(h.sent[0].filter((e) => ['c', 'd'].includes(e.requestId))).toEqual(
+      [],
+    );
+    expect(h.sent[1]).toEqual([]);
+    // The same request on the new subscription is a new launch, not the old one.
+    h.push(terminalItem('c'));
+    await flush();
+    const again = h.launches[4];
+    expect(again.signal.aborted).toBe(false);
+
+    // A failed final answer ends that subscription so the daemon is not left waiting.
+    h.ack.next = (): Promise<{ status: string }> =>
+      Promise.reject(new Error('socket closed'));
+    again.exit(finished());
+    await flush();
+    expect(h.closed).toContain(1);
+
+    // Close stops what is left.
+    h.ack.next = (): Promise<{ status: string }> =>
+      Promise.resolve({ status: 'ack' });
+    await h.route.queue.lookup('chat', 'q', 'op', 0);
+    h.push(terminalItem('e'));
+    await flush();
+    const e = h.launches[5];
+    h.route.close();
+    expect(e.signal.aborted).toBe(true);
+  });
+
+  describe('CAN-9913 H2b: queue route terminal bounds and identity', () => {
+    it('H2b: a replay after the terminal finished launches nothing, and a cancel of another generation or subscription stops nothing', async () => {
+      const h = await harness({ hostRequests: 3, resume: 3 });
+      h.push(terminalItem('a'));
+      await flush();
+      const [a] = h.launches;
+      h.push({ ...terminalItem('a'), generation: 5, cancel: true });
+      await flush();
+      expect(a.signal.aborted).toBe(false);
+      a.exit(finished());
+      await flush();
+      h.push(terminalItem('a'));
+      await flush();
+      expect(h.launches).toHaveLength(1);
+      expect(h.sent[0]).toEqual([
+        { requestId: 'a', generation: 4, answer: finished() },
+      ]);
+
+      // A cancel arriving on a later subscription neither stops nor launches.
+      h.push(terminalItem('b'));
+      await flush();
+      h.end();
+      await flush();
+      await h.route.queue.lookup('chat', 'q', 'op', 0);
+      expect(h.opened).toHaveLength(2);
+      h.push({ ...terminalItem('b'), cancel: true });
+      await flush();
+      expect(h.launches).toHaveLength(2);
+      expect(h.sent[1]).toEqual([]);
+      h.route.close();
+    });
+
+    it('H2b: a stale ack stops the terminal, and its answer says the output was lost', async () => {
+      const h = await harness({ hostRequests: 3, resume: 3 });
+      h.ack.next = (sent): Promise<{ status: string }> =>
+        Promise.resolve({
+          status: sent.answer.status === 'terminalOutput' ? 'stale' : 'ack',
+        });
+      h.push(terminalItem('s'));
+      await flush();
+      const [pty] = h.launches;
+      pty.onLines(['x']);
+      await flush();
+      expect(pty.signal.aborted).toBe(true);
+      // It exits 0 anyway: lost lines still fail it.
+      pty.exit(finished(true));
+      await flush();
+      expect(h.sent[0].at(-1)?.answer).toEqual({
+        ...finished(true),
+        result: { ...(finished(true).result as object), success: false },
+        lines: ['Terminal output was lost, so the terminal was stopped.'],
+      });
+      h.route.close();
+    });
+
+    it('H2b: a line over one answer is counted per piece, so the backlog bound never loosens', async () => {
+      const h = await harness({ hostRequests: 3, resume: 3 });
+      h.push(terminalItem('long'));
+      await flush();
+      const [pty] = h.launches;
+      const piece = 524_288;
+      // Acknowledged: one line sent as two pieces leaves nothing counted.
+      pty.onLines(['y'.repeat(2 * piece)]);
+      await flush();
+      expect(
+        h.sent[0].filter((e) => e.answer.status === 'terminalOutput'),
+      ).toHaveLength(2);
+      // Unacknowledged: four pieces of one line pass the four-answer bound.
+      h.ack.next = (): Promise<{ status: string }> =>
+        new Promise(() => undefined);
+      pty.onLines(['z'.repeat(4 * piece)]);
+      expect(pty.signal.aborted).toBe(true);
+      h.route.close();
+    });
+
+    it('H2b: frames that arrive before a failed open leave no terminal running', async () => {
+      const { createDaemonHookQueueRoute } =
+        await import('../daemon-hook-queue-route');
+      const signals: AbortSignal[] = [];
+      let opens = 0;
+      const route = createDaemonHookQueueRoute({
+        client: () =>
+          Promise.resolve({
+            signal: new AbortController().signal,
+            manifest: {
+              schemaRevisions: new Map([
+                ['core.initiatedWork.queue.hostRequests', 3],
+                ['core.initiatedWork.queue.resume', 3],
+              ]),
+            },
+            openStream: (
+              _name: string,
+              _params: unknown,
+              handlers: { onFrame(frame: unknown): void },
+            ): Promise<{ close(): void }> => {
+              opens += 1;
+              if (opens > 1) return new Promise(() => undefined);
+              handlers.onFrame({ kind: 'item', item: terminalItem('early') });
+              return Promise.reject(new Error('open failed'));
+            },
+            instruction: (): Promise<unknown> =>
+              Promise.resolve({ status: 'ack' }),
+          } as never),
+        base: () => Promise.resolve('/w'),
+        getOperation: () => Promise.resolve(null),
+        cancelQueuedPipeline: () => Promise.resolve(false),
+        onError: (): void => undefined,
+        hookAction: () => Promise.resolve(finished() as never),
+        terminal: (_item, signal): Promise<never> => {
+          signals.push(signal);
+          return new Promise(() => undefined);
+        },
+      });
+      route.queue.registerHost('chat', {
+        reserve: jest.fn(),
+        release: jest.fn(),
+        resume: jest.fn(),
+        reconcile: jest.fn(),
+        cancel: jest.fn(),
+      });
+      await flush();
+      await flush();
+      expect(signals).toHaveLength(1);
+      expect(signals[0].aborted).toBe(true);
+      route.close();
+    });
+
+    it('H2b: a chat still launches on a revision-3 subscription', async () => {
+      const h = await harness({ hostRequests: 3, resume: 3 });
+      expect(h.opened[0]).toMatchObject({ revision: 3 });
+      h.push({ ...terminalItem('chat-1'), kind: 'chat' });
+      await flush();
+      expect(h.hookAction).toHaveBeenCalledTimes(1);
+      expect(h.launches).toHaveLength(0);
+      expect(h.sent[0]).toEqual([
+        { requestId: 'chat-1', generation: 4, answer: finished() },
+      ]);
+      h.route.close();
+    });
   });
 });
 

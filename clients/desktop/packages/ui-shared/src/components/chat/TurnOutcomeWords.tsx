@@ -7,9 +7,8 @@ import {
 
 /**
  * "· 1 blocked · 2 failed · 1 interrupted": how a run of steps went, the one
- * rendering behind a step group's line and a finished turn's header. Plain
- * inline words in the surrounding size and ink, so a narrow step row can
- * truncate them. Renders no counts for all zeros; callers check first.
+ * rendering behind a step group's line and a finished turn's header. In a
+ * narrow row, wrap between counts to keep each number with its label.
  */
 export function TurnOutcomeWords({
   outcomes,
@@ -31,6 +30,7 @@ export function TurnOutcomeWords({
         <Fragment key={entry.key}>
           {index > 0 && ' '}
           <span
+            className="inline-block"
             data-turn-outcome={entry.key}
             data-testid={
               entryTestIdPrefix === undefined

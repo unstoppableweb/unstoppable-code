@@ -475,6 +475,7 @@ function emitQueueEvent(
 
 async function startReservedInvocation(
   invocation: QueuedHookPipelineInvocation,
+  signal?: AbortSignal,
 ): Promise<{ success: true } | { success: false; error: string }> {
   const authorizations: ChildPipelineAuthorization[] | undefined =
     backgroundExecutionContextEnabled() ? [] : undefined;
@@ -484,6 +485,10 @@ async function startReservedInvocation(
     { projectId: invocation.projectId, worktreeId: invocation.worktreeId },
     authorizations,
   );
+  if (signal?.aborted) {
+    releaseExecutionReservation(invocation.options.executionId);
+    return { success: false, error: 'Hook run cancelled.' };
+  }
   if (!decision.allow) {
     releaseExecutionReservation(invocation.options.executionId);
     return {
@@ -793,6 +798,8 @@ export async function launchHookPipeline(args: {
   env: Record<string, string | undefined>;
   triggerSource: PipelineTriggerSource;
   getWindow: () => BrowserWindow | null;
+  /** The hook run's: a Stop before it starts launches nothing. */
+  signal?: AbortSignal;
 }): Promise<HookPipelineLaunchResult> {
   const queueId = `queued-pipeline-${args.identity.operationId}-${args.identity.actionIndex}`;
   validateId(queueId, 'queueId');
@@ -891,8 +898,9 @@ export async function launchHookPipeline(args: {
     scheduleDrain();
     return { status: 'queued', pipelineName: resolved.pipelineName, queueId };
   }
+  args.signal?.throwIfAborted();
   reserveExecution(executionId);
-  const started = await startReservedInvocation(invocation);
+  const started = await startReservedInvocation(invocation, args.signal);
   if (!started.success) throw new Error(started.error);
   return {
     status: 'started',

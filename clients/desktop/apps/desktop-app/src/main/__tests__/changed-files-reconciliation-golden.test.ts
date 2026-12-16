@@ -115,6 +115,12 @@ import {
 import * as electronDaemonAccess from '../canopy-runtime/electron-daemon-access';
 import * as electronDaemonHealth from '../canopy-runtime/electron-daemon-health';
 import { resetDaemonWorktreeActivitySessionForTests } from '../lib/daemon-worktree-activity-route';
+import { createCoreWorktreeActivityModule } from '@canopy/core-runtime/node/worktree/daemon-worktree-activity';
+import { registerRcReadsSuite } from '../../../../../packages/core-runtime/src/node/worktree/__tests__/rc-reads-suite';
+import {
+  readActivityOutputTail,
+  resolveActivityOutputPath,
+} from '@canopy/core-runtime/node/worktree/activity-full-output';
 import * as viewRedaction from '../agent-secrets/view-redaction';
 import { resolveRepository } from '../canopy-runtime/worker-git-adapter';
 import { FakeSender } from '../canopy-runtime/__tests__/daemon-files-route-harness';
@@ -2071,6 +2077,9 @@ describe("puts a workflow launch's run id on its live task (CAN-9441)", () => {
 // CAN-9010: a request path can name any file under the temp folders, so
 // another computer's window reads no background output by path; this
 // computer's own windows read it as before.
+// CAN-8398: the daemon's side of the background output and slash-command reads.
+registerRcReadsSuite();
+
 describe("refuses another computer's window background output by path (CAN-9010)", () => {
   let base: string;
   let output: string;
@@ -2100,14 +2109,76 @@ describe("refuses another computer's window background output by path (CAN-9010)
     taskId: 'task-9010',
   };
 
-  it('refuses a full read of a temp file, which this computer reads', async () => {
+  it('refuses a full read of a temp file, which this computer reads on core-daemon (CAN-8398)', async () => {
     const read = handler(IPC_CHANNELS.activityReadFullOutput);
+    const query = jest.fn();
     expect(await outcome(read(remoteEvent, { outputFile: output }))).toBe(
       'input.not_accepted',
     );
-    expect(await read({}, { outputFile: output })).toMatchObject({
-      lines: ['line one', 'line two'],
-    });
+    // The daemon's own module and reader answer; only the checked path
+    // crosses, never which window asked.
+    const daemonQueries = createCoreWorktreeActivityModule({
+      listActivityEntities: () => Promise.resolve([]),
+      readWorkflowRun: () => Promise.resolve(null),
+      readFullOutput: async ({ outputFile }) =>
+        readActivityOutputTail(
+          (await resolveActivityOutputPath(outputFile, null)).path,
+        ),
+    }).handlers.queries;
+    query.mockImplementation((operation: string, params: unknown) =>
+      daemonQueries[operation]?.(params, {
+        signal: new AbortController().signal,
+      } as never),
+    );
+    resetDaemonWorktreeActivitySessionForTests();
+    const spies = [
+      jest
+        .spyOn(electronDaemonAccess, 'getElectronDaemonFilesContext')
+        .mockResolvedValue({
+          authorityId: 'authority-8398',
+          canonicalDataRoot: fixture.dataDir,
+        }),
+      jest
+        .spyOn(electronDaemonAccess, 'getElectronDaemonConnections')
+        .mockReturnValue({
+          get: () =>
+            Promise.resolve({
+              client: {
+                signal: new AbortController().signal,
+                manifest: {
+                  has: (_section: string, name: string) =>
+                    name === 'core.worktree.activityFullOutput.read',
+                },
+                query,
+              },
+            }),
+        } as unknown as ReturnType<
+          typeof electronDaemonAccess.getElectronDaemonConnections
+        >),
+      jest
+        .spyOn(electronDaemonHealth, 'getElectronDaemonHealth')
+        .mockReturnValue({
+          isLatched: () => false,
+          setConsumerEnabled: jest.fn(),
+          noteFallback: jest.fn(),
+        } as unknown as ReturnType<
+          typeof electronDaemonHealth.getElectronDaemonHealth
+        >),
+    ];
+    try {
+      expect(await read({}, { outputFile: output })).toEqual({
+        lines: ['line one', 'line two'],
+        truncated: false,
+      });
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+      resetDaemonWorktreeActivitySessionForTests();
+    }
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(query).toHaveBeenCalledWith(
+      'core.worktree.activityFullOutput.read',
+      { outputFile: output },
+    );
   });
 
   it('refuses to poll a temp file, which this computer polls', async () => {

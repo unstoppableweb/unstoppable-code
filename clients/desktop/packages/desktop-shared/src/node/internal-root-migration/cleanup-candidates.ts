@@ -92,6 +92,7 @@ const w5Owned = new Set([
   'backups',
   'restore-evidence',
   'destructive-lifecycles',
+  'destructive-lifecycles-backup',
   'archive-recovery',
   'quarantined-lifecycles',
 ]);

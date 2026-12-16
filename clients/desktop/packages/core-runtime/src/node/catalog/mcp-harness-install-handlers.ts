@@ -138,7 +138,9 @@ export function createCoreMcpHarnessInstallHandlers(
     host.listProviderConnectors ?? listAdvertisedCodexProviderConnectors;
   return {
     queries: {
-      'core.catalog.mcpServer.harnessInstall.list': async () => {
+      'core.catalog.mcpServer.harnessInstall.list': async ({ afterLease }) => {
+        if (afterLease !== undefined)
+          await requireStaging(host).leases.whenSettled(afterLease);
         const raw = await records.store.read();
         const sanitized: typeof raw = {};
         for (const [id, record] of Object.entries(raw)) {
@@ -210,28 +212,32 @@ export function createCoreMcpHarnessInstallHandlers(
           // then the record lock), so the record never carries states staged
           // from a definition a save already replaced. Admission re-checks
           // the lease's deadline, which may pass while the fence is awaited.
-          return staging.port.withConfigurationFence(async () => {
-            const { commit, assertStaged } = await claimed.admit();
-            // The digest is checked again under the record writer's lock.
-            const fence = { precondition: assertStaged };
-            if (commit.kind === 'retry')
+          try {
+            return await staging.port.withConfigurationFence(async () => {
+              const { commit, assertStaged } = await claimed.admit();
+              // The digest is checked again under the record writer's lock.
+              const fence = { precondition: assertStaged };
+              if (commit.kind === 'retry')
+                return {
+                  record: sanitizeMcpHarnessInstallRecord(
+                    await commitMcpHarnessRetry(records, commit.params, fence),
+                  ),
+                };
+              const record = await commitMcpHarnessInstall(
+                records,
+                commit.params,
+                fence,
+              );
               return {
-                record: sanitizeMcpHarnessInstallRecord(
-                  await commitMcpHarnessRetry(records, commit.params, fence),
-                ),
+                record:
+                  record === null
+                    ? null
+                    : sanitizeMcpHarnessInstallRecord(record),
               };
-            const record = await commitMcpHarnessInstall(
-              records,
-              commit.params,
-              fence,
-            );
-            return {
-              record:
-                record === null
-                  ? null
-                  : sanitizeMcpHarnessInstallRecord(record),
-            };
-          });
+            });
+          } finally {
+            claimed.settled();
+          }
         }),
       'core.catalog.mcpServer.harnessInstall.forget': ({ serverId }) =>
         refusing(async () => ({

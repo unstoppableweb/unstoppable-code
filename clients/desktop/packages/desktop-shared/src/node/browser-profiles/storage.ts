@@ -1,11 +1,45 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, open, readFile, rm, stat } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import {
+  lstat,
+  mkdir,
+  open,
+  readFile,
+  realpath,
+  rm,
+  stat,
+} from 'node:fs/promises';
+import { basename, dirname, join, resolve } from 'node:path';
 import { BrowserProfileError } from '../../browser-profile-error';
 import { renameWithRetry } from '@canopy/execution-engine/node/lib/rename-with-retry';
 
 const queues = new Map<string, Promise<unknown>>();
 const MAX_METADATA_BYTES = 16 * 1024 * 1024;
+
+/**
+ * A path with its existing part resolved on disk, links included. A link
+ * whose target is missing is refused: it would place a later directory
+ * wherever the link points.
+ */
+export async function resolveOnDisk(path: string): Promise<string> {
+  try {
+    return await realpath(path);
+  } catch (error) {
+    const parent = dirname(path);
+    if (errorCode(error) !== 'ENOENT' || parent === path) throw error;
+    const entry = await lstat(path).catch((missing: unknown) => {
+      if (errorCode(missing) === 'ENOENT') return undefined;
+      throw missing;
+    });
+    if (entry?.isSymbolicLink())
+      throw new BrowserProfileError(
+        'recovery_required',
+        'Browser storage is a link to a missing directory.',
+      );
+    // Created since realpath looked: resolve it as it is now.
+    if (entry) return realpath(path);
+    return join(await resolveOnDisk(parent), basename(path));
+  }
+}
 
 export function errorCode(error: unknown): string | undefined {
   return typeof error === 'object' &&

@@ -18,9 +18,10 @@ import {
   isSlackConversationsChat,
   slackThreadUpdatesWakeAllowed,
 } from '../remote-control/host/hosted-orchestrator-desktop';
-import type {
-  ChatTurnStateCommit,
-  ChatTurnStateScope,
+import {
+  chatTurnEnded,
+  type ChatTurnStateCommit,
+  type ChatTurnStateScope,
 } from '../services/chat-turn-state-handoff';
 
 /**
@@ -151,15 +152,6 @@ function entryIdentity(entry: CanopyCloudAccountEntry | null): string | null {
     : `key:${digest(entry.apiKey)}`;
 }
 
-/** A turn in the chat ended, with any outcome. */
-function turnEnded(commit: ChatTurnStateCommit): boolean {
-  return (
-    commit.state.phase === 'idle' &&
-    commit.state.lastEnded !== undefined &&
-    (commit.effects ?? []).some((effect) => effect.type === 'chat.idle')
-  );
-}
-
 /**
  * Sends a debounced wake after each turn end in an Orchestrator Slack tab.
  * The acknowledgment turn's wake is what first tells the desktop the web
@@ -202,7 +194,7 @@ export class SlackThreadUpdatesNotifier {
     // Chat commits outside the Orchestrator and the Bots do no extra work: a
     // custom Bot's Slack conversation is a Slack tab too (CAN-9804).
     if (!isBotProjectId(commit.scope.projectId)) return;
-    if (!turnEnded(commit) || !this.host.wakeAllowed()) return;
+    if (!chatTurnEnded(commit) || !this.host.wakeAllowed()) return;
     const scope: ChatTurnStateScope = { ...commit.scope };
     const key = JSON.stringify([
       scope.projectId,

@@ -38,8 +38,7 @@ import { ShimmerCopies } from './ShimmerCopies';
  *   in light and dark;
  * - icons are 16px at the default stroke, on the text's line;
  * - a chevron after the words appears on hover and turns down while open;
- * - nothing is clipped: one line, truncated with an ellipsis only when the
- *   row is wider than its column.
+ * - truncate the label first. Long statuses can wrap in narrow columns.
  *
  * No color at all: a failure is said in words, by the label itself
  * ("Couldn't run …") or by "Failed" after it. Any other state ("Blocked by
@@ -57,6 +56,8 @@ export interface StepRowProps {
   readonly prioritizeDetail?: boolean;
   /** Shimmer the words while the step is still running. */
   running?: boolean;
+  /** Crossfade from the last live label without replacing the toggle. */
+  reveal?: { readonly key: string; readonly from?: ReactNode };
   /** Name a failure after the words, for labels that don't say it. */
   failed?: boolean;
   /**
@@ -193,6 +194,7 @@ export const StepRow = forwardRef<HTMLButtonElement, StepRowProps>(
       detail,
       prioritizeDetail = false,
       running = false,
+      reveal,
       failed = false,
       status,
       expandable = false,
@@ -211,7 +213,7 @@ export const StepRow = forwardRef<HTMLButtonElement, StepRowProps>(
     },
     ref,
   ): JSX.Element {
-    const shimmerStyle = useShimmerPhase(running);
+    const shimmerStyle = useShimmerPhase(running && !reveal);
     const motionRef = useContinuousMotion<HTMLSpanElement>(running);
     // The row of a tool call card, its words and
     // code badges on one line where only a badge's text shrinks.
@@ -259,7 +261,11 @@ export const StepRow = forwardRef<HTMLButtonElement, StepRowProps>(
         data-step-row-words=""
       >
         {wordsContent}
-        {running && <ShimmerCopies>{wordsContent}</ShimmerCopies>}
+        {running && (
+          <ShimmerCopies key={reveal?.key} departing={reveal?.from}>
+            {wordsContent}
+          </ShimmerCopies>
+        )}
       </span>
     );
     const content = (
@@ -276,7 +282,9 @@ export const StepRow = forwardRef<HTMLButtonElement, StepRowProps>(
         )}
         {words}
         {status != null ? (
-          <span className={`flex-shrink-0 ${STEP_ROW_DETAIL_INK_CLASS}`}>
+          <span
+            className={`max-w-2/3 shrink-0 whitespace-normal text-pretty ${STEP_ROW_DETAIL_INK_CLASS}`}
+          >
             {status}
           </span>
         ) : (

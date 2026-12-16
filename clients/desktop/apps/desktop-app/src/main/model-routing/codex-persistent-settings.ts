@@ -44,7 +44,7 @@ export function assertPersistentSelection(selection: Selection): void {
  * runs against the actual transaction and again at durable publication. */
 export async function preparePersistentSettings(
   scope: { projectId: string; worktreeId: string },
-  chatId: string,
+  chatId: string | undefined,
   selection: Selection,
 ): Promise<(current?: Selection) => void> {
   assertPersistentSelection(selection);

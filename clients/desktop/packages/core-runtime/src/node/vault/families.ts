@@ -1,0 +1,287 @@
+import type { CoreIntegrationCredentialSetParams } from '@canopy/protocol/canopy-core';
+import { VAULT_SECRET_MAX_BYTES } from './repository/record-format';
+
+/** Every family name the closed table knows; a new family adds one here and one row. */
+export type DaemonVaultFamily =
+  | 'github-pat'
+  | 'github-pat.owned'
+  | 'linear-token'
+  | 'copilot-account'
+  | 'cloud-account'
+  | 'remote-control-device-key';
+
+export type VaultCredentialKind =
+  CoreIntegrationCredentialSetParams['credentialKind'];
+
+/**
+ * Who holds the authoritative copy. `mirror`: the legacy file, with a fenced
+ * daemon copy; `owned`: the vault, whose custody journal commits with every
+ * write (CF-0b); `migration` and `copy-slot`: ADR 7 machinery;
+ * `independent`: a daemon-only record.
+ */
+export type VaultFamilyCustody =
+  | 'mirror'
+  | 'owned'
+  | 'migration'
+  | 'copy-slot'
+  | 'independent';
+
+/**
+ * One vault credential family (CAN-10238 CF-0). Adding a family is one row;
+ * the generic authority, the credential module and the daemon composition
+ * read every behavior from it. A row is data, never a grant.
+ */
+export interface DaemonVaultFamilyRow {
+  readonly family: DaemonVaultFamily;
+  /** `reserved` families mint no writer and answer `capability_unavailable`. */
+  readonly state: 'active' | 'reserved';
+  /** The ticket that owns the family's move. */
+  readonly owner: string;
+  /** How clients write it: G's `credential.set` kind, a family operation, or not at all. */
+  readonly wire:
+    | { readonly op: 'credential.set'; readonly kind: VaultCredentialKind }
+    | { readonly op: 'family' }
+    | { readonly op: 'none' };
+  readonly custody: VaultFamilyCustody;
+  /**
+   * What `ifAbsent` means. `converge`: unchanged only for a copy fenced to
+   * the same identity, pin and generation (CAN-10232; a journaled copy must
+   * also be available), served only without `owned` custody; `create-only`:
+   * an available copy the record pins is left unchanged, only a seed's own
+   * failed create (or failed replace of it) is replaced, committed
+   * bytes are never overwritten, and a cleared family (a record or the clear
+   * marker, no entry) stays cleared until a set; served only with `owned`
+   * custody ({@link servedVaultFamilySeed}); `newest-wins`: per record, the newest
+   * `updatedAt` wins and tombstones count (declared for the future
+   * `mcp-oauth-tokens` row, CAN-10239; not implemented); `none`: no seed.
+   * A seed this core doesn't serve is refused, never treated as another mode.
+   */
+  readonly seed: 'converge' | 'create-only' | 'newest-wins' | 'none';
+  /**
+   * `never` refuses every clear. A journaled row's clear is fenced (q-6): it
+   * deletes only while the custody record is the one it read, and marks a
+   * family with no rows as cleared. It never consults the legacy file.
+   */
+  readonly clear: 'allowed' | 'never';
+  /** One sealed entry per family: a single secret, or a versioned document. */
+  readonly codec: 'secret' | 'document';
+  /** Fixed, non-identifying entry label; null where the family's own writer labels it. */
+  readonly label: string | null;
+  /** The legacy ciphertext the generation hashes; null without one. */
+  readonly legacy: { readonly fileName: string } | null;
+  /** In-daemon `resolve()` purposes; empty resolves nothing. */
+  readonly readPurposes: readonly string[];
+  /** Whether committed writes advance a cache epoch (the PR reads, CAN-4109). */
+  readonly epoch: boolean;
+  /** `composition`: only trusted composition selects its writer (CAN-6997). */
+  readonly selection: 'composition' | null;
+  /**
+   * `debt`: execution consumers in Electron main may read it once custody is
+   * `owned` (q-10 (a), named debt removed with Lane 3); `none`: never.
+   */
+  readonly executionRead: 'none' | 'debt';
+  /** Largest material the authority writes. */
+  readonly maxBytes: number;
+  /**
+   * The `slot_migration_v1:<family>` custody journal (r6 §6 C′, q-15 "a"),
+   * always the family's own name; null keeps the row on its sidecar fence.
+   * An `owned` row must have one. Each custody has its own family name (the
+   * PAT's is `github-pat.owned`), so a record of another custody in the slot
+   * is never this row's fence.
+   */
+  readonly journalSlot: string | null;
+}
+
+/** The PAT's resolve purposes, unchanged from CAN-4415. */
+export const GITHUB_PAT_READ_PURPOSES = Object.freeze([
+  'git-push',
+  'git-fetch',
+  'github-api',
+  'github-api-write',
+] as const);
+
+/**
+ * The in-daemon execution read (r6 §7.1 part 1): a row that lists it may
+ * serve `createVaultFamilyExecutionSecretReader`. Nothing crosses the wire.
+ */
+export const VAULT_FAMILY_EXECUTION_PURPOSE = 'execution-secret';
+
+export const GITHUB_PAT_FAMILY_ROW: DaemonVaultFamilyRow = Object.freeze({
+  family: 'github-pat',
+  state: 'active',
+  owner: 'CAN-4415',
+  wire: Object.freeze({ op: 'credential.set', kind: 'github.pat' }),
+  custody: 'mirror',
+  seed: 'converge',
+  clear: 'allowed',
+  codec: 'secret',
+  label: 'GitHub',
+  legacy: Object.freeze({ fileName: 'github-pat.enc' }),
+  readPurposes: Object.freeze([
+    ...GITHUB_PAT_READ_PURPOSES,
+    VAULT_FAMILY_EXECUTION_PURPOSE,
+  ]),
+  epoch: true,
+  selection: null,
+  executionRead: 'debt',
+  maxBytes: VAULT_SECRET_MAX_BYTES,
+  // Keeps its qualified fence sidecar until CAN-4736.
+  journalSlot: null,
+} as const);
+
+/**
+ * The PAT under owned custody (CF-0b). Its own family name, so builds before
+ * it, which filter by exact family, can neither read nor delete it. Reserved
+ * until CAN-4736 switches the PAT's custody, which then retires the mirror
+ * row's sidecar.
+ */
+export const GITHUB_PAT_OWNED_FAMILY_ROW: DaemonVaultFamilyRow = Object.freeze({
+  family: 'github-pat.owned',
+  state: 'reserved',
+  owner: 'CAN-4736',
+  wire: Object.freeze({ op: 'credential.set', kind: 'github.pat' }),
+  custody: 'owned',
+  seed: 'create-only',
+  clear: 'allowed',
+  codec: 'secret',
+  label: 'GitHub',
+  legacy: Object.freeze({ fileName: 'github-pat.enc' }),
+  readPurposes: GITHUB_PAT_FAMILY_ROW.readPurposes,
+  epoch: true,
+  selection: null,
+  executionRead: 'debt',
+  maxBytes: VAULT_SECRET_MAX_BYTES,
+  journalSlot: 'github-pat.owned',
+} as const);
+
+/**
+ * Closed custody table; reserving a family does not move its legacy writer.
+ * `cloud-account` stays reserved unless trusted CAN-6997 composition selects
+ * the daemon's independent login record. No client writer is transferred.
+ */
+export const DAEMON_VAULT_FAMILY_ROWS: readonly DaemonVaultFamilyRow[] =
+  Object.freeze([
+    GITHUB_PAT_FAMILY_ROW,
+    GITHUB_PAT_OWNED_FAMILY_ROW,
+    Object.freeze({
+      family: 'linear-token',
+      state: 'reserved',
+      owner: 'CAN-4178',
+      wire: Object.freeze({ op: 'credential.set', kind: 'linear.apiToken' }),
+      custody: 'mirror',
+      seed: 'converge',
+      clear: 'allowed',
+      codec: 'secret',
+      label: 'Linear',
+      legacy: Object.freeze({ fileName: 'linear-token.enc' }),
+      readPurposes: Object.freeze([]),
+      epoch: false,
+      selection: null,
+      executionRead: 'debt',
+      maxBytes: VAULT_SECRET_MAX_BYTES,
+      journalSlot: null,
+    } as const),
+    Object.freeze({
+      family: 'copilot-account',
+      state: 'reserved',
+      owner: 'CAN-4513',
+      wire: Object.freeze({ op: 'none' }),
+      custody: 'migration',
+      seed: 'none',
+      clear: 'never',
+      codec: 'secret',
+      label: null,
+      legacy: null,
+      readPurposes: Object.freeze([]),
+      epoch: false,
+      selection: null,
+      executionRead: 'none',
+      maxBytes: VAULT_SECRET_MAX_BYTES,
+      journalSlot: null,
+    } as const),
+    Object.freeze({
+      family: 'cloud-account',
+      state: 'reserved',
+      owner: 'CAN-6997',
+      wire: Object.freeze({ op: 'family' }),
+      custody: 'independent',
+      seed: 'none',
+      clear: 'never',
+      codec: 'document',
+      label: null,
+      legacy: null,
+      readPurposes: Object.freeze([]),
+      epoch: false,
+      selection: 'composition',
+      executionRead: 'none',
+      maxBytes: VAULT_SECRET_MAX_BYTES,
+      journalSlot: null,
+    } as const),
+    Object.freeze({
+      family: 'remote-control-device-key',
+      state: 'reserved',
+      owner: 'CAN-8407',
+      wire: Object.freeze({ op: 'none' }),
+      custody: 'copy-slot',
+      seed: 'none',
+      clear: 'never',
+      codec: 'secret',
+      label: null,
+      legacy: null,
+      readPurposes: Object.freeze([]),
+      epoch: false,
+      selection: null,
+      executionRead: 'none',
+      maxBytes: VAULT_SECRET_MAX_BYTES,
+      journalSlot: null,
+    } as const),
+  ]);
+
+/**
+ * The `ifAbsent` meaning a row's seed is served with, or null when it is
+ * refused. `create-only` takes effect with `owned` custody (CF-0b): under
+ * `mirror` the read fence deletes any copy the legacy generation outran, so a
+ * create-only seed would claim a copy the next read deletes. `converge` is
+ * never served with `owned` custody: it would overwrite the vault's only copy.
+ */
+export function servedVaultFamilySeed(
+  row: DaemonVaultFamilyRow,
+): 'converge' | 'create-only' | null {
+  if (row.seed === 'converge' && row.custody !== 'owned') return 'converge';
+  if (row.seed === 'create-only' && row.custody === 'owned')
+    return 'create-only';
+  return null;
+}
+
+export function daemonVaultFamilyRow(
+  family: string,
+  rows: readonly DaemonVaultFamilyRow[] = DAEMON_VAULT_FAMILY_ROWS,
+): DaemonVaultFamilyRow | null {
+  return rows.find((row) => row.family === family) ?? null;
+}
+
+/** A kind's active row first: a reserved custody successor shares its kind. */
+export function daemonVaultFamilyRowForKind(
+  kind: VaultCredentialKind,
+  rows: readonly DaemonVaultFamilyRow[] = DAEMON_VAULT_FAMILY_ROWS,
+): DaemonVaultFamilyRow | null {
+  const claims = rows.filter(
+    (row) => row.wire.op === 'credential.set' && row.wire.kind === kind,
+  );
+  return claims.find((row) => row.state === 'active') ?? claims[0] ?? null;
+}
+
+/** The row's custody journal slot, or null; an `owned` row without one is refused. */
+export function vaultFamilyJournalSlot(
+  row: DaemonVaultFamilyRow,
+): string | null {
+  if (
+    row.journalSlot !== null &&
+    (row.journalSlot !== row.family ||
+      (row.custody !== 'mirror' && row.custody !== 'owned'))
+  )
+    throw new TypeError('A custody journal slot must be its family.');
+  if (row.custody === 'owned' && row.journalSlot === null)
+    throw new TypeError('An owned family needs its custody journal.');
+  return row.journalSlot;
+}

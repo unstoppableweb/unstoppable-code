@@ -5,7 +5,7 @@ import {
   type LifecycleJournalLocationProjector,
   portableLifecycleJournalLocationLabel,
   quarantineLifecycleJournalEntry,
-} from '../lib/w5-lifecycle-journal-quarantine';
+} from '../lib/w5-lifecycle-journal-review';
 import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window';
 import { registerIpcHandler } from './register';
 

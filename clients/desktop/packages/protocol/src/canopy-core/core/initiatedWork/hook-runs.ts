@@ -17,6 +17,7 @@ import {
   inherentOperationErrorSchema,
   keyedOperationErrorSchema,
 } from '../shared';
+import { InitiatedWorkHookOriginContextSchema } from './runs';
 import { CoreHookActionSchema } from './sources';
 
 /*
@@ -118,13 +119,25 @@ export type CoreHookRunSnapshot = z.output<typeof CoreHookRunSnapshotSchema>;
  * operation; the daemon only executes it. Sent only to a runtime that
  * advertises {@link CORE_HOOK_RUN_FIRING_REVISION} for `hookRun.start`.
  */
-export const CoreHookRunFiringSchema = z.strictObject({
-  invocation: z.literal('automatic'),
-  /** The caller's accepted run operation; the run log names it. */
-  operationId: ID,
-  /** Whether the run carries the target's PR snapshot (and needs one). */
-  pullRequest: z.boolean(),
-});
+export const CoreHookRunFiringSchema = z.discriminatedUnion('invocation', [
+  z.strictObject({
+    invocation: z.literal('automatic'),
+    /** The caller's accepted run operation; the run log names it. */
+    operationId: ID,
+    /** Whether the run carries the target's PR snapshot (and needs one). */
+    pullRequest: z.boolean(),
+  }),
+  /**
+   * A manual run (CAN-9913 H1b, revision 3): when the hook has a chat or
+   * workflow action, the daemon records its `core.initiatedWork.run`
+   * operation under the project's saved owner and asks the caller to launch
+   * those actions under it. Sent only where revision 3 is advertised.
+   */
+  z.strictObject({
+    invocation: z.literal('manual'),
+    projectOwner: InitiatedWorkHookOriginContextSchema.shape.projectOwner,
+  }),
+]);
 export type CoreHookRunFiring = z.output<typeof CoreHookRunFiringSchema>;
 
 export const CoreHookRunStartParamsSchema = z.strictObject({
@@ -142,6 +155,8 @@ export const CoreHookRunStartParamsSchema = z.strictObject({
     .optional(),
   /** Omitted for a manual run. */
   firing: CoreHookRunFiringSchema.optional(),
+  /** Revision 4 (CAN-9913 H3a): return the command gate that ended the run. */
+  gateOutcome: z.literal(true).optional(),
   _meta: CanopyRequestMetadataSchema.extend({ idempotencyKey: ID }),
 });
 export type CoreHookRunStartParams = z.output<
@@ -151,6 +166,14 @@ export type CoreHookRunStartParams = z.output<
 export const CoreHookRunStartResultSchema = z.strictObject({
   runId: RUN_ID.nullable(),
   result: CoreHookRunResultSchema,
+  /** Only with `gateOutcome`: the chat if-command gate that ended the run. */
+  gate: z
+    .strictObject({
+      actionIndex: z.int().min(0).max(10_000),
+      decision: z.enum(['skipped', 'failed', 'cancelled']),
+      message: z.string().min(1).max(4_096).optional(),
+    })
+    .optional(),
 });
 export type CoreHookRunStartResult = z.output<
   typeof CoreHookRunStartResultSchema
@@ -382,13 +405,19 @@ export type CoreHookInspectChatPluginDependenciesResult = z.output<
 /** The `hookRun.start` schema revision that accepts `firing` (CAN-9909 H1). */
 export const CORE_HOOK_RUN_FIRING_REVISION = 2;
 
+/** The `hookRun.start` schema revision that accepts a manual `firing` (CAN-9913 H1b). */
+export const CORE_HOOK_RUN_MANUAL_FIRING_REVISION = 3;
+
+/** The `hookRun.start` schema revision that accepts `gateOutcome` (CAN-9913 H3a). */
+export const CORE_HOOK_RUN_GATE_OUTCOME_REVISION = 4;
+
 /**
  * Advertised by the daemon hook runs module. An earlier daemon rejects
  * `firing` as an unknown param, so callers check this before sending it.
  */
 export const CORE_HOOK_RUN_SCHEMA_REVISIONS: Readonly<Record<string, number>> =
   {
-    'core.initiatedWork.hookRun.start': CORE_HOOK_RUN_FIRING_REVISION,
+    'core.initiatedWork.hookRun.start': CORE_HOOK_RUN_GATE_OUTCOME_REVISION,
   };
 
 const BASE = {
@@ -425,6 +454,9 @@ export const CORE_HOOK_RUN_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.initiatedWork.hookRun.start': defineCanopyInstruction({
       ...BASE,
+      // 2: manual `firing` variant (CAN-9913 H1b).
+      // 3: `gateOutcome` param and `gate` result (CAN-9913 H3a).
+      version: 3,
       idempotency: 'keyed',
       requiredGrants: [CORE_HOOK_RUN_GRANTS.execute],
       params: CoreHookRunStartParamsSchema,

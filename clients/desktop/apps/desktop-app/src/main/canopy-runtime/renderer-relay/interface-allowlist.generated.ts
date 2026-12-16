@@ -93,11 +93,15 @@ const RELAY_RUN_0: readonly string[] = [
   'core.catalog.recommendedConnectors.list',
   'core.catalog.recommendedConnectors.organization.list',
   'core.catalog.selection.get',
+  'core.catalog.skill.dependencyReadiness.get',
   'core.catalog.skill.discover',
   'core.catalog.skill.file.read',
   'core.catalog.skill.files.list',
   'core.catalog.skill.list',
+  'core.catalog.skill.publisher.list',
   'core.catalog.skill.read',
+  'core.catalog.skill.shared.get',
+  'core.catalog.skill.shared.list',
   'core.catalog.snapshot.get',
   'core.catalog.source.list',
   'core.chat.agentTask.list',
@@ -262,6 +266,8 @@ const RELAY_RUN_3: readonly string[] = [
   'core.script.definition.list',
   'core.search.catalog',
   'core.search.query',
+];
+const RELAY_RUN_4: readonly string[] = [
   'core.summary.get',
   'core.target.get',
   'core.target.list',
@@ -294,7 +300,7 @@ const RELAY_RUN_3: readonly string[] = [
   'core.workspace.localRepository.selection.resolve',
   'core.workspace.readiness.get',
 ];
-const RELAY_RUN_4: readonly string[] = [
+const RELAY_RUN_5: readonly string[] = [
   'core.workspace.sandboxRoutes.get',
   'core.workspace.settings.get',
   'core.workspace.sharedMultiRepo.getCreation',
@@ -303,9 +309,10 @@ const RELAY_RUN_4: readonly string[] = [
   'core.workspace.startPage.resolve',
   'core.workspace.templateShare.get',
 ];
-const RELAY_RUN_5: readonly string[] = [
+const RELAY_RUN_6: readonly string[] = [
   'core.worktree.activityEntities.list',
   'core.worktree.activityFileDiff.get',
+  'core.worktree.activityFullOutput.read',
   'core.worktree.activityTurnFileDiff.get',
   'core.worktree.activityWorkflowAgentTranscript.read',
   'core.worktree.activityWorkflowRun.read',
@@ -316,10 +323,11 @@ const RELAY_RUN_5: readonly string[] = [
   'core.worktree.recovery.list',
   'core.worktree.repoEntries.list',
   'core.worktree.residue.get',
+  'core.worktree.slashCommands.list',
   'core.worktree.summary.batchGet',
   'core.worktree.summary.get',
 ];
-const RELAY_RUN_6: readonly string[] = [
+const RELAY_RUN_7: readonly string[] = [
   'worker.agent.provider.list',
   'worker.agent.provider.platform.get',
   'worker.agent.session.list',
@@ -362,7 +370,7 @@ const RELAY_RUN_6: readonly string[] = [
   'worker.terminal.list',
   'worker.terminal.profile.list',
 ];
-const RELAY_RUN_7: readonly string[] = [
+const RELAY_RUN_8: readonly string[] = [
   'core.approval.pending.events',
   'core.approval.request.events',
   'core.catalog.plugin.operationProgress.events',
@@ -381,7 +389,7 @@ const RELAY_RUN_7: readonly string[] = [
   'core.ledger.changes',
   'core.ledger.hostRequests',
 ];
-const RELAY_RUN_8: readonly string[] = [
+const RELAY_RUN_9: readonly string[] = [
   'core.managedDelegation.activity.events',
   'core.managedDelegation.lifetime.events',
   'core.memory.scope.events',
@@ -393,7 +401,7 @@ const RELAY_RUN_8: readonly string[] = [
   'core.ollama.events',
   'core.operation.events',
 ];
-const RELAY_RUN_9: readonly string[] = [
+const RELAY_RUN_10: readonly string[] = [
   'core.plan.events',
   'core.providerAuth.events',
   'core.pullRequest.split.events',
@@ -404,7 +412,7 @@ const RELAY_RUN_9: readonly string[] = [
   'core.workspace.context.events',
   'core.workspace.referenceRepo.status.events',
 ];
-const RELAY_RUN_10: readonly string[] = [
+const RELAY_RUN_11: readonly string[] = [
   'worker.codeGraph.buildQueue.events',
   'worker.codeGraph.events',
   'worker.filesystem.watch',
@@ -431,20 +439,22 @@ export const INTERFACE_RELAY_ALLOWLIST: InterfaceRelayAllowlist = {
       ...RELAY_RUN_2,
       'core.orgProject.catalog.list',
       ...RELAY_RUN_3,
+      'core.share.resolve',
+      ...RELAY_RUN_4,
       'core.workspace.repoRules.check',
       'core.workspace.repoRules.compose',
       'core.workspace.repoRules.presence',
       'core.workspace.repoRules.preview',
       'core.workspace.repoRules.scan',
       'core.workspace.repoRules.status',
-      ...RELAY_RUN_4,
+      ...RELAY_RUN_5,
       'core.workspaceRecords.capture',
       'core.workspaceRecords.receipt.lookup',
       'core.workspaceRecords.recovery.get',
       'core.workspaceRecords.reservation.list',
-      ...RELAY_RUN_5,
-      'worker.agent.provider.antigravityRuntime.status',
       ...RELAY_RUN_6,
+      'worker.agent.provider.antigravityRuntime.status',
+      ...RELAY_RUN_7,
     ],
     instruction: [
       'core.agentDefinitions.delete',
@@ -491,6 +501,7 @@ export const INTERFACE_RELAY_ALLOWLIST: InterfaceRelayAllowlist = {
       'core.automation.run.delete',
       'core.automation.run.migrate',
       'core.automation.run.prune',
+      'core.automation.run.settle',
       'core.automation.shared.create',
       'core.automation.shared.delete',
       'core.automation.shared.publishToPublic',
@@ -554,6 +565,8 @@ export const INTERFACE_RELAY_ALLOWLIST: InterfaceRelayAllowlist = {
       'core.catalog.skill.custom.save',
       'core.catalog.skill.install',
       'core.catalog.skill.remove',
+      'core.catalog.skill.shared.publishToPublic',
+      'core.catalog.skill.shared.revokePublic',
       'core.catalog.skill.update',
       'core.catalog.skill.updates.check',
       'core.catalog.source.delete',
@@ -564,6 +577,7 @@ export const INTERFACE_RELAY_ALLOWLIST: InterfaceRelayAllowlist = {
       'core.chat.archive',
       'core.chat.attachment.upload',
       'core.chat.backgroundWork.extend',
+      'core.chat.botDecision.override',
       'core.chat.branch',
       'core.chat.create',
       'core.chat.delete',
@@ -870,6 +884,7 @@ export const INTERFACE_RELAY_ALLOWLIST: InterfaceRelayAllowlist = {
       'core.worktree.hooks.setPaused',
       'core.worktree.recover',
       'core.worktree.recovery.finish',
+      'core.worktree.recovery.journal.write',
       'core.worktree.recovery.resolve',
       'core.worktree.recovery.setAside',
       'core.worktree.reorder',
@@ -946,14 +961,14 @@ export const INTERFACE_RELAY_ALLOWLIST: InterfaceRelayAllowlist = {
     stream: [
       'core.agentDefinitions.events',
       'core.agentSharing.hostRequests',
-      ...RELAY_RUN_7,
+      ...RELAY_RUN_8,
       'core.liveShareComment.viewer.events',
       'core.liveShareHost.files.watch',
-      ...RELAY_RUN_8,
-      'core.orgProject.catalog.events',
       ...RELAY_RUN_9,
-      'worker.agent.provider.antigravityRuntime.progress',
+      'core.orgProject.catalog.events',
       ...RELAY_RUN_10,
+      'worker.agent.provider.antigravityRuntime.progress',
+      ...RELAY_RUN_11,
     ],
   },
   replica: { query: [], instruction: [], stream: [] },
@@ -968,14 +983,15 @@ export const INTERFACE_RELAY_ALLOWLIST: InterfaceRelayAllowlist = {
       ...RELAY_RUN_4,
       ...RELAY_RUN_5,
       ...RELAY_RUN_6,
+      ...RELAY_RUN_7,
     ],
     instruction: ['worker.events.ack'],
     stream: [
       'core.agentDefinitions.events',
-      ...RELAY_RUN_7,
       ...RELAY_RUN_8,
       ...RELAY_RUN_9,
       ...RELAY_RUN_10,
+      ...RELAY_RUN_11,
     ],
   },
   owner: { query: [], instruction: [], stream: [] },

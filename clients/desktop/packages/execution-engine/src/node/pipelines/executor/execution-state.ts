@@ -3288,6 +3288,8 @@ export function prepareMatrixJobRetryState(
   delete retryState.failure_origin;
   delete retryState.failure_code;
   delete retryState.plan_persist_failure_code;
+  // A retried run is no longer the run a newer one replaced.
+  delete retryState.superseded_by;
   retryState.report_outputs = undefined;
   retryState.pending_input = undefined;
   retryState.pending_pauses = [];
@@ -3506,6 +3508,8 @@ export function prepareRetryState(state: ExecutionState): ExecutionState {
   delete retryState.failure_origin;
   delete retryState.failure_code;
   delete retryState.plan_persist_failure_code;
+  // A retried run is no longer the run a newer one replaced.
+  delete retryState.superseded_by;
   retryState.report_outputs = undefined;
   retryState.plan_hash_before = undefined;
   retryState.plan_hash_after = undefined;

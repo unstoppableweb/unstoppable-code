@@ -16,6 +16,7 @@ import {
   CoreWorkspaceRepositoryAddParamsSchema,
   CoreWorkspaceRepositoryAddResultSchema,
   CoreWorkspaceRepositoryRemoveParamsSchema,
+  CORE_WORKSPACE_UPDATE_REQUIRE_KIND_REVISION,
   CoreWorkspaceUpdateParamsSchema,
   CoreWorkspaceUpdateResultSchema,
   MUTATION_FENCE_RESERVED_WORKSPACE_IDS,
@@ -206,19 +207,52 @@ export function mayHaveBeenSaved(error: unknown): boolean {
   return typeof error === 'object' && error !== null && maybeSaved.has(error);
 }
 
+/**
+ * Main's own "may have been saved" for a window's or bridge's save
+ * (CAN-10226). It never crosses the wire, so the operations' declared codes
+ * don't list it. The IPC boundary presents it as
+ * `external.project_change_maybe_saved`, the refresh-first copy.
+ */
+export const WORKSPACE_METADATA_OUTCOME_UNKNOWN_CODE =
+  'core.workspace.metadata.outcomeUnknown';
+
+const MAYBE_SAVED_MESSAGE =
+  'This project change may have been saved. Check the project before trying again.';
+
 function mayHaveCompleted(
   idempotencyKey: string,
   sameKey = false,
+  code?: typeof WORKSPACE_METADATA_OUTCOME_UNKNOWN_CODE,
 ): CanopyOperationError {
   const error = new CanopyOperationError({
     kind: 'unavailable',
-    message:
-      'This project change may have been saved. Check the project before trying again.',
+    ...(code !== undefined && { code }),
+    message: MAYBE_SAVED_MESSAGE,
     details: { idempotencyKey },
     retry: sameKey
       ? { kind: 'same_idempotency_key' }
       : { kind: 'after_refresh', resource: 'workspaces' },
   });
+  maybeSaved.add(error);
+  return error;
+}
+
+/**
+ * A save of several parts that failed after an earlier part committed: the
+ * project may have changed, so the caller refreshes before deciding again.
+ */
+export function partlySaved(cause: unknown): unknown {
+  if (payloadOf(cause)?.code === WORKSPACE_METADATA_OUTCOME_UNKNOWN_CODE)
+    return cause;
+  const error = new CanopyOperationError(
+    {
+      kind: 'unavailable',
+      code: WORKSPACE_METADATA_OUTCOME_UNKNOWN_CODE,
+      message: MAYBE_SAVED_MESSAGE,
+      retry: { kind: 'after_refresh', resource: 'workspaces' },
+    },
+    cause,
+  );
   maybeSaved.add(error);
   return error;
 }
@@ -277,11 +311,14 @@ export function createDaemonWorkspaceMetadataRoute(
     const pending = (async (): Promise<{
       readonly result: unknown;
     } | null> => {
-      if (strict && !opSelected) throw daemonUnserved(operation);
+      // A forwarded wire call's refusal keeps the wire's own payload.
+      const coded = strict && !sameKey;
+      if (strict && !opSelected) throw daemonUnserved(operation, coded);
       const client = await acquireDaemonSession(
         options,
         failClosed,
         strict ? key : undefined,
+        coded ? WORKSPACE_METADATA_DAEMON_UNAVAILABLE_CODE : undefined,
       );
       if (!client) return null;
       // A daemon without W5 events composes no metadata commands, and an
@@ -296,7 +333,7 @@ export function createDaemonWorkspaceMetadataRoute(
         (isRepositoryAdd &&
           options.isRepositoryAddPeerProven?.(client) === false)
       ) {
-        if (strict) throw daemonUnserved(operation);
+        if (strict) throw daemonUnserved(operation, coded);
         return null;
       }
       // A fresh key per save (or the retained/forwarded key).
@@ -333,7 +370,11 @@ export function createDaemonWorkspaceMetadataRoute(
           maybeSaved.add(inProgress);
           throw inProgress;
         }
-        throw mayHaveCompleted(sendKey, sameKey);
+        throw mayHaveCompleted(
+          sendKey,
+          sameKey,
+          coded ? WORKSPACE_METADATA_OUTCOME_UNKNOWN_CODE : undefined,
+        );
       }
     })();
     options.track?.(pending);
@@ -382,10 +423,11 @@ export async function acquireDaemonSession<C>(
   },
   failClosed: boolean,
   idempotencyKey?: string,
+  code?: typeof WORKSPACE_METADATA_DAEMON_UNAVAILABLE_CODE,
 ): Promise<C | null> {
   if (options.reachable?.() === false) {
     if (!failClosed) return null;
-    throw daemonUnavailable('latched', idempotencyKey);
+    throw daemonUnavailable('latched', idempotencyKey, code);
   }
   try {
     return await options.session();
@@ -393,22 +435,36 @@ export async function acquireDaemonSession<C>(
     const reason = options.unreachableReason(error);
     if (reason === null) throw error;
     options.onFallback?.(reason);
-    if (failClosed) throw daemonUnavailable(reason, idempotencyKey);
+    if (failClosed) throw daemonUnavailable(reason, idempotencyKey, code);
     return null;
   }
 }
+
+/**
+ * Main's own pre-send refusal of a strict metadata save (`core.workspace.update`
+ * or `.reorder`) while the daemon is latched or unreachable (CAN-10226). It
+ * never crosses the wire, so the operations' declared codes don't list it. The
+ * IPC boundary presents it as `external.background_service_unavailable`.
+ */
+export const WORKSPACE_METADATA_DAEMON_UNAVAILABLE_CODE =
+  'core.workspace.metadata.daemonUnavailable';
 
 /** Nothing was sent: the daemon could not be reached. */
 function daemonUnavailable(
   reason: BackgroundServiceUnreachableReason | 'latched' | 'lease_lapsed',
   idempotencyKey?: string,
+  code?: typeof WORKSPACE_METADATA_DAEMON_UNAVAILABLE_CODE,
 ): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'unavailable',
+    ...(code !== undefined && { code }),
     message:
       "Couldn't save this project change because the background service is unavailable. Try again.",
-    details:
-      idempotencyKey === undefined ? { reason } : { idempotencyKey, reason },
+    details: {
+      ...(idempotencyKey !== undefined && { idempotencyKey }),
+      reason,
+      ...(code !== undefined && { effects: 'none' }),
+    },
     retry: {
       kind:
         idempotencyKey === undefined ? 'same_request' : 'same_idempotency_key',
@@ -416,15 +472,31 @@ function daemonUnavailable(
   });
 }
 
+/**
+ * Main's own pre-send refusal of a window's or bridge's strict metadata save
+ * (`core.workspace.update` or `.reorder`) that the attached daemon doesn't
+ * serve, or not at the revision the save needs, such as an older daemon that
+ * survived an update (CAN-10226). It never crosses the wire. The IPC boundary
+ * presents it as `external.background_service_unavailable`, whose repair step
+ * is restarting the app, never as a defect.
+ */
+export const WORKSPACE_METADATA_DAEMON_UNSERVED_CODE =
+  'core.workspace.metadata.daemonUnserved';
+
 /** Nothing was sent: this daemon (or host) does not serve the save. */
 function daemonUnserved(
   operation: DaemonWorkspaceMetadataOperation,
+  coded = false,
 ): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'capability_unavailable',
-    message:
-      "Couldn't save this project change with this background service. Update the app and try again.",
-    details: { operation },
+    ...(coded && { code: WORKSPACE_METADATA_DAEMON_UNSERVED_CODE }),
+    // A coded refusal's details copy matches its catalog Restart step: after
+    // an update the app is current and the attached daemon is the old part.
+    message: coded
+      ? "Couldn't save this project change with this background service. Restart the app and try again."
+      : "Couldn't save this project change with this background service. Update the app and try again.",
+    details: { operation, ...(coded && { effects: 'none' }) },
     retry: RETRY_NEVER,
   });
 }
@@ -543,13 +615,14 @@ function sha256Json(value: readonly unknown[]): string {
 }
 
 /**
- * The callers whose `core.workspace.update` and `core.workspace.reorder` IPC
- * saves main sends (CAN-9912 C1): its own windows and, under Ruling 19:32
- * (R1), a Remote Control bridge main already admitted for the channel. Both
- * reach the daemon on main's own session with `core.workspace.write`, which
- * every same-user connection holds; neither gains a save it lacked.
+ * The callers whose `core.workspace.update`, `core.workspace.reorder` (CAN-9912
+ * C1) and `core.workspace.retention.update` (CAN-4414) IPC saves main sends:
+ * its own windows and, under Ruling 19:32 (R1), a Remote Control bridge main
+ * already admitted for the channel. Both reach the daemon on main's own
+ * session with `core.workspace.write`, which every same-user connection
+ * holds; neither gains a save it lacked.
  */
-function isMetadataSender(
+export function isDaemonIpcSaveSender(
   caller: CanopyCallerDescriptor | undefined,
 ): caller is CanopyCallerDescriptor {
   return isRemoteBridgeCaller(caller) || isDaemonRoutableWindowCaller(caller);
@@ -633,39 +706,65 @@ export function forwardedIdempotencyKey(
  * it, so `readResult` parses it inside the send: a malformed answer is
  * refused as "may have been saved". An IPC save never reads it.
  */
-export async function sendWorkspaceUpdate(request: {
+export async function sendWorkspaceUpdate(
+  request: WorkspaceUpdateRequest,
+): Promise<unknown> {
+  return admitWorkspaceUpdateSend(request)();
+}
+
+interface WorkspaceUpdateRequest {
   workspaceId: string;
   patch: Record<string, unknown>;
   expectedRevision?: number;
+  requireKind?: 'cowork';
   idempotencyKey?: string;
   readResult?: boolean;
-}): Promise<unknown> {
-  const route = admitStrict([request.workspaceId]);
+}
+
+/**
+ * Main's checks of a `core.workspace.update` and its wire params, with nothing
+ * sent; the send this returns admits the route again when it runs.
+ */
+function admitWorkspaceUpdateSend(
+  request: WorkspaceUpdateRequest,
+): () => Promise<unknown> {
+  admitStrict([request.workspaceId]);
   const params = CoreWorkspaceUpdateParamsSchema.safeParse({
     workspaceId: request.workspaceId,
     ...revision(request.expectedRevision),
+    ...(request.requireKind !== undefined && {
+      requireKind: request.requireKind,
+    }),
     patch: request.patch,
     // The schema requires a key; the client replaces `_meta` with the
     // route's own call metadata, so this one only validates the shape.
     _meta: { idempotencyKey: randomUUID() },
   });
   if (!params.success) throw unsendable();
-  return route.sendStrict(
-    OP_UPDATE,
-    async (client, options) => {
-      const result = await client.instruction(
-        'core.workspace.update',
-        params.data,
-        options,
-      );
-      return request.readResult === true
-        ? CoreWorkspaceUpdateResultSchema.parse(result)
-        : result;
-    },
-    request.idempotencyKey === undefined
-      ? {}
-      : { idempotencyKey: request.idempotencyKey },
-  );
+  return () =>
+    admitStrict([request.workspaceId]).sendStrict(
+      OP_UPDATE,
+      async (client, options) => {
+        const result = await client.instruction(
+          'core.workspace.update',
+          params.data,
+          options,
+        );
+        return request.readResult === true
+          ? CoreWorkspaceUpdateResultSchema.parse(result)
+          : result;
+      },
+      {
+        ...(request.idempotencyKey !== undefined && {
+          idempotencyKey: request.idempotencyKey,
+        }),
+        // A daemon that predates `requireKind` is refused as unserved, never
+        // sent the save without its kind check.
+        ...(request.requireKind !== undefined && {
+          revision: CORE_WORKSPACE_UPDATE_REQUIRE_KIND_REVISION,
+        }),
+      },
+    );
 }
 
 /** An id the reorder wire can name (the desktop `validateId` charset). */
@@ -728,8 +827,27 @@ export async function sendWorkspaceReorder(
   );
 }
 
+/**
+ * Admits a window's or Remote Control bridge's `core.workspace.update` IPC
+ * save with nothing sent (the sender, the scope, the route and the wire
+ * params) and returns its send, so a save of several parts can refuse before
+ * any part writes (CAN-10226).
+ */
+export function admitWorkspaceUpdate(
+  request: {
+    workspaceId: string;
+    patch: Record<string, unknown>;
+    expectedRevision?: number;
+    requireKind?: 'cowork';
+  },
+  caller: CanopyCallerDescriptor | undefined,
+): () => Promise<unknown> {
+  if (!isDaemonIpcSaveSender(caller)) throw refuseSender();
+  return admitWorkspaceUpdateSend(request);
+}
+
 /** A window's or Remote Control bridge's `core.workspace.update` IPC save. */
-export function routeWorkspaceUpdate(
+export async function routeWorkspaceUpdate(
   request: {
     workspaceId: string;
     patch: Record<string, unknown>;
@@ -737,8 +855,7 @@ export function routeWorkspaceUpdate(
   },
   caller: CanopyCallerDescriptor | undefined,
 ): Promise<unknown> {
-  if (!isMetadataSender(caller)) return Promise.reject(refuseSender());
-  return sendWorkspaceUpdate(request);
+  return admitWorkspaceUpdate(request, caller)();
 }
 
 /** A window's or Remote Control bridge's `core.workspace.reorder` IPC save. */
@@ -746,7 +863,7 @@ export function routeWorkspaceReorder(
   request: CoreWorkspaceReorderRequest,
   caller: CanopyCallerDescriptor | undefined,
 ): Promise<void> {
-  if (!isMetadataSender(caller)) return Promise.reject(refuseSender());
+  if (!isDaemonIpcSaveSender(caller)) return Promise.reject(refuseSender());
   return sendWorkspaceReorder(request);
 }
 

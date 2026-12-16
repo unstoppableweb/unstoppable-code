@@ -2025,16 +2025,23 @@ describe('delegation reads daemon route (CAN-3166)', () => {
 
 // Keep the comparison in the desktop host: the daemon must never import
 // Electron's retained implementation, even from its tests.
-(process.platform === 'win32' ? it.skip : it)(
-  'matches daemon worktree reads with retained Electron readers (CAN-9909)',
-  async () => {
-    const { execFileSync, spawn } = await import('node:child_process');
-    const { createHash, randomBytes } = await import('node:crypto');
-    const { mkdtemp, mkdir, writeFile, rm, realpath } =
-      await import('node:fs/promises');
+const describeWorktreeReads =
+  process.platform === 'win32' ? describe.skip : describe;
+describeWorktreeReads('delegation worktree reads', () => {
+  let root: string;
+  let secret: Buffer;
+  let socketPath: string;
+  let tokenRef: string;
+  let stopDaemon: () => Promise<unknown>;
+
+  // Cold-loading the daemon graph and building the native broker can consume
+  // most of the read deadline before the client has sent a single query.
+  beforeAll(async () => {
+    const { execFileSync } = await import('node:child_process');
+    const { randomBytes } = await import('node:crypto');
+    const { mkdtemp, realpath } = await import('node:fs/promises');
     const { tmpdir } = await import('node:os');
     const pathApi = await import('node:path');
-    const join = (...parts: string[]): string => pathApi.join(...parts);
     // Exercise the real retained reader with its native confinement boundary.
     execFileSync(
       process.execPath,
@@ -2043,6 +2050,47 @@ describe('delegation reads daemon route (CAN-3166)', () => {
     );
     const { startCanopyDaemon } =
       await import('../../../../../core-daemon/src/daemon');
+    root = await realpath(
+      await mkdtemp(pathApi.join(tmpdir(), 'delegation-equivalence-')),
+    );
+    secret = randomBytes(32);
+    const daemon = await startCanopyDaemon({
+      dataRoot: root,
+      runtimeMode: 'dev',
+      buildVersion: 'test',
+      brandId: 'canopy',
+      secureDataRoot: pathApi.join(root, 'secure'),
+      coworkManagedDirName: '.canopy',
+      environment: process.env,
+      toolsNamespace: 'canopy',
+      ownerSecret: secret,
+    });
+    stopDaemon = (): Promise<unknown> => daemon.stop('test');
+    socketPath = daemon.descriptor.endpoint.path;
+    tokenRef = daemon.descriptor.tokenRef;
+  }, 60_000);
+
+  afterAll(async () => {
+    const { rm } = await import('node:fs/promises');
+    try {
+      await stopDaemon?.();
+    } finally {
+      if (root) await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it(
+    'matches daemon worktree reads with retained Electron readers (CAN-9909)',
+    compareWorktreeReads,
+    10_000,
+  );
+
+  async function compareWorktreeReads(): Promise<void> {
+    const { execFileSync, spawn } = await import('node:child_process');
+    const { createHash } = await import('node:crypto');
+    const { mkdir, writeFile, rm } = await import('node:fs/promises');
+    const pathApi = await import('node:path');
+    const join = (...parts: string[]): string => pathApi.join(...parts);
     const { connectCanopyClient } = await import('@canopy/core-client/node');
     const { createCanopyDesktopPeerProof } =
       await import('@canopy/core-transport');
@@ -2054,9 +2102,6 @@ describe('delegation reads daemon route (CAN-3166)', () => {
     } = await import('@canopy/protocol/canopy-core');
     const { FileDelegationStorage } =
       await import('@canopy/core-runtime/node/chat/delegation/storage');
-    const root = await realpath(
-      await mkdtemp(join(tmpdir(), 'delegation-equivalence-')),
-    );
     const projectId = 'equivalence-project';
     const worktreeId = 'equivalence-worktree';
     const delegationId = '11111111-1111-4111-8111-111111111111';
@@ -2072,18 +2117,6 @@ describe('delegation reads daemon route (CAN-3166)', () => {
     const checkout = join(directory, 'worktrees', delegationId);
     const git = (cwd: string, ...args: string[]): string =>
       execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
-    const secret = randomBytes(32);
-    const daemon = await startCanopyDaemon({
-      dataRoot: root,
-      runtimeMode: 'dev',
-      buildVersion: 'test',
-      brandId: 'canopy',
-      secureDataRoot: join(root, 'secure'),
-      coworkManagedDirName: '.canopy',
-      environment: process.env,
-      toolsNamespace: 'canopy',
-      ownerSecret: secret,
-    });
     const runnerPath = '../../agents/claude-process-host-runner';
     const configPath = '../../pipelines/config-paths';
     jest.doMock(runnerPath, () => ({
@@ -2174,9 +2207,9 @@ describe('delegation reads daemon route (CAN-3166)', () => {
       const client = await connectCanopyClient({
         endpoint: {
           kind: 'socket',
-          path: daemon.descriptor.endpoint.path,
+          path: socketPath,
           auth: {
-            secret: await readFile(daemon.descriptor.tokenRef, 'utf8'),
+            secret: await readFile(tokenRef, 'utf8'),
             dataRootHash: hash,
           },
         },
@@ -2264,12 +2297,9 @@ describe('delegation reads daemon route (CAN-3166)', () => {
     } finally {
       jest.dontMock(runnerPath);
       jest.dontMock(configPath);
-      await daemon.stop('test');
-      await rm(root, { recursive: true, force: true });
     }
-  },
-  10_000,
-);
+  }
+});
 
 describe('delegation control in-process fallback (CAN-9909)', () => {
   it('settles in process only for a pre-send unreachable daemon or a missing owner', async () => {
@@ -6717,6 +6747,13 @@ describe('chat search index writes on core-daemon (CAN-9199 B1)', () => {
   } = jest.requireActual<typeof SearchIndexRouteModule>(
     '../daemon-search-index-route',
   );
+  // Load the service while the describe is collected: earlier suites call
+  // jest.resetModules(), so a load inside the test pulls its whole module
+  // graph cold, which can take longer than the 5 s test budget on a busy
+  // CI runner.
+  const { ChatSearchService } = jest.requireActual<
+    typeof ChatSearchServiceModule
+  >('../../chat-search/service');
   const { STORAGE_OWNERSHIP } = jest.requireActual<
     typeof StorageOwnershipModule
   >('@canopy/core-runtime/storage');
@@ -6773,9 +6810,6 @@ describe('chat search index writes on core-daemon (CAN-9199 B1)', () => {
   });
 
   it('main forwards plans writes and deletions and never opens its own index', async () => {
-    const { ChatSearchService } = jest.requireActual<
-      typeof ChatSearchServiceModule
-    >('../../chat-search/service');
     const sent: unknown[] = [];
     const daemonOwned = (): never => {
       throw new Error('daemon_owned');

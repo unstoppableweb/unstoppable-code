@@ -95,6 +95,7 @@ import {
   type HelloParams,
   type HelloResult,
   type HostedDelegation,
+  type RemoteChatBotIdentity,
 } from '@canopy/protocol/remote-control';
 import {
   HostUnsupportedError,
@@ -243,7 +244,10 @@ import {
   type HostedSlackRoutingMessage,
 } from '../host/hosted-chat-dispatch';
 import { RemoteUploadStore } from '../host/uploads';
-import type { ControllerBotIdentityRead } from '../host/controller-bot-identity';
+import type {
+  ControllerBotIdentityRead,
+  ControllerBotImageUrlRead,
+} from '../host/controller-bot-identity';
 import {
   AMBIENT_TURN_TOOL_REFUSAL,
   ambientTurnClaudeToolRefusal,
@@ -537,6 +541,8 @@ interface HostedChatLog {
   slackRelevanceReads: unknown[];
   /** Workflow webhook binding calls a `webhook-workflow` session made. */
   workflowWebhookCalls: Array<{ channel: string; request: unknown }>;
+  /** Bot trigger batches a `bot-triggers` session delivered (CAN-10221). */
+  botTriggerDeliveries: unknown[];
 }
 
 /** A settings store whose writes can be failed or held. */
@@ -564,6 +570,14 @@ interface HostOptions {
   invokeResultFor?: (channel: string) => unknown;
   /** A chat's Bot for a phone's `chat:get-state`, as the registry reads it. */
   chatBotIdentity?: ControllerBotIdentityRead;
+  /** The Orchestrator's name, and the registry reload behind it. */
+  orchestratorName?: {
+    readonly read: () => string | undefined;
+    readonly refresh: () => Promise<void>;
+  };
+  /** Where the cloud stores a Bot's picture, and what moves it. */
+  botImageUrl?: ControllerBotImageUrlRead;
+  botImageChanges?: (listener: () => void) => () => void;
   /** The Orchestrator's Primary chat ID for a phone's `bots:list`. */
   orchestratorPrimaryChatId?: () => Promise<string | null>;
   /** A rejection per channel, as a bridge passes a handler's error. */
@@ -815,6 +829,7 @@ async function createHost(hub: Hub, options: HostOptions = {}): Promise<Host> {
     slackStatusReads: [],
     slackRelevanceReads: [],
     workflowWebhookCalls: [],
+    botTriggerDeliveries: [],
   };
   // The Orchestrator's Slack conversations entry; a custom Bot's own Slack
   // entries (CAN-9804) sit beside it in the same list.
@@ -938,6 +953,13 @@ async function createHost(hub: Hub, options: HostOptions = {}): Promise<Host> {
     ...(options.chatBotIdentity
       ? { chatBotIdentity: options.chatBotIdentity }
       : {}),
+    ...(options.botImageUrl ? { botImageUrl: options.botImageUrl } : {}),
+    ...(options.orchestratorName
+      ? { orchestratorName: options.orchestratorName }
+      : {}),
+    ...(options.botImageChanges
+      ? { botImageChanges: options.botImageChanges }
+      : {}),
     ...(options.orchestratorPrimaryChatId
       ? { orchestratorPrimaryChatId: options.orchestratorPrimaryChatId }
       : {}),
@@ -972,6 +994,10 @@ async function createHost(hub: Hub, options: HostOptions = {}): Promise<Host> {
     serveWorkflowWebhookCall: (channel, request): Promise<unknown> => {
       hostedChat.workflowWebhookCalls.push({ channel, request });
       return Promise.resolve({ served: channel });
+    },
+    serveBotTriggerDelivery: (request): Promise<unknown> => {
+      hostedChat.botTriggerDeliveries.push(request);
+      return Promise.resolve({ schemaVersion: 1, results: [] });
     },
     hostedOrchestratorReads: {
       readsChat: (entryId, chatId): Promise<boolean> =>
@@ -1370,7 +1396,7 @@ function delegate(
   root: DeviceKeyPair,
   sessionKey: string,
   expiresAt: number,
-  firstPartyClient?: 'slack' | 'webhook' | 'webhook-workflow',
+  firstPartyClient?: 'slack' | 'webhook' | 'webhook-workflow' | 'bot-triggers',
 ): HostedDelegation {
   return {
     rootPublicKey: root.publicKey,
@@ -6943,13 +6969,17 @@ describe('browser controller channels', () => {
     expect(phoneHello.features).not.toHaveProperty('botsArchive');
     const phoneList = (): Promise<unknown> =>
       fromPhone.rpc.request(REMOTE_METHODS.invoke, { channel, args: [] });
+    // With the Orchestrator's name and avatar (CAN-10020): none without a
+    // Bot identity read.
     expect(await phoneList()).toEqual({
       bots: [{ botId: 'app_advisor', primaryChatId: 'primary-1' }],
+      orchestrator: {},
     });
     // Bots off: the host names no Primary.
     primaryChatId = null;
     expect(await phoneList()).toEqual({
       bots: [{ botId: 'app_advisor', primaryChatId: null }],
+      orchestrator: {},
     });
     for (const each of archiveChannels)
       expect(await invokeCode(fromPhone.rpc, each)).toBe(
@@ -7751,6 +7781,38 @@ describe('browser controller channels', () => {
       expect(host.bridge.invokes).toEqual([channel]);
     },
   );
+
+  it("hands a browser's retention save to main's bridge unchanged and returns its refusal once (CAN-4414)", async () => {
+    // Main's bridge handler sends the save to the daemon, which alone decides
+    // it; the host neither reshapes the request nor retries a refusal, so a
+    // lost answer reaches the browser as "may have been saved".
+    const channel = IPC_CHANNELS.workspaceSetArchiveRetention;
+    const request = {
+      workspaceId: 'ws',
+      archiveRetentionDays: 14,
+      autoArchiveDays: 30,
+      autoArchiveDeleteBranch: true,
+    };
+    const lost =
+      'This change may have been saved. Check the project before trying again.';
+    const hub = new Hub();
+    const browser = addController(hub, 'browser');
+    const host = await createHost(hub, {
+      settings: { pairedControllers: [pinned(browser, 'browser')] },
+      invokeRejectFor: (invoked) =>
+        invoked === channel ? new RpcPublicError(lost) : undefined,
+    });
+    const { rpc } = await control(host, browser);
+    await hello(rpc, {
+      version: VERSION,
+      controller: { kind: 'browser', minVersion: REMOTE_PROTOCOL_VERSION },
+    });
+    await expect(
+      rpc.request(REMOTE_METHODS.invoke, { channel, args: [request] }),
+    ).rejects.toMatchObject({ message: lost });
+    expect(host.bridge.invokes).toEqual([channel]);
+    expect(host.bridge.invokeArgs).toEqual([[request]]);
+  });
 
   it('serves Personal project conversion to browsers only, never the session-owned team steps', async () => {
     // Listing, converting and reading a run's status (CAN-7440). Conversion
@@ -12362,7 +12424,11 @@ describe('hosted delegation', () => {
 
   async function delegatedSession(
     options: HostOptions = {},
-    firstPartyClient?: 'slack' | 'webhook' | 'webhook-workflow',
+    firstPartyClient?:
+      | 'slack'
+      | 'webhook'
+      | 'webhook-workflow'
+      | 'bot-triggers',
   ): Promise<{
     host: Host;
     root: DeviceKeyPair;
@@ -14239,6 +14305,104 @@ describe('hosted delegation', () => {
       expect(other.host.hostedChat.workflowWebhookCalls).toEqual([]);
       expect(other.host.bridge.invokes).toEqual([]);
     }
+  });
+
+  it("serves a Bot triggers session's deliver call itself, with exactly its shape, and to no other session or controller (CAN-10221)", async () => {
+    const request = {
+      schemaVersion: 1,
+      events: [
+        {
+          source: 'linear',
+          kind: 'labelled',
+          dedupeKey: 'linear:labelled:issue-1:2026-12-15T12:00:00.000Z',
+          itemKey: 'linear:issue:issue-1',
+          occurredAt: '2026-12-15T12:00:00.000Z',
+          title: 'ENG-1 Fix the header',
+          url: 'https://linear.app/acme/issue/ENG-1/fix-the-header',
+          body: '',
+          labels: ['bot:design-review'],
+        },
+      ],
+    };
+    const triggers = await delegatedSession({}, 'bot-triggers');
+    expect(await triggers.request('bot-triggers:deliver', [request])).toEqual({
+      schemaVersion: 1,
+      results: [],
+    });
+    expect(triggers.host.hostedChat.botTriggerDeliveries).toEqual([request]);
+    // An extra field, a Bot named by the cloud, an http link or a second
+    // argument is refused before anything is served.
+    for (const args of [
+      [{ ...request, botId: 'bot-1' }],
+      [{ ...request, events: [{ ...request.events[0], botId: 'bot-1' }] }],
+      [
+        {
+          ...request,
+          events: [{ ...request.events[0], url: 'http://linear.app/x' }],
+        },
+      ],
+      [request, {}],
+    ])
+      expect(await triggers.invoke('bot-triggers:deliver', args)).toBe(
+        'remote_channel_unavailable',
+      );
+    // A send on it reaches nothing: it is invoke-only and never bridged.
+    triggers.rpc.notify(REMOTE_EVENTS.ipcSend, {
+      channel: 'bot-triggers:deliver',
+      args: [request],
+    });
+    // The session reaches nothing else.
+    for (const [channel, args] of [
+      ['chat:command', [envelope(send)]],
+      [
+        'app-advisor:messaging-turn-status',
+        [{ chatId: 'chat-1', userMessageId: 'message-1' }],
+      ],
+      ['workflow-webhooks:catalog', [{ schemaVersion: 1 }]],
+    ] as const)
+      expect(await triggers.invoke(channel, [...args])).toBe(
+        'remote_channel_unavailable',
+      );
+    expect(triggers.host.hostedChat.botTriggerDeliveries).toHaveLength(1);
+    expect(triggers.host.hostedChat.dispatched).toEqual([]);
+    expect(triggers.host.bridge.invokes).toEqual([]);
+    expect(triggers.host.bridge.posts).toEqual([]);
+
+    // No other session reaches it: an agents session, a message webhook,
+    // Slack or a workflow webhook session.
+    for (const client of [
+      undefined,
+      'webhook',
+      'slack',
+      'webhook-workflow',
+    ] as const) {
+      const other = await delegatedSession({}, client);
+      expect(await other.invoke('bot-triggers:deliver', [request])).toBe(
+        'remote_channel_unavailable',
+      );
+      expect(other.host.hostedChat.botTriggerDeliveries).toEqual([]);
+      expect(other.host.bridge.invokes).toEqual([]);
+    }
+    // Nor a paired desktop, which keeps every other tunneled channel: not
+    // as an invoke, and a send never reaches the bridge.
+    const hub = new Hub();
+    const desktop = addController(hub, 'desktop');
+    const host = await createHost(hub, {
+      settings: { pairedControllers: [pinned(desktop)] },
+    });
+    const { rpc } = await control(host, desktop);
+    await hello(rpc);
+    expect(await invokeCodeWith(rpc, 'bot-triggers:deliver', [request])).toBe(
+      'remote_channel_unavailable',
+    );
+    rpc.notify(REMOTE_EVENTS.ipcSend, {
+      channel: 'bot-triggers:deliver',
+      args: [request],
+    });
+    rpc.notify(REMOTE_EVENTS.ipcSend, { channel: 'chat:cancel', args: [] });
+    await until(() => host.bridge.posts.length > 0);
+    expect(host.bridge.posts).toEqual(['chat:cancel']);
+    expect(host.hostedChat.botTriggerDeliveries).toEqual([]);
   });
 
   it('refuses a Slack claim the hosted root did not sign (CAN-7604)', async () => {
@@ -19597,6 +19761,144 @@ describe("a phone's Bot identity per chat", () => {
       revision: 7,
     });
     expect(reads).toBe(before);
+  });
+
+  it("sends a phone the cloud URL of a Bot's image avatar, and cues it to read again when the picture is stored or the sign-in changes", async () => {
+    const hub = new Hub();
+    const phone = addController(hub, 'mobile');
+    const browser = addController(hub, 'browser');
+    // An image avatar's identity carries the default glyph (CAN-10020).
+    const identity = {
+      botId: 'app_advisor',
+      name: 'Juniper',
+      glyph: { kind: 'default' },
+    } as const;
+    const stored = 'https://storage.example/bot-avatars/p/abc.png';
+    let url: string | undefined;
+    let failing = false;
+    const listeners = new Set<() => void>();
+    // Main's registry snapshot follows the daemon's commits only when it is
+    // reloaded.
+    type Identity = {
+      readonly botId: 'app_advisor';
+      readonly name: string;
+      readonly glyph: RemoteChatBotIdentity['glyph'];
+    };
+    let committed: Identity = identity;
+    let snapshot: Identity = identity;
+    const host = await createHost(hub, {
+      settings: {
+        pairedControllers: [
+          pinned(phone, 'mobile'),
+          pinned(browser, 'browser'),
+        ],
+      },
+      invokeResultFor: (channel) =>
+        channel === IPC_CHANNELS.chatGetState ? { revision: 7 } : 'ok',
+      chatBotIdentity: (botId: BotId) =>
+        botId === 'app_advisor' ? snapshot : undefined,
+      orchestratorName: {
+        read: () => snapshot.name,
+        refresh: () => {
+          snapshot = committed;
+          return Promise.resolve();
+        },
+      },
+      botImageUrl: (botId: BotId) =>
+        failing
+          ? Promise.reject(new Error('credential unreadable'))
+          : Promise.resolve(botId === 'app_advisor' ? url : undefined),
+      botImageChanges: (listener) => {
+        listeners.add(listener);
+        return (): void => {
+          listeners.delete(listener);
+        };
+      },
+      orchestratorPrimaryChatId: () => Promise.resolve('primary-1'),
+    });
+    const state = (rpc: RpcPeer): Promise<unknown> =>
+      rpc.request(REMOTE_METHODS.invoke, {
+        channel: IPC_CHANNELS.chatGetState,
+        args: [{ projectId: APP_ADVISOR_PROJECT_ID, worktreeId: 'home' }],
+      });
+    const botList = (rpc: RpcPeer): Promise<unknown> =>
+      rpc.request(REMOTE_METHODS.invoke, {
+        channel: IPC_CHANNELS.botsList,
+        args: [],
+      });
+    const mobile = await control(host, phone);
+    const web = await control(host, browser);
+    // Only a phone's session follows the pictures.
+    expect(listeners.size).toBe(1);
+    const phoneHello = await hello(mobile.rpc, {
+      version: VERSION,
+      controller: { kind: 'mobile', minVersion: REMOTE_PROTOCOL_VERSION },
+    });
+    await hello(web.rpc, {
+      version: VERSION,
+      controller: { kind: 'browser', minVersion: REMOTE_PROTOCOL_VERSION },
+    });
+    // The hello never waits on an upload, and an image is no glyph.
+    expect(phoneHello).not.toHaveProperty('orchestratorGlyph');
+    // While the upload runs, the phone reads no picture.
+    expect(await botList(mobile.rpc)).toEqual({
+      bots: [{ botId: 'app_advisor', primaryChatId: 'primary-1' }],
+      orchestrator: { name: 'Juniper' },
+    });
+    expect(await state(mobile.rpc)).toEqual({ revision: 7, bot: identity });
+    // Once it is stored, the phone alone is cued to read again.
+    phone.pushes.length = 0;
+    phone.pushPayloads.length = 0;
+    url = stored;
+    for (const listener of listeners) listener();
+    await until(() => phone.pushes.includes(IPC_CHANNELS.botsChanged));
+    expect(phone.pushPayloads).toContainEqual({
+      channel: IPC_CHANNELS.botsChanged,
+      args: [],
+    });
+    expect(browser.pushes).not.toContain(IPC_CHANNELS.botsChanged);
+    expect(await botList(mobile.rpc)).toEqual({
+      bots: [{ botId: 'app_advisor', primaryChatId: 'primary-1' }],
+      orchestrator: { name: 'Juniper', imageUrl: stored },
+    });
+    expect(await state(mobile.rpc)).toEqual({
+      revision: 7,
+      bot: { ...identity, imageUrl: stored },
+    });
+    // An edit the daemon committed (here an emoji in place of the picture,
+    // and a rename) is read from the reloaded registry, not main's stale
+    // snapshot.
+    const emoji = {
+      kind: 'emoji',
+      emoji: '🌿',
+      color: { kind: 'theme', key: 'categorical-2' },
+    } as const;
+    committed = { botId: 'app_advisor', name: 'Fern', glyph: emoji };
+    url = undefined;
+    expect(await botList(mobile.rpc)).toEqual({
+      bots: [{ botId: 'app_advisor', primaryChatId: 'primary-1' }],
+      orchestrator: { name: 'Fern', glyph: emoji },
+    });
+    committed = identity;
+    url = stored;
+    // Signed out (or a URL that isn't https, or a read that fails), the
+    // phone reads no picture again, never a failed reply.
+    for (const bad of [
+      undefined,
+      'http://storage.example/a.png',
+      'https://user:pw@storage.example/a.png',
+    ]) {
+      url = bad;
+      expect(await botList(mobile.rpc)).toEqual({
+        bots: [{ botId: 'app_advisor', primaryChatId: 'primary-1' }],
+        orchestrator: { name: 'Juniper' },
+      });
+      expect(await state(mobile.rpc)).toEqual({ revision: 7, bot: identity });
+    }
+    failing = true;
+    expect(await state(mobile.rpc)).toEqual({ revision: 7, bot: identity });
+    // A browser's call never reads a picture.
+    expect(await state(web.rpc)).toEqual({ revision: 7 });
   });
 });
 

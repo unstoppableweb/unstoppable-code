@@ -1,3 +1,4 @@
+import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import { nativeBrowserPartitionsDir } from '@canopy/core-platform/local-sandbox/credential-locations';
 import { BrowserProfileError } from '@canopy/desktop-shared/browser-profile-error';
 import type { BrowserProfileCleanupJob } from '@canopy/desktop-shared/node/browser-profiles/repository';
@@ -6,7 +7,7 @@ import { BrowserProfileNetworkPolicy } from './network-policy';
 import { denyPermission } from './permission-denials';
 import { randomUUID } from 'node:crypto';
 import { lstat, rm } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import { app, session, type Session } from 'electron';
 import {
   type BrowserProfileBinding,
@@ -19,16 +20,22 @@ import {
 } from '@canopy/protocol/browser-profiles';
 import { BrowserProfileRepository } from '@canopy/desktop-shared/node/browser-profiles/repository';
 import { uniquelyOwnedLegacyPartition } from '@canopy/desktop-shared/node/browser-profiles/lifecycle';
-import { errorCode } from '@canopy/desktop-shared/node/browser-profiles/storage';
+import {
+  errorCode,
+  resolveOnDisk,
+} from '@canopy/desktop-shared/node/browser-profiles/storage';
 import { sameBrowserTaskOwner } from '@canopy/desktop-shared/node/browser-profiles/scope-references';
 import {
   browserTaskOwnerIds,
   legacyBrowserPartition,
+  ownsLegacyBrowserPartition,
   resolveBrowserTaskOwner,
+  resolveRetainedBrowserTaskOwner,
   type BrowserTaskOwner,
 } from '@canopy/desktop-shared/node/browser-profiles/owners';
 import type { BrowserSessionSnapshot } from '@canopy/execution-engine/types/browser';
 import { getDataDir } from '../lib/paths';
+import { logMainProcessWarn } from '../lib/main-process-logging';
 import { resolveWorkspaceWorktreeDir } from '../lib/workspace-persistence';
 import { readWorktreeStagedGitQuarantine } from './staged-git-quarantine';
 
@@ -82,10 +89,67 @@ export class BrowserProfileService implements BrowserProfileAuthority {
   constructor(
     readonly dataRoot: string,
     readonly sessionRoot: string,
+    /** Electron's userData; links from the session root up to it are refused. */
+    readonly userDataRoot: string = sessionRoot,
   ) {
     this.repository = new BrowserProfileRepository(
       join(dataRoot, 'browser-profiles'),
     );
+  }
+
+  /**
+   * Whether a partition's directory, followed on disk through any link or
+   * junction, is still this app's own `Partitions/<partition>`. A store
+   * linked into another app's session data would share that app's site data,
+   * and cleaning it would delete theirs.
+   */
+  private async ownsOnDisk(partition: string): Promise<boolean> {
+    const directory = this.nativePath(partition);
+    try {
+      // A session root (or a folder up to userData) linked elsewhere would
+      // make another app's session data look like this app's own.
+      // Windows paths compare without case; resolve gives backslash separators.
+      const key = (path: string): string =>
+        hostOperatingSystem() === 'win32' ? path.toLowerCase() : path;
+      const top = key(resolve(this.userDataRoot));
+      for (let dir = resolve(this.sessionRoot); ; dir = dirname(dir)) {
+        const entry = await lstat(dir).catch(() => undefined);
+        if (entry?.isSymbolicLink()) return false;
+        if (key(dir) === top || !key(dir).startsWith(top + sep)) break;
+        if (dirname(dir) === dir) break;
+      }
+      const [actual, sessionRoot] = await Promise.all([
+        resolveOnDisk(directory),
+        resolveOnDisk(this.sessionRoot),
+      ]);
+      return (
+        actual ===
+        join(
+          sessionRoot,
+          basename(nativeBrowserPartitionsDir(this.sessionRoot)),
+          basename(directory),
+        )
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  /** Refuses a profile's Session unless its store is this app's own on disk. */
+  private async assertSessionStoreOwned(partition: string): Promise<void> {
+    if (!(await this.ownsOnDisk(partition)))
+      throw new BrowserProfileError(
+        'recovery_required',
+        'The browser runtime reported an unexpected storage directory.',
+      );
+  }
+
+  private async assertOwnsOnDisk(partition: string): Promise<void> {
+    if (!(await this.ownsOnDisk(partition)))
+      throw new BrowserProfileError(
+        'recovery_required',
+        "Browser storage is not this app's own directory.",
+      );
   }
 
   private nativePath(partition: string): string {
@@ -152,7 +216,7 @@ export class BrowserProfileService implements BrowserProfileAuthority {
     for (const slot of await this.repository.listTaskSlots()) {
       if (slot.lifecycle === 'retired') continue;
       const ids = browserTaskOwnerIds(slot.scope);
-      const owner = await resolveBrowserTaskOwner(
+      const owner = await resolveRetainedBrowserTaskOwner(
         this.dataRoot,
         ids.projectId,
         ids.worktreeId,
@@ -333,10 +397,11 @@ export class BrowserProfileService implements BrowserProfileAuthority {
     } else {
       let legacy: string | undefined;
       if (
-        !slot ||
-        (!slot.legacyOwnershipResolved &&
-          slot.lifecycle === 'active' &&
-          slot.ownerCreatedAt === owner.createdAt)
+        ownsLegacyBrowserPartition(owner) &&
+        (!slot ||
+          (!slot.legacyOwnershipResolved &&
+            slot.lifecycle === 'active' &&
+            slot.ownerCreatedAt === owner.createdAt))
       ) {
         const partition = legacyBrowserPartition(
           owner.projectId,
@@ -442,7 +507,10 @@ export class BrowserProfileService implements BrowserProfileAuthority {
       );
       this.rememberSessionAcquisition(resolution.partition, acquisition);
     }
-    return acquisition;
+    const native = await acquisition;
+    // Again for an open Session: its store may have been relinked since.
+    await this.assertSessionStoreOwned(resolution.partition);
+    return native;
   }
 
   private rememberSessionAcquisition(
@@ -451,11 +519,11 @@ export class BrowserProfileService implements BrowserProfileAuthority {
   ): void {
     this.sessionAcquisitions.set(partition, acquisition);
     void acquisition.catch((error: unknown) => {
-      const stickyRecoveryFailure =
-        error instanceof BrowserProfileError &&
-        error.code === 'recovery_required';
+      // Only a runtime Session at the wrong directory stays refused for this
+      // process: Electron keeps that Session. A metadata refusal is checked
+      // again on the next acquisition, so recovery needs no restart.
       if (
-        !stickyRecoveryFailure &&
+        !(error instanceof Error && unverifiedNativeSessions.has(error)) &&
         this.sessionAcquisitions.get(partition) === acquisition
       )
         this.sessionAcquisitions.delete(partition);
@@ -483,25 +551,40 @@ export class BrowserProfileService implements BrowserProfileAuthority {
     profile: BrowserProfileRecord,
     partition: string,
   ): Promise<Session> {
+    // On disk before Electron opens (and may create) the store, at each
+    // acquisition and never cached: a link fixed meanwhile is seen next time.
+    await this.assertSessionStoreOwned(partition);
     const native = session.fromPartition(partition);
     // Track native ownership even if validation fails: Electron still holds the
     // Session and its directory must not be unlinked in this process.
     this.sessions.set(partition, native);
     const nativePath = native.storagePath;
     if (!nativePath || resolve(nativePath) !== this.nativePath(partition)) {
-      throw new BrowserProfileError(
+      const error = new BrowserProfileError(
         'recovery_required',
         'The browser runtime reported an unexpected storage directory.',
       );
+      unverifiedNativeSessions.add(error);
+      throw error;
     }
-    this.networkPolicies.set(native, new BrowserProfileNetworkPolicy(native));
+    // A retried acquisition keeps the policy (and any fence) already installed.
+    if (!this.networkPolicies.has(native))
+      this.networkPolicies.set(native, new BrowserProfileNetworkPolicy(native));
     native.setPermissionRequestHandler(denyPermission);
     native.setPermissionCheckHandler(() => false);
-    await this.repository.recordNativePath(
+    const rehomed = await this.repository.recordNativePath(
       profile.profileId,
       profile.storageGeneration,
       nativePath,
     );
+    if (rehomed)
+      logMainProcessWarn(
+        "Browser profile storage was recorded under another session data root; it now uses this app's own directory, and the other one is left untouched.",
+        {
+          profileId: profile.profileId,
+          storageGeneration: profile.storageGeneration,
+        },
+      );
     return native;
   }
 
@@ -528,6 +611,7 @@ export class BrowserProfileService implements BrowserProfileAuthority {
       generation,
     );
     const directory = this.nativePath(partition);
+    await this.assertOwnsOnDisk(partition);
     try {
       const entry = await lstat(directory);
       if (!entry.isDirectory() || entry.isSymbolicLink())
@@ -552,7 +636,11 @@ export class BrowserProfileService implements BrowserProfileAuthority {
       generation,
     );
     let acquisition = this.sessionAcquisitions.get(partition);
-    if (acquisition) return acquisition;
+    if (acquisition) {
+      const native = await acquisition;
+      await this.assertSessionStoreOwned(partition);
+      return native;
+    }
     const directory = await this.storageDirectory(profileId, generation);
     try {
       await lstat(directory);
@@ -562,7 +650,10 @@ export class BrowserProfileService implements BrowserProfileAuthority {
     }
     acquisition = this.initializeSession(profile, partition);
     this.rememberSessionAcquisition(partition, acquisition);
-    return acquisition;
+    const native = await acquisition;
+    // As for an open Session: the store may have been relinked meanwhile.
+    await this.assertSessionStoreOwned(partition);
+    return native;
   }
 
   /** Logical retirement is immediate; a loaded Session's files wait for restart. */
@@ -586,8 +677,16 @@ export class BrowserProfileService implements BrowserProfileAuthority {
             const loaded = this.sessions.get(job.partition);
             if (loaded && this.networkPolicy(loaded).hasControls) continue;
             await this.prepareCleanup?.(job);
+            const expected = this.nativePath(job.partition);
+            // Loaded or not: a job recorded elsewhere never clears this store.
+            if (job.nativePath && resolve(job.nativePath) !== expected)
+              throw new BrowserProfileError(
+                'recovery_required',
+                'The retired browser directory no longer matches its recorded locator.',
+              );
             if (loaded) {
               if (this.clearedRetiredPartitions.has(job.partition)) continue;
+              await this.assertOwnsOnDisk(job.partition);
               if (
                 !loaded.storagePath ||
                 resolve(loaded.storagePath) !== this.nativePath(job.partition)
@@ -606,12 +705,7 @@ export class BrowserProfileService implements BrowserProfileAuthority {
               this.cleanupErrors.delete(job.jobId);
               continue;
             }
-            const expected = this.nativePath(job.partition);
-            if (job.nativePath && resolve(job.nativePath) !== expected)
-              throw new BrowserProfileError(
-                'recovery_required',
-                'The retired browser directory no longer matches its recorded locator.',
-              );
+            await this.assertOwnsOnDisk(job.partition);
             try {
               const entry = await lstat(expected);
               if (!entry.isDirectory() || entry.isSymbolicLink())
@@ -644,11 +738,15 @@ export class BrowserProfileService implements BrowserProfileAuthority {
   }
 }
 
+/** Refusals for a runtime Session at the wrong directory; never retried. */
+const unverifiedNativeSessions = new WeakSet<Error>();
+
 let singleton: BrowserProfileService | undefined;
 export function getBrowserProfileService(): BrowserProfileService {
   singleton ??= new BrowserProfileService(
     getDataDir(),
     app.getPath('sessionData'),
+    app.getPath('userData'),
   );
   return singleton;
 }

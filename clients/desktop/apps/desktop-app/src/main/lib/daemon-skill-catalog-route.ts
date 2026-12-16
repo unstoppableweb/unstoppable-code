@@ -1,15 +1,21 @@
+import { isDeepStrictEqual } from 'node:util';
 import {
   normalizeGitHubRepoRef,
   parseGitHubSource,
 } from '@canopy/execution-engine/plugin-refs';
 import { readSkillLockSnapshot } from '../skills/skill-lock-snapshot';
-import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
+import { SKILL_CATALOG_DESKTOP_CALLER } from '../canopy-runtime/skill-catalog-caller';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
-import type { IPCResult } from '@canopy/execution-engine/types/pipeline';
+import type {
+  IPCResult,
+  PipelinePackageReadiness,
+} from '@canopy/execution-engine/types/pipeline';
 import type {
   InstalledSkillInfo,
   SkillContentResponse,
 } from '@canopy/protocol/skills';
+import type { PublisherSkillSummary } from '@canopy/protocol';
+import type { SkillDependencyReadinessRequest } from '@canopy/desktop-shared/types/skills';
 import { BRAND } from '@canopy/brand/current';
 import { CanopyClientError } from '@canopy/core-client';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
@@ -18,8 +24,10 @@ import {
   type CanopyDispatcherHandlerMap,
   type PlatformOperatingSystem,
 } from '@canopy/core-runtime';
+import type { z } from 'zod';
 import {
   CATALOG_GRANTS,
+  type CatalogSkillDependencyReadinessResultSchema,
   type CORE_CATALOG_SKILL_QUERY_DEFINITIONS,
   type CanopyCallerDescriptor,
   type CatalogSkillRow,
@@ -38,6 +46,7 @@ import { isDaemonRoutableCaller } from '../canopy-runtime/daemon-routable-caller
 import { skillLockMigrationSettled } from '../skills/lock-file';
 import { skillLinkGeneration } from '../skills/skill-link-log';
 import { skillMutationPending } from '../skills/skill-mutations';
+import { accountMcpConnectionsAvailable } from '../local-only/hosted-features';
 import { logMainProcessWarn } from './main-process-logging';
 import { getDataDir } from './paths';
 
@@ -276,13 +285,9 @@ export function withDaemonSkillReads(local: SkillReads): SkillReads {
     query: Ask<T>,
     fallback: () => T | Promise<T>,
   ): Promise<T> | T {
-    // skill-catalog-dispatch.ts mints this caller for the three skill page
-    // queries. The Portal has a separate principal shape and stays local.
-    const page =
-      caller.interfaceKind === 'desktop' &&
-      caller.clientInstanceId === 'electron-main-skill-catalog' &&
-      caller.principalId === 'local-desktop-user' &&
-      caller.authorityId === LOCAL_DESKTOP_AUTHORITY_ID;
+    // The dispatcher parses a fresh copy. Match the complete descriptor,
+    // including the grants, against the one the skill pages actually send.
+    const page = isDeepStrictEqual(caller, SKILL_CATALOG_DESKTOP_CALLER);
     return selected() && (isDaemonRoutableCaller(caller) || page)
       ? guardedRead(query, async (down) => {
           if (down)
@@ -448,4 +453,113 @@ export async function readWindowSkill(
     success: true,
     data: { frontmatter: reply.frontmatter, body: reply.body },
   };
+}
+
+/**
+ * `skills:read-raw` for main's own windows (CAN-9911): main's identity rule
+ * first (custom, built-in or a local-folder install), then the daemon's
+ * SKILL.md through `core.catalog.skill.file.read`. Anything the daemon
+ * declines, a binary file and an id the wire can't carry read in process,
+ * which also gives main's own not-found and invalid-id errors.
+ */
+export async function readWindowRawSkill(
+  skillId: string,
+  inProcess: () => Promise<string>,
+): Promise<string> {
+  if (!selected()) return inProcess();
+  // Loaded on use, like resource-lanes: the skill store and MCP status
+  // modules pull main's preferences store, which this route never needs.
+  const { parseRawSkillIdentity } = await import('../skills/skill-service');
+  const skill = parseRawSkillIdentity(skillId);
+  if (!skill || skill.sourceId.length > 512 || skill.skillName.length > 512)
+    return inProcess();
+  const reply = await guardedRead<
+    | Awaited<ReturnType<SkillReads['core.catalog.skill.file.read']>>
+    | 'down'
+    | null
+  >(
+    (session) =>
+      session.query('core.catalog.skill.file.read', {
+        skill,
+        filePath: 'SKILL.md',
+      }),
+    (down) => (down ? ('down' as const) : null),
+  );
+  if (reply === 'down') throw new Error(SKILLS_DOWN);
+  return reply && !reply.binary && !reply.truncated
+    ? reply.content
+    : inProcess();
+}
+
+/** Which hosts read the publisher catalog and skill dependency readiness from the daemon: all three. */
+export const DAEMON_SKILL_PEER_READ_PLATFORMS: Readonly<
+  Record<PlatformOperatingSystem, boolean>
+> = {
+  darwin: true,
+  linux: true,
+  win32: true,
+};
+function peerReadSelected(): boolean {
+  const platform = hostPlatform();
+  return (
+    platform !== null && DAEMON_SKILL_PEER_READ_PLATFORMS[platform] === true
+  );
+}
+
+/**
+ * `skills:marketplace-list` rows for main's own windows (CAN-9911): the
+ * daemon's `core.catalog.skill.publisher.list`, else main's own read. Main
+ * overlays its install records either way.
+ */
+export async function listWindowPublisherSkills(
+  inProcess: () => Promise<PublisherSkillSummary[]>,
+): Promise<PublisherSkillSummary[]> {
+  if (!peerReadSelected()) return inProcess();
+  const reply = await guardedRead<PublisherSkillSummary[] | 'down' | null>(
+    async (session) =>
+      (await session.query('core.catalog.skill.publisher.list', {})).skills,
+    (down) => (down ? ('down' as const) : null),
+  );
+  if (reply === 'down') throw new Error(SKILLS_DOWN);
+  return reply ?? inProcess();
+}
+
+/**
+ * `skills:dependency-readiness` for main's own windows (CAN-9911). As with
+ * the MCP status list, account MCP rows and any server whose health or
+ * sign-in main itself holds read in process, so the answer is what main's
+ * status-by-name would give.
+ */
+export async function readWindowSkillDependencies(
+  request: SkillDependencyReadinessRequest,
+  inProcess: () => Promise<PipelinePackageReadiness>,
+): Promise<PipelinePackageReadiness> {
+  if (!peerReadSelected()) return inProcess();
+  if (
+    request.dependencies.some(({ kind }) => kind === 'mcp') &&
+    accountMcpConnectionsAvailable()
+  )
+    return inProcess();
+  const reply = await guardedRead<
+    z.output<typeof CatalogSkillDependencyReadinessResultSchema> | 'down' | null
+  >(
+    (session) =>
+      session.query('core.catalog.skill.dependencyReadiness.get', {
+        dependencies: request.dependencies,
+      }),
+    (down) => (down ? ('down' as const) : null),
+  );
+  if (reply === 'down') throw new Error(SKILLS_DOWN);
+  if (!reply) return inProcess();
+  const { daemonMcpServerStatusNeedsLocalResolution } =
+    await import('../mcp/connection-status');
+  if (
+    reply.mcpStatuses.some(
+      (status) =>
+        status.handler === 'account' ||
+        daemonMcpServerStatusNeedsLocalResolution(status),
+    )
+  )
+    return inProcess();
+  return reply.readiness;
 }

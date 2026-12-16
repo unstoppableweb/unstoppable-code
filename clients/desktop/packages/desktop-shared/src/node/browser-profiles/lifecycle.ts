@@ -6,6 +6,7 @@ import {
   browserTaskOwnerIds,
   legacyBrowserPartition,
   legacyBrowserPartitionOwners,
+  ownsLegacyBrowserPartition,
   type BrowserTaskOwner,
 } from './owners';
 import { errorCode } from './storage';
@@ -18,6 +19,7 @@ export async function uniquelyOwnedLegacyPartition(
   dataRoot: string,
   owner: BrowserTaskOwner,
 ): Promise<string | undefined> {
+  if (!ownsLegacyBrowserPartition(owner)) return undefined;
   const partition = legacyBrowserPartition(owner.projectId, owner.worktreeId);
   const ownerKey = browserTaskOwnerKey(owner.scope);
   const owners = new Set(

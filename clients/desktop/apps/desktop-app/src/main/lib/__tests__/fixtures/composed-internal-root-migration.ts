@@ -1,6 +1,9 @@
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import {
+  lstat,
   mkdtemp,
+  readdir,
   realpath,
   readFile,
   writeFile,
@@ -10,7 +13,7 @@ import {
 import { tmpdir } from 'node:os';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve, sep } from 'node:path';
 import { WindowsColdInspectionError } from '@canopy/core-platform';
 import {
   migrateInternalRoot,
@@ -47,6 +50,58 @@ import canopy from '../../../../../../../brands/canopy/brand.json';
 import unstoppableCode from '../../../../../../../brands/unstoppable-code/brand.json';
 import { settleInternalRootW5 } from '../../internal-root-migration-maintenance';
 import { startedWorkers } from '../../../ledger/__tests__/fixtures/tsx-worker-threads';
+
+/**
+ * Stat-level rows of a source tree for a diagnostic diff (CAN-10259): paths and
+ * metadata, plus a digest of small w5/ files as the inventory fingerprint has.
+ * Never file contents. Windows attributes and security are not compared.
+ */
+async function describeTree(root: string): Promise<Map<string, string>> {
+  const rows = new Map<string, string>();
+  async function visit(path: string): Promise<void> {
+    const stat = await lstat(path);
+    const name = relative(root, path) || '.';
+    const w5 =
+      stat.isFile() &&
+      name.startsWith(`w5${sep}`) &&
+      stat.size <= 16 * 1024 * 1024;
+    rows.set(
+      name,
+      JSON.stringify({
+        kind: stat.isDirectory()
+          ? 'directory'
+          : stat.isFile()
+            ? 'file'
+            : 'other',
+        mode: stat.mode & 0o7777,
+        size: stat.isDirectory() ? undefined : stat.size,
+        mtimeMs: Math.floor(stat.mtimeMs),
+        sha256: w5
+          ? createHash('sha256')
+              .update(await readFile(path))
+              .digest('hex')
+          : undefined,
+      }),
+    );
+    if (stat.isDirectory())
+      for (const child of (await readdir(path)).sort())
+        await visit(join(path, child));
+  }
+  await visit(root);
+  return rows;
+}
+function treeDiff(
+  before: Map<string, string>,
+  after: Map<string, string>,
+): string[] {
+  const names = [...new Set([...before.keys(), ...after.keys()])].sort();
+  return names.flatMap((name) => {
+    const a = before.get(name);
+    const b = after.get(name);
+    if (a === b) return [];
+    return [`${name}: ${a ?? 'absent'} -> ${b ?? 'absent'}`];
+  });
+}
 
 export type ComposedMigrationOutcome = {
   brand: string;
@@ -94,6 +149,10 @@ export function defineComposedMigrationCases({
       let ownedChildPath: string;
       let nativeBuild: string | undefined;
       let settledFingerprint: string | undefined;
+      // Set when settleInternalRootW5 starts, so a refusal inside it is told apart.
+      let w5SettleEntered = false;
+      // The migration journal as W5 settlement began, after the migration prepared it.
+      let journalAtSettle: unknown;
       const phaseCases = [
         {
           brand: canopy,
@@ -285,6 +344,7 @@ export function defineComposedMigrationCases({
         identity = internalRootIdentity(home, canopy);
         host = internalRootFilesystemHost(ownedChildPath);
         settledFingerprint = undefined;
+        w5SettleEntered = false;
         activeCase = undefined;
         inspection = undefined;
         worker = createInternalRootMigrationWorker({
@@ -294,6 +354,8 @@ export function defineComposedMigrationCases({
             : { proveCold: (): Promise<void> => Promise.resolve() }),
           executableBrands: [canopy, unstoppableCode],
           recoverW5: async (source, qualification) => {
+            w5SettleEntered = true;
+            journalAtSettle = await worker.readJournal(identity);
             // CI substitutes admission only, as the legacy offline matrix does;
             // Windows still requires custody/process helpers and a real W5 writer.
             // The manual receipt must retain the worker-issued native callback.
@@ -896,6 +958,29 @@ export function defineComposedMigrationCases({
           };
           const unsettledFingerprint = (await worker.inventory(identity))
             .fingerprint;
+          const unsettledTree = await describeTree(identity.source);
+          // Prints which rows moved, so a desktop run shows the cause (CAN-10259).
+          async function reportSourceDiff(): Promise<string> {
+            const fingerprint = (await worker.inventory(identity)).fingerprint;
+            if (fingerprint !== unsettledFingerprint) {
+              const rows = treeDiff(
+                unsettledTree,
+                await describeTree(identity.source),
+              );
+              process.stdout.write(
+                `CAN-5942 source fingerprint changed ${JSON.stringify({
+                  case: caseName,
+                  scenario,
+                  rows: rows.length
+                    ? rows
+                    : [
+                        'no stat-level row changed: Windows attributes or security',
+                      ],
+                })}\n`,
+              );
+            }
+            return fingerprint;
+          }
           // Manual qualification splits barriers between brands; CI covers each
           // barrier for both. The final pass builds/publishes uninterrupted.
           // Entry proof cannot cover time spent acquiring coordination: recheck
@@ -987,6 +1072,11 @@ export function defineComposedMigrationCases({
                 identity.historicalSecure,
               );
             }
+            const destinationBefore = Boolean(
+              await statIfPresent(identity.destination),
+            );
+            w5SettleEntered = false;
+            journalAtSettle = undefined;
             const reached = await assertNativeOutcome(phase, () =>
               expectNativeError(
                 migrateInternalRoot(
@@ -1003,10 +1093,44 @@ export function defineComposedMigrationCases({
               ),
             );
             if (settledFingerprint) await assertRetained();
-            else
-              expect((await worker.inventory(identity)).fingerprint).toBe(
-                unsettledFingerprint,
+            else if (!reached && w5SettleEntered) {
+              // A cold refusal inside W5 settlement may leave W5's own
+              // resumable state behind; the migration's data stays untouched.
+              await reportSourceDiff();
+              expect(await worker.readJournal(identity)).toEqual(
+                journalAtSettle,
               );
+              expect(Boolean(await statIfPresent(identity.destination))).toBe(
+                destinationBefore,
+              );
+              expect(
+                await readFile(
+                  join(identity.source, 'preferences.json'),
+                  'utf8',
+                ),
+              ).toBe('{"theme":"dark"}');
+              expect(
+                await readFile(join(identity.historicalSecure, 'opaque')),
+              ).toEqual(Buffer.from([0, 255, 23]));
+              expect(
+                await statIfPresent(
+                  join(identity.source, 'w5/commit-log.sqlite'),
+                ),
+              ).not.toBeNull();
+              // The managed checkout's dirty and untracked files survive too.
+              expect(
+                await readFile(
+                  join(identity.source, 'checkout', 'tracked'),
+                  'utf8',
+                ),
+              ).toBe('dirty\n');
+              expect(
+                await readFile(
+                  join(identity.source, 'checkout', 'untracked'),
+                  'utf8',
+                ),
+              ).toBe('preserve\n');
+            } else expect(await reportSourceDiff()).toBe(unsettledFingerprint);
             if (!reached) return;
             receipts.push({
               brand: identity.brandId,

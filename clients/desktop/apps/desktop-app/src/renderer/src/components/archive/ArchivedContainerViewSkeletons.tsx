@@ -113,6 +113,7 @@ export function ArchivedAttachmentListSkeleton(): JSX.Element {
             key={filename}
             filename={filename}
             createdAt={SAMPLE_TIME}
+            onOpen={noop}
             onReveal={noop}
           />
         ))}

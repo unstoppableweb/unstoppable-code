@@ -14,16 +14,13 @@ import type { AppAdvisorToolKey } from './app-advisor-tools';
 import type { AppAdvisorAction } from '../types';
 import type { WorkerPipelineBotModeStep } from '@canopy/protocol/canopy-core';
 
-export const BOT_ACTION_CLASS_IDS = Object.freeze([
-  'read',
-  'local-change',
-  'external',
-  'merge',
-  'send-message',
-  'share-settings-delete',
-  'shell',
-] as const);
-export type BotActionClass = (typeof BOT_ACTION_CLASS_IDS)[number];
+// CAN-9199 L2-2: the class ids live in @canopy/protocol/bot-decisions,
+// shared with the daemon chat host.
+import type { BotActionClass } from '@canopy/protocol/bot-decisions';
+export {
+  BOT_ACTION_CLASS_IDS,
+  type BotActionClass,
+} from '@canopy/protocol/bot-decisions';
 export type BotActionClassification = BotActionClass | 'unclassified';
 
 const READ = 'read';

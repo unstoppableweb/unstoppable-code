@@ -334,6 +334,12 @@ export interface ModelHarnessInvocationOptions {
 }
 
 export interface ExecutionRuntime {
+  /**
+   * Runs before each local sandbox write and throws to refuse it (CAN-8965).
+   * The daemon's pipeline host composition supplies its ownership check;
+   * without it nothing is checked.
+   */
+  readonly admitLocalSandboxWrite?: () => void;
   /** Core-admitted, immutable identities; never a source of Ledger authority. */
   readonly nativeModelPlan?: readonly Readonly<
     WorkerPipelineNativeRouteEvidence['routes'][number]

@@ -1,4 +1,8 @@
 import { z } from 'zod';
+import {
+  DEFAULT_BOT_TRIGGER_LABEL_PATTERN,
+  isBotTriggerLabel,
+} from '../bots/bot-triggers';
 
 /**
  * A member's Linear account link (CAN-10227, Bot triggers CAN-9823): who the
@@ -81,9 +85,26 @@ export const linearAccountLinkSchema = z.looseObject({
   attentionReason: z.enum(LINEAR_LINK_ATTENTION_REASONS).nullable(),
   /** ISO 8601. */
   linkedAt: z.string().min(1),
+  /**
+   * Whether the workspace has the Unstoppable app installed (CAN-10221).
+   * Absent from an older web, which reads as installed.
+   */
+  appInstalled: z.boolean().optional(),
 });
 
 export type LinearAccountLink = z.infer<typeof linearAccountLinkSchema>;
+
+/** A computer paired for agents that Linear can connect to (CAN-10221). */
+export const linearLinkComputerSchema = z.looseObject({
+  /** The computer's remote id, as connection policies store it. */
+  remoteId: z.string().min(1),
+  name: z.string(),
+  online: z.boolean(),
+  /** The computer's relay device id, so a desktop can tell which is itself. */
+  deviceId: z.string().min(1).nullable().optional(),
+});
+
+export type LinearLinkComputer = z.infer<typeof linearLinkComputerSchema>;
 
 export const accountLinearLinksSchema = z.looseObject({
   available: z.boolean(),
@@ -91,6 +112,11 @@ export const accountLinearLinksSchema = z.looseObject({
   unavailableReason: z.enum(LINEAR_LINK_UNAVAILABLE_REASONS).nullable(),
   /** Active links, newest first: at most one per Linear workspace. */
   links: z.array(linearAccountLinkSchema),
+  /**
+   * Computers paired for agents (not pending removal) Connect may use
+   * (CAN-10221). Absent from an older web.
+   */
+  computers: z.array(linearLinkComputerSchema).optional(),
 });
 
 export type AccountLinearLinks = z.infer<typeof accountLinearLinksSchema>;
@@ -152,3 +178,63 @@ export const LINEAR_LINK_OUTCOMES = [
 ] as const;
 
 export type LinearLinkOutcome = (typeof LINEAR_LINK_OUTCOMES)[number];
+
+/**
+ * Bot trigger labels in the person's linked Linear workspaces (CAN-10221).
+ * The cloud reads and creates them with the workspace's Unstoppable app,
+ * never with the person's own Linear account, and only in workspaces the
+ * person has an active link to and the app is installed in.
+ */
+export const ACCOUNT_LINEAR_LABELS_PATH = `${ACCOUNT_LINEAR_LINKS_PATH}/labels`;
+
+/** The most label names the read returns. */
+export const LINEAR_LABELS_MAX = 250;
+
+/**
+ * `account.linear.labels.read`: existing label names for Change label, from
+ * the first 250 Linear lists per workspace, so a large workspace's list is
+ * not complete.
+ */
+export const accountLinearLabelsSchema = z.looseObject({
+  labels: z.array(z.string().refine(isBotTriggerLabel)).max(LINEAR_LABELS_MAX),
+});
+
+export type AccountLinearLabels = z.infer<typeof accountLinearLabelsSchema>;
+
+/**
+ * `account.linear.labels.ensure`: a Bot's default label, the only kind the
+ * app creates, created if missing.
+ */
+export const accountLinearLabelEnsureInputSchema = z.strictObject({
+  name: z.string().regex(DEFAULT_BOT_TRIGGER_LABEL_PATTERN),
+});
+
+export type AccountLinearLabelEnsureInput = z.infer<
+  typeof accountLinearLabelEnsureInputSchema
+>;
+
+/**
+ * Why a label wasn't ensured. `not_connected`: no active link to a
+ * workspace with the app installed. `refused`: Linear refused the app's
+ * create (its permissions there) and no such label exists. `unreachable`:
+ * Linear didn't answer. `too_many_requests`: too many calls, or too many
+ * labels created, for now.
+ */
+export const LINEAR_LABEL_ENSURE_REFUSALS = [
+  'not_connected',
+  'refused',
+  'unreachable',
+  'too_many_requests',
+] as const;
+
+export const accountLinearLabelEnsureResultSchema = z.discriminatedUnion('ok', [
+  z.strictObject({ ok: z.literal(true) }),
+  z.strictObject({
+    ok: z.literal(false),
+    reason: z.enum(LINEAR_LABEL_ENSURE_REFUSALS),
+  }),
+]);
+
+export type AccountLinearLabelEnsureResult = z.infer<
+  typeof accountLinearLabelEnsureResultSchema
+>;

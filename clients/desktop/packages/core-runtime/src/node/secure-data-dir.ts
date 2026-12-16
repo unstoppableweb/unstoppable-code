@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import type {
   BrandBuildIdentity,
   BrandCore,
@@ -103,12 +103,26 @@ export function resolveLegacyPatPaths(options: {
   readonly dataRoot: string;
   readonly environment: Readonly<Record<string, string | undefined>>;
 }): readonly string[] {
+  return resolveLegacyCredentialPaths({
+    ...options,
+    fileName: 'github-pat.enc',
+  });
+}
+
+/** A vault family row's legacy ciphertext (`legacy.fileName`), current then legacy folder. */
+export function resolveLegacyCredentialPaths(options: {
+  readonly dataRoot: string;
+  readonly environment: Readonly<Record<string, string | undefined>>;
+  readonly fileName: string;
+}): readonly string[] {
+  if (basename(options.fileName) !== options.fileName)
+    throw new TypeError('A legacy credential file name has no folder.');
   const current = resolveSecureDataDir(options).path;
   const dataRoot = resolve(
     dataDirectoryOverride(options.environment, 'CANOPY_DATA_DIR') ??
       options.dataRoot,
   );
   return [current, join(dataRoot, 'secure')].map((directory) =>
-    join(directory, 'github-pat.enc'),
+    join(directory, options.fileName),
   );
 }

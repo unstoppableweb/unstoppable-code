@@ -16,7 +16,10 @@ import type {
   PipelineScheduleApprovalFacts,
   WorkflowProvenanceVia,
 } from '@canopy/protocol/pipelines';
-import { nativeGrantContentHash } from '../automations/chat-automation-native-grant';
+import {
+  grantsAuthority,
+  nativeGrantContentHash,
+} from '../automations/chat-automation-native-grant';
 import {
   readPipelineLocalMetadata,
   recordPersonApprovalTakeover,
@@ -134,7 +137,7 @@ export async function stampPersonApproval(
     revision: stored.revision,
     ...(packageDigest === undefined ? {} : { packageDigest }),
   };
-  setUserPipelinePersonApproval(pipelineId, approval);
+  await setUserPipelinePersonApproval(pipelineId, approval, stored.revision);
   return approvalRecorded(pipelineId, approval);
 }
 
@@ -144,13 +147,13 @@ export async function stampPersonApproval(
  * wrote before runs that exact content as theirs. Nothing is recorded when
  * the pipeline has moved past that revision.
  */
-export function stampPersonAuthored(
+export async function stampPersonAuthored(
   pipelineId: string,
   committedRevision: number,
-): void {
+): Promise<void> {
   const stored = storedUserPipeline(pipelineId);
   if (stored === undefined || stored.revision !== committedRevision) return;
-  recordUserPipelinePersonAuthored(
+  await recordUserPipelinePersonAuthored(
     pipelineId,
     nativeGrantContentHash(stored.content),
   );
@@ -162,24 +165,23 @@ export function stampPersonAuthored(
  * restored content holds for its new revision; any other stays as it was,
  * and none clears the rolled-back write's stamp. Callers hold the guard.
  */
-export function restorePersonApproval(
+export async function restorePersonApproval(
   pipelineId: string,
   previous: PipelinePersonApproval | undefined,
   restoredRevision: number | undefined,
 ): Promise<void> {
-  if (restoredRevision === undefined) return Promise.resolve();
+  if (restoredRevision === undefined) return;
   const stored = storedUserPipeline(pipelineId);
-  if (stored === undefined || stored.revision !== restoredRevision)
-    return Promise.resolve();
-  setUserPipelinePersonApproval(
+  if (stored === undefined || stored.revision !== restoredRevision) return;
+  await setUserPipelinePersonApproval(
     pipelineId,
     previous === undefined
       ? null
       : nativeGrantContentHash(stored.content) === previous.contentHash
         ? { ...previous, revision: stored.revision }
         : previous,
+    stored.revision,
   );
-  return Promise.resolve();
 }
 
 /**
@@ -334,7 +336,7 @@ export function approvePipelineForSchedules(
       const metadata = userPipelineMetadata(pipelineId);
       if (
         metadata.agentAuthor !== undefined &&
-        metadata.nativeGrant !== undefined
+        grantsAuthority(metadata.nativeGrant)
       )
         return {
           success: false,
@@ -347,7 +349,7 @@ export function approvePipelineForSchedules(
         revision,
         ...(current === undefined ? {} : { packageDigest: current }),
       };
-      recordPersonApprovalTakeover(pipelineId, approval, via);
+      await recordPersonApprovalTakeover(pipelineId, approval, via);
       // Success only when the stamp reads back and no agent author remains.
       if (
         !approvalRecorded(pipelineId, approval) ||

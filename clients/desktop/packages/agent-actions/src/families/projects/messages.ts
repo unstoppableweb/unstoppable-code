@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { THINKING_LEVELS } from '@canopy/protocol/thinking';
+import { CHAT_THINKING_LEVELS } from '@canopy/protocol/thinking';
 import { agentExecutionHarnessSchema } from '../../execution-harness';
 
 // Opaque public IDs, validated without normalization.
@@ -118,7 +118,7 @@ export const projectsCreateTaskActionSchema = z
     /** With model: its own harness or one of its models.list harnessChoices. */
     executionHarness: agentExecutionHarnessSchema.optional(),
     /** A thinking level the chosen (or default) model lists in models.list. */
-    thinkingLevel: z.enum(THINKING_LEVELS).optional(),
+    thinkingLevel: z.enum(CHAT_THINKING_LEVELS).optional(),
     /** Completion watchers on the initial message; they notify the caller. */
     watchers: watchersSchema,
     /** Code projects: a new branch for the worktree. Default: generated. */
@@ -151,7 +151,7 @@ export const projectsCreateTaskChatActionSchema = z
     /** With model: its own harness or one of its models.list harnessChoices. */
     executionHarness: agentExecutionHarnessSchema.optional(),
     /** A thinking level the chosen (or default) model lists in models.list. */
-    thinkingLevel: z.enum(THINKING_LEVELS).optional(),
+    thinkingLevel: z.enum(CHAT_THINKING_LEVELS).optional(),
     /** Completion watchers on the initial message; they notify the caller. */
     watchers: watchersSchema,
   })

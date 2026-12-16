@@ -30,6 +30,32 @@ import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 
 let desktopService: Promise<PipelineDefinitionService> | undefined;
 
+type OwnerMetadataRead = 'core.pipeline.definition.metadata.read';
+
+/**
+ * Main's `core.pipeline.definition.*` handlers. Main never serves the
+ * owner's metadata read (CAN-9910 O3a): the daemon does, to main's owner
+ * session, and main's own reads stay local until O3a-R sends them there.
+ */
+export type DesktopPipelineDefinitionHandlers = Omit<
+  CorePipelineDefinitionHandlers,
+  'queries'
+> & {
+  readonly queries: Omit<
+    CorePipelineDefinitionHandlers['queries'],
+    OwnerMetadataRead
+  >;
+};
+
+function withoutOwnerMetadataRead(
+  handlers: CorePipelineDefinitionHandlers,
+): DesktopPipelineDefinitionHandlers {
+  const { 'core.pipeline.definition.metadata.read': daemonOnly, ...queries } =
+    handlers.queries;
+  void daemonOnly;
+  return { ...handlers, queries };
+}
+
 // Loaded on the first call: the sources import the pipeline, cloud and
 // sidebar modules, which import back into the runtime.
 export const desktopPipelineDefinitionHost: CorePipelineDefinitionHost = {
@@ -100,8 +126,10 @@ async function hiddenForCaller(
 export function createCorePipelineDefinitionAdapter(
   host: CorePipelineDefinitionHost = desktopPipelineDefinitionHost,
   hiddenFromAgents: AgentHiddenPipelines = desktopAgentHiddenPipelines,
-): CorePipelineDefinitionHandlers {
-  const handlers = createCorePipelineDefinitionHandlers(host);
+): DesktopPipelineDefinitionHandlers {
+  const handlers = withoutOwnerMetadataRead(
+    createCorePipelineDefinitionHandlers(host),
+  );
   const list = handlers.queries['core.pipeline.definition.list'];
   const get = handlers.queries['core.pipeline.definition.get'];
   const upsert = handlers.instructions['core.pipeline.definition.upsert'];
@@ -269,7 +297,7 @@ function narrowReplayReceipt(
 export function createDaemonCorePipelineDefinitionAdapter(
   route: DaemonPipelineDefinitionRoute,
   hiddenFromAgents: AgentHiddenPipelines = desktopAgentHiddenPipelines,
-): CorePipelineDefinitionHandlers {
+): DesktopPipelineDefinitionHandlers {
   const confirmedReceipts = new Set<string>();
   const replays: CorePipelineDefinitionReplayControls = {
     recordRecoveredReceipt: async (input) => {
@@ -323,6 +351,13 @@ export function createDaemonCorePipelineDefinitionAdapter(
         asOperationError(error);
       }
     },
+  };
+  // CAN-9910 O3a: the daemon serves this to main's owner session alone.
+  const metadataOwnerOnly = (): never => {
+    throw pipelineDefinitionError(
+      'core.pipeline.sourceUnavailable',
+      'Workflow metadata is served to the app only.',
+    );
   };
   return {
     queries: {
@@ -381,6 +416,7 @@ export function createDaemonCorePipelineDefinitionAdapter(
       },
     },
     instructions: {
+      'core.pipeline.definition.metadata.update': metadataOwnerOnly,
       'core.pipeline.definition.upsert': (params, context) => {
         const run = async (): ReturnType<
           DaemonPipelineDefinitionRoute['upsert']
@@ -565,8 +601,8 @@ export function createRoutedCorePipelineDefinitionAdapter(options: {
   readonly writeRoute: () => PipelineDefinitionWriteRoute | null;
   readonly hiddenFromAgents?: AgentHiddenPipelines;
   /** Main's handlers over its own sources; the desktop's by default. */
-  readonly local?: CorePipelineDefinitionHandlers;
-}): CorePipelineDefinitionHandlers {
+  readonly local?: DesktopPipelineDefinitionHandlers;
+}): DesktopPipelineDefinitionHandlers {
   const hiddenFromAgents =
     options.hiddenFromAgents ?? desktopAgentHiddenPipelines;
   const local =

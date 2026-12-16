@@ -6,8 +6,6 @@ import {
   type PlatformOperatingSystem,
 } from '@canopy/core-runtime';
 import {
-  CORE_CATALOG_PLUGIN_SHARED_READ_GRANT,
-  CORE_CATALOG_PLUGIN_SHARED_WRITE_GRANT,
   type CanopyCallerDescriptor,
   type PluginSharedCreateParams,
   type PluginSharedDeleteParams,
@@ -51,8 +49,27 @@ export type PluginSharedRoutedOutcome<TDaemon, TInProcess> =
   | { readonly routed: false; readonly result: TInProcess };
 
 const CONSUMER = 'catalog_plugin_shared' as const;
-const OP_PREFIX = 'core.catalog.plugin.shared.';
+const OP_PREFIX = 'core.catalog.plugin.shared.' as const;
 const owner = new AbortController();
+
+/**
+ * A hosted share family this route serves (CAN-9911 S2: shared skills too).
+ * Its peer-only grants are `<prefix>read` and `<prefix>write`.
+ */
+export interface SharedCloudRouteSpec {
+  readonly prefix: `core.${string}.`;
+  readonly platforms: Readonly<Record<PlatformOperatingSystem, boolean>>;
+  readonly clientIds: readonly [read: string, write: string];
+}
+
+const PLUGIN: SharedCloudRouteSpec = {
+  prefix: OP_PREFIX,
+  platforms: DAEMON_PLUGIN_SHARED_PLATFORMS,
+  clientIds: [
+    'electron-main:plugin-shared-read',
+    'electron-main:plugin-shared-write',
+  ],
+};
 
 /**
  * A window's call the daemon could not take before anything was sent
@@ -74,7 +91,10 @@ function wrapError(error: unknown): unknown {
  * before the op ran (`'outage'`). Anything else may follow a sent write, and
  * re-running it would write to the cloud twice (CAN-9911).
  */
-function isPreEffectDecline(error: unknown): boolean | 'outage' {
+function isPreEffectDecline(
+  error: unknown,
+  prefix: string,
+): boolean | 'outage' {
   if (!(error instanceof CanopyClientError)) return false;
   const { kind, code, message } = error.payload;
   if (
@@ -86,8 +106,8 @@ function isPreEffectDecline(error: unknown): boolean | 'outage' {
   }
   return (
     // The daemon's cloud account is not main's; nothing was sent.
-    code === `${OP_PREFIX}accountMismatch` ||
-    (kind === 'capability_unavailable' && code === `${OP_PREFIX}hostUnattached`)
+    code === `${prefix}accountMismatch` ||
+    (kind === 'capability_unavailable' && code === `${prefix}hostUnattached`)
   );
 }
 
@@ -115,10 +135,12 @@ function mayHaveSentHttpRequest(error: unknown): boolean {
  * call starting and its send. Thrown before any daemon send or in-process run,
  * so nothing reaches the cloud under an account the caller did not start on.
  */
-function accountChangedError(): CanopyOperationError {
+function accountChangedError(
+  prefix: SharedCloudRouteSpec['prefix'],
+): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'failed_precondition',
-    code: `${OP_PREFIX}accountMismatch`,
+    code: `${prefix}accountMismatch`,
     message: 'The signed-in Canopy account changed. Try again.',
     retry: { kind: 'never' },
   });
@@ -173,7 +195,8 @@ function bound<P extends { readonly _meta?: object }>(
  * in-process run's account binding. Remote Control keeps the in-process
  * fallback and checks capability before routing.
  */
-async function routeShared<TInProcess>(
+export async function routeShared<TInProcess>(
+  spec: SharedCloudRouteSpec,
   opSuffix: string,
   write: boolean,
   send: (
@@ -191,6 +214,7 @@ async function routeShared<TInProcess>(
   // bound to it, so a switch, sign-out or sign-in never moves the call onto
   // another account.
   const initiatingCloudAccountId = await initiatingCloudAccount();
+  const changed = (): CanopyOperationError => accountChangedError(spec.prefix);
   // A window's gate runs at most once: a pre-effect decline after it ran
   // falls back without checking again.
   let gate = windowGate;
@@ -206,13 +230,13 @@ async function routeShared<TInProcess>(
     PluginSharedRoutedOutcome<unknown, TInProcess>
   > => {
     if (!onInitiatingAccount(initiatingCloudAccountId)) {
-      throw accountChangedError();
+      throw changed();
     }
     return {
       routed: false,
       result: await runWithCanopyCloudAccountBinding(
         initiatingCloudAccountId,
-        accountChangedError,
+        changed,
         async () => {
           await runGate();
           return inProcess();
@@ -239,7 +263,7 @@ async function routeShared<TInProcess>(
         )
       : fallback();
   };
-  if (!DAEMON_PLUGIN_SHARED_PLATFORMS[platform]) return fallback();
+  if (!spec.platforms[platform]) return fallback();
   if (health.isLatched()) return outage();
   health.setConsumerEnabled(CONSUMER, true);
   // Null when the call stays in process (another data root, or no daemon
@@ -258,22 +282,21 @@ async function routeShared<TInProcess>(
     } else {
       const caller: CanopyCallerDescriptor = {
         principalId: 'local-desktop-user',
-        clientInstanceId: write
-          ? 'electron-main:plugin-shared-write'
-          : 'electron-main:plugin-shared-read',
+        clientInstanceId: spec.clientIds[write ? 1 : 0],
         authorityId: context.authorityId,
         interfaceKind: 'desktop',
         // Both grants are peer-only: the daemon gives them to this proven
         // desktop peer alone, so another peer sees the op unadvertised.
-        grants: write
-          ? [CORE_CATALOG_PLUGIN_SHARED_WRITE_GRANT.write]
-          : [CORE_CATALOG_PLUGIN_SHARED_READ_GRANT.read],
+        grants: [`${spec.prefix}${write ? 'write' : 'read'}`],
       };
       const conn = await getElectronDaemonConnections().get(
         caller,
         owner.signal,
       );
-      daemon = conn.client.manifest.has('operations', `${OP_PREFIX}${opSuffix}`)
+      daemon = conn.client.manifest.has(
+        'operations',
+        `${spec.prefix}${opSuffix}`,
+      )
         ? { client: conn.client, signal: conn.signal }
         : null;
     }
@@ -295,7 +318,7 @@ async function routeShared<TInProcess>(
   }
   // CAN-9911: the admission wait never moves the call onto another account.
   if (!onInitiatingAccount(initiatingCloudAccountId)) {
-    throw accountChangedError();
+    throw changed();
   }
   // Signed out at the start: no account to bind, so the call runs in process
   // (bound to signed out).
@@ -306,14 +329,14 @@ async function routeShared<TInProcess>(
   await runGate();
   await beforeDaemonSend?.();
   if (!onInitiatingAccount(expectedCloudAccountId)) {
-    throw accountChangedError();
+    throw changed();
   }
   try {
     const result = await send(client, signal, expectedCloudAccountId);
     if (write) noteCloudWriteSent();
     return { routed: true, result };
   } catch (error) {
-    const declined = isPreEffectDecline(error);
+    const declined = isPreEffectDecline(error, spec.prefix);
     if (declined) return declined === 'outage' ? outage() : fallback();
     if (!write) {
       const reason = daemonUnreachableReason(
@@ -335,6 +358,7 @@ export function daemonPluginSharedList<TInProcess>(
   windowGate?: () => Promise<void>,
 ): Promise<PluginSharedRoutedOutcome<unknown, TInProcess>> {
   return routeShared(
+    PLUGIN,
     'list',
     false,
     (c, signal, account) =>
@@ -353,6 +377,7 @@ export function daemonPluginSharedGet<TInProcess>(
   windowGate?: () => Promise<void>,
 ): Promise<PluginSharedRoutedOutcome<unknown, TInProcess>> {
   return routeShared(
+    PLUGIN,
     'get',
     false,
     (c, signal, account) =>
@@ -371,6 +396,7 @@ export function daemonPluginSharedCreate<TInProcess>(
   windowGate?: () => Promise<void>,
 ): Promise<PluginSharedRoutedOutcome<unknown, TInProcess>> {
   return routeShared(
+    PLUGIN,
     'create',
     true,
     (c, signal, account) =>
@@ -392,6 +418,7 @@ export function daemonPluginSharedUpdate<TInProcess>(
   windowGate?: () => Promise<void>,
 ): Promise<PluginSharedRoutedOutcome<unknown, TInProcess>> {
   return routeShared(
+    PLUGIN,
     'update',
     true,
     (c, signal, account) =>
@@ -413,6 +440,7 @@ export function daemonPluginSharedDelete<TInProcess>(
   windowGate?: () => Promise<void>,
 ): Promise<PluginSharedRoutedOutcome<unknown, TInProcess>> {
   return routeShared(
+    PLUGIN,
     'delete',
     true,
     (c, signal, account) =>
@@ -434,6 +462,7 @@ export function daemonPluginSharedPublishToPublic<TInProcess>(
   windowGate?: () => Promise<void>,
 ): Promise<PluginSharedRoutedOutcome<unknown, TInProcess>> {
   return routeShared(
+    PLUGIN,
     'publishToPublic',
     true,
     (c, signal, account) =>
@@ -457,6 +486,7 @@ export function daemonPluginSharedRevokePublic<TInProcess>(
   windowGate?: () => Promise<void>,
 ): Promise<PluginSharedRoutedOutcome<unknown, TInProcess>> {
   return routeShared(
+    PLUGIN,
     'revokePublic',
     true,
     (c, signal, account) =>

@@ -24,8 +24,14 @@ const policy = {
   normalizeResourceContextSubjectName,
 };
 
+/** The organization a hosted resource's owner belongs to, or null. */
+export function ownerOrganizationId(owner: unknown): string | null {
+  const classified = classifyResourceOwner(owner, { strict: true });
+  return typeof classified === 'object' ? classified.organizationId : null;
+}
+
 /** The custody record as main's account store reads it for the policy. */
-async function readAccount(
+export async function readResourceContextAccount(
   cloudAccount: DaemonCloudAccountServices,
 ): Promise<ResourceContextAccount> {
   const read = await cloudAccount.custody.read();
@@ -78,7 +84,7 @@ export function createDaemonCollectionResourceContextGuard(options: {
   return createDaemonResourceContextGuard({
     policy,
     context,
-    account: () => readAccount(cloudAccount),
+    account: () => readResourceContextAccount(cloudAccount),
     findReceipt: (family, localId) =>
       findLocalInstallReceipt(receipts, family, localId),
     // Bounded at 15 s, and over once the caller has gone.

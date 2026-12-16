@@ -141,6 +141,11 @@ export type DaemonChatTurnResumeLauncher = (request: {
   readonly userMessageId: string;
   readonly attemptId: string;
   readonly isCurrent: () => boolean;
+  /**
+   * CAN-9199 L2-1': whether the offer is still current, without taking it
+   * (`isCurrent` marks it dispatched). Absent, `isCurrent` is used.
+   */
+  readonly isOffered?: () => boolean;
   readonly context: CanopyHandlerContext;
 }) => Promise<boolean>;
 
@@ -438,6 +443,7 @@ export function createDaemonChatLiveTurnModule(
               attemptId,
               executionId,
             ),
+          isOffered: isCurrent,
           context,
         });
         return dispatched;

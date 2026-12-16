@@ -9,6 +9,7 @@
  */
 import {
   APP_ADVISOR_BOT_ID,
+  BOT_PRIMARY_SCOPE_ID,
   isBotProjectId,
   projectIdForBotId,
 } from '@canopy/protocol/chat-targets';
@@ -56,12 +57,104 @@ export function seenBotChat(): SeenBotChat | null {
   return { projectId: projectIdForBotId(botId), worktreeId };
 }
 
-/** Whether this Bot chat is seen right now. */
-export function isBotChatSeen(projectId: string, worktreeId: string): boolean {
-  const seen = seenBotChat();
+/**
+ * The chat on screen in the seen Bot's Primary scope (CAN-10248): the Bot
+ * renderer's own active tab, passed in, or in the main renderer the chat the
+ * Bot page last reported, which only the Orchestrator's page reports. Null
+ * when it is not known, so nothing there is read on a guess.
+ */
+export function seenPrimaryScopeChatId(
+  activeTabId: string | null | undefined,
+): string | null {
+  if (__chatStoreSurface === 'app-advisor') return activeTabId ?? null;
+  const slice: unknown =
+    useCurrentUiStateStore.getState().slices['appAdvisor.window'];
+  if (typeof slice !== 'object' || slice === null) return null;
+  const chatId: unknown = Reflect.get(slice, 'activeChatId');
+  return typeof chatId === 'string' && chatId !== '' ? chatId : null;
+}
+
+// The Bot whose page is moving onto a chat of its Primary scope in this
+// renderer (CAN-10248): until that chat's tab is the active one, it is the
+// chat on screen, never the tab the scope last showed. A move names its
+// chat, or none for the Primary. The newest move owns it, so an earlier move
+// that ends later never clears it.
+let scopeLanding: {
+  readonly projectId: string;
+  readonly chatId: string | null;
+  readonly token: number;
+} | null = null;
+let scopeLandingToken = 0;
+
+/**
+ * Bot renderer: the page starts moving onto a chat of this Bot's Primary
+ * scope, the Primary when `chatId` is null. Returns the end of that move,
+ * which clears it only while it is still the newest.
+ */
+export function beginBotScopeLanding(
+  projectId: string,
+  chatId: string | null = null,
+): () => void {
+  scopeLandingToken += 1;
+  const token = scopeLandingToken;
+  scopeLanding = { projectId, chatId, token };
+  return (): void => {
+    if (scopeLanding?.token === token) scopeLanding = null;
+  };
+}
+
+/**
+ * The chat the page is moving onto in this Bot project's Primary scope, or
+ * undefined when it is not moving there (or its Primary tab isn't loaded).
+ */
+export function botScopeLandingChatId(
+  projectId: string,
+  scope: SeenBotChatScope | undefined,
+): string | undefined {
+  if (scopeLanding?.projectId !== projectId) return undefined;
   return (
-    seen !== null &&
-    seen.projectId === projectId &&
-    seen.worktreeId === worktreeId
+    scopeLanding.chatId ?? scope?.tabs.find((tab) => tab.role === 'primary')?.id
   );
+}
+
+/** The tabs of the Work Entry a chat is in, as the chat store holds them. */
+export interface SeenBotChatScope {
+  readonly activeTabId?: string | null;
+  readonly tabs: readonly { readonly id: string; readonly role?: 'primary' }[];
+}
+
+/**
+ * Whether this Bot chat is seen right now. In a Bot's Primary scope only the
+ * chat on screen is seen, so a reply in a chat beside the Primary stays
+ * unread while the Primary shows (CAN-10248); while the page moves onto one
+ * of its chats, that chat is the one on screen.
+ */
+export function isBotChatSeen(
+  projectId: string,
+  worktreeId: string,
+  chat?: {
+    readonly chatId: string;
+    readonly scope: SeenBotChatScope | undefined;
+  },
+): boolean {
+  const seen = seenBotChat();
+  if (
+    seen === null ||
+    seen.projectId !== projectId ||
+    seen.worktreeId !== worktreeId
+  )
+    return false;
+  if (worktreeId !== BOT_PRIMARY_SCOPE_ID || chat === undefined) return true;
+  // Not landing, or landing on a Primary tab that isn't loaded yet: the tab
+  // the scope shows.
+  const shown =
+    botScopeLandingChatId(projectId, chat.scope) ??
+    seenPrimaryScopeChatId(chat.scope?.activeTabId);
+  if (shown !== null) return shown === chat.chatId;
+  // Not known in the Bot renderer (its scope not loaded yet): nothing in it
+  // is on screen yet. Not known in the main window's mirror (a custom Bot's
+  // page reports no chat): the scope as a whole, as before, while the Bot
+  // renderer, which knows its own tab, owns the canonical read and unread
+  // state the mirror follows.
+  return __chatStoreSurface !== 'app-advisor';
 }

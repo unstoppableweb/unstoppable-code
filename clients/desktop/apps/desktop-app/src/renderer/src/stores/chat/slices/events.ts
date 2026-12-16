@@ -1254,7 +1254,10 @@ export const createEventsSlice: StateCreator<
         };
 
         const isResult = isUnreadBoundary;
-        const replyInView = isBotChatSeen(event.projectId, event.worktreeId);
+        const replyInView = isBotChatSeen(event.projectId, event.worktreeId, {
+          chatId,
+          scope: wc,
+        });
 
         const applyMirrorEvent = (tab: ChatTab): ChatTab => {
           let nextTab = applyAppAdvisorMirrorNavEvent(tab, data);
@@ -1476,7 +1479,10 @@ export const createEventsSlice: StateCreator<
             wc.activeTabId === chatId &&
             !activeChatHidden;
           const shouldMarkUnread = isBotTarget
-            ? !isBotChatSeen(event.projectId, event.worktreeId)
+            ? !isBotChatSeen(event.projectId, event.worktreeId, {
+                chatId,
+                scope: wc,
+              })
             : !planExploreActiveChatVisible &&
               !codeReviewActiveChatVisible &&
               (wc.activeTabId !== chatId ||
@@ -1581,7 +1587,10 @@ export const createEventsSlice: StateCreator<
         isVisibleCodeReviewChat(event.projectId, event.worktreeId) &&
         wc.activeTabId === chatId;
       const targetNotVisible = isBotTargetForKey
-        ? !isBotChatSeen(event.projectId, event.worktreeId)
+        ? !isBotChatSeen(event.projectId, event.worktreeId, {
+            chatId,
+            scope: wc,
+          })
         : !planExploreActiveChatVisibleForKey &&
           !codeReviewActiveChatVisibleForKey &&
           key !== visibleKey;

@@ -2,7 +2,7 @@
 //
 // Drives a local-only desktop build through the core local flow (a project
 // from a folder, a worktree, one chat turn, Settings and the model picker)
-// and proves that Electron and B2 made no outbound request except the expected
+// and proves that Electron made no outbound request except the expected
 // canaries, and that child processes honoring the proxy variables
 // made none.
 //
@@ -339,7 +339,7 @@ test('a local-only build reaches no host but loopback through workspace, worktre
       readEgressLog(roots.data)
         .map(({ host, source }) => `${source} ${host}`)
         .sort(),
-      'Electron or B2 tried to reach a host other than the expected canaries; see the attached egress log.',
+      'Electron tried to reach a host other than the expected canaries; see the attached egress log.',
     ).toEqual(expectedCanaries);
     // Spike 3: with the opt-out environment, child processes that honor the
     // proxy variables (agent CLIs, git, gh) attempt no connection at all.
@@ -425,11 +425,10 @@ test('a fresh local-only profile without Codex imports a Claude project and comp
     });
     const { electronApp, window } = app;
 
-    // Every child process main or B2 starts goes through ChildProcess#spawn.
-    // Record each attempt to start the configured Codex executable in BOTH the
-    // in split-process mode — CAN-9874), then prove the patch is live in each
-    // process with a canary spawn of the configured missing executable before
-    // clearing the canary entry. Earlier startup launches and other processes
+    // Every child process the shell starts goes through ChildProcess#spawn.
+    // Record each attempt to start the configured Codex executable in the
+    // shell, then prove the patch is live with a canary spawn of the
+    // configured missing executable before clearing the canary entry. Earlier startup launches and other processes
     // (the core daemon) are not observed here.
     const expectedCodexExecutable = path.join(
       roots.providerHome,
@@ -578,7 +577,7 @@ test('a fresh local-only profile without Codex imports a Claude project and comp
       }),
     );
 
-    // Verify neither the shell nor B2 tried to start the missing Codex binary.
+    // Verify the shell did not try to start the missing Codex binary.
     expect(
       await electronApp.evaluate(
         () => globalThis.__localOnlyCodexSpawnAttempts,
@@ -588,7 +587,7 @@ test('a fresh local-only profile without Codex imports a Claude project and comp
     await app.close();
     expect(
       readEgressLog(roots.data),
-      'Electron or B2 tried to reach a non-loopback host; see the attached egress log.',
+      'Electron tried to reach a non-loopback host; see the attached egress log.',
     ).toEqual([]);
     expect(
       Object.keys(proxy.summary().byHost),

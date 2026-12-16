@@ -17,6 +17,35 @@ function decline(): never {
   throw new SkillStoreReadRefusedError('read_failed');
 }
 
+const SKILL_READ_CONCURRENCY = 4;
+
+// Settle one small batch at a time. Consume in tree order so the first
+// duplicate still wins and a failed file prevents starting another batch.
+async function* readSkillDocuments(
+  paths: string[][],
+  base: string,
+  get: ReadPublic,
+): AsyncGenerator<{ parts: string[]; raw: Buffer }> {
+  for (let i = 0; i < paths.length; i += SKILL_READ_CONCURRENCY) {
+    const batch = paths.slice(i, i + SKILL_READ_CONCURRENCY);
+    const results = await Promise.allSettled(
+      batch.map(async (parts) => ({
+        parts,
+        raw: await get(
+          base + parts.map(encodeURIComponent).join('/'),
+          SKILL_STORE_MAX_FILE_BYTES,
+        ),
+      })),
+    );
+    for (const result of results) {
+      if (result.status === 'rejected') throw result.reason;
+      const { parts, raw } = result.value;
+      if (!raw || !isUtf8(raw)) return decline();
+      yield { parts, raw };
+    }
+  }
+}
+
 // Follow the desktop source parser for ordinary GitHub references. Anything
 // ambiguous, private, incomplete or beyond this read budget goes to main.
 export async function discoverSkills(
@@ -66,7 +95,7 @@ export async function discoverSkills(
     const seen = new Set<string>();
     const skills: CatalogSkillDiscoverResult['skills'] = [];
     let hasMarketplace = false;
-    let count = 0;
+    const paths: string[][] = [];
     const entries: unknown[] = tree.tree;
     for (const entry of entries) {
       if (
@@ -88,23 +117,17 @@ export async function discoverSkills(
         continue;
       const parts = path.split('/');
       if (
-        ++count > 128 ||
+        paths.length >= 128 ||
         parts.some(
           (part) =>
             !part || part === '.' || part === '..' || /[?#%\\]/.test(part),
         )
       )
         return decline();
-      const raw = await get(
-        'https://raw.githubusercontent.com/' +
-          source +
-          '/' +
-          branch +
-          '/' +
-          parts.map(encodeURIComponent).join('/'),
-        SKILL_STORE_MAX_FILE_BYTES,
-      );
-      if (!raw || !isUtf8(raw)) return decline();
+      paths.push(parts);
+    }
+    const base = `https://raw.githubusercontent.com/${source}/${branch}/`;
+    for await (const { parts, raw } of readSkillDocuments(paths, base, get)) {
       const { name, description, metadata } = skillFrontmatter(
         raw.toString('utf8'),
       );

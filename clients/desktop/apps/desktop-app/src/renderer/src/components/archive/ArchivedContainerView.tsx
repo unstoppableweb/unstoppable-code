@@ -64,9 +64,7 @@ import { DESKTOP_COST_NAVIGATOR } from '@/lib/cost/cost-navigator';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 import { InlineDeleteConfirm } from '@/components/activity/workspace-items-shared';
 import { LoadingSpinner } from '@/components/shared/loading/spinners/LoadingSpinner';
-import { AttachmentPreviewPopover } from '@/components/shared/AttachmentPreviewPopover';
 import { ArchivedAttachmentViewer } from './ArchivedAttachmentViewer';
-import { useAttachmentHover } from '@/hooks/useAttachmentHover';
 import {
   DelayedLoadingPlaceholder,
   Disclosure,
@@ -648,17 +646,6 @@ export function ArchivedContainerView({
       ? (plans?.find((plan) => plan.id === selectedPlanId) ?? null)
       : null;
 
-  const {
-    hoveredPath,
-    anchorRef,
-    handleMouseEnter: attachmentMouseEnter,
-    handleMouseLeave: attachmentMouseLeave,
-    popoverMouseEnter,
-    popoverMouseLeave,
-  } = useAttachmentHover();
-  const hoveredAttachment = hoveredPath
-    ? attachments?.find((attachment) => attachment.absolutePath === hoveredPath)
-    : undefined;
   const [openedAttachmentPath, setOpenedAttachmentPath] = useState<
     string | null
   >(null);
@@ -1376,13 +1363,9 @@ export function ArchivedContainerView({
                   key={attachment.filename}
                   filename={attachment.filename}
                   createdAt={attachment.createdAt}
-                  onMouseEnter={(event): void =>
-                    attachmentMouseEnter(
-                      attachment.absolutePath,
-                      event.currentTarget,
-                    )
+                  onOpen={() =>
+                    setOpenedAttachmentPath(attachment.absolutePath)
                   }
-                  onMouseLeave={attachmentMouseLeave}
                   onReveal={() =>
                     void window.api.showInFinder({
                       absolutePath: attachment.absolutePath,
@@ -1390,22 +1373,6 @@ export function ArchivedContainerView({
                   }
                 />
               ))}
-              {hoveredPath && (
-                <AttachmentPreviewPopover
-                  absolutePath={hoveredPath}
-                  filename={hoveredAttachment?.filename}
-                  sizeBytes={hoveredAttachment?.sizeBytes}
-                  createdAt={hoveredAttachment?.createdAt}
-                  anchorRef={anchorRef}
-                  onOpen={() => {
-                    if (hoveredAttachment) {
-                      setOpenedAttachmentPath(hoveredAttachment.absolutePath);
-                    }
-                  }}
-                  onMouseEnter={popoverMouseEnter}
-                  onMouseLeave={popoverMouseLeave}
-                />
-              )}
             </div>
           )}
         </div>

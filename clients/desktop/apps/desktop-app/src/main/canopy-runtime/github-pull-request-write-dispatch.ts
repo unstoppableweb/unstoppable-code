@@ -254,7 +254,8 @@ function capturedCreate(
 }
 
 /*
- * A window's create or base update on the daemon (CAN-9827). Each answers
+ * A create or base update on the daemon (CAN-9827), for every caller main
+ * admitted (CAN-9913 R1 DEBT). Each answers
  * null only when the route sent nothing, so the in-process projection below
  * it runs; otherwise it returns the daemon's answer or throws, and the
  * function that called it returns or throws with it, never reaching a direct
@@ -483,10 +484,11 @@ function mergePullRequestDirectly(
 }
 
 /**
- * A window's merge on the daemon (CAN-9912), or null when nothing was sent and
- * the in-process projection below runs. The revision is read on the daemon
- * itself, with no in-process read: a daemon that cannot read the pull request
- * (no credential in its vault, unreachable, any refusal) is sent nothing. A
+ * A merge on the daemon (CAN-9912; every admitted caller, CAN-9913 R1 DEBT),
+ * or null when nothing was sent and the in-process projection below runs. The
+ * revision is read on the daemon itself, with no in-process read: an outage
+ * on that read refuses as `unavailable`; a daemon that otherwise cannot read
+ * the pull request (no credential in its vault, any refusal) is sent nothing. A
  * pull request the core's precondition would refuse (draft, closed, unknown
  * mergeability, review or checks pending) keeps the in-process path and its
  * legacy writer, as today. The daemon picks the repository's preferred
@@ -512,7 +514,9 @@ async function routedMerge(
             forMerge: true,
           }),
         );
-      } catch {
+      } catch (error) {
+        // CAN-9913: an outage on the daemon's own read merges nowhere.
+        if (isDaemonPullRequestOutage(error)) throw writeUnavailable();
         return null;
       }
       wasMerged = current.state === 'merged';
@@ -621,7 +625,7 @@ export interface PullRequestCloseInput {
 
 /**
  * Closes a pull request for an IPC-initiated workflow (such as the PR
- * splitter) through `core.pullRequest.close`, which routes window callers to
+ * splitter) through `core.pullRequest.close`, which routes every caller to
  * `core-daemon` via `routePullRequestLifecycleWritesToDaemon` on every
  * platform `DAEMON_PULL_REQUEST_WRITE_PLATFORMS` selects (macOS, Linux and
  * Windows).
@@ -685,7 +689,7 @@ export async function closePullRequestForIpc(
   let expectedRevision = current.revision;
   if (input.comment && !postedCloseComments.has(commentKey)) {
     // Refuse a daemon outage before posting the closing comment (CAN-9913).
-    await preflightPullRequestLifecycleWrite(caller);
+    await preflightPullRequestLifecycleWrite();
     await postPrCommentForRepo(
       input.repoPath,
       input.prNumber,

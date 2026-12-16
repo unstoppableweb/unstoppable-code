@@ -165,6 +165,244 @@ describe('on Windows without a startup claim', () => {
     ...(signal && { signal }),
   });
 
+  // CAN-10258: two daemons started on a packaged Windows launch.
+  it('starts one daemon when launches overlap in one process, and the later one attaches', async () => {
+    const world = new ScriptedDaemon();
+    const both = Promise.all([
+      launch(world, unclaimed(world)),
+      launch(world, unclaimed(world)),
+    ]);
+    await jest.advanceTimersByTimeAsync(2_000);
+    const [first, second] = await both;
+    expect(world.count('spawn')).toBe(1);
+    expect(first).toMatchObject({
+      started: true,
+      descriptor: descriptorFor(900),
+    });
+    expect(second).toMatchObject({
+      started: false,
+      descriptor: descriptorFor(900),
+    });
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('keeps later launches behind the earlier one when a waiting launch is cancelled', async () => {
+    const world = new ScriptedDaemon();
+    const abort = new AbortController();
+    const first = launch(world, unclaimed(world));
+    const cancelled = launch(world, unclaimed(world, abort.signal)).catch(
+      (error: unknown) => toCanopyClientError(error).payload,
+    );
+    const third = launch(world, unclaimed(world));
+    abort.abort();
+    await jest.advanceTimersByTimeAsync(2_000);
+    expect(await cancelled).toMatchObject({ kind: 'cancelled' });
+    expect(await first).toMatchObject({ started: true });
+    expect(await third).toMatchObject({
+      started: false,
+      descriptor: descriptorFor(900),
+    });
+    expect(world.count('spawn')).toBe(1);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('keeps the turn until a cancelled launch has rolled back its late spawn', async () => {
+    const world = new ScriptedDaemon();
+    const spawn = world.defer('spawn');
+    const abort = new AbortController();
+    const first = launch(world, unclaimed(world, abort.signal)).catch(
+      (error: unknown) => toCanopyClientError(error).payload,
+    );
+    const second = launch(world, unclaimed(world));
+    await jest.advanceTimersByTimeAsync(0);
+    expect(world.count('spawn')).toBe(1);
+    abort.abort();
+    expect(await first).toMatchObject({ kind: 'cancelled' });
+    await jest.advanceTimersByTimeAsync(100);
+    spawn.open();
+    await jest.advanceTimersByTimeAsync(2_000);
+    expect(await second).toMatchObject({ started: true });
+    const rolledBack = world.events.indexOf('terminate:900');
+    expect(rolledBack).toBeGreaterThan(-1);
+    expect(
+      world.events.slice(0, rolledBack).filter((event) => event === 'spawn'),
+    ).toHaveLength(1);
+    expect(world.count('spawn')).toBe(2);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  /** Settles a launch into a box, so a hung launch fails an assertion, not the test timeout. */
+  const settle = (
+    launching: Promise<CanopyDaemonLaunchResult<string>>,
+  ): { outcome?: Outcome } => {
+    const box: { outcome?: Outcome } = {};
+    void launching.then(
+      (value) => void (box.outcome = value),
+      (error: unknown) =>
+        void (box.outcome = { error: toCanopyClientError(error).payload }),
+    );
+    return box;
+  };
+
+  it('attaches to a published daemon while a cancelled spawn is still pending', async () => {
+    const world = new ScriptedDaemon();
+    const spawn = world.defer('spawn');
+    const abort = new AbortController();
+    const first = settle(launch(world, unclaimed(world, abort.signal)));
+    await jest.advanceTimersByTimeAsync(0);
+    abort.abort();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(first.outcome).toMatchObject({ error: { kind: 'cancelled' } });
+    // Another process publishes a healthy daemon while ours is still spawning.
+    world.publish(7);
+    const second = settle(launch(world, unclaimed(world)));
+    await jest.advanceTimersByTimeAsync(2_000);
+    expect(second.outcome).toMatchObject({
+      started: false,
+      descriptor: descriptorFor(7),
+    });
+    spawn.open();
+    await jest.advanceTimersByTimeAsync(6_000);
+    expect(world.count('spawn')).toBe(1);
+    expect(world.count('terminate:900')).toBe(1);
+  });
+
+  it('spawns no second daemon until a child whose rollback failed has exited', async () => {
+    const world = new ScriptedDaemon();
+    world.child = (): void => {};
+    world.terminateExits = false;
+    const spawn = world.defer('spawn');
+    const abort = new AbortController();
+    const first = settle(launch(world, unclaimed(world, abort.signal)));
+    await jest.advanceTimersByTimeAsync(0);
+    abort.abort();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(first.outcome).toMatchObject({ error: { kind: 'cancelled' } });
+    spawn.open();
+    // The cleanup deadline passes with the child still alive.
+    await jest.advanceTimersByTimeAsync(6_000);
+    expect(world.live.has(900)).toBe(true);
+    const second = settle(launch(world, unclaimed(world)));
+    await jest.advanceTimersByTimeAsync(2_000);
+    expect(world.count('spawn')).toBe(1);
+    expect(second.outcome).toMatchObject({
+      error: { kind: 'deadline_exceeded' },
+    });
+    world.exit(900);
+    world.child = (pid): void =>
+      void setTimeout(() => world.live.has(pid) && world.publish(pid), 10);
+    const third = settle(launch(world, unclaimed(world)));
+    await jest.advanceTimersByTimeAsync(2_000);
+    expect(third.outcome).toMatchObject({ started: true });
+    expect(world.count('spawn')).toBe(2);
+  });
+
+  it('lets a waiting launch spawn once the holder child exits unpublished', async () => {
+    const world = new ScriptedDaemon();
+    world.pids.push(900, 901);
+    // The first child exits before publishing; the replacement publishes and stays up.
+    world.child = (pid): void => {
+      if (pid === 900) void setTimeout(() => world.exit(pid), 10);
+      else
+        void setTimeout(() => {
+          if (world.live.has(pid)) world.publish(pid);
+        }, 10);
+    };
+    const liveAtAttach: boolean[] = [];
+    const attach: typeof world.attach = (endpoint, setup) => {
+      liveAtAttach.push(world.live.has(901));
+      return world.attach(endpoint, setup);
+    };
+    const first = settle(launch(world, { ...unclaimed(world), attach }));
+    const second = settle(launch(world, { ...unclaimed(world), attach }));
+    await jest.advanceTimersByTimeAsync(2_000);
+    expect(second.outcome).toMatchObject({
+      started: true,
+      descriptor: descriptorFor(901),
+    });
+    expect(first.outcome).toMatchObject({
+      started: false,
+      descriptor: descriptorFor(901),
+    });
+    expect(liveAtAttach).toEqual([true, true]);
+    expect(world.live.has(901)).toBe(true);
+    expect(world.count('terminate:901')).toBe(0);
+    expect(world.count('spawn')).toBe(2);
+  });
+
+  it('names the block when a failed exit observer keeps the lease', async () => {
+    const world = new ScriptedDaemon();
+    world.child = (): void => {};
+    // Its own root: this lease is kept for the life of the process.
+    const dataRootHash = 'c'.repeat(64);
+    const observerFails = {
+      descriptor: world.descriptor,
+      supervisor: {
+        ...world.supervisor,
+        spawnDaemon: (): Promise<CanopySpawnedDaemon> => {
+          const exited = Promise.reject(new Error('exit observer failed'));
+          exited.catch(() => {});
+          return Promise.resolve({ pid: 900, exited });
+        },
+      },
+    };
+    const first = settle(
+      launch(world, {
+        ...unclaimed(world),
+        ports: observerFails,
+        dataRootHash,
+      }),
+    );
+    await jest.advanceTimersByTimeAsync(8_000);
+    expect(first.outcome).toHaveProperty('error');
+    const second = settle(launch(world, { ...unclaimed(world), dataRootHash }));
+    await jest.advanceTimersByTimeAsync(2_000);
+    expect(second.outcome).toMatchObject({
+      error: {
+        kind: 'failed_precondition',
+        message: 'Core startup is blocked until restart.',
+      },
+    });
+    expect(world.count('spawn')).toBe(0);
+  });
+
+  it('names the block when an unconfirmed spawn cleanup keeps the lease', async () => {
+    const world = new ScriptedDaemon();
+    // Its own root: this lease is kept for the life of the process.
+    const dataRootHash = 'b'.repeat(64);
+    const leaky = {
+      descriptor: world.descriptor,
+      supervisor: {
+        ...world.supervisor,
+        spawnDaemon: (): Promise<never> =>
+          Promise.reject(
+            Object.assign(
+              new CanopyClientError({
+                kind: 'unavailable',
+                message: 'Core cleanup failed.',
+                retry: { kind: 'never' },
+              }),
+              { cleanupUnconfirmed: true },
+            ),
+          ),
+      },
+    };
+    const first = settle(
+      launch(world, { ...unclaimed(world), ports: leaky, dataRootHash }),
+    );
+    await jest.advanceTimersByTimeAsync(2_000);
+    expect(first.outcome).toMatchObject({ error: { kind: 'unavailable' } });
+    const second = settle(launch(world, { ...unclaimed(world), dataRootHash }));
+    await jest.advanceTimersByTimeAsync(2_000);
+    expect(second.outcome).toMatchObject({
+      error: {
+        kind: 'failed_precondition',
+        message: 'Core startup is blocked until restart.',
+      },
+    });
+    expect(world.count('spawn')).toBe(0);
+  });
+
   it("attaches to a sibling launcher's daemon that publishes after its own child lost the endpoint", async () => {
     const world = new ScriptedDaemon();
     // Our daemon exits at once ("Endpoint is in use."); the winner publishes later.

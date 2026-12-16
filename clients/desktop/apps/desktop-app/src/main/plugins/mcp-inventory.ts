@@ -36,14 +36,9 @@ import {
   mcpAuthStatusLabel,
 } from '@canopy/ui-shared/lib/mcp-card-display';
 import { BRAND } from '@canopy/brand/current';
-import { access } from 'node:fs/promises';
 import { safeReadJson } from '../lib/fs-utils';
-import {
-  getBundleConfigFilePath,
-  getCollectionConfigFilePath,
-  getCollectionsIndexFilePath,
-  getMcpServerFilePath,
-} from '../lib/paths';
+import { getMcpServerFilePath } from '../lib/paths';
+import { readCollectionForBackgroundInventory } from '../collections/collection-store';
 import type {
   ChatTabPluginSelections,
   McpHttpAuthHandler,
@@ -54,7 +49,6 @@ import {
 } from '@canopy/execution-engine/lib/mcp-http-auth';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import type { CollectionConfigFile } from '@canopy/desktop-shared/types/collections';
-import type { BundleConfigFile } from '@canopy/desktop-shared/types/bundles';
 import type {
   AccountMcpConnection,
   DetectedMcpServerInfo,
@@ -122,41 +116,39 @@ async function probeMcpHttpOAuthRequirementForInventory(
   }
 }
 
-async function readCollectionForInventory(
+type InventoryCollectionReader = (
   collectionId: string,
-): Promise<CollectionConfigFile['collection'] | null> {
-  const collectionFile = safeReadJson<CollectionConfigFile>(
-    getCollectionConfigFilePath(collectionId),
-  );
-  if (collectionFile?.collection) {
-    return collectionFile.collection;
-  }
-  // Once collections exist, a legacy bundle is converted or deleted, never live.
-  // An index published since the first read means the config is now written.
-  if (
-    await access(getCollectionsIndexFilePath()).then(
-      () => true,
-      () => false,
-    )
-  )
-    return (
-      safeReadJson<CollectionConfigFile>(
-        getCollectionConfigFilePath(collectionId),
-      )?.collection ?? null
-    );
+) => Promise<CollectionConfigFile['collection'] | null>;
 
-  const legacyBundleFile = safeReadJson<BundleConfigFile>(
-    getBundleConfigFilePath(collectionId),
-  );
-  if (!legacyBundleFile?.bundle) {
-    return null;
-  }
-  return {
-    ...legacyBundleFile.bundle,
-    mcpServers: Array.isArray(legacyBundleFile.bundle.mcpServers)
-      ? legacyBundleFile.bundle.mcpServers
-      : [],
+/**
+ * Reads each Collection from the daemon, which owns <data>/collections and
+ * converts a legacy bundle itself (CAN-10233), at most once per reader: one
+ * refresh shares it between its routing probe and its inventory. A missing or
+ * unreadable config is null; a store outage throws.
+ */
+export function createInventoryCollectionReader(): InventoryCollectionReader {
+  const reads = new Map<
+    string,
+    Promise<CollectionConfigFile['collection'] | null>
+  >();
+  return (collectionId) => {
+    let read = reads.get(collectionId);
+    if (read === undefined) {
+      read = readCollectionForBackgroundInventory(collectionId).then(
+        (result) => (result.status === 'found' ? result.file.collection : null),
+      );
+      reads.set(collectionId, read);
+    }
+    return read;
   };
+}
+
+/** The selected Collections, in order, read concurrently. */
+async function readCollectionsForInventory(
+  collectionIds: readonly string[],
+  readCollection: InventoryCollectionReader,
+): Promise<Array<CollectionConfigFile['collection'] | null>> {
+  return Promise.all(collectionIds.map(readCollection));
 }
 
 function readString(
@@ -874,6 +866,7 @@ function findMarketplacePlugin(
 
 export async function selectionNeedsMainOnlyDetectedInventory(
   rawSelections: ChatTabPluginSelections,
+  readCollection: InventoryCollectionReader = createInventoryCollectionReader(),
 ): Promise<boolean> {
   if (accountMcpConnectionsAvailable()) return true;
   const normalized = normalizePluginSelections(rawSelections);
@@ -886,8 +879,10 @@ export async function selectionNeedsMainOnlyDetectedInventory(
   ) {
     return true;
   }
-  for (const collectionId of normalized.collectionIds) {
-    const collection = await readCollectionForInventory(collectionId);
+  for (const collection of await readCollectionsForInventory(
+    normalized.collectionIds,
+    readCollection,
+  )) {
     if (!collection) continue;
     if (collection.plugins.length > 0) return true;
     if (
@@ -991,6 +986,7 @@ export async function overlayDetectedStandaloneOAuthState(
 
 export async function listDetectedMcpServersForSelections(
   rawSelections: ChatTabPluginSelections,
+  readCollection: InventoryCollectionReader = createInventoryCollectionReader(),
 ): Promise<ListDetectedMcpServersResponse> {
   const warnings: string[] = [];
   const selections = await normalizeAccountMcpSelections(
@@ -1031,8 +1027,12 @@ export async function listDetectedMcpServersForSelections(
     pluginRefs.set(`${ref.marketplaceId}:${ref.pluginName}`, ref);
   }
 
-  for (const collectionId of selections.collectionIds) {
-    const collection = await readCollectionForInventory(collectionId);
+  const collections = await readCollectionsForInventory(
+    selections.collectionIds,
+    readCollection,
+  );
+  for (const [index, collectionId] of selections.collectionIds.entries()) {
+    const collection = collections[index];
     if (!collection) {
       warnings.push(`Collection "${collectionId}" could not be loaded.`);
       continue;

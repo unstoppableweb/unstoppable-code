@@ -5,7 +5,11 @@ import type {
   CoreIntegrationCredentialResult,
 } from '@canopy/protocol/canopy-core';
 import type { CanopyClientInstructionOptions } from '@canopy/core-client';
-import { readGitHubPatSeed } from '../lib/github-pat-seed';
+import {
+  DESKTOP_CREDENTIAL_SEEDS,
+  type DaemonCredentialSeed,
+  type DesktopCredentialSeeds,
+} from '../lib/credential-seeds';
 
 export interface DaemonCredentialClient {
   readonly signal: AbortSignal;
@@ -25,21 +29,18 @@ export interface DaemonCredentialSession {
   readonly client: DaemonCredentialClient;
   readonly lease: { readonly state: string };
 }
-/** The stored PAT and the generation of the exact ciphertext it was decrypted from. */
-export interface DaemonCredentialSeed {
-  readonly secret: string;
-  readonly generation: string;
-}
-
 /** Observes established sessions only. Saving never attaches, reconnects or starts a daemon. */
 export function createDaemonCredentialRoute(
   options: {
-    /** CAN-10232: main's existing PAT, or null when there is none to copy. */
-    readonly readSeed?: () => Promise<DaemonCredentialSeed | null>;
+    /**
+     * CAN-10232 / CAN-10238: main's existing credential per kind, or null
+     * when there is none to copy. The row's `seed` decides what `ifAbsent` means.
+     */
+    readonly seeds?: DesktopCredentialSeeds;
   } = {},
 ): {
   observe(session: DaemonCredentialSession): void;
-  /** Copies main's PAT if the daemon has no current copy; never throws. */
+  /** Seeds each kind in the seed table into the daemon; never throws. */
   seed(): Promise<void>;
   writeThrough(
     secret: string,
@@ -47,6 +48,7 @@ export function createDaemonCredentialRoute(
   ): Promise<void>;
 } {
   const sessions = new Set<DaemonCredentialSession>();
+  const seeds = options.seeds ?? [];
   function activeClient(): DaemonCredentialClient | null {
     for (const session of sessions) {
       const state = session.lease.state;
@@ -72,10 +74,13 @@ export function createDaemonCredentialRoute(
   }
   let seeding: Promise<void> | null = null;
   let seedAgain = false;
-  async function seedOnce(): Promise<void> {
+  async function seedKind(
+    credentialKind: CoreIntegrationCredentialSetParams['credentialKind'],
+    readSeed: () => Promise<DaemonCredentialSeed | null>,
+  ): Promise<void> {
     try {
-      if (!options.readSeed || !activeClient()) return;
-      const seed = await options.readSeed();
+      if (!activeClient()) return;
+      const seed = await readSeed();
       const client = seed && activeClient();
       if (!seed || !client) return;
       // Create-if-absent and fenced to this ciphertext: a re-save or clear
@@ -83,7 +88,7 @@ export function createDaemonCredentialRoute(
       await client.instruction(
         'core.integration.credential.set',
         {
-          credentialKind: 'github.pat',
+          credentialKind,
           secret: seed.secret,
           expectedLegacyGeneration: seed.generation,
           ifAbsent: true,
@@ -96,6 +101,11 @@ export function createDaemonCredentialRoute(
     } catch {
       // Best effort, like write-through; the next attach or reconnect retries.
     }
+  }
+  async function seedOnce(): Promise<void> {
+    // Kinds seed one at a time and independently: one failure skips no other.
+    for (const { credentialKind, read } of seeds)
+      await seedKind(credentialKind, read);
   }
   function seed(): Promise<void> {
     if (seeding) {
@@ -156,5 +166,5 @@ export function createDaemonCredentialRoute(
 }
 
 export const daemonCredentialRoute = createDaemonCredentialRoute({
-  readSeed: readGitHubPatSeed,
+  seeds: DESKTOP_CREDENTIAL_SEEDS,
 });

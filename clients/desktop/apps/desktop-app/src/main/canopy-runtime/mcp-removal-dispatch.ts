@@ -1,6 +1,7 @@
 import { CanopyOperationError } from '@canopy/core-runtime';
 import {
   MCP_HARNESS_INSTALL_GRANT,
+  MCP_HARNESS_STAGE_LEASE_TTL_MS,
   MCP_PROVIDER_CONNECTOR_READ_GRANT,
   MCP_REMOVAL_GRANT,
   MCP_PROVIDER_CONNECTOR_HOME_MISMATCH_CODE,
@@ -23,6 +24,10 @@ import {
 } from '../mcp/harness-installs';
 import { getDesktopCanopyRuntime } from './desktop-runtime-access';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
+import {
+  McpHarnessInstallUnconfirmedError,
+  withMcpHarnessCommitAdmission,
+} from './mcp-harness-commit';
 import { withMcpRemovalAdmission } from './mcp-removal-admission';
 
 const caller: CanopyCallerDescriptor = {
@@ -140,22 +145,136 @@ export const mcpHarnessInstallRecordsThroughCore: McpHarnessInstallRecords = {
 /**
  * Preserve lease refusals and typed availability errors from the daemon.
  */
-export const mcpHarnessStagingThroughCore: McpHarnessStagingOnCore = {
+const staging: McpHarnessStagingOnCore = {
   stage: (request) =>
     getDesktopCanopyRuntime()
       .instruction('core.catalog.mcpServer.harnessInstall.stage', request, {
         caller: MCP_HARNESS_INSTALL_CALLER,
       })
       .then((result) => result, unwrapMcpHarnessInstallError),
-  commit: (lease) =>
-    getDesktopCanopyRuntime()
-      .instruction(
-        'core.catalog.mcpServer.harnessInstall.commit',
-        { lease },
-        { caller: MCP_HARNESS_INSTALL_CALLER },
-      )
-      .then(({ record }) => record, unwrapMcpHarnessInstallError),
+  commit: (lease, assertCurrent) =>
+    withMcpHarnessCommitAdmission(lease, assertCurrent, () =>
+      getDesktopCanopyRuntime()
+        .instruction(
+          'core.catalog.mcpServer.harnessInstall.commit',
+          { lease },
+          { caller: MCP_HARNESS_INSTALL_CALLER },
+        )
+        .then(({ record }) => record, unwrapMcpHarnessInstallError),
+    ),
 };
+
+const OLD_DAEMON_REFRESH_MS = 1000;
+
+function waitForReconciliation(ms: number): Promise<void> {
+  return new Promise<void>((resolve) => setTimeout(resolve, ms).unref());
+}
+
+// A lost reply can precede publication. Only reads may be retried. Keep
+// the IPC error independent of the follow-up and limit outage retries to
+// one lease lifetime.
+async function reconcileCommit(
+  read: () => Promise<boolean>,
+  onLeaseRefusal?: () => void,
+): Promise<void> {
+  const deadline = Date.now() + MCP_HARNESS_STAGE_LEASE_TTL_MS;
+  for (let delay = 250; ; delay = Math.min(delay * 2, 5000)) {
+    try {
+      if (await read()) return;
+    } catch (error) {
+      if (
+        error instanceof CanopyOperationError &&
+        (error.payload.kind === 'invalid_argument' ||
+          error.payload.kind === 'capability_unavailable')
+      ) {
+        // Older daemons cannot wait for afterLease. Refresh soon without
+        // resending the query, and still cover a late write at the deadline.
+        const remaining = deadline - Date.now();
+        if (onLeaseRefusal && remaining > OLD_DAEMON_REFRESH_MS) {
+          void waitForReconciliation(OLD_DAEMON_REFRESH_MS)
+            .then(() => {
+              if (Date.now() < deadline) onLeaseRefusal();
+            })
+            .catch(() => undefined);
+        }
+        if (remaining > 0) await waitForReconciliation(remaining);
+        return;
+      }
+    }
+    if (Date.now() >= deadline) return;
+    await waitForReconciliation(delay);
+  }
+}
+
+function withRefresh(refresh: () => void): {
+  staging: McpHarnessStagingOnCore;
+  records: McpHarnessInstallRecords;
+} {
+  const observe = async <T>(
+    write: Promise<T>,
+    read: () => Promise<boolean>,
+    onLeaseRefusal?: () => void,
+  ): Promise<T> => {
+    try {
+      return await write;
+    } catch (error) {
+      if (error instanceof McpHarnessInstallUnconfirmedError)
+        void reconcileCommit(read, onLeaseRefusal)
+          .then(refresh)
+          .catch(() => undefined);
+      throw error;
+    }
+  };
+  const records = mcpHarnessInstallRecordsThroughCore;
+  return {
+    staging: {
+      stage: (request) => staging.stage(request),
+      commit: (lease, assertCurrent) =>
+        observe(
+          staging.commit(lease, assertCurrent),
+          async () => {
+            await getDesktopCanopyRuntime().query(
+              'core.catalog.mcpServer.harnessInstall.list',
+              { afterLease: lease },
+              { caller: MCP_HARNESS_INSTALL_CALLER },
+            );
+            return true;
+          },
+          refresh,
+        ),
+    },
+    // Remote Control and Copilot retry still use the direct record ops.
+    // These have no lease. Look for the staged state on the daemon.
+    records: {
+      ...records,
+      retry: (request) =>
+        observe(records.retry(request), async () => {
+          const record = (await records.list())[request.serverId];
+          const state = record?.harnesses[request.harness];
+          return (
+            record?.configId === request.configId &&
+            state?.updatedAt === request.state.updatedAt &&
+            state.status === request.state.status
+          );
+        }),
+      install: (request) =>
+        observe(records.install(request), async () => {
+          const record = (await records.list())[request.serverId];
+          return (
+            record?.configId === request.configId &&
+            [...request.targets, ...request.pending].every((target) => {
+              const state = record.harnesses[target];
+              return (
+                state !== undefined && state.updatedAt >= request.startedAt
+              );
+            })
+          );
+        }),
+    },
+  };
+}
+
+export const mcpHarnessStagingThroughCore = { ...staging, withRefresh };
 
 /** The served catalog's filter and Codex's directory, on the core (CAN-3166 S14). */
 export function listProviderConnectorsThroughCore(

@@ -24,7 +24,10 @@ import { createGitHubReferencePreviewReader } from '@canopy/core-runtime/node/gi
 import { readNodeW5File } from '@canopy/core-runtime/node/w5/file-store';
 import { createW5RecordImageReaders } from '@canopy/core-runtime/node/w5/record-image-repositories';
 import type { GitHubCredentialLeasePort } from '@canopy/core-runtime/node/git';
-import type { GitHubCredentialAuthority } from '@canopy/core-runtime/node/vault';
+import type {
+  GitHubCredentialAuthority,
+  GitHubCredentialMutation,
+} from '@canopy/core-runtime/node/vault';
 import {
   createDaemonPullRequestHost,
   createRecordedGitHubRepositories,
@@ -632,10 +635,12 @@ export function createDaemonGitHubRequestHandle(options: {
 /**
  * The credential epoch the daemon's pull request reads compare (CAN-4109):
  * the legacy PAT generation, which every desktop save and removal changes
- * first, and a count of the sets and clears made through the daemon itself,
- * which any token holder may call. `authority` is the credential authority
- * those calls must use; a set or clear that throws counts too. `null` while
- * there is no legacy PAT.
+ * first, and a count of the committed sets and clears made through the
+ * daemon itself, which any token holder may call. `authority` is the
+ * credential authority those calls must use. A write that throws or ends
+ * unconfirmed may have committed, so it counts; an `unchanged` seed and a
+ * refusal before any write do not (CAN-10238), so attach seeds keep the
+ * cached reads. `null` while there is no legacy PAT.
  */
 export function createGitHubCredentialEpoch(options: {
   readonly authority: GitHubCredentialAuthority;
@@ -644,28 +649,67 @@ export function createGitHubCredentialEpoch(options: {
   readonly authority: GitHubCredentialAuthority;
   readonly epoch: () => Promise<string | null>;
 } {
-  let mutations = 0;
-  const counted = async <T>(write: () => Promise<T>): Promise<T> => {
-    mutations += 1;
+  // Both counters only grow. While a write is in flight the epoch names the
+  // latest write started, which no idle epoch and no other write's flight
+  // matches, so a read made during one write is never reused during another.
+  let commits = 0;
+  let started = 0;
+  let inFlight = 0;
+  const counted = async (
+    write: () => Promise<GitHubCredentialMutation>,
+    mayHaveWritten: (outcome: GitHubCredentialMutation) => boolean,
+  ): Promise<GitHubCredentialMutation> => {
+    let written = true;
+    started += 1;
+    inFlight += 1;
     try {
-      return await write();
+      const outcome = await write();
+      written = mayHaveWritten(outcome);
+      return outcome;
     } finally {
-      mutations += 1;
+      if (written) commits += 1;
+      inFlight -= 1;
     }
   };
   const { authority } = options;
   return {
     authority: {
       resolve: (purpose) => authority.resolve(purpose),
-      set: (input) => counted(() => authority.set(input)),
-      clear: () => counted(() => authority.clear()),
-      importIfAbsent: (input) => counted(() => authority.importIfAbsent(input)),
+      set: (input) => counted(() => authority.set(input), putMayHaveWritten),
+      // A clear deletes entry by entry, so any failure may follow a delete.
+      clear: () =>
+        counted(
+          () => authority.clear(),
+          (outcome) => outcome.kind !== 'unchanged',
+        ),
+      importIfAbsent: (input) =>
+        counted(() => authority.importIfAbsent(input), putMayHaveWritten),
     },
     epoch: async () => {
       const generation = await options.legacyGeneration();
-      return generation === null ? null : `${mutations}:${generation}`;
+      if (generation === null) return null;
+      return inFlight > 0
+        ? `${String(commits)}:w${String(started)}:${generation}`
+        : `${String(commits)}:${generation}`;
     },
   };
+}
+
+/** A set or seed puts at most once: false only when its outcome proves no put. */
+function putMayHaveWritten(outcome: GitHubCredentialMutation): boolean {
+  switch (outcome.kind) {
+    case 'committed':
+      return true;
+    case 'unchanged':
+    case 'absent':
+      return false;
+    case 'blocked':
+      return !(
+        outcome.reason === 'denied' ||
+        outcome.reason === 'locked' ||
+        outcome.reason === 'key_missing'
+      );
+  }
 }
 
 /**

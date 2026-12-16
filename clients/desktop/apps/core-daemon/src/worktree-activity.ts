@@ -74,6 +74,10 @@ import {
   type CoreWorktreeActivityHost,
 } from '@canopy/core-runtime/node/worktree/daemon-worktree-activity';
 import {
+  readActivityOutputTail,
+  resolveActivityOutputPath,
+} from '@canopy/core-runtime/node/worktree/activity-full-output';
+import {
   readActivityWorkflowAgentTranscript,
   readActivityWorkflowRun,
   type ActivityWorkflowReadOptions,
@@ -1844,6 +1848,12 @@ export function createDaemonWorktreeActivityHost(
         agentId,
         workflowReadOptions(context.signal),
       );
+    },
+    // CAN-8398: only this process's own temp folders; no caller flag widens
+    // them (Electron main keeps its CLAUDE_CODE_TMPDIR reads in process).
+    async readFullOutput({ outputFile }) {
+      const { path } = await resolveActivityOutputPath(outputFile, null);
+      return readActivityOutputTail(path);
     },
   };
 }

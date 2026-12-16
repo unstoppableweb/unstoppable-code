@@ -36,7 +36,7 @@ import {
   type VaultMigrationUpdate,
   type VaultStore,
 } from './store';
-import type { VaultIntentDraft } from './store-records';
+import type { VaultIntentDraft, VaultStoredIntent } from './store-records';
 import type { VaultSubkeys } from './vault-keys';
 import {
   refuseVaultWrite,
@@ -91,6 +91,18 @@ interface VaultPutPathOptions extends VaultPutHooks, VaultDeleteHooks {
   readonly clock: () => Date;
   /** The cached tag check of an entry's committed revision. */
   readonly isCorrupt: (entry: VaultViewEntry, keys: VaultSubkeys) => boolean;
+  /** A delete's custody record fence (CF-0b). */
+  readonly custodyIntent?: (
+    draft: VaultIntentDraft,
+  ) => VaultMigrationUpdate | undefined;
+  /**
+   * Run in each entry commit's transaction (CF-0b): false refuses a put the
+   * family's custody record no longer names, such as a retried older intent.
+   */
+  readonly custodyCommit?: (
+    intent: VaultStoredIntent,
+    revision: number,
+  ) => boolean;
 }
 
 /** A validated snapshot; `material` is the put's own copy, zeroed when it ends. */
@@ -246,6 +258,7 @@ export function createVaultWritePath(
     receiptKey,
     recover,
     holdDelete: options.holdDelete,
+    custodyIntent: options.custodyIntent,
     onDeleteRefused: options.onDeleteRefused,
     puts: {
       hasKey: (key) => receipts.has(key),
@@ -523,7 +536,11 @@ export function createVaultWritePath(
       { vaultId, ...fields },
       input.material,
     );
-    const written = store.commitEntry(sequence, { ...fields, sealed });
+    const written = store.commitEntry(
+      sequence,
+      { ...fields, sealed },
+      options.custodyCommit,
+    );
     if (written.kind === 'uncertain') return { kind: 'outcome_unknown', ref };
     if (written.kind !== 'written')
       return vaultStoreUnavailableOutcome(ref, written);

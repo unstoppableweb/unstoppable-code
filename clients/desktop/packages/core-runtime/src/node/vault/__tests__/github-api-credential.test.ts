@@ -8,15 +8,23 @@ import { join } from 'node:path';
 import {
   type GitHubCredentialLeasePort,
   type GitHubCredentialLeaseRequest,
+  type GitHubCredentialPurpose,
 } from '../../git/github-credential-lease';
 import { createFakeSecretProtection } from '../../../platform/testing/fake-secret-protection';
 import { createDaemonVault, type DaemonVault } from '../daemon-vault';
 import {
   createGitHubCredentialAuthority,
+  createVaultFamilyAuthority,
   type GitHubCredentialAuthority,
 } from '../github-credential-authority';
 import { createGitHubCredentialFenceStore } from '../github-credential-fence-store';
-import { recordingSecureFiles } from '../repository/__tests__/store-fixtures';
+import { GITHUB_PAT_OWNED_FAMILY_ROW } from '../families';
+import { openVaultReadRepository } from '../repository/read-repository';
+import {
+  recordingSecureFiles,
+  storeFixtureClock,
+  storeFolder,
+} from '../repository/__tests__/store-fixtures';
 
 const identity = { brandId: 'canopy', build: 'development' };
 const READS = [
@@ -227,5 +235,76 @@ describe('the github-api-write credential purpose (CAN-9259)', () => {
         expect(
           await leases.mint({ ...writeRequest(operation), purpose }),
         ).toEqual({ kind: 'refused', reason: 'purpose' });
+  });
+});
+
+// CAN-10265 CF-0b: the owned PAT row serves the same purposes from the vault
+// and its custody journal, with no sidecar fence; reserved until CAN-4736.
+describe('the owned PAT row (CF-0b)', () => {
+  it('leases github-api from the vault-owned copy and keeps the Git purposes apart', async () => {
+    const dir = storeFolder();
+    const store = await dir.opened();
+    const read = await openVaultReadRepository({
+      store,
+      slots: createFakeSecretProtection({ backend: 'macos_keychain' }).port,
+      signal: new AbortController().signal,
+      clock: storeFixtureClock,
+    });
+    if (read.kind !== 'opened') throw new Error('Vault did not open');
+    const reader = read.vault;
+    try {
+      const journal = reader.openFamilyJournal('github-pat.owned');
+      if (!journal) throw new Error('No custody journal');
+      const writer = reader.writer('github-pat.owned');
+      let generation: string | null = 'one';
+      const owned = createVaultFamilyAuthority<GitHubCredentialPurpose>({
+        row: { ...GITHUB_PAT_OWNED_FAMILY_ROW, state: 'active' },
+        identity,
+        repository: () => Promise.resolve(reader.repository),
+        probeKeyIfDue: () => reader.probeKeyIfDue(),
+        writer: () => Promise.resolve(writer),
+        journal: () => Promise.resolve(journal),
+        legacyGeneration: () => Promise.resolve(generation),
+      });
+      expect(
+        await owned.set({
+          source: identity,
+          legacyGeneration: 'one',
+          material: Buffer.from('owned-pat'),
+        }),
+      ).toEqual({ kind: 'committed' });
+      // Owned: the legacy file going away does not drop the vault copy.
+      generation = null;
+      const ownedLeases = createGitHubCredentialLeasePort({ source: owned });
+      const request = readRequest('core.pullRequest.get');
+      const minted = await ownedLeases.mint(request);
+      if (minted.kind !== 'minted') throw new Error(minted.reason);
+      const seen: string[] = [];
+      expect(
+        await minted.lease.deliver(request, (material) => {
+          seen.push(Buffer.from(material).toString());
+          return 'sent';
+        }),
+      ).toEqual({ kind: 'delivered', value: 'sent' });
+      expect(seen).toEqual(['owned-pat']);
+      for (const purpose of ['git-push', 'git-fetch'] as const)
+        expect(await ownedLeases.mint({ ...request, purpose })).toEqual({
+          kind: 'refused',
+          reason: 'purpose',
+        });
+      // The mirror PAT beside it is untouched: its own family and sidecar.
+      const mirrored = await leases.mint(readRequest('core.pullRequest.list'));
+      if (mirrored.kind !== 'minted') throw new Error(mirrored.reason);
+      expect(
+        await mirrored.lease.deliver(
+          readRequest('core.pullRequest.list'),
+          (material) => Buffer.from(material).toString(),
+        ),
+      ).toEqual({ kind: 'delivered', value: 'test-only-pat' });
+    } finally {
+      reader.dispose();
+      store.close();
+      dir.remove();
+    }
   });
 });

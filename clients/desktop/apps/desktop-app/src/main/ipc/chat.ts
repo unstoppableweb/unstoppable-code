@@ -12,7 +12,10 @@ import {
   LegacyEffortRefusal,
   LEGACY_PERSISTENT_EFFORT_REFUSAL,
 } from '../remote-control/host/persistent-effort-compatibility';
-import { isDirectChatTurn } from '@canopy/desktop-shared/lib/input-request-kind';
+import {
+  classifyTurnSource,
+  isDirectChatTurn,
+} from '@canopy/desktop-shared/lib/input-request-kind';
 import { classifyError } from '@canopy/protocol/app-errors/classification';
 import { assertNotLegacyPipelineEditorScope } from '../lib/legacy-pipeline-editor-scope';
 import { hasLiveClaudeTerminalTurn } from '../lib/terminal-driven-chat';
@@ -131,6 +134,8 @@ import {
 import { codexServiceTierForModelConfig } from '@canopy/execution-engine/lib/codex-model-config';
 import { buildModelConfigInput } from '@canopy/desktop-shared/node/lib/model-config-input';
 import {
+  admittedQuickTurnModel,
+  applyQuickTurnModel,
   applyQuickTurnThinking,
   quickTurnModelConfig,
 } from '../lib/quick-turn-model-config';
@@ -4238,7 +4243,24 @@ export function registerChatHandlers(
               },
             ),
           );
+        const sessionBeforeDispatch = getSession(projectId, worktreeId, chatId);
         let session = await acquireSession();
+        // A quick turn also runs on a faster model when the session it
+        // reused can switch in place (see the worktree dispatch).
+        const quickModel =
+          req.quickTurn === true
+            ? await admittedQuickTurnModel({
+                model: runtimeModel,
+                harness: effectiveExecutionHarness,
+                chat: { projectId, worktreeId, chatId },
+                sessionReused: session === sessionBeforeDispatch,
+                speed: effectiveModelConfig.speed,
+                workOwner: () =>
+                  resolveSessionWorkOwner({ projectId, worktreeId, chatId }),
+              })
+            : undefined;
+        const turnQuickModel = (): ChatModel | undefined =>
+          session === sessionBeforeDispatch ? quickModel : undefined;
         const authoritativeGlobalInstructionsSnapshot =
           getSessionGlobalInstructionsSnapshot(projectId, worktreeId, chatId) ??
           globalInstructionsBlock;
@@ -4601,6 +4623,10 @@ export function registerChatHandlers(
             session,
             effectiveModelConfig.speed,
           );
+          await applyQuickTurnModel(session, {
+            quick: turnQuickModel(),
+            chat: runtimeModel,
+          });
           await applyTurnThinking(session);
           await session.setContextWindow?.(effectiveModelConfig.contextWindow);
         };
@@ -4628,14 +4654,18 @@ export function registerChatHandlers(
             { projectId, worktreeId, chatId },
             userMessageId,
           );
+          const auditQuickModel = turnQuickModel();
           getExecutionObservabilityIngest().startChatTurn({
             projectId,
             worktreeId,
             chatId,
             provider: runtimeProviderType,
-            model: runtimeModel,
+            // The model this turn runs on: a quick turn's, or the chat's.
+            model: auditQuickModel ?? runtimeModel,
             requestedModel: model ?? runtimeModel,
-            modelSource: effectiveModelSource,
+            modelSource: auditQuickModel
+              ? getModelSource(auditQuickModel)
+              : effectiveModelSource,
             executionHarness: effectiveExecutionHarness,
             serviceTier:
               effectiveExecutionHarness === 'codex'
@@ -4663,6 +4693,12 @@ export function registerChatHandlers(
             isStandalone: true,
             standaloneProjectId,
             initiationSource: validatedInitiationSource,
+            // Renderer input never carries turnSource: the untrusted-input
+            // check refuses it, so only main's own senders set it.
+            turnSource: classifyTurnSource({
+              ...req,
+              initiationSource: validatedInitiationSource,
+            }),
             // Matches the skill usage eligibility of this dispatch below.
             skillSuggestionEligible:
               (validatedInitiationSource === 'user' ||
@@ -5029,8 +5065,10 @@ export function registerChatHandlers(
           admittedApproval: _admitted,
           consolidatedWatcherUserMessageIds: _consolidatedWatcherIds,
           watcherPartSnapshots: _watcherPartSnapshots,
+          turnSource: _turnSource,
           ...composerReq
         } = req;
+        void _turnSource;
         void _resumes;
         void _autoResume;
         void _agentSent;

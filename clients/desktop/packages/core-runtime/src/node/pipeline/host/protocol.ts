@@ -15,6 +15,11 @@ import {
   type WorkerPipelineSurvivalAssessment,
 } from '@canopy/protocol/canopy-core';
 import { isAllowlistedErrno } from '../../../runtime/errors';
+import {
+  StorageWriteRefusedError,
+  type StorageWriteDecision,
+  type StorageWriteRefusalReason,
+} from '../../../storage';
 import type { PipelineOwnerSettlement } from '../execution/host-requests';
 import type { PipelineExecutionListQuery } from '../execution/worker-pipelines';
 
@@ -133,6 +138,11 @@ export type PipelineHostRequest =
       ownerRequestDeadlineMs?: number;
       /** Local Ledger authority presence; unrelated to a remote delegation lease. */
       ledgerOwnerAvailable?: boolean;
+      /**
+       * The supervisor's decision on the daemon's `local_sandbox_state`
+       * writes (CAN-8965), which the host applies to each sandbox write.
+       */
+      localSandboxWrites?: StorageWriteDecision;
     }
   | { op: 'start'; start: PipelineHostLaunch }
   /** With `detail`, the host answers the summary and its detail (CAN-6117). */
@@ -435,4 +445,53 @@ export function isPipelineHostMessage(
     default:
       return false;
   }
+}
+
+const STORAGE_WRITE_REFUSAL_REASONS: Readonly<
+  Record<StorageWriteRefusalReason, true>
+> = {
+  invalid_writer: true,
+  unknown_namespace: true,
+  ambiguous_namespace: true,
+  daemon_owned: true,
+  offline: true,
+  unlisted_writer: true,
+  unadmitted_writer: true,
+  platform_required: true,
+  invalid_row: true,
+};
+
+function isStorageWriteRefusalReason(
+  value: unknown,
+): value is StorageWriteRefusalReason {
+  return (
+    typeof value === 'string' &&
+    Object.prototype.hasOwnProperty.call(STORAGE_WRITE_REFUSAL_REASONS, value)
+  );
+}
+
+/**
+ * The host's check of each local sandbox write, from the decision its
+ * supervisor configured (CAN-8965): a refusal throws `StorageWriteRefusedError`
+ * before anything is written. No decision checks nothing; `null` is a
+ * decision the host can't read, so it refuses the configure.
+ */
+export function pipelineHostLocalSandboxWriteCheck(
+  decision: unknown,
+): { readonly check?: () => void } | null {
+  if (decision === undefined) return {};
+  if (!isRecord(decision)) return null;
+  if (decision.allowed === true) return { check: () => undefined };
+  const { reason } = decision;
+  if (decision.allowed !== false || !isStorageWriteRefusalReason(reason))
+    return null;
+  return {
+    check: () => {
+      throw new StorageWriteRefusedError(
+        'local_sandbox_state',
+        'daemon',
+        reason,
+      );
+    },
+  };
 }

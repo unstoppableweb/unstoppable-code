@@ -72,13 +72,15 @@ export const HOST_FEATURES: NonNullable<HelloResult['features']> = {
  * controllers, which otherwise keep every `tunnel` channel, are refused
  * them; hosted controllers never list them. The organization's suggested
  * Bots are for web Remote Control's Bots list only (CAN-9877): a desktop
- * window reads its own computer's, with the full view.
+ * window reads its own computer's, with the full view. `bots:changed` is a
+ * phone's cue to read the Orchestrator's avatar again (CAN-10020).
  */
 const NON_DESKTOP_CHANNELS: ReadonlySet<string> = new Set([
   VOICE_CALL_SIGNAL_CHANNEL,
   VOICE_CALL_EVENT_CHANNEL,
   REMOTE_IPC_CHANNELS.organizationSuggestedBotsList,
   REMOTE_IPC_CHANNELS.organizationSuggestedBotsChanged,
+  IPC_CHANNELS.botsChanged,
 ]);
 
 /**
@@ -350,6 +352,7 @@ const FIRST_PARTY_CLIENT_NAMES: Readonly<
   webhook: 'Webhook',
   'webhook-workflow': 'Workflow webhook',
   linear: 'Linear',
+  'bot-triggers': 'Bot triggers',
 };
 
 /** Domain label for the hosted agent attribution's connection identifier. */

@@ -1608,6 +1608,13 @@ export function normalizePipeline(
   // Only a cloud run reads the sandbox hint; every host refuses a bad one.
   const sandboxProblem = validatePipelineSandboxHint(pipeline.sandbox);
   if (sandboxProblem !== null) throw new Error(sandboxProblem);
+  const interruptedRuns: unknown = pipeline.interrupted_runs;
+  if (
+    interruptedRuns !== undefined &&
+    interruptedRuns !== 'keep' &&
+    interruptedRuns !== 'supersede'
+  )
+    throw new Error('interrupted_runs must be keep or supersede');
 
   return {
     name: pipeline.name,
@@ -1624,5 +1631,8 @@ export function normalizePipeline(
     ...(dependencies ? { dependencies } : {}),
     ...(assets ? { assets } : {}),
     ...(localState ? { local_state: localState } : {}),
+    ...(interruptedRuns === 'supersede'
+      ? { interrupted_runs: 'supersede' as const }
+      : {}),
   };
 }

@@ -76,8 +76,8 @@ function resultUnavailable(): CanopyOperationError {
 
 /**
  * The workspace's #3 result as `reads` see it. A workspace the result cannot
- * carry (a stored name over 256 characters, a missing or duplicate index row,
- * a result above the delivery bound) is `capability_unavailable`
+ * carry (a missing or duplicate index row, a result above the delivery
+ * bound) is `capability_unavailable`
  * (`result-unavailable`); a stored repository id over 512 characters is
  * `invalid_argument`, as the desktop projection refuses it.
  */

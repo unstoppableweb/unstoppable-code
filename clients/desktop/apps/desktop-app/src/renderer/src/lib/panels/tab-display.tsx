@@ -109,6 +109,7 @@ import {
   earlierPrimaryProvider,
 } from '@/lib/bots/bot-history';
 import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
+import { BOT_CONVERSATIONS_COPY } from '@canopy/ui-app/bots';
 import type { AgentProviderType } from '@canopy/desktop-shared/types';
 import {
   isLabsExperimentEnabled,
@@ -184,16 +185,17 @@ export function panelTabDisplayTitle(
       bound,
     );
     if (chatTab !== undefined) {
-      const earlier = isLabsExperimentEnabled(
+      const botsEnabled = isLabsExperimentEnabled(
         useLabsExperimentsStore.getState().snapshot,
         BOTS_EXPERIMENT_ID,
-      )
+      );
+      const earlier = botsEnabled
         ? earlierPrimaryProvider(useChatStore.getState().worktreeChats, bound)
         : null;
       const live =
         tab.kind === 'file-diff'
           ? chatTab.title
-          : chatTabDisplayLabel(chatTab, earlier);
+          : chatTabDisplayLabel(chatTab, earlier, botsEnabled);
       if (live !== undefined && live !== '') {
         return live;
       }
@@ -918,16 +920,42 @@ export function renderPanelTabTooltip(tab: PanelTabModel): ReactNode | null {
 // ---------------------------------------------------------------------------
 
 /**
- * A chat tab's strip label. A former Primary of a Bot without a custom name
- * reads "Earlier Primary · <harness>" (07-primary-chat.md › Handoff).
+ * A chat tab's strip label. A Bot's Primary chat reads "Primary chat" while
+ * Bots is on, whatever title its topic was given, so its role stays clear
+ * (CAN-10248); its stored titles are left as they are. A former Primary of
+ * a Bot without a custom name reads "Earlier Primary · <harness>"
+ * (07-primary-chat.md › Handoff).
  */
 function chatTabDisplayLabel(
-  tab: Parameters<typeof chatTabStripLabel>[0],
+  tab: Parameters<typeof chatTabStripLabel>[0] & {
+    readonly role?: 'primary';
+  },
   earlierPrimary: AgentProviderType | null,
+  botsEnabled: boolean,
 ): string {
+  // The role name wins over a name the person gave the Primary as well: its
+  // label stays the one stable way back to the Bot's main conversation.
+  if (botsEnabled && tab.role === 'primary')
+    return BOT_CONVERSATIONS_COPY.primaryChat;
   return earlierPrimary !== null && !tab.customTitle?.trim()
     ? earlierPrimaryLabel(earlierPrimary)
     : chatTabStripLabel(tab);
+}
+
+/**
+ * A chat tab's label as the tab strip shows it while Bots is on ("Primary
+ * chat", "Earlier Primary · <harness>", or its own title), for a Bot page
+ * list of the same chats (CAN-10248).
+ */
+export function chatTabLabelFor(
+  worktreeChats: Parameters<typeof earlierPrimaryProvider>[0],
+  tab: Parameters<typeof chatTabDisplayLabel>[0] & { readonly id: string },
+): string {
+  return chatTabDisplayLabel(
+    tab,
+    earlierPrimaryProvider(worktreeChats, tab.id),
+    true,
+  );
 }
 
 /** The harness a Bot's former Primary ran on, while Bots is on. */
@@ -949,7 +977,10 @@ function BoundChatTabLabel({
 }): JSX.Element {
   const tab = useBoundChatTab(tabId);
   const earlierPrimary = useEarlierPrimaryProvider(tabId);
+  const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
   const glyphStatus = useFillLeadingGlyphStatus(tabId);
+  const primaryRole =
+    botsEnabled && !isFileTab && tab !== undefined && tab.role === 'primary';
   // ChatTabBar parity: chats prefer a custom name, then the generated
   // description; file tabs always show their (uniquely suffixed) title.
   const label =
@@ -957,13 +988,16 @@ function BoundChatTabLabel({
       ? fallbackTitle
       : isFileTab
         ? tab.title
-        : chatTabDisplayLabel(tab, earlierPrimary);
-  // A chat's title is user-authored, so session replay masks it.
+        : chatTabDisplayLabel(tab, earlierPrimary, botsEnabled);
+  // A chat's title is user-authored, so session replay masks it; the
+  // Primary's role name is not.
   return isFileTab ? (
     <>{label}</>
   ) : (
     <>
-      <span className={POSTHOG_REPLAY_MASK_CLASS}>{label}</span>
+      <span className={primaryRole ? undefined : POSTHOG_REPLAY_MASK_CLASS}>
+        {label}
+      </span>
       {glyphStatus !== null ? (
         <span className="sr-only">, {glyphStatus}</span>
       ) : null}

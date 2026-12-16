@@ -1,9 +1,9 @@
 /**
  * Transcript segmentation for the graduated chat presentation: shared step
  * roles split work from replies, and each run describes its completed work.
- * Recent detail keeps the newest steps visible; hosts own disclosure state.
  */
 import {
+  canGroupStepMessage,
   describeCleanRun,
   getToolFamilyFromName,
   groupCleanSteps,
@@ -20,7 +20,6 @@ import {
 } from '@canopy/protocol/remote-control/shell';
 import { codexAgentState } from './agent-block-state';
 import type { TurnSummaryCounts } from '@canopy/desktop-shared/lib/turn-utils';
-import { RECENT_STEP_COUNT } from '@canopy/protocol/chat-detail';
 import {
   isAskUserQuestionToolName,
   SHOW_VISUAL_TOOL_ALIASES,
@@ -32,7 +31,6 @@ import { rendersNothing } from './work-card-stack';
 
 type ToolUseBlock = Extract<DisplayBlock, { type: 'tool_use' }>;
 type ThinkingBlock = Extract<DisplayBlock, { type: 'thinking' }>;
-/** One agent step: a tool call, or (in the live step window) a thought. */
 export type ToolStepBlock = ToolUseBlock | ThinkingBlock;
 /**
  * Tool calls the chat keeps on their own row by state the block does not
@@ -49,9 +47,8 @@ const STANDALONE_TOOL_NAMES: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Where a transcript row came from. The live step window can show one
- * message as several rows; each keeps the message's id (search, memory and
- * block origins use it) and gets its own render key.
+ * A message split at a reply keeps its id for search and block origins.
+ * Each piece gets its own render key.
  */
 export interface StepPiece {
   /** The transcript message the row's blocks belong to. */
@@ -60,10 +57,7 @@ export interface StepPiece {
   key: string;
   /** False when later blocks of `source` show in another row. */
   endsSource: boolean;
-  /**
-   * Where the row's first block sits in `source`. Block keys add it, so a
-   * thought or text block keeps its row as the window slides past others.
-   */
+  /** Offset into the original message for stable block keys. */
   blockOffset: number;
 }
 
@@ -86,24 +80,15 @@ function isThinkingStep(block: DisplayBlock): block is ThinkingBlock {
   return block.type === 'thinking' && block.text.trim().length > 0;
 }
 
-/**
- * A step the live window counts: a tool call, a thought with text, or
- * anything else the clean look draws as a step (a helper agent, a workflow,
- * a question waiting for an answer), so a running one is never left out.
- */
-function isWindowStep(block: DisplayBlock): boolean {
-  return (
-    block.type === 'tool_use' ||
-    isThinkingStep(block) ||
-    cleanBlockRole(block) === 'step'
-  );
-}
-
-function stepsOf(messages: readonly DisplayMessage[]): ToolStepBlock[] {
+function stepsOf(messages: readonly DisplayMessage[]): DisplayBlock[] {
   return messages.flatMap((message) =>
     message.blocks.filter(
-      (block): block is ToolStepBlock =>
-        block.type === 'tool_use' || isThinkingStep(block),
+      (block) =>
+        block.type === 'tool_use' ||
+        isThinkingStep(block) ||
+        block.type === 'agent' ||
+        block.type === 'codex_agent' ||
+        block.type === 'workflow',
     ),
   );
 }
@@ -184,7 +169,7 @@ function messageRole(
   message: DisplayMessage,
   keepsOwnRow?: KeepsOwnRow,
 ): CleanUnitRole {
-  if (message.role !== 'assistant') return 'break';
+  if (!canGroupStepMessage(message.role, message.blocks)) return 'break';
   let role: CleanUnitRole = 'silent';
   for (const block of message.blocks) {
     const blockRole = cleanBlockRole(block, keepsOwnRow);
@@ -203,7 +188,7 @@ const cleanSplitMessages = new WeakMap<
  * Splits a message with replies between its steps (a Claude event's content
  * array, an OpenCode patch stream) at block boundaries, so its steps can
  * join the runs around them. Pieces keep the message's id through
- * `stepPieceOf`, as the live step window's do.
+ * `stepPieceOf`.
  */
 function splitAtBreaks(
   message: DisplayMessage,
@@ -255,16 +240,9 @@ export type CleanStepSegment =
       /** Stable while the run grows: the render key of its first row. */
       key: string;
       messages: readonly DisplayMessage[];
-      /** The run's steps, in order (empty thinking shells left out). */
-      steps: ToolStepBlock[];
-      /** Helper agents and workflows the run started. */
-      agents: CleanAgentBlock[];
+      /** Keep helpers in order so their approvals compete with later calls. */
+      steps: DisplayBlock[];
     };
-
-type CleanAgentBlock = Extract<
-  DisplayBlock,
-  { type: 'agent' } | { type: 'codex_agent' } | { type: 'workflow' }
->;
 
 /**
  * The clean chat look's turn: replies and other breaks as they are, and
@@ -286,14 +264,6 @@ export function segmentCleanSteps(
           key: segment.key,
           messages: segment.items,
           steps: stepsOf(segment.items),
-          agents: segment.items.flatMap((message) =>
-            message.blocks.filter(
-              (block): block is CleanAgentBlock =>
-                block.type === 'agent' ||
-                block.type === 'codex_agent' ||
-                block.type === 'workflow',
-            ),
-          ),
         },
   );
 }
@@ -316,6 +286,7 @@ export function describeCleanSteps(
   failed: number;
   blocked: number;
   interrupted: number;
+  thoughtsOnly: boolean;
   firstKind: StepKind | undefined;
 } {
   const steps: CleanRunStep[] = [];
@@ -357,8 +328,8 @@ export function describeCleanSteps(
       }
     }
   }
-  const { label, failed, blocked, interrupted, kind } = describeCleanRun(steps);
-  return { label, failed, blocked, interrupted, firstKind: kind };
+  const { kind, ...summary } = describeCleanRun(steps);
+  return { ...summary, firstKind: kind };
 }
 
 /**
@@ -395,88 +366,6 @@ function toolStepOutcome(
   }
   if (result.isError !== true) return { failed: false, blocked: false };
   return { failed: !blocked, blocked };
-}
-
-/** A message trimmed to its tail, cached so unchanged rows keep their identity. */
-const trimmedMessages = new WeakMap<
-  DisplayMessage,
-  { from: number; message: DisplayMessage }
->();
-
-function trimmedFrom(message: DisplayMessage, from: number): DisplayMessage {
-  if (from === 0) return message;
-  const cached = trimmedMessages.get(message);
-  if (cached?.from === from) return cached.message;
-  const trimmed = { ...message, blocks: message.blocks.slice(from) };
-  const piece = stepPieceOf(message);
-  stepPieces.set(trimmed, {
-    ...piece,
-    blockOffset: piece.blockOffset + from,
-  });
-  trimmedMessages.set(message, { from, message: trimmed });
-  return trimmed;
-}
-
-/**
- * The newest `size` steps of a run, as the messages that hold them. A message
- * that straddles the cut keeps only its blocks from the oldest shown step on,
- * under its own id. Messages before the cut, and empty thinking shells
- * anywhere, are left out. Walks back from the end, so the cost is the window,
- * not the run.
- */
-export function liveStepWindow(
-  messages: readonly DisplayMessage[],
-  size: number = RECENT_STEP_COUNT,
-): DisplayMessage[] {
-  let remaining = size;
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index];
-    for (let block = message.blocks.length - 1; block >= 0; block -= 1) {
-      const candidate = message.blocks[block];
-      if (!isWindowStep(candidate)) continue;
-      remaining -= 1;
-      if (remaining === 0) {
-        return [
-          trimmedFrom(message, block),
-          ...messages.slice(index + 1).filter(hasStep),
-        ];
-      }
-    }
-  }
-  return messages.filter(hasStep);
-}
-
-/**
- * What `liveStepWindow` leaves out: the messages before its cut, with a
- * message that straddles the cut keeping only its blocks before the oldest
- * shown step. Empty when the window holds every step. The run's closed line
- * counts these, so the shown steps are not said twice.
- */
-export function stepsBeforeLiveWindow(
-  messages: readonly DisplayMessage[],
-  size: number = RECENT_STEP_COUNT,
-): DisplayMessage[] {
-  let remaining = size;
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index];
-    for (let block = message.blocks.length - 1; block >= 0; block -= 1) {
-      const candidate = message.blocks[block];
-      if (!isWindowStep(candidate)) continue;
-      remaining -= 1;
-      if (remaining === 0) {
-        const before = messages.slice(0, index);
-        return block === 0
-          ? before
-          : [...before, { ...message, blocks: message.blocks.slice(0, block) }];
-      }
-    }
-  }
-  return [];
-}
-
-/** False for a message that is only an empty thinking shell so far. */
-function hasStep(message: DisplayMessage): boolean {
-  return message.blocks.some(isWindowStep);
 }
 
 function stepKindOfBlock(

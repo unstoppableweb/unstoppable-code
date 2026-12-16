@@ -310,7 +310,6 @@ import {
 } from '@canopy/execution-engine/node/pipelines/plugin-collection-store';
 import {
   pipelineMarkerRefusalMessage,
-  isPipelineLocalMetadataReadable,
   readPipelineLocalMetadata,
   recordUserPipelineOwner,
   clearUserPipelinePersonAuthored,
@@ -337,6 +336,7 @@ import {
   workflowPageInfo,
 } from '../automations/workflow-schedules';
 import {
+  bindUnownedUserPipeline,
   getUserPipelineOwner,
   isLocalUserPipeline,
   PipelineNowOwnedError,
@@ -1558,8 +1558,8 @@ export async function saveEditorPipeline(
             recordUserPipelineOwner(saved.id, draftOwnerContext);
           if (writer === 'person') {
             if (saved.revision !== undefined)
-              stampPersonAuthored(saved.id, saved.revision);
-          } else clearUserPipelinePersonAuthored(saved.id);
+              await stampPersonAuthored(saved.id, saved.revision);
+          } else await clearUserPipelinePersonAuthored(saved.id);
           const { revision } = saved;
           if (revision !== undefined)
             await withPipelineScheduleGuard(saved.id, () =>
@@ -1620,10 +1620,15 @@ export async function saveEditorPipeline(
   // An existing pipeline keeps its owner; a new one takes the selected one.
   const existingUserPipelineId =
     input.id && isLocalUserPipeline(input.id) ? input.id : undefined;
-  const ownerContext =
-    existingUserPipelineId !== undefined
-      ? await getUserPipelineOwner(existingUserPipelineId)
-      : (newPipelineOwner ?? (await selectedOwnerContext()));
+  let ownerContext: string;
+  try {
+    ownerContext =
+      existingUserPipelineId !== undefined
+        ? await getUserPipelineOwner(existingUserPipelineId)
+        : (newPipelineOwner ?? (await selectedOwnerContext()));
+  } catch (error) {
+    return { success: false, error: toErrorMessage(error) };
+  }
   // Saving in the editor as the user records the owner of a new pipeline
   // and clears any agent marker. CAN-5782: the save is the person's, so it
   // stamps their approval of the content it committed, under the pipeline's
@@ -1638,8 +1643,8 @@ export async function saveEditorPipeline(
     // An agent's never does, and drops an earlier person's.
     if (writer === 'person') {
       if (saved.revision !== undefined)
-        stampPersonAuthored(saved.id, saved.revision);
-    } else clearUserPipelinePersonAuthored(saved.id);
+        await stampPersonAuthored(saved.id, saved.revision);
+    } else await clearUserPipelinePersonAuthored(saved.id);
     const { revision } = saved;
     if (revision !== undefined)
       await withPipelineScheduleGuard(saved.id, () =>
@@ -2331,7 +2336,7 @@ export function registerPipelineHandlers(): void {
         },
       );
       if (duplicated.success && duplicated.data) {
-        recordUserPipelineOwner(duplicated.data.id, copyOwner);
+        // Both copy routes already finalized the owner with the required marker.
         const sourceId = duplicateSourceId(request);
         // A copy whose workflow facts didn't persist is removed: an
         // Orchestrator copy would otherwise show its prompt to agents.
@@ -4886,26 +4891,10 @@ async function startPipelineExecutionFromMainInternal(args: {
       // A person's first choice binds a legacy unowned pipeline once the run
       // is authorized. The binding is an ownership decision, so it persists
       // even if the start later fails.
-      const bindLocator = {
-        type: 'stored',
-        source: 'user',
-        value: ownerResult.bindUserPipelineId,
-      } as const;
-      // Another start may have bound it while this one was authorized; the
-      // saved owner is never rewritten. A store that became unreadable is
-      // never written over.
-      if (!isPipelineLocalMetadataReadable())
-        throw new Error(backgroundExecutionDeniedMessage('unknown-provenance'));
-      const boundMeanwhile = readPipelineLocalMetadata(bindLocator).owner;
-      if (boundMeanwhile !== undefined && boundMeanwhile !== ownerResult.owner)
-        throw new PipelineNowOwnedError();
-      if (boundMeanwhile === undefined)
-        recordUserPipelineOwner(
-          ownerResult.bindUserPipelineId,
-          ownerResult.owner,
-        );
-      if (readPipelineLocalMetadata(bindLocator).owner !== ownerResult.owner)
-        throw new Error(backgroundExecutionDeniedMessage('unknown-provenance'));
+      await bindUnownedUserPipeline(
+        ownerResult.bindUserPipelineId,
+        ownerResult.owner,
+      );
     }
     executionOptions.executionContext = ownerResult.owner;
     const initiator =

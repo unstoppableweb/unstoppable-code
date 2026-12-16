@@ -619,6 +619,11 @@ export interface AgentAuditEntry {
    * cost still do. Absent on dispatched turns and older entries.
    */
   autonomous?: true;
+  /**
+   * Who started this chat turn, for completion notifications. Absent on
+   * non-chat entries and older entries.
+   */
+  turnSource?: AgentTurnSource;
   /** How the run was paid for. Absent on older persisted entries. */
   billingBasis?: AgentAuditBillingBasis;
   /** The account-proxy accounts that served the run (CAN-4021). */
@@ -1098,6 +1103,18 @@ export type AgentObservabilityUpdateEvent =
 // the canonical name, and renderer-facing breakdown rows expose
 // `workspaceId` as well.
 // ---------------------------------------------------------------------------
+
+/**
+ * Who started a chat turn:
+ *
+ * - `person`: someone typed or sent it, on this computer, a phone, or the web.
+ * - `agent`: another chat, a Bot, an automation, a hook, or a fork sent it.
+ * - `continuation`: the chat's own work picking up again, such as a watcher or
+ *   wakeup it armed, a provider wake, or a resume or retry. It belongs to
+ *   whoever started the work it continues.
+ */
+export const AGENT_TURN_SOURCES = ['person', 'agent', 'continuation'] as const;
+export type AgentTurnSource = (typeof AGENT_TURN_SOURCES)[number];
 
 /**
  * Classification of what kicked off a chat turn. Recorded on chat-turn and

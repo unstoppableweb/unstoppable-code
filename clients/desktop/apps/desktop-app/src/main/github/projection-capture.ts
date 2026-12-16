@@ -5,10 +5,7 @@ import type {
   GitHubPullRequestRef,
 } from '@canopy/core-runtime/node/github';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import type {
-  GitHubRepoSummary,
-  PullRequestSummary,
-} from '@canopy/desktop-shared/types';
+import type { PullRequestSummary } from '@canopy/desktop-shared/types';
 import type { GitHubPullRequestStatusView } from '../lib/github-pr-read-model';
 
 /*
@@ -35,12 +32,6 @@ export interface PullRequestListCapture extends RepositoryLocation {
 export interface PullRequestResolveCapture extends RepositoryLocation {
   readonly kind: 'resolve';
   view?: GitHubPullRequestStatusView;
-}
-
-/** `github:list-user-repos`: the legacy rows of the first snapshot read. */
-export interface RepositoryListCapture {
-  readonly kind: 'repositories';
-  legacy?: GitHubRepoSummary[];
 }
 
 /**
@@ -70,7 +61,6 @@ export type GitHubProjectionCapture =
   | PullRequestMergeCapture
   | PullRequestListCapture
   | PullRequestResolveCapture
-  | RepositoryListCapture
   | PullRequestWriteCapture;
 
 const projection = new AsyncLocalStorage<GitHubProjectionCapture>();

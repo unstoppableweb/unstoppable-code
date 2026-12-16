@@ -16,6 +16,8 @@ import {
   CanopyQueryRetryDirectiveSchema,
 } from '../../errors';
 import {
+  DetectedPlanClearParamsSchema,
+  DetectedPlanClearResultSchema,
   DetectedPlanListParamsSchema,
   DetectedPlanListResultSchema,
   DetectedPlanScanParamsSchema,
@@ -260,6 +262,24 @@ export const CORE_PLAN_STORE_INSTRUCTION_DEFINITIONS =
       ...plan,
       params: PlanRecordWriteParamsSchema,
       result: PlanRecordWriteResultSchema,
+      error: PlanInstructionErrorSchema,
+      idempotency: 'keyed',
+      requiredGrants: [PLAN_GRANTS.write],
+    }),
+  });
+
+/**
+ * The detected-plans file's whole-file clear for a deleted worktree
+ * (CAN-4494). Only the bundled daemon serves it, and only while desktop holds
+ * the worktree's data for deletion. A registry of its own, so it never joins
+ * the desktop dispatcher's in-process definitions.
+ */
+export const CORE_PLAN_DETECTED_STORE_INSTRUCTION_DEFINITIONS =
+  defineCanopyInstructionRegistry('core', {
+    'core.plan.detected.clear': defineCanopyInstruction({
+      ...plan,
+      params: DetectedPlanClearParamsSchema,
+      result: DetectedPlanClearResultSchema,
       error: PlanInstructionErrorSchema,
       idempotency: 'keyed',
       requiredGrants: [PLAN_GRANTS.write],

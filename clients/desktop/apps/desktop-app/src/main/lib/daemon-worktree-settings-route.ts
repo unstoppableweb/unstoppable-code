@@ -1,9 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { CanopyClientError } from '@canopy/core-client';
+import { classifyError } from '@canopy/protocol/app-errors/classification';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { type PlatformOperatingSystem } from '@canopy/core-runtime';
 import type { W5RevisionEligibility } from '@canopy/core-runtime/node/w5/commit-log/eligibility';
+import { fingerprintW5Parameters } from '@canopy/core-runtime/node/w5/keyed-operation';
 import {
   CoreWorkspaceCoworkUpdateParamsSchema,
   CoreWorkspaceCoworkUpdateResultSchema,
@@ -26,7 +28,13 @@ import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import type { BackgroundServiceUnreachableReason } from '@canopy/desktop-shared/lib/background-service-status';
 import { isDaemonRoutableWindowCaller } from '../canopy-runtime/daemon-routable-caller';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
-import { isWritableScope } from './read-only-scope';
+import {
+  forwardedIdempotencyKey,
+  isDaemonIpcSaveSender,
+} from './daemon-workspace-metadata-route';
+import { isWritableScope, READ_ONLY_SCOPE_ERROR } from './read-only-scope';
+import { validateId } from './validation';
+import { withWorkspaceRetentionHold } from './workspace-retention';
 import {
   WorktreeUpdateRefusedError,
   type WorktreeUpdateRefusal,
@@ -40,23 +48,27 @@ import {
  * the decision too. The daemon's hosted settings module serves them to this
  * app's proven peer only.
  *
- * Only the local window's own saves are sent, on main's own session. Once
- * selected, a latched daemon or one found unreachable before the send is
- * refused as unavailable (`same_request`) instead of falling back in process.
- * A host that isn't selected, a daemon that doesn't offer the operation (or
- * lacks the proven-peer marker for retention), or a save that cannot be put on
- * the wire still keeps the save in process. Nothing runs in process after a
- * send: a lost answer is refused as "may have completed", so one save is
- * never decided twice.
+ * Only the local window's own worktree saves are sent, on main's own
+ * session. Once selected, a latched daemon or one found unreachable before
+ * the send is refused as unavailable (`same_request`) instead of falling back
+ * in process. A host that isn't selected, a daemon that doesn't offer the
+ * operation, or a save that cannot be put on the wire still keeps a worktree
+ * save in process. Nothing runs in process after a send: a lost answer is
+ * refused as "may have completed", so one save is never decided twice.
+ *
+ * `core.workspace.retention.update` is daemon-only (CAN-4414, `sendRetention`):
+ * a window's or Remote Control bridge's save and a forwarded wire call are
+ * sent, and anything the daemon can't take is refused with nothing sent.
  */
 
 /**
  * Which hosts send worktree and retention saves to the daemon: every host
  * since CAN-9905. Windows main is the proven peer of the daemon it spawned
  * there too (CAN-5771 D19), so its session holds `core.worktree.write` and
- * the retention marker. A desktop that only attached holds neither; those
- * saves stay in process before anything is sent. Plugin selection is
- * separate below and fails closed without the required grant.
+ * the retention marker. A desktop that only attached holds neither; its
+ * worktree saves stay in process and its retention saves are refused, both
+ * before anything is sent. Plugin selection is separate below and fails
+ * closed without the required grant.
  */
 export const DAEMON_WORKTREE_SETTINGS_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
@@ -145,6 +157,8 @@ export interface DaemonWorktreeSettingsRouteOptions {
     error: unknown,
   ) => BackgroundServiceUnreachableReason | null;
   readonly onFallback?: (reason: BackgroundServiceUnreachableReason) => void;
+  /** Whether the daemon declined the session for now (all busy, or a hold). */
+  readonly refused?: (error: unknown) => boolean;
   /**
    * The row's revision as main's `core.worktree.get` read classifies it
    * (DP-1); `null` when the list has no such row. Read before each send of
@@ -189,16 +203,30 @@ export interface DaemonWorktreeSettingsRoute {
     idempotencyKey?: string,
   ): Promise<{ readonly result: unknown } | null>;
   /**
-   * Strict daemon send for selected saves (CAN-9912 `core.workspace.cowork.update`):
-   * never falls back in process on a selected platform. An unreachable daemon
-   * or lost reply throws a typed `unavailable` error with `same_idempotency_key`.
+   * Strict daemon send of `core.workspace.cowork.update` (CAN-9912, CAN-9913):
+   * never falls back in process. An unreachable daemon or lost reply throws a
+   * typed `unavailable` error naming `idempotencyKey`, with
+   * `same_idempotency_key`; an unselected host or older daemon is refused.
    */
   sendStrict(
     save: DaemonWorktreeSettingsSave,
-    prepare: (
-      client: DaemonWorktreeSettingsClient,
-    ) => Promise<Call | null> | Call | null,
-  ): Promise<{ readonly result: unknown } | null>;
+    prepare: (client: DaemonWorktreeSettingsClient) => Promise<Call> | Call,
+    idempotencyKey: string,
+  ): Promise<{ readonly result: unknown }>;
+  /**
+   * The daemon-only send of `core.workspace.retention.update` (CAN-4414):
+   * never kept in process. A host that isn't selected, or a daemon that
+   * doesn't offer the operation to this app's proven peer, refuses as
+   * `capability_unavailable`; a latched or unreachable daemon keeps CAN-9913's
+   * refusal; all with nothing sent. A lost answer is refused as "may have been
+   * saved". `idempotencyKey` is a wire caller's forwarded key, kept for its
+   * same-key retry; an IPC save mints a fresh one.
+   */
+  sendRetention(
+    workspaceId: string,
+    call: Call,
+    idempotencyKey?: string,
+  ): Promise<{ readonly result: unknown }>;
 }
 
 function hostPlatform(): PlatformOperatingSystem | null {
@@ -226,11 +254,30 @@ function refusalReason(payload: CanopyErrorPayload): string | undefined {
     : undefined;
 }
 
+/**
+ * A keyed outage (or a Cowork save's lost answer) carries no operation code,
+ * so main marks it itself: the IPC boundary presents it as the outage, never
+ * `app.unexpected` (CAN-9913). Its payload, key and retry are unchanged.
+ */
+function keyedOutage(error: CanopyOperationError): CanopyOperationError {
+  return classifyError(error, 'external.background_service_unavailable');
+}
+
+/**
+ * A lost answer from a save that may have landed and whose copy asks the
+ * person to check before trying again: the IPC boundary presents it
+ * refresh-first, never `app.unexpected` (CAN-10276). Its payload, key and
+ * retry are unchanged.
+ */
+function lostAnswer(error: CanopyOperationError): CanopyOperationError {
+  return classifyError(error, 'external.state_changed');
+}
+
 function mayHaveCompleted(
   idempotencyKey: string,
   sameKey = false,
 ): CanopyOperationError {
-  return new CanopyOperationError({
+  const error = new CanopyOperationError({
     kind: 'unavailable',
     message:
       'This change may have been saved. Check the project before trying again.',
@@ -239,6 +286,7 @@ function mayHaveCompleted(
       ? { kind: 'same_idempotency_key' }
       : { kind: 'after_refresh', resource: 'workspaces' },
   });
+  return sameKey ? keyedOutage(error) : error;
 }
 
 /**
@@ -254,7 +302,7 @@ function daemonUnavailable(
   reason: BackgroundServiceUnreachableReason | 'latched',
   idempotencyKey?: string,
 ): CanopyOperationError {
-  return new CanopyOperationError({
+  const error = new CanopyOperationError({
     kind: 'unavailable',
     ...(idempotencyKey === undefined && {
       code: WORKTREE_SETTINGS_DAEMON_UNAVAILABLE_CODE,
@@ -269,6 +317,7 @@ function daemonUnavailable(
         ? { kind: 'same_request' }
         : { kind: 'same_idempotency_key' },
   });
+  return idempotencyKey === undefined ? error : keyedOutage(error);
 }
 
 /**
@@ -345,11 +394,13 @@ export function createDaemonWorktreeSettingsRoute(
       reason: BackgroundServiceUnreachableReason | 'latched',
     ) => CanopyOperationError,
     failAll = false,
+    onRefused?: () => CanopyOperationError,
   ): Promise<DaemonWorktreeSettingsClient> {
     if (options.reachable?.() === false) throw onUnavailable('latched');
     try {
       return await acquire();
     } catch (error) {
+      if (onRefused && options.refused?.(error) === true) throw onRefused();
       if (failAll) throw onUnavailable('host_unavailable');
       const reason = options.unreachableReason(error);
       if (reason === null) throw error;
@@ -390,14 +441,19 @@ export function createDaemonWorktreeSettingsRoute(
       const pluginsSelected =
         platform !== null && DAEMON_PLUGIN_DEFAULTS_PLATFORMS[platform];
       if (plugins ? !pluginsSelected : !selected) return Promise.resolve(null);
-      const unavailable = (): CanopyOperationError =>
-        new CanopyOperationError({
+      const unavailable = (busy = false): CanopyOperationError => {
+        const error = new CanopyOperationError({
           kind: 'unavailable',
-          message:
-            "Couldn't save default plugins because the background service is unavailable. Try again.",
+          message: `Couldn't save default plugins because the background service is ${busy ? 'busy' : 'unavailable'}. Try again.`,
           details: { idempotencyKey: key },
           retry: { kind: 'same_idempotency_key' },
         });
+        // Every daemon session busy (or a hold) is no outage: the daemon may
+        // be healthy and a retry may work, so it presents as retryable.
+        return busy
+          ? classifyError(error, 'external.service_unavailable')
+          : keyedOutage(error);
+      };
       const pending = (async (): Promise<{
         readonly result: unknown;
       } | null> => {
@@ -407,6 +463,7 @@ export function createDaemonWorktreeSettingsRoute(
             : options.session,
           (reason) => (plugins ? unavailable() : daemonUnavailable(reason)),
           plugins || save.operation.startsWith('core.sidebar.group.'),
+          plugins ? (): CanopyOperationError => unavailable(true) : undefined,
         );
         // A daemon without W5 events serves none of these.
         if (!client.manifest.has('operations', save.operation)) {
@@ -432,40 +489,40 @@ export function createDaemonWorktreeSettingsRoute(
         const call = await prepare(client);
         // The save can't be put on the wire (no revision to send): kept.
         if (call === null) return null;
-        // A fresh key per send: a lost answer is reported, never resent.
-        return dispatch(save, client, call, key, () =>
-          plugins
-            ? new CanopyOperationError({
-                kind: 'unavailable',
-                message:
-                  "This change may have been saved. Check the project's default plugins before trying again.",
-                details: { idempotencyKey: key },
-                retry: { kind: 'same_idempotency_key' },
-              })
-            : mayHaveCompleted(key),
-        );
+        // A lost answer is reported, never resent here. Each presents
+        // refresh-first; a default plugins save's window retry reuses its
+        // held key inside main, never shown to the window.
+        return dispatch(save, client, call, key, () => {
+          if (!plugins) return lostAnswer(mayHaveCompleted(key));
+          const error = lostAnswer(
+            new CanopyOperationError({
+              kind: 'unavailable',
+              message:
+                "This change may have been saved. Check the project's default plugins before trying again.",
+              retry: { kind: 'after_refresh', resource: 'workspaces' },
+            }),
+          );
+          heldPluginKeys.add(error);
+          return error;
+        });
       })();
       options.track?.(pending);
       return pending;
     },
-    sendStrict(save, prepare) {
-      if (!coworkSelected) return Promise.resolve(null);
-      const pending = (async (): Promise<{
-        readonly result: unknown;
-      } | null> => {
-        const key = randomUUID();
+    sendStrict(save, prepare, key) {
+      const pending = (async (): Promise<{ readonly result: unknown }> => {
+        const unserved = new CanopyOperationError({
+          kind: 'capability_unavailable',
+          message: 'This Cowork settings change is unavailable on this host.',
+          details: { operation: save.operation },
+          retry: { kind: 'never' },
+        });
+        if (!coworkSelected) throw unserved;
         const client = await openSession(options.session, (reason) =>
           daemonUnavailable(reason, key),
         );
-        if (!client.manifest.has('operations', save.operation))
-          throw new CanopyOperationError({
-            kind: 'capability_unavailable',
-            message: 'This Cowork settings change is unavailable on this host.',
-            details: { operation: save.operation },
-            retry: { kind: 'never' },
-          });
+        if (!client.manifest.has('operations', save.operation)) throw unserved;
         const call = await prepare(client);
-        if (call === null) return null;
         return dispatch(save, client, call, key, () =>
           mayHaveCompleted(key, true),
         );
@@ -473,7 +530,79 @@ export function createDaemonWorktreeSettingsRoute(
       options.track?.(pending);
       return pending;
     },
+    sendRetention(workspaceId, call, idempotencyKey) {
+      const forwarded = idempotencyKey !== undefined;
+      const key = idempotencyKey ?? randomUUID();
+      // Tracked from here, so shutdown also waits for a session still opening.
+      const pending = (async (): Promise<{ readonly result: unknown }> => {
+        if (!selected) throw retentionUnserved();
+        // An IPC save's own key never reaches its caller: nothing was sent,
+        // so the same request may simply be made again.
+        const client = await openSession(options.session, (reason) =>
+          daemonUnavailable(reason, forwarded ? key : undefined),
+        );
+        // The daemon offers the retention save to any core.workspace.write
+        // holder and checks the proven peer's marker only after the send. The
+        // worktree update, from the same module, is offered to that peer
+        // alone, so without it this session is no peer (a desktop that only
+        // attached, as on a Windows reopen): refused before the send.
+        if (
+          !client.manifest.has('operations', RETENTION_OPERATION) ||
+          !client.manifest.has('operations', PEER_ONLY_OPERATION)
+        )
+          throw retentionUnserved();
+        // The same forwarded key's first attempt still holds its
+        // reservation: the daemon's typed answer tells the caller to retry
+        // that key, as the in-process decision did (and C1 keeps).
+        let inProgress: CanopyErrorPayload | undefined;
+        return dispatch(
+          { operation: RETENTION_OPERATION, workspaceId },
+          client,
+          async (session, callOptions) => {
+            try {
+              return await call(session, callOptions);
+            } catch (error) {
+              const payload = payloadOf(error);
+              if (
+                forwarded &&
+                payload?.code === 'core.workspace.requestInProgress'
+              )
+                inProgress = payload;
+              throw error;
+            }
+          },
+          key,
+          () =>
+            inProgress
+              ? new CanopyOperationError(inProgress)
+              : forwarded
+                ? mayHaveCompleted(key, true)
+                : // May have saved under a key the caller never sees.
+                  lostAnswer(mayHaveCompleted(key)),
+        );
+      })();
+      options.track?.(pending);
+      return pending;
+    },
   };
+}
+
+/**
+ * Nothing was sent: this host or daemon doesn't decide retention saves. The
+ * IPC boundary presents the outage, never `app.unexpected` (CAN-10276): a
+ * restart lets this app spawn its own daemon and be its proven peer.
+ */
+function retentionUnserved(): CanopyOperationError {
+  return classifyError(
+    new CanopyOperationError({
+      kind: 'capability_unavailable',
+      message:
+        "Couldn't save this project change with this background service. Update the app and try again.",
+      details: { operation: RETENTION_OPERATION },
+      retry: { kind: 'never' },
+    }),
+    'external.background_service_unavailable',
+  );
 }
 
 /**
@@ -577,17 +706,28 @@ export async function routeWorkspacePluginDefaultsUpdate(
       ? null
       : CoreWorkspacePluginsUpdateResultSchema.parse(sent.result);
   } catch (error) {
-    if (payloadOf(error)?.retry.kind !== 'same_idempotency_key') settle();
+    if (
+      payloadOf(error)?.retry.kind !== 'same_idempotency_key' &&
+      !(error instanceof CanopyOperationError && heldPluginKeys.has(error))
+    )
+      settle();
     throw error;
   }
 }
 
 type RegisteredRoute = ReturnType<typeof createDaemonWorktreeSettingsRoute>;
 let active: RegisteredRoute | null = null;
+/** A plugins save's lost answer: its attempt keeps the key for a retry. */
+const heldPluginKeys = new WeakSet<CanopyOperationError>();
 /** Uncertain settings saves retain their keys until the same window retries. */
 const pluginDefaultAttempts = new Map<
   string,
   { key: string; preimage?: string }
+>();
+/** The same, for Cowork settings saves, with their prepared settings. */
+const coworkSettingsAttempts = new Map<
+  string,
+  { key: string; settings?: Record<string, unknown> }
 >();
 
 /** Composition owns the route; an older registration cannot clear a newer one. */
@@ -595,11 +735,13 @@ export function registerDaemonWorktreeSettingsRoute(
   route: RegisteredRoute,
 ): () => void {
   pluginDefaultAttempts.clear();
+  coworkSettingsAttempts.clear();
   active = route;
   return (): void => {
     if (active === route) {
       active = null;
       pluginDefaultAttempts.clear();
+      coworkSettingsAttempts.clear();
     }
   };
 }
@@ -824,64 +966,199 @@ export type RetentionRefusal =
   | 'retention-busy'
   | 'configuration-unavailable';
 
+export interface WorkspaceRetentionSendRequest {
+  workspaceId: string;
+  patch: {
+    archiveRetentionDays: number | null;
+    autoArchiveDays?: number | null;
+    autoArchiveDeleteBranch?: boolean;
+  };
+  expectedRevision?: number;
+  /** A wire caller's forwarded key (`forwardedIdempotencyKey`). */
+  idempotencyKey?: string;
+}
+
 /**
- * `core.workspace.retention.update`: the daemon's decided outcome, or `null`
- * when the save stays in process. `refused` types a refusal as the
- * in-process boundary does.
+ * Main's own checks before a retention send: the workspace is writable and
+ * not one the daemon's fence reserves, and the route is registered. A
+ * refusal here sends nothing.
  */
-export async function routeWorkspaceRetentionUpdate(
-  request: {
-    workspaceId: string;
-    patch: {
-      archiveRetentionDays: number | null;
-      autoArchiveDays?: number | null;
-      autoArchiveDeleteBranch?: boolean;
-    };
-    expectedRevision?: number;
-    idempotencyKey?: string;
-  },
-  caller: CanopyCallerDescriptor | undefined,
-  refused: (reason: RetentionRefusal, message: string) => Error,
-): Promise<CoreWorkspaceRetentionUpdateResult | null> {
-  const route = active;
-  if (!route || !routable(caller, request.workspaceId, request.idempotencyKey))
-    return null;
+function admitRetention(workspaceId: string): RegisteredRoute {
+  if (!isWritableScope(workspaceId))
+    throw new CanopyOperationError({
+      kind: 'failed_precondition',
+      message: READ_ONLY_SCOPE_ERROR,
+      details: { reason: 'read-only-scope' },
+      retry: { kind: 'never' },
+    });
+  if (MUTATION_FENCE_RESERVED_WORKSPACE_IDS.has(workspaceId))
+    throw new CanopyOperationError({
+      kind: 'invalid_argument',
+      message: `Project ${workspaceId} can't be changed this way.`,
+      details: { reason: 'invalid-request' },
+      retry: { kind: 'never' },
+    });
+  if (active === null) throw retentionRouteNotReady();
+  return active;
+}
+
+/**
+ * No route takes retention saves now (not yet registered, or shut down).
+ * Nothing was sent, so the IPC boundary presents the outage, never
+ * `app.unexpected` (CAN-10276).
+ */
+function retentionRouteNotReady(): CanopyOperationError {
+  return classifyError(
+    new CanopyOperationError({
+      kind: 'unavailable',
+      message:
+        "Couldn't save this project change because the background service isn't ready. Try again.",
+      retry: { kind: 'after_refresh', resource: 'workspaces' },
+    }),
+    'external.background_service_unavailable',
+  );
+}
+
+/**
+ * The forwarded keys whose retention attempt in main hasn't settled, each
+ * with its params' fingerprint as the daemon's receipt takes it
+ * (`{ workspaceId, patch }`, without `expectedRevision`).
+ */
+const retentionAttempts = new Map<string, string>();
+
+/**
+ * A same-key retry overlapping its first attempt in main, answered as the
+ * daemon's receipt store answers it (`guarded-wire-errors.ts`): in progress
+ * for the same params, less the reservation id main never sees; a reused key
+ * for other params.
+ */
+function retentionOverlap(sameParams: boolean): CanopyOperationError {
+  return new CanopyOperationError(
+    sameParams
+      ? {
+          kind: 'unavailable',
+          code: 'core.workspace.requestInProgress',
+          message: 'This request is still in progress.',
+          retry: { kind: 'same_idempotency_key' },
+        }
+      : {
+          kind: 'conflict',
+          code: 'core.workspace.idempotencyKeyReused',
+          message: 'This request was already completed with different details.',
+          retry: { kind: 'never' },
+        },
+  );
+}
+
+/**
+ * `core.workspace.retention.update`, decided only by the daemon (CAN-4414).
+ * Sent under the retention lease and archive lock main holds against its own
+ * splits, deletions and archive operations, which still run in this process.
+ * `refused` types a decided refusal as the IPC boundary presents it; a wire
+ * caller omits it and receives the daemon's own payload.
+ */
+export async function sendWorkspaceRetentionUpdate(
+  request: WorkspaceRetentionSendRequest,
+  refused?: (reason: RetentionRefusal, message: string) => Error,
+): Promise<CoreWorkspaceRetentionUpdateResult> {
+  const { workspaceId } = request;
+  validateId(workspaceId, 'workspaceId');
+  const route = admitRetention(workspaceId);
   const params = CoreWorkspaceRetentionUpdateParamsSchema.safeParse({
-    workspaceId: request.workspaceId,
+    workspaceId,
     ...(request.expectedRevision !== undefined && {
       expectedRevision: request.expectedRevision,
     }),
     patch: request.patch,
+    // The schema requires a key; the client replaces `_meta` with the
+    // route's own call metadata, so this one only validates the shape.
     _meta: { idempotencyKey: randomUUID() },
   });
-  if (!params.success) return null;
-  try {
-    const sent = await route.send(
-      {
-        operation: 'core.workspace.retention.update',
-        workspaceId: request.workspaceId,
-      },
-      // Parsed inside the send, so a malformed answer to a save the daemon
-      // applied is refused as "may have been saved".
-      (): Call => async (client, options) =>
-        CoreWorkspaceRetentionUpdateResultSchema.parse(
-          await client.instruction(
-            'core.workspace.retention.update',
-            params.data,
-            options,
-          ),
-        ),
+  if (!params.success) {
+    const message = "This project change isn't valid. Check it and try again.";
+    throw (
+      refused?.('invalid-patch', message) ??
+      new CanopyOperationError({
+        kind: 'invalid_argument',
+        message,
+        details: { reason: 'invalid-patch' },
+        retry: { kind: 'never' },
+      })
     );
-    return sent === null
-      ? null
-      : CoreWorkspaceRetentionUpdateResultSchema.parse(sent.result);
+  }
+  const key = request.idempotencyKey;
+  // Refused, not awaited: a waiting retry could send after its caller's
+  // deadline, so the write would land on a call reported as failed.
+  if (key !== undefined) {
+    const fingerprint = fingerprintW5Parameters({
+      workspaceId,
+      patch: params.data.patch,
+    });
+    const inFlight = retentionAttempts.get(key);
+    if (inFlight !== undefined)
+      throw retentionOverlap(inFlight === fingerprint);
+    retentionAttempts.set(key, fingerprint);
+  }
+  try {
+    return await withWorkspaceRetentionHold(workspaceId, async () => {
+      // Shutdown drains only the sends it saw; one still waiting for the
+      // hold when the route went away is refused, unsent.
+      if (active !== route) throw retentionRouteNotReady();
+      const sent = await route.sendRetention(
+        workspaceId,
+        // Parsed inside the send, so a malformed answer to a save the daemon
+        // applied is refused as "may have been saved".
+        async (client, options) =>
+          CoreWorkspaceRetentionUpdateResultSchema.parse(
+            await client.instruction(
+              'core.workspace.retention.update',
+              params.data,
+              options,
+            ),
+          ),
+        key,
+      );
+      return CoreWorkspaceRetentionUpdateResultSchema.parse(sent.result);
+    });
   } catch (error) {
     const payload = payloadOf(error);
     const reason = payload ? refusalReason(payload) : undefined;
     const typed = reason === undefined ? undefined : RETENTION_REFUSALS[reason];
-    if (payload && typed) throw refused(typed, payload.message);
+    if (refused && payload && typed) throw refused(typed, payload.message);
     throw error;
+  } finally {
+    if (key !== undefined) retentionAttempts.delete(key);
   }
+}
+
+/**
+ * A window's or Remote Control bridge's `workspace:set-archive-retention`
+ * save, sent on main's own session; any other caller is refused unsent. A
+ * keyed save's key is scoped to the caller's principal, as a wire caller's is.
+ */
+export function routeWorkspaceRetentionUpdate(
+  request: WorkspaceRetentionSendRequest,
+  caller: CanopyCallerDescriptor | undefined,
+  refused: (reason: RetentionRefusal, message: string) => Error,
+): Promise<CoreWorkspaceRetentionUpdateResult> {
+  if (!isDaemonIpcSaveSender(caller))
+    return Promise.reject(
+      new CanopyOperationError({
+        kind: 'permission_denied',
+        message: "This project change can't be made from here.",
+        retry: { kind: 'never' },
+      }),
+    );
+  const { idempotencyKey, ...save } = request;
+  return sendWorkspaceRetentionUpdate(
+    idempotencyKey === undefined
+      ? save
+      : {
+          ...save,
+          idempotencyKey: forwardedIdempotencyKey(caller, idempotencyKey),
+        },
+    refused,
+  );
 }
 
 export type CoworkSettingsRefusal =
@@ -899,40 +1176,60 @@ const COWORK_REFUSALS: Readonly<Record<string, CoworkSettingsRefusal>> = {
   activity_unavailable: 'activity-unavailable',
 };
 
-/** Whether a local window's Cowork settings save is selected for the daemon. */
-export function isDaemonCoworkSettingsRoutable(
-  caller: CanopyCallerDescriptor | undefined,
-  workspaceId: string,
-  idempotencyKey?: string,
-): boolean {
-  return (
-    active !== null &&
-    active.coworkSelected &&
-    routable(caller, workspaceId, idempotencyKey)
-  );
-}
-
 /**
- * `core.workspace.cowork.update`: the daemon's decided outcome, or `null`
- * when the host is unselected, the caller is not routable, or the wire schema
- * cannot carry the request. Once selected and routable, an unreachable daemon
- * or lost reply throws a typed `unavailable` error with `same_idempotency_key`
- * and never falls back in process (CAN-9912).
+ * `core.workspace.cowork.update` for a local window's save (CAN-9913): only
+ * the daemon decides it. Main has admitted the save and refused a read-only
+ * or reserved workspace. A route that isn't registered is `unavailable` with
+ * nothing sent; a save the wire can't carry is refused as `invalid-request`;
+ * an unreachable daemon or lost reply is `unavailable` with
+ * `same_idempotency_key`. A keyed save is sent with the caller's own key; an
+ * unkeyed one whose outcome is uncertain keeps its key and prepared settings
+ * until the same window resends it, as default plugin saves do.
  */
 export async function routeCoworkSettingsUpdate(
   request: {
     workspaceId: string;
     expectedRevision?: number;
     idempotencyKey?: string;
+    /** The admitted settings, as identity for an unkeyed retry. */
+    settings: Record<string, unknown>;
     /** Runs pre-decision host effects once the daemon session is ready. */
     prepareSettings: () => Promise<Record<string, unknown>>;
   },
-  caller: CanopyCallerDescriptor | undefined,
+  caller: CanopyCallerDescriptor,
   refused: (reason: CoworkSettingsRefusal, message: string) => Error,
-): Promise<CoreWorkspaceCoworkUpdateResult | null> {
+): Promise<CoreWorkspaceCoworkUpdateResult> {
   const route = active;
-  if (!route || !routable(caller, request.workspaceId, request.idempotencyKey))
-    return null;
+  if (!route)
+    throw daemonUnavailable('host_unavailable', request.idempotencyKey);
+  const identity = createHash('sha256')
+    .update(
+      JSON.stringify([
+        caller.principalId,
+        caller.clientInstanceId,
+        request.workspaceId,
+        request.expectedRevision,
+        request.idempotencyKey,
+        request.settings,
+      ]),
+    )
+    .digest('hex');
+  const held = coworkSettingsAttempts.get(identity);
+  if (!held && coworkSettingsAttempts.size >= 128)
+    throw new CanopyOperationError({
+      kind: 'resource_exhausted',
+      message:
+        "Couldn't save project settings while earlier saves are unresolved. Check those projects and try again.",
+      retry: { kind: 'after_refresh', resource: 'workspaces' },
+    });
+  const attempt: { key: string; settings?: Record<string, unknown> } = held ?? {
+    key: request.idempotencyKey ?? randomUUID(),
+  };
+  coworkSettingsAttempts.set(identity, attempt);
+  const settle = (): void => {
+    if (coworkSettingsAttempts.get(identity) === attempt)
+      coworkSettingsAttempts.delete(identity);
+  };
   try {
     const sent = await route.sendStrict(
       {
@@ -940,16 +1237,21 @@ export async function routeCoworkSettingsUpdate(
         workspaceId: request.workspaceId,
       },
       async () => {
-        const settings = await request.prepareSettings();
+        // A resent key replays its first settings, never newer host effects.
+        attempt.settings ??= await request.prepareSettings();
         const params = CoreWorkspaceCoworkUpdateParamsSchema.safeParse({
           workspaceId: request.workspaceId,
           ...(request.expectedRevision !== undefined && {
             expectedRevision: request.expectedRevision,
           }),
-          settings,
-          _meta: { idempotencyKey: randomUUID() },
+          settings: attempt.settings,
+          _meta: { idempotencyKey: attempt.key },
         });
-        if (!params.success) return null;
+        if (!params.success)
+          throw refused(
+            'invalid-request',
+            "These project settings can't be saved. Check them and try again.",
+          );
         const call: Call = async (client, options) =>
           CoreWorkspaceCoworkUpdateResultSchema.parse(
             await client.instruction(
@@ -960,12 +1262,13 @@ export async function routeCoworkSettingsUpdate(
           );
         return call;
       },
+      attempt.key,
     );
-    return sent === null
-      ? null
-      : CoreWorkspaceCoworkUpdateResultSchema.parse(sent.result);
+    settle();
+    return CoreWorkspaceCoworkUpdateResultSchema.parse(sent.result);
   } catch (error) {
     const payload = payloadOf(error);
+    if (payload?.retry.kind !== 'same_idempotency_key') settle();
     const reason = payload ? refusalReason(payload) : undefined;
     const typed = reason === undefined ? undefined : COWORK_REFUSALS[reason];
     if (payload && typed) throw refused(typed, payload.message);

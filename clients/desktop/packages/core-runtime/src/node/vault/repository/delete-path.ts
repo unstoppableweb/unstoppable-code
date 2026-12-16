@@ -13,8 +13,10 @@ import { vaultDeleteReceipt, vaultDeleteReceiptMatches } from './receipts';
 import {
   vaultIoClass,
   vaultStoreUnavailableOutcome,
+  type VaultMigrationUpdate,
   type VaultStore,
 } from './store';
+import type { VaultIntentDraft } from './store-records';
 import { refuseVaultWrite, type VaultWriteRefusal } from './write-refusal';
 
 /*
@@ -67,6 +69,13 @@ interface VaultDeletePathOptions extends VaultDeleteHooks {
   /** Reopens a faulted store and writes lost delete intents; never throws. */
   readonly recover: () => void;
   readonly puts: VaultDeletePuts;
+  /**
+   * The family's custody record fence (CF-0b): its CAS commits in the delete
+   * intent's transaction. Throws when the record no longer matches.
+   */
+  readonly custodyIntent?: (
+    draft: VaultIntentDraft,
+  ) => VaultMigrationUpdate | undefined;
 }
 
 interface VaultDeletePath {
@@ -395,27 +404,35 @@ export function createVaultDeletePath(
       ref: input.ref,
       expectedRevision: input.expectedRevision,
     });
-    // Fails closed: from here on, a refusal leaves the entry closed for the
-    // rest of the process's life.
-    entry.closure = 'delete_pending';
     const unrecorded: VaultDeleteOutcome = {
       kind: 'refused',
       reason: 'closure_unrecorded',
     };
+    const draft: VaultIntentDraft = {
+      kind: 'delete',
+      family,
+      idempotencyKey: input.idempotencyKey,
+      entryId: entry.entryId,
+      expectedRevision: input.expectedRevision,
+      receipt: hash,
+    };
+    // A custody fence that already moved refuses before admission closes.
+    let custody: VaultMigrationUpdate | undefined;
+    try {
+      custody = options.custodyIntent?.(draft);
+    } catch {
+      return notAccepted('intent', unrecorded);
+    }
+    // Fails closed: from here on, a refusal leaves the entry closed for the
+    // rest of the process's life.
+    entry.closure = 'delete_pending';
     let sequence: number | null;
     try {
       recover();
       // A restart orders deletes by sequence, so a lost earlier intent must
       // land before this one does.
       if (!isRecorded(entry.entryId)) return notAccepted('intent', unrecorded);
-      const written = store.recordIntent({
-        kind: 'delete',
-        family,
-        idempotencyKey: input.idempotencyKey,
-        entryId: entry.entryId,
-        expectedRevision: input.expectedRevision,
-        receipt: hash,
-      });
+      const written = store.recordIntent(draft, custody);
       if (written.kind === 'not_written')
         return notAccepted('intent', unrecorded);
       sequence = written.kind === 'written' ? written.value.sequence : null;
@@ -478,6 +495,7 @@ export function createVaultDeletePath(
         if (landed.kind === 'delete' && landed.entryId === receipt.entryId)
           sequence = landed.sequence;
       } else {
+        // An accepted delete lands without its custody fence, which admitted it once.
         const written = store.recordIntent({
           kind: 'delete',
           family: receipt.family,

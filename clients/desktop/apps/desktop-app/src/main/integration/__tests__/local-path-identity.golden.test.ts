@@ -22,12 +22,22 @@ import {
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
 import { createDesktopSkillCatalogHost } from '../../canopy-runtime/core-skill-catalog-host';
+import { SKILL_CATALOG_DESKTOP_CALLER } from '../../canopy-runtime/skill-catalog-dispatch';
+import { withDaemonSkillReads } from '../../lib/daemon-skill-catalog-route';
 import { getDataDir } from '../../lib/paths';
 import { getSkillDir } from '../../skills/paths';
 import { ensureClaudeWorkspaceTrust } from '../claude-workspace-trust';
 
 // Only host configuration and unrelated cloud/install dependencies are inert.
 // Listing, path parsing, confinement, canonicalization and file reads are real.
+jest.mock('../../plugins/invocable-inventory-service', () => ({}));
+jest.mock('../../mcp/connection-status', () => ({}));
+jest.mock('../../canopy-runtime/electron-daemon-access', () => ({}));
+jest.mock('../../canopy-runtime/electron-daemon-health', () => ({
+  getElectronDaemonHealth: (): { isLatched: () => boolean } => ({
+    isLatched: (): boolean => true,
+  }),
+}));
 jest.mock('../../lib/paths', () => ({ getDataDir: jest.fn() }));
 jest.mock('../../skills/skill-install-context', () => ({
   assertStoredSkillContext: jest.fn(async () => {}),
@@ -77,6 +87,12 @@ let dispatcher: ReturnType<typeof composeDispatcher>;
 
 // eslint-disable-next-line @typescript-eslint/explicit-function-return-type -- inferred from production operation definitions
 function composeDispatcher() {
+  const handlers = createCoreSkillCatalogHandlers({
+    host: createDesktopSkillCatalogHost({
+      refreshInventory: (): void => {},
+    }),
+    runs: new CatalogMutationRuns({ operations }),
+  });
   return createCanopyDispatcher({
     profile: 'core',
     definitions: {
@@ -85,12 +101,11 @@ function composeDispatcher() {
       streams: {},
     },
     handlers: {
-      ...createCoreSkillCatalogHandlers({
-        host: createDesktopSkillCatalogHost({
-          refreshInventory: (): void => {},
-        }),
-        runs: new CatalogMutationRuns({ operations }),
-      }),
+      ...handlers,
+      queries: {
+        ...handlers.queries,
+        ...withDaemonSkillReads(handlers.queries),
+      },
       streams: {},
     },
   });
@@ -201,6 +216,21 @@ async function seedSkill(files: string[]): Promise<string> {
   }
   return dir;
 }
+
+it('keeps local skill files readable for a non-page caller with matching IDs', async () => {
+  await seedSkill(['local.txt']);
+  const list = (caller: CanopyCallerDescriptor): Promise<unknown> =>
+    dispatcher.query('core.catalog.skill.files.list', { skill }, { caller });
+  // A latched daemon rejects a page read. The read-only caller stays local.
+  await expect(list(SKILL_CATALOG_DESKTOP_CALLER)).rejects.toMatchObject({
+    payload: { kind: 'unavailable' },
+  });
+  await expect(
+    list({ ...SKILL_CATALOG_DESKTOP_CALLER, grants: reader.grants }),
+  ).resolves.toMatchObject({
+    files: ['SKILL.md', 'local.txt'],
+  });
+});
 
 async function expectListedFilesReadable(files: string[]): Promise<void> {
   await seedSkill(files);

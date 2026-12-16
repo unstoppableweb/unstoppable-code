@@ -552,6 +552,15 @@ function settlementsOf(service: object): {
 }
 
 /**
+ * CAN-9910 A2-core: the runs a scheduler reports live to core-daemon on each
+ * pass, for a service whose clock is not started in the test.
+ */
+function liveRunsOf(service: object): () => readonly string[] {
+  return () =>
+    (Reflect.get(service, 'liveRunIds') as () => string[]).call(service);
+}
+
+/**
  * CAN-8505: the scheduler work still going: each store call in flight (by its
  * operation) and each owed settlement, queued or retrying. Empty when quiet.
  */
@@ -826,10 +835,70 @@ function chatTab(chatId: string): PersistedChatTab {
   } as unknown as PersistedChatTab;
 }
 
+/** The interruption the notice shows, read back by target. */
+async function shownInterruptionOf(
+  target: UsageLimitedChatTarget,
+  resume: App['resume'],
+  provider: 'claude' | 'codex' = 'claude',
+): Promise<UsageLimitResumeInterruption> {
+  const [chat] = (
+    await resume.handleListUsageLimitedIdleChats({
+      provider,
+      includeUsageResumeInterruption: true,
+      target,
+    })
+  ).flatMap((group) => group.chats);
+  const interruption = chat?.usageResumeInterruption;
+  if (!interruption) throw new Error('No interruption was read.');
+  return interruption;
+}
+
+const queue = (): QueueHarness => {
+  if (!mockQueue.harness) throw new Error('No chat queue.');
+  return mockQueue.harness;
+};
+
+// CAN-8505: the usage check bound to the interruption resumes these chats
+// through the same send, which starts now or reports the chat busy.
+const scheduledRun = (
+  interruption: UsageLimitResumeInterruption,
+  runId: string,
+): {
+  scheduledInputId: string;
+  gate: {
+    interruption: UsageLimitResumeInterruption;
+    requireClearUsage: boolean;
+  };
+} => ({
+  scheduledInputId: runId,
+  gate: { interruption, requireClearUsage: true },
+});
+
+/** The app's scheduler, with no windows. */
+const scheduler = (
+  automations: App['automations'],
+): InstanceType<App['automations']['AutomationsService']> => {
+  const service = new automations.AutomationsService();
+  service.configure({
+    getMainWindow: () => null,
+    ensureAppAdvisorWindow: () =>
+      Promise.reject(new Error('No App Advisor window.')),
+    sendAppAdvisorWindowCommand: () => undefined,
+  });
+  // CAN-8505: no scheduler outlives its test's scratch root.
+  servicesToStop.push(service);
+  return service;
+};
+
 describe.each([
   ['an Orchestrator chat', ORCHESTRATOR],
   ['a Bot chat', BOT],
 ])('CAN-8413 Resume on the usage-limit notice in %s', (_label, target) => {
+  const shownInterruption = (
+    resume: App['resume'],
+    provider?: 'claude' | 'codex',
+  ): Promise<UsageLimitResumeInterruption> =>
+    shownInterruptionOf(target, resume, provider);
   it('reads the chat’s own interruption and reset by target', async () => {
     mockChat.tab = chatTab(target.chatId);
     await inProcess(async ({ resume, registry }) => {
@@ -1145,28 +1214,6 @@ describe.each([
     });
   });
 
-  /** The interruption the notice shows, read back by target. */
-  async function shownInterruption(
-    resume: App['resume'],
-    provider: 'claude' | 'codex' = 'claude',
-  ): Promise<UsageLimitResumeInterruption> {
-    const [chat] = (
-      await resume.handleListUsageLimitedIdleChats({
-        provider,
-        includeUsageResumeInterruption: true,
-        target,
-      })
-    ).flatMap((group) => group.chats);
-    const interruption = chat?.usageResumeInterruption;
-    if (!interruption) throw new Error('No interruption was read.');
-    return interruption;
-  }
-
-  const queue = (): QueueHarness => {
-    if (!mockQueue.harness) throw new Error('No chat queue.');
-    return mockQueue.harness;
-  };
-
   // CAN-8555 (Option A): the notice's Resume is an ordinary send of the
   // resume prompt, as in a worktree chat.
   it('CAN-8555 starts an idle chat’s resume now through the composer’s send and clears the record', async () => {
@@ -1316,38 +1363,6 @@ describe.each([
     });
   });
 
-  // CAN-8505: the usage check bound to the interruption resumes these chats
-  // through the same send, which starts now or reports the chat busy.
-  const scheduledRun = (
-    interruption: UsageLimitResumeInterruption,
-    runId: string,
-  ): {
-    scheduledInputId: string;
-    gate: {
-      interruption: UsageLimitResumeInterruption;
-      requireClearUsage: boolean;
-    };
-  } => ({
-    scheduledInputId: runId,
-    gate: { interruption, requireClearUsage: true },
-  });
-
-  /** The app's scheduler, with no windows. */
-  const scheduler = (
-    automations: App['automations'],
-  ): InstanceType<App['automations']['AutomationsService']> => {
-    const service = new automations.AutomationsService();
-    service.configure({
-      getMainWindow: () => null,
-      ensureAppAdvisorWindow: () =>
-        Promise.reject(new Error('No App Advisor window.')),
-      sendAppAdvisorWindowCommand: () => undefined,
-    });
-    // CAN-8505: no scheduler outlives its test's scratch root.
-    servicesToStop.push(service);
-    return service;
-  };
-
   it('CAN-8505 a usage check starts an idle chat’s resume now, as an automation run’s turn, and clears the record', async () => {
     mockChat.tab = chatTab(target.chatId);
     await inProcess(async ({ resume, registry }) => {
@@ -1383,6 +1398,24 @@ describe.each([
       expect(await registry.readUsageLimitedChats(true)).toEqual([]);
     });
   });
+});
+
+// The cases below vary what happens around a resume: races, Stops, retries
+// and the usage check's runs. Once the target resolves, the Orchestrator's
+// chat runs the same resume code (isBotProjectId in @canopy/protocol names
+// both; handleResumeUsageLimitedChats branches on it, and assertBotChatScope
+// adds the Bot's admission), so they run for the Bot alone. The target's
+// reads, the usage check's creation, editing and run, the composer's send,
+// queue and refusals, and every case that starts the scheduler run for both.
+// A case whose path gains Orchestrator- or Bot-only logic moves back into a
+// describe.each over both targets.
+describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
+  const target = BOT;
+  const shownInterruption = (
+    resume: App['resume'],
+    provider?: 'claude' | 'codex',
+  ): Promise<UsageLimitResumeInterruption> =>
+    shownInterruptionOf(target, resume, provider);
 
   // CAN-9878: the background check (`followAccount`) waits when usage is not
   // clear at its send, and a refused send says why with a fixed message.
@@ -1593,89 +1626,6 @@ describe.each([
       });
     },
   );
-
-  // CAN-9878 R4(b): native account tracking starts before the scheduler, and
-  // the startup sign-in check can record a switch made while the app was
-  // closed before the scheduler subscribes. The switch still wakes the
-  // waiting check at start, and the chat resumes once.
-  it('CAN-9878 an account switch recorded before the scheduler starts still wakes its waiting usage check, once', async () => {
-    mockChat.tab = chatTab(target.chatId);
-    await inProcess(async ({ resume, registry, automations }) => {
-      await registry.recordUsageLimitedChat(limitedEntry(target));
-      const interruption = await shownInterruption(resume);
-      const accounts = await import('../agents/native-account-change');
-      let confirm: ((event: ConfirmedProviderAuthEvent) => void) | undefined;
-      accounts.startNativeAccountChangeTracking({
-        subscribe: (listener) => {
-          confirm = listener;
-          return (): undefined => undefined;
-        },
-        clearRoutingCaches: () => undefined,
-      });
-      const signIn = (accountEmail: string): void =>
-        confirm?.({
-          provider: 'claude',
-          status: {
-            authenticated: true,
-            accountLabel: null,
-            detail: null,
-            error: null,
-            accountEmail,
-          },
-          fingerprint: accountEmail,
-          connectSource: 'at_startup',
-        });
-      // The recorded account, then the account signed in at this start.
-      signIn(ACCOUNT);
-      await accounts.nativeAccountChangeTestSeams.whenIdle();
-      signIn('other@example.test');
-      await accounts.nativeAccountChangeTestSeams.whenIdle();
-      expect(accounts.getNativeAccountChangedAt('claude')).toBeDefined();
-
-      const service = scheduler(automations);
-      const created = await service.create({
-        name: 'Resume chat when Claude is back',
-        schedule: {
-          kind: 'one_time',
-          // The old account's reset, far away.
-          runAt: new Date(Date.now() + 10 * 60 * 60_000).toISOString(),
-          timezone: 'local',
-        },
-        action: {
-          type: 'worktree_session_prompt',
-          workspaceId: target.projectId,
-          worktreeId: target.worktreeId,
-          chatId: target.chatId,
-          prompt: 'Continue',
-          inputMode: 'typed',
-          purpose: 'usage_limit_resume',
-          resumeWhen: 'provider_usage_clear',
-          usageResumeInterruption: interruption,
-        },
-      });
-      if (!created.ok || !created.activity)
-        throw new Error('The usage check was not created.');
-      const activityId = created.activity.id;
-      const listed = async (): Promise<ScheduledActivityRun[]> =>
-        (await service.listRuns({ activityId })).runs;
-      await service.start();
-      try {
-        for (let attempt = 0; attempt < 300; attempt += 1) {
-          if ((await listed()).some(({ status }) => status === 'success'))
-            break;
-          await new Promise((resolve) => setTimeout(resolve, 10));
-        }
-        await queue().flush();
-        expect(await listed()).toEqual([
-          expect.objectContaining({ status: 'success', manual: false }),
-        ]);
-        expect(mockChat.composerSends).toHaveLength(1);
-        expect(await registry.readUsageLimitedChats(true)).toEqual([]);
-      } finally {
-        service.stop();
-      }
-    });
-  });
 
   describe('CAN-8505 a Codex chat whose turn gate outlived its turn', () => {
     const codexTab = (): PersistedChatTab => ({
@@ -2168,115 +2118,145 @@ describe.each([
     });
   });
 
-  it('CAN-8505 a usage check whose success the daemon refused keeps that success over the run’s failure fallback', async () => {
+  it('CAN-9910 settling an unrelated workflow during qualification preserves the due usage check', async () => {
     mockChat.tab = chatTab(target.chatId);
     await inProcess(async (app) => {
-      const { CanopyOperationError } = await import('@canopy/core-runtime');
-      const { service, activityId, port, tick, rowOf } =
-        await usageCheckFixture(app);
-      const commit = port.commitAutomationState;
-      // The run's success is archived, then the daemon refuses its save
-      // once: the run's own fallback would record a failure instead.
-      let refused = false;
-      const send = jest
-        .spyOn(port, 'commitAutomationState')
-        .mockImplementation(async (input, edit) => {
-          if (
-            !refused &&
-            input.recentRuns.some((row) => rowOf(row, 'success'))
-          ) {
-            refused = true;
-            throw new CanopyOperationError({
-              kind: 'unavailable',
-              message: 'The daemon is restarting.',
-              retry: { kind: 'never' },
-            });
-          }
-          return commit(input, edit);
+      const { service, activityId, tick } = await usageCheckFixture(app);
+      const gate = await import('../automations/usage-limit-resume-gate');
+      const qualify = gate.qualifyUsageResumeChecks;
+      const now = new Date().toISOString();
+      service['file']?.recentRuns.push({
+        id: 'other-run',
+        activityId: 'other',
+        activityName: 'Other',
+        scheduledFor: now,
+        startedAt: now,
+        manual: true,
+        status: 'running',
+        result: { pipelineExecutionId: 'other-workflow' },
+      });
+      const check = jest
+        .spyOn(gate, 'qualifyUsageResumeChecks')
+        .mockImplementationOnce(async (...args) => {
+          await service.settleWorkflowRun('other-workflow', 'missing');
+          return qualify(...args);
         });
       try {
         await tick();
-        for (let attempt = 0; attempt < 300 && !refused; attempt += 1)
-          await new Promise((resolve) => setTimeout(resolve, 10));
-        expect(refused).toBe(true);
+        await service.dispose();
+        expect(check).toHaveBeenCalledTimes(1);
+        expect((await service.listRuns({ activityId })).runs).toEqual([
+          expect.objectContaining({ status: 'success' }),
+        ]);
       } finally {
-        send.mockRestore();
+        check.mockRestore();
       }
-      // The owed success goes through once state reads again.
-      let runs: Array<{ status?: string }> = [];
-      for (let attempt = 0; attempt < 300; attempt += 1) {
-        runs = (await service.listRuns({ activityId })).runs;
-        if (runs.every((run) => run.status !== 'running')) break;
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
-      // Settled for good: no later completion replaces it.
-      await new Promise((resolve) => setTimeout(resolve, 200));
-      runs = (await service.listRuns({ activityId })).runs;
-      expect(runs).toEqual([expect.objectContaining({ status: 'success' })]);
     });
   });
 
-  it('CAN-8505 Run now on a usage check whose success the daemon refused answers with that run, never “Run was not found”', async () => {
+  it('CAN-8505 a usage check whose success the daemon refused records no failure over it and owes nothing; core-daemon ends the run with a clear reason (CAN-9910 A2-core)', async () => {
     mockChat.tab = chatTab(target.chatId);
     await inProcess(async (app) => {
       const { CanopyOperationError } = await import('@canopy/core-runtime');
-      const { service, activityId, port, rowOf } = await usageCheckFixture(app);
-      const commit = port.commitAutomationState;
-      // The run's success is archived, then the daemon refuses its save
-      // once, which drops the cache before the run's failure fallback.
-      let refused = false;
+      const { service, activityId, port, tick } = await usageCheckFixture(app);
+      const daemon = port as unknown as typeof AutomationDaemon;
+      const settle = port.settleAutomationRun;
+      // The daemon refuses the run's success once: main sends no failure
+      // fallback over it and keeps no copy of it.
+      const ends: string[] = [];
       const send = jest
-        .spyOn(port, 'commitAutomationState')
-        .mockImplementation(async (input, edit) => {
-          if (
-            !refused &&
-            input.recentRuns.some((row) => rowOf(row, 'success'))
-          ) {
-            refused = true;
+        .spyOn(port, 'settleAutomationRun')
+        .mockImplementation(async (params) => {
+          ends.push(params.run.status);
+          if (ends.length === 1)
+            throw new CanopyOperationError({
+              kind: 'unavailable',
+              message: 'The daemon is restarting.',
+              retry: { kind: 'never' },
+            });
+          return settle(params);
+        });
+      try {
+        await tick();
+        for (let attempt = 0; attempt < 300 && ends.length === 0; attempt += 1)
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        expect(ends).toEqual(['success']);
+      } finally {
+        send.mockRestore();
+      }
+      expect(automationWorkPending([service])).toEqual([]);
+      expect((await service.listRuns({ activityId })).runs).toEqual([
+        expect.objectContaining({ status: 'running' }),
+      ]);
+      // Main no longer holds the run, so the daemon's next pass ends it.
+      expect(await daemon.endRunsNotLive(liveRunsOf(service))).toHaveLength(1);
+      // Ended for good: nothing replaces that end.
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect((await service.listRuns({ activityId })).runs).toEqual([
+        expect.objectContaining({
+          status: 'failure',
+          error: expect.stringContaining(
+            'stopped tracking this run',
+          ) as unknown as string,
+        }),
+      ]);
+    });
+  });
+
+  it('CAN-8505 Run now on a usage check whose success the daemon refused answers a typed unavailable with its repair step, never “Run was not found” (CAN-9910 A2-core)', async () => {
+    mockChat.tab = chatTab(target.chatId);
+    await inProcess(async (app) => {
+      const { CanopyOperationError } = await import('@canopy/core-runtime');
+      const { service, activityId, port } = await usageCheckFixture(app);
+      const daemon = port as unknown as typeof AutomationDaemon;
+      const settle = port.settleAutomationRun;
+      let refused = 0;
+      const send = jest
+        .spyOn(port, 'settleAutomationRun')
+        .mockImplementation(async (params) => {
+          if (refused === 0 && params.run.status === 'success') {
+            refused += 1;
             throw new CanopyOperationError({
               kind: 'unavailable',
               message: 'The daemon is restarting.',
               retry: { kind: 'never' },
             });
           }
-          return commit(input, edit);
+          return settle(params);
         });
-      let response: Awaited<ReturnType<typeof service.runNow>>;
       try {
-        response = await service.runNow({ id: activityId });
-        expect(refused).toBe(true);
+        await expect(service.runNow({ id: activityId })).rejects.toMatchObject({
+          payload: {
+            kind: 'unavailable',
+            message: expect.stringContaining('restart the app') as unknown,
+          },
+        });
+        expect(refused).toBe(1);
       } finally {
         send.mockRestore();
       }
-      // The action ran: Run now answers with the run it started.
-      expect(response).toMatchObject({
-        ok: true,
-        run: { activityId, status: 'success' },
-      });
-      // The owed success commits once state reads again.
-      let committed: Array<{ status?: string }> = [];
-      for (let attempt = 0; attempt < 300; attempt += 1) {
-        committed = (await service.list()).recentRuns.filter(
-          (run) => run.activityId === activityId,
-        );
-        if (committed.every((run) => run.status !== 'running')) break;
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
+      expect(automationWorkPending([service])).toEqual([]);
+      expect(await daemon.endRunsNotLive(liveRunsOf(service))).toHaveLength(1);
+      const committed = (await service.list()).recentRuns.filter(
+        (run) => run.activityId === activityId,
+      );
       expect(committed).toEqual([
-        expect.objectContaining({ status: 'success' }),
+        expect.objectContaining({ status: 'failure' }),
       ]);
       expect((await service.listRuns({ activityId })).runs).toEqual([
-        expect.objectContaining({ status: 'success' }),
+        expect.objectContaining({ status: 'failure' }),
       ]);
     });
   });
 
-  it('CAN-8505 Run now on a usage check whose success the daemon refused, while its history is refused too, answers with that run, never “Run was not found”', async () => {
+  it('CAN-8505 Run now on a usage check whose success the daemon refused, while its history is refused too, answers a typed unavailable, never “Run was not found” (CAN-9910 A2-core)', async () => {
     mockChat.tab = chatTab(target.chatId);
     await inProcess(async (app) => {
       const { CanopyOperationError } = await import('@canopy/core-runtime');
-      const { service, activityId, port, rowOf } = await usageCheckFixture(app);
-      const commit = port.commitAutomationState;
+      const { service, activityId, port } = await usageCheckFixture(app);
+      const daemon = port as unknown as typeof AutomationDaemon;
+      const settle = port.settleAutomationRun;
       const findRun = port.automationArchive.findRun.bind(
         port.automationArchive,
       );
@@ -2286,63 +2266,37 @@ describe.each([
           message: 'The daemon is restarting.',
           retry: { kind: 'never' },
         });
-      // The run's success is archived, then the daemon refuses its save
-      // once, which drops the cache before the run's failure fallback; the
-      // daemon stays unavailable to the history lookup until Run now
-      // answers.
       let refused = false;
-      let historyRefused = false;
       let answered = false;
       const send = jest
-        .spyOn(port, 'commitAutomationState')
-        .mockImplementation(async (input, edit) => {
-          if (
-            !refused &&
-            input.recentRuns.some((row) => rowOf(row, 'success'))
-          ) {
+        .spyOn(port, 'settleAutomationRun')
+        .mockImplementation(async (params) => {
+          if (!refused && params.run.status === 'success') {
             refused = true;
             throw unavailable();
           }
-          return commit(input, edit);
+          return settle(params);
         });
       const history = jest
         .spyOn(port.automationArchive, 'findRun')
         .mockImplementation(async (...args) => {
-          if (refused && !answered) {
-            historyRefused = true;
-            throw unavailable();
-          }
+          if (refused && !answered) throw unavailable();
           return findRun(...args);
         });
-      let response: Awaited<ReturnType<typeof service.runNow>>;
       try {
-        response = await service.runNow({ id: activityId });
+        await expect(service.runNow({ id: activityId })).rejects.toMatchObject({
+          payload: { kind: 'unavailable' },
+        });
         answered = true;
         expect(refused).toBe(true);
-        expect(historyRefused).toBe(true);
       } finally {
         send.mockRestore();
         history.mockRestore();
       }
-      // The action ran: Run now answers with the run it started.
-      expect(response).toMatchObject({
-        ok: true,
-        run: { activityId, status: 'success' },
-      });
-      // The owed success commits once state reads again.
-      let committed: Array<{ status?: string }> = [];
-      for (let attempt = 0; attempt < 300; attempt += 1) {
-        committed = (await service.list()).recentRuns.filter(
-          (run) => run.activityId === activityId,
-        );
-        if (committed.every((run) => run.status !== 'running')) break;
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
-      expect(committed).toEqual([
-        expect.objectContaining({ status: 'success' }),
-      ]);
+      expect(automationWorkPending([service])).toEqual([]);
+      expect(await daemon.endRunsNotLive(liveRunsOf(service))).toHaveLength(1);
       expect((await service.listRuns({ activityId })).runs).toEqual([
-        expect.objectContaining({ status: 'success' }),
+        expect.objectContaining({ status: 'failure' }),
       ]);
     });
   });
@@ -2421,478 +2375,6 @@ describe.each([
       ).toMatchObject({ enabled: false });
       expect(queue().dispatches).toEqual([]);
     });
-  });
-
-  // CAN-8505 slice 3: the app quits while a usage check's run reads usage.
-  // A restart is a fresh process: new modules, a new scheduler and an empty
-  // chat queue, on the same files; the old run never finishes.
-  it.each([
-    [
-      'nobody changed the check: startup turns it back on once, and it resumes the chat with one prompt',
-      'unchanged',
-    ],
-    [
-      'the app restarts again during the turned-on run: the check stays off',
-      'twice',
-    ],
-    ['the person renamed the check during the run: it stays off', 'edited'],
-    ['a newer interruption replaced the record: it stays off', 'replaced'],
-  ] as const)(
-    'CAN-8505 a restart interrupts a usage check’s run, and %s',
-    async (_label, change) => {
-      mockChat.tab = chatTab(target.chatId);
-      const entry = limitedEntry(target);
-      const newer: UsageLimitedChatEntry = {
-        ...entry,
-        detectedAt: entry.detectedAt + 1_000,
-        interruptedUserMessageId: 'watcher-newer',
-      };
-      /** Runs a due check; resolves once the run's usage read hangs. */
-      const quitDuringRun = async (
-        service: InstanceType<App['automations']['AutomationsService']>,
-        duringRun?: () => Promise<void>,
-      ): Promise<void> => {
-        const reading = new Promise<void>((resolve) => {
-          mockChat.duringUsageRead = async (): Promise<void> => {
-            mockChat.duringUsageRead = undefined;
-            await duringRun?.();
-            resolve();
-            await quitDuringRead();
-          };
-        });
-        const runDueCheck: unknown = Reflect.get(service, 'runDueCheck');
-        if (typeof runDueCheck !== 'function')
-          throw new Error('No scheduler tick.');
-        await runDueCheck.call(service);
-        await reading;
-      };
-      const activityId = await inProcess(
-        async ({ resume, registry, automations }) => {
-          await registry.recordUsageLimitedChat(entry);
-          const interruption = await shownInterruption(resume);
-          const service = scheduler(automations);
-          const created = await service.create({
-            name: 'Resume chat when Claude is back',
-            schedule: {
-              kind: 'one_time',
-              runAt: new Date(Date.now() + 100).toISOString(),
-              timezone: 'local',
-            },
-            action: {
-              type: 'worktree_session_prompt',
-              workspaceId: target.projectId,
-              worktreeId: target.worktreeId,
-              chatId: target.chatId,
-              prompt: 'Continue',
-              inputMode: 'typed',
-              purpose: 'usage_limit_resume',
-              resumeWhen: 'provider_usage_clear',
-              usageResumeInterruption: interruption,
-            },
-          });
-          if (!created.ok || !created.activity)
-            throw new Error('The usage check was not created.');
-          const id = created.activity.id;
-          await new Promise((resolve) => setTimeout(resolve, 150));
-          await quitDuringRun(service, async () => {
-            if (change === 'edited')
-              expect(
-                await service.update({ id, name: 'Resume this chat later' }),
-              ).toMatchObject({ ok: true });
-            if (change === 'replaced')
-              await registry.recordUsageLimitedChat(newer);
-          });
-          expect((await service.listRuns({ activityId: id })).runs).toEqual([
-            expect.objectContaining({ status: 'running', manual: false }),
-          ]);
-          return id;
-        },
-      );
-      expect(mockChat.composerSends).toEqual([]);
-
-      /** Starts the app again; returns the check and its runs at start. */
-      const restart = (
-        duringRun?: 'quit',
-      ): Promise<{
-        activity: ScheduledActivity | undefined;
-        runs: ScheduledActivityRun[];
-      }> =>
-        inProcess(async ({ registry, automations }) => {
-          mockQueue.harness = createQueueHarness();
-          const service = scheduler(automations);
-          const reading =
-            duringRun === 'quit'
-              ? new Promise<void>((resolve) => {
-                  mockChat.duringUsageRead = async (): Promise<void> => {
-                    mockChat.duringUsageRead = undefined;
-                    resolve();
-                    await quitDuringRead();
-                  };
-                })
-              : undefined;
-          await service.start();
-          try {
-            await reading;
-            const find = async (): Promise<ScheduledActivity | undefined> =>
-              (await service.allActivities()).find(
-                ({ id }) => id === activityId,
-              );
-            const listed = async (): Promise<ScheduledActivityRun[]> =>
-              (await service.listRuns({ activityId })).runs;
-            if (change === 'unchanged') {
-              for (let attempt = 0; attempt < 300; attempt += 1) {
-                if ((await listed()).some(({ status }) => status === 'success'))
-                  break;
-                await new Promise((resolve) => setTimeout(resolve, 10));
-              }
-              await queue().flush();
-              expect(await registry.readUsageLimitedChats(true)).toEqual([]);
-            } else if (duringRun === undefined) {
-              const kept = change === 'replaced' ? newer : entry;
-              const armedAt: unknown = expect.any(Number);
-              // CAN-10174: the Orchestrator's startup arm marks the stop.
-              expect(await registry.readUsageLimitedChats(true)).toEqual([
-                target === ORCHESTRATOR
-                  ? { ...kept, usageResumeAutoArmedAt: armedAt }
-                  : kept,
-              ]);
-            }
-            return { activity: await find(), runs: await listed() };
-          } finally {
-            service.stop();
-          }
-        });
-      // Startup failed the old run as interrupted, as before.
-      const interruptedRun: unknown = expect.objectContaining({
-        status: 'failure',
-        recovered: true,
-      });
-
-      if (change === 'unchanged') {
-        const { activity, runs } = await restart();
-        const resumed = runs.find(({ status }) => status === 'success');
-        const interrupted = runs.find(({ status }) => status === 'failure');
-        expect(runs).toHaveLength(2);
-        expect(interrupted).toEqual(interruptedRun);
-        expect(interrupted?.error).toMatch(/interrupted when .+ restarted/);
-        expect(resumed).toMatchObject({ manual: false });
-        // Turned back on once, then used by the run that resumed the chat.
-        expect(activity).toMatchObject({
-          enabled: false,
-          usageResumeRestartRearmedRunId: interrupted?.id,
-        });
-        const ids = new Set(
-          mockChat.composerSends.map(({ request }) => request.userMessageId),
-        );
-        expect(ids.size).toBe(1);
-        expect(queue().dispatches).toEqual([
-          expect.objectContaining({ fromQueue: false }),
-        ]);
-        return;
-      }
-      if (change === 'twice') {
-        const first = await restart('quit');
-        expect(first.activity).toMatchObject({ enabled: false });
-        expect(first.runs).toEqual([
-          expect.objectContaining({ status: 'running' }),
-          interruptedRun,
-        ]);
-        const second = await restart();
-        expect(second.runs).toEqual([interruptedRun, interruptedRun]);
-        expect(second.activity).toMatchObject({
-          enabled: false,
-          usageResumeRestartRearmedRunId: second.runs[1]?.id,
-        });
-        expect(mockChat.composerSends).toEqual([]);
-        return;
-      }
-      const { activity, runs } = await restart();
-      expect(runs).toEqual([interruptedRun]);
-      expect(activity?.enabled).toBe(false);
-      expect(activity?.usageResumeRestartRearmedRunId).toBeUndefined();
-      expect(mockChat.composerSends).toEqual([]);
-    },
-  );
-
-  it('CAN-8505 a restart whose recovery history saved but whose state save was refused still turns the interrupted usage check back on, once, on the retry', async () => {
-    mockChat.tab = chatTab(target.chatId);
-    const activityId = await inProcess(
-      async ({ resume, registry, automations }) => {
-        await registry.recordUsageLimitedChat(limitedEntry(target));
-        const interruption = await shownInterruption(resume);
-        const service = scheduler(automations);
-        const created = await service.create({
-          name: 'Resume chat when Claude is back',
-          schedule: {
-            kind: 'one_time',
-            runAt: new Date(Date.now() + 100).toISOString(),
-            timezone: 'local',
-          },
-          action: {
-            type: 'worktree_session_prompt',
-            workspaceId: target.projectId,
-            worktreeId: target.worktreeId,
-            chatId: target.chatId,
-            prompt: 'Continue',
-            inputMode: 'typed',
-            purpose: 'usage_limit_resume',
-            resumeWhen: 'provider_usage_clear',
-            usageResumeInterruption: interruption,
-          },
-        });
-        if (!created.ok || !created.activity)
-          throw new Error('The usage check was not created.');
-        const id = created.activity.id;
-        await new Promise((resolve) => setTimeout(resolve, 150));
-        // The app quits while the run reads usage.
-        const reading = new Promise<void>((resolve) => {
-          mockChat.duringUsageRead = async (): Promise<void> => {
-            mockChat.duringUsageRead = undefined;
-            resolve();
-            await quitDuringRead();
-          };
-        });
-        const runDueCheck: unknown = Reflect.get(service, 'runDueCheck');
-        if (typeof runDueCheck !== 'function')
-          throw new Error('No scheduler tick.');
-        await runDueCheck.call(service);
-        await reading;
-        expect((await service.listRuns({ activityId: id })).runs).toEqual([
-          expect.objectContaining({ status: 'running', manual: false }),
-        ]);
-        return id;
-      },
-    );
-    expect(mockChat.composerSends).toEqual([]);
-
-    const { activity, runs, refused } = await inProcess(
-      async ({ registry, automations }) => {
-        mockQueue.harness = createQueueHarness();
-        const { CanopyOperationError } = await import('@canopy/core-runtime');
-        const port = await import('../lib/daemon-automation-store-route');
-        const service = scheduler(automations);
-        const commit = port.commitAutomationState;
-        // The recovery's history append lands; the daemon refuses its state
-        // save once, so the start fails and retries.
-        let refusedCommit = false;
-        const send = jest
-          .spyOn(port, 'commitAutomationState')
-          .mockImplementation(async (input, edit) => {
-            if (!refusedCommit) {
-              refusedCommit = true;
-              throw new CanopyOperationError({
-                kind: 'unavailable',
-                message: 'The daemon is restarting.',
-                retry: { kind: 'never' },
-              });
-            }
-            return commit(input, edit);
-          });
-        try {
-          try {
-            await expect(service.start()).rejects.toMatchObject({
-              payload: { kind: 'unavailable' },
-            });
-          } finally {
-            send.mockRestore();
-          }
-          await service.start();
-          // CAN-9910 A1: core-daemon's next clock pass asks for the due pass.
-          await (
-            service as unknown as { runDueCheck(): Promise<unknown> }
-          ).runDueCheck();
-          const listed = async (): Promise<ScheduledActivityRun[]> =>
-            (await service.listRuns({ activityId })).runs;
-          for (let attempt = 0; attempt < 300; attempt += 1) {
-            if ((await listed()).some(({ status }) => status === 'success'))
-              break;
-            await new Promise((resolve) => setTimeout(resolve, 10));
-          }
-          await queue().flush();
-          expect(await registry.readUsageLimitedChats(true)).toEqual([]);
-          return {
-            activity: (await service.allActivities()).find(
-              ({ id }) => id === activityId,
-            ),
-            runs: await listed(),
-            refused: refusedCommit,
-          };
-        } finally {
-          service.stop();
-        }
-      },
-    );
-    expect(refused).toBe(true);
-    const interrupted = runs.find(({ status }) => status === 'failure');
-    expect(interrupted).toEqual(
-      expect.objectContaining({ status: 'failure', recovered: true }),
-    );
-    expect(runs).toHaveLength(2);
-    expect(runs.find(({ status }) => status === 'success')).toMatchObject({
-      manual: false,
-    });
-    // Turned back on once, then used by the run that resumed the chat.
-    expect(activity).toMatchObject({
-      enabled: false,
-      usageResumeRestartRearmedRunId: interrupted?.id,
-    });
-    expect(
-      new Set(
-        mockChat.composerSends.map(({ request }) => request.userMessageId),
-      ).size,
-    ).toBe(1);
-  });
-
-  it('CAN-8505 a restart whose recovery save landed with its reply and readback lost still turns the interrupted usage check back on, once, on the retry', async () => {
-    mockChat.tab = chatTab(target.chatId);
-    const activityId = await inProcess(
-      async ({ resume, registry, automations }) => {
-        await registry.recordUsageLimitedChat(limitedEntry(target));
-        const interruption = await shownInterruption(resume);
-        const service = scheduler(automations);
-        const created = await service.create({
-          name: 'Resume chat when Claude is back',
-          schedule: {
-            kind: 'one_time',
-            runAt: new Date(Date.now() + 100).toISOString(),
-            timezone: 'local',
-          },
-          action: {
-            type: 'worktree_session_prompt',
-            workspaceId: target.projectId,
-            worktreeId: target.worktreeId,
-            chatId: target.chatId,
-            prompt: 'Continue',
-            inputMode: 'typed',
-            purpose: 'usage_limit_resume',
-            resumeWhen: 'provider_usage_clear',
-            usageResumeInterruption: interruption,
-          },
-        });
-        if (!created.ok || !created.activity)
-          throw new Error('The usage check was not created.');
-        const id = created.activity.id;
-        await new Promise((resolve) => setTimeout(resolve, 150));
-        // The app quits while the run reads usage.
-        const reading = new Promise<void>((resolve) => {
-          mockChat.duringUsageRead = async (): Promise<void> => {
-            mockChat.duringUsageRead = undefined;
-            resolve();
-            await quitDuringRead();
-          };
-        });
-        const runDueCheck: unknown = Reflect.get(service, 'runDueCheck');
-        if (typeof runDueCheck !== 'function')
-          throw new Error('No scheduler tick.');
-        await runDueCheck.call(service);
-        await reading;
-        expect((await service.listRuns({ activityId: id })).runs).toEqual([
-          expect.objectContaining({ status: 'running', manual: false }),
-        ]);
-        return id;
-      },
-    );
-    expect(mockChat.composerSends).toEqual([]);
-
-    const { activity, runs, landed, refusedReadback } = await inProcess(
-      async ({ registry, automations }) => {
-        mockQueue.harness = createQueueHarness();
-        const { CanopyOperationError } = await import('@canopy/core-runtime');
-        const port = await import('../lib/daemon-automation-store-route');
-        const service = scheduler(automations);
-        const commit = port.commitAutomationState;
-        const read = port.readAutomationState;
-        // The recovery's state save lands, but its reply is lost. Main never
-        // reads it back (CAN-9910 A1): the start fails as unconfirmed and
-        // retries against the recovered state; a read that would have been
-        // the readback is refused if it comes.
-        let committed = false;
-        let refuseReadback = false;
-        let readbackRefused = false;
-        const unavailable = (): Error =>
-          new CanopyOperationError({
-            kind: 'unavailable',
-            message: 'The daemon is restarting.',
-            retry: { kind: 'never' },
-          });
-        const send = jest
-          .spyOn(port, 'commitAutomationState')
-          .mockImplementation(async (input, edit) => {
-            const saved = await commit(input, edit);
-            if (!committed) {
-              committed = true;
-              refuseReadback = true;
-              throw unavailable();
-            }
-            return saved;
-          });
-        const readback = jest
-          .spyOn(port, 'readAutomationState')
-          .mockImplementation(async () => {
-            if (refuseReadback) {
-              refuseReadback = false;
-              readbackRefused = true;
-              throw unavailable();
-            }
-            return read();
-          });
-        try {
-          try {
-            await expect(service.start()).rejects.toMatchObject({
-              payload: { kind: 'unavailable' },
-            });
-          } finally {
-            send.mockRestore();
-            readback.mockRestore();
-          }
-          await service.start();
-          // CAN-9910 A1: core-daemon's next clock pass asks for the due pass.
-          await (
-            service as unknown as { runDueCheck(): Promise<unknown> }
-          ).runDueCheck();
-          const listed = async (): Promise<ScheduledActivityRun[]> =>
-            (await service.listRuns({ activityId })).runs;
-          for (let attempt = 0; attempt < 300; attempt += 1) {
-            if ((await listed()).some(({ status }) => status === 'success'))
-              break;
-            await new Promise((resolve) => setTimeout(resolve, 10));
-          }
-          await queue().flush();
-          expect(await registry.readUsageLimitedChats(true)).toEqual([]);
-          return {
-            activity: (await service.allActivities()).find(
-              ({ id }) => id === activityId,
-            ),
-            runs: await listed(),
-            landed: committed,
-            refusedReadback: readbackRefused,
-          };
-        } finally {
-          service.stop();
-        }
-      },
-    );
-    expect(landed).toBe(true);
-    // No readback was attempted before the retry (CAN-9910 A1).
-    expect(refusedReadback).toBe(false);
-    const interrupted = runs.find(({ status }) => status === 'failure');
-    expect(interrupted).toEqual(
-      expect.objectContaining({ status: 'failure', recovered: true }),
-    );
-    expect(runs).toHaveLength(2);
-    expect(runs.find(({ status }) => status === 'success')).toMatchObject({
-      manual: false,
-    });
-    // Turned back on once, then used by the run that resumed the chat.
-    expect(activity).toMatchObject({
-      enabled: false,
-      usageResumeRestartRearmedRunId: interrupted?.id,
-    });
-    expect(
-      new Set(
-        mockChat.composerSends.map(({ request }) => request.userMessageId),
-      ).size,
-    ).toBe(1);
   });
 
   // Sergii's option (a), 2026-12-03: a Resume is never the person's message,
@@ -3665,6 +3147,580 @@ describe.each([
   );
 });
 
+// The scheduler's start and a restart's recovery run per target: the
+// Orchestrator has no switch and arms its stopped chat at startup, which
+// the Bot does only once its switch is on (CAN-10174).
+describe.each([
+  ['an Orchestrator chat', ORCHESTRATOR],
+  ['a Bot chat', BOT],
+])(
+  'CAN-8413 Resume on the usage-limit notice in %s, across a start',
+  (_label, target) => {
+    const shownInterruption = (
+      resume: App['resume'],
+      provider?: 'claude' | 'codex',
+    ): Promise<UsageLimitResumeInterruption> =>
+      shownInterruptionOf(target, resume, provider);
+
+    // CAN-9878 R4(b): native account tracking starts before the scheduler, and
+    // the startup sign-in check can record a switch made while the app was
+    // closed before the scheduler subscribes. The switch still wakes the
+    // waiting check at start, and the chat resumes once.
+    it('CAN-9878 an account switch recorded before the scheduler starts still wakes its waiting usage check, once', async () => {
+      mockChat.tab = chatTab(target.chatId);
+      await inProcess(async ({ resume, registry, automations }) => {
+        await registry.recordUsageLimitedChat(limitedEntry(target));
+        const interruption = await shownInterruption(resume);
+        const accounts = await import('../agents/native-account-change');
+        let confirm: ((event: ConfirmedProviderAuthEvent) => void) | undefined;
+        accounts.startNativeAccountChangeTracking({
+          subscribe: (listener) => {
+            confirm = listener;
+            return (): undefined => undefined;
+          },
+          clearRoutingCaches: () => undefined,
+        });
+        const signIn = (accountEmail: string): void =>
+          confirm?.({
+            provider: 'claude',
+            status: {
+              authenticated: true,
+              accountLabel: null,
+              detail: null,
+              error: null,
+              accountEmail,
+            },
+            fingerprint: accountEmail,
+            connectSource: 'at_startup',
+          });
+        // The recorded account, then the account signed in at this start.
+        signIn(ACCOUNT);
+        await accounts.nativeAccountChangeTestSeams.whenIdle();
+        signIn('other@example.test');
+        await accounts.nativeAccountChangeTestSeams.whenIdle();
+        expect(accounts.getNativeAccountChangedAt('claude')).toBeDefined();
+
+        const service = scheduler(automations);
+        const created = await service.create({
+          name: 'Resume chat when Claude is back',
+          schedule: {
+            kind: 'one_time',
+            // The old account's reset, far away.
+            runAt: new Date(Date.now() + 10 * 60 * 60_000).toISOString(),
+            timezone: 'local',
+          },
+          action: {
+            type: 'worktree_session_prompt',
+            workspaceId: target.projectId,
+            worktreeId: target.worktreeId,
+            chatId: target.chatId,
+            prompt: 'Continue',
+            inputMode: 'typed',
+            purpose: 'usage_limit_resume',
+            resumeWhen: 'provider_usage_clear',
+            usageResumeInterruption: interruption,
+          },
+        });
+        if (!created.ok || !created.activity)
+          throw new Error('The usage check was not created.');
+        const activityId = created.activity.id;
+        const listed = async (): Promise<ScheduledActivityRun[]> =>
+          (await service.listRuns({ activityId })).runs;
+        await service.start();
+        try {
+          for (let attempt = 0; attempt < 300; attempt += 1) {
+            if ((await listed()).some(({ status }) => status === 'success'))
+              break;
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+          await queue().flush();
+          expect(await listed()).toEqual([
+            expect.objectContaining({ status: 'success', manual: false }),
+          ]);
+          expect(mockChat.composerSends).toHaveLength(1);
+          expect(await registry.readUsageLimitedChats(true)).toEqual([]);
+        } finally {
+          service.stop();
+        }
+      });
+    });
+
+    // CAN-8505 slice 3: the app quits while a usage check's run reads usage.
+    // A restart is a fresh process: new modules, a new scheduler and an empty
+    // chat queue, on the same files; the old run never finishes.
+    it.each([
+      [
+        'nobody changed the check: startup turns it back on once, and it resumes the chat with one prompt',
+        'unchanged',
+      ],
+      [
+        'the app restarts again during the turned-on run: the check stays off',
+        'twice',
+      ],
+      ['the person renamed the check during the run: it stays off', 'edited'],
+      ['a newer interruption replaced the record: it stays off', 'replaced'],
+    ] as const)(
+      'CAN-8505 a restart interrupts a usage check’s run, and %s',
+      async (_label, change) => {
+        mockChat.tab = chatTab(target.chatId);
+        const entry = limitedEntry(target);
+        const newer: UsageLimitedChatEntry = {
+          ...entry,
+          detectedAt: entry.detectedAt + 1_000,
+          interruptedUserMessageId: 'watcher-newer',
+        };
+        /** Runs a due check; resolves once the run's usage read hangs. */
+        const quitDuringRun = async (
+          service: InstanceType<App['automations']['AutomationsService']>,
+          duringRun?: () => Promise<void>,
+        ): Promise<void> => {
+          const reading = new Promise<void>((resolve) => {
+            mockChat.duringUsageRead = async (): Promise<void> => {
+              mockChat.duringUsageRead = undefined;
+              await duringRun?.();
+              resolve();
+              await quitDuringRead();
+            };
+          });
+          const runDueCheck: unknown = Reflect.get(service, 'runDueCheck');
+          if (typeof runDueCheck !== 'function')
+            throw new Error('No scheduler tick.');
+          await runDueCheck.call(service);
+          await reading;
+        };
+        const activityId = await inProcess(
+          async ({ resume, registry, automations }) => {
+            await registry.recordUsageLimitedChat(entry);
+            const interruption = await shownInterruption(resume);
+            const service = scheduler(automations);
+            const created = await service.create({
+              name: 'Resume chat when Claude is back',
+              schedule: {
+                kind: 'one_time',
+                runAt: new Date(Date.now() + 100).toISOString(),
+                timezone: 'local',
+              },
+              action: {
+                type: 'worktree_session_prompt',
+                workspaceId: target.projectId,
+                worktreeId: target.worktreeId,
+                chatId: target.chatId,
+                prompt: 'Continue',
+                inputMode: 'typed',
+                purpose: 'usage_limit_resume',
+                resumeWhen: 'provider_usage_clear',
+                usageResumeInterruption: interruption,
+              },
+            });
+            if (!created.ok || !created.activity)
+              throw new Error('The usage check was not created.');
+            const id = created.activity.id;
+            await new Promise((resolve) => setTimeout(resolve, 150));
+            await quitDuringRun(service, async () => {
+              if (change === 'edited')
+                expect(
+                  await service.update({ id, name: 'Resume this chat later' }),
+                ).toMatchObject({ ok: true });
+              if (change === 'replaced')
+                await registry.recordUsageLimitedChat(newer);
+            });
+            expect((await service.listRuns({ activityId: id })).runs).toEqual([
+              expect.objectContaining({ status: 'running', manual: false }),
+            ]);
+            return id;
+          },
+        );
+        expect(mockChat.composerSends).toEqual([]);
+
+        /** Starts the app again; returns the check and its runs at start. */
+        const restart = (
+          duringRun?: 'quit',
+        ): Promise<{
+          activity: ScheduledActivity | undefined;
+          runs: ScheduledActivityRun[];
+        }> =>
+          inProcess(async ({ registry, automations }) => {
+            mockQueue.harness = createQueueHarness();
+            const service = scheduler(automations);
+            const reading =
+              duringRun === 'quit'
+                ? new Promise<void>((resolve) => {
+                    mockChat.duringUsageRead = async (): Promise<void> => {
+                      mockChat.duringUsageRead = undefined;
+                      resolve();
+                      await quitDuringRead();
+                    };
+                  })
+                : undefined;
+            await service.start();
+            try {
+              await reading;
+              const find = async (): Promise<ScheduledActivity | undefined> =>
+                (await service.allActivities()).find(
+                  ({ id }) => id === activityId,
+                );
+              const listed = async (): Promise<ScheduledActivityRun[]> =>
+                (await service.listRuns({ activityId })).runs;
+              if (change === 'unchanged') {
+                for (let attempt = 0; attempt < 300; attempt += 1) {
+                  if (
+                    (await listed()).some(({ status }) => status === 'success')
+                  )
+                    break;
+                  await new Promise((resolve) => setTimeout(resolve, 10));
+                }
+                await queue().flush();
+                expect(await registry.readUsageLimitedChats(true)).toEqual([]);
+              } else if (duringRun === undefined) {
+                const kept = change === 'replaced' ? newer : entry;
+                const armedAt: unknown = expect.any(Number);
+                // CAN-10174: the Orchestrator's startup arm marks the stop.
+                expect(await registry.readUsageLimitedChats(true)).toEqual([
+                  target === ORCHESTRATOR
+                    ? { ...kept, usageResumeAutoArmedAt: armedAt }
+                    : kept,
+                ]);
+              }
+              return { activity: await find(), runs: await listed() };
+            } finally {
+              service.stop();
+            }
+          });
+        // Startup failed the old run as interrupted, as before.
+        const interruptedRun: unknown = expect.objectContaining({
+          status: 'failure',
+          recovered: true,
+        });
+
+        if (change === 'unchanged') {
+          const { activity, runs } = await restart();
+          const resumed = runs.find(({ status }) => status === 'success');
+          const interrupted = runs.find(({ status }) => status === 'failure');
+          expect(runs).toHaveLength(2);
+          expect(interrupted).toEqual(interruptedRun);
+          expect(interrupted?.error).toMatch(/interrupted when .+ restarted/);
+          expect(resumed).toMatchObject({ manual: false });
+          // Turned back on once, then used by the run that resumed the chat.
+          expect(activity).toMatchObject({
+            enabled: false,
+            usageResumeRestartRearmedRunId: interrupted?.id,
+          });
+          const ids = new Set(
+            mockChat.composerSends.map(({ request }) => request.userMessageId),
+          );
+          expect(ids.size).toBe(1);
+          expect(queue().dispatches).toEqual([
+            expect.objectContaining({ fromQueue: false }),
+          ]);
+          return;
+        }
+        if (change === 'twice') {
+          const first = await restart('quit');
+          expect(first.activity).toMatchObject({ enabled: false });
+          expect(first.runs).toEqual([
+            expect.objectContaining({ status: 'running' }),
+            interruptedRun,
+          ]);
+          const second = await restart();
+          expect(second.runs).toEqual([interruptedRun, interruptedRun]);
+          expect(second.activity).toMatchObject({
+            enabled: false,
+            usageResumeRestartRearmedRunId: second.runs[1]?.id,
+          });
+          expect(mockChat.composerSends).toEqual([]);
+          return;
+        }
+        const { activity, runs } = await restart();
+        expect(runs).toEqual([interruptedRun]);
+        expect(activity?.enabled).toBe(false);
+        expect(activity?.usageResumeRestartRearmedRunId).toBeUndefined();
+        expect(mockChat.composerSends).toEqual([]);
+      },
+    );
+
+    it('CAN-8505 a restart whose recovery history saved but whose state save was refused still turns the interrupted usage check back on, once, on the retry', async () => {
+      mockChat.tab = chatTab(target.chatId);
+      const activityId = await inProcess(
+        async ({ resume, registry, automations }) => {
+          await registry.recordUsageLimitedChat(limitedEntry(target));
+          const interruption = await shownInterruption(resume);
+          const service = scheduler(automations);
+          const created = await service.create({
+            name: 'Resume chat when Claude is back',
+            schedule: {
+              kind: 'one_time',
+              runAt: new Date(Date.now() + 100).toISOString(),
+              timezone: 'local',
+            },
+            action: {
+              type: 'worktree_session_prompt',
+              workspaceId: target.projectId,
+              worktreeId: target.worktreeId,
+              chatId: target.chatId,
+              prompt: 'Continue',
+              inputMode: 'typed',
+              purpose: 'usage_limit_resume',
+              resumeWhen: 'provider_usage_clear',
+              usageResumeInterruption: interruption,
+            },
+          });
+          if (!created.ok || !created.activity)
+            throw new Error('The usage check was not created.');
+          const id = created.activity.id;
+          await new Promise((resolve) => setTimeout(resolve, 150));
+          // The app quits while the run reads usage.
+          const reading = new Promise<void>((resolve) => {
+            mockChat.duringUsageRead = async (): Promise<void> => {
+              mockChat.duringUsageRead = undefined;
+              resolve();
+              await quitDuringRead();
+            };
+          });
+          const runDueCheck: unknown = Reflect.get(service, 'runDueCheck');
+          if (typeof runDueCheck !== 'function')
+            throw new Error('No scheduler tick.');
+          await runDueCheck.call(service);
+          await reading;
+          expect((await service.listRuns({ activityId: id })).runs).toEqual([
+            expect.objectContaining({ status: 'running', manual: false }),
+          ]);
+          return id;
+        },
+      );
+      expect(mockChat.composerSends).toEqual([]);
+
+      const { activity, runs, refused } = await inProcess(
+        async ({ registry, automations }) => {
+          mockQueue.harness = createQueueHarness();
+          const { CanopyOperationError } = await import('@canopy/core-runtime');
+          const port = await import('../lib/daemon-automation-store-route');
+          const service = scheduler(automations);
+          const commit = port.commitAutomationState;
+          // The recovery's history append lands; the daemon refuses its state
+          // save once, so the start fails and retries.
+          let refusedCommit = false;
+          const send = jest
+            .spyOn(port, 'commitAutomationState')
+            .mockImplementation(async (input, edit) => {
+              if (!refusedCommit) {
+                refusedCommit = true;
+                throw new CanopyOperationError({
+                  kind: 'unavailable',
+                  message: 'The daemon is restarting.',
+                  retry: { kind: 'never' },
+                });
+              }
+              return commit(input, edit);
+            });
+          try {
+            try {
+              await expect(service.start()).rejects.toMatchObject({
+                payload: { kind: 'unavailable' },
+              });
+            } finally {
+              send.mockRestore();
+            }
+            await service.start();
+            // CAN-9910 A1: core-daemon's next clock pass asks for the due pass.
+            await (
+              service as unknown as { runDueCheck(): Promise<unknown> }
+            ).runDueCheck();
+            const listed = async (): Promise<ScheduledActivityRun[]> =>
+              (await service.listRuns({ activityId })).runs;
+            for (let attempt = 0; attempt < 300; attempt += 1) {
+              if ((await listed()).some(({ status }) => status === 'success'))
+                break;
+              await new Promise((resolve) => setTimeout(resolve, 10));
+            }
+            await queue().flush();
+            expect(await registry.readUsageLimitedChats(true)).toEqual([]);
+            return {
+              activity: (await service.allActivities()).find(
+                ({ id }) => id === activityId,
+              ),
+              runs: await listed(),
+              refused: refusedCommit,
+            };
+          } finally {
+            service.stop();
+          }
+        },
+      );
+      expect(refused).toBe(true);
+      const interrupted = runs.find(({ status }) => status === 'failure');
+      expect(interrupted).toEqual(
+        expect.objectContaining({ status: 'failure', recovered: true }),
+      );
+      expect(runs).toHaveLength(2);
+      expect(runs.find(({ status }) => status === 'success')).toMatchObject({
+        manual: false,
+      });
+      // Turned back on once, then used by the run that resumed the chat.
+      expect(activity).toMatchObject({
+        enabled: false,
+        usageResumeRestartRearmedRunId: interrupted?.id,
+      });
+      expect(
+        new Set(
+          mockChat.composerSends.map(({ request }) => request.userMessageId),
+        ).size,
+      ).toBe(1);
+    });
+
+    it('CAN-8505 a restart whose recovery save landed with its reply and readback lost still turns the interrupted usage check back on, once, on the retry', async () => {
+      mockChat.tab = chatTab(target.chatId);
+      const activityId = await inProcess(
+        async ({ resume, registry, automations }) => {
+          await registry.recordUsageLimitedChat(limitedEntry(target));
+          const interruption = await shownInterruption(resume);
+          const service = scheduler(automations);
+          const created = await service.create({
+            name: 'Resume chat when Claude is back',
+            schedule: {
+              kind: 'one_time',
+              runAt: new Date(Date.now() + 100).toISOString(),
+              timezone: 'local',
+            },
+            action: {
+              type: 'worktree_session_prompt',
+              workspaceId: target.projectId,
+              worktreeId: target.worktreeId,
+              chatId: target.chatId,
+              prompt: 'Continue',
+              inputMode: 'typed',
+              purpose: 'usage_limit_resume',
+              resumeWhen: 'provider_usage_clear',
+              usageResumeInterruption: interruption,
+            },
+          });
+          if (!created.ok || !created.activity)
+            throw new Error('The usage check was not created.');
+          const id = created.activity.id;
+          await new Promise((resolve) => setTimeout(resolve, 150));
+          // The app quits while the run reads usage.
+          const reading = new Promise<void>((resolve) => {
+            mockChat.duringUsageRead = async (): Promise<void> => {
+              mockChat.duringUsageRead = undefined;
+              resolve();
+              await quitDuringRead();
+            };
+          });
+          const runDueCheck: unknown = Reflect.get(service, 'runDueCheck');
+          if (typeof runDueCheck !== 'function')
+            throw new Error('No scheduler tick.');
+          await runDueCheck.call(service);
+          await reading;
+          expect((await service.listRuns({ activityId: id })).runs).toEqual([
+            expect.objectContaining({ status: 'running', manual: false }),
+          ]);
+          return id;
+        },
+      );
+      expect(mockChat.composerSends).toEqual([]);
+
+      const { activity, runs, landed, refusedReadback } = await inProcess(
+        async ({ registry, automations }) => {
+          mockQueue.harness = createQueueHarness();
+          const { CanopyOperationError } = await import('@canopy/core-runtime');
+          const port = await import('../lib/daemon-automation-store-route');
+          const service = scheduler(automations);
+          const commit = port.commitAutomationState;
+          const read = port.readAutomationState;
+          // The recovery's state save lands, but its reply is lost. Main never
+          // reads it back (CAN-9910 A1): the start fails as unconfirmed and
+          // retries against the recovered state; a read that would have been
+          // the readback is refused if it comes.
+          let committed = false;
+          let refuseReadback = false;
+          let readbackRefused = false;
+          const unavailable = (): Error =>
+            new CanopyOperationError({
+              kind: 'unavailable',
+              message: 'The daemon is restarting.',
+              retry: { kind: 'never' },
+            });
+          const send = jest
+            .spyOn(port, 'commitAutomationState')
+            .mockImplementation(async (input, edit) => {
+              const saved = await commit(input, edit);
+              if (!committed) {
+                committed = true;
+                refuseReadback = true;
+                throw unavailable();
+              }
+              return saved;
+            });
+          const readback = jest
+            .spyOn(port, 'readAutomationState')
+            .mockImplementation(async () => {
+              if (refuseReadback) {
+                refuseReadback = false;
+                readbackRefused = true;
+                throw unavailable();
+              }
+              return read();
+            });
+          try {
+            try {
+              await expect(service.start()).rejects.toMatchObject({
+                payload: { kind: 'unavailable' },
+              });
+            } finally {
+              send.mockRestore();
+              readback.mockRestore();
+            }
+            await service.start();
+            // CAN-9910 A1: core-daemon's next clock pass asks for the due pass.
+            await (
+              service as unknown as { runDueCheck(): Promise<unknown> }
+            ).runDueCheck();
+            const listed = async (): Promise<ScheduledActivityRun[]> =>
+              (await service.listRuns({ activityId })).runs;
+            for (let attempt = 0; attempt < 300; attempt += 1) {
+              if ((await listed()).some(({ status }) => status === 'success'))
+                break;
+              await new Promise((resolve) => setTimeout(resolve, 10));
+            }
+            await queue().flush();
+            expect(await registry.readUsageLimitedChats(true)).toEqual([]);
+            return {
+              activity: (await service.allActivities()).find(
+                ({ id }) => id === activityId,
+              ),
+              runs: await listed(),
+              landed: committed,
+              refusedReadback: readbackRefused,
+            };
+          } finally {
+            service.stop();
+          }
+        },
+      );
+      expect(landed).toBe(true);
+      // No readback was attempted before the retry (CAN-9910 A1).
+      expect(refusedReadback).toBe(false);
+      const interrupted = runs.find(({ status }) => status === 'failure');
+      expect(interrupted).toEqual(
+        expect.objectContaining({ status: 'failure', recovered: true }),
+      );
+      expect(runs).toHaveLength(2);
+      expect(runs.find(({ status }) => status === 'success')).toMatchObject({
+        manual: false,
+      });
+      // Turned back on once, then used by the run that resumed the chat.
+      expect(activity).toMatchObject({
+        enabled: false,
+        usageResumeRestartRearmedRunId: interrupted?.id,
+      });
+      expect(
+        new Set(
+          mockChat.composerSends.map(({ request }) => request.userMessageId),
+        ).size,
+      ).toBe(1);
+    });
+  },
+);
+
 it('CAN-8555 the notice’s read keeps a running Orchestrator or Bot chat’s record; a running worktree chat’s is left out', async () => {
   const WORKTREE = {
     projectId: 'project-1',
@@ -3787,28 +3843,17 @@ describe("CAN-8555 I3: every writer of a chat's notice names the interruption it
 
   // Table A: a started turn ends the notices before it. Main's acceptance
   // (events.ts, in every window) and a window's own accepted send both name
-  // the turn they started; that turn's own limit can arrive first, before
-  // the acceptance, or after it.
-  const startedRows = (
-    [
-      'acceptance, clicking window',
-      'acceptance, another window',
-      'an accepted send',
-    ] as const
-  ).flatMap((writer) =>
-    (
-      [
-        'no newer limit',
-        'the started turn’s own limit arrives first',
-        'the started turn’s own limit arrives after',
-        'a saved notice without a turn',
-      ] as const
-    ).map((order) => [writer, order] as const),
-  );
-  it.each(startedRows)('I3 writer table A: %s, %s', async (writer, order) => {
-    const clicking = await openWindow();
-    const other = await openWindow();
-    const win = writer === 'acceptance, another window' ? other : clicking;
+  // the turn they started, through the same clear on that window's own
+  // notice state, so one fresh window stands for each of them; that turn's
+  // own limit can arrive first, before the acceptance, or after it.
+  const startedOrders = [
+    'no newer limit',
+    'the started turn’s own limit arrives first',
+    'the started turn’s own limit arrives after',
+    'a saved notice without a turn',
+  ] as const;
+  it.each(startedOrders)('I3 writer table A: %s', async (order) => {
+    const win = await openWindow();
     if (order === 'a saved notice without a turn') {
       win.banner.useAiCreditsBannerStore
         .getState()
@@ -3816,24 +3861,22 @@ describe("CAN-8555 I3: every writer of a chat's notice names the interruption it
     } else {
       limitIn(win, WATCHER_TURN);
     }
-    const startedTurn =
-      writer === 'an accepted send' ? 'user-send-turn' : RESUMED_TURN;
     if (order === 'the started turn’s own limit arrives first')
-      limitIn(win, startedTurn, 9_000);
+      limitIn(win, RESUMED_TURN, 9_000);
     // The writer, with the turn id its event or send carries.
     win.tabs.clearUsageLimitBannerForDispatchedUserMessage(
       noticeTarget.projectId,
       noticeTarget.worktreeId,
       noticeTarget.chatId,
       () => undefined,
-      { kind: 'turn_started', turnId: startedTurn },
+      { kind: 'turn_started', turnId: RESUMED_TURN },
     );
     if (order === 'the started turn’s own limit arrives after')
-      limitIn(win, startedTurn, 9_000);
+      limitIn(win, RESUMED_TURN, 9_000);
     expect(noticeIn(win)?.interruptedTurnId).toBe(
       order === 'no newer limit' || order === 'a saved notice without a turn'
         ? undefined
-        : startedTurn,
+        : RESUMED_TURN,
     );
     expect(noticeIn(win) === undefined).toBe(
       order === 'no newer limit' || order === 'a saved notice without a turn',
@@ -8580,4 +8623,247 @@ describe('CAN-10174 a Bot or Orchestrator chat resumes on its own after a usage 
       expect(gap).toBeLessThanOrEqual(10_000);
     });
   });
+});
+
+describe('CAN-9910 settling an automation workflow', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  const execution = 'workflow-1';
+  const binding: ScheduledActivity['artifactRepublish'] = {
+    version: 1,
+    accountId: 'owner',
+    artifactId: 'artifact',
+    grantId: 'grant',
+    artifactTitle: 'Report',
+  };
+
+  async function fixture(
+    { automations }: App,
+    linked: boolean,
+  ): Promise<{
+    service: InstanceType<App['automations']['AutomationsService']>;
+    port: typeof StoreRoute;
+    run: ScheduledActivityRun;
+  }> {
+    // All store calls in this simulated process use the in-process daemon.
+    const { disposeElectronDaemonConnections } =
+      await import('../canopy-runtime/electron-daemon-access');
+    await disposeElectronDaemonConnections();
+    const { getAutomationsFilePath } = await import('../lib/paths');
+    const port = await import('../lib/daemon-automation-store-route');
+    const now = new Date().toISOString();
+    const run: ScheduledActivityRun = {
+      id: 'run-1',
+      activityId: 'routine',
+      activityName: 'Routine',
+      manual: true,
+      scheduledFor: now,
+      startedAt: now,
+      status: 'running',
+      ...(linked && { result: { pipelineExecutionId: execution } }),
+    };
+    const activity = {
+      version: 1,
+      id: run.activityId,
+      name: run.activityName,
+      enabled: false,
+      schedule: { kind: 'cron', expression: '0 9 * * *', timezone: 'local' },
+      action: {
+        type: 'worktree_pipeline',
+        workspaceId: BOT.projectId,
+        target: { kind: 'project' },
+        pipelineId: 'daily',
+        pipelineSource: 'user',
+      },
+      createdAt: now,
+      updatedAt: now,
+      failureCount: 0,
+    } satisfies ScheduledActivity;
+    // A second routine no longer qualifies for its stored binding.
+    const activities: ScheduledActivity[] = [activity];
+    if (linked)
+      activities.push({
+        ...activity,
+        id: 'other',
+        action: { ...activity.action, pipelineSource: 'project' },
+        artifactRepublish: binding,
+      });
+    await writeFile(
+      getAutomationsFilePath(),
+      JSON.stringify({
+        version: 1,
+        updatedAt: now,
+        activities,
+        recentRuns: [run],
+      }),
+    );
+    const service = new automations.AutomationsService();
+    // This is a live reload during dispatch, not recovery after an app quit.
+    service['discardLiveState']();
+    expect((await service.list()).recentRuns[0]?.status).toBe('running');
+    return { service, port, run };
+  }
+
+  it.each(['snapshot', 'lost reply', 'refused write', 'unconfirmed refusal'])(
+    'reports the saved workflow outcome once after a refused link read (%s)',
+    async (scenario) => {
+      await inProcess(async (app) => {
+        const { service, port, run } = await fixture(app, false);
+        const { CanopyOperationError } = await import('@canopy/core-runtime');
+        const { getAppAdvisorWatcherService } =
+          await import('../app-advisor/watchers');
+        const delivered = jest
+          .spyOn(getAppAdvisorWatcherService(), 'handleAutomationRunEvent')
+          .mockResolvedValue(undefined);
+        await service.settleWorkflowRun(execution, {
+          version: 10,
+          id: execution,
+          status: 'success',
+          jobs: {},
+          pipeline_id: 'daily',
+          pipeline_snapshot: { name: 'Daily', scope: ['directory'], jobs: {} },
+          started_at: run.startedAt,
+          cwd: root,
+          env: {},
+          inputs: {},
+          job_definitions: {},
+          job_groups: {},
+          pending_pauses: [],
+          status_reasons: [],
+          initiator: { kind: 'automation', automationId: run.activityId },
+        });
+        service['discardLiveState']();
+        jest.spyOn(port, 'readAutomationState').mockRejectedValueOnce(
+          new CanopyOperationError({
+            kind: 'unavailable',
+            message: 'Link read refused',
+            retry: { kind: 'never' },
+          }),
+        );
+        await service['markRunAwaitingWorkflow'](
+          run.activityId,
+          run.id,
+          execution,
+          {
+            result: { pipelineExecutionId: execution },
+          },
+        );
+        expect(automationWorkPending([service])).toContain(
+          'owed settlement workflow:workflow-1',
+        );
+        if (scenario === 'snapshot') {
+          const notify = service['notifyRunWatchers'].bind(service);
+          service['notifyRunWatchers'] = (ended): void => {
+            notify(ended);
+            // Change the cache before the watcher import resolves.
+            const cached = service['file']?.recentRuns[0];
+            if (cached?.result) cached.result.pipelineExecutionId = 'later';
+          };
+        }
+        const commit = port.commitAutomationState;
+        const save = jest.spyOn(port, 'commitAutomationState');
+        if (scenario !== 'snapshot')
+          save.mockImplementationOnce(async (input, edit) => {
+            if (scenario === 'refused write')
+              throw new CanopyOperationError({
+                kind: 'conflict',
+                message: 'Revision changed',
+                retry: { kind: 'never' },
+              });
+            if (scenario === 'lost reply') await commit(input, edit);
+            throw new Error(scenario);
+          });
+        const retry = async (): Promise<void> => {
+          await service.list();
+          service['drainSettlementRetries']();
+          await service['waitForRunHistoryWrites']();
+        };
+        await retry();
+        if (scenario !== 'snapshot') {
+          expect(delivered).not.toHaveBeenCalled();
+          await retry();
+        }
+        expect((await service.list()).recentRuns[0]?.status).toBe('success');
+        if (scenario !== 'snapshot') {
+          service['discardLiveState']();
+          await retry();
+        }
+        await service.dispose();
+        expect(automationWorkPending([service])).toEqual([]);
+        expect(save).toHaveBeenCalledTimes(1);
+        expect(delivered.mock.calls.map(([event]) => event)).toEqual([
+          expect.objectContaining({
+            runId: run.id,
+            status: 'success',
+            dispatched: { pipelineExecutionId: execution },
+          }),
+        ]);
+      });
+    },
+  );
+
+  it('keeps another routine’s binding visible while the terminal commit is pending', async () => {
+    await inProcess(async (app) => {
+      const { service, port } = await fixture(app, true);
+      const commit = port.commitAutomationState;
+      let during: ScheduledActivity['artifactRepublish'];
+      jest
+        .spyOn(port, 'commitAutomationState')
+        .mockImplementationOnce(async (input, edit) => {
+          during = (await service.list()).activities.find(
+            ({ id }) => id === 'other',
+          )?.artifactRepublish;
+          return commit(input, edit);
+        });
+      const grants = await import('../automations/artifact-republish-grants');
+      jest
+        .spyOn(grants, 'revokeArtifactRepublishGrant')
+        .mockResolvedValue('keep');
+      await service.settleWorkflowRun(execution, 'missing');
+      expect(during).toEqual(binding);
+      expect(
+        (await service.list()).activities.find(({ id }) => id === 'other')
+          ?.artifactRepublish,
+      ).toBeUndefined();
+    });
+  });
+
+  it.each(['confirmed', 'lost reply'])(
+    'sends the dropped grant on the first sweep after settlement (%s)',
+    async (scenario) => {
+      await inProcess(async (app) => {
+        const { service, port } = await fixture(app, true);
+        const grants = await import('../automations/artifact-republish-grants');
+        const revoke = jest
+          .spyOn(grants, 'revokeArtifactRepublishGrant')
+          .mockResolvedValue('done');
+        const commit = port.commitAutomationState;
+        const save = jest.spyOn(port, 'commitAutomationState');
+        if (scenario === 'lost reply') {
+          save.mockImplementationOnce(async (input, edit) => {
+            await commit(input, edit);
+            throw new Error('Lost reply');
+          });
+          await expect(
+            service.settleWorkflowRun(execution, 'missing'),
+          ).rejects.toMatchObject({
+            payload: { kind: 'unavailable' },
+          });
+          expect(revoke).not.toHaveBeenCalled();
+          await service.list();
+          service['drainSettlementRetries']();
+          await service['waitForRunHistoryWrites']();
+        } else {
+          await service.settleWorkflowRun(execution, 'missing');
+        }
+        await service.dispose();
+        // One terminal write and one acknowledgement of the revoked grant.
+        expect(save).toHaveBeenCalledTimes(2);
+        expect(revoke).toHaveBeenCalledTimes(1);
+        expect(revoke.mock.calls[0]?.[1].grantId).toBe(binding.grantId);
+      });
+    },
+  );
 });

@@ -569,7 +569,7 @@ export async function claimSharedWorkflow(
   // A marker write that didn't read back is no outcome: the next attempt
   // claims again. The rule's own exclusions finish without one.
   if (
-    !claimPipelineForSchedule(activities, routine, pipelineId) &&
+    !(await claimPipelineForSchedule(activities, routine, pipelineId)) &&
     !pipelineClaimSettled(activities, routine, pipelineId)
   )
     throw new Error("The routine's claim on its workflow wasn't recorded.");

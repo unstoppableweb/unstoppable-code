@@ -25,10 +25,22 @@ type WindowsContinuityChange = {
   readonly before: WindowsContinuityObservation;
   readonly after: WindowsContinuityObservation;
 };
+/** File queries the helper bounds because a foreign File object's lock can block them (CAN-10259). */
+type WindowsBlockedQueryStage =
+  | 'file-type'
+  | 'final-path'
+  | 'file-info'
+  | 'object-name';
+const BLOCKED_QUERY_STAGES: readonly string[] = [
+  'file-type',
+  'final-path',
+  'file-info',
+  'object-name',
+] satisfies readonly WindowsBlockedQueryStage[];
 /** Incomplete inspection remains a refusal, including corroborated PID reuse. */
 export class WindowsColdInspectionError extends Error {
   readonly code = 'inspection-incomplete';
-  readonly reason: 'retry-exhausted' | 'pid-reuse';
+  readonly reason: 'retry-exhausted' | 'handle-blocked' | 'pid-reuse';
   readonly pid: number;
   readonly image: string;
   readonly startIdentity: string;
@@ -36,6 +48,7 @@ export class WindowsColdInspectionError extends Error {
     | 'image-name'
     | 'mapping-query'
     | 'mapping-name'
+    | WindowsBlockedQueryStage
     | 'process-continuity';
   readonly attempts?: number;
   readonly elapsedMs?: number;
@@ -46,7 +59,11 @@ export class WindowsColdInspectionError extends Error {
       | [
           pid: number,
           image: string,
-          stage: 'image-name' | 'mapping-query' | 'mapping-name',
+          stage:
+            | 'image-name'
+            | 'mapping-query'
+            | 'mapping-name'
+            | WindowsBlockedQueryStage,
           attempts: number,
           elapsedMs: number,
           ticks: string,
@@ -66,8 +83,12 @@ export class WindowsColdInspectionError extends Error {
     this.pid = pid;
     this.image = image ?? '';
     if (typeof first === 'number') {
-      this.reason = 'retry-exhausted';
-      this.stage = args[2] ?? 'image-name';
+      const stage = args[2] ?? 'image-name';
+      // A blocked query carries its bound in elapsedMs and one attempt.
+      this.reason = BLOCKED_QUERY_STAGES.includes(stage)
+        ? 'handle-blocked'
+        : 'retry-exhausted';
+      this.stage = stage;
       this.attempts = args[3];
       this.elapsedMs = args[4];
       this.startIdentity = `win32:v1:${pid}:${args[5]}`;
@@ -192,6 +213,51 @@ function coldRetryExhaustion(
   );
 }
 
+function coldHandleBlocked(
+  stderr: string,
+): WindowsColdInspectionError | undefined {
+  const receipts = stderr
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .filter((line) => line.startsWith('canopy-cold-handle-blocked-'));
+  if (receipts.length !== 1 || !stderr.endsWith('\n')) return undefined;
+  const receipt =
+    /^canopy-cold-handle-blocked-v1 ([1-9]\d*) (\d{20}) (file-type|final-path|file-info|object-name) ([1-9]\d{0,4}) ((?:[0-9a-f]{4}){1,32768})$/.exec(
+      receipts[0] ?? '',
+    );
+  if (!receipt) return undefined;
+  const [, pidText, ticks, stage, waitedText, encoded] = receipt;
+  if (
+    !ticks ||
+    !encoded ||
+    (stage !== 'file-type' &&
+      stage !== 'final-path' &&
+      stage !== 'file-info' &&
+      stage !== 'object-name')
+  )
+    return undefined;
+  const pid = Number(pidText);
+  if (
+    pid < 2 ||
+    pid > 2147483647 ||
+    BigInt(ticks) <= 9n ||
+    BigInt(ticks) > 2650467743999999999n
+  )
+    return undefined;
+  const image = (encoded.match(/.{4}/g) ?? [])
+    .map((code) => String.fromCharCode(parseInt(code, 16)))
+    .join('');
+  if (image.includes('\0')) return undefined;
+  return new WindowsColdInspectionError(
+    pid,
+    image,
+    stage,
+    1,
+    Number(waitedText),
+    ticks,
+  );
+}
+
 function coldTypedRefusal(
   stderr: string,
 ): WindowsColdInspectionError | undefined {
@@ -202,7 +268,11 @@ function coldTypedRefusal(
       .filter((line) => line.startsWith('canopy-cold-')).length !== 1
   )
     return undefined;
-  return coldPidReuse(stderr) ?? coldRetryExhaustion(stderr);
+  return (
+    coldPidReuse(stderr) ??
+    coldRetryExhaustion(stderr) ??
+    coldHandleBlocked(stderr)
+  );
 }
 
 export const WINDOWS_PROCESS_FILE = 'canopy-process-identity.exe';
@@ -323,20 +393,31 @@ export function runWindowsProcess(
       }
     };
     const abort = (): void => stop(signal?.reason);
-    const timer = setTimeout(
-      () =>
-        stop(
-          cold
-            ? coldFailure(
+    // CAN-10259: the helper refuses a blocked File query at its 24 s budget and
+    // then exits. If that exit lags past this deadline, a complete receipt
+    // already written is still the refusal, never a bare ETIMEDOUT.
+    let streamed = '';
+    const deadlineMs = cold
+      ? 30_000
+      : typeof request === 'object'
+        ? 8000
+        : 4000;
+    const expire = (): void =>
+      stop(
+        cold
+          ? // Only complete lines: a diagnostic still being written follows the receipt.
+            (coldTypedRefusal(
+              streamed.slice(0, streamed.lastIndexOf('\n') + 1),
+            ) ??
+              coldFailure(
                 Object.assign(new Error('Windows helper deadline exceeded'), {
                   code: 'ETIMEDOUT',
                 }),
-              )
-            : failure(),
-        ),
-      // A terminate may wait up to 2 s for the exit after TerminateProcess.
-      cold ? 30_000 : typeof request === 'object' ? 8000 : 4000,
-    );
+              ))
+          : failure(),
+      );
+    // A terminate may wait up to 2 s for the exit after TerminateProcess.
+    let timer = setTimeout(expire, deadlineMs);
     signal?.addEventListener('abort', abort, { once: true });
     const startChild = (): void => {
       try {
@@ -375,6 +456,15 @@ export function runWindowsProcess(
         child.on('error', (error) =>
           stop(cold ? coldFailure(error) : failure()),
         );
+        if (cold) {
+          // The helper's 24 s budget starts after spawn, so its 30 s deadline
+          // does too; helper validation stays bounded by the first timer.
+          clearTimeout(timer);
+          timer = setTimeout(expire, deadlineMs);
+          child.stderr?.on('data', (chunk: string | Buffer) => {
+            if (Buffer.byteLength(streamed) <= limit) streamed += String(chunk);
+          });
+        }
         child.once('close', (code, exitSignal) => {
           release();
           closed = true;

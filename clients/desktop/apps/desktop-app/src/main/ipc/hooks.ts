@@ -135,6 +135,7 @@ export function registerHookHandlers(
         runtime.resolveCaller(event),
         request,
         {
+          getWindow,
           onStarted: (startedHook, runId) => {
             callbacks.onStarted?.(startedHook, {
               projectId,

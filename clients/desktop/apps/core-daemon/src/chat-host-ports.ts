@@ -54,6 +54,10 @@ import {
   isErrnoException,
   isRecord,
 } from '@canopy/core-runtime/node/type-guards';
+import {
+  assertDaemonStorageWriteAllowed,
+  STORAGE_OWNERSHIP,
+} from '@canopy/core-runtime/storage';
 import { reorderMessagesForDisplay } from '@canopy/execution-engine/lib/message-transforms';
 import { collectTurnFiles } from '@canopy/execution-engine/lib/turn-files';
 import {
@@ -288,7 +292,15 @@ function createDaemonRepositoryPort(dataRoot: string): RepositoryPort {
     readDesktopLocalSandboxEnabled,
     resolveLocalSandboxDisposition,
     createDesktopLocalSandboxStore: (dataRoot: string) =>
-      createLocalSandboxStore({ dataRoot }),
+      createLocalSandboxStore({
+        dataRoot,
+        admitWrite: () =>
+          assertDaemonStorageWriteAllowed(
+            'local_sandbox_state',
+            STORAGE_OWNERSHIP,
+            hostOperatingSystem(),
+          ),
+      }),
     LocalSandboxStateError,
     // Recorded no-op until Lane 3 moves approvals into core-daemon (S6b §3.2).
     markChatApprovalStateChanged: () => undefined,

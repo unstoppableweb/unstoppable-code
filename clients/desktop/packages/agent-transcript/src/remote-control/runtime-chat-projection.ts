@@ -573,7 +573,16 @@ function runtimeCodexMessage(input: {
     };
   }
 
-  if (eventType !== 'item.completed') return null;
+  // Codex sends agent text and reasoning only when complete, or as an update
+  // that places a steer's cut-off text ahead of the steer (CAN-10285).
+  if (
+    eventType !== 'item.completed' &&
+    !(
+      eventType === 'item.updated' &&
+      (itemType === 'agent_message' || itemType === 'reasoning')
+    )
+  )
+    return null;
   if (itemType === 'reasoning') {
     const text =
       readString(item, 'text') ?? readString(item, 'summary_text') ?? '';

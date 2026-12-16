@@ -45,11 +45,8 @@ import {
   isDuplicatePrError,
   isPrBaseBranchCreationError,
 } from '../lib/github-pr-rejections';
-import {
-  GitHubRepoListTimeoutError,
-  listUserRepoSnapshot,
-  type GitHubRepoAccess,
-} from '../lib/github-repo-listing';
+import type { CoreIntegrationGitHubRepositoryAccess } from '@canopy/protocol/canopy-core';
+import { readGitHubRepositoriesInDaemon } from '../canopy-runtime/daemon-github-repositories-route';
 import {
   currentGitHubProjection,
   type PullRequestWriteCapture,
@@ -67,8 +64,6 @@ const RESOLVER_READ = {
 /** The host's failure as a typed handle error; the host error stays its cause. */
 function requestError(error: unknown): unknown {
   if (error instanceof GitHubRequestError) return error;
-  if (error instanceof GitHubRepoListTimeoutError)
-    return new GitHubRequestError('timeout', error.message, { cause: error });
   if (error instanceof GitHubBrokerCredentialResetError)
     return new GitHubRequestError('not_authenticated', error.message, {
       cause: error,
@@ -165,7 +160,9 @@ function writeCapture(): PullRequestWriteCapture | undefined {
   return capture?.kind === 'write' ? capture : undefined;
 }
 
-function repositoryRecord(access: GitHubRepoAccess): GitHubRepositoryRecord {
+function repositoryRecord(
+  access: CoreIntegrationGitHubRepositoryAccess,
+): GitHubRepositoryRecord {
   return {
     fullName: access.fullName,
     webUrl: access.htmlUrl,
@@ -363,17 +360,16 @@ const handle: GitHubRequestHandle = {
         endCursor: listed.endCursor,
       };
     }),
-  listRepositories: () =>
-    mapped(async () => {
-      const snapshot = await listUserRepoSnapshot();
-      const capture = currentGitHubProjection();
-      if (capture?.kind === 'repositories' && capture.legacy === undefined)
-        capture.legacy = snapshot.repos;
-      return {
-        snapshotId: snapshot.id,
-        repositories: snapshot.access.map(repositoryRecord),
-      };
-    }),
+  // CAN-9912 L6 (Ruling 12:38): forwarded to core-daemon's listing, the
+  // only GitHub listing path; its failure passes through, nothing is read
+  // in process.
+  listRepositories: async (options) => {
+    const snapshot = await readGitHubRepositoriesInDaemon({}, options.signal);
+    return {
+      snapshotId: snapshot.snapshotId,
+      repositories: snapshot.access.map(repositoryRecord),
+    };
+  },
   getBranchHead: (repository, branch, options) =>
     mapped(async () => {
       const sha = await readGitHubBranchHead(

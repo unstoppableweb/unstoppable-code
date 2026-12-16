@@ -22,9 +22,10 @@ import {
 import { isDesktopPeerCaller } from '../../runtime/dispatch-tag-scope';
 import { CanopyOperationError } from '../../runtime/errors';
 import {
-  evaluateStorageWrite,
+  evaluateDaemonStorageWrite,
   STORAGE_OWNERSHIP,
   StorageWriteRefusedError,
+  type StorageHostPlatform,
   type StorageOwnershipRow,
 } from '../../storage';
 import type { GitRepositoryReader } from '../git/repository-reads';
@@ -143,11 +144,16 @@ export interface DaemonWorkspaceInstructionsHostOptions {
   installLocalCopy?: (filePath: string, content: string) => Promise<void>;
   /**
    * The ownership rows the local copy's write is admitted against; the
-   * compiled manifest by default. Admits the daemon when the row is
-   * `daemon`-owned or when it is `legacy` with `'daemon'` listed in
-   * `currentWriters`; fails closed on `offline`, unknown, or unlisted rows.
+   * compiled manifest by default. `evaluateDaemonStorageWrite` decides it:
+   * the row is `daemon`-owned or `legacy` with `'daemon'` listed in
+   * `currentWriters`; `offline`, unknown, or unlisted rows fail closed.
    */
   ownership?: readonly StorageOwnershipRow[];
+  /**
+   * The daemon's own OS, which decides a daemon row still legacy on some
+   * platforms. Without it such a row is refused as `platform_required`.
+   */
+  platform?: StorageHostPlatform;
 }
 
 function refusal(
@@ -264,23 +270,20 @@ async function staysInside(folder: string, path: string): Promise<boolean> {
 
 function assertDaemonLocalCopyAdmitted(
   rows: readonly StorageOwnershipRow[],
+  platform: StorageHostPlatform | undefined,
 ): void {
-  const matches = rows.filter((row) => row.id === 'workspace_claude_md');
-  const row = matches[0];
-  const admitted =
-    matches.length === 1 &&
-    row !== undefined &&
-    (row.transitionOwner === 'daemon' ||
-      (row.transitionOwner === 'legacy' &&
-        row.currentWriters.includes('daemon')));
-  if (admitted) return;
-  const decision = evaluateStorageWrite('workspace_claude_md', 'daemon', rows);
+  const decision = evaluateDaemonStorageWrite(
+    'workspace_claude_md',
+    rows,
+    platform,
+  );
+  if (decision.allowed) return;
   throw refusal(
     'failed_precondition',
     new StorageWriteRefusedError(
       'workspace_claude_md',
       'daemon',
-      decision.allowed ? 'unlisted_writer' : decision.reason,
+      decision.reason,
     ).message,
   );
 }
@@ -443,7 +446,10 @@ export function createDaemonWorkspaceInstructionsHost(
           }
           // Only the local copy is the row's, as in Electron main; a repository's
           // project file is never refused.
-          assertDaemonLocalCopyAdmitted(options.ownership ?? STORAGE_OWNERSHIP);
+          assertDaemonLocalCopyAdmitted(
+            options.ownership ?? STORAGE_OWNERSHIP,
+            options.platform,
+          );
           const filePath = join(folder, 'CLAUDE.md');
           if (!(await staysInside(folder, filePath)))
             throw refusal(

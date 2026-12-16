@@ -151,6 +151,7 @@ export function mainAdvisorWorktreeActionHost(options: {
           branchName: request.branchName,
         },
         getWindow: options.getMainWindow,
+        turnSource: 'agent',
       });
     },
     selectWorktree: options.selectWorktree,

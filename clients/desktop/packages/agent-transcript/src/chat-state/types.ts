@@ -40,6 +40,7 @@ import type { ModelRoutingAttributionV1 } from '@canopy/protocol/model-routing';
 import type { AgentExecutionHarness } from '@canopy/protocol/models';
 import type {
   AgentTranscriptInjectedPrompt,
+  AgentTurnSource,
   UsageInitiationSource,
 } from '@canopy/protocol/observability';
 import type { OrgProjectMoveErrorCode } from '@canopy/protocol/org-projects';
@@ -533,6 +534,12 @@ export interface ChatSendMessageRequest {
    * so usage metrics and transcript markers can distinguish them.
    */
   initiationSource?: UsageInitiationSource;
+  /**
+   * Main-only: who started this turn, when the sender knows better than the
+   * request's other markers (a fork's `Continue`, for example). Read through
+   * `classifyTurnSource`. `chat:send-message` drops it from renderer input.
+   */
+  turnSource?: AgentTurnSource;
   /**
    * Renderer-supplied (CAN-10162 C1c): the Bots a send the renderer made for
    * a Bot's tool call carries, from the set main put on that call. The

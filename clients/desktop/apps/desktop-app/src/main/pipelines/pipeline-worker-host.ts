@@ -27,6 +27,11 @@ import {
   type StepOutputEvent,
 } from '@canopy/execution-engine/node/pipelines/executor';
 import { requestExecutionCancellation } from '@canopy/execution-engine/node/pipelines/executor/execution-state';
+import { supersedeInterruptedRuns } from '@canopy/execution-engine/node/pipelines/executor/interrupted-run-supersession';
+import {
+  childExecutionIdsOf,
+  isTerminalExecutionStatus,
+} from '@canopy/execution-engine/node/pipelines/executor/pipeline-executor';
 import type { ExecutionRuntime } from '@canopy/execution-engine/node/pipelines/executor/types';
 import type {
   ExecutionState,
@@ -39,6 +44,7 @@ import {
 import { listPipelineExecutionPage } from '@canopy/execution-engine/node/pipelines/execution-list';
 import { getDaemonPipelineExecutionHandle } from './daemon-pipeline-execution';
 import { resolvePipelineDaemonRoute } from './daemon-pipeline-route-context';
+import { logMainProcessWarn } from '../lib/main-process-logging';
 import type { DaemonPipelineLaunch } from './daemon-pipeline-route';
 export {
   definitionSourceOf,
@@ -597,21 +603,6 @@ async function monitoredRuntime(): Promise<ExecutionOptions['runtime']> {
   return runtime;
 }
 
-export function nestedPipelineExecutionIds(state: ExecutionState): string[] {
-  const ids = new Set<string>();
-  for (const job of Object.values(state.jobs)) {
-    for (const step of Object.values(job.steps)) {
-      if (step.child_execution_id) ids.add(step.child_execution_id);
-    }
-  }
-  for (const reason of state.status_reasons) {
-    if (reason.source.child_execution_id) {
-      ids.add(reason.source.child_execution_id);
-    }
-  }
-  return Array.from(ids);
-}
-
 /** How long a drain waits for a live run's processes to stop. */
 const DRAIN_TIMEOUT_MS = 10_000;
 
@@ -669,18 +660,129 @@ async function cancelExecution(executionId: string): Promise<ExecutionState> {
     await import('../ledger/pipeline-agent-owners');
   await retireLedgerPipelineExecutionTree(executionId, async (id) => {
     const state = await loadExecutionState(id, runtime.executionsDir);
-    return state === null ? [] : nestedPipelineExecutionIds(state);
+    return state === null ? [] : childExecutionIdsOf(state);
   });
   if (getDaemonPipelineExecutionHandle(executionId)) {
     const { cancelPipelineInDaemon } = await resolvePipelineDaemonRoute();
+    const before = await loadExecutionState(executionId, runtime.executionsDir);
+    const unfinished = before
+      ? await unfinishedDescendants(before, runtime.executionsDir)
+      : [];
     await cancelPipelineInDaemon(executionId, 'finalize');
     const stored = await loadExecutionState(executionId, runtime.executionsDir);
     if (!stored) throw new Error(`Execution "${executionId}" not found`);
+    // The daemon reports only runs it follows, so each other child its
+    // cancel ended reaches the fan-out from here, once.
+    for (const childId of unfinished) {
+      if (getDaemonPipelineExecutionHandle(childId)) continue;
+      const child = await loadExecutionState(
+        childId,
+        runtime.executionsDir,
+      ).catch(() => null);
+      if (child?.status !== 'cancelled') continue;
+      notifySubscribers(child.id, child);
+      broadcastCancel(child);
+    }
     return stored;
   }
   const active = getActiveExecutionHandle(executionId);
   if (active) void active.cancel().catch(() => undefined);
-  return cancelPipelineExecution(executionId, runtime);
+  return cancelPipelineExecution(executionId, runtime, {
+    // A paused run's cancel also settles its paused child runs; each reaches
+    // the fan-out as its own cancel would.
+    onDescendantSettled: (child) => {
+      notifySubscribers(child.id, child);
+      broadcastCancel(child);
+    },
+  });
+}
+
+/** The child runs under `parent`, at any depth, that have not ended yet. */
+async function unfinishedDescendants(
+  parent: ExecutionState,
+  executionsDir: string,
+  seen: Set<string> = new Set([parent.id]),
+): Promise<string[]> {
+  const ids: string[] = [];
+  for (const childId of childExecutionIdsOf(parent)) {
+    if (seen.has(childId)) continue;
+    seen.add(childId);
+    const child = await loadExecutionState(childId, executionsDir).catch(
+      (error: unknown) => {
+        logMainProcessWarn('A child run could not be read before a cancel', {
+          executionId: childId,
+          error:
+            error instanceof Error
+              ? `${error.name}: ${error.message}`
+              : String(error),
+        });
+        return null;
+      },
+    );
+    // As the engine's cascade: an ended child and what is under it are left.
+    if (
+      child?.parent_execution_id !== parent.id ||
+      isTerminalExecutionStatus(child.status)
+    )
+      continue;
+    ids.push(childId);
+    ids.push(...(await unfinishedDescendants(child, executionsDir, seen)));
+  }
+  return ids;
+}
+
+/**
+ * `interrupted_runs: supersede`: once a top-level run has started, the
+ * earlier runs it supersedes are cancelled here, where the cancels of runs
+ * no host follows settle, and each reaches the fan-out as a cancel does. A
+ * failure leaves those runs paused, as they were, and never fails the start.
+ */
+function supersedeAfterStart(state: ExecutionState): void {
+  if (
+    TERMINAL_STATUSES.has(state.status) ||
+    state.pipeline_snapshot.interrupted_runs !== 'supersede' ||
+    state.parent_execution_id !== undefined
+  )
+    return;
+  void (async (): Promise<void> => {
+    const { retireLedgerPipelineExecutionTree } =
+      await import('../ledger/pipeline-agent-owners');
+    const settled = await supersedeInterruptedRuns(
+      state,
+      await monitoredRuntime(),
+      {
+        // As a cancel does, before the run's state changes.
+        // No nested runs to walk: the pass settles each child separately,
+        // with its own beforeSettle.
+        beforeSettle: (executionId) =>
+          retireLedgerPipelineExecutionTree(executionId, () =>
+            Promise.resolve([]),
+          ),
+        onRunFailed: (executionId, error) => {
+          logMainProcessWarn('An interrupted run could not be superseded', {
+            executionId,
+            supersededBy: state.id,
+            error:
+              error instanceof Error
+                ? `${error.name}: ${error.message}`
+                : String(error),
+          });
+        },
+      },
+    );
+    for (const superseded of settled) {
+      notifySubscribers(superseded.id, superseded);
+      broadcastCancel(superseded);
+    }
+  })().catch((error: unknown) => {
+    logMainProcessWarn('Earlier interrupted runs could not be superseded', {
+      executionId: state.id,
+      error:
+        error instanceof Error
+          ? `${error.name}: ${error.message}`
+          : String(error),
+    });
+  });
 }
 
 export const desktopPipelineWorker: PipelineExecutionWorker = {
@@ -711,6 +813,7 @@ export const desktopPipelineWorker: PipelineExecutionWorker = {
       }
       capture.handle = handle;
       attachPipelineHandle(handle);
+      if (!signal.aborted) supersedeAfterStart(handle.getState());
       return projectPipelineExecution(handle.getState());
     }
     try {
@@ -742,6 +845,8 @@ export const desktopPipelineWorker: PipelineExecutionWorker = {
         },
       });
     }
+    // A start core cancelled while it was starting supersedes nothing.
+    if (!signal.aborted) supersedeAfterStart(state);
     return projectPipelineExecution(state);
   },
   async control(request, signal, secrets) {

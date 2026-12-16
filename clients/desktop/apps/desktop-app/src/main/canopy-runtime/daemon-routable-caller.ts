@@ -4,10 +4,12 @@ import { remoteBridgeOfCaller } from './desktop-ipc-caller';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 
 /**
- * Which callers may take a daemon route (CAN-8983). `core.workspace.update`
- * and `core.workspace.reorder` are the exception: only the daemon decides
- * them, for a Remote Control bridge and a wire caller too, and any other
- * caller is refused (CAN-9912 C1, daemon-workspace-metadata-route.ts).
+ * Which callers may take a daemon route (CAN-8983). `core.workspace.update`,
+ * `core.workspace.reorder` and `core.workspace.retention.update` are the
+ * exception: only the daemon decides them, for a Remote Control bridge and a
+ * wire caller too, and any other caller is refused (CAN-9912 C1,
+ * daemon-workspace-metadata-route.ts; CAN-4414,
+ * daemon-worktree-settings-route.ts).
  * Otherwise only Electron main's own
  * windows do: the window IPC caller main derives for a tracked window
  * (desktop-ipc-caller.ts deriveDesktopIpcCaller) and the renderer relay's

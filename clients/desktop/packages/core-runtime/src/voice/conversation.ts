@@ -14,6 +14,10 @@ import {
 } from '@canopy/protocol/canopy-core';
 
 import { CanopyOperationError } from '../runtime/errors';
+import {
+  pickAcknowledgement,
+  type AcknowledgementKind,
+} from './acknowledgements';
 import type { CanopyHandlerContext } from '../runtime/types';
 import {
   PROGRESS_SYSTEM_PROMPT,
@@ -223,6 +227,8 @@ export interface CoreVoiceConversationHost {
   timing?(event: VoiceTimingEvent): void;
   newId(): string;
   now(): number;
+  /** From zero up to one, for varied lines; `Math.random` when absent. */
+  random?(): number;
 }
 
 /**
@@ -232,11 +238,18 @@ export interface CoreVoiceConversationHost {
 export type VoiceTimingEvent =
   | {
       readonly kind: 'reply';
-      /** Reading the chat and saving the person's turn. */
+      /** Reading the chat. */
       readonly contextMs: number;
-      /** The voice agent's model run. */
+      /**
+       * The voice agent's model run, while the person's turn is saved
+       * alongside it.
+       */
       readonly modelMs: number;
-      /** Sending the handoff to the chat. */
+      /**
+       * Sending the handoff to the chat, when the reply waited for it (a
+       * "yes" to a proposal). A handoff the reply acknowledges at once is
+       * sent in the background, and its send time is in its handoff event.
+       */
       readonly sendMs: number | null;
       readonly handoff: 'none' | 'proposed' | HandoffLabel;
     }
@@ -244,6 +257,8 @@ export type VoiceTimingEvent =
       readonly kind: 'handoff';
       readonly status: 'done' | 'failed';
       readonly handoff: HandoffLabel;
+      /** Sending it to the chat, in the background, when that was timed. */
+      readonly sendMs: number | null;
       /**
        * From the send to the last report that saw the turn queued or
        * running, and to the first that saw it end (completed, failed or
@@ -251,9 +266,13 @@ export type VoiceTimingEvent =
        */
       readonly lastRunningMs: number | null;
       readonly finishedSeenMs: number | null;
-      /** The spoken summary's model run, and whether it produced a line. */
+      /**
+       * The spoken summary's model run, and whether it produced a line.
+       * `opening`: the reply opened with lines to read aloud, so no summary
+       * ran.
+       */
       readonly summaryMs: number | null;
-      readonly summary: 'spoken' | 'excerpt' | 'none';
+      readonly summary: 'spoken' | 'opening' | 'excerpt' | 'none';
       /** A line saying the answer was coming played before it. */
       readonly landingLine: boolean;
       /** From the send to the report that said the result. */
@@ -498,6 +517,16 @@ interface TrackedHandoff extends HandoffPurpose {
   lastRunningAt?: number;
   finishedSeenAt?: number;
   summaryMs?: number;
+  /**
+   * The send of a handoff acknowledged before it reached the chat, while it
+   * runs. Reports wait quietly until it settles.
+   */
+  sending?: Promise<void>;
+  /** That send failed: the next report says so. */
+  sendFailed?: true;
+  sendMs?: number;
+  /** The reply opened with lines to read aloud: they are its summary. */
+  opened?: true;
 }
 
 /** One progress line written in the background. */
@@ -540,6 +569,8 @@ interface Session {
   readonly finished: Map<string, VoiceAgentHandoff>;
   /** Waiting lines spoken, so each next one says it a little differently. */
   waitingLines: number;
+  /** Each kind's recent acknowledgements, newest last, so none repeats soon. */
+  readonly acknowledged: Record<AcknowledgementKind, string[]>;
 }
 
 interface ReplyResult {
@@ -556,7 +587,8 @@ const REPLY_SCHEMA: Record<string, unknown> = {
   properties: {
     say: {
       type: 'string',
-      description: 'What to say to the person: one to three short sentences.',
+      description:
+        'What to say to the person: one to three short sentences. Empty with a handoff task.',
     },
     handoffTask: {
       type: 'string',
@@ -648,8 +680,8 @@ export function voiceAgentSystemPrompt(
     `Answer with JSON: put what you say in "say". When the person asks for real work or for something to look up, put a clear, self-contained task for ${agentLabel} in "handoffTask", one sentence summarizing the voice conversation that led to it in "conversationSummary", and "lookup", "think" or "task" in "handoffKind"; otherwise leave all three empty.`,
     `Use "lookup" when the person wants something found by looking, such as the weather, a fact, what a file says, the status of a pull request, or how the code does something today.`,
     `Use "think" when the answer needs judgment, such as designing a feature, weighing options, brainstorming an idea, or reviewing an approach. When unsure between "lookup" and "think", use "think".`,
-    `For "lookup" and "think", "say" is only a few words, such as "Let me check." or "Let me think about that.": you will tell them the answer yourself when it arrives.`,
-    `Use "task" for work that changes something or takes a while, such as writing code or opening a pull request. Then "say" is a short acknowledgement in your own voice, such as "On it." or "I'll get started on that."`,
+    `Use "task" for work that changes something or takes a while, such as writing code or opening a pull request.`,
+    `With a handoff, leave "say" empty: a short acknowledgement is spoken for you, and you will tell them the answer yourself when it arrives.`,
     `Either way, speak as if you do the work yourself: never mention ${agentLabel}, an agent, or handing, sending or passing anything along.`,
   ].join('\n');
 }
@@ -705,17 +737,70 @@ export function voiceContextPrompt(
 }
 
 /**
- * What the chat's agent receives for a handoff: the request, then the
- * one-line summary of the voice conversation it came from.
+ * Asked of a lookup's reply, so the voice can read its start as the answer
+ * instead of waiting for a summary of it (see {@link spokenOpening}).
  */
-export function handoffMessage(task: string, summary: string): string {
-  const request = task.trim().slice(0, VOICE_TURN_MAX_CHARS);
+const SPOKEN_OPENING_REQUEST =
+  '\n\nThe person is waiting to hear the answer. Open your reply with one to three short sentences that answer it, written to be read aloud: plain words, no markdown, links or lists, with numbers, times and symbols written as words. Keep anything after that brief.';
+
+/**
+ * What the chat's agent receives for a handoff: the request, then the
+ * one-line summary of the voice conversation it came from. A lookup also
+ * asks for a reply that opens with lines to read aloud.
+ */
+export function handoffMessage(
+  task: string,
+  summary: string,
+  options: { readonly spokenOpening?: boolean } = {},
+): string {
+  const ask = options.spokenOpening === true ? SPOKEN_OPENING_REQUEST : '';
+  const request = task.trim().slice(0, VOICE_TURN_MAX_CHARS - ask.length);
   const prefix = '\n\nFrom a voice conversation: ';
   // The request comes first and whole; the summary takes what room is left.
-  const room = VOICE_TURN_MAX_CHARS - request.length - prefix.length;
+  const room =
+    VOICE_TURN_MAX_CHARS - request.length - prefix.length - ask.length;
   const line = summary.replace(/\s+/gu, ' ').trim();
-  if (!line || room <= 1) return request;
-  return `${request}${prefix}${line.length > room ? `${line.slice(0, room - 1)}…` : line}`;
+  if (!line || room <= 1) return `${request}${ask}`;
+  return `${request}${prefix}${line.length > room ? `${line.slice(0, room - 1)}…` : line}${ask}`;
+}
+
+/** A reply's opening read as the answer is at most this many words. */
+const SPOKEN_OPENING_WORDS = 60;
+/** Fewer words than this is a preamble, not an answer. */
+const SPOKEN_OPENING_MIN_WORDS = 5;
+const SPOKEN_OPENING_SENTENCES = 3;
+/**
+ * An opening that announces the answer instead of giving it, such as
+ * "Here's what I found." or "I checked the forecast.": summarized instead.
+ */
+const ANNOUNCING_OPENING =
+  /^(?:here(?:'s| is| are)|i(?:'ve| have)? (?:found|checked|looked|searched|pulled|got)|let me|sure|okay|ok|alright|great question|good question|based on)\b/iu;
+
+/**
+ * The first paragraph of `reply` as speech, when it was written to be read
+ * aloud as {@link SPOKEN_OPENING_REQUEST} asks: one line of plain prose that
+ * answers rather than announces, whole sentences, short, with no markup,
+ * links, digits or symbols that speech would read badly. Otherwise null, and
+ * the reply is summarized.
+ */
+function spokenOpening(reply: string): string | null {
+  const opening =
+    reply
+      .trim()
+      .split(/\n\s*\n/u)[0]
+      ?.trim() ?? '';
+  if (opening.length === 0 || opening.includes('\n')) return null;
+  if (ANNOUNCING_OPENING.test(opening.replace(/[\u2018\u2019]/gu, "'")))
+    return null;
+  if (/[`*_#>|[\]<{}\\]|https?:|\d|[%°$€£@&=+/]/u.test(opening)) return null;
+  if (!/[.!?]["')]?$/u.test(opening)) return null;
+  const words = opening.split(/\s+/u).length;
+  if (words < SPOKEN_OPENING_MIN_WORDS || words > SPOKEN_OPENING_WORDS)
+    return null;
+  if (opening.split(/(?<=[.!?])\s+/u).length > SPOKEN_OPENING_SENTENCES)
+    return null;
+  const spoken = speakable(opening);
+  return spoken.length > 0 ? spoken : null;
 }
 
 /**
@@ -883,6 +968,7 @@ export function createCoreVoiceConversationHandlers(
       tracked: new Map(),
       finished: new Map(),
       waitingLines: 0,
+      acknowledged: { lookup: [], think: [], task: [] },
     };
     // A session that moved to another chat stops following its handoffs.
     if (existing) releaseSession(existing);
@@ -980,7 +1066,7 @@ export function createCoreVoiceConversationHandlers(
     purpose: HandoffPurpose,
     /** When the person asked, if earlier than now. */
     askedAt: number = host.now(),
-  ): void => {
+  ): TrackedHandoff => {
     if (session.tracked.size >= limits.handoffsPerSession) {
       const oldest = session.tracked.keys().next().value;
       if (oldest !== undefined) {
@@ -1003,6 +1089,7 @@ export function createCoreVoiceConversationHandlers(
       abort: new AbortController(),
     };
     session.tracked.set(handoff.handoffId, entry);
+    return entry;
   };
 
   /** Stops following `handoff`, remembering how it ended. */
@@ -1047,6 +1134,64 @@ export function createCoreVoiceConversationHandlers(
     const sent: VoiceAgentHandoff = { ...handoff, status: 'sent' };
     track(session, sent, purpose);
     return sent;
+  };
+
+  /**
+   * Starts sending `handoff` and follows it at once, so the person hears
+   * it acknowledged without waiting for the chat to take it (a send can
+   * wait seconds for the chat's agent to start). It is reported `sent` from
+   * the start; a send that fails is reported failed by the next report.
+   */
+  const sendInBackground = (
+    session: Session,
+    handoff: VoiceAgentHandoff,
+    purpose: HandoffPurpose,
+    sender: CanopyCallerDescriptor,
+  ): VoiceAgentHandoff => {
+    const sent: VoiceAgentHandoff = { ...handoff, status: 'sent' };
+    const entry = track(session, sent, purpose);
+    const startedAt = host.now();
+    // Started inside a promise, so a send that throws at once fails like one
+    // that rejects.
+    const sending = Promise.resolve()
+      .then(() =>
+        host.sendHandoff(
+          session.target,
+          {
+            messageId: handoff.handoffId,
+            text: handoff.request,
+            quick: purpose.quick,
+          },
+          sender,
+        ),
+      )
+      .then(
+        () => undefined,
+        () => {
+          entry.sendFailed = true;
+        },
+      )
+      .finally(() => {
+        entry.sendMs = host.now() - startedAt;
+        delete entry.sending;
+      });
+    entry.sending = sending;
+    return sent;
+  };
+
+  /** A line acknowledging `purpose`'s request, varied across the session. */
+  const acknowledgement = (
+    session: Session,
+    purpose: HandoffPurpose,
+  ): string => {
+    const label = handoffLabel(purpose);
+    const kind: AcknowledgementKind =
+      label === 'task' || label === 'think' ? label : 'lookup';
+    return pickAcknowledgement(
+      kind,
+      session.acknowledged[kind],
+      () => host.random?.() ?? Math.random(),
+    );
   };
 
   /** The finished reply as the answer to what the person asked. */
@@ -1293,28 +1438,42 @@ export function createCoreVoiceConversationHandlers(
         // Only proposals made before this turn lapse with it: one a
         // concurrent turn makes meanwhile stays answerable.
         const lapsing = [...session.proposals.keys()];
-        await recordOrRefuse(caller, target, {
-          turnId: params.utteranceId,
-          sessionId,
-          speaker: 'user',
-          text: params.text,
-        });
         const messages: VoiceContextMessage[] = [
           ...context.messages,
           { role: 'voice-user', text: params.text },
         ];
         const modelStartedAt = host.now();
-        const result = await runModel({
-          target,
-          label: 'Voice mode reply',
-          systemPrompt: voiceAgentSystemPrompt(
-            host.productName,
-            context.agentLabel,
-          ),
-          userMessage: voiceContextPrompt(messages, limits),
-          schema: REPLY_SCHEMA,
-          isResult: isReplyResult,
+        // The person's turn is saved while the model runs: a chat that
+        // won't take it still refuses the turn, and the run stops.
+        const stopRun = new AbortController();
+        const recording = recordOrRefuse(caller, target, {
+          turnId: params.utteranceId,
+          sessionId,
+          speaker: 'user',
+          text: params.text,
+        }).catch((error: unknown) => {
+          stopRun.abort();
+          throw error;
         });
+        const [recorded, ran] = await Promise.allSettled([
+          recording,
+          runModel({
+            target,
+            label: 'Voice mode reply',
+            signal: stopRun.signal,
+            systemPrompt: voiceAgentSystemPrompt(
+              host.productName,
+              context.agentLabel,
+            ),
+            userMessage: voiceContextPrompt(messages, limits),
+            schema: REPLY_SCHEMA,
+            isResult: isReplyResult,
+          }),
+        ]);
+        // A refused turn wins over the run it stopped.
+        if (recorded.status === 'rejected') throw recorded.reason;
+        if (ran.status === 'rejected') throw ran.reason;
+        const result = ran.value;
         const modelEndedAt = host.now();
         const timeReply = (
           handoff: 'none' | 'proposed' | HandoffLabel,
@@ -1343,7 +1502,9 @@ export function createCoreVoiceConversationHandlers(
         const proposed: VoiceAgentHandoff = {
           handoffId: host.newId(),
           title: handoffTitle(task),
-          request: handoffMessage(task, result.conversationSummary),
+          request: handoffMessage(task, result.conversationSummary, {
+            spokenOpening: purpose.quick,
+          }),
           status: 'proposed',
         };
         // Ask before handing off is off by default (CAN-8466): the person
@@ -1382,34 +1543,20 @@ export function createCoreVoiceConversationHandlers(
           timeReply('proposed');
           return { say: line, handoff: proposed };
         }
-        const handoff = await send(session, proposed, purpose, caller);
-        timeReply(handoffLabel(purpose), host.now() - modelEndedAt);
-        const acknowledgement = speakable(result.say);
-        // The person hears a few words in the voice's own voice, never about
-        // the handoff: an acknowledgement that names the agent or the
-        // handing off anyway is replaced.
-        const sentLine =
-          acknowledgement.length > 0 &&
-          !talksHandoff(acknowledgement, context.agentLabel)
-            ? acknowledgement
-            : purpose.kind === 'answer'
-              ? 'Let me check.'
-              : 'On it.';
-        const line = await say(
-          caller,
-          target,
-          sessionId,
-          handoff.status === 'sent'
-            ? sentLine
-            : "Sorry, I couldn't get that started.",
-          handoff.handoffId,
-          // Before the message it sent, right after what the person said.
-          handoff.status === 'sent'
-            ? { afterTurnId: params.utteranceId, bestEffort: true }
-            : {},
-        );
+        // Acknowledged at once, with a line of its kind, while the chat
+        // takes the message: the person hears something within a moment,
+        // not after the chat's agent has started.
+        const handoff = sendInBackground(session, proposed, purpose, caller);
+        timeReply(handoffLabel(purpose));
+        const line = clip(speakable(acknowledgement(session, purpose)));
+        // Saved before the message it sent, right after what the person
+        // said, without holding up the reply.
+        void say(caller, target, sessionId, line, handoff.handoffId, {
+          afterTurnId: params.utteranceId,
+          bestEffort: true,
+        });
         // The first check-in is written against it, so it can't echo it.
-        if (line) session.tracked.get(handoff.handoffId)?.spoken.push(line);
+        session.tracked.get(handoff.handoffId)?.spoken.push(line);
         return { say: line, handoff };
       },
 
@@ -1567,29 +1714,42 @@ export function createCoreVoiceConversationHandlers(
               kind: 'handoff',
               status,
               handoff: handoffLabel(entry),
+              sendMs: entry.sendMs ?? null,
               lastRunningMs: sinceSent(entry.lastRunningAt),
               finishedSeenMs: sinceSent(entry.finishedSeenAt),
               summaryMs: entry.summaryMs ?? null,
-              summary: entry.summary
-                ? 'spoken'
-                : entry.reply
-                  ? 'excerpt'
-                  : 'none',
+              summary: entry.opened
+                ? 'opening'
+                : entry.summary
+                  ? 'spoken'
+                  : entry.reply
+                    ? 'excerpt'
+                    : 'none',
               landingLine: entry.landed,
               reportedMs: host.now() - entry.sentAt,
             });
           }
           return { status, say: said };
         };
+        // The chat never took it: said once, as a failed send always was.
+        if (entry.sendFailed)
+          return report(
+            'failed',
+            "Sorry, I couldn't get that started. Try asking again.",
+          );
+        // Still reaching the chat: there is nothing to read yet, and it is
+        // followed as queued, so a slow send still checks in when due.
         // A caller the host refuses (a lapsed phone) hears nothing of the
         // turn, and nothing is summarized for it.
-        const state = await host
-          .handoffState(target, handoffId, caller)
-          .catch((error: unknown) => {
-            if (error instanceof VoiceChatUnavailableError)
-              throw chatUnavailable();
-            throw error;
-          });
+        const state: VoiceHandoffTurnState = entry.sending
+          ? 'queued'
+          : await host
+              .handoffState(target, handoffId, caller)
+              .catch((error: unknown) => {
+                if (error instanceof VoiceChatUnavailableError)
+                  throw chatUnavailable();
+                throw error;
+              });
         if (state !== 'unknown') entry.undecided = 0;
         if (state === 'queued' || state === 'running')
           entry.lastRunningAt = host.now();
@@ -1695,7 +1855,15 @@ export function createCoreVoiceConversationHandlers(
                   return { status: entry.reported, say: null };
                 reply = null;
               }
-              if (reply) {
+              const opening =
+                reply && entry.quick ? spokenOpening(reply) : null;
+              if (reply && opening !== null) {
+                // Written to be read aloud: said as it is, with no summary.
+                entry.reply = reply;
+                entry.summary = opening;
+                entry.summaryMs = 0;
+                entry.opened = true;
+              } else if (reply) {
                 entry.reply = reply;
                 const summarizing = startSummary(target, entry, reply);
                 entry.summarizing = summarizing;

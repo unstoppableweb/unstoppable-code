@@ -16,11 +16,14 @@ import {
   CanopyErrorPayloadSchema,
   CanopyKeyedRetryDirectiveSchema,
 } from '../errors';
+import { boundedRecord } from '../bounded-record';
 import { WORKER_AGENT_GRANTS } from './agent-helpers';
 import {
   WORKER_AGENT_APPROVAL_MODES,
   WORKER_AGENT_TURN_LAUNCH_LIMITS,
+  WORKER_AGENT_TURN_QUESTION_LIMITS,
 } from './agent-turns';
+import { WorkerCodeGraphJsonValueSchema } from './code-graph-reads';
 
 /*
  * `worker.agent.turn.steer` and `worker.agent.turn.control` (CAN-6995 S2,
@@ -212,6 +215,30 @@ export type WorkerAgentTurnWithdrawalMatches = Assert<
   Equals<z.output<typeof WorkerAgentTurnWithdrawalSchema>, ChatInputWithdrawal>
 >;
 
+const utf8 = new TextEncoder();
+
+/**
+ * A person's answers to an open question wait (CAN-9909 S2), keyed by each
+ * question's id, or its index when it has none. Bounded by count and by its
+ * serialized size; the worker checks the keys against the open question.
+ */
+const answers = boundedRecord(
+  z.record(z.string().min(1).max(512), WorkerCodeGraphJsonValueSchema).refine(
+    (value) => {
+      try {
+        return (
+          utf8.encode(JSON.stringify(value)).byteLength <=
+          WORKER_AGENT_TURN_QUESTION_LIMITS.bytes
+        );
+      } catch {
+        return false;
+      }
+    },
+    { message: 'The answers are too large.' },
+  ),
+  WORKER_AGENT_TURN_QUESTION_LIMITS.questions,
+);
+
 export const WorkerAgentTurnControlSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('stop'),
@@ -231,6 +258,15 @@ export const WorkerAgentTurnControlSchema = z.discriminatedUnion('kind', [
     mode: z.enum(WORKER_AGENT_APPROVAL_MODES),
     /** The approval authority revision the mode was decided at. */
     authorityRevision: count,
+  }),
+  z.strictObject({
+    kind: z.literal('answerWait'),
+    /** The `wait_opened` wait of the run this settles. */
+    waitId: id,
+    response: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('answer'), answers }),
+      z.strictObject({ kind: z.literal('dismiss') }),
+    ]),
   }),
 ]);
 
@@ -255,6 +291,11 @@ export const WorkerAgentTurnControlResultSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('approvalMode'),
     mode: z.enum(WORKER_AGENT_APPROVAL_MODES),
+  }),
+  z.strictObject({
+    kind: z.literal('answerWait'),
+    /** `not_open`: the wait was already settled, cancelled or never opened. */
+    outcome: z.enum(['settled', 'not_open']),
   }),
 ]);
 export type WorkerAgentTurnControlResult = z.output<
@@ -284,7 +325,7 @@ export const WORKER_AGENT_TURN_CONTROL_INSTRUCTION_DEFINITIONS =
     'worker.agent.turn.control': defineCanopyInstruction({
       plane: 'worker',
       domain: 'agent',
-      version: 1,
+      version: 2,
       placement: 'target-selectable',
       idempotency: 'keyed',
       requiredGrants: [WORKER_AGENT_GRANTS.execute],

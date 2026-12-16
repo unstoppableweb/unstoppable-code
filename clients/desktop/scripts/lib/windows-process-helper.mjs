@@ -46,7 +46,7 @@ export function processLinkFlags(arch = 'x64') {
 export function processRecipe(arch = 'x64') {
   const valid = assertSupportedHelperArch(arch);
   return JSON.stringify([
-    `v21:msvc-${valid}-cold-observation-file-type-fail-closed`,
+    `v22:msvc-${valid}-cold-observation-handle-query-budget`,
     ...PROCESS_FLAGS,
     ...processLinkFlags(valid),
     'authenticode-image-digest',

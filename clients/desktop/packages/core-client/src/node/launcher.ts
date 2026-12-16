@@ -220,11 +220,29 @@ function validate<T>(options: CanopyDaemonLaunchOptions<T>): LaunchConfig {
   };
 }
 
+/**
+ * Windows has no startup claim, so overlapping launches in one process each
+ * spawned a daemon and the loser exited on the held pipe (CAN-10258). Per data
+ * root, only the launch holding this in-process lease may spawn; others keep
+ * probing until their own deadline and attach to whichever daemon publishes.
+ * Like a claim, the lease is released only when no child exists, the child is
+ * committed, or the child's exit is confirmed.
+ */
+const unclaimedSpawnLeases = new Map<string, symbol>();
+/** Leases kept until restart because a spawn could not confirm its cleanup. */
+const unconfirmedSpawnLeases = new Set<symbol>();
+
 /** Attaches or spawns once; only no child or confirmed exit permits claim release. */
 export async function attachOrStartCanopyDaemon<T>(
   options: CanopyDaemonLaunchOptions<T>,
 ): Promise<CanopyDaemonLaunchResult<T>> {
-  const config = validate(options);
+  return launch(options, validate(options));
+}
+
+async function launch<T>(
+  options: CanopyDaemonLaunchOptions<T>,
+  config: LaunchConfig,
+): Promise<CanopyDaemonLaunchResult<T>> {
   const { claim } = config;
   const { descriptor: source, supervisor } = options.ports;
   const deadline = new Deadline(config.timeoutMs, options.signal);
@@ -335,6 +353,7 @@ export async function attachOrStartCanopyDaemon<T>(
     let spawning: Promise<CanopySpawnedDaemon> | undefined;
     let preparing: Promise<void> | undefined;
     let probed = false;
+    let lease: symbol | undefined;
     try {
       for (;;) {
         const exitSeen = exited;
@@ -373,6 +392,11 @@ export async function attachOrStartCanopyDaemon<T>(
           if (exitSeen && claim) {
             observeExit(await child.exited);
             throw exitedBeforeReady(exitResult);
+          }
+          // Our own child exited unpublished: another launch may spawn now.
+          if (lease && exitSeen) {
+            releaseLease(lease, child);
+            lease = undefined;
           }
         } else if (acquired) {
           const { beforeSpawn } = config;
@@ -432,8 +456,12 @@ export async function attachOrStartCanopyDaemon<T>(
               unclaimedExitBeforeDeadline = true;
           }, ignore);
         } else if (!claim) {
-          acquired = true;
-          continue;
+          if (!unclaimedSpawnLeases.has(options.dataRootHash)) {
+            lease = Symbol('unclaimed spawn lease');
+            unclaimedSpawnLeases.set(options.dataRootHash, lease);
+            acquired = true;
+            continue;
+          }
         } else {
           const acquisition = await deadline.run(
             (signal) => (acquiring = claim.tryAcquire(signal)),
@@ -494,8 +522,30 @@ export async function attachOrStartCanopyDaemon<T>(
         });
       } finally {
         cleanup?.dispose();
+        if (lease) releaseLease(lease, child);
       }
     }
+  };
+  const releaseLease = (
+    held: symbol,
+    owned: CanopySpawnedDaemon | undefined,
+  ): void => {
+    const release = (): void => {
+      if (unclaimedSpawnLeases.get(options.dataRootHash) === held)
+        unclaimedSpawnLeases.delete(options.dataRootHash);
+    };
+    // A spawn whose cleanup is unconfirmed may have left a child: never release.
+    if (spawnCleanupUnconfirmed) {
+      unconfirmedSpawnLeases.add(held);
+      return;
+    }
+    // An exit observer that fails leaves the child unconfirmed: keep and name the lease.
+    if (owned && !committed && !exited)
+      void owned.exited.then(
+        release,
+        () => void unconfirmedSpawnLeases.add(held),
+      );
+    else release();
   };
 
   try {
@@ -538,6 +588,20 @@ export async function attachOrStartCanopyDaemon<T>(
       failure.payload.kind === 'deadline_exceeded'
     )
       throw tokenReadFailed();
+    // Name the stuck state instead of a bare timeout: only a restart clears it.
+    const blocking = unclaimedSpawnLeases.get(options.dataRootHash);
+    if (
+      !claim &&
+      blocking !== undefined &&
+      unconfirmedSpawnLeases.has(blocking) &&
+      failure !== undefined &&
+      error === failure &&
+      failure.payload.kind === 'deadline_exceeded'
+    )
+      throw canopyConnectError(
+        'failed_precondition',
+        'Core startup is blocked until restart.',
+      );
     throw error;
   } finally {
     try {

@@ -23,6 +23,12 @@ import {
   type FilesystemScopeResolver,
 } from '@canopy/core-runtime/node';
 import { refusingExecutionSecretSource } from '@canopy/core-runtime/node/execution-secrets';
+import {
+  evaluateDaemonStorageWrite,
+  STORAGE_OWNERSHIP,
+  StorageWriteRefusedError,
+  type StorageOwnershipRow,
+} from '@canopy/core-runtime/storage';
 import { validateId } from '@canopy/core-runtime/node/identifiers';
 import { worktreeStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import {
@@ -99,6 +105,8 @@ export interface DaemonScriptOptions {
     | 'terminateIdentifiedProcess'
   >;
   readonly accounting?: DaemonExecutionAccounting;
+  /** The rows run-log writes are checked against; the compiled manifest by default. */
+  readonly ownership?: readonly StorageOwnershipRow[];
 }
 
 function stringEntries(
@@ -323,13 +331,32 @@ export function createDaemonScriptHost(
     logFiles: { writeFileAtomically },
     writerFence: daemonScriptRunWriterFence(options.supervision),
     // Electron main writes the same run logs under the same lock (CAN-5839).
+    // Every write enters it, so it is the daemon's one check of `script_runs`
+    // (CAN-8965); a section that only reads the logs is not checked.
     logLock: {
-      run: (runDir, work) =>
-        withW5ProcessFileLocks(
-          [runDir],
-          { dataRoot: options.canonicalDataRoot },
-          work,
-        ),
+      run: (runDir, work, access) => {
+        const locked = (): ReturnType<typeof work> =>
+          withW5ProcessFileLocks(
+            [runDir],
+            { dataRoot: options.canonicalDataRoot },
+            work,
+          );
+        if (access === 'read') return locked();
+        const decision = evaluateDaemonStorageWrite(
+          'script_runs',
+          options.ownership ?? STORAGE_OWNERSHIP,
+          options.os,
+        );
+        return decision.allowed
+          ? locked()
+          : Promise.reject(
+              new StorageWriteRefusedError(
+                'script_runs',
+                'daemon',
+                decision.reason,
+              ),
+            );
+      },
     },
     resolvePlace: async (scope, context, _secrets, execution) => {
       // The daemon has no automation home, and shared-container runs are

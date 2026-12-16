@@ -809,6 +809,11 @@ const cursorRuntimeHashWorkerEntry = resolve(
   'apps/desktop-app/src/main/cursor/runtime-hash-worker.ts',
 );
 
+const daemonSealWorkerEntry = resolve(
+  repoRoot,
+  'apps/desktop-app/src/main/canopy-runtime/daemon-seal-worker.ts',
+);
+
 const openCodeSchemaValidationWorkerEntry = resolve(
   repoRoot,
   'apps/desktop-app/src/main/opencode/schema-validation-worker.ts',
@@ -896,6 +901,7 @@ function utilityWorkerPlugin(define: Record<string, string>): Plugin {
       this.addWatchFile(linuxWriterInspectionWorkerEntry);
       // Import-free by design, so nothing in main's graph retriggers it.
       this.addWatchFile(cursorRuntimeHashWorkerEntry);
+      this.addWatchFile(daemonSealWorkerEntry);
       this.addWatchFile(
         resolve(repoRoot, 'apps/desktop-app/src/main/lib/app-detection.ts'),
       );
@@ -1022,6 +1028,10 @@ function utilityWorkerPlugin(define: Record<string, string>): Plugin {
           {
             entry: cursorRuntimeHashWorkerEntry,
             outfile: 'cursor-runtime-hash-worker.js',
+          },
+          {
+            entry: daemonSealWorkerEntry,
+            outfile: 'daemon-seal-worker.js',
           },
           {
             entry: openCodeSchemaValidationWorkerEntry,

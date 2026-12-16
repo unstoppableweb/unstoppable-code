@@ -43,6 +43,8 @@ const {
   'core.search.catalog': searchCatalog,
   // CAN-9199: the daemon's unscreened preview bytes, never served here.
   'core.chat.attachmentPreview.bytes': attachmentPreviewBytes,
+  // CAN-9910 O3a: owner only, served by the daemon to main's owner session.
+  'core.pipeline.definition.metadata.read': pipelineDefinitionMetadataRead,
   ...DESKTOP_CANOPY_QUERY_DEFINITIONS
 } = CANOPY_QUERY_DEFINITIONS;
 void codeGraphSnapshotExport;
@@ -50,6 +52,7 @@ void archivesList;
 void historyList;
 void searchCatalog;
 void attachmentPreviewBytes;
+void pipelineDefinitionMetadataRead;
 
 const {
   'core.pipeline.execution.queued.list': pipelineExecutionQueuedList,

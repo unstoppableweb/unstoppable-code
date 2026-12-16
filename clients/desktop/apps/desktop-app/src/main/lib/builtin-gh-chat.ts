@@ -1,4 +1,5 @@
 import type { BrowserWindow } from 'electron';
+import type { AgentTurnSource } from '@canopy/protocol/observability';
 import {
   getExecutionHarnessForModel,
   requireProviderForModel,
@@ -226,6 +227,11 @@ export interface LaunchBuiltinGhChatArgs {
   prefs: PreferencesData;
   context: BuiltinGhChatContext;
   getWindow: () => BrowserWindow | null;
+  /**
+   * Who asked for the chat: `person` for a PR status bar button, `agent` when
+   * an agent action starts it. Decides whether its completion can push.
+   */
+  turnSource: AgentTurnSource;
 }
 
 /**
@@ -320,6 +326,7 @@ async function launchBuiltinGhChatWithScopeLease(
           approvalMode,
           pluginSelections,
           initiationSource: 'hook',
+          turnSource: args.turnSource,
           ...(args.selectedRepoId
             ? { selectedRepoId: args.selectedRepoId }
             : {}),

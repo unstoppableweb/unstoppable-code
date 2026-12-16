@@ -155,6 +155,25 @@ function windowsColdRefusalFacts(error: unknown): string {
     ).toBe(true);
     return `pid-reuse: before=${JSON.stringify(before)} after=${JSON.stringify(after)}`;
   }
+  // CAN-10259: a File query still blocked when the helper's 24 s budget runs
+  // out names its process the same way, after the same identity and image
+  // rechecks. It reports how long that query waited: at most what was left of
+  // the budget, plus any scheduling delay, always under the caller's 30 s deadline.
+  if (error.reason === 'handle-blocked') {
+    expect(['file-type', 'final-path', 'file-info', 'object-name']).toContain(
+      error.stage,
+    );
+    expect(error.attempts).toBe(1);
+    expect(error.elapsedMs).toBeGreaterThan(0);
+    expect(error.elapsedMs).toBeLessThan(30_000);
+    expect(error.startIdentity).toMatch(
+      new RegExp(`^win32:v1:${error.pid}:\\d{20}$`),
+    );
+    expect(error.message).toBe(
+      `close ${error.image} (pid ${error.pid}) and retry`,
+    );
+    return `handle-blocked: pid=${error.pid} image=${JSON.stringify(error.image)} identity=${error.startIdentity} stage=${error.stage}`;
+  }
   // Rail can-5879-pid-reuse (b): no other typed or generic incompleteness qualifies.
   expect(error.reason).toBe('retry-exhausted');
   expect(Number.isSafeInteger(error.elapsedMs)).toBe(true);

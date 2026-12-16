@@ -4,6 +4,7 @@ import {
   CORE_WORKTREE_ACTIVITY_QUERY_DEFINITIONS,
   CoreWorktreeActivityEntitiesListResultSchema,
   CoreWorktreeActivityFileDiffResultSchema,
+  CoreWorktreeActivityFullOutputReadResultSchema,
   CoreWorktreeActivityWorkflowAgentTranscriptReadResultSchema,
   CoreWorktreeActivityWorkflowRunReadResultSchema,
   type CoreWorktreeActivityEntitiesListParams,
@@ -12,6 +13,8 @@ import {
   type CoreWorktreeActivityFileDiffGetParams,
   type CoreWorktreeActivityFileDiffResult,
   type CoreWorktreeActivityFileDiffSource,
+  type CoreWorktreeActivityFullOutputReadParams,
+  type CoreWorktreeActivityFullOutputReadResult,
   type CoreWorktreeActivityTurnFileDiffGetParams,
   type CoreWorktreeActivityWorkflowAgentTranscriptReadParams,
   type CoreWorktreeActivityWorkflowAgentTranscriptReadResult,
@@ -41,11 +44,13 @@ import {
   ActivityWorkflowReaderUnavailableError,
   type ActivityWorkflowAgentTranscript,
 } from './activity-workflow-run';
+import { ActivityOutputPathError } from './activity-full-output';
 
 /**
  * The daemon's read-only worktree activity module (CAN-9912): serves
  * `core.worktree.activityEntities.list`, `core.worktree.activityWorkflowRun.read`
- * and `core.worktree.activityWorkflowAgentTranscript.read` in both bundled and
+ * `core.worktree.activityWorkflowAgentTranscript.read` and
+ * `core.worktree.activityFullOutput.read` in both bundled and
  * split daemon graphs, and `core.worktree.activityFileDiff.get`
  * and `core.worktree.activityTurnFileDiff.get` in bundled compositions where
  * the worker-side `RecordedWorkerGitHosts` file-diff host is composed.
@@ -212,6 +217,15 @@ export interface CoreWorktreeActivityHost {
     },
     context: CanopyHandlerContext,
   ): Promise<ActivityWorkflowAgentTranscript | null>;
+  /**
+   * A background output file's newest lines (CAN-8398). Throws
+   * `ActivityOutputPathError` for a path outside the daemon's temp folders.
+   */
+  readFullOutput?(
+    this: void,
+    params: { readonly outputFile: string },
+    context: CanopyHandlerContext,
+  ): Promise<CoreWorktreeActivityFullOutputReadResult>;
 }
 
 /**
@@ -227,6 +241,7 @@ export function createCoreWorktreeActivityModule(
   const getTurnFileDiff = host.getTurnFileDiff;
   const readWorkflowRun = host.readWorkflowRun;
   const readWorkflowAgentTranscript = host.readWorkflowAgentTranscript;
+  const readFullOutput = host.readFullOutput;
 
   const listActivityEntitiesHandler = async (
     {
@@ -401,6 +416,61 @@ export function createCoreWorktreeActivityModule(
     return checked.data;
   };
 
+  // A path outside the temp folders is refused; a file that can't be read
+  // reads as no lines, as Electron main's handler answered. A host without
+  // the reader refuses as unserved, so a caller reads in process.
+  const readFullOutputHandler = async (
+    { outputFile }: CoreWorktreeActivityFullOutputReadParams,
+    context: CanopyHandlerContext,
+  ): Promise<CoreWorktreeActivityFullOutputReadResult> => {
+    if (!readFullOutput) {
+      throw capabilityUnavailable(
+        'This daemon does not read background output.',
+      );
+    }
+    if (outputFile.includes('\0')) {
+      throw invalidArgument('outputFile must be under a temp directory');
+    }
+    let output: CoreWorktreeActivityFullOutputReadResult;
+    try {
+      output = await readFullOutput({ outputFile }, context);
+    } catch (error) {
+      context.signal.throwIfAborted();
+      if (error instanceof ActivityOutputPathError) {
+        throw invalidArgument(error.message);
+      }
+      return { lines: [], truncated: false };
+    }
+    // Escaping can grow 1 MiB of lines past the frame: the oldest lines
+    // go first, and the reply says earlier lines were left out.
+    const lines = [...output.lines];
+    let truncated = output.truncated;
+    const lineBytes = lines.map(
+      (line) => Buffer.byteLength(JSON.stringify(line), 'utf8') + 1,
+    );
+    let wireBytes = 64;
+    for (const bytes of lineBytes) wireBytes += bytes;
+    let drop = 0;
+    while (wireBytes > MAX_WORKFLOW_WIRE_BYTES && drop < lines.length) {
+      wireBytes -= lineBytes[drop] ?? 0;
+      drop += 1;
+    }
+    if (drop > 0) {
+      lines.splice(0, drop);
+      truncated = true;
+    }
+    const checked = CoreWorktreeActivityFullOutputReadResultSchema.safeParse({
+      lines,
+      truncated,
+    });
+    if (!checked.success) {
+      throw resourceExhausted(
+        'The background output exceeds daemon protocol limits.',
+      );
+    }
+    return checked.data;
+  };
+
   if (getFileDiff && getTurnFileDiff && readWorkflowRunHandler) {
     return defineRuntimeModule({
       name: 'core.worktree.activity',
@@ -475,6 +545,7 @@ export function createCoreWorktreeActivityModule(
           'core.worktree.activityWorkflowRun.read': readWorkflowRunHandler,
           'core.worktree.activityWorkflowAgentTranscript.read':
             readWorkflowAgentTranscriptHandler,
+          'core.worktree.activityFullOutput.read': readFullOutputHandler,
         },
         instructions: {},
         streams: {},
@@ -500,6 +571,10 @@ export function createCoreWorktreeActivityModule(
             CORE_WORKTREE_ACTIVITY_QUERY_DEFINITIONS[
               'core.worktree.activityWorkflowAgentTranscript.read'
             ],
+          'core.worktree.activityFullOutput.read':
+            CORE_WORKTREE_ACTIVITY_QUERY_DEFINITIONS[
+              'core.worktree.activityFullOutput.read'
+            ],
         },
         instructions: {},
         streams: {},
@@ -510,6 +585,7 @@ export function createCoreWorktreeActivityModule(
           'core.worktree.activityWorkflowRun.read': readWorkflowRunHandler,
           'core.worktree.activityWorkflowAgentTranscript.read':
             readWorkflowAgentTranscriptHandler,
+          'core.worktree.activityFullOutput.read': readFullOutputHandler,
         },
         instructions: {},
         streams: {},

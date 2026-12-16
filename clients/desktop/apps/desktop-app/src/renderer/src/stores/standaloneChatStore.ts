@@ -72,6 +72,7 @@ import { webCoreCoworkProject } from '@/lib/cowork-directory';
 import { notifyWorktreeRemoved } from '@/lib/worktree-removal-listeners';
 import { readInstalledOrchestratorPrimaryChatId } from '@/lib/bots/orchestrator-primary';
 import { resolveChatOwner } from '@/lib/bots/bot-chat-owner';
+import { beginBotScopeLanding } from '@/lib/bots/bot-chat-seen';
 import { webCoreUnavailable } from './chat/web-core/web-core-chat-backend';
 import { pendingTabCreation } from './chat/pending-tab-creation';
 
@@ -838,6 +839,24 @@ let switchChatProjectRequestId = 0;
 const scopedActiveEntryByWorkspace = new Map<string, string>();
 let coworkDestinationRequestId = 0;
 
+/**
+ * Shows a Bot's Primary chat tab in its loaded Bot-level Primary scope, also
+ * when a chat added beside it was the active tab. Nothing changes while the
+ * scope has no Primary tab.
+ */
+function showPrimaryTab(workspaceId: string): void {
+  const homeChats =
+    useChatStore.getState().worktreeChats[
+      workEntryKey(workspaceId, BOT_PRIMARY_SCOPE_ID)
+    ];
+  const primaryTab = homeChats?.tabs.find((tab) => tab.role === 'primary');
+  if (primaryTab && homeChats?.activeTabId !== primaryTab.id)
+    useChatStore.getState().switchTab(primaryTab.id, {
+      projectId: workspaceId,
+      worktreeId: BOT_PRIMARY_SCOPE_ID,
+    });
+}
+
 /** Increments on every cowork destination request, so a caller can detect a newer selection. */
 export function currentCoworkDestinationRequestId(): number {
   return coworkDestinationRequestId;
@@ -898,17 +917,31 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       const customBot = !defaultBot && isBotProjectId(workspaceId);
       if (get().initialized && get().scopedWorkspaceId === workspaceId) {
         // The Bot is already shown: opening it again returns to its Primary
-        // chat from a Task, which nothing else in the page leads back to.
+        // chat from a Task, or from a chat beside the Primary (CAN-10248).
         // The Orchestrator has one only while Bots is on (BOTS-20).
         if (
           options.openPrimary === true &&
-          get().activeWorkEntryId !== BOT_PRIMARY_SCOPE_ID &&
           (customBot ||
             (defaultBot &&
               (await readInstalledOrchestratorPrimaryChatId()) !== null)) &&
           get().scopedWorkspaceId === workspaceId
-        )
-          await get().selectWorkEntry(BOT_PRIMARY_SCOPE_ID);
+        ) {
+          // Until the Primary's tab is active, the page shows the Primary,
+          // not the chat beside it the scope last showed: that chat stays
+          // unread (CAN-10248).
+          const endLanding = beginBotScopeLanding(workspaceId);
+          try {
+            if (get().activeWorkEntryId !== BOT_PRIMARY_SCOPE_ID)
+              await get().selectWorkEntry(BOT_PRIMARY_SCOPE_ID);
+            if (
+              get().scopedWorkspaceId === workspaceId &&
+              get().activeWorkEntryId === BOT_PRIMARY_SCOPE_ID
+            )
+              showPrimaryTab(workspaceId);
+          } finally {
+            endLanding();
+          }
+        }
         return;
       }
 
@@ -1027,20 +1060,7 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       await chatStore.loadTabs();
       // The Primary scope also holds chat tabs added beside the Primary
       // (owner decision 2026-12-03); the page still opens on the Primary.
-      if (entryId === BOT_PRIMARY_SCOPE_ID) {
-        const homeChats =
-          useChatStore.getState().worktreeChats[
-            workEntryKey(workspaceId, entryId)
-          ];
-        const primaryTab = homeChats?.tabs.find(
-          (tab) => tab.role === 'primary',
-        );
-        if (primaryTab && homeChats?.activeTabId !== primaryTab.id)
-          useChatStore.getState().switchTab(primaryTab.id, {
-            projectId: workspaceId,
-            worktreeId: entryId,
-          });
-      }
+      if (entryId === BOT_PRIMARY_SCOPE_ID) showPrimaryTab(workspaceId);
       await chatStore.syncActiveEmptyTabToDefaults();
       if (get().scopedWorkspaceId !== workspaceId) return;
 
@@ -2869,14 +2889,28 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         return false;
       }
       if (resolved.entryId !== null) {
-        const selected = await get().selectWorkEntry(
-          resolved.entryId,
-          destinationRequestId,
-        );
+        // In a Bot's Primary scope, the chat being opened is the one on
+        // screen from the start, never the tab the scope last showed, which
+        // stays unread (CAN-10248). Nothing moves before the selection
+        // lands, so a selection that doesn't leaves the scope as it was.
+        const endLanding =
+          resolved.entryId === BOT_PRIMARY_SCOPE_ID &&
+          isBotProjectId(activeProjectId)
+            ? beginBotScopeLanding(activeProjectId, chatId)
+            : null;
+        let selected: boolean;
+        try {
+          selected = await get().selectWorkEntry(
+            resolved.entryId,
+            destinationRequestId,
+          );
+          if (selected) useChatStore.getState().switchTab(chatId);
+        } finally {
+          endLanding?.();
+        }
         if (!selected) {
           return false;
         }
-        useChatStore.getState().switchTab(chatId);
         const selectedChat =
           useChatStore.getState().worktreeChats[
             workEntryKey(activeProjectId, resolved.entryId)

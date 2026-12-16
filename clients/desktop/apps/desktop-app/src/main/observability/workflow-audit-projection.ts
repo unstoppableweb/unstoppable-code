@@ -57,6 +57,7 @@ const COPIED_ENTRY_FIELDS = [
   'providerAccountEmail',
   'providerPlanType',
   'autonomous',
+  'turnSource',
   'billingBasis',
   'compactions',
   'interfaceToolCalls',

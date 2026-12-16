@@ -13,6 +13,7 @@
   "references": [
     { "path": "../agent-transcript" },
     { "path": "../core-transport" },
+    { "path": "../mcp-oauth-core" },
     { "path": "../pipeline-interop" },
     { "path": "../protocol" }
   ],

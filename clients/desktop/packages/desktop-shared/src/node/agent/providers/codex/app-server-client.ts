@@ -406,6 +406,8 @@ interface CodexTurnState {
    */
   itemRoutings: Map<string, CodexItemRouting>;
   completedItemIds: Set<string>;
+  /** Text of deferred items already given their row ahead of a steer. */
+  steerPlacedText?: Map<string, string>;
   commandOutputEmissions: Map<
     string,
     {
@@ -433,6 +435,7 @@ type CodexTurnItemBuffer = Pick<
   | 'items'
   | 'itemRoutings'
   | 'completedItemIds'
+  | 'steerPlacedText'
   | 'commandOutputEmissions'
   | 'latestAgentMessage'
   | 'latestPlanText'
@@ -443,6 +446,7 @@ function retainCodexTurnItems(turn: CodexTurnState): CodexTurnItemBuffer {
     items: turn.items,
     itemRoutings: turn.itemRoutings,
     completedItemIds: turn.completedItemIds,
+    ...(turn.steerPlacedText ? { steerPlacedText: turn.steerPlacedText } : {}),
     commandOutputEmissions: turn.commandOutputEmissions,
     latestAgentMessage: turn.latestAgentMessage,
     latestPlanText: turn.latestPlanText,
@@ -2289,6 +2293,12 @@ function emitCodexItemCompleted(
   }
 
   turn.completedItemIds.add(itemId);
+  // Its row already holds this text, placed ahead of a steer; sending it
+  // again would only restamp the row after the steered answer.
+  const placedText = turn.steerPlacedText?.get(itemId);
+  if (placedText !== undefined && placedText === readString(item, 'text')) {
+    return;
+  }
   if (readString(item, 'type') === 'command_execution') {
     markCodexCommandOutputEmitted(
       turn,
@@ -2438,6 +2448,49 @@ function emitPendingDeferredCompletions(
       normalizedItem,
       turn.itemRoutings.get(itemId),
     );
+  });
+}
+
+/**
+ * Gives the text a root turn wrote before a steer its row ahead of the steer
+ * (CAN-10285). Agent text and reasoning are held until their item completes,
+ * and a steer can cut an item off so it only completes with the turn, after
+ * the steered answer. Sending each pending root item as an update places its
+ * row now. A completion with more text replaces that row in place; one with
+ * the same text is not sent again (see emitCodexItemCompleted).
+ */
+function emitPendingDeferredUpdates(
+  emit: ChatEventEmitter,
+  turn: CodexTurnItemBuffer,
+  rootThreadId: string,
+): void {
+  turn.items.forEach((item: Record<string, unknown>, itemId: string): void => {
+    if (!isDeferredChatItem(item) || turn.completedItemIds.has(itemId)) {
+      return;
+    }
+    const routing = turn.itemRoutings.get(itemId);
+    if (routing !== undefined && routing.thread_id !== rootThreadId) {
+      return;
+    }
+    const normalizedItem = normalizedDeferredCompletionItem(item);
+    const text = normalizedItem
+      ? readString(normalizedItem, 'text')
+      : undefined;
+    if (!normalizedItem || text === undefined) {
+      return;
+    }
+    turn.steerPlacedText ??= new Map();
+    if (turn.steerPlacedText.get(itemId) === text) {
+      return;
+    }
+    turn.steerPlacedText.set(itemId, text);
+    void emit({
+      type: 'codex',
+      event: withRouting(
+        { type: 'item.updated', item: normalizedItem },
+        routing,
+      ),
+    });
   });
 }
 
@@ -6978,6 +7031,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     item: Record<string, unknown>,
     threadId: string | undefined,
     turnId: string | undefined,
+    live: boolean,
   ): void {
     const clientId = readString(item, 'clientId');
     const itemId = readString(item, 'id');
@@ -6992,6 +7046,18 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     )
       return;
     attempt.pickedUp = true;
+    // A pickup first seen in turn/completed's items arrives after the whole
+    // turn; its steer row lands at the end, and the buffer may hold text
+    // written after the steer, so nothing is placed ahead of it.
+    if (
+      live &&
+      this.activeTurn &&
+      this.threadId !== undefined &&
+      threadId === this.threadId &&
+      turnId === this.activeTurn.turnId
+    ) {
+      emitPendingDeferredUpdates(this.onEvent, this.activeTurn, this.threadId);
+    }
     if (threadId === this.threadId && turnId === this.activeTurn?.turnId) {
       this.emitTurnLifecycleObservation({
         type: 'input-bound',
@@ -7036,6 +7102,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
           item,
           readString(params, 'threadId'),
           readString(params, 'turnId'),
+          true,
         );
     }
 
@@ -7910,6 +7977,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
         itemValue,
         routing?.thread_id,
         routing?.turn_id,
+        false,
       );
 
       const mappedItem = mapThreadItem(itemValue);

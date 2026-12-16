@@ -134,11 +134,78 @@ export function noteLedgerSyncProhibited(): void {
 }
 
 let enabled = false;
+/**
+ * Bumped when sync turns on or off and when it stops: a facts read that began
+ * before sends nothing, so a late enable or facts never follows a newer
+ * disable or stop to the daemon.
+ */
+let generation = 0;
+/**
+ * The last enable or facts send this generation scheduled. Each send waits for
+ * the one before it to settle, so the daemon gets them in the order main saw
+ * the changes even when a later facts read finishes first. Reset whenever the
+ * generation changes, so a read the old one still waits on holds nothing up.
+ */
+let queued: Promise<void> = Promise.resolve();
+/** Numbers the scheduled sends, in order, across generations. */
+let scheduled = 0;
+type OrderedFacts = { readonly order: number; readonly facts: LedgerSyncFacts };
+/** This generation's newest successful facts read. */
+let newest: OrderedFacts | null = null;
+/** The order of the facts this generation last dispatched. */
+let dispatched = 0;
+/**
+ * Sync turned on and the daemon has not accepted that enable yet: the next
+ * send of this generation goes out as the enable.
+ */
+let enableOwed = false;
 let unsubscribers: Array<() => void> = [];
 
-async function sendFacts(): Promise<void> {
-  if (enabled)
-    await send({ action: 'facts', facts: await readLedgerSyncFacts() });
+/**
+ * Starts the facts read now and takes the next place in this generation's
+ * send order. A send is skipped when a newer one is already scheduled behind
+ * it, so facts a later change made obsolete never reach the daemon first. A
+ * send whose own read failed uses the newest facts read successfully this
+ * generation, if those have not gone out yet. Nothing is sent without facts:
+ * the enable goes out with the first facts this generation dispatches, and
+ * is owed again if the daemon refuses it.
+ */
+function sendInOrder(): void {
+  const started = generation;
+  const order = ++scheduled;
+  const read = readLedgerSyncFacts().then(
+    (facts) => {
+      if (started === generation && (newest?.order ?? 0) < order)
+        newest = { order, facts };
+      return facts;
+    },
+    (): null => null,
+  );
+  const previous = queued;
+  queued = (async (): Promise<void> => {
+    await previous;
+    const facts = await read;
+    if (started !== generation || scheduled > order) return;
+    const latest = facts === null ? newest : { order, facts };
+    if (latest === null || latest.order <= dispatched) return;
+    dispatched = latest.order;
+    const { facts: latestFacts } = latest;
+    const enable = enableOwed;
+    enableOwed = false;
+    const accepted = await controlLedgerSyncOnDaemon(
+      enable
+        ? { action: 'enable', enabled: true, facts: latestFacts }
+        : { action: 'facts', facts: latestFacts },
+    ).then(
+      (): boolean => true,
+      (): boolean => false,
+    );
+    if (enable && !accepted && started === generation) enableOwed = true;
+  })();
+}
+
+function sendFacts(): void {
+  if (enabled) sendInOrder();
 }
 
 /**
@@ -148,21 +215,23 @@ async function sendFacts(): Promise<void> {
 export function setLedgerSyncEnabled(next: boolean): void {
   if (next === enabled) return;
   enabled = next;
+  generation += 1;
+  queued = Promise.resolve();
+  newest = null;
+  dispatched = 0;
+  enableOwed = next;
   if (!next) {
     void send({ action: 'enable', enabled: false });
     return;
   }
+  // The enable takes the first place, ahead of any facts a change sends.
+  sendInOrder();
   if (unsubscribers.length === 0) {
     unsubscribers = [
-      subscribeCanopyCloudAccountChanges((): void => void sendFacts()),
-      getTelemetrySyncService().subscribeSummariesSharing(
-        (): void => void sendFacts(),
-      ),
+      subscribeCanopyCloudAccountChanges(sendFacts),
+      getTelemetrySyncService().subscribeSummariesSharing(sendFacts),
     ];
   }
-  void readLedgerSyncFacts().then((facts) =>
-    send({ action: 'enable', enabled: true, facts }),
-  );
 }
 
 /** Something outside an entry command changed a scope's outbox: sync soon. */
@@ -173,6 +242,11 @@ export function requestLedgerSync(): void {
 /** Stops the daemon's sync before main's Ledger session closes. Never rejects. */
 export async function stopLedgerSync(): Promise<void> {
   enabled = false;
+  generation += 1;
+  queued = Promise.resolve();
+  newest = null;
+  dispatched = 0;
+  enableOwed = false;
   for (const unsubscribe of unsubscribers) unsubscribe();
   unsubscribers = [];
   await send({ action: 'stop' });

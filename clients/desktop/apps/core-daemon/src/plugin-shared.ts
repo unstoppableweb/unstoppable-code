@@ -1,5 +1,6 @@
 import type { RuntimeModule } from '@canopy/core-runtime';
 import { createCoreCatalogPluginSharedModule } from '@canopy/core-runtime/node/catalog/plugin-shared-handlers';
+import { createCoreCatalogSkillSharedModule } from '@canopy/core-runtime/node/catalog/skill-shared-handlers';
 import type {
   DaemonCloudAccountServices,
   DaemonCloudEndpoint,
@@ -21,5 +22,16 @@ export function createDaemonPluginSharedModule(
   return createCoreCatalogPluginSharedModule({
     requests: cloudAccount.requests,
     apiPrefix: `/api/v1/${options.cloud.apiNamespace}`,
+  });
+}
+
+/** CAN-9911 S2: core.catalog.skill.shared.* over the same request port. */
+export function createDaemonSkillSharedModule(
+  cloudAccount: DaemonCloudAccountServices,
+  cloud: DaemonCloudEndpoint,
+): RuntimeModule {
+  return createCoreCatalogSkillSharedModule({
+    requests: cloudAccount.requests,
+    apiPrefix: `/api/v1/${cloud.apiNamespace}`,
   });
 }

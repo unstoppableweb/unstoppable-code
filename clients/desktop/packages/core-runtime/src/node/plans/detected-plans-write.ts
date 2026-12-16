@@ -62,6 +62,14 @@ export interface DetectedPlansWriter {
     patch: DetectedPlanPatch,
     guard?: DetectedPlansSaveGuard,
   ): Promise<DetectedPlanEntry[]>;
+  /**
+   * Removes the file at `path` whole, once it reads and decodes under its
+   * lock; `guard` runs before that read and right before the removal. A file
+   * that can't be read or decoded refuses the clear and stays as it is.
+   * Answers whether there was a file. `path` is one this writer's resolver
+   * names, so the clear shares its lock with the scope's writes.
+   */
+  clear(path: string, guard?: DetectedPlansSaveGuard): Promise<boolean>;
 }
 
 function isErrno(error: unknown): error is NodeJS.ErrnoException {
@@ -127,18 +135,26 @@ export function createDetectedPlansWriter(
     }
   }
 
-  /** A file that can't be read or decoded refuses the write and stays as it is. */
-  async function readForMutation(path: string): Promise<DetectedPlansFile> {
+  /**
+   * The file, or undefined when there is none. A file that can't be read or
+   * decoded refuses the write and stays as it is.
+   */
+  async function readStrict(
+    path: string,
+  ): Promise<DetectedPlansFile | undefined> {
     let raw: Buffer;
     try {
       raw = await readFile(path);
     } catch (error) {
-      if (isErrno(error) && error.code === 'ENOENT')
-        return { version: 1, entries: [] };
+      if (isErrno(error) && error.code === 'ENOENT') return undefined;
       throw error;
     }
     if (!isUtf8(raw)) throw new Error('Invalid UTF-8 detected-plan state');
     return parseDetectedPlansFile(raw.toString('utf8'));
+  }
+
+  async function readForMutation(path: string): Promise<DetectedPlansFile> {
+    return (await readStrict(path)) ?? { version: 1, entries: [] };
   }
 
   async function save(
@@ -219,6 +235,16 @@ export function createDetectedPlansWriter(
         guard?.();
         await save(path, next, guard);
         return next.entries;
+      });
+    },
+
+    async clear(path, guard) {
+      return withLock(path, async () => {
+        guard?.();
+        if ((await readStrict(path)) === undefined) return false;
+        guard?.();
+        await rm(path, { force: true });
+        return true;
       });
     },
   };

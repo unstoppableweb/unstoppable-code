@@ -59,7 +59,7 @@ export interface CodexTurnHarnessOptions {
 }
 
 /** An absolute, real directory path, as gate 4 bound it, or null. */
-async function verifiedCwd(path: string | null): Promise<string | null> {
+export async function verifiedCwd(path: string | null): Promise<string | null> {
   if (!path || !isAbsolute(path)) return null;
   const stat = await lstat(path).catch(() => undefined);
   if (!stat?.isDirectory()) return null;

@@ -199,7 +199,6 @@ import {
   recordUserPipelineOwner,
   setUserPipelinePersonApproval,
   readPipelineLocalMetadata,
-  withCurrentUserPipelineRevision,
 } from './pipeline-local-metadata-store';
 import {
   getUserPipelineOwner,
@@ -4020,7 +4019,7 @@ interface PipelineInstallTransaction {
   check: () => Promise<void>;
   onRollback: (undo: () => Promise<void>) => void;
   onOwnerRollback: (
-    undo: (restoredRevision: number | undefined) => void,
+    undo: (restoredRevision: number | undefined) => Promise<void>,
   ) => void;
 }
 
@@ -4586,42 +4585,36 @@ export async function recordInstalledPipelineOwner(
     source: 'user',
     value: localPipelineId,
   });
+  // An unconfirmed legacy binding must reach the install intent's rollback.
+  if (!created) await getUserPipelineOwner(localPipelineId);
   try {
     if (created)
       recordUserPipelineOwner(localPipelineId, await selectedOwnerContext());
-    else await getUserPipelineOwner(localPipelineId);
     if (revision !== undefined)
-      withCurrentUserPipelineRevision(localPipelineId, revision, () =>
-        setUserPipelinePersonApproval(localPipelineId, null),
-      );
+      await setUserPipelinePersonApproval(localPipelineId, null, revision);
     if (!created && previous.personApprovedDigest) {
       const approval = previous.personApprovedDigest;
-      transaction?.onOwnerRollback((restoredRevision) => {
+      transaction?.onOwnerRollback(async (restoredRevision) => {
         const expectedRevision =
           writtenRevision === undefined ? revision : restoredRevision;
         if (expectedRevision === undefined) return;
-        withCurrentUserPipelineRevision(
-          localPipelineId,
-          expectedRevision,
-          () => {
-            const restored =
-              localPipelineService.getPipeline(localPipelineId).data;
-            const current = readPipelineLocalMetadata({
-              type: 'stored',
-              source: 'user',
-              value: localPipelineId,
-            });
-            if (
-              restored &&
-              current.agentAuthor === undefined &&
-              nativeGrantContentHash(restored.content) === approval.contentHash
-            )
-              setUserPipelinePersonApproval(localPipelineId, {
-                ...approval,
-                revision: expectedRevision,
-              });
-          },
-        );
+        // Read here, then written fenced on that revision (CAN-9910 O3a).
+        const restored = localPipelineService.getPipeline(localPipelineId).data;
+        const current = readPipelineLocalMetadata({
+          type: 'stored',
+          source: 'user',
+          value: localPipelineId,
+        });
+        if (
+          restored &&
+          current.agentAuthor === undefined &&
+          nativeGrantContentHash(restored.content) === approval.contentHash
+        )
+          await setUserPipelinePersonApproval(
+            localPipelineId,
+            { ...approval, revision: expectedRevision },
+            expectedRevision,
+          );
       });
     }
   } catch (error) {
@@ -4655,7 +4648,7 @@ export async function installPublicPackageShare(
       const intent = await beginPipelineInstallIntent('package_share');
       const undos: Array<() => Promise<void>> = [];
       let undoOwner:
-        | ((restoredRevision: number | undefined) => void)
+        | ((restoredRevision: number | undefined) => Promise<void>)
         | undefined;
       const transaction: PipelineInstallTransaction | undefined =
         snapshot === undefined
@@ -4726,7 +4719,7 @@ export async function installPublicPackageShare(
           await intent.rollBack((revision) => {
             restoredRevision = revision;
           });
-          undoOwner?.(restoredRevision);
+          await undoOwner?.(restoredRevision);
           // A retained definition may keep its package record. Check leases
           // and records only after the journal has settled the definition.
           for (const undo of undos.reverse()) {

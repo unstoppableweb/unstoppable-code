@@ -66,9 +66,14 @@ const ADMIN_PREFIXES: readonly string[] = [
   // A code project's sidebar group writes go to the daemon from Electron main
   // only, after its own window and pairing checks (CAN-9912 B-1).
   'core.sidebar.group.',
+  // Bot decision Overrides: main's IPC only, after its Bot modes check.
+  'core.chat.botDecision.',
   // The organization project catalog acts under the daemon's Cloud account
   // and serves Electron main's catalog client only (CAN-9912 L6 A1).
   'core.orgProject.',
+  // The landing's share read acts under the daemon's Cloud account and serves
+  // only main's deep-link:resolve-share handler (CAN-9913 L7).
+  'core.share.',
 ];
 
 export function isAdminMethod(method: string): boolean {

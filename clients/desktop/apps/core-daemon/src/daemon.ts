@@ -16,7 +16,9 @@ import {
 } from '@canopy/core-platform/windows-confined-fs';
 import {
   createLegacyPatGenerationReader,
-  createIntegrationCredentialModule,
+  createIntegrationCredentialFamiliesModule,
+  createVaultExecutionReadModule,
+  GITHUB_PAT_FAMILY_ROW,
 } from '@canopy/core-runtime/node/vault';
 import {
   acquireW5RootPresence,
@@ -232,9 +234,12 @@ import {
   W5_HOSTED_TYPE_CONVERT_OPERATIONS,
 } from '@canopy/core-runtime/node/w5/workspace-metadata/type-convert-module';
 import { daemonTypeConversion } from './type-convert-host';
+import { createWorkspaceLifecycleSerializer } from '@canopy/core-runtime/node/w5/workspace-lifecycle-serializer';
 import {
   createW5HostedPluginsUpdate,
   createW5HostedWorktreeSettingsModule,
+  type W5RetentionLifecycle,
+  W5_RETENTION_SPLIT_LOCKED_MESSAGE,
   DAEMON_COWORK_SETTINGS_CALLER_GRANTS,
   DAEMON_RETENTION_CALLER_GRANTS,
   DAEMON_SIDEBAR_GROUP_CALLER_GRANTS,
@@ -257,6 +262,9 @@ import {
   CORE_CATALOG_PLUGIN_READ_STREAM_DEFINITIONS,
   CATALOG_GRANTS,
   CORE_CATALOG_PLUGIN_SHARED_OPERATIONS,
+  CORE_CATALOG_SKILL_SHARED_OPERATIONS,
+  CORE_CATALOG_SKILL_SHARED_READ_GRANT,
+  CORE_CATALOG_SKILL_SHARED_WRITE_GRANT,
   CORE_PIPELINE_SHARED_OPERATIONS,
   CORE_PIPELINE_SHARED_READ_GRANT,
   CORE_PIPELINE_SHARED_WRITE_GRANT,
@@ -264,12 +272,14 @@ import {
   CORE_AUTOMATION_SHARED_WRITE_GRANT,
   CORE_CATALOG_PLUGIN_SHARED_READ_GRANT,
   CORE_ORG_PROJECT_CATALOG_GRANTS,
+  CORE_SHARE_GRANTS,
   CORE_CATALOG_PLUGIN_SHARED_WRITE_GRANT,
   CORE_CATALOG_MCP_HARNESS_INSTALL_OPERATIONS,
   CORE_CATALOG_INVOCABLE_INVENTORY_GRANT,
   CORE_CATALOG_INVOCABLE_INVENTORY_OPERATIONS,
   CORE_CATALOG_PLUGIN_WRITE_OPERATIONS,
   MCP_HARNESS_INSTALL_GRANT,
+  MCP_REMOVAL_GRANT,
   CORE_OLLAMA_GRANT,
   CORE_CURSOR_CONNECTION_GRANT,
   CORE_OLLAMA_OPERATIONS,
@@ -302,6 +312,7 @@ import {
   CORE_MANAGED_DELEGATION_READ_STREAM_DEFINITIONS,
   CORE_MUTATION_FENCE_INSTRUCTION_DEFINITIONS,
   CORE_PULL_REQUEST_GRANTS,
+  CORE_INTEGRATION_GITHUB_REPOSITORIES_GRANT,
   CORE_SEARCH_GRANTS,
   CORE_TRANSPORT_QUERY_DEFINITIONS,
   CORE_WORKSPACE_METADATA_GRANTS,
@@ -329,6 +340,7 @@ import {
   createMutationFenceRegistry,
   daemonWorktreeRootLookup,
 } from './mutation-fence';
+import * as destructiveJournal from './w5-destructive-journal-host';
 import {
   createGitRepositoryChain,
   createRecordedDefaultBranchEffect,
@@ -522,6 +534,7 @@ import {
   CORE_HOOK_RUN_CALLER_GRANTS,
   CORE_HOOK_RUN_OPERATIONS,
 } from '@canopy/core-runtime/node/initiated-work/daemon-hook-runs';
+import type { DaemonHookHostActions } from '@canopy/core-runtime/node/initiated-work/daemon-hook-queue';
 import {
   CORE_HOOK_QUEUE_GRANTS,
   CORE_HOOK_QUEUE_OPERATIONS,
@@ -558,9 +571,13 @@ import {
 } from './delegation-control';
 import { createDaemonPipelineSharedModule } from './pipeline-shared';
 import { createDaemonAutomationSharedModule } from './automation-shared';
-import { createDaemonPluginSharedModule } from './plugin-shared';
+import {
+  createDaemonPluginSharedModule,
+  createDaemonSkillSharedModule,
+} from './plugin-shared';
 import { createDaemonCatalogPluginPublish } from './catalog-plugin-publish';
 import { createDaemonOrgProjectCatalogModule } from './org-project-catalog';
+import { createDaemonShareModule } from './share-resolve';
 import { createDaemonExternalProviderPresenceModule } from './external-provider-presence';
 import { createDaemonCoworkFolderCheckModule } from './cowork-folder-check';
 import { createW5DaemonMetadataBinding } from '@canopy/core-runtime/node/w5/workspace-metadata/daemon-binding';
@@ -604,6 +621,7 @@ import { createDaemonCatalogCollectionEntries } from './catalog-collection-entri
 import { createDaemonCatalogSourceWrites } from './catalog-source-writes';
 import { createDaemonSourceRepositoryStar } from './integration-source-repository';
 import { createDaemonGitHubCliLeases } from './github-cli-credential';
+import { createDaemonGitHubRepositoriesModule } from './integration-github-repositories';
 import type { SourceRepositoryStarHost } from '@canopy/core-runtime/node/github';
 import {
   createCoreProviderAuthModule,
@@ -659,7 +677,7 @@ import {
 import { CORE_FEATURE_FLAG_DAEMON_OPERATIONS } from '@canopy/protocol/canopy-core';
 import {
   createDaemonMcpServerRepository,
-  createDaemonMcpServersModule,
+  createDaemonMcpServers,
   DAEMON_MCP_SERVER_OPERATIONS,
   DAEMON_MCP_SERVER_WRITE_CALLER_GRANTS,
   readDaemonMcpServerForCopy,
@@ -710,6 +728,10 @@ import {
   createDaemonPluginWritesModule,
 } from './plugin-writes';
 import type { CoreCatalogPluginWriteHandlerOptions } from '@canopy/core-runtime/node/catalog/plugin-write-handlers';
+import {
+  readMcpRemovalPreferencesAuthority,
+  type DaemonMcpRemovalPreferences,
+} from '@canopy/core-runtime/node/catalog/mcp-removal-core';
 import { MarketplaceProgressHub } from '@canopy/core-runtime/node/catalog/marketplace-progress';
 import type { CoreCatalogPluginWriteHost } from '@canopy/core-runtime/node/catalog/plugin-write-host';
 import { createDaemonTerminalModule } from './terminals';
@@ -772,6 +794,7 @@ import {
   type DaemonPreferenceLog,
   type DaemonPreferencePeer,
 } from './preferences';
+import type { PreferencesData } from '@canopy/protocol/preferences';
 import {
   createDaemonConfigUpdateModule,
   DAEMON_CONFIG_UPDATE_CALLER_GRANTS,
@@ -889,6 +912,13 @@ const CORE_PLAN_TRACKED_WRITE_OPERATIONS: readonly string[] = [
   'core.plan.record.write',
 ];
 
+/** The detected-plans file's writes, all the daemon's (CAN-9910, CAN-4494). */
+const CORE_PLAN_DETECTED_WRITE_OPERATIONS: readonly string[] = [
+  'core.plan.detected.scan',
+  'core.plan.detected.update',
+  'core.plan.detected.clear',
+];
+
 const HEALTH = 'core.runtime.health.get';
 // CAN-10106: migrated desktop features hold separate leases alongside
 // renderer, CLI and owner clients. Bound the control endpoint independently
@@ -908,6 +938,10 @@ const REPOSITORY_PROBE_TIMEOUT_MS = 30_000;
 const MEMORY_DESKTOP_PEER_WRITE_GRANTS: Readonly<
   CanopyCallerDescriptor['grants']
 > = [...CORE_MEMORY_SNAPSHOT_RESTORE_CALLER_GRANTS, MEMORY_SYNC_GRANT];
+// Widened for the same reason (CAN-9912 L6).
+const GITHUB_REPOSITORIES_PEER_GRANTS: Readonly<
+  CanopyCallerDescriptor['grants']
+> = [CORE_INTEGRATION_GITHUB_REPOSITORIES_GRANT];
 
 /**
  * Every authenticated peer proved the owner-only token, so it is the same OS
@@ -1046,6 +1080,12 @@ export function connectionCaller(
     readonly read: Readonly<CanopyCallerDescriptor['grants']>;
     readonly desktop: Readonly<CanopyCallerDescriptor['grants']>;
   } = { read: [], desktop: [] },
+  /**
+   * CAN-10238 CF-0r: `core.vault.executionRead`, the q-10 (a) execution
+   * read, for the launching desktop's proven peer only. No composition passes
+   * it yet: the operations are inert until a family's custody switch.
+   */
+  executionReadGrants: Readonly<CanopyCallerDescriptor['grants']> = [],
 ): CanopyCallerDescriptor {
   return {
     principalId: CANOPY_DAEMON_LEASED_PRINCIPAL_ID,
@@ -1171,6 +1211,10 @@ export function connectionCaller(
             CORE_PULL_REQUEST_GRANTS.write,
           ]
         : []),
+      // CAN-9912 L6: the GitHub repository listing, read with the stored PAT
+      // or the `gh` sign-in, only for the launching desktop's proven peer,
+      // as the pull request reads' `gh` fallback is.
+      ...(peer && window === null ? GITHUB_REPOSITORIES_PEER_GRANTS : []),
       ...terminalGrants,
       ...codeGraphGrants,
       ...scriptGrants,
@@ -1229,6 +1273,14 @@ export function connectionCaller(
       ...(peer && window === null ? annotationWriteGrants : []),
       // The plugin cache's source list, read without a reader lease (CAN-9057).
       CATALOG_GRANTS.read,
+      // CAN-10223: forced MCP removal and its confirm step, for every caller
+      // that may read removal state: no per-client gate (Mike, q-9 option
+      // b). A non-desktop caller's force leaves the MCP OAuth tokens
+      // Electron main holds until CAN-10239 moves them here. A ticketed
+      // window still never negotiates either: window admission keeps only
+      // its terminal and lease grants and operations, as for every catalog
+      // operation.
+      MCP_REMOVAL_GRANT,
       // CAN-3166 S11a: MCP server config writes and health/connection probes,
       // granted only to the launching desktop's proven peer, never windows.
       ...(peer && window === null ? DAEMON_MCP_SERVER_WRITE_CALLER_GRANTS : []),
@@ -1282,6 +1334,10 @@ export function connectionCaller(
       // peer (Electron main mirrors it). Windows keep their own allowlist.
       ...featureFlagGrants.read,
       ...(peer && window === null ? featureFlagGrants.desktop : []),
+      // CAN-10238 CF-0r: the execution read returns material, so only the
+      // launching desktop's proven peer may ever hold it; windows, the CLI,
+      // the bridge, Portal and ordinary peers never do.
+      ...(peer && window === null ? executionReadGrants : []),
       // CAN-9911 T02: the local Collection store, only for the launching
       // desktop's proven peer, which keeps every authorization decision and
       // routes it; windows, the CLI, the bridge and other peers never get it.
@@ -1714,6 +1770,8 @@ function ownerConnectionCaller(
       'core.client.manage',
       // CAN-4730 E2-G: only the proven owner publishes its split-lock fences.
       MUTATION_FENCE_GRANTS.publish,
+      // CAN-9912 D3-3a: only the proven owner writes the destructive journal.
+      destructiveJournal.W5_DESTRUCTIVE_JOURNAL_GRANTS.write,
       // CAN-9912: only the proven owner pins a repository shadow for a build.
       REPO_SHADOW_PIN_GRANTS.pin,
       // CAN-9909: only the proven owner settles managed delegation host requests.
@@ -1782,6 +1840,8 @@ export const DAEMON_PEER_WORKTREE_WRITE_OPERATIONS: readonly string[] = [
   ...W5_HOSTED_WORKTREE_SETTINGS_OPERATIONS,
   ...W5_HOSTED_BRANCH_RENAME_OPERATIONS,
   ...DAEMON_WORKTREE_SETUP_OPERATIONS,
+  // CAN-9912 D3-3a: owner only, under its own grant core.worktree.write lacks.
+  ...destructiveJournal.W5_DESTRUCTIVE_JOURNAL_OPERATIONS,
 ];
 const DAEMON_HOOK_PAUSE_CALLER_GRANTS: Readonly<
   CanopyCallerDescriptor['grants']
@@ -1960,6 +2020,8 @@ function daemonW5Modules(
   nativePath?: string,
   /** The product name drift issue messages use (CAN-9910). */
   productName = '',
+  /** The workspace lifecycle serializer retention holds (CAN-9912 L6 D3-0). */
+  lifecycle?: W5RetentionLifecycle,
 ): RuntimeModule[] {
   const { events } = w5;
   return [
@@ -2044,6 +2106,7 @@ function daemonW5Modules(
             getReceiptStore: w5.getReceiptStore,
             pathFlavor: os === 'win32' ? 'win32' : 'posix',
             guard,
+            ...(lifecycle && { lifecycle }),
           }),
           ...(workspaceReads
             ? [
@@ -2221,6 +2284,8 @@ export interface StartCanopyDaemonOptions extends CanopyDaemonArguments {
     readonly ownership: readonly StorageOwnershipRow[];
     readonly sources: DaemonPipelineDefinitionHostOptions['sources'];
     readonly writeReplays?: DaemonPipelineDefinitionHostOptions['writeReplays'];
+    readonly localMetadata?: DaemonPipelineDefinitionHostOptions['localMetadata'];
+    readonly localMetadataCodec?: DaemonPipelineDefinitionHostOptions['localMetadataCodec'];
   };
   /**
    * Trusted test composition only (CAN-6995): ownership rows that replace the
@@ -2968,6 +3033,20 @@ async function startOwnedDaemon(
         ),
     });
     const mutationFenceModule = createMutationFenceModule(mutationFence);
+    const destructiveJournalModule =
+      destructiveJournal.createDaemonDestructiveJournalModule({
+        dataRoot: canonicalDataRoot,
+      });
+    // CAN-9912 L6 D3-0 (Ruling 9792): one lifecycle turn per workspace,
+    // composed once. Retention takes it, and is refused while the owner's
+    // published split lock holds a worktree of the workspace.
+    const retentionLifecycle: W5RetentionLifecycle = {
+      serializer: createWorkspaceLifecycleSerializer(),
+      retentionBusy: (workspaceId) =>
+        mutationFence.workspaceHeld(workspaceId, 'splitLock')
+          ? W5_RETENTION_SPLIT_LOCKED_MESSAGE
+          : undefined,
+    };
     const folderCommitAddonPath =
       options.ownedChildAddon ?? daemonFolderCommitAddon(os);
     let panelLayoutConfinedWrite: ConfinedAtomicWrite | undefined;
@@ -3095,7 +3174,7 @@ async function startOwnedDaemon(
       identity: credentialIdentity,
       repository: () => ownedVault.repository(),
       probeKeyIfDue: () => ownedVault.probeKeyIfDue(),
-      writer: () => ownedVault.writer('github-pat'),
+      writer: () => ownedVault.writer(GITHUB_PAT_FAMILY_ROW.family),
       fences: createGitHubCredentialFenceStore({
         secureDataRoot: options.secureDataRoot,
         secureFiles: platform.secureFiles,
@@ -3131,11 +3210,21 @@ async function startOwnedDaemon(
       cloudAccountModule = composed.module;
     }
     const vaultModule = createVaultModule(vault);
-    const credentialsModule = createIntegrationCredentialModule({
-      authority: githubCredentialEpoch.authority,
+    // CAN-10238: one entry per served `credential.set` family. Only the PAT
+    // row is active; another family joins with its row, legacy paths and
+    // fence storage (q-15 decides where that lives), never bespoke code.
+    const credentialsModule = createIntegrationCredentialFamiliesModule({
       identity: credentialIdentity,
-      legacyGeneration,
+      families: [
+        {
+          row: GITHUB_PAT_FAMILY_ROW,
+          authority: githubCredentialEpoch.authority,
+          legacyGeneration,
+        },
+      ],
     });
+    // CAN-10238 CF-0r: inert; every call is refused (no grant, no owned row).
+    const executionSecretsModule = createVaultExecutionReadModule();
     const hostCaller: CanopyCallerDescriptor = {
       principalId: 'core',
       clientInstanceId: 'daemon-host',
@@ -3263,6 +3352,10 @@ async function startOwnedDaemon(
     // CAN-4109: pull request get, list and mergeQueue.get.
     let pullRequestReads:
       | ReturnType<typeof createDaemonPullRequestReads>
+      | undefined;
+    // CAN-9912 L6: core.integration.github.repositories.read, peer only.
+    let githubRepositories:
+      | ReturnType<typeof createDaemonGitHubRepositoriesModule>
       | undefined;
     // CAN-9911 BF1 (#13636 residual 5): the provider launcher stops with us.
     let stopMarketplaceLauncher: (() => Promise<void>) | undefined;
@@ -3432,24 +3525,20 @@ async function startOwnedDaemon(
     const catalogSourceList = createDaemonCatalogSourceList({
       dataRoot: canonicalDataRoot,
     });
-    // CAN-4483: the skill list, read-only, for the launching desktop's peer,
-    // over the bundled skills staged beside the daemon.
-    const skillCatalogList = createDaemonSkillCatalogList({
-      dataRoot: canonicalDataRoot,
-      ...(options.bundledSkillsDir !== undefined && {
-        bundledSkillsDir: options.bundledSkillsDir,
-      }),
-    });
     // CAN-3166 S11a: local MCP server registry + health/test/tools/detected.
-    const mcpServerRepository =
-      createDaemonMcpServerRepository(canonicalDataRoot);
-    const mcpServers = createDaemonMcpServersModule({
+    // CAN-10223: its locked repository also serves forced removal.
+    const mcpServerRepository = createDaemonMcpServerRepository(
+      canonicalDataRoot,
+      { secureFiles: platform.secureFiles },
+    );
+    const mcpServerStore = createDaemonMcpServers({
       dataRoot: canonicalDataRoot,
       repository: mcpServerRepository,
       ...(cloudAccount
         ? { findAccountConnection: cloudAccount.mcpConnections.find }
         : {}),
     });
+    const mcpServers = mcpServerStore.module;
     // CAN-9909: managed delegation control & proven-owner reverse host-request channel.
     const delegationControl = createDaemonDelegationControlModules({
       dataRoot: canonicalDataRoot,
@@ -3477,6 +3566,14 @@ async function startOwnedDaemon(
         ? createDaemonPluginSharedModule(cloudAccount, {
             cloud: options.cloudAccount.cloud,
           })
+        : undefined;
+    // CAN-9911 S2: shared-skill reads and public links, same request port.
+    const skillShared =
+      cloudAccount && options.cloudAccount?.cloud
+        ? createDaemonSkillSharedModule(
+            cloudAccount,
+            options.cloudAccount.cloud,
+          )
         : undefined;
     // CAN-3166 S8: plugin and marketplace reads and operation-progress stream.
     const pluginReads = createDaemonPluginReads({
@@ -3544,6 +3641,22 @@ async function startOwnedDaemon(
         );
       },
     });
+    // CAN-4483: the skill list, read-only, for the launching desktop's peer,
+    // over the bundled skills staged beside the daemon. Built after the MCP
+    // server store and the invocable inventory it reads for dependency
+    // readiness (CAN-9911), so both exist when it is composed.
+    const skillCatalogList = createDaemonSkillCatalogList({
+      dataRoot: canonicalDataRoot,
+      ...(options.bundledSkillsDir !== undefined && {
+        bundledSkillsDir: options.bundledSkillsDir,
+      }),
+      // CAN-9911: the public publisher catalog and dependency readiness.
+      cloud: options.cloudAccount?.cloud ?? null,
+      readiness: {
+        mcpRepository: mcpServerRepository,
+        inventory: invocableInventory.module,
+      },
+    });
     // CAN-9909 A3: the one writer of the native provider auth state; G0-1's
     // turn-start credential fact reads the same machine.
     const providerAuthState = createProviderAuthStateMachine({
@@ -3604,6 +3717,24 @@ async function startOwnedDaemon(
     const catalogMcpCurated = createDaemonCatalogMcpCurated({
       dataRoot: canonicalDataRoot,
       secureFiles: platform.secureFiles,
+      // CAN-10223: one locked repository for removal and server writes; the
+      // preference document is composed later, so it is read per call.
+      mcpServerRepository: mcpServerStore.repository,
+      removalPreferences: (): DaemonMcpRemovalPreferences | undefined => {
+        const document = preferenceDocument;
+        if (!document) return undefined;
+        return {
+          // With its authority: a fallback can't decide a pending uninstall.
+          read: (): ReturnType<DaemonMcpRemovalPreferences['read']> =>
+            readMcpRemovalPreferencesAuthority(document),
+          update: (updater): Promise<unknown> =>
+            document.hostStore.update(updater),
+          // A force is a client's request: held during startup like client
+          // saves, as the Cursor and OpenCode writers ask.
+          admitWrite: (): void => document.writes.admit('client'),
+        };
+      },
+      onMcpServerCustody: mcpServerStore.clearHealthForServer,
       cloud: options.cloudAccount?.cloud ?? null,
       buildVersion: options.buildVersion,
       // CAN-6997: a Cloud 401 on the daemon's credential evicts it.
@@ -3791,6 +3922,16 @@ async function startOwnedDaemon(
             os: platform.os,
           })
         : undefined;
+    // CAN-9913 L7: the deep-link landing's share read, with active custody.
+    const share =
+      cloudAccount && options.cloudAccount?.cloud
+        ? createDaemonShareModule({
+            cloudAccount,
+            cloud: options.cloudAccount.cloud,
+            workspaceContext,
+            dataRoot: canonicalDataRoot,
+          })
+        : undefined;
     // CAN-5086: the bundled composition's workflows; split serves none yet.
     let pipelines: RuntimeModule | undefined;
     const pipelineObligations: {
@@ -3803,6 +3944,8 @@ async function startOwnedDaemon(
     let operationService: OperationServicePort | undefined;
     // CAN-9909 H2 A: the hook queue over the concrete ledger service.
     let hookQueue: RuntimeModule | undefined;
+    // CAN-9913 H1: hook runs ask the queue's owner to launch chats/workflows.
+    let hookHostActions: DaemonHookHostActions | undefined;
     // CAN-5092 S1b: only where the trusted seam makes the daemon the writer.
     let pipelineDefinitions: RuntimeModule | undefined;
     // CAN-8106: only where the rows make the daemon the preferences writer.
@@ -3941,7 +4084,9 @@ async function startOwnedDaemon(
         worker: route,
         vault: vaultModule,
         credentials: credentialsModule,
+        executionSecrets: executionSecretsModule,
         mutationFence: mutationFenceModule,
+        destructiveJournal: destructiveJournalModule,
         windowAdmission: windowAdmission.module,
         instructionGuard,
         streamGuard: windowAdmission.streamGuard,
@@ -4106,7 +4251,9 @@ async function startOwnedDaemon(
         skillCatalogList,
         mcpServers,
         ...(pluginShared && { pluginShared }),
+        ...(skillShared && { skillShared }),
         ...(orgProjectCatalog && { orgProjectCatalog }),
+        ...(share && { share }),
         ...(pipelineShared && { pipelineShared }),
         ...(automationShared && { automationShared }),
         pluginReads,
@@ -4386,10 +4533,11 @@ async function startOwnedDaemon(
           },
         });
         operationService = service;
-        hookQueue = createDaemonHookQueueModule({
-          canonicalDataRoot,
-          operations: service,
-        });
+        ({ module: hookQueue, hostActions: hookHostActions } =
+          createDaemonHookQueueModule({
+            canonicalDataRoot,
+            operations: service,
+          }));
         operations = createCoreOperationModule(service, {
           health: failures.health,
         });
@@ -4492,6 +4640,32 @@ async function startOwnedDaemon(
           );
         },
       });
+      // CAN-9912 L6 (Ruling 13:12): the repository listing, with the app's
+      // credential order: the stored PAT, else the `gh` sign-in's token.
+      githubRepositories = createDaemonGitHubRepositoriesModule({
+        pat: githubCredentials,
+        legacyGeneration: () => legacyGeneration(credentialIdentity),
+        environment: options.environment,
+        signal: ownedVault.signal,
+        log: (message) => {
+          process.stderr.write(
+            `${JSON.stringify({ level: 'info', message })}\n`,
+          );
+        },
+      });
+      if (options.heapGuard) {
+        const repositories = githubRepositories;
+        const unregisterRepositories = options.heapGuard.registerShedHook({
+          id: 'daemon:github-repository-listing',
+          priority: 'low',
+          order: 10,
+          shed(): void {
+            repositories.clearCaches();
+          },
+        });
+        undo.push(() => Promise.resolve(unregisterRepositories()));
+        unregisterHeapHooks.push(unregisterRepositories);
+      }
       if (options.heapGuard) {
         const prReads = pullRequestReads;
         const unregisterPrCache = options.heapGuard.registerShedHook({
@@ -4552,6 +4726,7 @@ async function startOwnedDaemon(
           dataRoot: canonicalDataRoot,
           repoRoot: gitReferenceRepoRoot(inputs.git, GIT_PROBE_TIMEOUT_MS),
           installLocalCopy: installWorkspaceClaudeMd,
+          platform: os,
         }),
       );
       // CAN-9076: the hook source read, layered as Electron main layers it.
@@ -4593,6 +4768,7 @@ async function startOwnedDaemon(
         ...(options.hookEnvPrefixes
           ? { envPrefixes: options.hookEnvPrefixes }
           : {}),
+        ...(hookHostActions && { hostActions: hookHostActions }),
       });
       if (options.pipelines) {
         const processes = executionServices();
@@ -4691,6 +4867,13 @@ async function startOwnedDaemon(
                 }),
                 ...daemonChatTurnParking(ownership),
                 handoff: chatTurns.handoff({ getRepository, ownership }),
+                // CAN-9199 L2-1': an accepted run's Stop reaches its provider.
+                providerStop: {
+                  held: (turnRunId): boolean => chatTurns.holdsRun(turnRunId),
+                  revoke: (turnRunId): void => {
+                    chatTurns.stopRun(turnRunId);
+                  },
+                },
                 endTurn: createDaemonChatTurnEnd(),
               }),
             liveShareQuotes,
@@ -4739,6 +4922,10 @@ async function startOwnedDaemon(
       if (agentHostSelection && options.agentWorker) {
         agentSessionEvents = new AgentSessionEventHub();
         const processes = executionServices();
+        // Windows runs no Claude turn here until its owned-tree adapter
+        // lands (G0-3b-2b): the hosted gate refuses before any host starts.
+        const claudeTools =
+          platform.os === 'win32' ? undefined : canopyToolServer;
         const worker = createDaemonAgentWorker({
           sessionEvents: agentSessionEvents,
           os: platform.os,
@@ -4749,6 +4936,23 @@ async function startOwnedDaemon(
             cwd: canonicalDataRoot,
             // CAN-9909 G0-3a: Codex turns re-bind the launch's worker root.
             resolveCwd: daemonChatTurnCwd(daemonChatFileRoots(resolveScope)),
+            // CAN-9909 G0-3b-2: Claude turns get only toolless routes.
+            ...(claudeTools && {
+              claude: {
+                routes: claudeTools.toolless,
+                toolsNamespace:
+                  options.toolsNamespace ?? options.brandId.replace(/-/g, '_'),
+                // Fail closed: an unreadable document fails the turn.
+                readPreferences: (): Promise<PreferencesData> | undefined =>
+                  preferenceDocument
+                    ?.readTyped()
+                    .then(({ preferences, authority }) => {
+                      if (authority === 'unreadable')
+                        throw new Error('The preferences are unreadable.');
+                      return preferences;
+                    }),
+              },
+            }),
             ...(options.agentWorker.shell && {
               shell: options.agentWorker.shell,
             }),
@@ -4769,6 +4973,8 @@ async function startOwnedDaemon(
             providerAuth: () => providerAuthState.snapshot(),
             nativeModel: isNativeClaudeModel,
           }),
+          // CAN-9909 G0-3b-2: the host composes the Claude turn harness.
+          ...(claudeTools && { claudeHarness: true }),
           ...(options.agentWorker.idleTimeoutMs !== undefined && {
             idleTimeoutMs: options.agentWorker.idleTimeoutMs,
           }),
@@ -5048,7 +5254,9 @@ async function startOwnedDaemon(
         catalogCache,
         vault: vaultModule,
         credentials: credentialsModule,
+        executionSecrets: executionSecretsModule,
         mutationFence: mutationFenceModule,
+        destructiveJournal: destructiveJournalModule,
         windowAdmission: windowAdmission.module,
         instructionGuard,
         streamGuard: windowAdmission.streamGuard,
@@ -5109,6 +5317,7 @@ async function startOwnedDaemon(
                 daemonBranchRenameGit,
                 nativePath,
                 bundledBotsBrand.displayName,
+                retentionLifecycle,
               ),
               chatHostSelected,
             ),
@@ -5125,6 +5334,9 @@ async function startOwnedDaemon(
         ...(hookRuns && { hookRuns }),
         ...(scriptDefinitions && { scriptDefinitions }),
         ...(pullRequestReads && { pullRequestReads: pullRequestReads.module }),
+        ...(githubRepositories && {
+          githubRepositories: githubRepositories.module,
+        }),
         ...(workspaceInstructions && { workspaceInstructions }),
         ...(workspaceRepoRules && { workspaceRepoRules }),
         ...(externalProviderPresence && { externalProviderPresence }),
@@ -5141,7 +5353,9 @@ async function startOwnedDaemon(
         skillCatalogList,
         mcpServers,
         ...(pluginShared && { pluginShared }),
+        ...(skillShared && { skillShared }),
         ...(orgProjectCatalog && { orgProjectCatalog }),
+        ...(share && { share }),
         ...(pipelineShared && { pipelineShared }),
         ...(automationShared && { automationShared }),
         pluginReads,
@@ -5290,6 +5504,9 @@ async function startOwnedDaemon(
             cleaned: cleanedWorktreeData,
           }),
           rename: createDaemonDetectedPlansRename(),
+          // CAN-4494: a deleted worktree's file, only under its data hold.
+          assertDataCleanupHeld: (key) =>
+            mutationFence.assertHeld(key, 'dataCleanup'),
         }),
         // CAN-9910: and the tracked-plans file's, under the same fence.
         planReads: createCorePlanReadModule({
@@ -5838,12 +6055,19 @@ async function startOwnedDaemon(
                   CORE_CATALOG_PLUGIN_SHARED_WRITE_GRANT.write,
                 ]
               : []),
+            ...(skillShared
+              ? [
+                  CORE_CATALOG_SKILL_SHARED_READ_GRANT,
+                  CORE_CATALOG_SKILL_SHARED_WRITE_GRANT,
+                ]
+              : []),
             ...(orgProjectCatalog
               ? [
                   CORE_ORG_PROJECT_CATALOG_GRANTS.read,
                   CORE_ORG_PROJECT_CATALOG_GRANTS.write,
                 ]
               : []),
+            ...(share ? [CORE_SHARE_GRANTS.read] : []),
             ...(pipelineShared
               ? [
                   CORE_PIPELINE_SHARED_READ_GRANT.read,
@@ -5948,6 +6172,9 @@ async function startOwnedDaemon(
           ({ plane, name }) =>
             plane === 'worker' ||
             name === 'core.worktree.residue.get' ||
+            destructiveJournal.W5_DESTRUCTIVE_JOURNAL_OPERATIONS.includes(
+              name,
+            ) ||
             name.startsWith('core.repoShadow.') ||
             name === 'core.workspace.instructions.get' ||
             name.startsWith('core.workspace.repoRules.') ||
@@ -5987,6 +6214,8 @@ async function startOwnedDaemon(
             name === 'core.catalog.skill.files.list' ||
             name === 'core.catalog.skill.file.read' ||
             name === 'core.catalog.skill.discover' ||
+            name === 'core.catalog.skill.publisher.list' ||
+            name === 'core.catalog.skill.dependencyReadiness.get' ||
             DAEMON_MCP_SERVER_OPERATIONS.includes(name) ||
             Object.prototype.hasOwnProperty.call(
               CORE_CATALOG_PLUGIN_READ_QUERY_DEFINITIONS,
@@ -6037,12 +6266,12 @@ async function startOwnedDaemon(
             CORE_PULL_REQUEST_WATCH_LEDGER_OPERATIONS.includes(name) ||
             CORE_CATALOG_PLUGIN_WRITE_OPERATIONS.some((op) => op === name) ||
             CORE_CATALOG_PLUGIN_SHARED_OPERATIONS.some((op) => op === name) ||
+            CORE_CATALOG_SKILL_SHARED_OPERATIONS.includes(name) ||
             CORE_PIPELINE_SHARED_OPERATIONS.some((op) => op === name) ||
             // CAN-9912 L6 A1: the org project catalog acts under the cloud credential.
             name.startsWith('core.orgProject.catalog.') ||
             name === 'core.plan.detected.list' ||
-            name === 'core.plan.detected.scan' ||
-            name === 'core.plan.detected.update' ||
+            CORE_PLAN_DETECTED_WRITE_OPERATIONS.includes(name) ||
             name === 'core.plan.list' ||
             name === 'core.plan.get' ||
             CORE_PLAN_TRACKED_WRITE_OPERATIONS.includes(name) ||
@@ -6170,8 +6399,7 @@ async function startOwnedDaemon(
             CORE_APPROVAL_RULES_MUTATION_OPERATIONS.includes(name) ||
             // CAN-9910: a detected-plan write fenced after dispatch may have
             // committed; its same-key retry replays the daemon's outcome.
-            name === 'core.plan.detected.scan' ||
-            name === 'core.plan.detected.update' ||
+            CORE_PLAN_DETECTED_WRITE_OPERATIONS.includes(name) ||
             // CAN-9910: so may a tracked-plans write; the daemon keys them too.
             CORE_PLAN_TRACKED_WRITE_OPERATIONS.includes(name) ||
             // CAN-9910 M1a: lease-fence retry hint only; no concurrent dedup
@@ -6249,6 +6477,7 @@ async function startOwnedDaemon(
       await helperHost?.close();
       for (const unregister of unregisterHeapHooks) unregister();
       pullRequestReads?.shutdown();
+      githubRepositories?.shutdown();
       await stopMarketplaceLauncher?.().catch(() => undefined);
       await controlPlane.close();
       // Phase 7 stopped W5; until its worker exits the endpoint stays.

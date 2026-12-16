@@ -136,7 +136,6 @@ import {
   getWorkspaceChatTabsFilePath,
   getWorkspaceConfigPath,
   getWorkspaceIndexFilePath,
-  getW5DestructiveLifecycleDir,
   getAgentObservabilityAuditDayFilePath,
   getWorktreeDataDir,
   getWorktreeDir,
@@ -145,7 +144,6 @@ import {
 } from '../paths';
 import { writeChatTabsSnapshotForTests } from '../chat-tabs';
 import { closeChatSearchService } from '../../chat-search/service';
-import * as atomicFile from '@canopy/execution-engine/node/lib/atomic-file';
 import { readWorkspaceDestructiveRecoveries } from '../w5-destructive-recovery';
 import { recordWorktreeActivity } from '../worktree-observer-records';
 import { readWorkspaceWorktrees } from '../workspace-persistence';
@@ -156,12 +154,13 @@ import {
 import { registerWorktreeHandlers } from '../../ipc/worktrees';
 import * as branchCheck from '../worktree-archive-branch-check';
 import { listWorktreeRecovery } from '../worktree-recovery-description';
-import { existsSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import type { ArchiveIoOperationRequest } from '../../archive/archive-io-protocol';
 import type { ArchiveWorktreeResponse } from '@canopy/desktop-shared/types';
 import type { DestructiveRecoveryRecord } from '../w5-destructive-recovery';
 import { getWorktreeItemStore } from '../worktree-item-store';
 import { getWorkspaceDir } from '../paths';
+import { destructiveJournalTransport } from '../../canopy-runtime/daemon-destructive-journal-client';
 import {
   disarmWorkEntryAutoDeleteByUser,
   listWorkEntryAutoDeleteSnapshots,
@@ -204,8 +203,32 @@ function git(cwd: string, args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
 }
 
+/**
+ * The repository every test starts from, built once per file: about a dozen
+ * Git processes, which tests that make three or four repositories paid
+ * again for each one.
+ */
+let repositoryTemplate: string | undefined;
+afterAll(() => {
+  if (repositoryTemplate)
+    rmSync(repositoryTemplate, { recursive: true, force: true });
+});
+
 /** A clone of a bare origin with `main` pushed; user Git config can't leak in. */
 function createRepository(root: string): string {
+  repositoryTemplate ??= buildRepository(
+    mkdtempSync(path.join(os.tmpdir(), 'canopy-removal-template-')),
+  );
+  cpSync(repositoryTemplate, root, { recursive: true });
+  const work = path.join(root, 'app');
+  git(work, ['remote', 'set-url', 'origin', path.join(root, 'app.git')]);
+  // The copy's index holds the template's file stats; refresh them, as a
+  // fresh checkout's would be, so plumbing reads see a clean tree.
+  git(work, ['update-index', '-q', '--refresh']);
+  return work;
+}
+
+function buildRepository(root: string): string {
   const origin = path.join(root, 'app.git');
   const work = path.join(root, 'app');
   execFileSync('git', ['init', '--bare', '-b', 'main', origin]);
@@ -220,7 +243,7 @@ function createRepository(root: string): string {
   git(work, ['add', '-A']);
   git(work, ['commit', '-q', '-m', 'base']);
   git(work, ['push', '-q', '-u', 'origin', 'main']);
-  return work;
+  return root;
 }
 
 async function writeJson(filePath: string, value: unknown): Promise<void> {
@@ -1693,16 +1716,16 @@ describe('CAN-4098 worktree discard and archive revision', () => {
       // with its latest state: concurrent steps such as the sidecar cleanups
       // complete in any order.
       const positions = new Map<string, number>();
-      const write = atomicFile.writeFileAtomically;
+      // Journal writes go through core-daemon's writer (CAN-9912 D3-3a).
+      const write = destructiveJournalTransport.write.bind(
+        destructiveJournalTransport,
+      );
       spies.push(
         jest
-          .spyOn(atomicFile, 'writeFileAtomically')
-          .mockImplementation((filePath, data, options) => {
-            if (
-              String(filePath).startsWith(getW5DestructiveLifecycleDir()) &&
-              typeof data === 'string'
-            ) {
-              const record = JSON.parse(data) as {
+          .spyOn(destructiveJournalTransport, 'write')
+          .mockImplementation((params) => {
+            if (params.change.kind === 'put') {
+              const record = JSON.parse(params.change.bytes) as {
                 operationId: string;
                 operation: string;
                 steps: { phase: string; state: string }[];
@@ -1720,7 +1743,7 @@ describe('CAN-4098 worktree discard and archive revision', () => {
                 } else journal[at] = entry;
               }
             }
-            return write(filePath, data, options);
+            return write(params);
           }),
         jest
           .spyOn(windowSend, 'sendToAllWindows')
@@ -3197,16 +3220,16 @@ describe('CAN-4098 worktree discard and archive revision', () => {
       // As D1a's, except each step keeps its own entry: a multi-repo archive
       // repeats a phase per repository, and that count and order is its trace.
       const positions = new Map<string, number>();
-      const write = atomicFile.writeFileAtomically;
+      // Journal writes go through core-daemon's writer (CAN-9912 D3-3a).
+      const write = destructiveJournalTransport.write.bind(
+        destructiveJournalTransport,
+      );
       spies.push(
         jest
-          .spyOn(atomicFile, 'writeFileAtomically')
-          .mockImplementation((filePath, data, options) => {
-            if (
-              String(filePath).startsWith(getW5DestructiveLifecycleDir()) &&
-              typeof data === 'string'
-            ) {
-              const record = JSON.parse(data) as {
+          .spyOn(destructiveJournalTransport, 'write')
+          .mockImplementation((params) => {
+            if (params.change.kind === 'put') {
+              const record = JSON.parse(params.change.bytes) as {
                 operationId: string;
                 operation: string;
                 steps: { phase: string; state: string }[];
@@ -3224,7 +3247,7 @@ describe('CAN-4098 worktree discard and archive revision', () => {
                 } else journal[at] = entry;
               });
             }
-            return write(filePath, data, options);
+            return write(params);
           }),
         jest
           .spyOn(windowSend, 'sendToAllWindows')

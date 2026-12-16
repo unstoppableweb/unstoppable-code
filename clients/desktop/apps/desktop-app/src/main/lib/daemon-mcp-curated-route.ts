@@ -9,8 +9,15 @@ import {
   type CanopyDispatcherHandlerMap,
   type PlatformOperatingSystem,
 } from '@canopy/core-runtime';
+import { classifyError } from '@canopy/protocol/app-errors/classification';
+import type {
+  ConfirmMcpRemovalCredentialsRequest,
+  ForceMcpRemovalRequest,
+  ForceMcpRemovalResult,
+} from '@canopy/protocol/mcp-removal';
 import {
   CATALOG_GRANTS,
+  MCP_REMOVAL_GRANT,
   type CORE_CATALOG_CAPABILITY_SETUP_QUERY_DEFINITIONS,
   CORE_CATALOG_MCP_REMOVAL_INSPECT_PIN_REVISION,
   type CORE_CATALOG_MCP_REMOVAL_QUERY_DEFINITIONS,
@@ -47,8 +54,10 @@ import { getDataDir, isSameDataRoot } from './paths';
 
 /**
  * Electron main's daemon route for MCP curated catalog, remote logo resolution,
- * read-only device MCP removal discovery and inspection, recommended connectors,
- * and the curated change stream. Force stays with the desktop credential owner.
+ * device MCP removal discovery, inspection and forced removal, recommended
+ * connectors, and the curated change stream. Forced removal and its confirm
+ * step (CAN-10223) are sent on main's own peer session and never run in process:
+ * see `forceRemovalInDaemon`.
  * Both plain reads / the curated events stream
  * (`CATALOG_GRANTS.read` only) and proven-peer writes / authenticated
  * recommended-connector reads (`CATALOG_GRANTS.write` /
@@ -269,6 +278,35 @@ export function failClosedReadFallback<T>(
     outage && !isRemoteBridgeSender(sender)
       ? Promise.reject(daemonUnavailableError())
       : inProcess();
+}
+
+/**
+ * A daemon outage refused before anything was sent (CAN-9913 7.11ap): code
+ * free, retry `never` and classified, so IPC presents the service's outage,
+ * never a defect. Shared by the MCP server and forced-removal routes.
+ */
+export function daemonOutageError(): CanopyOperationError {
+  return classifyError(
+    daemonUnavailableError('never'),
+    'external.service_unavailable',
+  );
+}
+
+/**
+ * A write whose session dropped after the send (CAN-9913 7.11ap): it may
+ * have been applied, so it is never replayed and presents refresh-first
+ * copy. Shared by the MCP server and forced-removal routes.
+ */
+export function daemonUnconfirmedWriteError(): CanopyOperationError {
+  return classifyError(
+    new CanopyOperationError({
+      kind: 'unavailable',
+      message:
+        'The change may have completed. Refresh to check before you try again.',
+      retry: { kind: 'never' },
+    }),
+    'external.state_changed',
+  );
 }
 
 /**
@@ -605,6 +643,132 @@ export function inspectRemovalInDaemon(
         : { serverId },
       signal ? { signal } : undefined,
     ),
+  );
+}
+
+const REMOVAL_GRANTS = [CATALOG_GRANTS.read, MCP_REMOVAL_GRANT] as const;
+
+type ForcedRemovalOperation =
+  | 'core.catalog.mcpServer.removal.force'
+  | 'core.catalog.mcpServer.removal.confirmCredentials';
+
+/**
+ * A daemon refusal passes through only when it fits forced removal's error
+ * schema (retry `never`, no code or `removalUnavailable`); main's dispatcher
+ * would answer anything else as `internal`.
+ */
+function forcedRemovalRefusal(error: CanopyClientError): CanopyOperationError {
+  const { kind, code, message, retry } = error.payload;
+  if (
+    retry.kind === 'never' &&
+    (code === undefined || code === 'core.catalog.mcpServer.removalUnavailable')
+  )
+    return new CanopyOperationError(error.payload, error);
+  return new CanopyOperationError({ kind, message, retry: { kind: 'never' } });
+}
+
+/**
+ * Forced removal on main's peer session, fail closed (CAN-10223, q-69):
+ * nothing runs in process. Every error fits the force error schema: a
+ * latched or unreachable daemon, another data root or a lapsed lease before
+ * the send is the service's outage with nothing sent; a daemon that does not
+ * offer the operation (older, or an unproven peer) asks for a restart; a
+ * reply lost after the send is an unconfirmed write, never replayed.
+ * `admit`, when given, is main's last check after session setup: false
+ * refuses with `state_changed` and nothing sent. It must not throw, or the
+ * refusal would read as an outage.
+ */
+async function callForcedRemoval(
+  operation: ForcedRemovalOperation,
+  serverId: string,
+  run: (session: ElectronDaemonClient) => Promise<ForceMcpRemovalResult>,
+  admit?: () => Promise<boolean>,
+): Promise<ForceMcpRemovalResult> {
+  if (!selectDaemonMcpCuratedPeer()) {
+    getElectronDaemonHealth().setConsumerEnabled('catalog_mcp_curated', true);
+    throw daemonOutageError();
+  }
+  let sent = false;
+  let answer:
+    | ForceMcpRemovalResult
+    | typeof IN_PROCESS
+    | 'not_offered'
+    | 'refused';
+  try {
+    answer = await onDaemonSession(async (session) => {
+      if (!session.manifest.has('operations', operation)) return 'not_offered';
+      if (admit && !(await admit())) return 'refused';
+      sent = true;
+      return run(session);
+    }, REMOVAL_GRANTS);
+  } catch (error) {
+    const reason = daemonUnreachableReason(error);
+    if (reason !== null) {
+      getElectronDaemonHealth().noteFallback('catalog_mcp_curated', reason);
+      logMainProcessWarn('MCP forced removal refused: daemon unavailable', {
+        operation,
+        reason,
+        sent,
+      });
+      throw sent ? daemonUnconfirmedWriteError() : daemonOutageError();
+    }
+    if (isPreEffectDecline(error)) throw daemonOutageError();
+    if (declinedKind(error) === 'capability_unavailable' && !sent)
+      throw daemonNotOfferedError();
+    if (error instanceof CanopyClientError) throw forcedRemovalRefusal(error);
+    throw sent ? daemonUnconfirmedWriteError() : daemonOutageError();
+  }
+  if (answer === IN_PROCESS) throw daemonOutageError();
+  if (answer === 'not_offered') throw daemonNotOfferedError();
+  if (answer === 'refused')
+    return {
+      serverId,
+      status: 'refused',
+      custody: false,
+      credentials: false,
+      index: 'pending',
+      code: 'state_changed',
+    };
+  return answer;
+}
+
+/** Call 1: prepare (or resume) the receipt and take custody. */
+export function forceRemovalInDaemon(
+  request: ForceMcpRemovalRequest,
+  admit?: () => Promise<boolean>,
+): Promise<ForceMcpRemovalResult> {
+  const forceOperation = 'core.catalog.mcpServer.removal.force';
+  return callForcedRemoval(
+    forceOperation,
+    request.serverId,
+    (session) =>
+      session.instruction(forceOperation, {
+        serverId: request.serverId,
+        mode: request.mode,
+        ...(request.finishUninstall ? { finishUninstall: true } : {}),
+        ...(request.inspectedState !== undefined
+          ? { inspectedState: request.inspectedState }
+          : { recoveryId: request.recoveryId }),
+      }),
+    admit,
+  );
+}
+
+/** The confirm step, after main cleared the server's sign-ins. */
+export function confirmRemovalCredentialsInDaemon(
+  request: ConfirmMcpRemovalCredentialsRequest,
+  admit?: () => Promise<boolean>,
+): Promise<ForceMcpRemovalResult> {
+  const confirmOperation = 'core.catalog.mcpServer.removal.confirmCredentials';
+  return callForcedRemoval(
+    confirmOperation,
+    request.serverId,
+    (session) =>
+      session.instruction(confirmOperation, {
+        serverId: request.serverId,
+        recoveryId: request.recoveryId,
+      }),
+    admit,
   );
 }
 

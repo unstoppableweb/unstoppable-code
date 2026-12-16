@@ -324,6 +324,8 @@ export async function diagnoseW5State(
       'backups',
       'restore-evidence',
       'archive-recovery',
+      // CAN-9912 D3-3a: the journal writer's backups and temporary files.
+      'destructive-lifecycles-backup',
     ]);
     const logArtifacts = await readdir(join(dataRoot, 'w5'), {
       withFileTypes: true,

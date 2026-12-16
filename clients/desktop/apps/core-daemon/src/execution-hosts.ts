@@ -16,6 +16,7 @@ import type { InProcessExecutionHostLauncher } from '@canopy/core-platform/execu
 import {
   launchInProcessDaemonAgentHost,
   type DaemonAgentHostTestComposition,
+  type DaemonClaudeTurnInputs,
 } from './agent-host-in-process';
 import {
   DAEMON_BUNDLED_PIPELINES_DIRECTORY,
@@ -332,6 +333,8 @@ export function createDaemonAgentHostPort(
     readonly resolveCwd?: Parameters<
       typeof launchInProcessDaemonAgentHost
     >[0]['resolveCwd'];
+    /** What Claude turns need; absent, no Claude turn harness. */
+    readonly claude?: DaemonClaudeTurnInputs;
   },
 ): DaemonAgentHostPort {
   const hosts = new Set<InProcessAgentHost>();
@@ -346,6 +349,7 @@ export function createDaemonAgentHostPort(
           os: options.os,
           environment,
           ...(options.resolveCwd && { resolveCwd: options.resolveCwd }),
+          ...(options.claude && { claude: options.claude }),
           ...(composition && { composition }),
         }),
       );

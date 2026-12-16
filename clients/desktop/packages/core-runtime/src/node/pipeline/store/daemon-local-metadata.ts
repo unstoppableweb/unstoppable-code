@@ -2,7 +2,10 @@ import { mkdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { StorageOwnershipRow } from '../../../storage';
 import { createDurableAtomicInstall } from './atomic-install';
-import type { PipelineLocalMetadataEnvironment } from './local-metadata';
+import type {
+  PipelineLocalMetadataCodec,
+  PipelineLocalMetadataEnvironment,
+} from './local-metadata';
 
 /** The module the daemon's local metadata writes claim for admission. */
 export const DAEMON_PIPELINE_LOCAL_METADATA_MODULE =
@@ -12,6 +15,21 @@ export const DAEMON_PIPELINE_LOCAL_METADATA_MODULE =
 export function pipelineLocalMetadataPath(dataRoot: string): string {
   return join(dataRoot, 'pipeline-local-metadata.json');
 }
+
+/**
+ * How the daemon reads an entry (CAN-9910 O3a): as stored, every field
+ * kept. Its writes rewrite the whole file, so it never drops a field
+ * Electron main's codec trusts; main's reader drops what it can't trust.
+ */
+export const DAEMON_PIPELINE_LOCAL_METADATA_CODEC: PipelineLocalMetadataCodec<
+  Record<string, unknown>
+> = {
+  normalizeEntry: (value) =>
+    typeof value === 'object' && value !== null && !Array.isArray(value)
+      ? { ...(value as Record<string, unknown>) }
+      : {},
+  userPipelineKey: (pipelineId) => `stored:user:${pipelineId}`,
+};
 
 export interface DaemonPipelineLocalMetadataEnvironmentOptions {
   /** The data root the daemon checked at startup. */

@@ -40,9 +40,13 @@ import {
   createMigrationStorage,
   type MigrationStorage,
 } from './migration-storage';
+import {
+  createVaultFamilyJournal,
+  type VaultFamilyJournal,
+} from './family-custody';
 import type { VaultMigrationUpdate, VaultStore } from './store';
 import { initializeVault } from './store-init';
-import type { VaultStoredEntry } from './store-records';
+import type { VaultIntentDraft, VaultStoredEntry } from './store-records';
 import type { VaultSubkeys } from './vault-keys';
 import { zeroBytes } from './zero-bytes';
 
@@ -88,6 +92,12 @@ export interface VaultReadRepository {
    * store, bound into the write path; null without held keys.
    */
   openMigrationSlot(slot: string): MigrationStorage | null;
+  /**
+   * Trusted composition only (CF-0b): the family's custody journal, bound
+   * into the write path before its first write. Issued once per family; null
+   * for a family that already has a journal or copy slot.
+   */
+  openFamilyJournal(family: string): VaultFamilyJournal | null;
   /** Drops the key and aborts a probe in flight. Idempotent. */
   dispose(): void;
 }
@@ -295,6 +305,17 @@ function createReadRepository(
 
   let pilot: CopilotPilotComposition | undefined;
   const copySlots: MigrationStorage[] = [];
+  const journals: VaultFamilyJournal[] = [];
+  /** A journal row has one codec: a copy slot's or a custody journal's. */
+  const copySlotIds = new Set<string>();
+  const journalFamilies = new Set<string>();
+  const custodyIntent = (
+    draft: VaultIntentDraft,
+  ): VaultMigrationUpdate | undefined =>
+    journals.reduce<VaultMigrationUpdate | undefined>(
+      (bound, journal) => bound ?? journal.bindIntent(draft),
+      undefined,
+    );
   const writes = createVaultWritePath({
     view,
     holder,
@@ -309,6 +330,7 @@ function createReadRepository(
         (bound, copy) => bound ?? copy.bindIntent(draft),
         undefined,
       ) ??
+      custodyIntent(draft) ??
       options.migrationIntent?.(draft),
     migrationAdmission: (family, key) => {
       if (
@@ -321,6 +343,9 @@ function createReadRepository(
     },
     onPutRefused: options.onPutRefused,
     holdDelete: options.holdDelete,
+    custodyIntent,
+    custodyCommit: (intent, revision) =>
+      journals.every((journal) => journal.admitsCommit(intent, revision)),
     onDeleteRefused: options.onDeleteRefused,
   });
 
@@ -338,7 +363,13 @@ function createReadRepository(
     },
     openMigrationSlot: (slot) => {
       const keys = holder.keys();
-      if (!keys || keys.vaultId !== store.header?.vaultId) return null;
+      if (
+        !keys ||
+        keys.vaultId !== store.header?.vaultId ||
+        journalFamilies.has(slot)
+      )
+        return null;
+      copySlotIds.add(slot);
       const copy = createMigrationStorage(store, keys, {
         id: slot,
         copy: true,
@@ -346,6 +377,21 @@ function createReadRepository(
       });
       copySlots.push(copy);
       return copy;
+    },
+    openFamilyJournal: (family) => {
+      // Copilot's journal rows keep their own codec and reader.
+      if (
+        family === 'copilot-account' ||
+        copySlotIds.has(family) ||
+        journalFamilies.has(family)
+      )
+        return null;
+      journalFamilies.add(family);
+      const journal = createVaultFamilyJournal(store, family, () =>
+        holder.keys(),
+      );
+      journals.push(journal);
+      return journal;
     },
     refresh: () => refreshed(holder.refresh()),
     probeKeyIfDue: () => refreshed(holder.probeIfDue()),

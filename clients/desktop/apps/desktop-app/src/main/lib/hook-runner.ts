@@ -381,6 +381,28 @@ async function runPipelineAction(args: {
   ) => void;
   control: InitiatedWorkRunControl;
 }): Promise<HookRunResponse> {
+  const { response, line } = await launchPipelineAction(args);
+  await emitHookOutput({
+    ref: args.logRef,
+    hook: args.hook,
+    lines: [line],
+    onOutput: args.onOutput,
+    activeActionIndex: args.actionIndex,
+  });
+  return response;
+}
+
+async function launchPipelineAction(args: {
+  projectId: string;
+  worktreeId: string;
+  hook: HookDescriptor;
+  action: PipelineHookAction;
+  actionIndex: number;
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  getWindow: () => BrowserWindow | null;
+  control: InitiatedWorkRunControl;
+}): Promise<{ response: HookRunResponse; line: string }> {
   const { launchHookPipeline } = await import('./hook-pipeline');
   const startedAt = Date.now();
   const triggerSource: PipelineTriggerSource = {
@@ -404,6 +426,7 @@ async function runPipelineAction(args: {
       operationId: args.control.operationId,
       actionIndex: args.actionIndex,
     },
+    signal: args.control.signal,
     action: args.action,
     cwd: args.cwd,
     projectId: args.projectId,
@@ -424,22 +447,130 @@ async function runPipelineAction(args: {
       : launched.status === 'ended'
         ? `Workflow "${launched.pipelineName}" was already handled by an earlier attempt.`
         : `Queued workflow "${launched.pipelineName}" — waiting for active workflow runs to finish.`;
-
-  await emitHookOutput({
-    ref: args.logRef,
-    hook: args.hook,
-    lines: [line],
-    onOutput: args.onOutput,
-    activeActionIndex: args.actionIndex,
-  });
-
   return {
-    success: true,
-    stopped: false,
-    exitCode: 0,
-    output: '',
-    timedOut: false,
-    durationMs: Date.now() - startedAt,
+    line,
+    response: {
+      success: true,
+      stopped: false,
+      exitCode: 0,
+      output: '',
+      timedOut: false,
+      durationMs: Date.now() - startedAt,
+    },
+  };
+}
+
+/** How main runs a daemon-asked terminal: its stop, and where its lines go. */
+export interface DaemonHookTerminal {
+  readonly signal: AbortSignal;
+  readonly onLines: (lines: readonly string[]) => void;
+}
+
+/**
+ * Launches one chat or workflow action of a firing that runs on core-daemon,
+ * when the daemon asks (CAN-9913 H1). The daemon already ran the commands
+ * and the chat's if-command gate before it; main launches under its own run
+ * and returns the lines for the daemon's run log. With `terminal`, it runs
+ * the interactive terminal action as an in-process run would, to its exit
+ * (H2b); its lines go to `onLines` only, never to a log of main's own.
+ */
+export async function launchDaemonHookAction(
+  options: RunHookOptions,
+  control: InitiatedWorkRunControl,
+  index: number,
+  terminal?: DaemonHookTerminal,
+): Promise<{ response: HookRunResponse; lines: string[] }> {
+  const action = options.hook.actions[index];
+  const env = buildHookEnv(
+    options.projectId,
+    options.worktreeId,
+    options.hook,
+    options.currentSnapshot,
+    options.currentSnapshotPath,
+    options.previousSnapshotPath,
+    options.env,
+  );
+  if (terminal) {
+    if (action?.type !== 'command' || action.interactive !== true)
+      throw new Error('This hook action is not an interactive terminal.');
+    // Stopped first: nothing launches.
+    terminal.signal.throwIfAborted();
+    const response = toHookRunResponse(
+      await runShellScript({
+        script: action.command,
+        cwd: options.cwd,
+        shell: action.shell,
+        timeoutSeconds: null,
+        signal: terminal.signal,
+        env,
+        interactive: true,
+        terminalTitle: options.hook.label,
+        focusOnSpawn: options.invocation === 'manual',
+        onChunk: terminal.onLines,
+        tracking: {
+          projectId: options.projectId,
+          worktreeId: options.worktreeId,
+          scriptKey: options.hook.hookKey,
+          kind: 'hook',
+        },
+      }),
+    );
+    return { response, lines: [] };
+  }
+  if (action?.type === 'pipeline') {
+    const { response, line } = await launchPipelineAction({
+      ...options,
+      action,
+      actionIndex: index,
+      env,
+      control,
+    });
+    return { response, lines: [line] };
+  }
+  if (action?.type !== 'chat')
+    throw new Error('This hook action is not a chat or workflow.');
+  if (action['if-command'])
+    control.recordGate('commandGate', 'passed', { actionIndex: index });
+  const { launchHookChat } = await import('./hook-chat');
+  const startedAt = Date.now();
+  const references = Boolean(action.promptReferences?.length);
+  const { repoId } = options.hook;
+  const launched = await launchHookChat({
+    identity: { operationId: control.operationId, actionIndex: index },
+    projectId: options.projectId,
+    worktreeId: options.worktreeId,
+    action,
+    prompt: references
+      ? action.prompt
+      : interpolateHookPrompt(action.prompt, env),
+    ...(references
+      ? {
+          interpolateText: (text: string): string =>
+            interpolateHookPrompt(text, env),
+        }
+      : {}),
+    triggerName: options.hook.triggerName,
+    getWindow: options.getWindow,
+    ...(options.hook.target === 'workspace-repo' && repoId
+      ? { selectedRepoId: repoId }
+      : {}),
+  });
+  if (launched.status !== 'removed')
+    control.recordArtifact({
+      kind: 'chat',
+      id: launched.chatId,
+      actionIndex: index,
+    });
+  return {
+    response: {
+      success: true,
+      stopped: false,
+      exitCode: 0,
+      output: '',
+      timedOut: false,
+      durationMs: Date.now() - startedAt,
+    },
+    lines: [],
   };
 }
 

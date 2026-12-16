@@ -360,10 +360,11 @@ export function isAdmittedAnotherBuildDaemon(
 // One trusted host per process; a failed setup is retried on the next use.
 function getHost(): Promise<ElectronDaemonHost> {
   if (host) return host;
-  const pending = createElectronDaemonHost({
-    ...w5LaunchInputs(),
-    migration: packagedDaemonMigration(),
-  });
+  const inputs = w5LaunchInputs();
+  // Off main's thread; no migration facts never stops the launch.
+  const pending = packagedDaemonMigration()
+    .catch(() => undefined)
+    .then((migration) => createElectronDaemonHost({ ...inputs, migration }));
   host = pending;
   void pending.then(
     (resolved) => {

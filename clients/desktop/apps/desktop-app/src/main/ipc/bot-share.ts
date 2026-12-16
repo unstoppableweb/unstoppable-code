@@ -1,21 +1,14 @@
 /**
- * Share a Bot (CAN-9525) in Electron main: the person's Share, re-share and
- * Stop sharing for a custom Bot from this computer's app window, and the Add
- * of a shared Bot (CAN-9527).
+ * The Add of a shared Bot (CAN-9527) in Electron main, from this computer's
+ * app window only (`bots/share/import-shared-bot.ts`). With Bots off, the
+ * share is still read for the install modal, but nothing on this computer
+ * is.
  *
- * - The share state machine is core-runtime's
- *   (`@canopy/core-runtime/node/bots/share/handlers`; its rules are written
- *   there). Where core-daemon serves sharing (CAN-9910,
- *   `daemon-bots-share-route.ts`) the daemon is the share record's one
- *   writer and main never makes these handlers; elsewhere main composes
- *   them here, in process, on its own settings store and cloud client.
+ * - The person's Share, Publish update and Stop sharing are core-daemon's
+ *   (CAN-9910, `lib/daemon-bots-share-route.ts`); main has no share handlers.
  * - The sender must be the live main frame of one of this computer's app
  *   windows, as for `bot-create.ts`; every channel is `blocked` for Remote
- *   Control and no agent action, tool or CLI command maps to them. Agents
- *   may only open the dialog (`sharing.open_dialog`).
- * - CAN-9527: the person's Add of a shared Bot, from the same windows only
- *   (`bots/share/import-shared-bot.ts`). With Bots off, the share is still
- *   read for the install modal, but nothing on this computer is.
+ *   Control and no agent action, tool or CLI command maps to them.
  */
 import type { IpcMainInvokeEvent } from 'electron';
 import { z } from 'zod';
@@ -30,29 +23,7 @@ import type {
   BotShareImportResponse,
   BotShareInspectImportResponse,
 } from '@canopy/protocol/bots/share-desktop';
-import {
-  createBotShareHandlers as createCoreBotShareHandlers,
-  type BotShareErrorClasses,
-  type BotShareHandlerDependencies as CoreBotShareHandlerDependencies,
-  type BotShareHandlers as CoreBotShareHandlers,
-} from '@canopy/core-runtime/node/bots/share/handlers';
 import type { SharedBotImporter } from '../bots/share/import-shared-bot';
-import type { CanopyCloudCredentialContext } from '../canopy-cloud/client';
-
-export type { BotShareErrorClasses };
-
-export type BotShareHandlerDependencies = CoreBotShareHandlerDependencies<
-  IpcMainInvokeEvent,
-  CanopyCloudCredentialContext
->;
-
-export type BotShareHandlers = CoreBotShareHandlers<IpcMainInvokeEvent>;
-
-export function createBotShareHandlers(
-  dependencies: BotShareHandlerDependencies,
-): BotShareHandlers {
-  return createCoreBotShareHandlers(dependencies);
-}
 
 const customBotId = BotIdSchema.refine((id) => id !== APP_ADVISOR_BOT_ID);
 

@@ -26,7 +26,10 @@ import {
 } from '../voice/speech-model-source';
 import { phoneVoiceCallsEnabled } from '../voice/voice-features';
 import { phoneCallCaller, voiceModeCaller } from '../voice/voice-mode-caller';
-import { voiceChatWritable } from '../voice/voice-agent-host';
+import {
+  onVoiceChatTurnEnded,
+  voiceChatWritable,
+} from '../voice/voice-agent-host';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import type {
   CanopyCallerDescriptor,
@@ -309,6 +312,7 @@ function createService(): VoiceCallService {
           mode === 'local' ? voiceModeCaller() : phoneCallCaller(owner),
         ),
         target,
+        onChatTurnEnded: onVoiceChatTurnEnded,
         openMedia: openVoiceMediaWindow,
         startSpeech: startSpeechEngines,
         cloudSpeech: createCloudSpeechSession,

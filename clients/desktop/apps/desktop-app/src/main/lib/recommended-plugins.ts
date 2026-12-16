@@ -16,10 +16,6 @@ import {
   type RecommendedPluginItem,
   type WorkspaceConfigFile,
 } from '@canopy/desktop-shared/types';
-import type {
-  BundleConfig,
-  BundleConfigFile,
-} from '@canopy/desktop-shared/types/bundles';
 import type { CollectionConfigFile } from '@canopy/desktop-shared/types/collections';
 import type {
   MarketplaceInfo,
@@ -28,12 +24,7 @@ import type {
 import { parseGitHubSource } from '../skills/source-parser';
 import { installSkills } from '../skills/skill-service';
 import { getCanopyJsonPath, readCanopyJson } from './canopy-json';
-import { access } from 'node:fs/promises';
-import { safeReadJson } from './fs-utils';
 import {
-  getBundleConfigFilePath,
-  getCollectionConfigFilePath,
-  getCollectionsIndexFilePath,
   getWorktreeDir,
   getWorkspaceWorktreeRepoDir,
   getWorkspaceWorktreeRootRepoDir,
@@ -57,6 +48,7 @@ import {
 } from '../plugins/shareable-plugin-resolution';
 import { BUILTIN_SOURCE_ID } from '../skills/paths';
 import { readWorkspaceConfig } from './workspace-persistence';
+import { readCollectionForBackgroundInventory } from '../collections/collection-store';
 import {
   normalizeDefaultPluginSelections,
   updateWorkspacePlugins,
@@ -89,21 +81,6 @@ function getPluginSelectionKey(
   pluginName: string,
 ): string {
   return `${marketplaceId}/${pluginName}`;
-}
-
-function fromLegacyBundle(
-  bundle: BundleConfig,
-): CollectionConfigFile['collection'] {
-  return {
-    id: bundle.id,
-    name: bundle.name,
-    description: bundle.description,
-    skills: bundle.skills,
-    plugins: bundle.plugins,
-    mcpServers: Array.isArray(bundle.mcpServers) ? bundle.mcpServers : [],
-    createdAt: bundle.createdAt,
-    updatedAt: bundle.updatedAt,
-  };
 }
 
 type PluginInstallLookup =
@@ -178,35 +155,20 @@ function normalizeRecommendedPluginRefs(
   return result;
 }
 
-async function readCollectionConfig(
-  collectionId: string,
-): Promise<CollectionConfigFile | null> {
-  if (!/^[a-f0-9-]+$/.test(collectionId)) {
-    return null;
-  }
-  const collection = safeReadJson<CollectionConfigFile>(
-    getCollectionConfigFilePath(collectionId),
+/**
+ * The daemon owns <data>/collections and converts a legacy bundle itself
+ * (CAN-10233). An invalid id or an unreadable config is skipped; a store
+ * outage throws.
+ */
+async function readCollectionConfigs(
+  collectionIds: readonly string[],
+): Promise<Array<CollectionConfigFile | null>> {
+  return Promise.all(
+    collectionIds.map(async (collectionId) => {
+      const read = await readCollectionForBackgroundInventory(collectionId);
+      return read.status === 'found' ? read.file : null;
+    }),
   );
-  if (collection) {
-    return collection;
-  }
-  // Once collections exist, a legacy bundle is converted or deleted, never live.
-  // An index published since the first read means the config is now written.
-  if (
-    await access(getCollectionsIndexFilePath()).then(
-      () => true,
-      () => false,
-    )
-  )
-    return safeReadJson<CollectionConfigFile>(
-      getCollectionConfigFilePath(collectionId),
-    );
-  const legacy = safeReadJson<BundleConfigFile>(
-    getBundleConfigFilePath(collectionId),
-  );
-  return legacy?.bundle
-    ? { version: 2, collection: fromLegacyBundle(legacy.bundle) }
-    : null;
 }
 
 async function expandDefaultSelectionKeys(
@@ -222,8 +184,9 @@ async function expandDefaultSelectionKeys(
     pluginKeys.add(getPluginSelectionKey(ref.marketplaceId, ref.pluginName));
   }
 
-  for (const collectionId of selections.collectionIds) {
-    const collectionFile = await readCollectionConfig(collectionId);
+  for (const collectionFile of await readCollectionConfigs(
+    selections.collectionIds,
+  )) {
     const collection = collectionFile?.collection;
     if (!collection) {
       continue;

@@ -89,8 +89,6 @@ export const CORE_WORKSPACE_REPOSITORY_LIST_MAX_ITEMS = 256;
 export const CORE_WORKSPACE_HOOK_ACTIONS_MAX_ITEMS = 64;
 /** The most dev server patterns one script may hold (CAN-9223). */
 export const CORE_WORKSPACE_DEV_SERVER_PATTERNS_MAX_ITEMS = 8;
-/** The most presets one Cowork workspace may hold (CAN-9223). */
-export const CORE_WORKSPACE_PRESETS_MAX_ITEMS = 50;
 /** The most destructive items one composition split may approve (CAN-9223). */
 export const CORE_WORKSPACE_DESTRUCTIVE_APPROVALS_MAX_ITEMS = 1_000;
 /** The most hooks one hook map may set (CAN-9223). */
@@ -404,18 +402,50 @@ const starterPrompts = z
   );
 
 /**
- * `isProjectStartPage`'s file path rule, and not blank. The pattern publishes
- * the rule in the page's JSON Schema; the refinement keeps the host's
- * validator authoritative.
+ * `isProjectStartPage`'s file path rule, which takes a blank name
+ * (`blank`, CAN-9913) or not. The pattern publishes the rule in the page's
+ * JSON Schema; the refinement keeps the host's validator authoritative.
  */
-const startPagePath = z
-  .string()
-  .min(1)
-  .max(4096)
-  .regex(
-    /^(?=[\s\S]*\S)(?![A-Za-z]:)(?!\.\.?(?:\/|$))(?![\s\S]*\/\.\.?(?:\/|$))[^/\\]+(?:\/[^/\\]+)*$/,
-  )
-  .refine(isSafePortableRelativePath, 'Not a safe relative path');
+const startPagePath = (blank: boolean): z.ZodString =>
+  z
+    .string()
+    .min(1)
+    .max(4096)
+    .regex(
+      new RegExp(
+        `^${blank ? '' : String.raw`(?=[\s\S]*\S)`}${String.raw`(?![A-Za-z]:)(?!\.\.?(?:\/|$))(?![\s\S]*\/\.\.?(?:\/|$))[^/\\]+(?:\/[^/\\]+)*$`}`,
+      ),
+    )
+    .refine(isSafePortableRelativePath, 'Not a safe relative path');
+
+type WireStartPage =
+  | { kind: 'file'; repoId?: string; path: string }
+  | { kind: 'url'; url: string }
+  | null;
+/** A start page; a null clears it. Cowork's takes what the desktop admits. */
+const startPageSchema = (
+  cowork: boolean,
+): z.ZodType<WireStartPage, WireStartPage> => {
+  const url = z.url({ protocol: /^https?$/ });
+  return z.union([
+    z.strictObject({
+      kind: z.literal('file'),
+      repoId: z
+        .string()
+        .regex(/^[A-Za-z0-9_-]+$/)
+        .optional(),
+      path: startPagePath(cowork),
+    }),
+    z.strictObject({
+      kind: z.literal('url'),
+      // The catalog's unescaped pattern, enforced by the protocol check.
+      url: (cowork ? url : url.max(4096)).meta({ pattern: '^https?://' }),
+    }),
+    z.null(),
+  ]);
+};
+/** `core.workspace.sourceChanges.apply`'s start page (unchanged by CAN-9913). */
+export const CoreWorkspaceSourceStartPageSchema = startPageSchema(false);
 
 /**
  * `core.workspace.cowork.update`'s minor schema revision (CAN-6093): a caller
@@ -424,6 +454,29 @@ const startPagePath = z
  * `cloudSettings`. Only the web core advertises it.
  */
 export const CORE_WORKSPACE_COWORK_UPDATE_SCHEMA_REVISION = 2;
+
+/**
+ * The cap on Cowork presets and on each of their selection lists: the values
+ * one request may hold at the desktop's IPC boundary (CAN-9223's walk limit).
+ * The window's own save admission sets no other, so the wire takes every
+ * preset save the window does (CAN-9913).
+ */
+export const CORE_WORKSPACE_COWORK_LIST_MAX_ITEMS = 1_000_000;
+const coworkList = <T extends z.ZodType>(item: T): z.ZodArray<T> =>
+  z.array(item).max(CORE_WORKSPACE_COWORK_LIST_MAX_ITEMS);
+const presetSelections = CoreWorkspacePluginSelectionsSchema.shape;
+const CoworkPresetPluginSelectionsSchema =
+  CoreWorkspacePluginSelectionsSchema.extend({
+    collectionIds: coworkList(z.string()),
+    skillRefs: coworkList(presetSelections.skillRefs.element),
+    pluginRefs: coworkList(presetSelections.pluginRefs.element),
+    mcpServerRefs: coworkList(
+      presetSelections.mcpServerRefs.unwrap().element,
+    ).optional(),
+    mcpHttpAuthPreferences: coworkList(
+      presetSelections.mcpHttpAuthPreferences.unwrap().element,
+    ).optional(),
+  });
 
 export const CoreWorkspaceCoworkUpdateParamsSchema = z.strictObject({
   workspaceId: slug,
@@ -436,16 +489,17 @@ export const CoreWorkspaceCoworkUpdateParamsSchema = z.strictObject({
     // Null clears the default (CAN-6114); desktop refuses it.
     defaultModel: z.string().nullable().optional(),
     defaultPresetId: z.string().optional(),
-    presets: z
-      .array(
-        z.strictObject({
-          id: z.string(),
-          name: z.string(),
-          pluginSelections: CoreWorkspacePluginSelectionsSchema,
-        }),
-      )
-      .max(CORE_WORKSPACE_PRESETS_MAX_ITEMS)
-      .optional(),
+    presets: coworkList(
+      // Strips a preset key it does not carry, as App Advisor may send one;
+      // no reader uses any other key (Ruling 21:49 (b), CAN-9913).
+      z.object({
+        id: z.string(),
+        name: z.string(),
+        // App Advisor's preset text, kept as saved (CAN-9913).
+        description: z.string().optional(),
+        pluginSelections: CoworkPresetPluginSelectionsSchema,
+      }),
+    ).optional(),
     archiveRetentionDays: days(0).optional(),
     autoArchiveDays: days(1).optional(),
     /**
@@ -460,27 +514,7 @@ export const CoreWorkspaceCoworkUpdateParamsSchema = z.strictObject({
       .max(MAX_RETENTION_DAYS)
       .optional(),
     starterPrompts: starterPrompts.optional(),
-    startPage: z
-      .union([
-        z.strictObject({
-          kind: z.literal('file'),
-          repoId: z
-            .string()
-            .regex(/^[A-Za-z0-9_-]+$/)
-            .optional(),
-          path: startPagePath,
-        }),
-        z.strictObject({
-          kind: z.literal('url'),
-          // The catalog's unescaped pattern, enforced by the protocol check.
-          url: z
-            .url({ protocol: /^https?$/ })
-            .max(4096)
-            .meta({ pattern: '^https?://' }),
-        }),
-        z.null(),
-      ])
-      .optional(),
+    startPage: startPageSchema(true).optional(),
   }),
   _meta: keyedMeta,
 });

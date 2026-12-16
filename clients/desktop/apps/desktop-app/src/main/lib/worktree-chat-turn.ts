@@ -4,7 +4,10 @@ import {
   resolveLiveShareQuoteContext,
 } from '../live-share/quote-attachment';
 import { LEGACY_PERSISTENT_EFFORT_REFUSAL } from '../remote-control/host/persistent-effort-compatibility';
-import { isDirectChatTurn } from '@canopy/desktop-shared/lib/input-request-kind';
+import {
+  classifyTurnSource,
+  isDirectChatTurn,
+} from '@canopy/desktop-shared/lib/input-request-kind';
 import { agentProcessIdleTimeoutMinutes } from '@canopy/desktop-shared/lib/agent-idle-timeout';
 import { turnAccountResolution } from '@canopy/core-runtime/node/agent/session';
 import { prepareRootMigrationChatNotice } from './root-migration-chat-notice';
@@ -199,7 +202,11 @@ import {
   resolveWorktreeCwd,
   resolveWorktreeTargetIds,
 } from './resolve-worktree';
-import { quickTurnModelConfig } from './quick-turn-model-config';
+import {
+  admittedQuickTurnModel,
+  applyQuickTurnModel,
+  quickTurnModelConfig,
+} from './quick-turn-model-config';
 import { recordWorktreeDiscovery } from './worktree-repair';
 import { composeWorktreeRepoRules } from '../repo-rules/host';
 import { selectSessionInstructions } from '../repo-rules/session';
@@ -1171,6 +1178,18 @@ export interface DispatchWorktreeChatTurnOptions<
    * `initiationSource`, which also drives dispatch behavior.
    */
   turnTrigger?: UsageInitiationSource;
+  /**
+   * The request's own source markers, carried in from the send so the turn's
+   * `turnSource` can be classified (see `classifyTurnSource`).
+   */
+  turnSource?: ChatSendMessageRequest['turnSource'];
+  watcherDeliveryId?: ChatSendMessageRequest['watcherDeliveryId'];
+  autoResume?: ChatSendMessageRequest['autoResume'];
+  resumesInterruptedTurn?: ChatSendMessageRequest['resumesInterruptedTurn'];
+  delegationNoticeBatchId?: ChatSendMessageRequest['delegationNoticeBatchId'];
+  agentSenderProvenance?: ChatSendMessageRequest['agentSenderProvenance'];
+  automationName?: ChatSendMessageRequest['automationName'];
+  nativeAutomationRunInputId?: ChatSendMessageRequest['nativeAutomationRunInputId'];
   /**
    * Trusted background-run binding or the tab's persisted context, never a
    * renderer request. Org memory uses it for linked Personal projects;
@@ -3790,6 +3809,22 @@ async function dispatchHeldWorktreeChatTurn<
       'session_create',
       acquireSession,
     );
+    // A quick turn (voice mode's lookups) also runs on a faster model when
+    // the session it reused can switch to it in place; the chat's model is
+    // back on its next turn (`applyQuickTurnModel`).
+    const quickModel = options.quickTurn
+      ? await admittedQuickTurnModel({
+          model: runtimeModel,
+          harness: effectiveExecutionHarness,
+          chat: options,
+          sessionReused: session === sessionBeforeDispatch,
+          speed: effectiveModelConfig.speed,
+          workOwner: () => workOwner,
+        })
+      : undefined;
+    // Only on that session: one that replaces it starts on the chat's model.
+    const turnQuickModel = (): ChatModel | undefined =>
+      session === sessionBeforeDispatch ? quickModel : undefined;
     // A wake needs an earlier turn on this session. A Claude session this
     // dispatch created can open a turn at its startup init, before any input,
     // and parking behind that would wait on the prompt itself.
@@ -4138,15 +4173,17 @@ async function dispatchHeldWorktreeChatTurn<
         );
       } else {
         startedAuditTurn = true;
+        const auditModel = turnQuickModel() ?? runtimeModel;
         observabilityService.startChatTurn({
           projectId: options.projectId,
           worktreeId: options.worktreeId,
           chatId: options.chatId,
           provider: runtimeProviderType,
-          model: runtimeModel,
+          // The model this turn runs on: a quick turn's, or the chat's.
+          model: auditModel,
           // The selection (possibly an Agent id) before runtime expansion.
           requestedModel: preparedSession.selectedModel ?? runtimeModel,
-          modelSource: runtimeModel ? getModelSource(runtimeModel) : undefined,
+          modelSource: auditModel ? getModelSource(auditModel) : undefined,
           executionHarness: effectiveExecutionHarness,
           serviceTier:
             effectiveExecutionHarness === 'codex'
@@ -4199,6 +4236,7 @@ async function dispatchHeldWorktreeChatTurn<
           standaloneProjectId,
           initiationSource: options.initiationSource ?? 'user',
           ...(options.turnTrigger ? { turnTrigger: options.turnTrigger } : {}),
+          turnSource: classifyTurnSource(options, options.turnTrigger),
           selectedRepoId: options.selectedRepoId,
           ...usageScope,
           // Same explicit-user eligibility as skill usage, minus hidden context.
@@ -4214,6 +4252,10 @@ async function dispatchHeldWorktreeChatTurn<
     const applyLiveSettings = async (): Promise<void> => {
       await turnDispatchTiming.measure('live_setters', async () => {
         await session.setPlanMode(options.planMode);
+        await applyQuickTurnModel(session, {
+          quick: turnQuickModel(),
+          chat: runtimeModel,
+        });
         if (effectiveModelConfig.thinkingLevel !== undefined) {
           await session.setThinkingLevel(effectiveModelConfig.thinkingLevel);
         }

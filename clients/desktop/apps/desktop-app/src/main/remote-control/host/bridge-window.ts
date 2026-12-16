@@ -48,7 +48,6 @@ interface BridgeRecord {
   controllerDeviceId: string;
   controllerKind: DeviceKind;
   /** Owns the edit holds this bridge's session takes, across its windows (CAN-8548). */
-  windowId: number | null;
   holdOwner: string;
   exactWorktreeBaseBranch: boolean;
   /** Whether the bridge's session still holds its pairing (CAN-7872). */
@@ -67,138 +66,13 @@ const bridgesByWebContentsId = new Map<number, BridgeRecord>();
 const goneBridgeWebContentsIds = new Set<number>();
 let listenersInstalled = false;
 
-export interface RemoteBridgeUpsertEvent {
-  readonly kind: 'upsert';
-  readonly wcId: number;
-  readonly windowId: number | null;
-  readonly authorized: boolean;
-  readonly holdOwner: string;
-  readonly oneWindow: boolean;
-  readonly fullControl: boolean;
-  readonly controllerDeviceId: string;
-  readonly controllerKind: DeviceKind;
-  readonly readsSendRefusal: boolean;
-  readonly exactWorktreeBaseBranch: boolean;
-}
-
-export type RemoteBridgeChangeEvent =
-  | RemoteBridgeUpsertEvent
-  | {
-      readonly kind: 'gone';
-      readonly wcId: number;
-    };
-
-export type RemoteBridgeChangeListener = (
-  event: RemoteBridgeChangeEvent,
-) => void;
-
-const bridgeChangeListeners = new Set<RemoteBridgeChangeListener>();
-
-function emitBridgeChange(event: RemoteBridgeChangeEvent): void {
-  if (bridgeChangeListeners.size === 0) return;
-  for (const listener of Array.from(bridgeChangeListeners)) {
-    try {
-      listener(event);
-    } catch {
-      // A failing observer must never alter bridge window lifecycle.
-    }
-  }
-}
-
-function buildBridgeUpsertEvent(
-  wcId: number,
-  record: BridgeRecord,
-): RemoteBridgeUpsertEvent {
-  let authorized: boolean;
-  try {
-    authorized = record.isAuthorized();
-  } catch {
-    // Mirror observers fail closed; the shell's own guard is untouched.
-    authorized = false;
-  }
-  return {
-    kind: 'upsert',
-    wcId,
-    windowId: record.windowId,
-    authorized,
-    holdOwner: record.holdOwner,
-    oneWindow: record.oneWindow,
-    fullControl: record.fullControl,
-    controllerDeviceId: record.controllerDeviceId,
-    controllerKind: record.controllerKind,
-    readsSendRefusal: record.readsSendRefusal,
-    exactWorktreeBaseBranch: record.exactWorktreeBaseBranch,
-  };
-}
-
 /**
- * Subscribes to bridge record lifecycle and authorization-state notifications
- * (used by the shell to mirror bridge state into B2 without altering local
- * bridge behavior).
- */
-export function onRemoteBridgeChange(
-  listener: RemoteBridgeChangeListener,
-): () => void {
-  bridgeChangeListeners.add(listener);
-  return (): void => {
-    bridgeChangeListeners.delete(listener);
-  };
-}
-
-/**
- * Returns a snapshot of every live bridge window's current state so a newly
- * created B2 bridge publisher (e.g. on startup or after a B2 restart) can seed
- * the mirror before any bridge invoke is dispatched.
- */
-export function listRemoteBridges(): RemoteBridgeUpsertEvent[] {
-  return Array.from(bridgesByWebContentsId.entries(), ([id, record]) =>
-    buildBridgeUpsertEvent(id, record),
-  );
-}
-
-/**
- * Evaluates live shell authorization for a bridge window by `webContents.id`,
- * failing closed (`false`) if the bridge is missing or its check throws.
- */
-export function isRemoteBridgeAuthorized(wcId: number): boolean {
-  const record = bridgesByWebContentsId.get(wcId);
-  if (!record) return false;
-  try {
-    return record.isAuthorized() === true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Returns every remote-bridge `webContents.id` destroyed in this shell process
- * so a restarted B2 bridge mirror can be seeded with fail-closed `gone`
- * tombstones before any queued invoke from a destroyed bridge can flush.
+ * Returns every remote-bridge `webContents.id` destroyed in this shell process,
+ * so a call that arrives after its bridge closed is still told apart from one
+ * of this computer's own windows.
  */
 export function listGoneRemoteBridgeIds(): number[] {
   return Array.from(goneBridgeWebContentsIds);
-}
-
-/**
- * Re-emits the current state of one live bridge (or every live bridge when
- * `wcId` is omitted) to registered change listeners, e.g. when a session's
- * `isAuthorized()` flips before its bridge window is destroyed.
- */
-// PR 6 wiring requirement: remote-control-service.ts MUST call this synchronously
-// on EVERY authorization flip before `destroy()` so the single
-// `RemoteBridgeMirrorPublisher` re-evaluates `isAuthorized()`, latches
-// revocation monotonically for that `bridgeGeneration`, and emits
-// `authChanged(false)` immediately (unwired in PR 5).
-export function notifyRemoteBridgeStateChanged(wcId?: number): void {
-  if (bridgeChangeListeners.size === 0) return;
-  if (wcId !== undefined) {
-    const record = bridgesByWebContentsId.get(wcId);
-    if (record) emitBridgeChange(buildBridgeUpsertEvent(wcId, record));
-    return;
-  }
-  for (const [id, record] of Array.from(bridgesByWebContentsId.entries())) {
-    emitBridgeChange(buildBridgeUpsertEvent(id, record));
-  }
 }
 
 function installIpcListeners(): void {
@@ -396,7 +270,6 @@ export async function createBridgeWindow(options: {
   });
 
   const record: BridgeRecord = {
-    windowId: typeof window.id === 'number' ? window.id : null,
     controllerDeviceId: options.controllerDeviceId,
     controllerKind: options.controllerKind,
     holdOwner: options.holdOwner,
@@ -439,7 +312,6 @@ export async function createBridgeWindow(options: {
   };
   goneBridgeWebContentsIds.delete(webContentsId);
   bridgesByWebContentsId.set(webContentsId, record);
-  notifyRemoteBridgeStateChanged(webContentsId);
 
   const closedListeners = new Set<() => void>();
   const destroy = (): void => {
@@ -447,7 +319,6 @@ export async function createBridgeWindow(options: {
     destroyed = true;
     bridgesByWebContentsId.delete(webContentsId);
     goneBridgeWebContentsIds.add(webContentsId);
-    emitBridgeChange({ kind: 'gone', wcId: webContentsId });
     bridgeWindows.delete(window);
     stopIntercepting();
     pushListeners.clear();

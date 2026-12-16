@@ -51,6 +51,8 @@ import {
   REPO_SHADOW_PIN_GRANTS,
   CORE_MUTATION_FENCE_INSTRUCTION_DEFINITIONS,
   CORE_MUTATION_FENCE_STREAM_DEFINITIONS,
+  CORE_WORKTREE_RECOVERY_JOURNAL_INSTRUCTION_DEFINITIONS,
+  WORKTREE_RECOVERY_JOURNAL_GRANTS,
   CORE_PIPELINE_QUEUE_INSTRUCTION_DEFINITIONS,
   CORE_OPERATION_LEDGER_INSTRUCTION_DEFINITIONS,
   CORE_OPERATION_LEDGER_QUERY_DEFINITIONS,
@@ -111,6 +113,11 @@ export const ELECTRON_DAEMON_OWNER_DEFINITIONS = {
       PIPELINE_DEFINITION_QUERY_DEFINITIONS[
         'core.pipeline.definition.receipt.get'
       ],
+    // CAN-9910 O3a: the definitions' local metadata, owner only.
+    'core.pipeline.definition.metadata.read':
+      PIPELINE_DEFINITION_QUERY_DEFINITIONS[
+        'core.pipeline.definition.metadata.read'
+      ],
     // CAN-9910: Bot home settings, proposal, and legacy migration reads over the proven owner connection.
     'core.bots.settings.get': BOT_QUERY_DEFINITIONS['core.bots.settings.get'],
     'core.bots.proposals.get': BOT_QUERY_DEFINITIONS['core.bots.proposals.get'],
@@ -132,6 +139,8 @@ export const ELECTRON_DAEMON_OWNER_DEFINITIONS = {
   instructions: {
     ...CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
     ...CORE_MUTATION_FENCE_INSTRUCTION_DEFINITIONS,
+    // CAN-9912 D3-3a: the destructive journal writer, owner only.
+    ...CORE_WORKTREE_RECOVERY_JOURNAL_INSTRUCTION_DEFINITIONS,
     ...CORE_PIPELINE_QUEUE_INSTRUCTION_DEFINITIONS,
     ...CORE_OPERATION_LEDGER_INSTRUCTION_DEFINITIONS,
     'worker.pipeline.recovery.sweep':
@@ -163,6 +172,10 @@ export const ELECTRON_DAEMON_OWNER_DEFINITIONS = {
     'core.pipeline.definition.receipt.recordRecovered':
       PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS[
         'core.pipeline.definition.receipt.recordRecovered'
+      ],
+    'core.pipeline.definition.metadata.update':
+      PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS[
+        'core.pipeline.definition.metadata.update'
       ],
     // CAN-7991: typing only. The preferences document's owner writes
     // (`core.config.document.own`); no daemon serves them until the
@@ -579,6 +592,7 @@ export async function getDaemonOwnerSession(
         WORKER_AGENT_GRANTS.host,
         SESSION_EVENTS_OWNER,
         MUTATION_FENCE_GRANTS.publish,
+        WORKTREE_RECOVERY_JOURNAL_GRANTS.write,
         OPERATION_LEDGER_GRANTS.owner,
         BOT_GRANTS.read,
         BOT_GRANTS.write,

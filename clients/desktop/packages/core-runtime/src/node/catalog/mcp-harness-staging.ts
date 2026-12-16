@@ -102,6 +102,7 @@ export interface McpHarnessClaimedStageLease extends Omit<
 > {
   /** Throws when the lease's lifetime ran out since it was taken. */
   assertLive(): void;
+  settled(): void;
 }
 
 export interface McpHarnessStageLeases {
@@ -111,6 +112,8 @@ export interface McpHarnessStageLeases {
    * when it cannot be used.
    */
   take(lease: string): McpHarnessClaimedStageLease;
+  /** A reconnect can overtake the original commit, even before take(). */
+  whenSettled(lease: string): Promise<void>;
 }
 
 export function createMcpHarnessStageLeases(options?: {
@@ -120,9 +123,21 @@ export function createMcpHarnessStageLeases(options?: {
   const now = options?.now ?? ((): number => Date.now());
   const ttl = options?.ttlMs ?? MCP_HARNESS_STAGE_LEASE_TTL_MS;
   const leases = new Map<string, LeaseEntry>();
+  // An issued lease may still arrive on the old connection. A claimed
+  // lease may still be publishing, even past its admission deadline.
+  const publishing = new Set<string>();
+  const waiting = new Map<
+    string,
+    { done: Promise<void>; finish: () => void }
+  >();
+  const retire = (lease: string): void => {
+    leases.delete(lease);
+    publishing.delete(lease);
+    waiting.get(lease)?.finish();
+    waiting.delete(lease);
+  };
   const sweep = (at: number): void => {
-    for (const [key, entry] of leases)
-      if (entry.expiresAt <= at) leases.delete(key);
+    for (const [key, entry] of leases) if (entry.expiresAt <= at) retire(key);
   };
   return {
     issue(entry) {
@@ -131,7 +146,7 @@ export function createMcpHarnessStageLeases(options?: {
       while (leases.size >= MCP_HARNESS_STAGE_LEASE_LIMIT) {
         const oldest = leases.keys().next().value;
         if (oldest === undefined) break;
-        leases.delete(oldest);
+        retire(oldest);
       }
       const lease = randomBytes(32).toString('hex');
       leases.set(lease, { ...entry, expiresAt: at + ttl });
@@ -139,14 +154,44 @@ export function createMcpHarnessStageLeases(options?: {
     },
     take(lease) {
       const entry = leases.get(lease);
-      leases.delete(lease);
       if (entry === undefined) throw new McpHarnessStageLeaseRefusedError();
+      leases.delete(lease);
       const { expiresAt, ...claimed } = entry;
       const assertLive = (): void => {
         if (expiresAt <= now()) throw new McpHarnessStageLeaseRefusedError();
       };
-      assertLive();
-      return { ...claimed, assertLive };
+      if (expiresAt <= now()) {
+        retire(lease);
+        throw new McpHarnessStageLeaseRefusedError();
+      }
+      publishing.add(lease);
+      return { ...claimed, assertLive, settled: () => retire(lease) };
+    },
+    async whenSettled(lease) {
+      const current = waiting.get(lease);
+      if (current) return current.done;
+      const issued = leases.get(lease);
+      if (!issued && !publishing.has(lease)) return;
+      // Only a lost reply needs a waiter. If the original request never
+      // arrives, stop waiting when the unclaimed lease expires. Once taken,
+      // only the writer's finally can release the wait, even past expiry.
+      let finish = (): void => undefined;
+      const done = new Promise<void>((resolve) => {
+        const timer = issued
+          ? setTimeout(
+              () => {
+                if (leases.has(lease)) retire(lease);
+              },
+              Math.max(0, issued.expiresAt - now()),
+            ).unref()
+          : undefined;
+        finish = (): void => {
+          clearTimeout(timer);
+          resolve();
+        };
+      });
+      waiting.set(lease, { done, finish });
+      return done;
     },
   };
 }
@@ -261,6 +306,7 @@ export function claimMcpHarnessStageLease(
   leases: McpHarnessStageLeases,
   lease: string,
 ): {
+  settled(): void;
   admit(): Promise<{
     commit: McpHarnessStagedCommit;
     assertStaged: () => Promise<void>;
@@ -272,8 +318,10 @@ export function claimMcpHarnessStageLease(
       throw new McpHarnessStageLeaseRefusedError(
         'The saved configuration changed. Reopen this connection.',
       );
+    entry.assertLive();
   };
   return {
+    settled: () => entry.settled(),
     admit: async () => {
       entry.assertLive();
       await assertStaged();

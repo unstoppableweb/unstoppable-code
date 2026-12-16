@@ -26,7 +26,6 @@ import {
   type BotSharePendingCreate,
   type BotSharePendingInclude,
   type BotShareRecord,
-  type BotShareRecordOptions,
   type BotSharedSource,
 } from '@canopy/core-runtime/node/bots/bot-home';
 import { APP_ADVISOR_BOT_ID, type BotId } from '@canopy/protocol/chat-targets';
@@ -97,12 +96,6 @@ export function readBotSettingsForArchive(
   return getBotSettingsStore().readForArchive(botId, options);
 }
 
-export function readBotShareForCleanup(
-  botId: BotId,
-): Promise<BotShareCleanupRead> {
-  return getBotSettingsStore().readShareForCleanup(botId);
-}
-
 export function updateBotSettings(
   botId: BotId,
   patch: BotSettingsPatch,
@@ -121,14 +114,6 @@ export function updateInstalledFrom(
     expectedInstalledContentHash,
     change,
   );
-}
-
-export function recordBotShare(
-  botId: BotId,
-  share: BotShareRecord | null,
-  options?: BotShareRecordOptions,
-): Promise<BotSettingsFile> {
-  return getBotSettingsStore().recordShare(botId, share, options);
 }
 
 export async function readBotTurnPluginSelections(

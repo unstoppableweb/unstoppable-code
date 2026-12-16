@@ -218,6 +218,7 @@ import {
   routeChatLifecycleInstructions,
   routeChatResetToPoint,
 } from './daemon-chat-lifecycle-instructions-route';
+import { routeChatBotDecisionOverride } from './daemon-chat-bot-decision-route';
 import { assertAutoArchivePatchOnly } from './auto-archive-principal-guard';
 import {
   createChatArchiveEffects,
@@ -2235,6 +2236,10 @@ export function createDesktopRuntime(
       'core.chat.resetToPoint': routeChatResetToPoint(
         options.chatLifecycleRoute,
       ),
+      // CAN-9199 L2-2: served by the daemon chat host only.
+      'core.chat.botDecision.override': routeChatBotDecisionOverride(
+        options.chatLifecycleRoute,
+      ),
     },
   };
   const questionAdapter: DesktopDomainAdapter =
@@ -2850,6 +2855,15 @@ export function createDesktopRuntime(
       (
         await import('../pipelines/daemon-pipeline-owner')
       ).cancelQueuedPipelineInDaemon(operationId, queueId),
+    // CAN-9913 H1: a daemon-run firing's chats and workflows launch here.
+    hookAction: async (request) =>
+      (await import('./daemon-hooks-route')).answerDaemonHookAction(request),
+    // CAN-9913 H2b: and its interactive terminals, until they exit.
+    terminal: async (request, signal, onLines) =>
+      (await import('./daemon-hooks-route')).answerDaemonHookAction(request, {
+        signal,
+        onLines,
+      }),
     onError: (error, context): void => {
       logMainProcessWarn(`[hook-queue] ${context} failed`, error);
     },

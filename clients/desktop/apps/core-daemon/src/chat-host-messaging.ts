@@ -56,6 +56,7 @@ import {
 } from './chat-host-reads';
 import { DaemonRepositoryPortRefusalError } from './chat-repository-port';
 import {
+  chatTurnLaunchRefused,
   readChatTurnLaunchReceipt,
   type DaemonChatTurnAttempts,
   type DaemonChatTurnAttemptsOptions,
@@ -1209,6 +1210,7 @@ export function createDaemonChatMessagingModule(
               admissionGeneration: 1,
             },
             queueEntryId: queuedRow.id,
+            ...(params.launchIntent && { intent: params.launchIntent }),
           });
           return [
             {
@@ -1268,6 +1270,7 @@ export function createDaemonChatMessagingModule(
             eventNamespace: 'initial',
             admissionGeneration: 1,
           },
+          ...(params.launchIntent && { intent: params.launchIntent }),
         });
         return mutations;
       },
@@ -1397,6 +1400,13 @@ export function createDaemonChatMessagingModule(
             throw invalid('Chat command id must match the idempotency key.');
           }
           refuseUnserved(params);
+          // L2-1': a stored launch intent launches later with no press, so
+          // only the proven desktop peer (core.chat.write) may store one.
+          if (
+            params.launchIntent &&
+            !context.caller.grants.includes('core.chat.write')
+          )
+            throw chatTurnLaunchRefused('peer_required');
           readId(params.commandId, 'commandId');
           readId(params.chatId, 'chatId');
           readId(params.messageId, 'messageId');

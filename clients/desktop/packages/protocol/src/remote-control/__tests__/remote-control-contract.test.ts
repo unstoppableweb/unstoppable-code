@@ -2527,6 +2527,8 @@ it('refuses the channels protocol 34 retired, which no catalog or controller nam
     'standalone-chat:load-workspace',
     'standalone-chat:export-project',
     'standalone-chat:import-project',
+    // M1: the renderer saves the hint through preferences:save instead.
+    'telemetry-sharing:dismiss-opt-in-hint',
   ]) {
     expect(getRemoteChannelDispositions().has(channel)).toBe(false);
     expect(getRemoteChannelDisposition(channel)).toBe('blocked');

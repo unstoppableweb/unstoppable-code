@@ -15,13 +15,19 @@ import {
   type AccountDiscordLinkStartResult,
 } from './account-discord-link';
 import {
+  ACCOUNT_LINEAR_LABELS_PATH,
   ACCOUNT_LINEAR_LINK_START_PATH,
   ACCOUNT_LINEAR_LINKS_PATH,
+  accountLinearLabelEnsureInputSchema,
+  accountLinearLabelEnsureResultSchema,
+  accountLinearLabelsSchema,
   accountLinearLinkInputSchema,
   accountLinearLinkPath,
   accountLinearLinksSchema,
   accountLinearLinkStartInputSchema,
   accountLinearLinkStartResultSchema,
+  type AccountLinearLabelEnsureResult,
+  type AccountLinearLabels,
   type AccountLinearLinks,
   type AccountLinearLinkStartResult,
 } from './account-linear-link';
@@ -126,6 +132,16 @@ import {
   type AccountTelegramLinkStartResult,
   type AccountTelegramLinks,
 } from './account-telegram-link';
+import {
+  ACCOUNT_BOT_WEBHOOKS_PATH,
+  accountBotWebhookReadInputSchema,
+  accountBotWebhookReadResultSchema,
+  accountBotWebhookRevokeInputSchema,
+  accountBotWebhookRotateInputSchema,
+  accountBotWebhookRotateResultSchema,
+  type AccountBotWebhookReadResult,
+  type AccountBotWebhookRotateResult,
+} from './account-bot-webhooks';
 import {
   ACCOUNT_WEBHOOK_TOKENS_PATH,
   accountWebhookTokenCreateInputSchema,
@@ -1216,6 +1232,32 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       path: accountLinearLinkPath(input.linkId),
     }),
   }),
+  /**
+   * Bot trigger labels in the linked workspaces, read with the Unstoppable
+   * app (CAN-10221): names only, for Change label.
+   */
+  'account.linear.labels.read': defineSettingsRead({
+    transport: 'backend',
+    input: settingsEmptyInputSchema,
+    result: settingsDtoSchema<AccountLinearLabels>(accountLinearLabelsSchema),
+    request: () => ({ method: 'GET', path: ACCOUNT_LINEAR_LABELS_PATH }),
+  }),
+  /**
+   * A Bot's default `bot:<handle>` label, created by the Unstoppable app in
+   * each linked workspace that lacks it (CAN-10221).
+   */
+  'account.linear.labels.ensure': defineSettingsWrite({
+    transport: 'backend',
+    input: accountLinearLabelEnsureInputSchema,
+    result: settingsDtoSchema<AccountLinearLabelEnsureResult>(
+      accountLinearLabelEnsureResultSchema,
+    ),
+    request: (input) => ({
+      method: 'POST',
+      path: ACCOUNT_LINEAR_LABELS_PATH,
+      body: { name: input.name },
+    }),
+  }),
 
   /* ------------------------------------------------------------------------ */
   /* Connections: Telegram account link (CAN-9005)                            */
@@ -1377,6 +1419,45 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       method: 'POST',
       path: accountWorkflowWebhookTokensPath(input.bindingId),
       body: { name: input.name },
+    }),
+  }),
+
+  /* ------------------------------------------------------------------------ */
+  /* A Bot's webhook URL (CAN-10218), from its Triggers tab                   */
+  /* ------------------------------------------------------------------------ */
+
+  /** Create or Regenerate: earlier URLs of the Bot stop working at once. */
+  'account.webhook.bots.rotate': defineSettingsWrite({
+    transport: 'backend',
+    input: accountBotWebhookRotateInputSchema,
+    result: settingsDtoSchema<AccountBotWebhookRotateResult>(
+      accountBotWebhookRotateResultSchema,
+    ),
+    request: (input) => ({
+      method: 'POST',
+      path: ACCOUNT_BOT_WEBHOOKS_PATH,
+      body: input,
+    }),
+  }),
+  'account.webhook.bots.read': defineSettingsRead({
+    transport: 'backend',
+    input: accountBotWebhookReadInputSchema,
+    result: settingsDtoSchema<AccountBotWebhookReadResult>(
+      accountBotWebhookReadResultSchema,
+    ),
+    request: (input) => ({
+      method: 'GET',
+      path: `${ACCOUNT_BOT_WEBHOOKS_PATH}?webhookId=${encodeURIComponent(input.webhookId)}`,
+    }),
+  }),
+  /** Remove: every URL of the Bot stops working at once. */
+  'account.webhook.bots.revoke': defineSettingsWrite({
+    transport: 'backend',
+    input: accountBotWebhookRevokeInputSchema,
+    result: settingsAcknowledgementSchema,
+    request: (input) => ({
+      method: 'DELETE',
+      path: `${ACCOUNT_BOT_WEBHOOKS_PATH}?botId=${encodeURIComponent(input.botId)}`,
     }),
   }),
 

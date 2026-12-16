@@ -128,9 +128,18 @@ export interface DaemonCanopyToolRoutes {
   register(session: DaemonCanopyToolSession): CanopyToolServerRegistration;
 }
 
+/**
+ * Routes that serve no family, so every tool call fails closed (CAN-9909
+ * G0-3b-2): the worker's Claude turns never hold a route that can write.
+ */
+export interface DaemonCanopyToollessRoutes {
+  register(signal: AbortSignal): CanopyToolServerRegistration;
+}
+
 export interface DaemonCanopyToolServer {
   readonly service: RuntimeService;
   readonly routes: DaemonCanopyToolRoutes;
+  readonly toolless: DaemonCanopyToollessRoutes;
 }
 
 export function createDaemonCanopyToolServer(options: {
@@ -203,6 +212,15 @@ export function createDaemonCanopyToolServer(options: {
           },
         });
       },
+    },
+    toolless: {
+      register: (signal) =>
+        server.register({
+          serverName: options.serverName,
+          served: new Set(),
+          signal,
+          runtime: {},
+        }),
     },
   };
 }

@@ -8,7 +8,12 @@ import {
   writeUserEnvironmentDiagnostic,
 } from '@canopy/core-platform/user-environment';
 import { withW5ProcessFileLocks } from '@canopy/core-platform/w5-process-file-lock';
-import { defineRuntimeModule, type RuntimeModule } from '@canopy/core-runtime';
+import {
+  defineRuntimeModule,
+  type PlatformSecureFileServices,
+  type RuntimeModule,
+} from '@canopy/core-runtime';
+import { createMcpRemovalEvidenceDiskHost } from '@canopy/core-runtime/node/catalog/mcp-removal-evidence-disk';
 import {
   createCoreMcpServerHandlers,
   McpServerDiskRepository,
@@ -48,14 +53,42 @@ function daemonProcessFileLock(
   };
 }
 
-/** The daemon's one MCP server store for a data root (CAN-3166 S11a). */
+function daemonWarn(message: string, error: unknown): void {
+  process.stderr.write(
+    `${JSON.stringify({ level: 'warn', message, error: String(error) })}\n`,
+  );
+}
+
+/**
+ * The daemon's one MCP server store for a data root (CAN-3166 S11a). Its
+ * locked repository also serves forced removal (CAN-10223), so removal, save
+ * and delete serialize on one instance and one W5 lock.
+ */
 export function createDaemonMcpServerRepository(
   dataRoot: string,
+  options?: {
+    /** Private-folder checks for the removal evidence; without it, removal refuses. */
+    secureFiles?: PlatformSecureFileServices;
+  },
 ): McpServerDiskRepository {
-  return new McpServerDiskRepository(dataRoot, {
-    withProcessFileLock: daemonProcessFileLock(dataRoot),
-    rename: renameWithRetry,
-  });
+  const secureFiles = options?.secureFiles;
+  const repository: McpServerDiskRepository = new McpServerDiskRepository(
+    dataRoot,
+    {
+      withProcessFileLock: daemonProcessFileLock(dataRoot),
+      rename: renameWithRetry,
+      warn: daemonWarn,
+      ...(secureFiles && {
+        removalEvidence: createMcpRemovalEvidenceDiskHost({
+          dataRoot,
+          serverPath: (serverId) => repository.serverPath(serverId),
+          secureFiles,
+          rename: renameWithRetry,
+        }),
+      }),
+    },
+  );
+  return repository;
 }
 
 /**
@@ -79,12 +112,23 @@ export function readDaemonMcpServerForCopy(
   };
 }
 
-export function createDaemonMcpServersModule(options: {
+export interface DaemonMcpServers {
+  readonly module: RuntimeModule;
+  /** The module's repository, shared with forced removal (CAN-10223). */
+  readonly repository: McpServerDiskRepository;
+  /** Drops a removed server's cached health and tools. */
+  readonly clearHealthForServer: (serverId: string) => void;
+}
+
+export function createDaemonMcpServers(options: {
   dataRoot: string;
   findAccountConnection?: FindMcpAccountConnection;
-  /** Shared with the account copy's reader, so both use one server lease. */
+  /**
+   * Shared with the account copy's reader and forced removal, so all use one
+   * server lease and one disk lock.
+   */
   repository?: McpServerDiskRepository;
-}): RuntimeModule {
+}): DaemonMcpServers {
   const withProcessFileLock = daemonProcessFileLock(options.dataRoot);
   const repository =
     options.repository ?? createDaemonMcpServerRepository(options.dataRoot);
@@ -132,7 +176,7 @@ export function createDaemonMcpServersModule(options: {
     listDetected: (selections) => probe.listDetected(selections),
   });
 
-  return defineRuntimeModule({
+  const module = defineRuntimeModule({
     name: 'core.catalog.mcpServer',
     plane: 'core',
     definitions: {
@@ -145,5 +189,34 @@ export function createDaemonMcpServersModule(options: {
       instructions: handlers.instructions,
       streams: {},
     },
+    services: [
+      {
+        name: 'core.catalog.mcpServer.publicationRecovery',
+        plane: 'core',
+        required: false,
+        // Awaited only while a journal exists; a failure keeps the journal
+        // for the next disk turn and never fails startup.
+        start: async (signal: AbortSignal): Promise<void> => {
+          try {
+            await repository.recoverPendingPublication(signal);
+          } catch (error) {
+            daemonWarn('MCP publication recovery failed at startup', error);
+          }
+        },
+      },
+    ],
   });
+  return {
+    module,
+    repository,
+    clearHealthForServer: (serverId) => probe.clearHealthForServer(serverId),
+  };
+}
+
+export function createDaemonMcpServersModule(options: {
+  dataRoot: string;
+  findAccountConnection?: FindMcpAccountConnection;
+  repository?: McpServerDiskRepository;
+}): RuntimeModule {
+  return createDaemonMcpServers(options).module;
 }

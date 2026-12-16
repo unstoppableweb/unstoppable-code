@@ -21,12 +21,8 @@ import type {
   AgentSendAdmission,
   TrustedSendCaller,
 } from '../agent-messaging/send-orchestration';
-import type {
-  AgentSenderRuntimeSource,
-  PipelineSenderSource,
-} from '../agent-messaging/sender-context';
+import type { PipelineSenderSource } from '../agent-messaging/sender-context';
 import type { PipelineTrustedCaller } from '../agent-messaging/pipeline-caller';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import type { DesktopEnvironmentPort } from './desktop-environment-port';
 import type { ChatSendAdmissionTab } from '../services/chat-send-admission';
 import { worktreeWatcherChatTurn } from './desktop-watcher-port';
@@ -265,25 +261,6 @@ function sendAdmissions(
   };
 }
 
-/**
- * An agent-originated run's admissions (D11): the recording agent's own, as
- * its scheduled deliveries are admitted, with no attending user or tool turn.
- * Bot agents have no project admission.
- */
-function pipelineAgentAdmissions(
-  agentOrigin: AgentSenderRuntimeSource,
-): Pick<AgentChatSendContext, 'admission' | 'startAdmission'> {
-  if (isBotProjectId(agentOrigin.projectId)) return {};
-  return sendAdmissions(desktopAgentAdmissions, {
-    scope: {
-      workspaceId: agentOrigin.projectId,
-      worktreeId: agentOrigin.worktreeId,
-      chatId: agentOrigin.chatId,
-    },
-    host: unattendedDeliveryHost,
-  });
-}
-
 /** What a pipeline step or an automation's own send may pass to the orchestrations. */
 export type PipelineProjectBotOptions = Pick<
   AgentChatSendContext,
@@ -304,9 +281,10 @@ export type PipelineProjectBotOptions = Pick<
 /**
  * A pipeline step's project or bot write, through the same orchestrations and
  * refusal mapping as the agent port. Not an agent action: a pipeline has no
- * calling chat, so it is authorized by its run's owner and, when an agent
- * started the run, that agent's admission. Never reachable from an agent
- * surface or catalog.
+ * calling chat, so it is authorized by its run's owner, and an agent that
+ * wrote or started the run must still be current. It sends with the step's
+ * target and approvals, never that agent's admission. Never reachable from an
+ * agent surface or catalog.
  */
 export async function dispatchPipelineProjectBotAction(
   action: ProjectAction | BotAction,
@@ -331,13 +309,10 @@ export async function runPipelineProjectBotAction(
 ): Promise<
   AcceptedInputReceipt | SteeredInputReceipt | CreatedTaskChatReceipt
 > {
-  const sendContext: AgentChatSendContext = {
-    caller,
-    ...(caller.source.agentOrigin
-      ? pipelineAgentAdmissions(caller.source.agentOrigin)
-      : {}),
-    ...options,
-  };
+  // A run an agent wrote or started sends with the step's target and
+  // approvals, not the agent's: no agent admission applies to its messages
+  // or the chats it starts.
+  const sendContext: AgentChatSendContext = { caller, ...options };
   switch (action.type) {
     case 'projects.send_message':
     case 'bots.send_message': {
@@ -561,13 +536,11 @@ function pipelineCreationSource(
  */
 export function createDesktopPipelineProjectBotPort(
   caller: PipelineTrustedCaller,
-  admissions: () => Promise<DesktopAgentAdmissions> = desktopAgentAdmissions,
   plannedTaskId?: string,
 ): AgentProjectBotPort<CanopyInjectedToolRuntime> {
   return {
     async dispatch(
       action,
-      call,
     ): Promise<Omit<AgentActionResponse<string>, 'requestId'>> {
       if (
         action.type !== 'projects.create_task' &&
@@ -577,17 +550,6 @@ export function createDesktopPipelineProjectBotPort(
           'unsupported_action',
           `${action.type} isn't available to pipelines yet.`,
         );
-      const origin = caller.agentOrigin;
-      const originCall: DesktopAgentActionCall | undefined = origin
-        ? {
-            scope: {
-              workspaceId: origin.projectId,
-              worktreeId: origin.worktreeId,
-              chatId: origin.chatId,
-            },
-            host: call.host,
-          }
-        : undefined;
       // No first message, so no pipeline sender is ever built from `source`.
       if (action.initialMessage !== undefined)
         throw new AgentPortError(
@@ -600,14 +562,6 @@ export function createDesktopPipelineProjectBotPort(
         ...(await dispatchAgentChatCreation(action, {
           caller: { kind: 'pipeline', source: pipelineCreationSource(caller) },
           ...(plannedTaskId !== undefined ? { plannedTaskId } : {}),
-          // Agent-originated runs: a created chat starts within the origin
-          // agent's approvals, so that agent's later sends to it are admitted.
-          ...(originCall
-            ? {
-                startAdmission: sendAdmissions(admissions, originCall)
-                  .startAdmission,
-              }
-            : {}),
         })),
       }));
     },

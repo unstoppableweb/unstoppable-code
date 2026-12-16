@@ -392,7 +392,7 @@ export const PROJECT_ACTION_CATALOG: readonly AgentActionCatalogEntry<
         'thinkingLevel',
         'string',
         false,
-        'A thinking level the chosen model (or the project default) lists in models.list.',
+        'Choose from thinkingLevels in models.list for the selected or default model. Only eligible native Codex chats support persistent.',
       ),
       field(
         'watchers',
@@ -476,7 +476,7 @@ export const PROJECT_ACTION_CATALOG: readonly AgentActionCatalogEntry<
         'thinkingLevel',
         'string',
         false,
-        'A thinking level the chosen model (or the project default) lists in models.list. Always creates a new chat.',
+        'Choose from thinkingLevels in models.list for the selected or default model. Only eligible native Codex chats support persistent. Always creates a new chat.',
       ),
       field(
         'watchers',

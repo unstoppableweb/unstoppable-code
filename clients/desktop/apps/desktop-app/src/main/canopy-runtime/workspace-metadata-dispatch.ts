@@ -4,7 +4,6 @@ import {
   CORE_WORKSPACE_METADATA_GRANTS,
   CoreWorkspacePlanDetectionUpdateParamsSchema,
   CoreWorkspacePrivateMemoryUpdateParamsSchema,
-  CoreWorkspaceUpdateParamsSchema,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
@@ -35,11 +34,11 @@ import {
   type WorkspacePlanDetectionUpdateRequest,
   type WorktreeHooksSetPausedOutcome,
 } from '../lib/workspace-script-hook-settings';
-import type { WorkspaceRetentionUpdateOutcome } from '../lib/workspace-retention';
 import type { WorktreeUpdateOutcome } from '../lib/worktree-update';
 import type { WorkspacePluginsUpdateOutcome } from '../lib/workspace-plugin-defaults';
 import type { CoworkSettingsUpdateOutcome } from '../lib/cowork-workspace-crud';
 import {
+  admitWorkspaceUpdate,
   mayHaveBeenSaved,
   routeWorkspacePlanDetectionUpdate,
   routeWorkspacePrivateMemoryUpdate,
@@ -63,8 +62,8 @@ import type { DesktopCanopyDispatcher } from './desktop-runtime';
 /*
  * `core.workspace.update` and `core.workspace.reorder` are no projections:
  * only the daemon decides them (CAN-9912 C1), through `saveMetadata`,
- * `saveOrder` and `saveWorkspaceOrder` below; only the Cowork save's
- * presentation part (`updateCoworkMetadata`) still projects #3.
+ * `admitCoworkPresentation` (CAN-10226), `saveOrder` and `saveWorkspaceOrder`
+ * below.
  *
  * The IPC projections of the registered `core.workspace.*` metadata commands
  * (W7a, CAN-5523). Each dispatches its operation with `core.workspace.write`
@@ -82,8 +81,6 @@ type AddedRepository = WorkspaceRepoData & {
 };
 
 interface ProjectedOutcomes {
-  // The caller's own outcome type; the handler never reads it.
-  'core.workspace.update': unknown;
   'core.workspace.planDetection.update': void;
   'core.workspace.privateMemory.update': WorkspacePrivateMemoryUpdateOutcome;
   'core.workspace.repository.add': AddedRepository;
@@ -91,7 +88,6 @@ interface ProjectedOutcomes {
   // The guarded commands (W7b-1b and 1c, workspace-guarded-dispatch.ts).
   'core.workspace.hooks.update': void;
   'core.workspace.plugins.update': WorkspacePluginsUpdateOutcome;
-  'core.workspace.retention.update': WorkspaceRetentionUpdateOutcome;
   'core.workspace.cowork.update': CoworkSettingsUpdateOutcome;
   'core.worktree.update': WorktreeUpdateOutcome;
   'core.worktree.reorder': void;
@@ -253,7 +249,7 @@ function wirePatch(
   return undefined;
 }
 
-/** `core.workspace.update`'s name bound (its params and its result). */
+/** A metadata save's name bound, a code project's in the daemon (#13245). */
 const CORE_WORKSPACE_NAME_MAX_LENGTH = 256;
 
 /**
@@ -375,17 +371,16 @@ export interface ProjectedWorkspaceMetadataCommands {
     request: WorkspaceMetadataUpdateRequest & { source: RoutedMetadataSource },
   ): Promise<void>;
   /**
-   * #3 for the name, color and Always show part of a mixed Cowork save,
-   * whose `run` writes that part; its Cowork settings project #12 first
-   * (W7b-1c, A28'(a)).
+   * Admits the name, color and Always show part of a window's or Remote
+   * Control bridge's Cowork save with nothing sent, and returns its save:
+   * only the daemon decides it, as `saveMetadata` (CAN-10226). Admitted
+   * before any part of the save writes; it records no workspace CRUD event
+   * (the save records its own).
    */
-  updateCoworkMetadata<T>(
-    request: {
-      workspaceId: string;
-      patch: Pick<WorkspaceMetadataPatch, 'name' | 'color' | 'alwaysShow'>;
-    },
-    run: () => Promise<T>,
-  ): Promise<T>;
+  admitCoworkPresentation(request: {
+    workspaceId: string;
+    patch: Pick<WorkspaceMetadataPatch, 'name' | 'color' | 'alwaysShow'>;
+  }): () => Promise<void>;
   /** A drag move: only the daemon decides it (CAN-9912 C1). */
   saveOrder(request: WorkspaceMoveRequest & W5BoundaryOptions): Promise<void>;
   /**
@@ -441,30 +436,6 @@ export function projectedWorkspaceMetadataCommands(
 ): ProjectedWorkspaceMetadataCommands {
   const caller = withWriteGrant(target.caller);
   const { dispatcher } = target;
-  /** #3 for one workspace's patch, running `run` as its host request. */
-  function projectUpdate<T>(
-    request: W5BoundaryOptions & {
-      workspaceId: string;
-      patch: WorkspaceMetadataPatch;
-    },
-    run: () => Promise<T>,
-  ): Promise<T> {
-    const idempotencyKey = randomUUID();
-    const params = CoreWorkspaceUpdateParamsSchema.safeParse({
-      workspaceId: request.workspaceId,
-      ...revision(request),
-      patch: wirePatch(request.patch),
-      _meta: { idempotencyKey },
-    });
-    if (!params.success) return run();
-    const projection: WorkspaceMetadataProjection<T> = { run };
-    return project({ 'core.workspace.update': projection }, projection, () =>
-      dispatcher.instruction('core.workspace.update', params.data, {
-        caller,
-        metadata: { idempotencyKey },
-      }),
-    );
-  }
   const routeCaller = target.caller;
   function addRepository(
     request: W5BoundaryOptions & {
@@ -518,8 +489,8 @@ export function projectedWorkspaceMetadataCommands(
           'invalid-patch',
           'Invalid start page',
         );
-      // The wire (and the decided result) carry a name of at most 256
-      // characters; a longer one is refused before any send.
+      // A longer name is refused before any send, a Cowork row's too
+      // (CAN-9912 C1); chat-project:update keeps Cowork names unbounded.
       if (
         typeof patch.name === 'string' &&
         patch.name.length > CORE_WORKSPACE_NAME_MAX_LENGTH
@@ -558,7 +529,32 @@ export function projectedWorkspaceMetadataCommands(
           source: request.source,
         });
     },
-    updateCoworkMetadata: projectUpdate,
+    admitCoworkPresentation(request) {
+      // No name bound here: a Cowork project keeps any name its settings
+      // save always stored; the daemon bounds a code project's.
+      let send: () => Promise<unknown>;
+      try {
+        send = admitWorkspaceUpdate(
+          {
+            workspaceId: request.workspaceId,
+            // The daemon refuses a code project, as the Cowork writer did.
+            requireKind: 'cowork',
+            patch: wirePatch(request.patch) ?? {},
+          },
+          routeCaller,
+        );
+      } catch (error) {
+        throw asMetadataRefusal(error);
+      }
+      return () =>
+        strictSave(
+          [
+            { kind: 'index' },
+            { kind: 'manifest', workspaceId: request.workspaceId },
+          ],
+          send,
+        );
+    },
     async saveOrder(request) {
       await strictSave([{ kind: 'index' }], () =>
         routeWorkspaceReorder(

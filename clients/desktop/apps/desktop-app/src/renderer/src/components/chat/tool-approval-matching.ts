@@ -4,6 +4,7 @@ import {
   turnFileWritePaths,
 } from '@canopy/desktop-shared/lib/turn-files';
 import {
+  canGroupStepMessage,
   NO_TOOL_APPROVAL_WAIT,
   parseMcpToolName,
   unwrapShellWrappedCommand,
@@ -56,7 +57,9 @@ function collectCandidates(messages: readonly DisplayMessage[]): Candidate[] {
     }
   };
   for (const message of messages) {
-    if (message.role === 'assistant') visit(message.blocks, null);
+    if (canGroupStepMessage(message.role, message.blocks)) {
+      visit(message.blocks, null);
+    }
   }
   return candidates;
 }

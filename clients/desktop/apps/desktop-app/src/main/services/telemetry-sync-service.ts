@@ -866,19 +866,33 @@ export interface TelemetrySummariesSharing {
   readonly prohibited: boolean;
 }
 
+/** Whether a chat turn armed a watcher or wakeup for its own chat. */
+export type TelemetryTurnWakeSource = (turn: {
+  projectId: string;
+  worktreeId: string;
+  chatId: string;
+  startedAt: string;
+  completedAt: string | undefined;
+}) => Promise<boolean>;
+
 export interface TelemetrySyncServiceDeps {
   /**
    * Relay device id of this computer when its relay key is already loaded.
    * Read at request build time so an id loaded after construction is sent.
    */
   getRelayDeviceId?: () => string | null;
+  /** Read when a finished chat turn is queued; absent means never waiting. */
+  turnArmedWake?: TelemetryTurnWakeSource;
 }
 
 export class TelemetrySyncService {
   private readonly getRelayDeviceId: () => string | null;
+  private readonly turnArmedWake: TelemetryTurnWakeSource;
 
   constructor(deps: TelemetrySyncServiceDeps = {}) {
     this.getRelayDeviceId = deps.getRelayDeviceId ?? ((): null => null);
+    this.turnArmedWake =
+      deps.turnArmedWake ?? ((): Promise<boolean> => Promise.resolve(false));
   }
 
   private started = false;
@@ -1588,6 +1602,19 @@ export class TelemetrySyncService {
     if (payload.body !== undefined) {
       payload.contentHash = sha256(payload.body);
     }
+    if (
+      entry.chatId !== undefined &&
+      payload.turnSource !== undefined &&
+      (await this.readTurnArmedWake({
+        projectId,
+        worktreeId,
+        chatId: entry.chatId,
+        startedAt: entry.startedAt,
+        completedAt: entry.completedAt,
+      }))
+    ) {
+      payload.awaitingWake = true;
+    }
 
     const target = this.ensurePending(
       projectId,
@@ -1609,6 +1636,18 @@ export class TelemetrySyncService {
     );
     await this.persistQueue();
     this.scheduleFlush(pendingWorktreeKey(target));
+  }
+
+  /** A failed read counts as not waiting: at worst one extra push. */
+  private async readTurnArmedWake(
+    turn: Parameters<TelemetryTurnWakeSource>[0],
+  ): Promise<boolean> {
+    try {
+      return await this.turnArmedWake(turn);
+    } catch (error) {
+      logMainProcessWarn("Failed to read a turn's armed watchers", error);
+      return false;
+    }
   }
 
   private async handlePlanChange(plan: TrackedPlanData): Promise<void> {
@@ -4865,6 +4904,19 @@ export class TelemetrySyncService {
 
 let service: TelemetrySyncService | null = null;
 let relayDeviceIdSource: () => string | null = (): null => null;
+let turnWakeSource: TelemetryTurnWakeSource = (): Promise<boolean> =>
+  Promise.resolve(false);
+
+/**
+ * Sets where the singleton reads whether a chat turn armed a watcher or
+ * wakeup. Wired by the main entry, so this module never imports the watcher
+ * graph.
+ */
+export function setTelemetryTurnWakeSource(
+  source: TelemetryTurnWakeSource,
+): void {
+  turnWakeSource = source;
+}
 
 /**
  * Sets where the singleton reads this computer's relay device id. Wired by
@@ -4881,6 +4933,7 @@ export function getTelemetrySyncService(): TelemetrySyncService {
   if (!service) {
     service = new TelemetrySyncService({
       getRelayDeviceId: (): string | null => relayDeviceIdSource(),
+      turnArmedWake: (turn): Promise<boolean> => turnWakeSource(turn),
     });
   }
   return service;

@@ -529,6 +529,8 @@ describe('Collection store paths (CAN-9911)', () => {
       /collection_configs.*unadmitted_writer/,
     );
 
+    // Daemon-owned since CAN-10233: the daemon still needs the admitted
+    // store module, and Electron main is refused whatever module it names.
     const nonAdmittedIndex = {
       namespace: 'collections_index',
       writer: 'daemon',
@@ -543,25 +545,34 @@ describe('Collection store paths (CAN-9911)', () => {
       writeFileAtomicallySync(dataIndex, '{}', {
         admittedWriter: nonAdmittedIndex,
       }),
-    ).toThrow(/collections_index.*unlisted_writer/);
+    ).toThrow(/collections_index.*unadmitted_writer/);
     await expect(
       writeFileAtomically(dataIndex, '{}', {
         admittedWriter: nonAdmittedIndex,
       }),
-    ).rejects.toThrow(/collections_index.*unlisted_writer/);
+    ).rejects.toThrow(/collections_index.*unadmitted_writer/);
     expect(() =>
       writeFileAtomicallySync(dataConfig, '{}', {
         admittedWriter: nonAdmittedConfig,
       }),
-    ).toThrow(/collection_configs.*unlisted_writer/);
+    ).toThrow(/collection_configs.*daemon_owned/);
     await expect(
       writeFileAtomically(dataConfig, '{}', {
         admittedWriter: nonAdmittedConfig,
       }),
-    ).rejects.toThrow(/collection_configs.*unlisted_writer/);
+    ).rejects.toThrow(/collection_configs.*daemon_owned/);
 
     expect(existsSync(dataIndex)).toBe(false);
     expect(existsSync(dataConfig)).toBe(false);
+
+    await writeFileAtomically(dataConfig, '{"version":2}', {
+      admittedWriter: {
+        namespace: 'collection_configs',
+        writer: 'daemon',
+        module: ADMITTED_STORE_MODULE,
+      },
+    });
+    expect(readFileSync(dataConfig, 'utf8')).toBe('{"version":2}');
 
     // Before canopy-paths registers a root, the sync writer stays unfenced.
     jest.isolateModules(() => {

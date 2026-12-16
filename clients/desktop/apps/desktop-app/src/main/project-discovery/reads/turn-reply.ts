@@ -87,12 +87,15 @@ async function findTurn(
   throw scanBudgetExceeded();
 }
 
-export async function readTurnReply(
-  address: ProjectChatAddress | BotChatAddress,
+/**
+ * The turn's final reply in one chat's transcript, for a scope main has
+ * already authorized (a Bot's own Events tab, CAN-10221); `readTurnReply`
+ * adds the caller's binding checks around it.
+ */
+export async function readTurnReplyInScope(
+  context: Pick<ChatReadContext, 'scope'>,
   turnId: string,
-  caller: ProjectDiscoveryCaller,
 ): Promise<TurnReplyRead> {
-  const { binding, context } = await resolveBinding(address, caller);
   const reader = new TranscriptReader(context);
   const found = await findTurn(reader, turnId);
   const complete = found?.turn.complete === true;
@@ -101,11 +104,14 @@ export async function readTurnReply(
       ? finalAssistantMessageInTurn(found.page, found.turn)
       : undefined;
   await reader.verifyRevision();
-  if ((await resolveBinding(address, caller)).binding !== binding)
-    throw new DiscoveryError(
-      'cursor_context_changed',
-      'This history context changed. Restart the read.',
-    );
+  return replyOf(complete, message, turnId);
+}
+
+function replyOf(
+  complete: boolean,
+  message: PersistedChatMessage | undefined,
+  turnId: string,
+): TurnReplyRead {
   if (!complete) return { kind: 'not_settled' };
   const visible = message ? serializeVisibleReadMessage(message, turnId) : null;
   if (!message || !visible) return { kind: 'no_reply' };
@@ -118,4 +124,19 @@ export async function readTurnReply(
       fullText: visibleMessageRawText(message),
     },
   };
+}
+
+export async function readTurnReply(
+  address: ProjectChatAddress | BotChatAddress,
+  turnId: string,
+  caller: ProjectDiscoveryCaller,
+): Promise<TurnReplyRead> {
+  const { binding, context } = await resolveBinding(address, caller);
+  const read = await readTurnReplyInScope(context, turnId);
+  if ((await resolveBinding(address, caller)).binding !== binding)
+    throw new DiscoveryError(
+      'cursor_context_changed',
+      'This history context changed. Restart the read.',
+    );
+  return read;
 }

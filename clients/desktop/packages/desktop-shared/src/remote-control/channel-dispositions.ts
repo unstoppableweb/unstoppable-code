@@ -230,7 +230,6 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     cursorApprovalCheckCancel: 'tunnel',
     preferencesChanged: 'tunnel',
     telemetrySharingEnableForFeature: 'tunnel',
-    telemetrySharingDismissOptInHint: 'tunnel',
     preferencesSynced: 'tunnel',
     activityChangedFiles: 'tunnel',
     activityRevertFile: 'tunnel',
@@ -1244,9 +1243,12 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     // that computer's, as is the block list a removal writes.
     slackInterestListTerms: 'tunnel',
     slackInterestRemoveTerm: 'tunnel',
-    // CAN-8304: re-reads this computer's own Bot list after a registry commit;
-    // Remote Control reads `bots:list` on demand and has no Bots list client.
-    botsChanged: 'blocked',
+    // CAN-8304: re-reads this computer's own Bot list after a registry commit.
+    // CAN-10020: a phone reads the Orchestrator's name and avatar again from
+    // `bots:list` on it, and the host also sends it to a phone when a Bot
+    // picture's upload finishes or the sign-in changes. A payloadless cue,
+    // for phones only (`controller-profile.ts`).
+    botsChanged: 'tunnel',
     // CAN-7405: the New Bot dialog creates a Bot as this computer's person,
     // so only this computer's own windows reach it; main refuses bridges too.
     // A browser create route is a separate decision (parity registry).
@@ -1591,6 +1593,10 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     workflowWebhooksHealth: 'tunnel',
     workflowWebhooksStart: 'tunnel',
     workflowWebhooksStatus: 'tunnel',
+    // The cloud's Bot trigger events (CAN-10221), served by the host session
+    // itself to a `bot-triggers` session only, never through the bridge
+    // window; every other controller is refused it.
+    botTriggersDeliver: 'tunnel',
   };
 
 export const PIPELINE_REMOTE_DISPOSITIONS: RemoteDispositions<

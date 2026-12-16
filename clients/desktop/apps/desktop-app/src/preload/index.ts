@@ -2305,8 +2305,6 @@ const canopyApi: CanopyApi = {
   },
   enableDataSharingForFeature: (request) =>
     ipcRenderer.invoke(IPC_CHANNELS.telemetrySharingEnableForFeature, request),
-  dismissDataSharingOptInHint: (request) =>
-    ipcRenderer.invoke(IPC_CHANNELS.telemetrySharingDismissOptInHint, request),
   onDeepLinkPrivacyOptInOpen: (cb) => {
     const handler = (
       _event: Electron.IpcRendererEvent,

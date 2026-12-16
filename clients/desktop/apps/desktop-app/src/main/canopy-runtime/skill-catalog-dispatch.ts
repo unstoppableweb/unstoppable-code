@@ -25,15 +25,9 @@ import { SkillServiceResultError } from './core-skill-catalog-host';
 import { getDesktopCanopyRuntime } from './desktop-runtime-access';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 import { preserveRuntimeCauseError } from './runtime-cause-error';
+import { SKILL_CATALOG_DESKTOP_CALLER } from './skill-catalog-caller';
 
-/** Electron main acting for the desktop window's skill pages. */
-export const SKILL_CATALOG_DESKTOP_CALLER: CanopyCallerDescriptor = {
-  principalId: 'local-desktop-user',
-  clientInstanceId: 'electron-main-skill-catalog',
-  authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-  interfaceKind: 'desktop',
-  grants: [CATALOG_GRANTS.read, CATALOG_GRANTS.write],
-};
+export { SKILL_CATALOG_DESKTOP_CALLER };
 
 /** The Portal reading a skill for a paired browser. */
 export const SKILL_CATALOG_REMOTE_CONTROL_CALLER: CanopyCallerDescriptor = {

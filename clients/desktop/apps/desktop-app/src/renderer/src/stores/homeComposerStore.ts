@@ -955,6 +955,12 @@ interface HomeComposerData {
    */
   pluginSelectionsEdited: boolean;
   attachments: AttachmentMeta[];
+  /**
+   * The scope each staged attachment was imported under, by path. A branch
+   * change keeps the draft's attachments, so the current target need not be
+   * where a file lives; the media viewer reads its videos through this.
+   */
+  attachmentImportTargets: Readonly<Record<string, HomeAttachmentTarget>>;
   /** Files for a cloud project's first message, in the order picked. */
   cloudFiles: HomeCloudFile[];
   /** A restored draft's files to attach again (CAN-6798). */
@@ -1217,6 +1223,7 @@ function createInitialData(): HomeComposerData {
     manualPluginSelections: createEmptySelections(),
     pluginSelectionsEdited: false,
     attachments: [],
+    attachmentImportTargets: {},
     cloudFiles: [],
     restoreNotice: null,
     outboxCards: [],
@@ -1436,7 +1443,11 @@ export interface HomeComposerState extends HomeComposerData {
    * eligibility and the send path consume the same fresh selections.
    */
   syncWorkspaceDefaultPluginSelections: () => void;
-  addAttachments: (attachments: AttachmentMeta[]) => void;
+  /** `importTarget` is the scope the files were imported under. */
+  addAttachments: (
+    attachments: AttachmentMeta[],
+    importTarget?: HomeAttachmentTarget,
+  ) => void;
   removeAttachment: (absolutePath: string) => void;
   /**
    * Adds the files a cloud project's message would take, up to its limit,
@@ -1607,6 +1618,7 @@ export const useHomeComposerStore = create<HomeComposerState>((set, get) => ({
       // `home-draft` (or worktree) attachment dir — they don't carry over to
       // a newly selected workspace.
       attachments: [],
+      attachmentImportTargets: {},
       // Picked files for a cloud project go to whichever cloud project is
       // chosen, by the same rules; a local project stages its own.
       cloudFiles:
@@ -1934,7 +1946,7 @@ export const useHomeComposerStore = create<HomeComposerState>((set, get) => ({
     set({ pluginSelections: next });
   },
 
-  addAttachments: (attachments): void => {
+  addAttachments: (attachments, importTarget): void => {
     set((state) => {
       const existingPaths = new Set(
         state.attachments.map((attachment) => attachment.absolutePath),
@@ -1942,7 +1954,22 @@ export const useHomeComposerStore = create<HomeComposerState>((set, get) => ({
       const additions = attachments.filter(
         (attachment) => !existingPaths.has(attachment.absolutePath),
       );
-      return { attachments: [...state.attachments, ...additions] };
+      return {
+        attachments: [...state.attachments, ...additions],
+        ...(importTarget === undefined
+          ? {}
+          : {
+              attachmentImportTargets: {
+                ...state.attachmentImportTargets,
+                ...Object.fromEntries(
+                  additions.map((attachment) => [
+                    attachment.absolutePath,
+                    { ...importTarget },
+                  ]),
+                ),
+              },
+            }),
+      };
     });
   },
 
@@ -1950,6 +1977,11 @@ export const useHomeComposerStore = create<HomeComposerState>((set, get) => ({
     set((state) => ({
       attachments: state.attachments.filter(
         (attachment) => attachment.absolutePath !== absolutePath,
+      ),
+      attachmentImportTargets: Object.fromEntries(
+        Object.entries(state.attachmentImportTargets).filter(
+          ([path]) => path !== absolutePath,
+        ),
       ),
     }));
   },
@@ -2004,6 +2036,8 @@ export const useHomeComposerStore = create<HomeComposerState>((set, get) => ({
         ...reference,
       })),
       attachments: [...restored.attachments],
+      // A restored draft does not say where its files were imported.
+      attachmentImportTargets: {},
       restoreNotice: restored.notice,
       // A restored draft carries no workflow pick, so an earlier composer's
       // must not ride along with it.
@@ -2040,6 +2074,7 @@ export const useHomeComposerStore = create<HomeComposerState>((set, get) => ({
       text: '',
       fileReferences: [],
       attachments: [],
+      attachmentImportTargets: {},
       cloudFiles: [],
       scheduledSendDraft: null,
       draftGeneration: state.draftGeneration + 1,

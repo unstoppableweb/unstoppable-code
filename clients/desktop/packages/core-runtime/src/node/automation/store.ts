@@ -3,10 +3,13 @@ import { lstat, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   AUTOMATION_STATE_KNOWN_FIELDS,
+  AutomationStateCommitSchema,
   AutomationStateResultSchema,
   AUTOMATION_RUN_ARCHIVE_MAX_PAGE_SIZE,
   StoredAutomationRunSchema,
   type AutomationEdit,
+  type AutomationRunSettle,
+  type AutomationRunSettled,
   type AutomationStateCommit,
   type AutomationStateResult,
   type AutomationRunFind,
@@ -21,6 +24,8 @@ import {
   type FlushAutomationDirectory,
 } from './backup';
 import { automationRunArchiveFilePath } from './run-archive';
+import { keptRecentRuns, storedActivities } from './scheduler';
+import { applyRunEnd } from './settlement';
 import {
   AutomationRunArchiveWriter,
   isAutomationRunArchiveRecord,
@@ -129,8 +134,18 @@ export class AutomationStore {
     signal: AbortSignal,
     edit?: AutomationEdit,
   ): Promise<{ revision: string; updatedAt: string }> {
-    return this.enqueue(signal, true, async () => {
-      const current = await this.load();
+    return this.enqueue(signal, true, async () =>
+      this.save(await this.load(), input, signal, edit),
+    );
+  }
+
+  private async save(
+    current: AutomationStateResult,
+    input: AutomationStateCommit,
+    signal: AbortSignal,
+    edit?: AutomationEdit,
+  ): Promise<{ revision: string; updatedAt: string }> {
+    {
       if (current.revision !== input.expectedRevision)
         throw new CanopyOperationError({
           kind: 'conflict',
@@ -238,6 +253,97 @@ export class AutomationStore {
         await unlink(stage).catch(whenMissing(undefined));
       }
       return { revision: digest(text), updatedAt };
+    }
+  }
+
+  /**
+   * CAN-9910 A2-core: ends a running run with main's decisions in one
+   * commit: its history record first, then its row and its routine's result.
+   * The first end wins: a run that already ended (in the row, or in history
+   * after a save that failed) keeps that end, and a replay changes nothing.
+   */
+  settle(
+    { run, review }: AutomationRunSettle,
+    signal: AbortSignal,
+  ): Promise<AutomationRunSettled> {
+    return this.enqueue(signal, true, async () => {
+      await this.checkArchive(run.activityId);
+      const current = await this.load();
+      const state = current.state;
+      const rows = state?.recentRuns ?? [];
+      const index = rows.findIndex(
+        (row) =>
+          (row as { id?: unknown } | null)?.id === run.id &&
+          (row as { activityId?: unknown }).activityId === run.activityId,
+      );
+      const hot =
+        index === -1
+          ? undefined
+          : StoredAutomationRunSchema.safeParse(rows[index]).data;
+      const archived = await this.archive.findRun(run.activityId, run.id);
+      const activities = state ? storedActivities(state) : [];
+      const before = activities.find((row) => row.id === run.activityId);
+      const unchanged = (
+        ended: CoreAutomationRunRecord,
+      ): AutomationRunSettled => ({
+        settled: false,
+        run: StoredAutomationRunSchema.parse(ended),
+        activity: (before as AutomationRunSettled['activity']) ?? null,
+        previousRevision: current.revision,
+        revision: current.revision,
+      });
+      if (hot && hot.status !== 'running') return unchanged(hot);
+      const first =
+        archived && archived.status !== 'running' ? archived : undefined;
+      if (!hot && !archived)
+        throw new CanopyOperationError({
+          kind: 'conflict',
+          code: 'core.automation.revisionChanged',
+          message: 'The run is no longer saved.',
+          retry: { kind: 'never' },
+        });
+      if (!hot && first) return unchanged(first);
+      const ended = first ?? run;
+      if (!isAutomationRunArchiveRecord(ended))
+        throw new CanopyOperationError({
+          kind: 'invalid_argument',
+          message: 'Invalid automation run.',
+          retry: { kind: 'never' },
+        });
+      if (!first) await this.archive.appendRun(ended);
+      if (!state) return { ...unchanged(ended), settled: true };
+      const after =
+        before && applyRunEnd(before, ended, first ? undefined : review);
+      const parsed = AutomationStateCommitSchema.safeParse({
+        expectedRevision: current.revision,
+        activities: state.activities.map((row) =>
+          row === before ? after : row,
+        ),
+        recentRuns: keptRecentRuns(
+          rows
+            .map((row, at) => (at === index ? ended : row))
+            .filter(
+              (row): row is CoreAutomationRunRecord =>
+                StoredAutomationRunSchema.safeParse(row).success,
+            ),
+        ),
+        removedScheduleHistory: state.removedScheduleHistory,
+        pendingGrantRevocations: state.pendingGrantRevocations,
+      });
+      if (!parsed.success)
+        throw new CanopyOperationError({
+          kind: 'invalid_argument',
+          message: 'The run end is not committable.',
+          retry: { kind: 'never' },
+        });
+      const { revision } = await this.save(current, parsed.data, signal);
+      return {
+        settled: true,
+        run: StoredAutomationRunSchema.parse(ended),
+        activity: (after as AutomationRunSettled['activity']) ?? null,
+        previousRevision: current.revision,
+        revision,
+      };
     });
   }
 

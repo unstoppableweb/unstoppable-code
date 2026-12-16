@@ -1685,7 +1685,11 @@ export function getMcpServersIndexFilePath(): string {
   return join(getMcpServersDir(), 'index.json');
 }
 
-/** Private removal custody, excluded from ordinary diagnostics and exports. */
+/**
+ * Private removal custody, excluded from ordinary diagnostics and exports.
+ * Core-daemon is its only writer (CAN-10223); main keeps this path only as
+ * the storage-ownership row's resolver and never writes it.
+ */
 export function getMcpRemovalEvidenceDir(): string {
   return join(getMcpServersDir(), 'removal-evidence');
 }

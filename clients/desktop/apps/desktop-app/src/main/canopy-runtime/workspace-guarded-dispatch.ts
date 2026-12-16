@@ -3,7 +3,6 @@ import {
   CoreWorkspaceCoworkUpdateParamsSchema,
   CoreWorkspaceHooksUpdateParamsSchema,
   CoreWorkspacePluginsUpdateParamsSchema,
-  CoreWorkspaceRetentionUpdateParamsSchema,
   CoreWorktreeHooksSetPausedParamsSchema,
   CoreWorktreeReorderParamsSchema,
   CoreWorktreeUpdateParamsSchema,
@@ -23,8 +22,7 @@ import {
   type WorktreeHooksSetPausedRequest,
 } from '../lib/workspace-script-hook-settings';
 import {
-  updateWorkspaceRetention,
-  withWorkspaceRetentionHold,
+  validateWorkspaceRetentionPatch,
   WorkspaceRetentionRefusedError,
   type WorkspaceRetentionUpdateOutcome,
   type WorkspaceRetentionUpdateRequest,
@@ -41,6 +39,7 @@ import {
   isRefusedCoworkSettingsDecision,
   prepareCoworkSettingsDaemonSave,
   reconcileCoworkSettingsAfterDaemonSave,
+  refuseUnwritableCoworkScope,
   updateCoworkWorkspaceSettings,
   withCoworkSettingsHold,
   type CoworkSettingsUpdateOutcome,
@@ -54,8 +53,8 @@ import {
   type WorktreeUpdateOutcome,
   type WorktreeUpdateRequest,
 } from '../lib/worktree-update';
+import { isDaemonRoutableWindowCaller } from './daemon-routable-caller';
 import {
-  isDaemonCoworkSettingsRoutable,
   routeCoworkSettingsUpdate,
   routeWorkspaceRetentionUpdate,
   routeWorkspacePluginDefaultsUpdate,
@@ -73,9 +72,12 @@ import {
 } from './workspace-metadata-dispatch';
 
 /*
+ * #11 retention is no projection: only the daemon decides it (CAN-4414),
+ * through `routeWorkspaceRetentionUpdate`.
+ *
  * The IPC projections of the registered guarded commands (W7b-1b, CAN-5549):
- * #7 hooks, #11 retention, #22 worktree update, #23 move and #26 paused
- * hooks; and (W7b-1c, CAN-5568) #9 plugins and #12 Cowork settings. As the
+ * #7 hooks, #22 worktree update, #23 move and #26 paused hooks; and (W7b-1c,
+ * CAN-5568) #9 plugins and #12 Cowork settings. As the
  * W7a metadata projections do, each dispatches its operation with that
  * operation's grant added for this call and a fresh dispatcher key, and
  * hands the handler the exact host request today's caller makes
@@ -331,50 +333,45 @@ export function projectedWorkspaceGuardedCommands(
       );
     },
     async updateCoworkSettings(request) {
-      // CAN-9912: the local window's own save, decided by the daemon where
-      // selected, under the workspace queue and archive lock main holds
-      // against its own deletions and archive operations.
-      if (
-        request.idempotencyKey === undefined &&
-        isDaemonCoworkSettingsRoutable(caller, request.projectId)
-      ) {
+      // CAN-9912, CAN-9913: a local window's save, keyed or not, is decided
+      // only by the daemon, under the workspace queue and archive lock main
+      // holds against its own deletions and archive operations.
+      if (isDaemonRoutableWindowCaller(caller)) {
+        refuseUnwritableCoworkScope(request.projectId);
         const admitted = admitCoworkSettingsDaemonSave(request);
-        const routed = await withCoworkSettingsHold(
-          request.projectId,
-          async () => {
-            try {
-              const outcome = await routeCoworkSettingsUpdate(
-                {
-                  workspaceId: request.projectId,
-                  ...revision(request),
-                  prepareSettings: async () =>
-                    definedEntries(
-                      await prepareCoworkSettingsDaemonSave(
-                        request.projectId,
-                        admitted,
-                      ),
+        return withCoworkSettingsHold(request.projectId, async () => {
+          try {
+            const outcome = await routeCoworkSettingsUpdate(
+              {
+                workspaceId: request.projectId,
+                ...revision(request),
+                ...(request.idempotencyKey !== undefined && {
+                  idempotencyKey: request.idempotencyKey,
+                }),
+                settings: definedEntries(admitted),
+                prepareSettings: async () =>
+                  definedEntries(
+                    await prepareCoworkSettingsDaemonSave(
+                      request.projectId,
+                      admitted,
                     ),
-                },
-                caller,
-                (reason, message) =>
-                  new CoworkWorkspaceRecordRefusedError(reason, message),
-              );
-              if (outcome) {
-                await reconcileCoworkSettingsAfterDaemonSave(
-                  outcome.workspaceId,
-                );
-              }
-              return outcome;
-            } catch (error) {
-              if (!isRefusedCoworkSettingsDecision(error)) {
-                await reconcileCoworkSettingsAfterDaemonSave(request.projectId);
-              }
-              throw error;
+                  ),
+              },
+              caller,
+              (reason, message) =>
+                new CoworkWorkspaceRecordRefusedError(reason, message),
+            );
+            await reconcileCoworkSettingsAfterDaemonSave(outcome.workspaceId);
+            return outcome;
+          } catch (error) {
+            if (!isRefusedCoworkSettingsDecision(error)) {
+              await reconcileCoworkSettingsAfterDaemonSave(request.projectId);
             }
-          },
-        );
-        if (routed) return routed;
+            throw error;
+          }
+        });
       }
+      // Any other caller (a Remote Control bridge, S1b) keeps its boundary.
       const run = (): Promise<CoworkSettingsUpdateOutcome> =>
         updateCoworkWorkspaceSettings(request);
       const idempotencyKey = randomUUID();
@@ -399,47 +396,23 @@ export function projectedWorkspaceGuardedCommands(
       );
     },
     async updateRetention(request) {
-      // CAN-9912: the local window's own save, decided by the daemon where
-      // selected, under the retention lease and archive lock main holds
-      // against its own splits, deletions and archive operations.
-      if (request.idempotencyKey === undefined) {
-        const routed = await withWorkspaceRetentionHold(
-          request.workspaceId,
-          () =>
-            routeWorkspaceRetentionUpdate(
-              {
-                workspaceId: request.workspaceId,
-                ...revision(request),
-                patch: request.patch,
-              },
-              caller,
-              (reason, message) =>
-                new WorkspaceRetentionRefusedError(reason, message),
-            ),
-        );
-        if (routed) return routed;
-      }
-      const run = (): Promise<WorkspaceRetentionUpdateOutcome> =>
-        updateWorkspaceRetention(request);
-      const idempotencyKey = randomUUID();
-      const params = CoreWorkspaceRetentionUpdateParamsSchema.safeParse({
-        workspaceId: request.workspaceId,
-        ...revision(request),
-        patch: defined({ ...request.patch }),
-        _meta: { idempotencyKey },
-      });
-      if (request.idempotencyKey !== undefined || !params.success) return run();
-      const projection: WorkspaceMetadataProjection<WorkspaceRetentionUpdateOutcome> =
-        { run };
-      return project(
-        { 'core.workspace.retention.update': projection },
-        projection,
-        () =>
-          dispatcher.instruction(
-            'core.workspace.retention.update',
-            params.data,
-            options('core.workspace.retention.update', idempotencyKey),
-          ),
+      // CAN-4414: decided only by the daemon. The patch keeps the messages
+      // the desktop has always shown; the route refuses anything it can't
+      // send, and sends under the hold main keeps against its own splits,
+      // deletions and archive operations.
+      validateWorkspaceRetentionPatch(request.patch);
+      return routeWorkspaceRetentionUpdate(
+        {
+          workspaceId: request.workspaceId,
+          ...revision(request),
+          patch: request.patch,
+          ...(request.idempotencyKey !== undefined && {
+            idempotencyKey: request.idempotencyKey,
+          }),
+        },
+        caller,
+        (reason, message) =>
+          new WorkspaceRetentionRefusedError(reason, message),
       );
     },
     async updateWorktree(request) {

@@ -51,6 +51,7 @@ import {
 } from './paths';
 import { deleteExecutionArtifacts } from '../pipelines/worktree-cleanup';
 import { settleAll } from '@canopy/desktop-shared/node/lib/detached-work';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 
 /**
  * Item ownership analysis for a temporary multi-repo worktree being split.
@@ -719,6 +720,32 @@ async function restoreSplitChatBackup(
 }
 
 /**
+ * Clears the source's plans once every one has moved. The daemon is the plans
+ * file's only writer, and the moved plans are already at their destinations,
+ * so a daemon that can't take the clear doesn't fail the split: the source is
+ * queued on the worktree data purge queue, whose sweep clears its plans on the
+ * daemon once split teardown has removed it. Nothing is written here.
+ */
+async function clearMovedSourcePlans(
+  workspaceId: string,
+  worktreeId: string,
+): Promise<void> {
+  try {
+    await deleteTrackedPlansForWorktree(workspaceId, worktreeId);
+  } catch (error) {
+    if (
+      !(error instanceof CanopyOperationError) ||
+      error.payload.kind !== 'unavailable'
+    ) {
+      throw error;
+    }
+    const { queueWorktreeDataPurge } =
+      await import('./worktree-data-purge-queue');
+    await queueWorktreeDataPurge({ projectId: workspaceId, worktreeId });
+  }
+}
+
+/**
  * Move repo-owned chats and tracked plans from the source worktree's stores
  * into each destination worktree's stores. Runs during the split's fast phase
  * (pure JSON work) so migrated chats are already on disk when the renderer
@@ -1034,7 +1061,7 @@ export async function migrateSplitChatsAndPlans(params: {
           remainingPlans,
         );
       } else {
-        await deleteTrackedPlansForWorktree(workspaceId, worktreeId);
+        await clearMovedSourcePlans(workspaceId, worktreeId);
       }
     }
     const rootAttachmentNames = new Set(analysis.root.attachmentNames ?? []);

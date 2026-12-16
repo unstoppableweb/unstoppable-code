@@ -19,6 +19,7 @@ import {
   canopyUnavailableError,
 } from '../../runtime/errors';
 import type { VaultRepository, VaultFamilyWriter } from '../../vault/contracts';
+import { daemonVaultFamilyRow, type DaemonVaultFamily } from './families';
 import { resolveDaemonVaultFolder } from './paths';
 import { mapVaultKeySlotOutcome } from './repository/key-slot-outcome';
 import {
@@ -27,30 +28,7 @@ import {
 } from './repository/read-repository';
 import { openVaultStore, type VaultStore } from './repository/store';
 import type { MigrationStorage } from './repository/migration-storage';
-
-/**
- * Closed custody table; reserving a family does not move its legacy writer.
- * `cloud-account` stays reserved unless trusted CAN-6997 composition selects
- * the daemon's independent login record. No client writer is transferred.
- */
-const DAEMON_VAULT_FAMILIES = Object.freeze({
-  'github-pat': { state: 'active', owner: 'CAN-4415', instructionWriter: null },
-  'copilot-account': {
-    state: 'reserved',
-    owner: 'CAN-4513',
-    instructionWriter: null,
-  },
-  'cloud-account': {
-    state: 'reserved',
-    owner: 'CAN-6997',
-    instructionWriter: null,
-  },
-  'remote-control-device-key': {
-    state: 'reserved',
-    owner: 'CAN-8407',
-    instructionWriter: null,
-  },
-} as const);
+import type { VaultFamilyJournal } from './repository/family-custody';
 
 export interface DaemonVault {
   /** Trusted composition lifetime; aborts synchronously at disposal. */
@@ -60,9 +38,7 @@ export interface DaemonVault {
   list(): Promise<readonly VaultEntryMetadata[]>;
   get(ref: VaultSecretRef): Promise<VaultEntryMetadata | null>;
   /** Trusted composition only; never exposed by core.vault. */
-  writer(
-    family: keyof typeof DAEMON_VAULT_FAMILIES,
-  ): Promise<VaultFamilyWriter>;
+  writer(family: DaemonVaultFamily): Promise<VaultFamilyWriter>;
   /** Trusted composition only; includes material and synchronous admission. */
   repository(): Promise<VaultRepository>;
   /**
@@ -72,6 +48,11 @@ export interface DaemonVault {
   migrationSlot(
     family: DaemonVaultMigrationFamily,
   ): Promise<DaemonVaultMigrationSlot>;
+  /**
+   * Trusted composition only (CF-0b): an active row's custody journal, its
+   * `journalSlot`, issued once and before the family's writer is used.
+   */
+  familyJournal(family: DaemonVaultFamily): Promise<VaultFamilyJournal>;
   /** Trusted composition only; throttled, prompt-free probe when no key is held. */
   probeKeyIfDue(): Promise<void>;
   dispose(): Promise<void>;
@@ -96,6 +77,8 @@ export interface DaemonVaultOptions {
   readonly cloudAccountSelected?: boolean;
   /** Trusted composition only; never an RPC grant or environment switch. */
   readonly migrationSlots?: readonly DaemonVaultMigrationFamily[];
+  /** Tests only; production reads within 5 s. */
+  readonly readTimeoutMs?: number;
 }
 
 export function createDaemonVault(options: DaemonVaultOptions): DaemonVault {
@@ -108,6 +91,7 @@ export function createDaemonVault(options: DaemonVaultOptions): DaemonVault {
   let refinement: Promise<PlatformSecretProtectionState | null> | undefined;
   const issuedWriters = new Set<string>();
   const issuedMigrationSlots = new Set<string>();
+  const issuedJournals = new Set<string>();
   let last: VaultStatusGetResult = {
     protection: slots
       ? { state: 'unknown', backend: slots.backend }
@@ -212,7 +196,10 @@ export function createDaemonVault(options: DaemonVaultOptions): DaemonVault {
       const read = await openVaultReadRepository({
         store: candidate,
         slots,
-        signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(5_000)]),
+        signal: AbortSignal.any([
+          lifetime.signal,
+          AbortSignal.timeout(options.readTimeoutMs ?? 5_000),
+        ]),
       });
       if (read.kind !== 'opened') {
         slotBlock = read.slotBlock;
@@ -311,9 +298,17 @@ export function createDaemonVault(options: DaemonVaultOptions): DaemonVault {
       );
     },
     writer: async (family): Promise<VaultFamilyWriter> => {
+      // The closed family table (families.ts): an active row, or the Cloud
+      // account's row once trusted CAN-6997 composition selects it. The
+      // selection flag names that one family, never another composition row.
+      const row = daemonVaultFamilyRow(family);
       if (
-        DAEMON_VAULT_FAMILIES[family]?.state !== 'active' &&
-        !(family === 'cloud-account' && options.cloudAccountSelected === true)
+        row?.state !== 'active' &&
+        !(
+          row?.family === 'cloud-account' &&
+          row.selection === 'composition' &&
+          options.cloudAccountSelected === true
+        )
       )
         throw new CanopyOperationError(
           vaultError('core.vault.entry.writerRefused', {
@@ -349,6 +344,27 @@ export function createDaemonVault(options: DaemonVaultOptions): DaemonVault {
         writer: reader.writer(family),
         repository: reader.repository,
       };
+    },
+    familyJournal: async (family): Promise<VaultFamilyJournal> => {
+      // A reserved row's journal waits for its custody switch (CAN-4736).
+      const row = daemonVaultFamilyRow(family);
+      if (
+        row?.state !== 'active' ||
+        row.journalSlot !== family ||
+        issuedJournals.has(family)
+      )
+        throw new CanopyOperationError(
+          vaultError('core.vault.entry.writerRefused', {
+            reason: 'managed_family',
+          }),
+        );
+      const reader = await repository();
+      lifetime.signal.throwIfAborted();
+      if (issuedJournals.has(family)) throw refused();
+      const journal = reader.openFamilyJournal(family);
+      if (!journal) throw refused();
+      issuedJournals.add(family);
+      return journal;
     },
     probeKeyIfDue: async (): Promise<void> => {
       const reader = await repository();

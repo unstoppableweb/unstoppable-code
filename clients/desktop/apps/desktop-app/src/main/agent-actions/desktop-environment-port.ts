@@ -1299,6 +1299,14 @@ const defaultDeps: DesktopEnvironmentPortDeps = {
         ? await resolveCatalogAgentDefaultModel(call.scope.workspaceId)
         : undefined,
     });
+    if (call.scope && owner) {
+      const { projectPersistentCreationChoices } =
+        await import('../agent-messaging/creation-model');
+      await projectPersistentCreationChoices(models, {
+        projectId: call.scope.workspaceId,
+        worktreeId: call.scope.worktreeId,
+      });
+    }
     return {
       models,
       defaultModelId: models.find((model) => model.isDefault)?.id ?? null,

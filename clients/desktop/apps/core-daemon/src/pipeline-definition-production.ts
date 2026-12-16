@@ -5,7 +5,11 @@ import {
   ensurePrivateLockDirectorySync,
   withOwnerLockFileSync,
 } from '@canopy/core-platform/owner-lock-file';
-import type { DaemonPipelineDefinitionSourcesLoader } from '@canopy/core-runtime/node/pipeline/daemon';
+import {
+  createPipelineLocalMetadataFence,
+  type DaemonPipelineDefinitionHostOptions,
+  type DaemonPipelineDefinitionSourcesLoader,
+} from '@canopy/core-runtime/node/pipeline/daemon';
 import { isDaemonPipelineDefinitionOwner } from '@canopy/core-runtime/node/pipeline';
 import {
   createPipelineDefinitionStore,
@@ -19,11 +23,23 @@ import {
 } from '@canopy/core-runtime/storage';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
 import { daemonBundledPipelinesDir } from './execution-hosts';
+import { DAEMON_PIPELINE_LOCAL_METADATA_CODEC } from '@canopy/core-runtime/node/pipeline/store/daemon';
+import { createDaemonPipelineLocalMetadataStore } from './pipeline-local-metadata';
 
 /** What the daemon's definitions compose from: its rows and sources. */
 export interface DaemonPipelineDefinitionComposition {
   readonly ownership: readonly StorageOwnershipRow[];
   readonly sources: DaemonPipelineDefinitionSourcesLoader;
+  /**
+   * The local metadata file (CAN-9910 O3a): a deleted user definition takes
+   * its entry with it, and the owner reads and writes entries here.
+   */
+  readonly localMetadata: NonNullable<
+    DaemonPipelineDefinitionHostOptions['localMetadata']
+  >;
+  readonly localMetadataCodec: NonNullable<
+    DaemonPipelineDefinitionHostOptions['localMetadataCodec']
+  >;
 }
 
 /**
@@ -46,6 +62,8 @@ export function productionPipelineDefinitions(options: {
 }): DaemonPipelineDefinitionComposition {
   return {
     ownership: STORAGE_OWNERSHIP,
+    localMetadata: createDaemonPipelineLocalMetadataStore(options.dataRoot),
+    localMetadataCodec: DAEMON_PIPELINE_LOCAL_METADATA_CODEC,
     sources: () =>
       Promise.resolve().then(() => {
         // The definitions folder is the daemon's to create, so files kept
@@ -92,6 +110,7 @@ export function productionPipelineDefinitions(options: {
             defaultShell: options.platform === 'win32' ? 'powershell' : 'bash',
           }),
           dataRoot: options.dataRoot,
+          localMetadataFence: createPipelineLocalMetadataFence(store),
         };
       }),
   };

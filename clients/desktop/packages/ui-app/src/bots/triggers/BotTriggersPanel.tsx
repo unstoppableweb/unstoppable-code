@@ -12,8 +12,10 @@
  * - Each event is a settings toggle row with one muted line, as Bot
  *   settings' "Always allow Bot changes" (`SettingsRowsRow` + `ToggleSwitch`).
  * - Text to type or apply elsewhere is a shared `Chip`: click to copy.
- * - The webhook's URL comes with the webhook itself (CAN-9823 S3); until
- *   then its row says it is available soon.
+ * - The webhook's URL (CAN-10218) sits in its row as Settings → External
+ *   agents shows a command: a sunken `Surface` with a bare `CodeBlock`, a
+ *   `CopyButton` and Regenerate behind a confirm. The host creates, reads and
+ *   removes it (`webhook`); a host without it says the URL is available soon.
  * - Source actions sit in one ghost ⋯ menu, as `DetailMoreMenu` draws it.
  */
 import {
@@ -40,7 +42,9 @@ import {
   ActionMenuRowStyle,
   Button,
   Chip,
+  CodeBlock,
   ConfirmDialog,
+  CopyButton,
   CopyStatusRegion,
   DelayedLoadingPlaceholder,
   EmptyState,
@@ -50,11 +54,13 @@ import {
   MenuItem,
   MenuItemIcon,
   Notice,
+  NoticeButton,
   SegmentedControl,
   SettingsRowsRow,
   SettingsRowsSection,
   Skeleton,
   Stack,
+  Surface,
   ToggleSwitch,
   Tooltip,
   useAnnouncedCopy,
@@ -66,10 +72,16 @@ import {
   LabelIcon,
   LinearIcon,
   MoreHorizontalIcon,
+  RefreshIcon,
   TrashIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { BOT_TRIGGERS_COPY as COPY } from '../bots-copy';
+import {
+  useEnsureDefaultLinearLabel,
+  type LinearConnectionState,
+  type LinearTriggerConnection,
+} from './linear-connection';
 import {
   readLastTriggersTab,
   rememberTriggersTab,
@@ -101,7 +113,29 @@ export interface BotTriggersPanelProps {
    * one (the Linear workspace's, once Linear is connected).
    */
   readonly linearLabels?: readonly string[];
+  /**
+   * The Linear connection for this computer (CAN-10221). Without it the
+   * Linear tab sets up at once, as before Linear was live.
+   */
+  readonly linear?: LinearTriggerConnection;
+  /**
+   * The Bot's webhook URL (CAN-10218): Create URL, Regenerate and Remove go
+   * through it. Without it the webhook row says its URL is available soon.
+   */
+  readonly webhook?: BotWebhookHost;
   readonly testIdPrefix: string;
+}
+
+/** What a host gives the Webhook tab for the Bot's URL. */
+export interface BotWebhookHost {
+  /** The Bot's URL; `null` when none works, `undefined` while it is read. */
+  readonly url: string | null | undefined;
+  /** Why the last Create, Regenerate or Remove failed, as shown. */
+  readonly failure: string | null;
+  /** Create URL and Regenerate: a new URL; the old one stops working. */
+  readonly rotate: () => void;
+  /** Remove: the URL stops working, then the webhook is removed. */
+  readonly remove: () => void;
 }
 
 const SOURCE_GLYPHS = {
@@ -128,6 +162,11 @@ export function BotTriggersPanel(props: BotTriggersPanelProps): JSX.Element {
   }
   const [removing, setRemoving] = useState<BotTriggerSource | null>(null);
   const setUp = triggers !== null && triggers[tab] !== null;
+  useEnsureDefaultLinearLabel(
+    props.linear,
+    triggers?.linear ?? null,
+    props.botName,
+  );
 
   let body: ReactNode;
   if (loadFailed) {
@@ -217,7 +256,9 @@ export function BotTriggersPanel(props: BotTriggersPanelProps): JSX.Element {
           focusCancel
           onConfirm={(): void => {
             setRemoving(null);
-            props.onChange({ op: 'remove', source: removing });
+            if (removing === 'webhook' && props.webhook !== undefined)
+              props.webhook.remove();
+            else props.onChange({ op: 'remove', source: removing });
           }}
           onCancel={(): void => setRemoving(null)}
           dataTestId={`${prefix}-remove-dialog`}
@@ -234,13 +275,20 @@ export function BotTriggersPanel(props: BotTriggersPanelProps): JSX.Element {
  * and the host's, each once.
  */
 function linearLabelChoice(
-  { botName, linearLabels = [], onChange }: BotTriggersPanelProps,
+  { botName, linearLabels = [], linear, onChange }: BotTriggersPanelProps,
   stored: string | null,
 ): LabelChoice {
   const defaultLabel = defaultBotTriggerLabel(botName);
   const current = stored ?? defaultLabel;
   return {
-    options: [...new Set([defaultLabel, current, ...linearLabels])],
+    options: [
+      ...new Set([
+        defaultLabel,
+        current,
+        ...(linear?.labels ?? []),
+        ...linearLabels,
+      ]),
+    ],
     current,
     onPick: (label): void => onChange({ op: 'setLinearLabel', label }),
   };
@@ -258,15 +306,48 @@ function SetUpSource({
   botName,
   hasPinnedProjects,
   onChange,
+  webhook,
   prefix,
+  ...rest
 }: BotTriggersPanelProps & {
   readonly source: BotTriggerSource;
   readonly prefix: string;
 }): JSX.Element {
+  const linear = source === 'linear' ? rest.linear : undefined;
+  if (linear !== undefined && linear.state.kind !== 'ready')
+    return (
+      <div className="flex min-h-64 flex-col items-center justify-center gap-4">
+        <EmptyState
+          testId={`${prefix}-${source}-empty`}
+          art={SOURCE_GLYPHS[source]}
+          title={COPY.notSetUp[source]}
+          subtitle={linearStateLine(linear.state, rest.linearAppUser, false)}
+          inset="none"
+          action={
+            <LinearConnectAction
+              linear={linear}
+              id={`${prefix}-${source}`}
+              inNotice={false}
+            />
+          }
+        />
+        {linear.refusal === null ? null : (
+          <Notice
+            intent="attention"
+            announcement="assertive"
+            data-testid={`${prefix}-${source}-refusal`}
+          >
+            {COPY.linear.refusals[linear.refusal]}
+          </Notice>
+        )}
+      </div>
+    );
   const noPins = source === 'github' && !hasPinnedProjects;
   const line = noPins ? COPY.setUpLine.githubNoPins : COPY.setUpLine[source];
+  // Create URL asks the host for the URL; the host saves the webhook with it.
+  const createUrl = source === 'webhook' ? webhook : undefined;
   return (
-    <div className="flex min-h-64 items-center justify-center">
+    <div className="flex min-h-64 flex-col items-center justify-center gap-2">
       <EmptyState
         testId={`${prefix}-${source}-empty`}
         art={SOURCE_GLYPHS[source]}
@@ -278,23 +359,36 @@ function SetUpSource({
             variant="secondary"
             size="compact"
             disabled={noPins}
-            onClick={(): void =>
-              onChange(
-                source === 'linear'
-                  ? {
-                      op: 'setUp',
-                      source,
-                      label: defaultBotTriggerLabel(botName),
-                    }
-                  : { op: 'setUp', source },
-              )
-            }
+            onClick={(): void => {
+              if (createUrl !== undefined) createUrl.rotate();
+              else
+                onChange(
+                  source === 'linear'
+                    ? {
+                        op: 'setUp',
+                        source,
+                        label: defaultBotTriggerLabel(botName),
+                      }
+                    : { op: 'setUp', source },
+                );
+            }}
             data-testid={`${prefix}-${source}-setup`}
           >
-            {COPY.setUpAction[source]}
+            {source === 'linear' && rest.linear !== undefined
+              ? COPY.linear.turnOn
+              : COPY.setUpAction[source]}
           </Button>
         }
       />
+      {createUrl?.failure ? (
+        <Notice
+          intent="attention"
+          announcement="assertive"
+          data-testid={`${prefix}-${source}-setup-failure`}
+        >
+          {createUrl.failure}
+        </Notice>
+      ) : null}
     </div>
   );
 }
@@ -381,6 +475,12 @@ function eventLine(
             testId={`${id}-chip-mention`}
           />{' '}
           in a comment to ask it something.
+          {hasNoHandleOfItsOwn(botName) ? (
+            <span data-testid={`${id}-shared-handle`}>
+              {' '}
+              {COPY.linear.sharedHandle}
+            </span>
+          ) : null}
         </>
       );
     case 'labelled':
@@ -388,6 +488,12 @@ function eventLine(
         <>
           Add the <CopyText text={label} testId={`${id}-chip-label`} /> label to
           any issue to hand it over.
+          {hasNoHandleOfItsOwn(botName) ? (
+            <span data-testid={`${id}-shared-label`}>
+              {' '}
+              {COPY.linear.sharedHandle}
+            </span>
+          ) : null}
         </>
       );
     case 'ci_failed':
@@ -403,7 +509,7 @@ function eventLine(
     case 'call':
       return (
         <>
-          POST to its webhook URL to start{' '}
+          POST to this URL to start{' '}
           <span className={REPLAY_MASK_CLASS}>{botName}</span>. The request body
           becomes the event.
         </>
@@ -425,7 +531,8 @@ function SourceSection(
   const events: Readonly<Record<string, boolean>> =
     triggers[source]?.events ?? {};
   const kinds: readonly BotTriggerEventKind[] = BOT_TRIGGER_EVENT_KINDS[source];
-  return (
+  const linear = source === 'linear' ? props.linear : undefined;
+  const section = (
     <SettingsRowsSection dataTestId={`${id}-section`}>
       {kinds.map((kind) => (
         <EventToggleRow
@@ -439,17 +546,319 @@ function SourceSection(
           }}
           testId={`${id}-event-${kind}`}
         >
-          {source === 'webhook' ? (
+          {source !== 'webhook' ? null : props.webhook === undefined ? (
             <p
               className="pt-1 text-xs fg-tertiary"
               data-testid={`${id}-available-soon`}
             >
               {COPY.webhookAvailableSoon}
             </p>
-          ) : null}
+          ) : (
+            <WebhookUrl webhook={props.webhook} id={id} />
+          )}
         </EventToggleRow>
       ))}
     </SettingsRowsSection>
+  );
+  if (
+    linear === undefined ||
+    linear.state.kind === 'ready' ||
+    linear.state.kind === 'loading'
+  )
+    return section;
+  // Set up but not connected here: the toggles stay, with why they don't
+  // start the Bot yet and the way to fix it.
+  return (
+    <Stack gap="section">
+      <Notice
+        intent="attention"
+        data-testid={`${id}-connection`}
+        actions={<LinearConnectAction linear={linear} id={id} inNotice />}
+        detail={
+          linear.refusal === null
+            ? undefined
+            : COPY.linear.refusals[linear.refusal]
+        }
+        announceDetail
+      >
+        {linearStateLine(linear.state, props.linearAppUser, true)}
+      </Notice>
+      {section}
+    </Stack>
+  );
+}
+
+/** Fixed copy around a name the person chose, which session replay masks. */
+function Masked({
+  parts,
+  name,
+}: {
+  readonly parts: readonly [string, string];
+  readonly name: string;
+}): JSX.Element {
+  return (
+    <>
+      {parts[0]}
+      <span className={REPLAY_MASK_CLASS}>{name}</span>
+      {parts[1]}
+    </>
+  );
+}
+
+/**
+ * A Bot whose name has no letters or digits gets the fallback handle `bot`,
+ * which every such Bot shares.
+ */
+function hasNoHandleOfItsOwn(botName: string): boolean {
+  return !/[a-z0-9]/i.test(botName);
+}
+
+/** The Linear tab's line for a connection that isn't ready. */
+function linearStateLine(
+  state: LinearConnectionState,
+  appUser: string,
+  setUp: boolean,
+): ReactNode {
+  switch (state.kind) {
+    case 'signed_out':
+      return COPY.linear.signedOut;
+    case 'load_failed':
+      return COPY.linear.loadFailed;
+    case 'unavailable':
+      return COPY.linear.unavailable;
+    case 'not_paired':
+      return COPY.linear.notPaired;
+    case 'elsewhere':
+      return <Masked parts={COPY.linear.elsewhere} name={state.computerName} />;
+    case 'connecting':
+      return COPY.linear.continueInBrowser;
+    case 'needs_attention':
+      return COPY.linear.needsAttention;
+    case 'ask_admin':
+      return state.workspaceName === '' ? (
+        COPY.linear.askAdminAnyWorkspace(appUser)
+      ) : (
+        <Masked
+          parts={COPY.linear.askAdmin(appUser)}
+          name={state.workspaceName}
+        />
+      );
+    case 'loading':
+    case 'not_connected':
+    case 'ready':
+      return setUp ? COPY.linear.notConnectedNotice : COPY.setUpLine.linear;
+  }
+}
+
+/**
+ * The one button that moves a Linear connection forward: install (connect,
+ * which continues to the app install for an admin), connect again, move
+ * Linear to this computer after a confirm, or read again.
+ */
+function LinearConnectAction({
+  linear,
+  id,
+  inNotice,
+}: {
+  readonly linear: LinearTriggerConnection;
+  readonly id: string;
+  readonly inNotice: boolean;
+}): JSX.Element | null {
+  const [confirmingMove, setConfirmingMove] = useState(false);
+  const { state } = linear;
+  let label: string | null = null;
+  let onClick = linear.connect;
+  switch (state.kind) {
+    case 'not_connected':
+    case 'ask_admin':
+      label = COPY.setUpAction.linear;
+      break;
+    case 'needs_attention':
+      label = COPY.linear.connectAgain;
+      break;
+    case 'elsewhere':
+      label = COPY.linear.connectHere;
+      onClick = (): void => setConfirmingMove(true);
+      break;
+    case 'load_failed':
+      label = COPY.linear.retry;
+      onClick = linear.retry;
+      break;
+    case 'loading':
+      label = COPY.setUpAction.linear;
+      break;
+    default:
+      break;
+  }
+  if (label === null) return null;
+  const busy = linear.starting || state.kind === 'loading';
+  const testId = `${id}-connect`;
+  const button = inNotice ? (
+    <NoticeButton
+      busy={linear.starting}
+      busyLabel={COPY.linear.connecting}
+      disabled={state.kind === 'loading'}
+      onClick={onClick}
+      data-testid={testId}
+    >
+      {label}
+    </NoticeButton>
+  ) : (
+    <Button
+      variant="secondary"
+      size="compact"
+      loading={linear.starting}
+      loadingLabel={COPY.linear.connecting}
+      disabled={busy}
+      onClick={onClick}
+      data-testid={testId}
+    >
+      {label}
+    </Button>
+  );
+  if (state.kind !== 'elsewhere') return button;
+  return (
+    <>
+      {button}
+      {confirmingMove ? (
+        <ConfirmDialog
+          title={COPY.linear.moveTitle}
+          message={
+            <Masked parts={COPY.linear.moveBody} name={state.computerName} />
+          }
+          confirmLabel={COPY.linear.move}
+          focusCancel
+          onConfirm={(): void => {
+            setConfirmingMove(false);
+            linear.connect();
+          }}
+          onCancel={(): void => setConfirmingMove(false)}
+          dataTestId={`${id}-move-dialog`}
+          confirmTestId={`${id}-move-confirm`}
+          cancelTestId={`${id}-move-cancel`}
+        />
+      ) : null}
+    </>
+  );
+}
+
+/**
+ * The webhook URL as one line, as Settings → External agents shows a
+ * command. It truncates to fit and shows in full on hover. A Bot whose URL
+ * stopped working (regenerated elsewhere, or a save that failed) offers a
+ * new one.
+ */
+function WebhookUrl({
+  webhook,
+  id,
+}: {
+  readonly webhook: BotWebhookHost;
+  readonly id: string;
+}): JSX.Element {
+  const [confirming, setConfirming] = useState(false);
+  const { url, failure } = webhook;
+  let block: ReactNode;
+  if (url === undefined)
+    block = (
+      <Skeleton
+        loading
+        label={COPY.webhookUrlLoading}
+        testId={`${id}-url-loading`}
+      >
+        <div className="h-8" />
+      </Skeleton>
+    );
+  else if (url === null)
+    block = (
+      <div className="flex items-center gap-2">
+        <span className="text-xs fg-tertiary" data-testid={`${id}-url-none`}>
+          {COPY.webhookUrlNone}
+        </span>
+        <Button
+          variant="secondary"
+          size="sm"
+          onClick={webhook.rotate}
+          data-testid={`${id}-url-create`}
+        >
+          {COPY.regenerateUrl}
+        </Button>
+      </div>
+    );
+  else
+    block = (
+      <Surface
+        variant="sunken"
+        corner="8"
+        padding="compact"
+        className="min-w-0"
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          <CodeBlock
+            variant="bare"
+            size="xs"
+            wrap="none"
+            tone="secondary"
+            replay="block"
+            overflow="hidden"
+            className="min-w-0 flex-1"
+            title={url}
+            data-testid={`${id}-url`}
+          >
+            <span className="block truncate">{url}</span>
+          </CodeBlock>
+          <span className="flex shrink-0 items-center">
+            <CopyButton
+              value={url}
+              ariaLabel={COPY.copyUrl}
+              title={COPY.copyUrl}
+              copiedLabel="Copied"
+              dataTestId={`${id}-url-copy`}
+            />
+            <Tooltip label={COPY.regenerateUrl}>
+              <Button
+                variant="ghost"
+                size="sm"
+                iconOnly
+                aria-label={COPY.regenerateUrl}
+                onClick={(): void => setConfirming(true)}
+                data-testid={`${id}-url-regenerate`}
+              >
+                <RefreshIcon size="sm" aria-hidden="true" />
+              </Button>
+            </Tooltip>
+          </span>
+        </div>
+      </Surface>
+    );
+  return (
+    <div className="flex min-w-0 flex-col gap-1 pt-1">
+      {block}
+      {failure === null ? null : (
+        <Notice
+          intent="attention"
+          announcement="assertive"
+          data-testid={`${id}-url-failure`}
+        >
+          {failure}
+        </Notice>
+      )}
+      {confirming ? (
+        <ConfirmDialog
+          title={COPY.regenerateTitle}
+          message={COPY.regenerateBody}
+          confirmLabel={COPY.regenerate}
+          focusCancel
+          onConfirm={(): void => {
+            setConfirming(false);
+            webhook.rotate();
+          }}
+          onCancel={(): void => setConfirming(false)}
+          dataTestId={`${id}-regenerate-dialog`}
+          confirmTestId={`${id}-regenerate-confirm`}
+          cancelTestId={`${id}-regenerate-cancel`}
+        />
+      ) : null}
+    </div>
   );
 }
 

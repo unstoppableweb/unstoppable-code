@@ -1,6 +1,3 @@
-import { getSharedCollection } from '../collections/canopy-server-client';
-import { getSharedPlugin } from '../plugins/canopy-server-client';
-import { agentResourceContextEnabled } from '../agents/resource-lanes';
 import { getSharedAgent } from '../agents/canopy-server-client';
 import { withPackageVersionNegotiation } from './package-version-negotiation';
 import { skillResourceContextEnabled } from '../skills/resource-lanes';
@@ -277,26 +274,6 @@ export async function getPublicCollectionShareSnapshot(
   );
 }
 
-export async function getPublicAgentShareSnapshot(
-  externalId: string,
-): Promise<PublicAgentShareSnapshot> {
-  const path = publicShareSnapshotApiPath(
-    BRAND.web.apiNamespace,
-    'agent',
-    externalId,
-  );
-  try {
-    return await withPackageVersionNegotiation((version) =>
-      requestCanopyCloudPublicJson<PublicAgentShareSnapshot>(path, {
-        headers: { [PIPELINE_PACKAGE_VERSION_HEADER]: String(version) },
-      }),
-    );
-  } catch (error) {
-    if (!agentResourceContextEnabled() || !isNotFound(error)) throw error;
-    return getScopedAgentShareSnapshot(externalId);
-  }
-}
-
 /** An Anyone-with-the-link Bot share (CAN-9527); 404 once it is stopped. */
 export function getPublicBotShareSnapshot(
   externalId: string,
@@ -425,61 +402,4 @@ export async function getPublicWorkspaceTemplateSnapshot(
       ),
     );
   }
-}
-
-/** Scoped handoffs never depend on or fall back to a public publication. */
-export async function getScopedPluginShareSnapshot(
-  externalId: string,
-): Promise<PublicPluginShareSnapshot> {
-  // CAN-10142 rule S2: read as a pin reader; the ref then names the commit the
-  // sharer reviewed, and the install takes that commit or refuses.
-  const detail = await getSharedPlugin(externalId, { readPluginPins: true });
-  const shareScope = detail.shareScope;
-  requireScopedShare(shareScope);
-  return {
-    entity: 'plugin',
-    externalId: detail.externalId,
-    name: detail.name,
-    description: detail.description,
-    ref: detail.ref,
-    refKey: detail.refKey,
-    marketplaceOrigin: detail.marketplaceOrigin,
-    authorUsername: null,
-    // Older servers sent a team owner without its organization; the review
-    // falls back rather than describe provenance it cannot read.
-    ...(isResourceOwner(detail.owner)
-      ? {
-          sharedBy: {
-            name: detail.createdBy.name,
-            owner: detail.owner,
-            shareScope,
-          },
-        }
-      : {}),
-    updatedAt: detail.updatedAt,
-  };
-}
-
-export async function getScopedCollectionShareSnapshot(
-  externalId: string,
-): Promise<PublicCollectionShareSnapshot> {
-  const detail = await getSharedCollection(externalId);
-  requireScopedShare(detail.shareScope);
-  return {
-    entity: 'collection',
-    externalId: detail.id,
-    collection: detail.collection,
-    contentHash: detail.contentHash,
-    itemCounts: detail.itemCounts,
-    customSkills: detail.customSkills.map((skill) => ({
-      id: skill.id,
-      name: skill.name,
-      rawSkill: skill.rawSkill,
-      contentHash: skill.contentHash,
-    })),
-    distributionMode: detail.distributionMode,
-    ...(detail.package ? { package: detail.package } : {}),
-    authorUsername: null,
-    updatedAt: detail.updatedAt,
-  };
 }

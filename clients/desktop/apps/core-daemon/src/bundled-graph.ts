@@ -660,8 +660,12 @@ interface DaemonCoreOptions {
   /** Daemon-only vault; never part of the Electron in-process graph. */
   readonly vault?: RuntimeModule;
   readonly credentials?: RuntimeModule;
+  /** CAN-10238 CF-0r: the inert execution read; daemon-only, like the vault. */
+  readonly executionSecrets?: RuntimeModule;
   /** The owner's mutation fence (CAN-4730 E2-G): its publish operation. */
   readonly mutationFence?: RuntimeModule;
+  /** The destructive lifecycle journal writer (CAN-9912 D3-3a), owner only. */
+  readonly destructiveJournal?: RuntimeModule;
   /** Runs on the core before any forwarded worker instruction. */
   readonly instructionGuard?: RuntimeInstructionGuard;
   /** Runs on the core before any forwarded worker stream opens (CAN-8039). */
@@ -792,10 +796,14 @@ interface DaemonCoreOptions {
   readonly skillCatalogList?: RuntimeModule;
   /** Local MCP server lifecycle & probes (CAN-3166 S11a). */
   readonly mcpServers?: RuntimeModule;
+  /** `core.catalog.skill.shared.*` cloud reads and public links (CAN-9911 S2). */
+  readonly skillShared?: RuntimeModule;
   /** `core.catalog.plugin.shared.*` cloud CRUD ops (CAN-9911). */
   readonly pluginShared?: RuntimeModule;
   /** `core.orgProject.catalog.*` catalog owner (CAN-9912 L6 A1). */
   readonly orgProjectCatalog?: RuntimeModule;
+  /** `core.share.resolve`, the deep-link landing's share read (CAN-9913 L7). */
+  readonly share?: RuntimeModule;
   readonly pipelineShared?: RuntimeModule;
   /** `core.automation.shared.*` cloud reads, writes and public links (CAN-9910). */
   readonly automationShared?: RuntimeModule;
@@ -1000,6 +1008,8 @@ export interface CanopyDaemonGraphOptions extends DaemonCoreOptions {
    * GitHub read broker (CAN-4109). The bundled composition only.
    */
   readonly pullRequestReads?: RuntimeModule;
+  /** `core.integration.github.repositories.read` (CAN-9912 L6), peer only. */
+  readonly githubRepositories?: RuntimeModule;
   /**
    * `worker.pipeline.execution.*` over a supervised pipeline host
    * (CAN-5086; on Windows CAN-5091). The bundled composition only.
@@ -1092,7 +1102,9 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
     ...(options.pipelineExecutionReads ? [options.pipelineExecutionReads] : []),
     ...(options.vault ? [options.vault] : []),
     ...(options.credentials ? [options.credentials] : []),
+    ...(options.executionSecrets ? [options.executionSecrets] : []),
     ...(options.mutationFence ? [options.mutationFence] : []),
+    ...(options.destructiveJournal ? [options.destructiveJournal] : []),
     ...(options.windowAdmission ? [options.windowAdmission] : []),
     ...(options.cloudAccount ? [options.cloudAccount] : []),
     ...(options.planDetected ? [options.planDetected] : []),
@@ -1142,7 +1154,9 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
     ...(options.skillCatalogList ? [options.skillCatalogList] : []),
     ...(options.mcpServers ? [options.mcpServers] : []),
     ...(options.pluginShared ? [options.pluginShared] : []),
+    ...(options.skillShared ? [options.skillShared] : []),
     ...(options.orgProjectCatalog ? [options.orgProjectCatalog] : []),
+    ...(options.share ? [options.share] : []),
     ...(options.pipelineShared ? [options.pipelineShared] : []),
     ...(options.automationShared ? [options.automationShared] : []),
     ...(options.pluginReads ? [options.pluginReads] : []),
@@ -1250,6 +1264,7 @@ export async function createCanopyDaemonGraph(
       ...(options.hookQueue ? [options.hookQueue] : []),
       ...(options.scriptDefinitions ? [options.scriptDefinitions] : []),
       ...(options.pullRequestReads ? [options.pullRequestReads] : []),
+      ...(options.githubRepositories ? [options.githubRepositories] : []),
       ...(options.pipelines ? [options.pipelines] : []),
       ...(options.execution ? [options.execution] : []),
       ...(options.operations ? [options.operations] : []),

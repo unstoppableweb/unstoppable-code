@@ -11,13 +11,21 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  CORE_HOOK_QUEUE_STREAM_DEFINITIONS,
   CORE_HOOK_RUN_FIRING_REVISION,
+  CORE_HOOK_RUN_GATE_OUTCOME_REVISION,
   CORE_HOOK_RUN_INSTRUCTION_DEFINITIONS,
+  CORE_HOOK_RUN_MANUAL_FIRING_REVISION,
   CORE_HOOK_RUN_SCHEMA_REVISIONS,
   CORE_INITIATED_WORK_RUN_KIND,
   CoreHookQueuePipelinePayloadSchema,
+  CoreHookQueueHostAnswerSchema,
+  CoreHookQueueHostRequestSchema,
+  CoreHookQueueHostRequestsParamsSchema,
+  type CoreHookQueueHostAnswer,
   CoreHookRunStartParamsSchema,
   type CoreHookRunStartParams,
+  type CoreHookRunStartResult,
 } from '@canopy/protocol/canopy-core';
 import { OperationService } from '../../operations';
 import { OperationLedger } from '../../operations/ledger';
@@ -30,6 +38,7 @@ import {
   type HookQueueReconciliation,
   type HookQueueEntryRef,
 } from '../hook-queue';
+import { planHookAction } from '../hook-action-plan';
 import { HookQueuePayloadStore } from '../hook-queue-store';
 import type { CanopyHandlerContext } from '../../../runtime/types';
 import { createDaemonHookQueue } from '../daemon-hook-queue';
@@ -38,6 +47,11 @@ import { githubPrStateSnapshotPaths } from '../../github/pr-state-store';
 import { worktreeStorageKey } from '../../w5/worktree-storage-keys';
 import type * as DaemonHookRunsModule from '../daemon-hook-runs';
 import type { DaemonHookRunsService } from '../daemon-hook-runs';
+import type {
+  DaemonHookActionRequest,
+  DaemonHookHostActions,
+  DaemonHookManualRun,
+} from '../daemon-hook-queue';
 
 let dir: string;
 let now: number;
@@ -534,6 +548,8 @@ describe('core-daemon hook queue (CAN-9909 H2 A)', () => {
   function attach(
     ownerRun: string,
     clientInstanceId = 'owner-1',
+    revision?: 2 | 3 | 4,
+    accepts: () => boolean = () => true,
   ): { items: Item[]; detach: () => void } {
     const items: Item[] = [];
     const abort = new AbortController();
@@ -544,13 +560,18 @@ describe('core-daemon hook queue (CAN-9909 H2 A)', () => {
       (handlers().streams as never)[
         'core.initiatedWork.queue.hostRequests'
       ] as (...args: unknown[]) => Promise<unknown>
-    )({ ownerRun }, context(clientInstanceId, abort.signal), {
-      emit: (value: unknown) => {
-        items.push(item.item.parse(value) as Item);
-        return { epoch: 'e', sequence: items.length };
+    )(
+      { ownerRun, ...(revision && { revision }) },
+      context(clientInstanceId, abort.signal),
+      {
+        emit: (value: unknown) => {
+          if (!accepts()) return null;
+          items.push(item.item.parse(value) as Item);
+          return { epoch: 'e', sequence: items.length };
+        },
+        end: jest.fn(),
       },
-      end: jest.fn(),
-    });
+    );
     return { items, detach: (): void => abort.abort() };
   }
   const settle = async (): Promise<void> => {
@@ -957,6 +978,591 @@ describe('core-daemon hook queue (CAN-9909 H2 A)', () => {
     expect(back.items.map((item) => item.step)).toContain('cancelled');
   });
 
+  const hookAction = {
+    kind: 'chat' as const,
+    runOperationId: 'op-run',
+    actionIndex: 1,
+    runId: 'run-1',
+    hookKey: 'project:pr:create',
+    scope: { workspaceId: 'p', worktreeId: 'a' },
+  };
+
+  it('H1, H2b, H3a: advertises revision 4 of hostRequests and 3 of resume, with no new operation', () => {
+    expect(daemon.module.schemaRevisions).toEqual({
+      'core.initiatedWork.queue.hostRequests': 4,
+      'core.initiatedWork.queue.resume': 3,
+    });
+    expect(
+      CORE_HOOK_QUEUE_STREAM_DEFINITIONS[
+        'core.initiatedWork.queue.hostRequests'
+      ].version,
+    ).toBe(4);
+    expect(Object.keys(definitions().streams)).toEqual([
+      'core.initiatedWork.queue.hostRequests',
+    ]);
+  });
+
+  it('H1: asks only a revision-2 owner to launch a hook action and settles on its finished answer', async () => {
+    const signal = new AbortController().signal;
+    expect(daemon.hostActions.available()).toBe(false);
+    await expect(
+      daemon.hostActions.ask(hookAction, signal),
+    ).rejects.toMatchObject({
+      payload: { code: 'core.initiatedWork.hookQueue.ownerUnavailable' },
+    });
+    const older = attach('run-1');
+    expect(daemon.hostActions.available()).toBe(false);
+    await expect(
+      daemon.hostActions.ask(hookAction, signal),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    expect(older.items).toHaveLength(0);
+
+    const current = attach('run-1', 'owner-1', 2);
+    expect(daemon.hostActions.available()).toBe(true);
+    const asked = daemon.hostActions.ask(hookAction, signal);
+    await settle();
+    const item = current.items[0] as Item & {
+      requestId: string;
+      generation: number;
+    };
+    expect(item).toMatchObject({ step: 'hookAction', ...hookAction });
+    await expect(
+      call('core.initiatedWork.queue.resume', {
+        requestId: item.requestId,
+        generation: item.generation,
+        answer: { status: 'queued' },
+      }),
+    ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
+    const finished = {
+      status: 'finished',
+      result: { success: true, exitCode: 0, timedOut: false, durationMs: 2 },
+      lines: ['Started workflow "Ship".'],
+    };
+    await expect(
+      call('core.initiatedWork.queue.resume', {
+        requestId: item.requestId,
+        generation: item.generation,
+        answer: finished,
+      }),
+    ).resolves.toEqual({ status: 'ack' });
+    await expect(asked).resolves.toEqual(finished);
+  });
+
+  it('H1: fails a pending hook action typed when its owner leaves or is replaced, and never redelivers it', async () => {
+    const signal = new AbortController().signal;
+    const first = attach('run-1', 'owner-1', 2);
+    const dropped = daemon.hostActions.ask(hookAction, signal);
+    first.detach();
+    await expect(dropped).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        code: 'core.initiatedWork.hookQueue.ownerUnavailable',
+      },
+    });
+    attach('run-1', 'owner-1', 2);
+    const replaced = daemon.hostActions.ask(hookAction, signal);
+    const next = attach('run-2', 'owner-2', 2);
+    await expect(replaced).rejects.toMatchObject({
+      payload: { code: 'core.initiatedWork.hookQueue.ownerUnavailable' },
+    });
+    await settle();
+    expect(next.items.filter((item) => item.step === 'hookAction')).toEqual([]);
+    // A stop while waiting settles the ask; a late answer is stale.
+    const stop = new AbortController();
+    const stopped = daemon.hostActions.ask(hookAction, stop.signal);
+    await settle();
+    const late = next.items.at(-1) as Item & {
+      requestId: string;
+      generation: number;
+    };
+    stop.abort();
+    await expect(stopped).rejects.toThrow('Hook run cancelled.');
+    await expect(
+      call(
+        'core.initiatedWork.queue.resume',
+        {
+          requestId: late.requestId,
+          generation: late.generation,
+          answer: { status: 'invalidated', message: 'late' },
+        },
+        'owner-2',
+      ),
+    ).resolves.toEqual({ status: 'stale' });
+  });
+
+  const terminalAction = { ...hookAction, kind: 'terminal' as const };
+  type Asked = Item & { requestId: string; generation: number };
+  const answer = (
+    item: Asked,
+    value: Record<string, unknown>,
+    clientInstanceId = 'owner-1',
+  ): Promise<Record<string, unknown>> =>
+    call(
+      'core.initiatedWork.queue.resume',
+      {
+        requestId: item.requestId,
+        generation: item.generation,
+        answer: value,
+      },
+      clientInstanceId,
+    );
+  const exited = {
+    status: 'finished',
+    result: {
+      success: true,
+      exitCode: 0,
+      timedOut: false,
+      durationMs: 5,
+      output: 'a\r\nb\n',
+    },
+    lines: [],
+  };
+
+  it('H2 never sends a terminal hookAction below owner revision 3', async () => {
+    const signal = new AbortController().signal;
+    const terminalFrames = (items: Item[]): Item[] =>
+      items.filter(
+        (item) => item.step === 'hookAction' && item.kind === 'terminal',
+      );
+    // H2b advertises revision 3 (H3a: 4); an owner still opens below it.
+    expect(daemon.module.schemaRevisions).toEqual({
+      'core.initiatedWork.queue.hostRequests': 4,
+      'core.initiatedWork.queue.resume': 3,
+    });
+    expect(daemon.hostActions.available('terminal')).toBe(false);
+    await expect(
+      daemon.hostActions.ask(terminalAction, signal),
+    ).rejects.toMatchObject({
+      payload: { code: 'core.initiatedWork.hookQueue.ownerUnavailable' },
+    });
+    for (const revision of [undefined, 2] as const) {
+      const older = attach('run-1', 'owner-1', revision);
+      expect(daemon.hostActions.available('terminal')).toBe(false);
+      await expect(
+        daemon.hostActions.ask(terminalAction, signal),
+      ).rejects.toMatchObject({
+        payload: { code: 'core.initiatedWork.hookQueue.ownerUnavailable' },
+      });
+      await settle();
+      expect(terminalFrames(older.items)).toEqual([]);
+      older.detach();
+    }
+    // A revision-2 owner still launches chats.
+    const chatOwner = attach('run-1', 'owner-1', 2);
+    expect(daemon.hostActions.available()).toBe(true);
+    const chat = daemon.hostActions.ask(hookAction, signal);
+    await settle();
+    const chatAsk = chatOwner.items.at(-1) as Asked;
+    expect(chatAsk).toMatchObject({ step: 'hookAction', kind: 'chat' });
+    expect(chatAsk).not.toHaveProperty('cancel');
+    // Terminal-only answers never fit a chat ask.
+    for (const misfit of [
+      { status: 'terminalOutput', sequence: 0, lines: ['x'] },
+      { ...exited },
+    ])
+      await expect(answer(chatAsk, misfit)).rejects.toMatchObject({
+        payload: { kind: 'invalid_argument' },
+      });
+    const plain = {
+      ...exited,
+      result: { success: true, exitCode: 0, timedOut: false, durationMs: 5 },
+    };
+    await expect(answer(chatAsk, plain)).resolves.toEqual({ status: 'ack' });
+    await expect(chat).resolves.toEqual(plain);
+    chatOwner.detach();
+
+    // Positive control: an owner opened at revision 3 is asked once.
+    const capable = attach('run-1', 'owner-1', 3);
+    expect(daemon.hostActions.available('terminal')).toBe(true);
+    const terminal = daemon.hostActions.ask(terminalAction, signal);
+    await settle();
+    expect(terminalFrames(capable.items)).toEqual([
+      expect.objectContaining({ ...terminalAction, step: 'hookAction' }),
+    ]);
+    const asked = capable.items[0] as Asked;
+    // A stale generation is not this ask.
+    await expect(
+      answer({ ...asked, generation: asked.generation - 1 }, exited),
+    ).resolves.toEqual({ status: 'stale' });
+    await expect(answer(asked, exited)).resolves.toEqual({ status: 'ack' });
+    await expect(terminal).resolves.toEqual(exited);
+
+    // Strict contracts: no other revision, kind, command, path or size.
+    for (const revision of [1, 5, 2.5])
+      expect(
+        CoreHookQueueHostRequestsParamsSchema.safeParse({
+          ownerRun: 'run-1',
+          revision,
+        }).success,
+      ).toBe(false);
+    const wire = { ...asked };
+    for (const forged of [
+      { kind: 'shell' },
+      { command: 'rm -rf /' },
+      { cwd: '/etc' },
+      { path: '../x' },
+      { cancel: false },
+      { action: { type: 'shell', command: 'x' } },
+    ])
+      expect(
+        CoreHookQueueHostRequestSchema.safeParse({ ...wire, ...forged })
+          .success,
+      ).toBe(false);
+    const big = 'x'.repeat(262_145);
+    for (const oversized of [
+      { status: 'terminalOutput', sequence: 0, lines: Array(501).fill('') },
+      { status: 'terminalOutput', sequence: 0, lines: [big, big] },
+      { status: 'terminalOutput', sequence: -1, lines: ['x'] },
+      { ...exited, result: { ...exited.result, output: big } },
+    ])
+      expect(CoreHookQueueHostAnswerSchema.safeParse(oversized).success).toBe(
+        false,
+      );
+  });
+
+  it('H2a: logs terminal output in order, acks a repeat once, refuses a gap and settles after the last write', async () => {
+    const owner = attach('run-1', 'owner-1', 3);
+    const logged: string[][] = [];
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const asked = daemon.hostActions.ask(
+      terminalAction,
+      new AbortController().signal,
+      async (lines) => {
+        if (logged.length === 1) await held;
+        logged.push([...lines]);
+      },
+    );
+    await settle();
+    const item = owner.items[0] as Asked;
+    const output = (
+      sequence: number,
+      lines: string[],
+    ): Promise<Record<string, unknown>> =>
+      answer(item, { status: 'terminalOutput', sequence, lines });
+    await expect(output(0, ['one', ''])).resolves.toEqual({ status: 'ack' });
+    await expect(output(0, ['one', ''])).resolves.toEqual({ status: 'ack' });
+    expect(logged).toEqual([['one', '']]);
+    await expect(output(2, ['gap'])).rejects.toMatchObject({
+      payload: { kind: 'invalid_argument' },
+    });
+    const second = output(1, ['two']);
+    const finished = answer(item, exited);
+    let settled = false;
+    void asked.then(() => {
+      settled = true;
+    });
+    await settle();
+    // Nothing settles before the held write lands.
+    expect(settled).toBe(false);
+    release();
+    await expect(second).resolves.toEqual({ status: 'ack' });
+    await expect(finished).resolves.toEqual({ status: 'ack' });
+    await expect(asked).resolves.toEqual(exited);
+    expect(logged).toEqual([['one', ''], ['two']]);
+    // After settlement the ask is gone.
+    await expect(output(2, ['late'])).resolves.toEqual({ status: 'stale' });
+    // Other steps never take terminal output.
+    const chat = daemon.hostActions.ask(
+      hookAction,
+      new AbortController().signal,
+    );
+    await settle();
+    await expect(
+      answer(owner.items.at(-1) as Asked, {
+        status: 'terminalOutput',
+        sequence: 0,
+        lines: ['x'],
+      }),
+    ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
+    owner.detach();
+    await expect(chat).rejects.toMatchObject({
+      payload: { code: 'core.initiatedWork.hookQueue.ownerUnavailable' },
+    });
+  });
+
+  it('H2a: a stop sends its owner one matching cancel and waits for the terminal to exit', async () => {
+    const owner = attach('run-1', 'owner-1', 3);
+    const stop = new AbortController();
+    const asked = daemon.hostActions.ask(terminalAction, stop.signal);
+    await settle();
+    const item = owner.items[0] as Asked;
+    stop.abort();
+    stop.abort();
+    await settle();
+    expect(owner.items).toEqual([item, { ...item, cancel: true }]);
+    let settled = false;
+    void asked.then(() => {
+      settled = true;
+    });
+    await settle();
+    expect(settled).toBe(false);
+    const closed = {
+      status: 'finished',
+      result: {
+        success: false,
+        exitCode: null,
+        timedOut: false,
+        durationMs: 9,
+      },
+      lines: [],
+    };
+    await expect(answer(item, closed)).resolves.toEqual({ status: 'ack' });
+    await expect(asked).resolves.toEqual(closed);
+    // Stopped before it was asked: nothing is sent.
+    const early = new AbortController();
+    early.abort();
+    await expect(
+      daemon.hostActions.ask(terminalAction, early.signal),
+    ).rejects.toThrow('Hook run cancelled.');
+    expect(owner.items).toHaveLength(2);
+  });
+
+  it('H2a: a terminal fails typed when its owner leaves, is replaced or cannot take its cancel, and is never asked again', async () => {
+    const typed = {
+      payload: {
+        kind: 'unavailable',
+        code: 'core.initiatedWork.hookQueue.ownerUnavailable',
+      },
+    };
+    const first = attach('run-1', 'owner-1', 3);
+    const dropped = daemon.hostActions.ask(
+      terminalAction,
+      new AbortController().signal,
+    );
+    first.detach();
+    await expect(dropped).rejects.toMatchObject(typed);
+
+    attach('run-1', 'owner-1', 3);
+    const replaced = daemon.hostActions.ask(
+      terminalAction,
+      new AbortController().signal,
+    );
+    const next = attach('run-2', 'owner-2', 3);
+    await expect(replaced).rejects.toMatchObject(typed);
+    await settle();
+    expect(next.items.filter((item) => item.step === 'hookAction')).toEqual([]);
+    next.detach();
+
+    let open = true;
+    const busy = attach('run-2', 'owner-2', 3, () => open);
+    const stop = new AbortController();
+    const unsent = daemon.hostActions.ask(terminalAction, stop.signal);
+    await settle();
+    const item = busy.items[0] as Asked;
+    open = false;
+    stop.abort();
+    await expect(unsent).rejects.toMatchObject(typed);
+    // Its late answer is stale.
+    open = true;
+    await expect(answer(item, exited, 'owner-2')).resolves.toEqual({
+      status: 'stale',
+    });
+    // An ask its owner cannot take is not held for a later one.
+    open = false;
+    await expect(
+      daemon.hostActions.ask(terminalAction, new AbortController().signal),
+    ).rejects.toMatchObject(typed);
+    open = true;
+    const later = attach('run-3', 'owner-3', 3);
+    await settle();
+    expect(later.items.filter((entry) => entry.step === 'hookAction')).toEqual(
+      [],
+    );
+  });
+
+  it('H2a: a takeover stops the old owner terminal, and a lost or failed write never settles it as finished', async () => {
+    const typed = {
+      payload: { code: 'core.initiatedWork.hookQueue.ownerUnavailable' },
+    };
+    const old = attach('run-1', 'owner-1', 3);
+    const taken = daemon.hostActions.ask(
+      terminalAction,
+      new AbortController().signal,
+    );
+    await settle();
+    const first = old.items[0] as Asked;
+    const current = attach('run-2', 'owner-2', 3);
+    await expect(taken).rejects.toMatchObject(typed);
+    expect(old.items).toEqual([first, { ...first, cancel: true }]);
+
+    // A repeat waits for the first write; a failed write fails the ask.
+    let fail: (error: Error) => void = () => undefined;
+    const failing = daemon.hostActions.ask(
+      terminalAction,
+      new AbortController().signal,
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          fail = reject;
+        }),
+    );
+    await settle();
+    const item = current.items.at(-1) as Asked;
+    const output = { status: 'terminalOutput', sequence: 0, lines: ['x'] };
+    const sent = answer(item, output, 'owner-2');
+    const repeat = answer(item, output, 'owner-2');
+    let early = false;
+    void repeat.then(() => {
+      early = true;
+    });
+    await settle();
+    expect(early).toBe(false);
+    fail(new Error('disk full'));
+    await expect(failing).rejects.toThrow('disk full');
+    await expect(sent).resolves.toEqual({ status: 'stale' });
+    await expect(repeat).resolves.toEqual({ status: 'stale' });
+    await expect(answer(item, exited, 'owner-2')).resolves.toEqual({
+      status: 'stale',
+    });
+
+    // The owner leaves while its last write drains: finished is stale.
+    let land: () => void = () => undefined;
+    const draining = daemon.hostActions.ask(
+      terminalAction,
+      new AbortController().signal,
+      () =>
+        new Promise<void>((resolve) => {
+          land = resolve;
+        }),
+    );
+    await settle();
+    const last = current.items.at(-1) as Asked;
+    const pendingWrite = answer(last, output, 'owner-2');
+    await settle();
+    const finishing = answer(last, exited, 'owner-2');
+    await settle();
+    current.detach();
+    // H2b: it fails once the write under way lands.
+    land();
+    await expect(draining).rejects.toMatchObject(typed);
+    await expect(pendingWrite).resolves.toEqual({ status: 'stale' });
+    await expect(finishing).resolves.toEqual({ status: 'stale' });
+  });
+
+  it('H3a: sends the planned action only to an owner opened at revision 4', async () => {
+    const planned = {
+      ...hookAction,
+      action: { type: 'chat' as const, prompt: 'review', model: 'm' },
+    };
+    const older = attach('run-1', 'owner-1', 3);
+    void daemon.hostActions
+      .ask(planned, new AbortController().signal)
+      .catch(() => undefined);
+    await settle();
+    expect(older.items[0]).toMatchObject({ step: 'hookAction', ...hookAction });
+    expect(older.items[0]).not.toHaveProperty('action');
+    const current = attach('run-1', 'owner-1', 4);
+    void daemon.hostActions
+      .ask(planned, new AbortController().signal)
+      .catch(() => undefined);
+    await settle();
+    expect(current.items[current.items.length - 1]).toMatchObject({
+      step: 'hookAction',
+      ...planned,
+    });
+  });
+
+  it('H3a: a terminal batch whose run-log write fails stops the terminal and fails the ask', async () => {
+    const owner = attach('run-1', 'owner-1', 3);
+    const asked = daemon.hostActions.ask(
+      terminalAction,
+      new AbortController().signal,
+      () => Promise.reject(new Error('disk full')),
+    );
+    const failed = expect(asked).rejects.toThrow('disk full');
+    await settle();
+    const item = owner.items[0] as Asked;
+    await expect(
+      answer(item, { status: 'terminalOutput', sequence: 0, lines: ['x'] }),
+    ).resolves.toEqual({ status: 'stale' });
+    await failed;
+    expect(owner.items).toEqual([item, { ...item, cancel: true }]);
+  });
+
+  describe('CAN-9913 H2b: terminal owner loss', () => {
+    it('H2b: an owner that leaves fails its terminal only after the write under way lands', async () => {
+      const owner = attach('run-1', 'owner-1', 3);
+      let land: () => void = () => undefined;
+      const order: string[] = [];
+      const asked = daemon.hostActions.ask(
+        terminalAction,
+        new AbortController().signal,
+        () =>
+          new Promise<void>((resolve) => {
+            land = (): void => {
+              order.push('written');
+              resolve();
+            };
+          }),
+      );
+      asked.catch(() => order.push('failed'));
+      await settle();
+      const item = owner.items[0] as Asked;
+      const write = answer(item, {
+        status: 'terminalOutput',
+        sequence: 0,
+        lines: ['last'],
+      });
+      await settle();
+      owner.detach();
+      await settle();
+      // The run does not move on while its last line is still being written.
+      expect(order).toEqual([]);
+      land();
+      await expect(asked).rejects.toMatchObject({
+        payload: { code: 'core.initiatedWork.hookQueue.ownerUnavailable' },
+      });
+      expect(order).toEqual(['written', 'failed']);
+      await expect(write).resolves.toEqual({ status: 'stale' });
+    });
+  });
+
+  it('H1b: records a manual run operation a hook chat can be claimed under, and ends it', async () => {
+    attach('run-1');
+    const openRun = daemon.hostActions.openRun;
+    if (!openRun) throw new Error('The daemon records no manual runs.');
+    const run = await openRun({
+      origin: { kind: 'hook', sourceId: 'project:pr:create' },
+      owner: { kind: 'system', id: 'local-desktop' },
+      scope: { workspaceId: 'p', worktreeId: 'a' },
+    });
+    expect(await operations.get(run.operationId)).toMatchObject({
+      kind: CORE_INITIATED_WORK_RUN_KIND,
+      status: 'running',
+      owner: { kind: 'system', id: 'local-desktop' },
+    });
+    await expect(
+      call('core.initiatedWork.chatClaim.claim', {
+        runOperationId: run.operationId,
+        chatId: 'chat-1',
+        userMessageId: 'msg-1',
+        scope: { workspaceId: 'p', worktreeId: 'a' },
+      }),
+    ).resolves.toMatchObject({ claim: { status: 'claimed' } });
+    const record = {
+      disposition: 'ran' as const,
+      gates: [],
+      artifacts: [{ kind: 'runLog' as const, id: 'run-1' }],
+      result: { status: 'succeeded' as const, exitCode: 0, durationMs: 4 },
+    };
+    await run.finish(record);
+    expect(await operations.get(run.operationId)).toMatchObject({
+      status: 'completed',
+      outcome: record,
+    });
+    const stopped = await openRun({
+      origin: { kind: 'hook', sourceId: 'project:pr:create' },
+      owner: { kind: 'system', id: 'local-desktop' },
+      scope: { workspaceId: 'p', worktreeId: 'a' },
+    });
+    await stopped.finish(null);
+    expect(await operations.get(stopped.operationId)).toMatchObject({
+      status: 'cancelled',
+    });
+  });
+
   it('refuses an older desktop that still claims the moved kinds', async () => {
     await expect(
       operations.registerOwnerDomains(
@@ -995,7 +1601,11 @@ describe('daemon hookRun.start firing (CAN-9909 H1)', () => {
   }
 
   const sourceHooks: { current: Record<string, unknown[]> } = { current: {} };
+  /** The local config's hooks, overlays included, bound as stored (H3a). */
+  const localHooks: { current?: Record<string, unknown[]> } = {};
   const spawned: Array<{ script: string; env: Record<string, string> }> = [];
+  /** Scripted outcomes, in order; a success once they run out. */
+  const outcomes: Array<Partial<FakeScriptOutcome>> = [];
 
   let createDaemonHookRunsService: typeof DaemonHookRunsModule.createDaemonHookRunsService;
 
@@ -1008,11 +1618,17 @@ describe('daemon hookRun.start firing (CAN-9909 H1)', () => {
             '../daemon-hook-sources',
           ),
           createDaemonHookSourceHost: (): {
-            readLayers: () => Promise<{ layers: Record<string, unknown> }>;
+            readLayers: () => Promise<Record<string, unknown>>;
           } => ({
-            readLayers: (): Promise<{ layers: Record<string, unknown> }> =>
+            readLayers: (): Promise<Record<string, unknown>> =>
               Promise.resolve({
-                layers: { scope: 'project', sourceHooks: sourceHooks.current },
+                layers: {
+                  scope: 'project',
+                  sourceHooks: sourceHooks.current,
+                  localHooks: localHooks.current,
+                },
+                bindLocalHooks: () =>
+                  Promise.resolve({ hooks: localHooks.current }),
               }),
           }),
         }),
@@ -1050,6 +1666,7 @@ describe('daemon hookRun.start firing (CAN-9909 H1)', () => {
               output: 'ran',
               timedOut: false,
               durationMs: 5,
+              ...outcomes.shift(),
             });
           },
         }),
@@ -1073,8 +1690,9 @@ describe('daemon hookRun.start firing (CAN-9909 H1)', () => {
     },
   } as unknown as CanopyHandlerContext;
 
-  function service(): DaemonHookRunsService {
+  function service(hostActions?: DaemonHookHostActions): DaemonHookRunsService {
     return createDaemonHookRunsService({
+      ...(hostActions && { hostActions }),
       dataRoot,
       canopyJson: {} as never,
       normalizer: {
@@ -1140,6 +1758,8 @@ describe('daemon hookRun.start firing (CAN-9909 H1)', () => {
   beforeEach(async () => {
     dataRoot = await mkdtemp(join(tmpdir(), 'hook-firing-'));
     spawned.length = 0;
+    outcomes.length = 0;
+    localHooks.current = undefined;
     sourceHooks.current = {
       'pr:create': [{ type: 'command', command: 'echo pr' }],
       'worktree:precommit-failure': [{ type: 'command', command: 'echo fix' }],
@@ -1152,13 +1772,15 @@ describe('daemon hookRun.start firing (CAN-9909 H1)', () => {
 
   it('advertises the firing revision on hookRun.start', () => {
     expect(CORE_HOOK_RUN_FIRING_REVISION).toBe(2);
+    expect(CORE_HOOK_RUN_MANUAL_FIRING_REVISION).toBe(3);
+    expect(CORE_HOOK_RUN_GATE_OUTCOME_REVISION).toBe(4);
     expect(CORE_HOOK_RUN_SCHEMA_REVISIONS).toEqual({
-      'core.initiatedWork.hookRun.start': 2,
+      'core.initiatedWork.hookRun.start': 4,
     });
     expect(
       CORE_HOOK_RUN_INSTRUCTION_DEFINITIONS['core.initiatedWork.hookRun.start']
         .version,
-    ).toBe(1);
+    ).toBe(3);
   });
 
   it('G1: runs an automatic PR firing under the caller operation with the PR env', async () => {
@@ -1223,7 +1845,46 @@ describe('daemon hookRun.start firing (CAN-9909 H1)', () => {
     expect(spawned).toHaveLength(0);
   });
 
-  it('G4: refuses a mixed hook with hostActionRequired before any log or spawn', async () => {
+  /** An attached revision-2 owner that answers each ask in turn. */
+  function owner(
+    answers: Array<CoreHookQueueHostAnswer | Error> = [],
+    available = true,
+  ): DaemonHookHostActions & { asked: DaemonHookActionRequest[] } {
+    const asked: DaemonHookActionRequest[] = [];
+    return {
+      asked,
+      available: () => available,
+      ask: (request) => {
+        asked.push(request);
+        const answer = answers.shift() ?? {
+          status: 'finished',
+          result: {
+            success: true,
+            exitCode: 0,
+            timedOut: false,
+            durationMs: 3,
+          },
+          lines: [`launched ${request.kind}`],
+        };
+        return answer instanceof Error
+          ? Promise.reject(answer)
+          : Promise.resolve(answer);
+      },
+    };
+  }
+  const firing = (operationId: string): CoreHookRunStartParams['firing'] => ({
+    invocation: 'automatic',
+    operationId,
+    pullRequest: true,
+  });
+  async function runLog(runId: string): Promise<string> {
+    return readFile(
+      join(worktreeDataDir(), 'hook-invocations', runId, 'output.log'),
+      'utf8',
+    ).catch(() => '');
+  }
+
+  it('G4: runs a mixed firing, asking the owner to launch its chat after the command', async () => {
     sourceHooks.current = {
       'pr:create': [
         { type: 'command', command: 'echo a' },
@@ -1231,19 +1892,855 @@ describe('daemon hookRun.start firing (CAN-9909 H1)', () => {
       ],
     };
     await seedPrSnapshot();
-    await expect(
-      service().start(
-        startParams('pr:create', 'run-mixed', {
-          invocation: 'automatic',
-          operationId: 'op-mixed',
-          pullRequest: true,
+    const host = owner();
+    const result = await service(host).start(
+      startParams('pr:create', 'run-mixed', firing('op-mixed')),
+      context,
+    );
+    expect(result.result).toMatchObject({ success: true, exitCode: 0 });
+    expect(spawned.map(({ script }) => script)).toEqual(['echo a']);
+    expect(host.asked).toEqual([
+      {
+        kind: 'chat',
+        runOperationId: 'op-mixed',
+        actionIndex: 1,
+        runId: 'run-mixed',
+        hookKey: 'project:pr:create',
+        scope: { workspaceId, worktreeId },
+        action: { type: 'chat', prompt: 'review' },
+      },
+    ]);
+    const meta = await runMeta('run-mixed');
+    expect(meta).toMatchObject({ operationId: 'op-mixed', status: 'success' });
+  });
+
+  it('H3a: plans the action main resolves, local overlays applied', async () => {
+    const SELECTIONS = { collectionIds: ['c'], skillRefs: [], pluginRefs: [] };
+    sourceHooks.current = {
+      'pr:create': [
+        { type: 'command', command: 'echo a' },
+        { type: 'chat', prompt: 'review' },
+      ],
+    };
+    // Overlay-only local entries: a plugin selection and an execution context
+    // for the unchanged source chat, as source-control setup keeps them.
+    localHooks.current = {
+      'pr:create': [
+        {
+          type: 'chat',
+          prompt: 'review',
+          pluginSelections: SELECTIONS,
+          localPluginSelectionOverlay: true,
+          localPluginSelectionOverlayKey: 'chat:review',
+        },
+        {
+          type: 'chat',
+          prompt: 'review',
+          executionContext: 'personal',
+          localExecutionContextOverlay: true,
+        },
+      ],
+    };
+    await seedPrSnapshot();
+    const host = owner();
+    const result = await service(host).start(
+      startParams('pr:create', 'run-overlay', firing('op-overlay')),
+      context,
+    );
+    expect(result.result).toMatchObject({ success: true, exitCode: 0 });
+    // The source command runs, not dropped behind the overlay entries.
+    expect(spawned.map(({ script }) => script)).toEqual(['echo a']);
+    expect(
+      host.asked.map(({ actionIndex, action }) => [actionIndex, action]),
+    ).toEqual([
+      [
+        1,
+        {
+          type: 'chat',
+          prompt: 'review',
+          pluginSelections: SELECTIONS,
+          executionContext: 'personal',
+        },
+      ],
+    ]);
+  });
+
+  it('H3a: a chat too large to carry whole keeps its gate and goes with its digest', async () => {
+    const big = {
+      type: 'chat',
+      prompt: 'x'.repeat(40_000),
+      'if-command': 'true',
+    };
+    sourceHooks.current = { 'pr:create': [big] };
+    await seedPrSnapshot();
+    const host = owner();
+    const result = await service(host).start(
+      startParams('pr:create', 'run-big', firing('op-big')),
+      context,
+    );
+    expect(result.result).toMatchObject({ success: true });
+    // The gate ran on the daemon before the ask.
+    expect(spawned.map(({ script }) => script)).toEqual(['true']);
+    expect(host.asked).toHaveLength(1);
+    expect(host.asked[0]?.action).toEqual({
+      type: 'chat',
+      'if-command': 'true',
+    });
+    expect(host.asked[0]?.actionDigest).toBe(planHookAction(big).actionDigest);
+    expect(host.asked[0]?.actionDigest).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it('H3a: an if-command too large for the wire still gates the chat (fails closed)', async () => {
+    // Over the 32,768-char wire bound: the planned action drops the gate.
+    const gate = `exit 2 # ${'x'.repeat(40_000)}`;
+    const big = { type: 'chat', prompt: 'review', 'if-command': gate };
+    expect(planHookAction(big).action).not.toHaveProperty('if-command');
+    sourceHooks.current = { 'pr:create': [big] };
+    await seedPrSnapshot();
+    outcomes.push({ success: false, exitCode: 2, output: '' });
+    const host = owner();
+    const stopped = await service(host).start(
+      startParams('pr:create', 'run-big-stop', firing('op-big-stop')),
+      context,
+    );
+    expect(spawned.map(({ script }) => script)).toEqual([gate]);
+    expect(host.asked).toHaveLength(0);
+    expect(stopped.result).toMatchObject({ stopped: true, exitCode: 2 });
+    outcomes.push({ success: false, exitCode: 1, output: '' });
+    const failed = await service(host).start(
+      startParams('pr:create', 'run-big-fail', firing('op-big-fail')),
+      context,
+    );
+    expect(host.asked).toHaveLength(0);
+    expect(failed.result).toMatchObject({ success: false, exitCode: 1 });
+  });
+
+  it('G4b: launches a workflow action through the owner and logs its lines', async () => {
+    sourceHooks.current = {
+      'pr:create': [{ type: 'pipeline', source: 'project', id: 'ship' }],
+    };
+    await seedPrSnapshot();
+    const host = owner([
+      {
+        status: 'finished',
+        result: { success: true, exitCode: 0, timedOut: false, durationMs: 4 },
+        lines: ['Started workflow "Ship".'],
+      },
+    ]);
+    const result = await service(host).start(
+      startParams('pr:create', 'run-pipe', firing('op-pipe')),
+      context,
+    );
+    expect(result.result.success).toBe(true);
+    expect(spawned).toHaveLength(0);
+    expect(host.asked.map(({ kind }) => kind)).toEqual(['pipeline']);
+    const log = await runLog('run-pipe');
+    expect(log).toContain('Workflow action (project/ship)');
+    expect(log).toContain('Started workflow "Ship".');
+  });
+
+  it('G4c: runs the chat if-command gate on the daemon; exit 2 stops the hook before any ask', async () => {
+    sourceHooks.current = {
+      'pr:create': [
+        { type: 'chat', prompt: 'review', 'if-command': 'exit 2' },
+        { type: 'command', command: 'echo never' },
+      ],
+    };
+    await seedPrSnapshot();
+    outcomes.push({ success: false, exitCode: 2, output: '' });
+    const host = owner();
+    const result = await service(host).start(
+      startParams('pr:create', 'run-gate', firing('op-gate')),
+      context,
+    );
+    expect(spawned.map(({ script }) => script)).toEqual(['exit 2']);
+    expect(host.asked).toHaveLength(0);
+    expect(result.result).toMatchObject({
+      success: false,
+      stopped: true,
+      exitCode: 2,
+    });
+    expect(await runMeta('run-gate')).toMatchObject({
+      stoppedBy: 'commandGate',
+    });
+  });
+
+  it('H3a: returns the command gate that ended an automatic run only when asked for it', async () => {
+    await seedPrSnapshot();
+    const gated = (gate: string): void => {
+      sourceHooks.current = {
+        'pr:create': [
+          { type: 'command', command: 'echo a' },
+          { type: 'chat', prompt: 'review', 'if-command': gate },
+        ],
+      };
+    };
+    const start = (
+      runId: string,
+      gateOutcome?: true,
+    ): Promise<CoreHookRunStartResult> =>
+      service(owner()).start(
+        CoreHookRunStartParamsSchema.parse({
+          ...startParams('pr:create', runId, firing(`op-${runId}`)),
+          ...(gateOutcome && { gateOutcome }),
         }),
         context,
-      ),
-    ).rejects.toMatchObject({
-      payload: { code: 'core.initiatedWork.hookRun.hostActionRequired' },
+      );
+    gated('exit 2');
+    outcomes.push({}, { success: false, exitCode: 2, output: 'no review' });
+    expect(await start('run-g1', true)).toMatchObject({
+      gate: { actionIndex: 1, decision: 'skipped', message: 'no review' },
+    });
+    outcomes.push({}, { success: false, exitCode: 2, output: '' });
+    expect(await start('run-g2')).not.toHaveProperty('gate');
+    gated('exit 1');
+    outcomes.push({}, { success: false, exitCode: 1, output: '' });
+    expect((await start('run-g3', true)).gate).toEqual({
+      actionIndex: 1,
+      decision: 'failed',
+      message: 'Chat if-command failed with exit code 1.',
+    });
+    // A gate that passed is recorded by main when it launches the chat.
+    gated('true');
+    expect(await start('run-g4', true)).not.toHaveProperty('gate');
+  });
+
+  it('G4d: an owner that leaves mid-run fails the action typed and starts nothing after it', async () => {
+    sourceHooks.current = {
+      'pr:create': [
+        { type: 'chat', prompt: 'review' },
+        { type: 'command', command: 'echo after' },
+      ],
+    };
+    await seedPrSnapshot();
+    const { CanopyOperationError } = await import('../../../runtime/errors');
+    const left = new CanopyOperationError({
+      kind: 'unavailable',
+      code: 'core.initiatedWork.hookQueue.ownerUnavailable',
+      message: 'The desktop is not attached to the hook queue.',
+      retry: { kind: 'same_request', delayMs: 1_000 },
+    });
+    const result = await service(owner([left])).start(
+      startParams('pr:create', 'run-left', firing('op-left')),
+      context,
+    );
+    expect(result.result).toMatchObject({
+      success: false,
+      stopped: false,
+      output: 'The desktop is not attached to the hook queue.',
     });
     expect(spawned).toHaveLength(0);
+    expect(await runMeta('run-left')).toMatchObject({ status: 'failed' });
+  });
+
+  it('G4e: an invalidated answer fails the action with its message', async () => {
+    sourceHooks.current = { 'pr:create': [{ type: 'chat', prompt: 'review' }] };
+    await seedPrSnapshot();
+    const result = await service(
+      owner([{ status: 'invalidated', message: 'Not running here.' }]),
+    ).start(startParams('pr:create', 'run-inv', firing('op-inv')), context);
+    expect(result.result).toMatchObject({
+      success: false,
+      output: 'Not running here.',
+    });
+  });
+
+  it('G4f: keeps refusing hostActionRequired before any log or spawn without a launching owner, for a manual run, and for an interactive terminal (R5)', async () => {
+    await seedPrSnapshot();
+    const cases: Array<{
+      hooks: unknown[];
+      host?: DaemonHookHostActions;
+      firing?: CoreHookRunStartParams['firing'];
+    }> = [
+      // Older desktop: no owner opened the stream at revision 2.
+      {
+        hooks: [{ type: 'chat', prompt: 'review' }],
+        host: owner([], false),
+        firing: firing('op-r5'),
+      },
+      // Older daemon wiring: no host actions at all.
+      { hooks: [{ type: 'chat', prompt: 'review' }], firing: firing('op-r5') },
+      // A manual run holds no run operation in main.
+      {
+        hooks: [{ type: 'pipeline', source: 'project', id: 'ship' }],
+        host: owner(),
+      },
+      // H2b: an owner below revision 3 runs no terminal, even after a
+      // plain command; a revision-3 owner runs it (CAN-9913 H2b block).
+      {
+        hooks: [
+          { type: 'command', command: 'echo a' },
+          { type: 'command', command: 'vim', interactive: true },
+        ],
+        host: { ...owner(), available: (kind) => kind !== 'terminal' },
+        firing: firing('op-tty'),
+      },
+    ];
+    for (const [index, entry] of cases.entries()) {
+      sourceHooks.current = { 'pr:create': entry.hooks };
+      await expect(
+        service(entry.host).start(
+          startParams('pr:create', `run-r5-${index}`, entry.firing),
+          context,
+        ),
+      ).rejects.toMatchObject({
+        payload: { code: 'core.initiatedWork.hookRun.hostActionRequired' },
+      });
+      // H2b: no run log either.
+      expect(await runLog(`run-r5-${index}`)).toBe('');
+    }
+    expect(spawned).toHaveLength(0);
+  });
+
+  /** A launching owner whose daemon records manual runs (CAN-9913 H1b). */
+  function manualOwner(
+    answers: Array<CoreHookQueueHostAnswer | Error> = [],
+  ): DaemonHookHostActions & {
+    asked: DaemonHookActionRequest[];
+    opened: unknown[];
+    finished: unknown[];
+  } {
+    const opened: unknown[] = [];
+    const finished: unknown[] = [];
+    return {
+      ...owner(answers),
+      opened,
+      finished,
+      openRun: (run): Promise<DaemonHookManualRun> => {
+        opened.push(run);
+        return Promise.resolve({
+          operationId: 'op-manual',
+          finish: (record) => {
+            finished.push(record);
+            return Promise.resolve();
+          },
+        });
+      },
+    };
+  }
+  const manualFiring = (
+    projectOwner:
+      | { kind: 'personal' }
+      | { kind: 'organization'; organizationId: string } = {
+      kind: 'personal',
+    },
+  ): CoreHookRunStartParams['firing'] => ({
+    invocation: 'manual',
+    projectOwner,
+  });
+
+  it('H1b: a manual chat run records its run operation and asks the owner to launch the chat under it', async () => {
+    sourceHooks.current = {
+      'pr:create': [
+        { type: 'command', command: 'echo a' },
+        { type: 'chat', prompt: 'review' },
+      ],
+    };
+    await seedPrSnapshot();
+    const host = manualOwner();
+    const result = await service(host).start(
+      startParams('pr:create', 'run-mchat', manualFiring()),
+      context,
+    );
+    expect(result.result).toMatchObject({ success: true, exitCode: 0 });
+    expect(spawned.map(({ script }) => script)).toEqual(['echo a']);
+    expect(host.opened).toEqual([
+      {
+        origin: {
+          kind: 'hook',
+          sourceId: 'project:pr:create',
+          context: {
+            triggerName: 'pr:create',
+            target: 'project',
+            invocation: 'manual',
+            pause: 'bypass',
+            projectOwner: { kind: 'personal' },
+          },
+        },
+        owner: { kind: 'system', id: 'local-desktop' },
+        scope: { workspaceId, worktreeId },
+      },
+    ]);
+    expect(host.asked).toEqual([
+      {
+        kind: 'chat',
+        runOperationId: 'op-manual',
+        actionIndex: 1,
+        runId: 'run-mchat',
+        hookKey: 'project:pr:create',
+        scope: { workspaceId, worktreeId },
+        action: { type: 'chat', prompt: 'review' },
+      },
+    ]);
+    expect(await runMeta('run-mchat')).toMatchObject({
+      invocation: 'manual',
+      operationId: 'op-manual',
+      status: 'success',
+    });
+    expect(host.finished).toEqual([
+      {
+        disposition: 'ran',
+        gates: [],
+        artifacts: [{ kind: 'runLog', id: 'run-mchat' }],
+        result: { status: 'succeeded', exitCode: 0, durationMs: 3 },
+      },
+    ]);
+  });
+
+  it('H3a: a manual run records its command gates on its run operation', async () => {
+    sourceHooks.current = {
+      'pr:create': [
+        { type: 'chat', prompt: 'review', 'if-command': 'true' },
+        { type: 'chat', prompt: 'again', 'if-command': 'exit 2' },
+      ],
+    };
+    await seedPrSnapshot();
+    outcomes.push({}, { success: false, exitCode: 2, output: '' });
+    const host = manualOwner();
+    await service(host).start(
+      startParams('pr:create', 'run-mgate', manualFiring()),
+      context,
+    );
+    const decidedAt: unknown = expect.any(String);
+    expect(host.finished).toEqual([
+      expect.objectContaining({
+        disposition: 'skipped',
+        gates: [
+          {
+            gate: 'commandGate',
+            decision: 'passed',
+            actionIndex: 0,
+            decidedAt,
+          },
+          {
+            gate: 'commandGate',
+            decision: 'skipped',
+            actionIndex: 1,
+            decidedAt,
+            message:
+              'Chat if-command exited with code 2 and intentionally stopped the hook.',
+          },
+        ],
+      }),
+    ]);
+  });
+
+  it('H1b: a manual workflow run asks the owner under an organization-owned run operation', async () => {
+    sourceHooks.current = {
+      'pr:create': [{ type: 'pipeline', source: 'project', id: 'ship' }],
+    };
+    await seedPrSnapshot();
+    const host = manualOwner();
+    const result = await service(host).start(
+      startParams(
+        'pr:create',
+        'run-mpipe',
+        manualFiring({ kind: 'organization', organizationId: 'org-1' }),
+      ),
+      context,
+    );
+    expect(result.result.success).toBe(true);
+    expect(spawned).toHaveLength(0);
+    expect(host.opened).toMatchObject([
+      { owner: { kind: 'organization', id: 'org-1' } },
+    ]);
+    expect(host.asked).toMatchObject([
+      { kind: 'pipeline', runOperationId: 'op-manual', actionIndex: 0 },
+    ]);
+  });
+
+  it('H1b: an owner that leaves mid-run fails a manual run typed, runs nothing in its place and ends its operation failed', async () => {
+    sourceHooks.current = {
+      'pr:create': [
+        { type: 'chat', prompt: 'review' },
+        { type: 'command', command: 'echo after' },
+      ],
+    };
+    await seedPrSnapshot();
+    const { CanopyOperationError } = await import('../../../runtime/errors');
+    const host = manualOwner([
+      new CanopyOperationError({
+        kind: 'unavailable',
+        code: 'core.initiatedWork.hookQueue.ownerUnavailable',
+        message: 'The desktop is not attached to the hook queue.',
+        retry: { kind: 'same_request', delayMs: 1_000 },
+      }),
+    ]);
+    const result = await service(host).start(
+      startParams('pr:create', 'run-mleft', manualFiring()),
+      context,
+    );
+    expect(result.result).toMatchObject({
+      success: false,
+      stopped: false,
+      output: 'The desktop is not attached to the hook queue.',
+    });
+    expect(spawned).toHaveLength(0);
+    expect(await runMeta('run-mleft')).toMatchObject({ status: 'failed' });
+    expect(host.finished).toMatchObject([
+      { disposition: 'ran', result: { status: 'failed', exitCode: 1 } },
+    ]);
+  });
+
+  it('H1b: keeps refusing a manual chat hostActionRequired, with no operation, where the daemon cannot record or launch it (R5), and keeps command-only manual runs operation-free', async () => {
+    await seedPrSnapshot();
+    const chat = [{ type: 'chat', prompt: 'review' }];
+    const noOpenRun = owner();
+    const away = { ...manualOwner(), available: (): boolean => false };
+    const tty = {
+      ...manualOwner(),
+      available: (kind?: string): boolean => kind !== 'terminal',
+    };
+    for (const [index, [hooks, host]] of (
+      [
+        [chat, noOpenRun],
+        [chat, away],
+        [[{ type: 'command', command: 'vim', interactive: true }], tty],
+      ] as const
+    ).entries()) {
+      sourceHooks.current = { 'pr:create': [...hooks] };
+      await expect(
+        service(host).start(
+          startParams('pr:create', `run-mr5-${index}`, manualFiring()),
+          context,
+        ),
+      ).rejects.toMatchObject({
+        payload: { code: 'core.initiatedWork.hookRun.hostActionRequired' },
+      });
+    }
+    expect(spawned).toHaveLength(0);
+    expect([...away.opened, ...tty.opened]).toEqual([]);
+
+    sourceHooks.current = {
+      'pr:create': [{ type: 'command', command: 'echo c' }],
+    };
+    const commands = manualOwner();
+    await service(commands).start(
+      startParams('pr:create', 'run-mcmd', manualFiring()),
+      context,
+    );
+    expect(commands.opened).toEqual([]);
+    expect(await runMeta('run-mcmd')).toMatchObject({ invocation: 'manual' });
+    expect((await runMeta('run-mcmd')).operationId).toBeUndefined();
+  });
+
+  it('H1b: the manual firing schema needs the saved owner and takes no operation', () => {
+    const parse = (firing: unknown): boolean =>
+      CoreHookRunStartParamsSchema.safeParse({
+        target: { kind: 'project', workspaceId, worktreeId },
+        triggerName: 'pr:create',
+        firing,
+        _meta: { idempotencyKey: 'k' },
+      }).success;
+    expect(parse(manualFiring())).toBe(true);
+    expect(parse({ invocation: 'manual' })).toBe(false);
+    expect(
+      parse({
+        invocation: 'manual',
+        projectOwner: { kind: 'personal' },
+        operationId: 'x',
+      }),
+    ).toBe(false);
+  });
+
+  describe('CAN-9913 H2b: interactive terminal actions run on the owner', () => {
+    interface TerminalAsk {
+      readonly request: DaemonHookActionRequest;
+      readonly signal: AbortSignal;
+      readonly output: (lines: string[]) => Promise<void>;
+      readonly finish: (answer: CoreHookQueueHostAnswer | Error) => void;
+    }
+    /** A revision-3 owner whose terminals wait until the test ends them. */
+    function terminalOwner<T extends ReturnType<typeof owner>>(
+      base: T,
+    ): T & { terminals: TerminalAsk[] } {
+      const terminals: TerminalAsk[] = [];
+      return {
+        ...base,
+        terminals,
+        ask: (request, signal, onOutput) => {
+          if (request.kind !== 'terminal') return base.ask(request, signal);
+          base.asked.push(request);
+          return new Promise((resolve, reject) => {
+            terminals.push({
+              request,
+              signal,
+              output: (lines) => onOutput?.(lines) ?? Promise.resolve(),
+              finish: (answer) =>
+                answer instanceof Error ? reject(answer) : resolve(answer),
+            });
+          });
+        },
+      };
+    }
+    const exit = (
+      exitCode: number | null,
+      success = exitCode === 0,
+    ): CoreHookQueueHostAnswer => ({
+      status: 'finished',
+      result: {
+        success,
+        exitCode,
+        timedOut: false,
+        durationMs: 7,
+        output: 'raw',
+      },
+      lines: [],
+    });
+    const waitFor = async (check: () => boolean): Promise<void> => {
+      for (let index = 0; index < 400 && !check(); index++)
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      expect(check()).toBe(true);
+    };
+    const tty = { type: 'command', command: 'vim', interactive: true };
+
+    it('H2b: plain -> terminal -> workflow asks the owner once for the terminal, logs its lines in order and completes after exit, manual and automatic', async () => {
+      await seedPrSnapshot();
+      for (const manual of [false, true]) {
+        sourceHooks.current = {
+          'pr:create': [
+            { type: 'command', command: 'echo a' },
+            tty,
+            { type: 'pipeline', source: 'project', id: 'ship' },
+          ],
+        };
+        spawned.length = 0;
+        const manualHost = manual ? manualOwner() : undefined;
+        const host = terminalOwner(manualHost ?? owner());
+        const runId = manual ? 'run-tty-m' : 'run-tty-a';
+        const runs = service(host);
+        const events: string[] = [];
+        await runs.subscribeEvents({ workspaceId, worktreeId }, {
+          emit: (event: { kind: string }) => {
+            events.push(event.kind);
+            return { epoch: 'e', sequence: events.length };
+          },
+          end: () => undefined,
+        } as never);
+        let done = false;
+        const started = runs.start(
+          startParams(
+            'pr:create',
+            runId,
+            manual ? manualFiring() : firing('op-tty'),
+          ),
+          context,
+        );
+        void started.then(() => {
+          done = true;
+        });
+        await waitFor(() => host.terminals.length === 1);
+        const [terminal] = host.terminals;
+        expect(terminal.request).toEqual({
+          kind: 'terminal',
+          runOperationId: manual ? 'op-manual' : 'op-tty',
+          actionIndex: 1,
+          runId,
+          hookKey: 'project:pr:create',
+          scope: { workspaceId, worktreeId },
+          action: tty,
+        });
+        // The daemon spawns no terminal of its own.
+        expect(spawned.map(({ script }) => script)).toEqual(['echo a']);
+        await terminal.output(['first', '']);
+        await terminal.output(['ünï 😀']);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(done).toBe(false);
+        terminal.finish(exit(0));
+        const result = await started;
+        expect(result.result).toMatchObject({ success: true, exitCode: 0 });
+        expect(host.asked.map(({ kind }) => kind)).toEqual([
+          'terminal',
+          'pipeline',
+        ]);
+        expect(spawned).toHaveLength(1);
+        const log = await runLog(runId);
+        const at = (text: string): number => log.indexOf(text);
+        expect(at('$ [2/3] vim')).toBeGreaterThan(at('echo a'));
+        expect(at('first')).toBeGreaterThan(at('$ [2/3] vim'));
+        expect(at('ünï 😀')).toBeGreaterThan(at('first'));
+        expect(at('[3/3]')).toBeGreaterThan(at('ünï 😀'));
+        expect(await runMeta(runId)).toMatchObject({ status: 'success' });
+        expect(events.filter((kind) => kind === 'complete')).toHaveLength(1);
+        if (manualHost)
+          expect(manualHost.finished).toEqual([
+            {
+              disposition: 'ran',
+              gates: [],
+              artifacts: [{ kind: 'runLog', id: runId }],
+              result: { status: 'succeeded', exitCode: 0, durationMs: 3 },
+            },
+          ]);
+      }
+    });
+
+    it('H2b: maps a terminal exit 0, a failing exit (2 too), a closed terminal and a failed launch, and stops later actions unless it succeeded', async () => {
+      await seedPrSnapshot();
+      const cases: Array<[CoreHookQueueHostAnswer, Record<string, unknown>]> = [
+        [exit(0), { success: true, exitCode: 0, output: 'raw' }],
+        [
+          exit(2),
+          { success: false, stopped: false, exitCode: 2, output: 'raw' },
+        ],
+        [exit(null), { success: false, stopped: true, exitCode: null }],
+        [
+          { status: 'invalidated', message: 'The hook terminal failed.' },
+          {
+            success: false,
+            stopped: false,
+            exitCode: 1,
+            output: 'The hook terminal failed.',
+          },
+        ],
+      ];
+      for (const [index, [answer, expected]] of cases.entries()) {
+        sourceHooks.current = {
+          'pr:create': [tty, { type: 'command', command: 'echo after' }],
+        };
+        spawned.length = 0;
+        const host = terminalOwner(owner());
+        const started = service(host).start(
+          startParams('pr:create', `run-out-${index}`, firing(`op-${index}`)),
+          context,
+        );
+        await waitFor(() => host.terminals.length === 1);
+        host.terminals[0].finish(answer);
+        const { result } = await started;
+        if (index === 0) {
+          // The last action's result wins.
+          expect(result).toMatchObject({ success: true, output: 'ran' });
+          expect(spawned.map(({ script }) => script)).toEqual(['echo after']);
+          continue;
+        }
+        expect(result).toMatchObject(expected);
+        expect(spawned).toEqual([]);
+        const meta = await runMeta(`run-out-${index}`);
+        expect(meta.stoppedBy).toBeUndefined();
+        expect(meta.status).toBe(index === 2 ? 'cancelled' : 'failed');
+      }
+    });
+
+    it('H2b: a daemon Stop reaches the terminal and wins over a success it races with', async () => {
+      await seedPrSnapshot();
+      sourceHooks.current = {
+        'pr:create': [tty, { type: 'command', command: 'echo after' }],
+      };
+      const host = terminalOwner(owner());
+      const runs = service(host);
+      const started = runs.start(
+        startParams('pr:create', 'run-stop', firing('op-stop')),
+        context,
+      );
+      await waitFor(() => host.terminals.length === 1);
+      const [terminal] = host.terminals;
+      expect(terminal.signal.aborted).toBe(false);
+      const stopping = runs.stop(
+        {
+          workspaceId,
+          worktreeId,
+          hookKey: 'project:pr:create',
+          _meta: { idempotencyKey: 'stop-tty' },
+        },
+        context,
+      );
+      await waitFor(() => terminal.signal.aborted);
+      terminal.finish(exit(0));
+      await stopping;
+      const { result } = await started;
+      expect(result).toMatchObject({ success: false, stopped: true });
+      expect(spawned).toEqual([]);
+      expect(await runMeta('run-stop')).toMatchObject({ status: 'cancelled' });
+
+      // Main may answer a Stop it saw first as invalidated: still cancelled.
+      const racing = service(host);
+      const again = racing.start(
+        startParams('pr:create', 'run-stop-2', firing('op-stop-2')),
+        context,
+      );
+      await waitFor(() => host.terminals.length === 2);
+      const stopped = racing.stop(
+        {
+          workspaceId,
+          worktreeId,
+          hookKey: 'project:pr:create',
+          _meta: { idempotencyKey: 'stop-tty-2' },
+        },
+        context,
+      );
+      await waitFor(() => host.terminals[1].signal.aborted);
+      host.terminals[1].finish({
+        status: 'invalidated',
+        message: 'Hook run cancelled.',
+      });
+      await stopped;
+      expect((await again).result).toMatchObject({
+        success: false,
+        stopped: true,
+        exitCode: null,
+      });
+      expect(await runMeta('run-stop-2')).toMatchObject({
+        status: 'cancelled',
+      });
+    });
+
+    it('H2b: an owner lost mid-terminal fails the run typed after its lines, and nothing runs after it', async () => {
+      await seedPrSnapshot();
+      sourceHooks.current = {
+        'pr:create': [tty, { type: 'command', command: 'echo after' }],
+      };
+      const { CanopyOperationError } = await import('../../../runtime/errors');
+      const host = terminalOwner(owner());
+      const started = service(host).start(
+        startParams('pr:create', 'run-lost', firing('op-lost')),
+        context,
+      );
+      await waitFor(() => host.terminals.length === 1);
+      await host.terminals[0].output(['partial']);
+      host.terminals[0].finish(
+        new CanopyOperationError({
+          kind: 'unavailable',
+          code: 'core.initiatedWork.hookQueue.ownerUnavailable',
+          message: 'The desktop is not attached to the hook queue.',
+          retry: { kind: 'same_request', delayMs: 1_000 },
+        }),
+      );
+      const { result } = await started;
+      expect(result).toMatchObject({
+        success: false,
+        stopped: false,
+        exitCode: 1,
+        output: 'The desktop is not attached to the hook queue.',
+      });
+      expect(spawned).toEqual([]);
+      const log = await runLog('run-lost');
+      expect(log.indexOf('The desktop is not attached')).toBeGreaterThan(
+        log.indexOf('partial'),
+      );
+      expect(await runMeta('run-lost')).toMatchObject({ status: 'failed' });
+    });
+
+    it('H3a: a terminal batch that cannot be written to the run log fails its ask', async () => {
+      await seedPrSnapshot();
+      sourceHooks.current = { 'pr:create': [tty] };
+      const host = terminalOwner(owner());
+      const started = service(host).start(
+        startParams('pr:create', 'run-unwritable', firing('op-unwritable')),
+        context,
+      );
+      await waitFor(() => host.terminals.length === 1);
+      expect(host.asked[0]?.action).toEqual(tty);
+      const logPath = join(
+        worktreeDataDir(),
+        'hook-invocations',
+        'run-unwritable',
+        'output.log',
+      );
+      await rm(logPath, { force: true });
+      await mkdir(logPath);
+      await expect(host.terminals[0].output(['lost'])).rejects.toThrow();
+      host.terminals[0].finish(exit(0));
+      await started;
+    });
   });
 
   it('keeps a manual run manual, with no operation', async () => {

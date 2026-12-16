@@ -40,13 +40,14 @@ import {
   type SetAsideRecordFolder,
 } from './w5-destructive-recovery';
 import {
+  setAsideHost,
   createSetAsideRecordFolder,
   LifecycleJournalQuarantineRefusedError,
   type LifecycleJournalMoveProgress,
   moveReadableLifecycleJournalFileIntoRecord,
   portableLifecycleJournalLocationLabel,
   setAsideReadableLifecycleJournalFile,
-} from './w5-lifecycle-journal-quarantine';
+} from './w5-lifecycle-journal-review';
 import { listWorktreeRecovery } from './worktree-recovery-description';
 import { describeWorktreeDiscard } from './worktree-discard';
 
@@ -267,6 +268,7 @@ export function setAsideReviewedJournalCopies(
       throw new SetAsideRefused('revision-changed');
     // One rename carries the retention hold; no partial multi-copy move.
     const quarantinedName = await setAsideReadableLifecycleJournalFile(
+      setAsideHost(),
       copy.name,
       copy.bytes,
       progress,
@@ -441,7 +443,11 @@ async function setAsideIntoRecord(input: {
         size: bytes.length,
       })),
     };
-    const folderName = await createSetAsideRecordFolder(record, progress);
+    const folderName = await createSetAsideRecordFolder(
+      setAsideHost(),
+      record,
+      progress,
+    );
     for (const copy of plan.unowned) moves.push({ folderName, copy });
   }
   moves.sort(
@@ -454,6 +460,7 @@ async function setAsideIntoRecord(input: {
     const step: LifecycleJournalMoveProgress = { renamed: false };
     try {
       await moveReadableLifecycleJournalFileIntoRecord(
+        setAsideHost(),
         folderName,
         copy.name,
         copy.bytes,

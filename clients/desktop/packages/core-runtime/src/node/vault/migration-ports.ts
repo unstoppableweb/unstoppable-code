@@ -59,15 +59,33 @@ export const MIGRATION_SLOTS_AT_PIN: readonly MigrationSlotDefinition[] =
     ].map((slot) => Object.freeze(slot)),
   );
 
+/** The device key's ADR 7 copy slot on darwin (CAN-8407). */
+export const REMOTE_CONTROL_DEVICE_KEY_SLOT: MigrationSlotDefinition =
+  Object.freeze({
+    id: 'remote-control-device-key',
+    platforms: Object.freeze<MigrationHostOs[]>(['darwin']),
+    copy: true as const,
+  });
+
 /**
  * The slots a migration module may serve, compiled: no runtime switch. A
- * catalog entry is not enablement. Copilot only; the Remote Control device
- * key joins on darwin in CAN-8407's next slice.
+ * catalog entry is not enablement, and a module serves only the families its
+ * composition passes: production passes the device key's alone (CAN-9055 B3),
+ * so Copilot's entry stays unserved there.
  */
 export const MIGRATION_ENABLED_SLOTS: readonly MigrationSlotDefinition[] =
-  Object.freeze(
-    MIGRATION_SLOTS_AT_PIN.filter((slot) => slot.id === 'copilot-account'),
-  );
+  Object.freeze([
+    ...MIGRATION_SLOTS_AT_PIN.filter((slot) => slot.id === 'copilot-account'),
+    REMOTE_CONTROL_DEVICE_KEY_SLOT,
+  ]);
+
+/**
+ * The release flavors whose builds migrate (CAN-9055 B3): internal only, until
+ * B4 gives rc and stable a release order. Daemon and Electron main both check it.
+ */
+export const MIGRATION_RELEASE_FLAVORS: readonly string[] = Object.freeze([
+  'internal',
+]);
 
 /**
  * The legacy source a launcher reads (C-11): flavors share one data root but

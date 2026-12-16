@@ -361,6 +361,12 @@ const JAVASCRIPT_DIALOG_CLOSE_TIMEOUT_MS = 3000;
 const NAVIGATION_ACTION_RETURN_TIMEOUT_MS = 1500;
 /** How long an agent tab's first load waits for its pane to show it. */
 const INITIAL_LOAD_PANE_WAIT_MS = 1500;
+/** A profile switch's source page closes, or shows its prompt, within this. */
+const PROFILE_SWITCH_CLOSE_WAIT_MS = 5_000;
+/** How long the source page's leave/stay prompt waits for the person. */
+const PROFILE_SWITCH_PROMPT_WAIT_MS = 300_000;
+/** How long a late veto of a failed switch's close keeps the page silently. */
+const PROFILE_SWITCH_LATE_VETO_MS = 30_000;
 /** Bounds an action's fill and describe, as the preload's former prepared commands were. */
 const PREPARED_COMMAND_TIMEOUT_MS = 15_000;
 const APP_PROMPT_BRIDGE_KEY = '__canopyBrowserAppPromptBridge_v1';
@@ -769,6 +775,8 @@ interface LiveBrowserSession {
   pendingBeforeUnloadAction?: BeforeUnloadAction;
   profileSwitchDecision?: (accept: boolean) => void;
   profileSwitchClosingAccepted?: boolean;
+  /** Until then, a late veto of a close a failed switch issued keeps the page. */
+  abandonedSwitchCloseUntil?: number;
   allowNextBeforeUnload: boolean;
   appPromptPause?: AppOwnedPromptPause;
   appPromptBridgeSourceUrl: string;
@@ -1807,6 +1815,8 @@ export class BrowserService {
   >();
   private readonly postDispatchUnknownResults = new WeakSet<object>();
   private readonly sessions = new Map<string, LiveBrowserSession>();
+  /** Source pages a profile switch stopped waiting on while they closed. */
+  private readonly lateCloseWatched = new WeakSet<WebContents>();
   /** How each live page's area has been moving with its window. */
   private readonly pageAreaFollowers = new WeakMap<
     LiveBrowserSession,
@@ -2513,6 +2523,7 @@ export class BrowserService {
     if (contents.isDestroyed()) return Promise.resolve(true);
     return new Promise<boolean>((resolve, reject) => {
       let settled = false;
+      let closeIssued = false;
       let timeout: ReturnType<typeof setTimeout>;
       const finish = (accepted: boolean, error?: unknown): void => {
         if (settled) return;
@@ -2522,6 +2533,16 @@ export class BrowserService {
         contents.removeListener('destroyed', destroyed);
         state.profileSwitchDecision = undefined;
         state.profileSwitchClosingAccepted = false;
+        if (!accepted) {
+          // An accepted close that never reached its prompt must not let a
+          // later, unrelated navigation skip the page's own prompt.
+          state.allowNextBeforeUnload = false;
+          if (closeIssued) {
+            state.abandonedSwitchCloseUntil =
+              Date.now() + PROFILE_SWITCH_LATE_VETO_MS;
+            this.retireSourceIfClosedLater(state);
+          }
+        }
         if (state.appBeforeUnloadDialog?.action.kind === 'profile-switch') {
           const dialogId = state.appBeforeUnloadDialog.dialogId;
           state.appBeforeUnloadDialog = undefined;
@@ -2546,6 +2567,30 @@ export class BrowserService {
       };
       const cancelled = (): void => finish(false);
       const destroyed = (): void => finish(true);
+      const notClosed = (): void =>
+        finish(
+          false,
+          new BrowserProfileError(
+            'storage_unavailable',
+            "Couldn't close the current page to switch profiles. The tab was kept; try the switch again.",
+          ),
+        );
+      /** Asks the page to close; a page already gone settles the switch. */
+      const requestClose = (): void => {
+        if (settled) return;
+        if (contents.isDestroyed()) {
+          finish(
+            false,
+            new BrowserProfileError(
+              'stale_runtime',
+              'The tab closed while its profile was switching.',
+            ),
+          );
+          return;
+        }
+        closeIssued = true;
+        contents.close({ waitForBeforeUnload: true });
+      };
       signal.addEventListener('abort', cancelled, { once: true });
       contents.once('destroyed', destroyed);
       state.profileSwitchDecision = (accept): void => {
@@ -2553,37 +2598,85 @@ export class BrowserService {
           finish(false);
           return;
         }
+        // The person chose to leave: the first close's bound no longer
+        // applies while the accepted close is authorized.
+        clearTimeout(timeout);
+        timeout = setTimeout(
+          () => finish(false),
+          PROFILE_SWITCH_PROMPT_WAIT_MS,
+        );
         // The original native veto must settle before a second close is issued.
         setImmediate(() => {
           void authorize()
             .then(() => {
               if (settled) return;
               clearTimeout(timeout);
-              timeout = setTimeout(
-                () =>
-                  finish(
-                    false,
-                    new BrowserProfileError(
-                      'storage_unavailable',
-                      'The source page did not close.',
-                    ),
-                  ),
-                5_000,
-              );
+              timeout = setTimeout(notClosed, PROFILE_SWITCH_CLOSE_WAIT_MS);
               state.allowNextBeforeUnload = true;
               state.profileSwitchClosingAccepted = true;
-              contents.close({ waitForBeforeUnload: true });
+              requestClose();
             })
             .catch((error) => finish(false, error));
         });
       };
-      timeout = setTimeout(() => finish(false), 300_000);
+      timeout = setTimeout(() => finish(false), PROFILE_SWITCH_PROMPT_WAIT_MS);
       state.pendingBeforeUnloadAction = { kind: 'profile-switch' };
       void authorize()
         .then(() => {
-          if (!settled) contents.close({ waitForBeforeUnload: true });
+          if (settled) return;
+          // The close either destroys the page or shows a leave/stay prompt,
+          // which then waits for the person. A close that does neither (a
+          // veto with no prompt, a stalled unload, a close the runtime
+          // dropped) fails the switch and keeps the tab, never holding the
+          // switch, and the picker, for minutes.
+          clearTimeout(timeout);
+          timeout = setTimeout(() => {
+            if (this.showsLeavePrompt(state))
+              timeout = setTimeout(
+                () => finish(false),
+                PROFILE_SWITCH_PROMPT_WAIT_MS,
+              );
+            else notClosed();
+          }, PROFILE_SWITCH_CLOSE_WAIT_MS);
+          requestClose();
         })
         .catch((error) => finish(false, error));
+    });
+  }
+
+  /** A beforeunload for a failed switch's close, with nothing asked since. */
+  private isLateSwitchVeto(state: LiveBrowserSession): boolean {
+    return (
+      state.pendingBeforeUnloadAction === undefined &&
+      Date.now() < (state.abandonedSwitchCloseUntil ?? 0)
+    );
+  }
+
+  /** A leave/stay prompt the person may be answering, however published. */
+  private showsLeavePrompt(state: LiveBrowserSession): boolean {
+    return (
+      state.appBeforeUnloadDialog?.action.kind === 'profile-switch' ||
+      state.pendingDialog?.type === 'beforeunload'
+    );
+  }
+
+  /**
+   * A close Electron already started can't be withdrawn. If a switch stops
+   * waiting for it and the page closes later, the tab's live view is retired
+   * then, so no live session keeps destroyed contents. One watch per page.
+   */
+  private retireSourceIfClosedLater(state: LiveBrowserSession): void {
+    const contents = state.view.webContents;
+    if (contents.isDestroyed() || this.lateCloseWatched.has(contents)) return;
+    this.lateCloseWatched.add(contents);
+    contents.once('destroyed', () => {
+      const id = state.snapshot.id;
+      if (this.sessions.get(id) !== state) return;
+      // Always disposed. While a switch of this tab is still settling it
+      // owns the saved snapshot, so the snapshot is not written here.
+      void this.disposeLiveViewInternal(id, !this.switching.has(id)).catch(
+        () => undefined,
+      );
     });
   }
 
@@ -11261,6 +11354,9 @@ export class BrowserService {
       event.preventDefault();
       return;
     }
+    // The page vetoes a close that a failed switch already stopped waiting
+    // for: the veto stands, and no prompt offers to reload or leave it.
+    if (this.isLateSwitchVeto(state)) return;
     if (state.pendingDialog && state.pendingDialog.type !== 'beforeunload') {
       return;
     }
@@ -12780,7 +12876,9 @@ export class BrowserService {
     const type = browserJavaScriptDialogType(params.type);
     if (
       type === 'beforeunload' &&
-      (state.allowNextBeforeUnload || state.profileSwitchClosingAccepted)
+      (state.allowNextBeforeUnload ||
+        state.profileSwitchClosingAccepted ||
+        this.isLateSwitchVeto(state))
     )
       return;
     if (!type) {

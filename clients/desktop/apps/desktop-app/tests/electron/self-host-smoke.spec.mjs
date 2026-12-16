@@ -74,10 +74,7 @@ function readEgressLog(dataDir) {
 /**
  * `<source> <host>` entries from the egress log (preserving exact multiset
  * counts). Each process keeps its own in-memory dedup set (`egress-log.ts`), so
- * in split-process B2 mode a host blocked in both the Electron shell and B2
- * appears twice (once per process), proving both processes logged and drained
- * their blocks while still failing on duplicate per-process lines or unexpected
- * hosts.
+ * exact counts still fail on duplicate per-process lines or unexpected hosts.
  */
 function egressLines(dataDir) {
   return readEgressLog(dataDir)
@@ -103,14 +100,6 @@ function probeMain(electronApp, url) {
     },
     { target: url, timeoutMs: PROBE_TIMEOUT_MS, blockedCode: BLOCKED_CODE },
   );
-}
-
-async function probeMainAndB2(electronApp, url, _b2Active) {
-  return { shell: await probeMain(electronApp, url) };
-}
-
-function expectedProbe(status, b2Active) {
-  return b2Active ? { shell: status, b2: status } : { shell: status };
 }
 
 /** A renderer fetch. The renderer cannot see why it failed; the log can. */
@@ -220,7 +209,6 @@ test('a self-host build signs in to its server and reaches only the server, the 
 
     // 2. Guard canaries: an empty log also passes when the guard is missing.
     // Prove the guard is installed in the Electron shell and the renderer.
-    const b2Active = false;
     expect(await probeMain(electronApp, `https://${MAIN_CANARY_HOST}/`)).toBe(
       'blocked',
     );
@@ -259,22 +247,14 @@ test('a self-host build signs in to its server and reaches only the server, the 
       `${updateCheck.rejection ?? ''} ${updateCheck.message ?? ''}`,
     ).toMatch(/App updates are disabled in source-built/);
 
-    // 6a. Before any token, the relay origin is not allowed in shell or B2.
-    expect(
-      await probeMainAndB2(
-        electronApp,
-        `https://${RELAY_HOST}:9443/`,
-        b2Active,
-      ),
-    ).toEqual(expectedProbe('blocked', b2Active));
-    // 9a. Before sign-in, the organization gateway is not allowed in shell or B2.
-    expect(
-      await probeMainAndB2(
-        electronApp,
-        `https://${GATEWAY_HOST}:8443/`,
-        b2Active,
-      ),
-    ).toEqual(expectedProbe('blocked', b2Active));
+    // 6a. Before any token, the relay origin is not allowed in the shell.
+    expect(await probeMain(electronApp, `https://${RELAY_HOST}:9443/`)).toBe(
+      'blocked',
+    );
+    // 9a. Before sign-in, the organization gateway is not allowed in the shell.
+    expect(await probeMain(electronApp, `https://${GATEWAY_HOST}:8443/`)).toBe(
+      'blocked',
+    );
 
     // 3. Sign-in is offered, and succeeds against the server (the mock). The
     // browser half of sign-in runs in the system browser, outside the guard;
@@ -287,54 +267,34 @@ test('a self-host build signs in to its server and reaches only the server, the 
     await connectMockCloudAccount(window, API_KEY);
 
     // 9b. The account record names the organization gateway: its origin is
-    // allowed from main and B2, on its port only, and not over plain http from
+    // allowed from main, on its port only, and not over plain http from
     // the renderer (the log line at the end proves that block).
     await expect
-      .poll(
-        () =>
-          probeMainAndB2(
-            electronApp,
-            `https://${GATEWAY_HOST}:8443/`,
-            b2Active,
-          ),
-        {
-          timeout: 30_000,
-        },
-      )
-      .toEqual(expectedProbe('not-blocked', b2Active));
-    expect(
-      await probeMainAndB2(
-        electronApp,
-        `https://${GATEWAY_HOST}:8444/`,
-        b2Active,
-      ),
-    ).toEqual(expectedProbe('blocked', b2Active));
+      .poll(() => probeMain(electronApp, `https://${GATEWAY_HOST}:8443/`), {
+        timeout: 30_000,
+      })
+      .toBe('not-blocked');
+    expect(await probeMain(electronApp, `https://${GATEWAY_HOST}:8444/`)).toBe(
+      'blocked',
+    );
     expect(await probeRenderer(window, `http://${GATEWAY_HOST}:8443/`)).toBe(
       'failed',
     );
 
     // 6b. Remote Control on: the relay client fetches a token naming the
-    // relay origin, and from then on that origin is allowed in shell and B2,
+    // relay origin, and from then on that origin is allowed in the shell,
     // on its port only.
     await window.evaluate(() =>
       window.api.remoteControl.setAllowIncoming(true),
     );
     await expect
-      .poll(
-        () =>
-          probeMainAndB2(electronApp, `https://${RELAY_HOST}:9443/`, b2Active),
-        {
-          timeout: 30_000,
-        },
-      )
-      .toEqual(expectedProbe('not-blocked', b2Active));
-    expect(
-      await probeMainAndB2(
-        electronApp,
-        `https://${RELAY_HOST}:9444/`,
-        b2Active,
-      ),
-    ).toEqual(expectedProbe('blocked', b2Active));
+      .poll(() => probeMain(electronApp, `https://${RELAY_HOST}:9443/`), {
+        timeout: 30_000,
+      })
+      .toBe('not-blocked');
+    expect(await probeMain(electronApp, `https://${RELAY_HOST}:9444/`)).toBe(
+      'blocked',
+    );
 
     // 7. A token naming plain ws on a non-loopback host is rejected: the relay
     // client's token_failed branch reports the refusal as its status detail,
@@ -359,34 +319,22 @@ test('a self-host build signs in to its server and reaches only the server, the 
         { timeout: 30_000 },
       )
       .toMatch(/The server returned a relay address this build can't use/);
-    expect(
-      await probeMainAndB2(
-        electronApp,
-        `https://${RELAY_HOST}:9443/`,
-        b2Active,
-      ),
-    ).toEqual(expectedProbe('not-blocked', b2Active));
+    expect(await probeMain(electronApp, `https://${RELAY_HOST}:9443/`)).toBe(
+      'not-blocked',
+    );
 
     await window.evaluate(() =>
       window.api.remoteControl.setAllowIncoming(false),
     );
 
     // 9c. Sign-out applies a signed-out account: the gateway origin is
-    // blocked again in both shell and B2.
+    // blocked again in the shell.
     await window.evaluate(() => window.api.disconnectCanopyCloudAccount());
     await expect
-      .poll(
-        () =>
-          probeMainAndB2(
-            electronApp,
-            `https://${GATEWAY_HOST}:8443/`,
-            b2Active,
-          ),
-        {
-          timeout: 30_000,
-        },
-      )
-      .toEqual(expectedProbe('blocked', b2Active));
+      .poll(() => probeMain(electronApp, `https://${GATEWAY_HOST}:8443/`), {
+        timeout: 30_000,
+      })
+      .toBe('blocked');
     await window.waitForTimeout(STARTUP_TASK_SETTLE_MS);
     await closeCanopy(electronApp, userDataDir, { keepUserData: true });
     electronApp = undefined;
@@ -436,12 +384,10 @@ test('a self-host build allows its non-loopback server origin and nothing else o
     await driver.waitForShell({ timeout: 30_000 });
     expect(await window.evaluate(() => window.api.selfHostBuild)).toBe(true);
 
-    const b2Active = false;
-
-    // 1. The server origin is allowed from both main and B2.
-    expect(
-      await probeMainAndB2(electronApp, `${SERVER_ORIGIN}/`, b2Active),
-    ).toEqual(expectedProbe('not-blocked', b2Active));
+    // 1. The server origin is allowed from main.
+    expect(await probeMain(electronApp, `${SERVER_ORIGIN}/`)).toBe(
+      'not-blocked',
+    );
     // 3. ...and leaves no log line: blocked canaries written after it show the
     // egress log has caught up.
     expect(await probeMain(electronApp, `https://${MAIN_CANARY_HOST}/`)).toBe(
@@ -454,13 +400,9 @@ test('a self-host build allows its non-loopback server origin and nothing else o
 
     // 2. The same host on another port, and plain http on
     // the server's port from the renderer, are blocked and logged.
-    expect(
-      await probeMainAndB2(
-        electronApp,
-        `https://${SERVER_HOST}:8444/`,
-        b2Active,
-      ),
-    ).toEqual(expectedProbe('blocked', b2Active));
+    expect(await probeMain(electronApp, `https://${SERVER_HOST}:8444/`)).toBe(
+      'blocked',
+    );
     expect(await probeRenderer(window, `http://${SERVER_HOST}:8443/`)).toBe(
       'failed',
     );

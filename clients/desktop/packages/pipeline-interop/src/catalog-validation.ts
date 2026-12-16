@@ -206,6 +206,7 @@ export function validateCuratedPipeline(
     'assets',
     'local_state',
     'sandbox',
+    'interrupted_runs',
   ]);
   for (const key of Object.keys(raw))
     if (!allowed.has(key))

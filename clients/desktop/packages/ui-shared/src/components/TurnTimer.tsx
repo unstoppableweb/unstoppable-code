@@ -6,10 +6,7 @@ import {
   type ReactNode,
   type ComponentPropsWithoutRef,
 } from 'react';
-import {
-  ChatToolStepGroup,
-  TurnFooterStatusLineContext,
-} from './ChatToolStepGroup';
+import { ChatToolStepGroup } from './ChatToolStepGroup';
 import { ChatCopyAction } from './chat/ChatCopyAction';
 import { liveThinkingActivity } from './chat/live-tool-activity';
 import { PlanCopyAction, type PlanCopyState } from './chat/PlanCopyAction';
@@ -297,11 +294,7 @@ export function TurnFooterRow({
       // event right after this blur, which marks the row again.
       onBlurCapture={(): void => setFocusWithin(false)}
     >
-      {/* A timer row's status line ("Thinking"), host-supplied or default,
-          is a minor info line like the row's other words. */}
-      <TurnFooterStatusLineContext.Provider value={variant === 'timer'}>
-        {children}
-      </TurnFooterStatusLineContext.Provider>
+      {children}
     </div>
   );
 }

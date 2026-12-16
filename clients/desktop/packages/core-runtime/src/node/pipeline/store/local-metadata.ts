@@ -125,13 +125,16 @@ export function createPipelineLocalMetadataStore<Entry extends object>(
   const remember = (
     location: string,
     file: PipelineLocalMetadataFile<Entry>,
+    beforeRead?: string,
   ): void => {
     try {
-      cached = {
-        location,
-        key: statKey(environment.stat()),
-        file: copyOf(file),
-      };
+      const key = statKey(environment.stat());
+      // An unlocked read may overlap an atomic replacement. Never associate
+      // the old bytes with the new file when a binder reads under writer.lock.
+      cached =
+        beforeRead === undefined || beforeRead === key
+          ? { location, key, file: copyOf(file) }
+          : undefined;
     } catch {
       cached = undefined;
     }
@@ -166,8 +169,9 @@ export function createPipelineLocalMetadataStore<Entry extends object>(
 
   const read = (): PipelineLocalMetadataFile<Entry> => {
     const location = environment.location();
+    let key: string | undefined;
     try {
-      const key = statKey(environment.stat());
+      key = statKey(environment.stat());
       if (cached?.location === location && cached.key === key)
         return copyOf(cached.file);
     } catch {
@@ -175,8 +179,8 @@ export function createPipelineLocalMetadataStore<Entry extends object>(
     }
     const file = parse();
     // Only a parsed file is kept; a failed read is retried on the next call.
-    if (file.unreadable) cached = undefined;
-    else remember(location, file);
+    if (file.unreadable || key === undefined) cached = undefined;
+    else remember(location, file, key);
     return file;
   };
 

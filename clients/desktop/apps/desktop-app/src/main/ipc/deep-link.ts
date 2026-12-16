@@ -16,28 +16,16 @@ import {
 import { isWorkspaceTemplateContentHash } from '@canopy/protocol/workspace-templates';
 import { isSharedAutomationContentHash } from '@canopy/protocol/automations';
 import { isCuratedCatalogKey } from '@canopy/protocol/plugin-catalog';
+import type { CoreShareResolveParams } from '@canopy/protocol/canopy-core';
 import type { DesktopShareDeepLinkEntity } from '@canopy/protocol/share-deep-link';
 import {
   CanopyCloudClientError,
   requestCanopyCloudJson,
 } from '../canopy-cloud/client';
-import {
-  getPublicPipelineShareSnapshot,
-  getPublicPluginShareSnapshot,
-  getPublicSkillShareSnapshot,
-  getPublicAgentShareSnapshot,
-  getPublicAutomationShareSnapshot,
-  getPublicWorkspaceTemplateSnapshot,
-  getPublicCollectionShareSnapshot,
-  getScopedCollectionShareSnapshot,
-  getScopedAgentShareSnapshot,
-  getScopedPluginShareSnapshot,
-  getScopedSkillShareSnapshot,
-  type PublicPipelineSharePin,
-} from '../canopy-cloud/public-share-client';
+import { getScopedAgentShareSnapshot } from '../canopy-cloud/public-share-client';
 import { reportShareHandoffEvent } from '../canopy-cloud/share-handoff-events';
-import { getSharedAutomation } from '../automations/canopy-server-client';
-import { getCuratedAutomation } from '../automations/curated-automation-catalog';
+import { agentResourceContextEnabled } from '../agents/resource-lanes';
+import { resolveShareInDaemon } from '../lib/daemon-share-resolve-route';
 import { registerIpcHandler } from './register';
 import {
   AgentSharingRefusalError,
@@ -80,131 +68,72 @@ function shareKindResolves(entity: unknown): boolean | undefined {
     : undefined;
 }
 
+type ResolvePins = Omit<
+  CoreShareResolveParams,
+  '_meta' | 'entity' | 'externalId' | 'audience' | 'automationSource'
+>;
+
 /**
- * Structural narrowing for the pipeline install pin the renderer forwards from
- * the parsed deep link. IPC payloads are untrusted, and the pin is only ever
- * sent onward when every present field is individually well-formed, so a
- * malformed pin degrades to an unpinned resolve rather than a bogus query.
+ * The install pins the renderer forwards from the parsed deep link. IPC
+ * payloads are untrusted: a pipeline, Blueprint or automation pin is sent on
+ * only when well-formed (a malformed one degrades to an unpinned resolve), and
+ * a Collection pin that cannot match any snapshot is `null` (the landing
+ * answers `share-changed`, as when it was compared in main).
  */
-function parseInstallPin(request: object): PublicPipelineSharePin {
-  const pin: PublicPipelineSharePin = {};
-  const contentHash: unknown = Reflect.get(
-    request,
-    'expectedPipelineContentHash',
-  );
-  if (isPipelineContentHash(contentHash))
-    pin.expectedPipelineContentHash = contentHash;
-  const mode: unknown = Reflect.get(request, 'expectedDistributionMode');
-  if (mode === 'package' || mode === 'definition_only')
-    pin.expectedDistributionMode = mode;
-  const digest: unknown = Reflect.get(request, 'expectedPackageDigest');
-  if (isPipelinePackageDigest(digest)) pin.expectedPackageDigest = digest;
-  return pin;
-}
-
-function parseWorkspaceTemplateInstallPin(request: object): string | undefined {
-  const contentHash: unknown = Reflect.get(
-    request,
-    'expectedWorkspaceTemplateContentHash',
-  );
-  return isWorkspaceTemplateContentHash(contentHash) ? contentHash : undefined;
-}
-
-function parseAutomationInstallPin(request: object): string | undefined {
-  const contentHash: unknown = Reflect.get(
-    request,
-    'expectedAutomationContentHash',
-  );
-  return isSharedAutomationContentHash(contentHash) ? contentHash : undefined;
-}
-
-async function getScopedAutomationShareSnapshot(
-  externalId: string,
-  expectedContentHash: string | undefined,
-): Promise<Extract<DeepLinkResolveShareResponse, { ok: true }>['snapshot']> {
-  const detail = await getSharedAutomation(externalId);
-  if (
-    expectedContentHash !== undefined &&
-    detail.contentHash !== expectedContentHash
-  ) {
-    throw new CanopyCloudClientError(
-      'http-error',
-      'This shared workflow changed.',
-      409,
-      'automation_share_changed',
-    );
+function parsePins(entity: string, request: object): ResolvePins | null {
+  const read = (key: string): unknown => Reflect.get(request, key);
+  if (entity === 'collection') {
+    const pins: ResolvePins = {};
+    for (const key of [
+      'expectedCollectionContentHash',
+      'expectedPackageDigest',
+    ] as const) {
+      const value = read(key);
+      if (value === undefined) continue;
+      if (typeof value !== 'string' || value.length === 0 || value.length > 256)
+        return null;
+      pins[key] = value;
+    }
+    const mode = read('expectedDistributionMode');
+    if (mode === undefined) return pins;
+    if (mode !== 'package' && mode !== 'definition_only') return null;
+    return { ...pins, expectedDistributionMode: mode };
   }
-  return {
-    entity: 'automation',
-    externalId: detail.id,
-    automation: detail.automation,
-    contentHash: detail.contentHash,
-    distributionMode:
-      detail.automation.capabilityPackage === undefined
-        ? 'definition_only'
-        : 'package',
-    authorUsername: null,
-    updatedAt: detail.updatedAt,
-  };
-}
-
-async function getCuratedAutomationSnapshot(
-  key: string,
-  expectedContentHash: string | undefined,
-): Promise<Extract<DeepLinkResolveShareResponse, { ok: true }>['snapshot']> {
-  const detail = await getCuratedAutomation(key);
-  if (
-    expectedContentHash !== undefined &&
-    detail.contentHash !== expectedContentHash
-  ) {
-    throw new CanopyCloudClientError(
-      'http-error',
-      'This curated workflow changed.',
-      409,
-      'automation_share_changed',
-    );
+  const pins: ResolvePins = {};
+  if (entity === 'pipeline') {
+    const contentHash = read('expectedPipelineContentHash');
+    if (isPipelineContentHash(contentHash))
+      pins.expectedPipelineContentHash = contentHash;
+    const mode = read('expectedDistributionMode');
+    if (mode === 'package' || mode === 'definition_only')
+      pins.expectedDistributionMode = mode;
+    const digest = read('expectedPackageDigest');
+    if (isPipelinePackageDigest(digest)) pins.expectedPackageDigest = digest;
   }
-  return {
-    entity: 'automation',
-    externalId: detail.key,
-    sourceKind: 'curated',
-    automation: detail.automation,
-    contentHash: detail.contentHash,
-    distributionMode:
-      detail.package === undefined ? 'definition_only' : 'package',
-    ...(detail.package === undefined ? {} : { package: detail.package }),
-    authorUsername: null,
-    updatedAt: detail.updatedAt,
-  };
+  const workspaceHash = read('expectedWorkspaceTemplateContentHash');
+  if (entity === 'workspace' && isWorkspaceTemplateContentHash(workspaceHash))
+    pins.expectedWorkspaceTemplateContentHash = workspaceHash;
+  const automationHash = read('expectedAutomationContentHash');
+  if (entity === 'automation' && isSharedAutomationContentHash(automationHash))
+    pins.expectedAutomationContentHash = automationHash;
+  return pins;
 }
-
-/** The cloud collection of each kind a scoped share link can name. */
-const SCOPED_SHARE_COLLECTIONS: ReadonlyMap<string, string> = new Map([
-  ['skill', 'skills'],
-  ['plugin', 'plugins'],
-  ['collection', 'collections'],
-  ['automation', 'automations'],
-  ['agent', 'agents'],
-]);
 
 /**
- * The reader's own organization that owns a scoped share refused for the
- * active context (CAN-10112), or `null`. The share is read again only for its
- * owner, which is matched against the reader's on-device organization list;
- * the name comes from that list. Any other owner, a failed read, or the owning
- * organization already being active yields `null`, so a share of an
- * organization the reader doesn't belong to stays `not-found`.
+ * The reader's own organization that owns a scoped Agent share refused for
+ * the active context (CAN-10112), or `null`. The share is read again only for
+ * its owner, which is matched against the reader's on-device organization
+ * list; the name comes from that list. Any other owner, a failed read, or the
+ * owning organization already being active yields `null`, so a share of an
+ * organization the reader doesn't belong to stays `not-found`. The daemon
+ * answers this itself for every other kind.
  */
 async function organizationSwitchFor(
-  entity: unknown,
   externalId: string,
 ): Promise<{ id: string; name: string } | null> {
-  const collection =
-    typeof entity === 'string' ? SCOPED_SHARE_COLLECTIONS.get(entity) : null;
-  if (collection === undefined || collection === null) return null;
   try {
     const detail = await requestCanopyCloudJson<unknown>(
-      `/api/v1/${BRAND.web.apiNamespace}/${collection}/${encodeURIComponent(externalId)}`,
+      `/api/v1/${BRAND.web.apiNamespace}/agents/${encodeURIComponent(externalId)}`,
     );
     const owner =
       typeof detail === 'object' && detail !== null
@@ -237,19 +166,66 @@ const AGENT_SHARING_REFUSAL_STATUS: Readonly<
 > = { 'not-found': 404, forbidden: 403, unauthenticated: 401 };
 
 /**
- * Resolves a deep-linked public share to its pinned snapshot for the landing
- * modal (CAN-2361). The renderer holds the parsed deep-link payload, so this
- * re-validates the id shape, forwards the reviewed pipeline install pin, and
+ * The scoped Agent arm, already served by core-daemon
+ * (`core.agentSharing.get`): a team or organization Agent link, or a public
+ * Agent link the public read did not find while Agent resource contexts are on.
+ */
+async function resolveScopedAgentShare(
+  externalId: string,
+  scoped: boolean,
+): Promise<DeepLinkResolveShareResponse> {
+  try {
+    return {
+      ok: true,
+      snapshot: await getScopedAgentShareSnapshot(externalId),
+    };
+  } catch (error) {
+    // Lanes raise their policy denials as plain `<Noun> unavailable (…)`
+    // errors, which are unavailable shares like the typed denial.
+    if (isResourceContextRefusal(error)) {
+      const organization =
+        resourceContextRefusalReason(error) === 'context-mismatch' && scoped
+          ? await organizationSwitchFor(externalId)
+          : null;
+      return organization === null
+        ? { ok: false, reason: 'not-found' }
+        : { ok: false, reason: 'context-mismatch', organization };
+    }
+    if (
+      error instanceof CanopyCloudClientError &&
+      error.code === 'missing-api-key'
+    )
+      return { ok: false, reason: 'sign-in-required' };
+    // One mapping for a cloud answer, whether main read it or the daemon
+    // classified it (scoped model presets, CAN-10125).
+    const status =
+      error instanceof CanopyCloudClientError && error.code === 'http-error'
+        ? error.status
+        : error instanceof AgentSharingRefusalError
+          ? AGENT_SHARING_REFUSAL_STATUS[error.refusal]
+          : undefined;
+    if (status === 401) return { ok: false, reason: 'sign-in-required' };
+    if (status === 403) return { ok: false, reason: 'not-a-member' };
+    if (status === 404) return { ok: false, reason: 'not-found' };
+    return { ok: false, reason: 'cloud-unreachable' };
+  }
+}
+
+/**
+ * Resolves a deep-linked share to its pinned snapshot for the landing modal
+ * (CAN-2361). The renderer holds the parsed deep-link payload, so this
+ * re-validates the id shape and the reviewed install pins, then asks
+ * core-daemon (`core.share.resolve`, CAN-9913 L7), which reads the share and
  * collapses failures to a typed result: `not-found` for unavailable shares
  * (including uniform 404 and policy denial), `sign-in-required` for missing or
  * expired credentials, `not-a-member` for account access refusals (403),
- * `client-upgrade-required` for a package
- * share this build cannot install (426), `share-changed` when the share was
- * republished after the recipient reviewed it (409
- * `pipeline_share_changed`), `unsupported-kind` for a well-formed link to a
- * kind this build cannot open, `context-mismatch` for a scoped share owned by
- * one of the reader's own organizations while another context is active
- * (CAN-10112), and `cloud-unreachable` for everything else.
+ * `client-upgrade-required` for a package share this build cannot install
+ * (426), `share-changed` when the share was republished after the recipient
+ * reviewed it, `context-mismatch` for a scoped share owned by one of the
+ * reader's own organizations while another context is active (CAN-10112), and
+ * `cloud-unreachable` for everything else, including an unavailable daemon:
+ * main never reads the share itself. `unsupported-kind` is answered here for
+ * a well-formed link to a kind this build cannot open.
  */
 export async function resolveShareSnapshot(
   request: unknown,
@@ -276,6 +252,7 @@ export async function resolveShareSnapshot(
   }
   if (
     resolves !== true ||
+    typeof entity !== 'string' ||
     typeof externalId !== 'string' ||
     (curatedAutomation
       ? !isCuratedCatalogKey(externalId)
@@ -284,132 +261,27 @@ export async function resolveShareSnapshot(
   ) {
     return { ok: false, reason: 'not-found' };
   }
-
-  try {
-    const snapshot =
-      entity === 'skill'
-        ? audience === 'TEAM' || audience === 'ORGANIZATION'
-          ? await getScopedSkillShareSnapshot(externalId)
-          : await getPublicSkillShareSnapshot(externalId)
-        : entity === 'pipeline'
-          ? await getPublicPipelineShareSnapshot(
-              externalId,
-              parseInstallPin(request),
-            )
-          : entity === 'plugin'
-            ? audience === 'TEAM' || audience === 'ORGANIZATION'
-              ? await getScopedPluginShareSnapshot(externalId)
-              : await getPublicPluginShareSnapshot(externalId)
-            : entity === 'automation'
-              ? curatedAutomation
-                ? await getCuratedAutomationSnapshot(
-                    externalId,
-                    parseAutomationInstallPin(request),
-                  )
-                : audience === 'TEAM' || audience === 'ORGANIZATION'
-                  ? await getScopedAutomationShareSnapshot(
-                      externalId,
-                      parseAutomationInstallPin(request),
-                    )
-                  : await getPublicAutomationShareSnapshot(
-                      externalId,
-                      parseAutomationInstallPin(request),
-                    )
-              : entity === 'workspace'
-                ? await getPublicWorkspaceTemplateSnapshot(
-                    externalId,
-                    parseWorkspaceTemplateInstallPin(request),
-                  )
-                : entity === 'collection'
-                  ? audience === 'TEAM' || audience === 'ORGANIZATION'
-                    ? await getScopedCollectionShareSnapshot(externalId)
-                    : // The landing installs members through the shared
-                      // install, which honours a pin (CAN-10044 rule C7).
-                      await getPublicCollectionShareSnapshot(
-                        externalId,
-                        undefined,
-                        { readPluginPins: true },
-                      )
-                  : entity !== 'agent'
-                    ? null
-                    : audience === 'TEAM' || audience === 'ORGANIZATION'
-                      ? await getScopedAgentShareSnapshot(externalId)
-                      : await getPublicAgentShareSnapshot(externalId);
-    // A kind served in the table but not dispatched above is no agent share.
-    if (snapshot === null) return { ok: false, reason: 'unsupported-kind' };
-    if (snapshot.entity === 'collection') {
-      const expectedHash: unknown = Reflect.get(
-        request,
-        'expectedCollectionContentHash',
-      );
-      const expectedDigest: unknown = Reflect.get(
-        request,
-        'expectedPackageDigest',
-      );
-      const expectedMode: unknown = Reflect.get(
-        request,
-        'expectedDistributionMode',
-      );
-      if (
-        (expectedHash !== undefined && expectedHash !== snapshot.contentHash) ||
-        (expectedDigest !== undefined &&
-          expectedDigest !== snapshot.package?.digest) ||
-        (expectedMode !== undefined &&
-          expectedMode !== (snapshot.package ? 'package' : 'definition_only'))
-      ) {
-        return { ok: false, reason: 'share-changed' };
-      }
-    }
-    return { ok: true, snapshot };
-  } catch (error) {
-    // Lanes raise their policy denials as plain `<Noun> unavailable (…)`
-    // errors, which are unavailable shares like the typed denial.
-    if (isResourceContextRefusal(error)) {
-      const organization =
-        resourceContextRefusalReason(error) === 'context-mismatch' &&
-        (audience === 'TEAM' || audience === 'ORGANIZATION') &&
-        !curatedAutomation
-          ? await organizationSwitchFor(entity, externalId)
-          : null;
-      return organization === null
-        ? { ok: false, reason: 'not-found' }
-        : { ok: false, reason: 'context-mismatch', organization };
-    }
-    if (
-      error instanceof CanopyCloudClientError &&
-      error.code === 'missing-api-key'
-    )
-      return { ok: false, reason: 'sign-in-required' };
-    // One mapping for a cloud answer, whether main read it or the daemon
-    // classified it (scoped model presets, CAN-10125).
-    const status =
-      error instanceof CanopyCloudClientError && error.code === 'http-error'
-        ? error.status
-        : error instanceof AgentSharingRefusalError
-          ? AGENT_SHARING_REFUSAL_STATUS[error.refusal]
-          : undefined;
-    if (status === 401) return { ok: false, reason: 'sign-in-required' };
-    if (status === 403) return { ok: false, reason: 'not-a-member' };
-    if (status === 404) return { ok: false, reason: 'not-found' };
-    if (
-      error instanceof CanopyCloudClientError &&
-      error.code === 'http-error'
-    ) {
-      // `426` is the web's package-capability gate. This build has no package
-      // installer, so it is surfaced as an upgrade prompt and must never fall
-      // through to a definition-only install of a package share.
-      if (error.status === 426)
-        return { ok: false, reason: 'client-upgrade-required' };
-      if (
-        error.status === 409 &&
-        (error.serverCode === 'pipeline_share_changed' ||
-          error.serverCode === 'workspace_template_share_changed' ||
-          error.serverCode === 'automation_share_changed')
-      )
-        return { ok: false, reason: 'share-changed' };
-    }
-    return { ok: false, reason: 'cloud-unreachable' };
-  }
+  const scoped = audience === 'TEAM' || audience === 'ORGANIZATION';
+  if (entity === 'agent' && scoped)
+    return resolveScopedAgentShare(externalId, true);
+  const pins = parsePins(entity, request);
+  if (pins === null) return { ok: false, reason: 'share-changed' };
+  const result = await resolveShareInDaemon({
+    entity: entity as CoreShareResolveParams['entity'],
+    externalId,
+    ...(scoped ? { audience } : {}),
+    ...(curatedAutomation ? { automationSource: 'curated' as const } : {}),
+    ...pins,
+  });
+  if (
+    entity === 'agent' &&
+    !result.ok &&
+    result.reason === 'not-found' &&
+    agentResourceContextEnabled()
+  )
+    return resolveScopedAgentShare(externalId, false);
+  // The snapshot is the cloud's pinned share, forwarded as the landing reads it.
+  return result as DeepLinkResolveShareResponse;
 }
 
 /** Structural narrowing for the renderer-reported funnel legs. */

@@ -51,14 +51,15 @@ import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { isCoworkWorkspace } from '../lib/workspace-registry';
 import {
+  chatPluginDefaultsPatch,
+  nativeGrantPatch,
   readPipelineLocalMetadata,
-  recordUserPipelineOwner,
-  withCurrentUserPipelineRevision,
-  setUserPipelineChatPluginDefaults,
-  setUserPipelineNativeGrant,
-  setUserPipelineOwnerAutomation,
   type PipelineNativeGrant,
 } from '../pipelines/pipeline-local-metadata-store';
+import {
+  metadataUpdateLanded,
+  updateUserPipelineMetadata,
+} from '../pipelines/pipeline-local-metadata-client';
 import { getStoredPipelineBySource } from '../pipelines/pipeline-service';
 import {
   restorePersonApproval,
@@ -513,30 +514,27 @@ async function saveOwnedChatPipelineUnguarded(
         restored.error ?? 'The previous workflow could not be restored.',
       );
     const revision = restored.data.revision;
-    const metadata = withCurrentUserPipelineRevision(
+    // One fenced daemon write (CAN-9910 O3a): all of it or none.
+    const metadata = await updateUserPipelineMetadata(
       pipelineId,
-      revision,
-      () => {
-        if (previousMetadata?.owner !== undefined)
-          recordUserPipelineOwner(pipelineId, previousMetadata.owner);
-        setUserPipelineNativeGrant(
-          pipelineId,
+      [
+        ...(previousMetadata?.owner !== undefined
+          ? [{ kind: 'owner' as const, owner: previousMetadata.owner }]
+          : []),
+        nativeGrantPatch(
           restoredGrant(
             previousMetadata?.nativeGrant,
             info.revision,
             revision,
             pipelineId,
           ),
-        );
-        setUserPipelineChatPluginDefaults(
-          pipelineId,
-          previousMetadata?.chatPluginDefaults ?? null,
-        );
-        return true;
-      },
+        ),
+        chatPluginDefaultsPatch(previousMetadata?.chatPluginDefaults ?? null),
+      ],
+      revision,
     );
-    if (metadata === 'newer_revision') return;
-    if (metadata !== true)
+    if (metadata.outcome === 'newer_revision') return;
+    if (!metadataUpdateLanded(metadata))
       throw new Error(
         'The previous workflow’s settings could not be restored.',
       );
@@ -580,21 +578,17 @@ async function saveOwnedChatPipelineUnguarded(
           ...authority,
         };
     }
-    const metadata = withCurrentUserPipelineRevision(
+    const metadata = await updateUserPipelineMetadata(
       pipelineId,
+      [
+        { kind: 'owner', owner },
+        { kind: 'ownerAutomation', automationId: activity.id },
+        nativeGrantPatch(grant),
+        chatPluginDefaultsPatch(converted.pluginDefaults ?? null),
+      ],
       savedRevision,
-      () => {
-        recordUserPipelineOwner(pipelineId, owner);
-        setUserPipelineOwnerAutomation(pipelineId, activity.id);
-        setUserPipelineNativeGrant(pipelineId, grant);
-        setUserPipelineChatPluginDefaults(
-          pipelineId,
-          converted.pluginDefaults ?? null,
-        );
-        return true;
-      },
     );
-    if (metadata !== true)
+    if (!metadataUpdateLanded(metadata))
       throw new OwnedChatConversionError(
         'owner_not_recorded',
         'The workflow’s owner could not be recorded.',

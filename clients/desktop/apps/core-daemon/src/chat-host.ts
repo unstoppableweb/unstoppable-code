@@ -81,6 +81,10 @@ import {
 } from './chat-host-sessions';
 import type { DaemonChatResetCheckoutsSeam } from './chat-host-reset';
 import {
+  createDaemonChatBotDecisionModule,
+  DAEMON_CHAT_BOT_DECISION_OPERATIONS,
+} from './chat-host-bot-decision';
+import {
   createDaemonChatLiveTurnModule,
   DAEMON_CHAT_LIVE_TURN_OPERATIONS,
   type DaemonChatQuestionWaits,
@@ -96,10 +100,16 @@ import {
   createDaemonChatQueueService,
   DAEMON_CHAT_QUEUE_OPERATIONS,
   DAEMON_CHAT_QUEUE_QUERIES,
+  type DaemonChatQueueExecutionSeam,
   type DaemonChatQueueHandle,
   discardStoredScopeQueue,
   withScopeLoadAdmissionRejection,
 } from './chat-host-queue';
+import {
+  createDaemonChatQueueExecution,
+  createDaemonChatTurnResumeLauncher,
+  withDaemonChatResumeOffers,
+} from './chat-host-turn-bindings';
 import {
   createDaemonChatReadsModule,
   DAEMON_CHAT_READ_OPERATIONS,
@@ -205,8 +215,9 @@ export interface DaemonChatHostSeams {
    */
   readonly questionWaits?: DaemonChatQuestionWaits;
   /**
-   * Starts a resumed turn (CAN-9909 8-C turn launch). Production composes
-   * none: a resume the daemon offered fails retryably and keeps its offer.
+   * Starts a resumed turn (CAN-9909 8-C turn launch). Absent, a host with
+   * turn attempts composes it over them (CAN-9199 L2-1'); otherwise a resume
+   * the daemon offered fails retryably and keeps its offer.
    */
   readonly launchResume?: DaemonChatTurnResumeLauncher;
   /**
@@ -360,6 +371,7 @@ export const DAEMON_CHAT_HOST_SERVED: readonly string[] = [
   ...DAEMON_CHAT_SEARCH_OPERATIONS,
   ...DAEMON_CHAT_SCOPE_OPERATIONS,
   ...DAEMON_CHAT_SESSION_OPERATIONS,
+  ...DAEMON_CHAT_BOT_DECISION_OPERATIONS,
   ...DAEMON_CHAT_TURN_CANCEL_OPERATIONS,
   ...DAEMON_CHAT_TURN_LAUNCH_OPERATIONS,
   ...DAEMON_CHAT_EVENTS_OPERATIONS,
@@ -408,6 +420,7 @@ function compose(
   onError: (error: unknown, context: string) => void,
   releasePorts: () => void,
   ownership: DaemonChatTurnOwnership | undefined,
+  execution?: DaemonChatQueueExecutionSeam,
 ): ComposedChatHost {
   const { operations } = options;
   if (composedOn.has(operations))
@@ -478,6 +491,7 @@ function compose(
     ...(seams.repositoryOptions?.now && { now: seams.repositoryOptions.now }),
     onError,
     ...(ownership && { ownership: ownership.port }),
+    ...(execution && { execution }),
   });
   queueRef.current = queue.service;
   const unsubscribeChildSearch = repository.subscribeChildSearchDirty(
@@ -683,12 +697,34 @@ export function composeDaemonChatHost(
       : createDaemonChatTurnOwnership({
           getRepository: () => (stopped ? undefined : host?.repository),
         });
-  const turnAttempts =
+  const composedAttempts =
     seams.turnAttempts ??
     (ownership &&
       seams.turnAttemptsFrom?.({
         getRepository: () => (stopped ? undefined : host?.repository),
         ownership,
+      }));
+  // CAN-9199 L2-1': the live-turn bindings over the host's own attempts.
+  const liveRepository = (): ChatStateV2Repository | undefined =>
+    stopped ? undefined : host?.repository;
+  const turnAttempts =
+    composedAttempts &&
+    withDaemonChatResumeOffers(composedAttempts, {
+      getRepository: liveRepository,
+      resumes,
+    });
+  const queueExecution =
+    turnAttempts &&
+    createDaemonChatQueueExecution({
+      attempts: turnAttempts,
+      getRepository: liveRepository,
+    });
+  const launchResume =
+    seams.launchResume ??
+    (turnAttempts &&
+      createDaemonChatTurnResumeLauncher({
+        attempts: turnAttempts,
+        getRepository: liveRepository,
       }));
   const interruptions =
     seams.interruptions === DAEMON_CHAT_REPOSITORY_INTERRUPTIONS
@@ -813,6 +849,15 @@ export function composeDaemonChatHost(
     onError,
     admit: admitLiveScope,
   });
+  // CAN-9199 L2-2: Bot decision Overrides commit here, admitted like the
+  // session writes.
+  const botDecisionModule = createDaemonChatBotDecisionModule({
+    dataRoot: options.canonicalDataRoot,
+    ownership: options.ownership,
+    getRepository: () => (stopped ? undefined : host?.repository),
+    ...(seams.repositoryOptions?.now && { now: seams.repositoryOptions.now }),
+    admit: admitLiveScope,
+  });
   // CAN-9199 S27a: scope flush and the deletion fence.
   const scopeModule = createDaemonChatScopeModule({
     getRepository: () => (stopped ? undefined : host?.repository),
@@ -823,6 +868,12 @@ export function composeDaemonChatHost(
   // CAN-9199 S29a: chat queue cancel and update (edit/move/lock), gated by the same rows.
   // CAN-9199 S27a: admitted through the scope deletion fences, as lifecycle is.
   const queueModule = createDaemonChatQueueModule({
+    ...(queueExecution &&
+      ownership && {
+        liveExecution: {
+          ownershipKnown: (target): Promise<boolean> => ownership.known(target),
+        },
+      }),
     getRepository: () => (stopped ? undefined : host?.repository),
     getQueue: () => (stopped ? undefined : host?.queue.service),
     dataRoot: options.canonicalDataRoot,
@@ -905,7 +956,7 @@ export function composeDaemonChatHost(
     ownership: options.ownership,
     resumes,
     ...(seams.questionWaits && { questionWaits: seams.questionWaits }),
-    ...(seams.launchResume && { launchResume: seams.launchResume }),
+    ...(launchResume && { launchResume }),
     admitScope: admitFoundScope,
     admit: admitLiveScope,
   });
@@ -978,6 +1029,7 @@ export function composeDaemonChatHost(
       turnCancelModule,
       liveTurnModule,
       sessionModule,
+      botDecisionModule,
       eventsModule,
       queueModule,
       messagingModule,
@@ -1049,6 +1101,7 @@ export function composeDaemonChatHost(
               onError,
               releasePorts,
               ownership,
+              queueExecution,
             );
           } catch (error) {
             releasePorts();
@@ -1066,6 +1119,8 @@ export function composeDaemonChatHost(
               onError(error, 'chat host start reconciliation');
             });
           host = composed;
+          // L2-1': with live execution composed, queued rows drain now.
+          if (queueExecution) composed.queue.service.releaseStartupDrainHold();
           // A stop that ran during the reconciliation found no host to tear
           // down; tear this one down now, as that stop would have.
           if (stopped) await stopComposed();

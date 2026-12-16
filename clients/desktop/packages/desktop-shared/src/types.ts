@@ -5,6 +5,7 @@ import type {
   StandaloneProjectPreset,
   CoworkWorkspaceSettings,
 } from '@canopy/core-runtime/node/workspace/workspace-config-types';
+import type { CloudCopyAudience } from '@canopy/core-runtime/node/catalog/skill-store/types';
 import type {
   MessagingChannelId,
   MessagingChannelListeningPreferences,
@@ -2382,16 +2383,9 @@ export interface CloudCopyAnalyzeRequest {
   expectedAccountId: string;
 }
 
-/**
- * Who already sees the cloud copy an "Add to cloud" updates: a skill linked
- * to a copy this account shares keeps that copy's audience (CAN-6176).
- * `public_link` is a private copy with a public link.
- */
-export type CloudCopyAudience =
-  | 'private'
-  | 'public_link'
-  | 'team'
-  | 'organization';
+// Who sees the cloud copy an "Add to cloud" updates is declared once, next to
+// the skill store that records it (CAN-6176).
+export type { CloudCopyAudience } from '@canopy/core-runtime/node/catalog/skill-store/types';
 
 export type CloudCopyAnalyzeResult =
   | {
@@ -6457,12 +6451,6 @@ export type DataSharingOptInResult =
       skippedScopes: TelemetryScopeKey[];
     }
   | { status: 'refused'; reason: DataSharingOptInRefusal };
-export type DataSharingOptInDismissResult =
-  | { status: 'saved' }
-  | {
-      status: 'refused';
-      reason: 'invalid-request' | 'preferences-unavailable' | 'save-failed';
-    };
 
 /**
  * Raw session-event `data.type` the main process emits to authoritatively tell
@@ -15757,9 +15745,6 @@ export interface CanopyApi {
   enableDataSharingForFeature: (
     request: DataSharingOptInRequest,
   ) => Promise<DataSharingOptInResult>;
-  dismissDataSharingOptInHint: (request: {
-    feature: DataSharingOptInFeature;
-  }) => Promise<DataSharingOptInDismissResult>;
   onDeepLinkPrivacyOptInOpen: (
     cb: (request: DataSharingOptInRequest) => void,
   ) => () => void;
@@ -22056,7 +22041,6 @@ export const IPC_CHANNELS = {
    */
   preferencesChanged: 'preferences:changed',
   telemetrySharingEnableForFeature: 'telemetry-sharing:enable-for-feature',
-  telemetrySharingDismissOptInHint: 'telemetry-sharing:dismiss-opt-in-hint',
   deepLinkPrivacyOptInOpen: 'deep-link:privacy-opt-in-open',
   /**
    * Main → all-renderers broadcast emitted on every normal preference save,
@@ -23177,6 +23161,10 @@ export const IPC_CHANNELS = {
   workflowWebhooksHealth: 'workflow-webhooks:health',
   workflowWebhooksStart: 'workflow-webhooks:start',
   workflowWebhooksStatus: 'workflow-webhooks:status',
+  // Served by this computer's host session to a Bot triggers session only
+  // (`bot-triggers` first-party client, CAN-10221): the cloud's queued
+  // trigger events. No renderer or preload calls it.
+  botTriggersDeliver: 'bot-triggers:deliver',
   appAdvisorLoadClaudeMd: 'app-advisor:load-claude-md',
   appAdvisorSaveClaudeMd: 'app-advisor:save-claude-md',
   appAdvisorReportWindowUiState: 'app-advisor:report-window-ui-state',

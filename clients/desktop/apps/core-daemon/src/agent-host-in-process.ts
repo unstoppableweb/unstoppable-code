@@ -7,6 +7,7 @@ import {
   startInProcessDaemonAgentHost,
   type InProcessDaemonAgentHostOptions,
 } from '@canopy/execution-engine/node/agent-host/daemon-host/in-process';
+import type { DaemonClaudeTurnHarnessOptions } from './agent-claude-turn-harness';
 
 /*
  * The daemon's in-process agent host (CAN-9909 8a-H): the worker-plane
@@ -25,6 +26,34 @@ export type DaemonAgentHostTestComposition = Pick<
   'helpers' | 'harness' | 'serve' | 'codex' | 'spawn' | 'teardownGraceMs'
 >;
 
+type ClaudeHarness = NonNullable<
+  InProcessDaemonAgentHostOptions['claudeHarness']
+>;
+
+/** What a Claude turn needs beyond the host's own options (G0-3b-2). */
+export type DaemonClaudeTurnInputs = Omit<
+  DaemonClaudeTurnHarnessOptions,
+  'dataDir' | 'resolveCwd'
+>;
+
+/**
+ * The Claude turn harness, loaded on the first Claude turn (G0-3b-2): its
+ * graph has load-time effects. A failed load fails every Claude turn.
+ */
+function lazyClaudeHarness(
+  options: DaemonClaudeTurnHarnessOptions,
+): ClaudeHarness {
+  let harness: Promise<ClaudeHarness> | undefined;
+  return {
+    run: async (input) => {
+      harness ??= import('./agent-claude-turn-harness').then((module) =>
+        module.createDaemonClaudeTurnHarness(options),
+      );
+      return (await harness).run(input);
+    },
+  };
+}
+
 /** Starts one agent host inside the daemon and returns its launcher end. */
 export function launchInProcessDaemonAgentHost(options: {
   readonly dataRoot: string;
@@ -32,6 +61,8 @@ export function launchInProcessDaemonAgentHost(options: {
   readonly environment: Readonly<Record<string, string>>;
   /** How turns resolve their worker root (CAN-9909 G0-3a). */
   readonly resolveCwd?: InProcessDaemonAgentHostOptions['resolveCwd'];
+  /** With `resolveCwd`, the host composes the Claude turn harness. */
+  readonly claude?: DaemonClaudeTurnInputs;
   readonly composition?: DaemonAgentHostTestComposition;
 }): InProcessExecutionHostLauncher {
   const { host, launcher } = createInProcessExecutionHostChannelPair();
@@ -41,6 +72,14 @@ export function launchInProcessDaemonAgentHost(options: {
     os: options.os,
     environment: options.environment,
     ...(options.resolveCwd && { resolveCwd: options.resolveCwd }),
+    ...(options.resolveCwd &&
+      options.claude && {
+        claudeHarness: lazyClaudeHarness({
+          ...options.claude,
+          dataDir: options.dataRoot,
+          resolveCwd: options.resolveCwd,
+        }),
+      }),
     ...options.composition,
   });
   return launcher;

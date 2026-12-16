@@ -168,7 +168,7 @@ export const APP_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     label: 'Chat detail',
     tabId: 'appearance',
     keywords:
-      'transcript density tool calls steps detailed standard recent compact',
+      'transcript density tool calls steps default compact grouped detailed',
     scrollTo: 'settings-chat-detail-row',
   },
   {

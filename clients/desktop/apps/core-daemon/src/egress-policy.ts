@@ -8,19 +8,19 @@
  * apps/core-daemon/src, and packages/core-runtime may not read them at all.
  *
  * Every automatic (background, timer or open-a-view) outbound call the
- * daemon makes to a third party has an id below. Code that makes one takes a
- * `DaemonEgressPolicy` as a host port and asks
+ * daemon makes to a third party has an id below. The same policy covers
+ * user-requested public skill discovery. Callers take a
+ * `DaemonEgressPolicy` as a host port and ask
  * `allowsAutomaticDaemonCall(id)` before any DNS lookup or socket; the
  * allowlisted HTTPS client (`./allowlisted-https`) asks it on every request.
  * Core-runtime handlers never see the profile: the daemon injects the call
  * (for example a previewer built on that client) as an optional port, and
  * the handler only sees `unavailable`.
  *
- * The dispositions copy desktop main's for the same id
- * (apps/desktop-app/src/main/local-only/policy.ts), so a call moved from
- * main to the daemon keeps its local-only and self-host behavior. A new id
- * also needs an `automatic:<id>` entry in docs/local-only/network-calls.yaml
- * for the daemon file that makes the call.
+ * Shared ids keep desktop main's dispositions (main/local-only/policy.ts).
+ * The daemon-only skill.discover id mirrors main's skills.update-check
+ * settings. Register new network primitives in docs/local-only/network-calls.yaml.
+ * Discovery and previews use its existing allowlisted-https.ts chokepoint.
  */
 
 declare const __CANOPY_LOCAL_ONLY__: boolean | undefined;
@@ -29,9 +29,10 @@ declare const __CANOPY_E2E__: boolean | undefined;
 
 export type DaemonBuildProfile = 'default' | 'local-only' | 'self-host';
 
-/** The daemon's automatic third-party calls; ids match desktop main's. */
+/** Third-party calls subject to the daemon's automatic egress policy. */
 export type DaemonAutomaticCallId =
   | 'marketplace.manifest-preview'
+  | 'skill.discover'
   | 'runtime.npm-download';
 
 type DaemonCallDisposition = 'on' | 'off';
@@ -41,6 +42,8 @@ const LOCAL_ONLY_DAEMON_AUTOMATIC_CALLS = {
   // Background GitHub read when a catalog plugin detail opens (api.github.com
   // and raw.githubusercontent.com).
   'marketplace.manifest-preview': 'off',
+  // User-requested public GitHub trees and raw SKILL.md files.
+  'skill.discover': 'off',
   // Managed runtime downloads (CAN-9909: the pinned CLIs the daemon
   // installs); only an already installed runtime is used.
   'runtime.npm-download': 'off',
@@ -53,6 +56,7 @@ const LOCAL_ONLY_DAEMON_AUTOMATIC_CALLS = {
 const SELF_HOST_DAEMON_AUTOMATIC_CALLS = {
   'marketplace.manifest-preview':
     LOCAL_ONLY_DAEMON_AUTOMATIC_CALLS['marketplace.manifest-preview'],
+  'skill.discover': LOCAL_ONLY_DAEMON_AUTOMATIC_CALLS['skill.discover'],
   'runtime.npm-download':
     LOCAL_ONLY_DAEMON_AUTOMATIC_CALLS['runtime.npm-download'],
 } as const satisfies Record<DaemonAutomaticCallId, DaemonCallDisposition>;

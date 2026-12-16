@@ -3,10 +3,10 @@
  * settings its native chat action had, and gains nothing.
  *
  * A run an agent's automation starts is agent-originated, and D11 refuses
- * such a run a new chat's plugins, approval mode and Orchestrator model. The
- * native action ran with them, so its conversion records them, main-only, as
- * the owned pipeline's grant, bound to the automation and to the pipeline's
- * revision and content as saved. The send step honors the grant only for a
+ * such a run a new chat's plugins and Orchestrator model. The native action
+ * ran with them, so its conversion records them, main-only, as the owned
+ * pipeline's grant, bound to the automation and to the pipeline's revision
+ * and content as saved. The send step honors the grant only for a
  * top-level run of exactly that definition; any other write (an agent's
  * `pipeline.update`, a person's editor save) fails it closed. Everything else
  * about the run stays agent-originated.
@@ -117,6 +117,27 @@ function chosenSelections(
     : undefined;
 }
 
+/**
+ * Whether a grant covers anything D11 refuses an agent-originated run: its
+ * plugins, plugin selections or Orchestrator model. A declared approval mode
+ * needs no grant, so a grant of approvals alone grants nothing, and a stored
+ * one from before is no grant at all.
+ */
+export function grantsAuthority(
+  authority:
+    | Pick<
+        PipelineNativeGrantAuthority,
+        'plugins' | 'model' | 'pluginSelections'
+      >
+    | undefined,
+): boolean {
+  return (
+    (authority?.plugins?.length ?? 0) > 0 ||
+    authority?.model !== undefined ||
+    chosenSelections(authority?.pluginSelections) !== undefined
+  );
+}
+
 /** The authority D11 would refuse an agent's run of `action`, if any. */
 export function nativeGrantAuthority(
   action: AutomationAction,
@@ -139,7 +160,7 @@ export function nativeGrantAuthority(
       : {}),
     ...withSelections(action.pluginSelections),
   };
-  return Object.keys(authority).length > 0 ? authority : undefined;
+  return grantsAuthority(authority) ? authority : undefined;
 }
 
 function withSelections(
@@ -149,10 +170,14 @@ function withSelections(
   return chosen === undefined ? {} : { pluginSelections: chosen };
 }
 
-/** The authority fields alone; no grant is the empty authority. */
+/**
+ * The authority fields alone; no grant, or one of approvals alone, is the
+ * empty authority.
+ */
 function authorityOf(
   authority: PipelineNativeGrantAuthority | undefined,
 ): PipelineNativeGrantAuthority {
+  if (!grantsAuthority(authority)) return {};
   return {
     ...(authority?.approvalMode !== undefined
       ? { approvalMode: authority.approvalMode }
@@ -175,29 +200,22 @@ export function sameNativeGrantAuthority(
 }
 
 /**
- * The chat action with exactly `authority`'s settings: an agent's update
- * converts back with the authority the automation had, never with what a
- * hand edit to its pipeline set.
+ * The chat action with exactly `authority`'s plugins (and Orchestrator
+ * model): an agent's update converts back with the plugins the automation
+ * had, never with what a hand edit to its pipeline set. Its approval mode is
+ * always its own, which an agent-originated run honors; a grant never sets
+ * it.
  */
 export function withNativeGrantAuthority(
   action: ChatAutomationAction,
   authority: PipelineNativeGrantAuthority | undefined,
 ): ChatAutomationAction {
   if (action.type === 'worktree_session_prompt') return action;
-  const {
-    approvalMode: _mode,
-    plugins: _plugins,
-    pluginSelections: _selections,
-    ...rest
-  } = action;
-  void _mode;
+  const { plugins: _plugins, pluginSelections: _selections, ...rest } = action;
   void _plugins;
   void _selections;
   const granted = authorityOf(authority);
   const settings = {
-    ...(granted.approvalMode !== undefined
-      ? { approvalMode: granted.approvalMode }
-      : {}),
     ...(granted.plugins !== undefined ? { plugins: granted.plugins } : {}),
     ...(granted.pluginSelections !== undefined
       ? { pluginSelections: granted.pluginSelections }

@@ -224,8 +224,11 @@ export function invalidateReconcileViewerCache(): void {
   cachedViewerLogin = null;
 }
 
-/** GitHub login of the authenticated user, cached until credentials change. */
-async function getViewerLogin(): Promise<string | null> {
+/**
+ * GitHub login of the authenticated user, cached until credentials change.
+ * Bot triggers (CAN-10219) share this one cached read.
+ */
+export async function getViewerLogin(): Promise<string | null> {
   if (cachedViewerLogin) {
     return cachedViewerLogin;
   }

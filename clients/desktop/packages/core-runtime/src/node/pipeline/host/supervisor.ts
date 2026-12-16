@@ -35,6 +35,11 @@ import {
   canopyUnavailableError,
   type SpawnFailureDetails,
 } from '../../../runtime/errors';
+import {
+  evaluateDaemonStorageWrite,
+  STORAGE_OWNERSHIP,
+  type StorageHostPlatform,
+} from '../../../storage';
 import type { RedeemedExecutionSecrets } from '../../execution-secrets';
 import {
   PipelineHostUnavailableError,
@@ -245,6 +250,11 @@ export interface PipelineHostSupervisorOptions {
     readonly codexMcpLauncher?: PipelineHostLauncherCommand;
     /** A cloud runner's sandbox memory (CAN-6325); the daemon sets none. */
     readonly memory?: PipelineHostMemoryBudget;
+    /**
+     * The host's OS, which decides a row still legacy on some platforms;
+     * without it such a row's writes are refused as `platform_required`.
+     */
+    readonly platform?: StorageHostPlatform;
   };
   /**
    * Verifies a start's host-local launch and resolves it for the host.
@@ -2270,6 +2280,12 @@ export class PipelineHostSupervisor implements PipelineExecutionWorker {
           ...(this.options.configure.memory && {
             memory: this.options.configure.memory,
           }),
+          // The host's sandbox bindings are the daemon's own writes (CAN-8965).
+          localSandboxWrites: evaluateDaemonStorageWrite(
+            'local_sandbox_state',
+            STORAGE_OWNERSHIP,
+            this.options.configure.platform,
+          ),
           // A remote owner's requests wait as long as its lease lasts, so
           // one raised early in an outage outlives it (CP-11).
           ...(this.ownerRequestFloor() !== undefined && {

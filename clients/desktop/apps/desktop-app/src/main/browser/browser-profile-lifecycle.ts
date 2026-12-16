@@ -8,6 +8,7 @@ import {
   browserTaskScopesForOwnerIds,
   listBrowserTaskOwners,
   resolveBrowserTaskOwner,
+  resolveRetainedBrowserTaskOwner,
 } from '@canopy/desktop-shared/node/browser-profiles/owners';
 import { getBrowserProfileService } from './browser-profile-service';
 import { getBrowserService } from './browser-service-registry';
@@ -175,7 +176,7 @@ export async function settleFailedTaskBrowserRetirement(
   if (!pending) return;
   // Keep the saved scope as the journal identity; project IDs only for routing.
   const ids = browserTaskOwnerIds(pending.scope);
-  const owner = await resolveBrowserTaskOwner(
+  const owner = await resolveRetainedBrowserTaskOwner(
     service.dataRoot,
     ids.projectId,
     ids.worktreeId,
@@ -279,7 +280,7 @@ export async function retireRemovedBrowserTask(
     }
   }
   if (!slot) return;
-  const owner = await resolveBrowserTaskOwner(
+  const owner = await resolveRetainedBrowserTaskOwner(
     service.dataRoot,
     projectId,
     worktreeId,

@@ -78,7 +78,6 @@ import {
   type BotArchiveService,
 } from '../bots/archive';
 import { BotDeleteError, type BotDeletionService } from '../bots/deletion';
-import type { BotShareHandlers } from '../ipc/bot-share';
 import { isBotsExperimentEnabled } from '../bots/gate';
 import type { SharedBotUpdateChecker } from '../bots/share/bot-update';
 import { getBotHomeService } from '../bots/bot-home';
@@ -151,11 +150,6 @@ export interface CoreBotsHost {
    * `core.bots.delete` instead of reaching main's registry.
    */
   deletion?: Pick<BotDeletionService, 'delete'>;
-  /**
-   * CAN-9988; defaults to the share IPC's own handlers, so an archive that
-   * stops sharing waits in their per-Bot queue.
-   */
-  share?: Pick<BotShareHandlers, 'stopThenRun'>;
   /** BOTS-21; defaults to the `bots` Labs experiment. */
   isEnabled?: () => boolean;
   /**
@@ -857,8 +851,8 @@ export function createCoreBotsAdapter(
               steps: outcome.steps,
             };
           };
-          // The daemon never stops shares, and an older one refuses keys
-          // it doesn't know: it gets the Bot only.
+          // A kept share: the daemon gets the Bot only (an older one
+          // refuses keys it doesn't know).
           const archiveNow = (): Promise<BotArchiveResult> =>
             routeLocalWrite(context, inProcess, (r) =>
               r.archiveBotInDaemon({ botId: params.botId }, inProcess),
@@ -870,40 +864,13 @@ export function createCoreBotsAdapter(
             isTrustedLocalDesktopBotCaller(context)
           )
             return archiveNow();
-          // CAN-9910: where core-daemon serves sharing, its archive stops the
-          // share first in its own share queue, whoever asked; main never
-          // archives a Bot it couldn't stop sharing.
-          if (
-            currentHost().share === undefined &&
-            (
-              await import('../lib/daemon-bots-share-route')
-            ).isBotShareServedByDaemon()
-          )
-            return (
-              await loadDaemonBotsRoute()
-            ).archiveBotStoppingShareInDaemon(params.botId, () =>
-              Promise.reject(archiveShareRefusal('sharing_not_stopped')),
-            );
-          let share: NonNullable<CoreBotsHost['share']>;
-          try {
-            share =
-              currentHost().share ??
-              (
-                await import('../ipc/bot-share-lazy')
-              ).getRegisteredBotShareHandlers();
-          } catch {
-            throw archiveShareRefusal('sharing_not_stopped');
-          }
-          return share.stopThenRun(params.botId, (stopped) => {
-            if (stopped.ok) return archiveNow();
-            throw archiveShareRefusal(
-              stopped.reason === 'share_state_unreadable' ||
-                stopped.reason === 'unconfirmed' ||
-                stopped.reason === 'other_account'
-                ? 'share_unconfirmed'
-                : 'sharing_not_stopped',
-            );
-          });
+          // CAN-9910: core-daemon's archive stops the share first in its
+          // own share queue, whoever asked; main never archives a Bot it
+          // couldn't stop sharing, and has no share queue of its own.
+          return (await loadDaemonBotsRoute()).archiveBotStoppingShareInDaemon(
+            params.botId,
+            () => Promise.reject(archiveShareRefusal('sharing_not_stopped')),
+          );
         }),
       'core.bots.unarchive': (
         params: BotUnarchiveParams,

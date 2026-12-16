@@ -1,358 +1,338 @@
-import { constants } from 'node:fs';
-import { lstat, open, readdir } from 'node:fs/promises';
+import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
+import { MCP_REMOVAL_GRANT } from '@canopy/protocol/canopy-core';
 import type {
+  ForceMcpRemovalRequest,
   ForceMcpRemovalResult,
   McpRemovalCandidatesResult,
+  McpRemovalSourceIdentity,
 } from '@canopy/protocol/mcp-removal';
-import type { PlatformSecureFileServices } from '../../platform/platform-services';
+import type { PreferencesData } from '@canopy/protocol/preferences';
 import { CanopyOperationError } from '../../runtime/errors';
-import { McpServerDiskRepository } from './mcp-server-repository';
+import type { PreferencesUpdater } from '../preferences/repository';
+import {
+  McpRemovalEvidenceError,
+  McpRemovalPreparationError,
+  sameMcpRemovalLeaf,
+  type McpRemovalReceipt,
+} from './mcp-removal-evidence';
+import {
+  McpRemovalRefusedError,
+  type McpServerDiskRepository,
+} from './mcp-server-repository';
 import type { CoreMcpRemovalHost } from './mcp-removal-handlers';
 
 const DEVICE_ID_RE = /^[a-f0-9-]{1,256}$/;
-const UUID_RE =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const COUNTER_RE = /^\d{1,64}$/;
-const TIMESTAMP_RE = /^-?\d{1,64}$/;
-const RECEIPT_MAX_BYTES = 128 * 1024;
-const MAX_RECEIPTS = 128;
 const MAX_CANDIDATES = 256;
+const MAX_INSPECTIONS = 64;
+const INSPECTION_TTL_MS = 10 * 60 * 1000;
 
-interface LeafIdentity {
-  device: string;
-  inode: string;
-  birth: string;
-  modified: string;
-  size: string;
-}
-
-interface RemovalReceipt {
-  version: 1;
-  serverId: string;
-  recoveryId: string;
-  source: LeafIdentity | null;
-  configIds: string[] | null;
-  custody: boolean;
-  credentials: boolean;
-  index: 'pending' | 'unresolved' | 'complete';
-}
-
-const LEAF_IDENTITY_KEYS = new Set([
-  'device',
-  'inode',
-  'birth',
-  'modified',
-  'size',
-]);
-const RECEIPT_KEYS = new Set([
-  'version',
-  'serverId',
-  'recoveryId',
-  'source',
-  'configIds',
-  'custody',
-  'credentials',
-  'index',
-]);
-
-type RemovalLeaf =
-  | { kind: 'absent' }
-  | { kind: 'file'; identity: LeafIdentity }
-  | { kind: 'unexpected' };
-
-class RemovalEvidenceError extends Error {
-  constructor(readonly code: string) {
-    super(
-      'Device MCP removal could not continue. Inspect the removal recovery before retrying.',
-    );
-    this.name = 'RemovalEvidenceError';
-  }
-}
-
-class RemovalRefusedError extends Error {
-  constructor(readonly code: string) {
-    super(
-      "Couldn't delete this MCP server safely. Use repair to check it and remove it.",
-    );
-    this.name = 'RemovalRefusedError';
-  }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function isAbsentError(error: unknown): boolean {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    error.code === 'ENOENT'
-  );
-}
-
-function parseDeviceId(value: unknown): string {
-  if (typeof value !== 'string' || !DEVICE_ID_RE.test(value)) {
-    throw new Error('Invalid MCP device server ID.');
-  }
-  return value;
-}
-
-function parseRecoveryId(value: unknown): string {
-  if (typeof value !== 'string' || !UUID_RE.test(value)) {
-    throw new Error('Invalid MCP removal recovery ID.');
-  }
-  return value;
-}
-
-function parseLeafIdentity(value: unknown): LeafIdentity {
-  if (!isRecord(value)) throw new Error('Invalid leaf identity.');
-  const keys = Object.keys(value);
-  if (
-    keys.length !== LEAF_IDENTITY_KEYS.size ||
-    !keys.every((key) => LEAF_IDENTITY_KEYS.has(key))
-  ) {
-    throw new Error('Invalid leaf identity keys.');
-  }
-  const { device, inode, birth, modified, size } = value;
-  if (
-    typeof device !== 'string' ||
-    !COUNTER_RE.test(device) ||
-    typeof inode !== 'string' ||
-    !COUNTER_RE.test(inode) ||
-    typeof birth !== 'string' ||
-    !TIMESTAMP_RE.test(birth) ||
-    typeof modified !== 'string' ||
-    !TIMESTAMP_RE.test(modified) ||
-    typeof size !== 'string' ||
-    !COUNTER_RE.test(size)
-  ) {
-    throw new Error('Invalid leaf identity fields.');
-  }
-  return { device, inode, birth, modified, size };
-}
-
-function parseRemovalReceipt(value: unknown): RemovalReceipt {
-  if (!isRecord(value)) throw new Error('Invalid removal receipt.');
-  const keys = Object.keys(value);
-  if (
-    keys.length !== RECEIPT_KEYS.size ||
-    !keys.every((key) => RECEIPT_KEYS.has(key))
-  ) {
-    throw new Error('Invalid removal receipt keys.');
-  }
-  if (value.version !== 1) throw new Error('Invalid removal receipt version.');
-  const serverId = parseDeviceId(value.serverId);
-  const recoveryId = parseRecoveryId(value.recoveryId);
-  const source = value.source === null ? null : parseLeafIdentity(value.source);
-  let configIds: string[] | null;
-  if (value.configIds === null) {
-    configIds = null;
-  } else if (Array.isArray(value.configIds) && value.configIds.length <= 1024) {
-    configIds = value.configIds.map(parseDeviceId);
-    if (new Set(configIds).size !== configIds.length) {
-      throw new Error('Invalid removal stage order.');
-    }
-  } else {
-    throw new Error('Invalid removal receipt configIds.');
-  }
-  if (
-    typeof value.custody !== 'boolean' ||
-    typeof value.credentials !== 'boolean'
-  ) {
-    throw new Error('Invalid removal receipt flags.');
-  }
-  const index = value.index;
-  if (index !== 'pending' && index !== 'unresolved' && index !== 'complete') {
-    throw new Error('Invalid removal receipt index stage.');
-  }
-  if (
-    (!value.custody && value.credentials) ||
-    (!value.credentials && index !== 'pending')
-  ) {
-    throw new Error('Invalid removal stage order.');
-  }
-  return {
-    version: 1,
-    serverId,
-    recoveryId,
-    source,
-    configIds,
-    custody: value.custody,
-    credentials: value.credentials,
-    index,
-  };
-}
-
-export interface DaemonMcpRemovalHostOptions {
-  readonly dataRoot: string;
-  readonly secureFiles: PlatformSecureFileServices;
-  /** Optional hook reading pending MCP server uninstall IDs from preferences. */
-  readonly readPendingUninstallServerIds?: () => Promise<{
-    readonly serverIds: ReadonlySet<string>;
-    readonly incomplete: boolean;
+/** The daemon's own preference document port, as its other modules use it. */
+export interface DaemonMcpRemovalPreferences {
+  /**
+   * The stored document with its authority; reads never ask the write latch.
+   * `unreadable` serves defaults or a last-good copy, which can't establish
+   * whether this server has a pending uninstall.
+   */
+  read(): Promise<{
+    readonly authority: 'ok' | 'absent' | 'unreadable';
+    readonly preferences: Pick<
+      PreferencesData,
+      'pendingInstalledItemUninstalls'
+    >;
   }>;
+  /**
+   * Throws the document's typed refusal unless it admits a client's save.
+   * Once it admits one, it keeps admitting them.
+   */
+  admitWrite(): void;
+  update(updater: PreferencesUpdater<PreferencesData>): Promise<unknown>;
 }
 
-function removalWriteInMainError(): CanopyOperationError {
+/**
+ * The document's authoritative read for `DaemonMcpRemovalPreferences.read`.
+ * A recovering read runs first, so a damaged primary that last-good can
+ * restore answers `ok` rather than refusing; while saves are held nothing is
+ * restored and it stays `unreadable`.
+ */
+export async function readMcpRemovalPreferencesAuthority(document: {
+  readonly hostStore: { read(): Promise<unknown> };
+  readTyped(): ReturnType<DaemonMcpRemovalPreferences['read']>;
+}): ReturnType<DaemonMcpRemovalPreferences['read']> {
+  await document.hostStore.read().catch((): void => undefined);
+  return document.readTyped();
+}
+
+type PendingUninstalls = NonNullable<
+  PreferencesData['pendingInstalledItemUninstalls']
+>;
+
+function removalUnavailable(message: string): CanopyOperationError {
   return new CanopyOperationError({
-    kind: 'capability_unavailable',
-    message: 'Device MCP forced removal requires the desktop credential owner.',
+    kind: 'unavailable',
+    code: 'core.catalog.mcpServer.removalUnavailable',
+    message,
     retry: { kind: 'never' },
   });
 }
 
 /**
- * Read-only discovery and inspection. No force or ordinary delete through
- * this host until CAN-9055 supplies credential clearing. The separate S11a
- * file operation cannot perform credential cleanup or confirm an uninstall.
+ * The stored pending uninstalls, only from the document's own state: a
+ * fallback that drops a saved uninstall would skip its admission and pointer.
+ */
+async function authoritativePendingUninstalls(
+  preferences: DaemonMcpRemovalPreferences,
+): Promise<PendingUninstalls> {
+  const read = await preferences.read().catch(() => undefined);
+  if (read === undefined || read.authority === 'unreadable')
+    throw removalUnavailable(
+      "The app's settings can't be read right now, so this server can't be removed safely. Nothing was removed.",
+    );
+  return read.preferences.pendingInstalledItemUninstalls ?? [];
+}
+
+/**
+ * A finishing force resumes exactly one saved uninstall of this server,
+ * already bound to this recovery (the daemon half of main's finish check;
+ * main keeps the workspace-scope check and prunes the references).
+ */
+function assertFinishIntent(
+  entries: PendingUninstalls,
+  serverId: string,
+  recoveryId: string | undefined,
+): void {
+  const matching = entries.filter(
+    (intent) =>
+      intent.target.kind === 'mcp-server' &&
+      intent.target.serverId === serverId,
+  );
+  const pointer = matching.length === 1 ? matching[0].mcpRemoval : undefined;
+  if (
+    recoveryId === undefined ||
+    pointer?.version !== 1 ||
+    pointer.recoveryId !== recoveryId
+  )
+    throw removalUnavailable(
+      "This server's saved uninstall doesn't match this removal, so it can't be finished. Nothing was removed.",
+    );
+}
+
+/** Whether binding `recoveryId` would change this server's pending uninstall. */
+function pointerWriteNeeded(
+  entries: PendingUninstalls,
+  serverId: string,
+  recoveryId: string | undefined,
+): boolean {
+  const matching = entries.filter(
+    (intent) =>
+      intent.target.kind === 'mcp-server' &&
+      intent.target.serverId === serverId,
+  );
+  if (matching.length === 0) return false;
+  const pointer = matching.length === 1 ? matching[0].mcpRemoval : undefined;
+  return !(
+    recoveryId !== undefined &&
+    pointer?.version === 1 &&
+    pointer.recoveryId === recoveryId
+  );
+}
+
+export interface DaemonMcpRemovalHostOptions {
+  /**
+   * The one locked repository the `core.catalog.mcpServer` module writes
+   * through (CAN-10225 requirement 1), with its removal evidence store.
+   */
+  readonly repository: McpServerDiskRepository;
+  /** Reads pending MCP server uninstall IDs from the preferences file. */
+  readonly readPendingUninstallServerIds?: () => Promise<{
+    readonly serverIds: ReadonlySet<string>;
+    readonly incomplete: boolean;
+  }>;
+  /**
+   * The daemon's preference document, once composed. Without it, a forced
+   * removal of a server with a pending uninstall refuses before any effect.
+   */
+  readonly preferences?: () => DaemonMcpRemovalPreferences | undefined;
+  /** Runs after custody: the definition is no longer live. Never throws. */
+  readonly onCustody?: (serverId: string) => void;
+  readonly now?: () => number;
+}
+
+interface InspectedRemoval {
+  readonly serverId: string;
+  readonly statePin: string;
+  readonly expires: number;
+}
+
+function result(
+  serverId: string,
+  status: ForceMcpRemovalResult['status'],
+  receipt?: McpRemovalReceipt,
+  code?: ForceMcpRemovalResult['code'],
+): ForceMcpRemovalResult {
+  return {
+    serverId,
+    status,
+    ...(receipt ? { recoveryId: receipt.recoveryId } : {}),
+    custody: receipt?.custody ?? false,
+    credentials: receipt?.credentials ?? false,
+    index: receipt?.index ?? 'pending',
+    ...(code ? { code } : {}),
+  };
+}
+
+/**
+ * Discovery, inspection and forced removal of device MCP servers on
+ * core-daemon (CAN-9911 T15a, CAN-10223). Every disk step runs on the
+ * shared locked repository. The daemon keeps each inspection's pin for one
+ * forced removal by a caller holding the removal grant. Force takes custody
+ * and stops: the credential owner clears the server's sign-ins, then the
+ * confirm step records that and reconciles the index. Nothing here touches
+ * OAuth tokens (they stay with Electron main until CAN-10239).
  */
 export function createDaemonMcpRemovalHost(
   options: DaemonMcpRemovalHostOptions,
 ): CoreMcpRemovalHost {
-  const repository = new McpServerDiskRepository(options.dataRoot);
-  const mcpServersDir = (): string => join(options.dataRoot, 'mcp-servers');
-  const evidenceRoot = (): string => join(mcpServersDir(), 'removal-evidence');
+  const { repository } = options;
+  const now = options.now ?? Date.now;
+  const inspected = new Map<string, InspectedRemoval>();
 
-  const operationDir = (id: string): string => {
-    if (!UUID_RE.test(id)) throw new RemovalEvidenceError('receipt_unusable');
-    return join(evidenceRoot(), id);
-  };
-
-  const privateDirectory = async (path: string): Promise<void> => {
-    if (!(await lstat(path)).isDirectory())
-      throw new RemovalEvidenceError('unexpected_leaf');
-    const result = await options.secureFiles.permissions({
-      path,
-      kind: 'directory',
-      mode: 'owner-only',
-      action: 'verify',
-    });
-    if (result.state !== 'private')
-      throw new RemovalEvidenceError('unexpected_leaf');
-  };
-
-  const assertPrivateOperation = async (id: string): Promise<void> => {
-    await privateDirectory(evidenceRoot());
-    await privateDirectory(operationDir(id));
-  };
-
-  const readLeaf = async (path: string): Promise<RemovalLeaf> => {
-    try {
-      const stat = await lstat(path, { bigint: true });
-      if (!stat.isFile() || stat.nlink !== BigInt(1))
-        return { kind: 'unexpected' };
-      return {
-        kind: 'file',
-        identity: {
-          device: String(stat.dev),
-          inode: String(stat.ino),
-          birth: String(stat.birthtimeNs),
-          modified: String(stat.mtimeNs),
-          size: String(stat.size),
-        },
-      };
-    } catch (error) {
-      if (isAbsentError(error)) return { kind: 'absent' };
-      throw new RemovalEvidenceError('leaf_unreadable');
+  const remember = (token: string, entry: InspectedRemoval): void => {
+    const at = now();
+    for (const [key, value] of inspected)
+      if (value.expires <= at) inspected.delete(key);
+    if (inspected.size >= MAX_INSPECTIONS) {
+      const first = inspected.keys().next();
+      if (!first.done) inspected.delete(first.value);
     }
+    inspected.set(token, entry);
   };
 
-  const readEvidenceLeaf = async (id: string): Promise<RemovalLeaf> => {
-    await assertPrivateOperation(id);
-    return readLeaf(join(operationDir(id), 'evidence'));
-  };
-
-  const readReceiptRaw = async (id: string): Promise<string> => {
-    await assertPrivateOperation(id);
-    const path = join(operationDir(id), 'receipt.json');
-    const before = await lstat(path, { bigint: true });
-    if (
-      !before.isFile() ||
-      before.nlink !== BigInt(1) ||
-      before.size > BigInt(RECEIPT_MAX_BYTES)
-    )
-      throw new RemovalEvidenceError('receipt_unusable');
-    // eslint-disable-next-line admitted-writers/no-unadmitted-write -- Read-only O_RDONLY | O_NOFOLLOW receipt inspection; this module never writes mcp_removal_evidence; remove when mcp_removal_evidence flips to daemon ownership.
-    const handle = await open(
-      path,
-      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-    );
-    try {
-      const actual = await handle.stat({ bigint: true });
-      if (
-        !actual.isFile() ||
-        actual.dev !== before.dev ||
-        actual.ino !== before.ino ||
-        actual.size !== before.size
-      )
-        throw new RemovalEvidenceError('receipt_unusable');
-      const data = Buffer.alloc(RECEIPT_MAX_BYTES + 1);
-      let offset = 0;
-      while (offset < data.length) {
-        const { bytesRead } = await handle.read(
-          data,
-          offset,
-          data.length - offset,
-          offset,
-        );
-        if (bytesRead === 0) break;
-        offset += bytesRead;
-      }
-      if (offset > RECEIPT_MAX_BYTES)
-        throw new RemovalEvidenceError('receipt_unusable');
-      return data.subarray(0, offset).toString('utf8');
-    } finally {
-      await handle.close();
-    }
-  };
-
-  const listReceipts = async (): Promise<RemovalReceipt[]> => {
-    try {
-      await privateDirectory(evidenceRoot());
-    } catch (error) {
-      if (isAbsentError(error)) return [];
-      throw error;
-    }
-    const entries = await readdir(evidenceRoot(), { withFileTypes: true });
-    if (entries.length > MAX_RECEIPTS)
-      throw new RemovalEvidenceError('receipt_limit');
-    if (entries.some((entry) => !entry.isDirectory()))
-      throw new RemovalEvidenceError('unexpected_leaf');
-    const receipts: RemovalReceipt[] = [];
-    for (const entry of entries) {
-      const id = entry.name;
-      parseRecoveryId(id);
-      await assertPrivateOperation(id);
-      let parsed: RemovalReceipt;
-      try {
-        const text = await readReceiptRaw(id);
-        if (Buffer.byteLength(text, 'utf8') > RECEIPT_MAX_BYTES)
-          throw new RemovalEvidenceError('receipt_unusable');
-        parsed = parseRemovalReceipt(JSON.parse(text));
-      } catch (error) {
-        if (
-          isAbsentError(error) &&
-          (await readEvidenceLeaf(id)).kind === 'absent'
-        )
-          continue;
-        throw new RemovalEvidenceError('receipt_unusable');
-      }
-      if (parsed.recoveryId !== id)
-        throw new RemovalEvidenceError('receipt_unusable');
-      receipts.push(parsed);
-    }
-    return receipts;
+  /** Single use: a token is consumed by its first force, whatever the outcome. */
+  const redeem = (token: string, serverId: string): InspectedRemoval | null => {
+    const entry = inspected.get(token);
+    inspected.delete(token);
+    if (!entry || entry.serverId !== serverId || entry.expires <= now())
+      return null;
+    return entry;
   };
 
   const definitionNames = async (): Promise<string[]> => {
     try {
-      return await readdir(mcpServersDir());
+      return await readdir(join(repository.dataRoot, 'mcp-servers'));
     } catch (error) {
-      if (isAbsentError(error)) return [];
-      throw new RemovalRefusedError('index_unreadable');
+      if (
+        typeof error === 'object' &&
+        error !== null &&
+        'code' in error &&
+        error.code === 'ENOENT'
+      )
+        return [];
+      throw error;
     }
+  };
+
+  /**
+   * Binds a pending uninstall of this server to the receipt before custody,
+   * through the daemon's preference document (the non-finish rule of
+   * Electron main's former `recordRecovery`). Main checks the finish
+   * context before it sends a finishing force.
+   */
+  const bindRecoveryPointer = async (
+    serverId: string,
+    recoveryId: string,
+    source: McpRemovalSourceIdentity | null,
+  ): Promise<void> => {
+    const preferences = options.preferences?.();
+    // `assertPointerBindable` refused before preparation when this is unset.
+    if (!preferences) return;
+    // A save asks the latch before its updater runs: a force that changes no
+    // pointer must not depend on preference saves being open.
+    if (
+      !pointerWriteNeeded(
+        await authoritativePendingUninstalls(preferences),
+        serverId,
+        recoveryId,
+      )
+    )
+      return;
+    // A client's request, so client admission, as the Cursor and OpenCode
+    // writers ask before saving through the same store.
+    preferences.admitWrite();
+    await preferences.update((current) => {
+      const entries = current.pendingInstalledItemUninstalls ?? [];
+      const matching = entries.filter(
+        (intent) =>
+          intent.target.kind === 'mcp-server' &&
+          intent.target.serverId === serverId,
+      );
+      if (matching.length === 0) return null;
+      if (matching.length !== 1)
+        throw new Error('Device MCP uninstall recovery is ambiguous.');
+      const pending = matching[0];
+      if (
+        pending.mcpRemoval?.version === 1 &&
+        pending.mcpRemoval.recoveryId === recoveryId
+      )
+        return null;
+      if (
+        pending.mcpRemoval?.version === 1 ||
+        (pending.mcpRemoval?.version === 2 &&
+          source !== null &&
+          !sameMcpRemovalLeaf(pending.mcpRemoval.source, source))
+      )
+        throw new Error('Device MCP uninstall recovery identity changed.');
+      const replacement = {
+        ...pending,
+        mcpRemoval: { version: 1 as const, recoveryId },
+      };
+      return {
+        pendingInstalledItemUninstalls: entries.map((intent) =>
+          intent === pending ? replacement : intent,
+        ),
+      };
+    });
+  };
+
+  /**
+   * Before anything is prepared: a finishing force must match its saved
+   * uninstall, and without the preference document, while it can't be read,
+   * or while it still holds saves, a pending uninstall's pointer can't be
+   * bound, so its forced removal refuses. A force that changes no pointer
+   * runs.
+   */
+  const assertPointerBindable = async (
+    request: ForceMcpRemovalRequest,
+  ): Promise<void> => {
+    const { serverId, recoveryId } = request;
+    const preferences = options.preferences?.();
+    if (preferences) {
+      const entries = await authoritativePendingUninstalls(preferences);
+      if (request.finishUninstall)
+        assertFinishIntent(entries, serverId, recoveryId);
+      if (!pointerWriteNeeded(entries, serverId, recoveryId)) return;
+      try {
+        preferences.admitWrite();
+      } catch {
+        throw removalUnavailable(
+          "The app's background service isn't saving settings yet, so this server's uninstall can't be finished. Nothing was removed.",
+        );
+      }
+      // Admitted now, so the bind after preparation is admitted too.
+      return;
+    }
+    const pending = await options
+      .readPendingUninstallServerIds?.()
+      .catch(() => undefined);
+    if (
+      request.finishUninstall ||
+      !pending ||
+      pending.incomplete ||
+      pending.serverIds.has(serverId)
+    )
+      throw removalUnavailable(
+        "This server's uninstall can't be finished by the app's background service yet. Nothing was removed.",
+      );
   };
 
   return {
@@ -368,7 +348,8 @@ export function createDaemonMcpRemovalHost(
         incomplete = true;
       }
       try {
-        for (const receipt of await listReceipts()) ids.add(receipt.serverId);
+        for (const receipt of await repository.listRemovalReceipts())
+          ids.add(receipt.serverId);
       } catch {
         incomplete = true;
       }
@@ -380,9 +361,9 @@ export function createDaemonMcpRemovalHost(
       const pending = new Set<string>();
       if (options.readPendingUninstallServerIds) {
         try {
-          const result = await options.readPendingUninstallServerIds();
-          if (result.incomplete) incomplete = true;
-          for (const serverId of result.serverIds) {
+          const read = await options.readPendingUninstallServerIds();
+          if (read.incomplete) incomplete = true;
+          for (const serverId of read.serverIds) {
             if (DEVICE_ID_RE.test(serverId)) {
               pending.add(serverId);
               boundedIds.add(serverId);
@@ -405,41 +386,124 @@ export function createDaemonMcpRemovalHost(
       };
     },
 
-    async inspect({ serverId }) {
-      parseDeviceId(serverId);
-      try {
-        if (!(await lstat(mcpServersDir())).isDirectory())
-          throw new RemovalEvidenceError('unexpected_leaf');
-      } catch (error) {
-        if (!isAbsentError(error)) throw error;
-      }
-      const path = repository.serverPath(serverId);
-      const leaf = await readLeaf(path);
-      const documents = await repository.inspectRemovalDocuments(
-        serverId,
-        leaf.kind === 'file'
-          ? leaf.identity
-          : leaf.kind === 'absent'
-            ? null
-            : 'unexpected',
-      );
-      const recoveries = (await listReceipts())
-        .filter((receipt) => receipt.serverId === serverId)
-        .map(({ recoveryId, custody, credentials, index }) => ({
-          recoveryId,
-          custody,
-          credentials,
-          index,
-        }));
-      // A concurrent rename must not look like a confirmed custody stage.
-      // Only durable receipt fields attest to progress, never file presence.
-      if (JSON.stringify(leaf) !== JSON.stringify(await readLeaf(path)))
-        throw new RemovalEvidenceError('source_changed');
-      return { ...documents, recoveries };
+    async inspect({ serverId }, caller) {
+      if (!DEVICE_ID_RE.test(serverId))
+        throw new Error('Invalid MCP device server ID.');
+      const answer = await repository.inspectRemoval(serverId);
+      // Only a caller that may force keeps a pin; a read without the grant
+      // cannot evict pending inspections.
+      if (
+        answer.statePin !== undefined &&
+        answer.scope === 'preserve-evidence' &&
+        caller?.grants.includes(MCP_REMOVAL_GRANT) === true
+      )
+        remember(answer.inspectedState, {
+          serverId,
+          statePin: answer.statePin,
+          expires: now() + INSPECTION_TTL_MS,
+        });
+      return answer;
     },
 
-    force(): Promise<ForceMcpRemovalResult> {
-      return Promise.reject(removalWriteInMainError());
+    force(request) {
+      const { serverId } = request;
+      return repository.withServerMutation(serverId, async () => {
+        let receipt: McpRemovalReceipt | undefined;
+        let custodyAttempted = false;
+        // Redeemed before any refusal, so a refused force spends its token too.
+        const entry =
+          request.inspectedState === undefined
+            ? undefined
+            : redeem(request.inspectedState, serverId);
+        try {
+          await assertPointerBindable(request);
+          if (request.inspectedState !== undefined) {
+            if (!entry)
+              return result(serverId, 'refused', undefined, 'state_changed');
+            receipt = await repository.prepareForcedRemoval(
+              serverId,
+              request.inspectedState,
+              entry.statePin,
+            );
+          }
+          const id = receipt?.recoveryId ?? request.recoveryId;
+          if (id === undefined)
+            return result(serverId, 'refused', undefined, 'state_changed');
+          receipt = await repository.validateRemovalCustody(serverId, id);
+          await bindRecoveryPointer(serverId, id, receipt.source);
+          custodyAttempted = true;
+          receipt = await repository.takeRemovalCustody(serverId, id);
+        } catch (error) {
+          // Refused before anything was prepared: the typed refusal passes
+          // through the handler unchanged.
+          if (
+            error instanceof CanopyOperationError &&
+            !receipt &&
+            !custodyAttempted
+          )
+            throw error;
+          if (error instanceof McpRemovalPreparationError)
+            return {
+              ...result(serverId, 'unknown', receipt, 'custody_failed'),
+              recoveryId: error.recoveryId,
+            };
+          const refused =
+            error instanceof McpRemovalRefusedError ||
+            error instanceof McpRemovalEvidenceError;
+          const code =
+            error instanceof McpRemovalRefusedError &&
+            error.code === 'previous_removal_pending'
+              ? 'previous_removal_pending'
+              : refused
+                ? 'state_changed'
+                : 'custody_failed';
+          return {
+            ...result(
+              serverId,
+              refused && !receipt && !custodyAttempted ? 'refused' : 'unknown',
+              receipt,
+              code,
+            ),
+            ...(request.recoveryId ? { recoveryId: request.recoveryId } : {}),
+          };
+        }
+        try {
+          options.onCustody?.(serverId);
+        } catch {
+          // Health is a cache; custody already committed.
+        }
+        // The credential owner clears sign-ins next, then confirms.
+        return result(serverId, 'pending', receipt);
+      });
+    },
+
+    confirmCredentials({ serverId, recoveryId }) {
+      return repository.withServerMutation(serverId, async () => {
+        let receipt: McpRemovalReceipt;
+        try {
+          receipt = await repository.confirmRemovalCredentials(
+            serverId,
+            recoveryId,
+          );
+        } catch {
+          // No stage is claimed: the receipt could not be confirmed.
+          return {
+            ...result(serverId, 'unknown', undefined, 'credentials_failed'),
+            recoveryId,
+          };
+        }
+        try {
+          receipt = await repository.reconcileRemovalIndex(
+            serverId,
+            recoveryId,
+          );
+        } catch {
+          return result(serverId, 'unknown', receipt, 'index_failed');
+        }
+        if (receipt.index !== 'complete')
+          return result(serverId, 'unresolved', receipt, 'index_unresolved');
+        return result(serverId, 'complete', receipt);
+      });
     },
   };
 }

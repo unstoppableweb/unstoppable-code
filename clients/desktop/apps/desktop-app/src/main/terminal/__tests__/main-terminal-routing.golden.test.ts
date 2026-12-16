@@ -3179,6 +3179,8 @@ describe('a terminal start sent before the daemon connection was lost (CAN-10135
   interface ResumedSession {
     /** Calls in the order the daemon read them. */
     received: string[];
+    /** Resolves once the first create is ready to be refused. */
+    firstCreate: Promise<void>;
     /** Refuses the create the daemon read `index`-th, as a reached daemon. */
     refuseCreate: (index: number) => void;
   }
@@ -3263,6 +3265,7 @@ describe('a terminal start sent before the daemon connection was lost (CAN-10135
             started.set(tag, `late-${started.size + 1}`);
         });
         const resumedReceived: string[] = [];
+        const firstCreate = Promise.withResolvers<void>();
         const creates: Array<(reason: Error) => void> = [];
         const receipt = (tag: string, first: boolean): object => {
           const terminalId = started.get(tag);
@@ -3342,13 +3345,19 @@ describe('a terminal start sent before the daemon connection was lost (CAN-10135
               return Promise.resolve({});
             }
             resumedReceived.push(operation);
+            if (operation !== 'worker.terminal.create')
+              return Promise.reject(
+                new Error(`Unexpected instruction: ${operation}`),
+              );
             return new Promise<never>((_resolve, reject) => {
               creates.push(reject);
+              firstCreate.resolve();
             });
           },
         };
         return {
           received: resumedReceived,
+          firstCreate: firstCreate.promise,
           refuseCreate: (index): void => {
             creates[index]?.(
               new CanopyClientError({
@@ -3756,9 +3765,13 @@ describe('a terminal start sent before the daemon connection was lost (CAN-10135
     const retry = loaded.service
       .spawnPlacedManagedTerminal({ ...request })
       .catch((error: unknown) => error);
-    await settled(retry);
-    await new Promise<void>((resolve) => setTimeout(resolve, 120));
-    await settled(retry);
+    try {
+      // An early refusal or local fallback must also reach the order assertion.
+      await Promise.race([resumed.firstCreate, retry]);
+    } finally {
+      resumed.refuseCreate(0);
+      await retry;
+    }
     expect(resumed.received).toEqual([
       'seal epoch-1',
       'worker.operation.receipt.get',
@@ -3767,8 +3780,6 @@ describe('a terminal start sent before the daemon connection was lost (CAN-10135
       'worker.terminal.create',
     ]);
     expect(loaded.inProcess).not.toHaveBeenCalled();
-    resumed.refuseCreate(0);
-    await retry;
   });
 
   it('leaves a lost create to the sweep when the daemon restarted since it was sent (CAN-10140)', async () => {

@@ -1,4 +1,4 @@
-import type { JSX, MouseEvent } from 'react';
+import type { JSX } from 'react';
 import { Button, Surface } from '@canopy/ui-shared/components';
 import { FileTypeIcon } from '@canopy/ui-shared/icons';
 import { formatDateOrEmpty } from '@/lib/format';
@@ -6,18 +6,16 @@ import { formatDateOrEmpty } from '@/lib/format';
 interface ArchivedAttachmentRowProps {
   readonly filename: string;
   readonly createdAt: string;
+  readonly onOpen: () => void;
   readonly onReveal: () => void;
-  readonly onMouseEnter?: (event: MouseEvent<HTMLDivElement>) => void;
-  readonly onMouseLeave?: () => void;
 }
 
-/** One retained attachment: its file icon, name, date, and Reveal. */
+/** One retained attachment: its file icon, name, date, Open and Reveal. */
 export function ArchivedAttachmentRow({
   filename,
   createdAt,
+  onOpen,
   onReveal,
-  onMouseEnter,
-  onMouseLeave,
 }: ArchivedAttachmentRowProps): JSX.Element {
   return (
     <Surface
@@ -25,8 +23,6 @@ export function ArchivedAttachmentRow({
       corner="8"
       className="group"
       data-testid={`archived-attachment-row-${filename}`}
-      onMouseEnter={onMouseEnter}
-      onMouseLeave={onMouseLeave}
     >
       <div className="flex items-center gap-2 px-3 py-2">
         <FileTypeIcon filename={filename} size="sm" className="shrink-0" />
@@ -37,7 +33,14 @@ export function ArchivedAttachmentRow({
           {formatDateOrEmpty(createdAt)}
         </span>
         {/* Hover-revealed, and shown while focused inside. */}
-        <span className="shrink-0 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
+        <span className="flex shrink-0 gap-1 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
+          <Button
+            size="compact"
+            data-testid={`archived-attachment-open-${filename}`}
+            onClick={onOpen}
+          >
+            Open
+          </Button>
           <Button
             size="compact"
             data-testid={`archived-attachment-reveal-${filename}`}

@@ -779,7 +779,7 @@ async function desktopDefinitionClient(): Promise<ElectronDaemonClient> {
  * `getDaemonPipelineOwnerClient` is attach-only, so if this process has not
  * spawned a daemon yet, open the interface session first to ensure one runs.
  */
-async function desktopDefinitionOwnerClient(): Promise<OwnerClient> {
+export async function desktopDefinitionOwnerClient(): Promise<OwnerClient> {
   if (!isDaemonPipelineOwnerPossible()) {
     await desktopDefinitionClient().catch(() => undefined);
   }

@@ -9,6 +9,7 @@ import {
   ChatAppNameProvider,
   ChatComposerToolbarChip,
   ChatDetailProvider,
+  CHAT_DETAIL_COPY,
   ShimmerCopies,
   StepBadgeLine,
   StepRow,
@@ -73,13 +74,9 @@ function DetailReadout(): JSX.Element {
   );
 }
 
-function CollapseDemo({
-  detail,
-}: {
-  readonly detail: ChatDetail;
-}): JSX.Element {
+function CollapseDemo(): JSX.Element {
   const [complete, setComplete] = useState(false);
-  const [collapsed, setCollapsed] = useTurnCollapse(complete, detail);
+  const [collapsed, setCollapsed] = useTurnCollapse(complete);
   return (
     <div className="flex flex-col gap-2">
       <Readout>
@@ -123,7 +120,7 @@ function DetailColumn({
           isOpen={false}
           onToggle={noop}
         />
-        <CollapseDemo detail={detail} />
+        <CollapseDemo />
       </div>
     </ChatDetailProvider>
   );
@@ -209,7 +206,7 @@ export function ChatLookSpecimen(): JSX.Element {
       >
         <SpecimenGrid min={280}>
           {CHAT_DETAILS.map((detail) => (
-            <SpecimenCell key={detail} label={detail}>
+            <SpecimenCell key={detail} label={CHAT_DETAIL_COPY[detail].label}>
               <DetailColumn detail={detail} />
             </SpecimenCell>
           ))}

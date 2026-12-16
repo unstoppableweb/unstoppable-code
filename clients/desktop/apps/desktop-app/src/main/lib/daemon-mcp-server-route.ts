@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { CanopyClientError } from '@canopy/core-client';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
-import { classifyError } from '@canopy/protocol/app-errors/classification';
 import {
   CanopyOperationError,
   type PlatformOperatingSystem,
@@ -34,6 +33,7 @@ import type {
   McpServersIndexFile,
   ListDetectedMcpServersResponse,
 } from '@canopy/execution-engine/types/mcp-servers';
+import type { SecureStorageFailure } from '@canopy/execution-engine/types/secure-storage';
 import {
   daemonUnreachableReason,
   markUnreachable,
@@ -49,10 +49,14 @@ import {
   McpConfigNotFoundError,
   McpCuratedTransitionError,
 } from '../mcp/config-repository-format';
-import { daemonUnavailableError } from './daemon-mcp-curated-route';
+import {
+  daemonOutageError,
+  daemonUnconfirmedWriteError,
+} from './daemon-mcp-curated-route';
 import { StoredSecretError } from './stored-secrets';
 import { logMainProcessWarn } from './main-process-logging';
 import { getDataDir } from './paths';
+import { getSecureStorageFailure } from './secure-storage-policy';
 
 /**
  * Electron main's MCP server lifecycle operations on the daemon (CAN-3166
@@ -155,12 +159,7 @@ function noteFallback(
  * classified, so IPC presents the service's outage, never a defect. Nothing
  * changed: refused before the send, or a read.
  */
-function outage(): CanopyOperationError {
-  return classifyError(
-    daemonUnavailableError('never'),
-    'external.service_unavailable',
-  );
-}
+const outage = daemonOutageError;
 
 /**
  * A window save, delete or probe whose session dropped after the send and
@@ -168,17 +167,7 @@ function outage(): CanopyOperationError {
  * applied, so the same code-free unavailable (retry never) presents
  * refresh-first copy, never "try again".
  */
-function unconfirmedWrite(): CanopyOperationError {
-  return classifyError(
-    new CanopyOperationError({
-      kind: 'unavailable',
-      message:
-        'The change may have completed. Refresh to check before you try again.',
-      retry: { kind: 'never' },
-    }),
-    'external.state_changed',
-  );
-}
+const unconfirmedWrite = daemonUnconfirmedWriteError;
 
 const owner = new AbortController();
 const IN_PROCESS = Symbol('in process');
@@ -412,6 +401,35 @@ async function runOnDaemon<T>(
 const READ_GRANTS = [CATALOG_GRANTS.read] as const;
 const WRITE_GRANTS = [CATALOG_GRANTS.read, CATALOG_GRANTS.write] as const;
 
+export type DesktopMcpServerStatusConfig =
+  McpServerStatusEntry['configs'][number] & {
+    readonly secureStorageFailure?: SecureStorageFailure;
+  };
+
+// LIST_STATUS forwards the 'ipc' projection to the renderer. Reserve 'main'
+// for a future main-process consumer of the v1 secureStorageFailure extension.
+// No production caller needs that metadata yet.
+export function projectDesktopMcpServerStatusConfig(
+  config: CatalogMcpServerStatusEntry['configs'][number],
+  target: 'main' | 'ipc',
+): DesktopMcpServerStatusConfig {
+  const secureStorageFailure =
+    target === 'main' ? getSecureStorageFailure(config) : null;
+  return {
+    configId: config.configId,
+    authStatus: config.authStatus,
+    ...(config.canRefresh !== undefined
+      ? { canRefresh: config.canRefresh }
+      : {}),
+    ...(config.expiresAt !== undefined ? { expiresAt: config.expiresAt } : {}),
+    ...(config.authErrorRevision !== undefined
+      ? { authErrorRevision: config.authErrorRevision }
+      : {}),
+    ...(config.lastError !== undefined ? { lastError: config.lastError } : {}),
+    ...(secureStorageFailure ? { secureStorageFailure } : {}),
+  };
+}
+
 export function listMcpServerStatusesInDaemon(
   inProcess: () => Promise<McpServerStatusEntry[]>,
   options?: McpServerCallOptions,
@@ -438,16 +456,9 @@ export function listMcpServerStatusesInDaemon(
           ...(entry.handlerSource !== undefined
             ? { handlerSource: entry.handlerSource }
             : {}),
-          configs: entry.configs.map((c) => ({
-            configId: c.configId,
-            authStatus: c.authStatus,
-            ...(c.canRefresh !== undefined ? { canRefresh: c.canRefresh } : {}),
-            ...(c.expiresAt !== undefined ? { expiresAt: c.expiresAt } : {}),
-            ...(c.authErrorRevision !== undefined
-              ? { authErrorRevision: c.authErrorRevision }
-              : {}),
-            ...(c.lastError !== undefined ? { lastError: c.lastError } : {}),
-          })),
+          configs: entry.configs.map((config) =>
+            projectDesktopMcpServerStatusConfig(config, 'ipc'),
+          ),
           ...(entry.lastCheckedAt !== undefined
             ? { lastCheckedAt: entry.lastCheckedAt }
             : {}),

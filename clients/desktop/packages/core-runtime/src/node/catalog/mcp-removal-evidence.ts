@@ -1,58 +1,19 @@
 import { randomUUID } from 'node:crypto';
-import { z } from 'zod';
-import { isAbsentError } from './config-repository-format';
+import {
+  MCP_REMOVAL_RECEIPT_MAX_BYTES,
+  McpRemovalReceiptSchema,
+  type McpRemovalReceipt,
+  type McpRemovalSourceIdentity,
+} from '@canopy/protocol/mcp-removal';
 
-const deviceId = z
-  .string()
-  .min(1)
-  .max(256)
-  .regex(/^[a-f0-9-]+$/);
-const recoveryId = z.string().uuid();
-const counter = z.string().min(1).max(64).regex(/^\d+$/);
-const timestamp = z
-  .string()
-  .min(1)
-  .max(64)
-  .regex(/^-?\d+$/);
-export const MCP_REMOVAL_RECEIPT_MAX_BYTES = 128 * 1024;
-const leafIdentity = z
-  .object({
-    device: counter,
-    inode: counter,
-    birth: timestamp,
-    modified: timestamp,
-    size: counter,
-  })
-  .strict();
+export { MCP_REMOVAL_RECEIPT_MAX_BYTES };
+export type { McpRemovalReceipt };
+export type McpRemovalLeafIdentity = McpRemovalSourceIdentity;
+export const MCP_REMOVAL_MAX_RECEIPTS = 128;
+const DEVICE_ID_RE = /^[a-f0-9-]{1,256}$/;
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-const receiptSchema = z
-  .object({
-    version: z.literal(1),
-    serverId: deviceId,
-    recoveryId,
-    source: leafIdentity.nullable(),
-    configIds: z.array(deviceId).max(1024).nullable(),
-    custody: z.boolean(),
-    credentials: z.boolean(),
-    index: z.enum(['pending', 'unresolved', 'complete']),
-  })
-  .strict()
-  .superRefine((receipt, context) => {
-    if (
-      (!receipt.custody && receipt.credentials) ||
-      (!receipt.credentials && receipt.index !== 'pending') ||
-      (receipt.configIds &&
-        new Set(receipt.configIds).size !== receipt.configIds.length)
-    ) {
-      context.addIssue({
-        code: 'custom',
-        message: 'Invalid removal stage order.',
-      });
-    }
-  });
-
-export type McpRemovalLeafIdentity = z.infer<typeof leafIdentity>;
-export type McpRemovalReceipt = z.infer<typeof receiptSchema>;
 export type McpRemovalLeaf =
   | { kind: 'absent' }
   | { kind: 'file'; identity: McpRemovalLeafIdentity }
@@ -60,7 +21,6 @@ export type McpRemovalLeaf =
 
 /** Paths and all durability/permission decisions are supplied by the trusted host. */
 export interface McpRemovalEvidenceHost {
-  assertAdmission(): void;
   /** Exclusive, private operation directory, durably linked up to the data root. */
   createOperation(recoveryId: string): Promise<void>;
   /** Refuse symlinked/non-private operation directories; never chmod the source. */
@@ -71,6 +31,8 @@ export interface McpRemovalEvidenceHost {
   readReceipt(recoveryId: string): Promise<string>;
   /** Durable private write; exclusive for prepare, atomic replacement thereafter. */
   writeReceipt(receipt: McpRemovalReceipt, exclusive: boolean): Promise<void>;
+  /** Flush the receipt's folder without rewriting the receipt. */
+  flushReceipt(recoveryId: string): Promise<void>;
   /** Rename only. Never unlink, copy-and-delete or replace an evidence leaf. */
   moveToEvidence(serverId: string, recoveryId: string): Promise<void>;
   /** Flush the private directory, and the source directory when a leaf moved. */
@@ -112,6 +74,15 @@ export class McpRemovalPreparationError extends Error {
   }
 }
 
+function isAbsentError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    error.code === 'ENOENT'
+  );
+}
+
 export function sameMcpRemovalLeaf(
   left: McpRemovalLeafIdentity | null,
   right: McpRemovalLeafIdentity | null,
@@ -125,7 +96,9 @@ export function sameMcpRemovalLeaf(
         left.size === right.size;
 }
 
-function identity(leaf: McpRemovalLeaf): McpRemovalLeafIdentity | null {
+export function mcpRemovalLeafIdentity(
+  leaf: McpRemovalLeaf,
+): McpRemovalLeafIdentity | null {
   if (leaf.kind === 'unexpected')
     throw new McpRemovalEvidenceError('unexpected_leaf');
   return leaf.kind === 'file' ? leaf.identity : null;
@@ -140,15 +113,15 @@ export class McpConfigRemovalEvidence {
   constructor(private readonly host: McpRemovalEvidenceHost) {}
 
   async read(serverId: string, id: string): Promise<McpRemovalReceipt> {
-    deviceId.parse(serverId);
-    recoveryId.parse(id);
+    if (!DEVICE_ID_RE.test(serverId) || !UUID_RE.test(id))
+      throw new McpRemovalEvidenceError('receipt_unusable');
     await this.host.assertPrivateOperation(id);
     let receipt: McpRemovalReceipt;
     try {
       const text = await this.host.readReceipt(id);
       if (Buffer.byteLength(text, 'utf8') > MCP_REMOVAL_RECEIPT_MAX_BYTES)
         throw new McpRemovalEvidenceError('receipt_unusable');
-      receipt = receiptSchema.parse(JSON.parse(text));
+      receipt = McpRemovalReceiptSchema.parse(JSON.parse(text));
     } catch {
       throw new McpRemovalEvidenceError('receipt_unusable');
     }
@@ -158,26 +131,29 @@ export class McpConfigRemovalEvidence {
   }
 
   async find(serverId: string): Promise<McpRemovalReceipt[]> {
-    deviceId.parse(serverId);
+    if (!DEVICE_ID_RE.test(serverId))
+      throw new McpRemovalEvidenceError('receipt_unusable');
     return (await this.listReceipts()).filter(
       (receipt) => receipt.serverId === serverId,
     );
   }
 
   async listReceipts(): Promise<McpRemovalReceipt[]> {
-    const ids = await this.host.listOperations(128);
-    if (ids.length > 128) throw new McpRemovalEvidenceError('receipt_limit');
+    const ids = await this.host.listOperations(MCP_REMOVAL_MAX_RECEIPTS);
+    if (ids.length > MCP_REMOVAL_MAX_RECEIPTS)
+      throw new McpRemovalEvidenceError('receipt_limit');
     const receipts: McpRemovalReceipt[] = [];
     for (const id of ids) {
       // A damaged receipt cannot be treated as proof that no recovery exists.
-      recoveryId.parse(id);
+      if (!UUID_RE.test(id))
+        throw new McpRemovalEvidenceError('receipt_unusable');
       await this.host.assertPrivateOperation(id);
       let parsed: McpRemovalReceipt;
       try {
         const text = await this.host.readReceipt(id);
         if (Buffer.byteLength(text, 'utf8') > MCP_REMOVAL_RECEIPT_MAX_BYTES)
           throw new McpRemovalEvidenceError('receipt_unusable');
-        parsed = receiptSchema.parse(JSON.parse(text));
+        parsed = McpRemovalReceiptSchema.parse(JSON.parse(text));
       } catch (error) {
         // A crash before the prepared receipt can leave an empty directory.
         // It is not a recovery and is never deleted automatically.
@@ -201,8 +177,7 @@ export class McpConfigRemovalEvidence {
     /** Null requires exact server-scoped cleanup by the OAuth owner. */
     configIds: string[] | null;
   }): Promise<McpRemovalReceipt> {
-    this.host.assertAdmission();
-    const receipt = receiptSchema.parse({
+    const receipt = McpRemovalReceiptSchema.parse({
       version: 1,
       serverId: options.serverId,
       recoveryId: randomUUID(),
@@ -222,10 +197,17 @@ export class McpConfigRemovalEvidence {
     if (
       !sameMcpRemovalLeaf(
         receipt.source,
-        identity(await this.host.source(receipt.serverId)),
+        mcpRemovalLeafIdentity(await this.host.source(receipt.serverId)),
       )
     )
       throw new McpRemovalEvidenceError('source_changed');
+    // The bounded scan refuses a larger store, which would block inspection
+    // and repair of every server, so refuse the new receipt instead.
+    if (
+      (await this.host.listOperations(MCP_REMOVAL_MAX_RECEIPTS)).length >=
+      MCP_REMOVAL_MAX_RECEIPTS
+    )
+      throw new McpRemovalEvidenceError('receipt_limit');
     try {
       await this.host.createOperation(receipt.recoveryId);
       await this.host.assertPrivateOperation(receipt.recoveryId);
@@ -244,8 +226,8 @@ export class McpConfigRemovalEvidence {
     evidence: McpRemovalLeafIdentity | null;
   }> {
     const receipt = await this.read(serverId, id);
-    const source = identity(await this.host.source(serverId));
-    const evidence = identity(await this.host.evidence(id));
+    const source = mcpRemovalLeafIdentity(await this.host.source(serverId));
+    const evidence = mcpRemovalLeafIdentity(await this.host.evidence(id));
     if (evidence !== null) {
       if (
         receipt.source === null ||
@@ -273,33 +255,25 @@ export class McpConfigRemovalEvidence {
     return (await this.readCustodyState(serverId, id)).receipt;
   }
 
-  async takeCustody(
-    serverId: string,
-    id: string,
-    validateCurrent?: () => Promise<void>,
-  ): Promise<McpRemovalReceipt> {
-    this.host.assertAdmission();
+  async takeCustody(serverId: string, id: string): Promise<McpRemovalReceipt> {
     const { receipt, evidence } = await this.readCustodyState(serverId, id);
-    await validateCurrent?.();
     if (evidence === null && receipt.source !== null) {
-      // The private exclusive directory and the repository lease exclude owned
-      // races. This does not establish exclusion against another OS process.
+      // The private exclusive directory and the repository's lock exclude
+      // owned races. Another OS process inside private storage is not excluded.
       await this.host.moveToEvidence(serverId, id);
       if (
         !sameMcpRemovalLeaf(
           receipt.source,
-          identity(await this.host.evidence(id)),
+          mcpRemovalLeafIdentity(await this.host.evidence(id)),
         )
       )
         throw new McpRemovalEvidenceError('evidence_conflict');
-      if (identity(await this.host.source(serverId)) !== null)
+      if (mcpRemovalLeafIdentity(await this.host.source(serverId)) !== null)
         throw new McpRemovalEvidenceError('source_changed');
     }
     // Also re-flush on prepared-receipt replay after a crash just after rename.
-    await validateCurrent?.();
     await this.host.flushCustody(serverId, id, receipt.source !== null);
     if (receipt.custody) return receipt;
-    await validateCurrent?.();
     const next = { ...receipt, custody: true };
     await this.host.writeReceipt(next, false);
     return next;
@@ -312,23 +286,31 @@ export class McpConfigRemovalEvidence {
   ): Promise<McpRemovalReceipt> {
     const receipt = await this.read(serverId, id);
     if (!receipt.custody) throw new McpRemovalEvidenceError('stage_order');
-    if (identity(await this.host.source(serverId)) !== null)
+    if (mcpRemovalLeafIdentity(await this.host.source(serverId)) !== null)
       throw new McpRemovalEvidenceError('source_changed');
-    const evidence = identity(await this.host.evidence(id));
+    const evidence = mcpRemovalLeafIdentity(await this.host.evidence(id));
     if (!sameMcpRemovalLeaf(receipt.source, evidence))
       throw new McpRemovalEvidenceError('evidence_missing');
     return receipt;
   }
 
+  /**
+   * Idempotent: a receipt that already records the stage is not rewritten,
+   * only re-flushed, since its rename may have landed before a failed flush.
+   */
   async confirmCredentials(
     serverId: string,
     id: string,
-    validateCurrent?: () => Promise<void>,
   ): Promise<McpRemovalReceipt> {
-    this.host.assertAdmission();
     const receipt = await this.assertRemoved(serverId, id);
-    await validateCurrent?.();
-    const next = receiptSchema.parse({ ...receipt, credentials: true });
+    if (receipt.credentials) {
+      await this.host.flushReceipt(id);
+      return receipt;
+    }
+    const next = McpRemovalReceiptSchema.parse({
+      ...receipt,
+      credentials: true,
+    });
     await this.host.writeReceipt(next, false);
     return next;
   }
@@ -337,13 +319,14 @@ export class McpConfigRemovalEvidence {
     serverId: string,
     id: string,
     state: 'unresolved' | 'complete',
-    validateCurrent?: () => Promise<void>,
   ): Promise<McpRemovalReceipt> {
-    this.host.assertAdmission();
     const receipt = await this.assertRemoved(serverId, id);
     if (!receipt.credentials) throw new McpRemovalEvidenceError('stage_order');
-    await validateCurrent?.();
-    const next = receiptSchema.parse({ ...receipt, index: state });
+    if (receipt.index === state) {
+      await this.host.flushReceipt(id);
+      return receipt;
+    }
+    const next = McpRemovalReceiptSchema.parse({ ...receipt, index: state });
     await this.host.writeReceipt(next, false);
     return next;
   }

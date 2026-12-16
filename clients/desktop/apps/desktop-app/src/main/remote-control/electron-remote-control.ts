@@ -9,7 +9,7 @@ import {
   startRemotePairingTelemetry,
 } from '../lib/desktop-telemetry';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
-import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
+import { APP_ADVISOR_BOT_ID, type BotId } from '@canopy/protocol/chat-targets';
 import { createHash } from 'node:crypto';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
@@ -119,6 +119,7 @@ import {
   loadCanopyCloudAccount,
   peekCanopyCloudAccount,
   subscribeCanopyCloudAccountChanges,
+  type CanopyCloudAccountEntry,
 } from '../lib/canopy-cloud-account-store';
 import { setRemoteOpenDialogProvider } from '../lib/dialog-window';
 import {
@@ -224,8 +225,52 @@ import { RelayClient } from './transport/relay-client';
 import {
   ensureBotRegistryLoaded,
   orchestratorCustomName,
+  remoteBotImageGlyph,
   remoteChatBotIdentity,
 } from '../project-discovery/bots/registry';
+import { botAvatarCloud } from '../bots/bot-avatar-cloud';
+
+/**
+ * Where the cloud stores a Bot's image avatar, for a phone (CAN-10020):
+ * the same signed-in-only upload as Slack's line, so signed out or as a
+ * guest there is none. Never waits on the upload.
+ */
+async function remoteBotImageUrl(botId: BotId): Promise<string | undefined> {
+  const glyph = remoteBotImageGlyph(botId);
+  if (glyph === undefined) return undefined;
+  return (await botAvatarCloud().imageUrlFor(glyph)) ?? undefined;
+}
+
+/** Who is signed in, as the picture upload keys it; '' when no one is. */
+function signInOf(
+  entry: Pick<CanopyCloudAccountEntry, 'apiKey' | 'account'> | null,
+): string {
+  return entry === null
+    ? ''
+    : `${entry.account?.id ?? ''}\u0000${entry.apiKey}`;
+}
+
+/**
+ * What may move {@link remoteBotImageUrl}'s answer: a stored upload, a
+ * failed one due again, or a sign-in change (signed out: none; another
+ * person: their own upload).
+ */
+function remoteBotImageChanges(listener: () => void): () => void {
+  // Only a change of who is signed in, not a refresh of the same sign-in.
+  let signedIn = signInOf(peekCanopyCloudAccount());
+  const stops = [
+    botAvatarCloud().onChange(listener),
+    subscribeCanopyCloudAccountChanges((entry) => {
+      const next = signInOf(entry);
+      if (next === signedIn) return;
+      signedIn = next;
+      listener();
+    }),
+  ];
+  return (): void => {
+    for (const stop of stops) stop();
+  };
+}
 
 function devicePlatform(): DevicePlatform {
   return hostPlatformOperatingSystem();
@@ -599,9 +644,11 @@ export function initializeRemoteControl(options: {
     deviceName,
     orchestratorName: {
       read: orchestratorCustomName,
-      refresh: (): void => void ensureBotRegistryLoaded(),
+      refresh: ensureBotRegistryLoaded,
     },
     chatBotIdentity: remoteChatBotIdentity,
+    botImageUrl: remoteBotImageUrl,
+    botImageChanges: remoteBotImageChanges,
     // The same Primary a phone's send into it is admitted to (BOTS-20).
     orchestratorPrimaryChatId: async (): Promise<string | null> => {
       const { readPersonSendPrimaryChatId } =
@@ -808,6 +855,11 @@ export function initializeRemoteControl(options: {
       const { serveDesktopWorkflowWebhookCall } =
         await import('../workflow-webhooks/desktop-workflow-webhooks');
       return serveDesktopWorkflowWebhookCall(channel, request);
+    },
+    serveBotTriggerDelivery: async (request): Promise<unknown> => {
+      const { serveBotTriggerDeliverCall } =
+        await import('../bots/bot-trigger-inbox');
+      return serveBotTriggerDeliverCall(request);
     },
     completeAccountProxySignIn: async (
       controllerDeviceId,

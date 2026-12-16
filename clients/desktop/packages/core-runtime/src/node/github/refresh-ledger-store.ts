@@ -19,7 +19,10 @@ import {
   type StorageOwnershipRow,
 } from '../../storage';
 import { renameReplacing } from '../rename-replacing';
-import { worktreeSavedReferences } from '../w5/worktree-storage-keys';
+import {
+  worktreeRowFor,
+  worktreeSavedReferences,
+} from '../w5/worktree-storage-keys';
 
 /*
  * The pull request watcher's refresh ledger (`github_refresh_ledger`,
@@ -140,9 +143,24 @@ function findKey(
   projectId: string,
   worktreeId: string,
 ): string | undefined {
+  return savedKeys(entries, projectId, worktreeId)[0];
+}
+
+/**
+ * Every stored key for a worktree, in the order of its saved forms. A legacy
+ * key that is another listed worktree's own ID names that worktree's entry.
+ */
+function savedKeys(
+  entries: Record<string, Entry>,
+  projectId: string,
+  worktreeId: string,
+): string[] {
   return worktreeSavedReferences(projectId, worktreeId)
+    .filter(
+      (saved) => saved === worktreeId || !worktreeRowFor(projectId, saved),
+    )
     .map((saved) => ledgerKey(projectId, saved))
-    .find((key) => entries[key] !== undefined);
+    .filter((key) => entries[key] !== undefined);
 }
 
 function iso(ms: number): string {
@@ -286,10 +304,12 @@ export function createRefreshLedgerStore(
     remove: (projectId, worktreeId) =>
       serial(async () => {
         const entries = await load();
-        const key = ledgerKey(projectId, worktreeId);
-        if (!(key in entries)) return false;
+        // Every saved form goes, so a caller naming only the uuid also drops
+        // the legacy storage-key row.
+        const keys = savedKeys(entries, projectId, worktreeId);
+        if (keys.length === 0) return false;
         const rest = { ...entries };
-        delete rest[key];
+        for (const key of keys) delete rest[key];
         await persist(rest);
         loaded = rest;
         return true;

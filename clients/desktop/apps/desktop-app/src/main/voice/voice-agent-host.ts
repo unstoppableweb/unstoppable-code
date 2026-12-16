@@ -46,6 +46,7 @@ import { createOrchestratorChatReads } from '../remote-control/host/hosted-chat-
 import { readChatTurnStatus } from '../remote-control/host/hosted-orchestrator-desktop';
 import { remoteBridgeSenderLabel } from '../remote-control/host/remote-sender-label';
 import { getChatStateService } from '../services/chat-state-service';
+import { chatTurnEnded } from '../services/chat-turn-state-handoff';
 import { readHandoffActivity } from './handoff-activity';
 import { readHandoffReply } from '../voice-call/handoff-reply';
 import { VoiceReplyModelUnavailableError } from '../voice-call/conversation';
@@ -228,6 +229,26 @@ export function sentMessageIdIn(
       partialMatch = message.id;
   }
   return partialMatch;
+}
+
+/**
+ * Calls `listener` each time a turn in `target`'s chat ends, as committed by
+ * the chat state service, so a call reports a handoff the moment its work
+ * finishes; returns its removal.
+ */
+export function onVoiceChatTurnEnded(
+  target: VoiceChatTarget,
+  listener: () => void,
+): () => void {
+  return getChatStateService().onTurnStateCommitted((commit) => {
+    if (
+      commit.scope.projectId === target.projectId &&
+      commit.scope.worktreeId === target.worktreeId &&
+      commit.scope.chatId === target.chatId &&
+      chatTurnEnded(commit)
+    )
+      listener();
+  });
 }
 
 /**

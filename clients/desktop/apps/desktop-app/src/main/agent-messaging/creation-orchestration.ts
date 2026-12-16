@@ -103,14 +103,20 @@ function seedAppliesToBotChat(
 /**
  * Whether a seed's D11 settings are exactly a native grant's (CAN-5479): the
  * approvals, the plugins and, for an Orchestrator chat, the model. Anything
- * else falls back to D11.
+ * else falls back to D11. A declared approval mode needs no grant, so a grant
+ * that covers approvals alone grants nothing.
  */
 function seedIsGranted(
   seed: PipelineNewChatSeed,
   grant: PipelineNativeGrantSeed,
   projectChat: boolean,
 ): boolean {
+  // `grant` is the seed the send step found covered by the stored grant
+  // (`grantedSeed`, whose `sameNativeGrantAuthority` is the authority
+  // check). Here it must carry something besides an approval mode.
   return (
+    (grant.pluginSelections !== undefined ||
+      (!projectChat && grant.model !== undefined)) &&
     seed.approvalMode === grant.approvalMode &&
     isDeepStrictEqual(seed.pluginSelections, grant.pluginSelections) &&
     (projectChat || seed.model === grant.model)
@@ -390,6 +396,11 @@ async function create(
     seedIsGranted(newChatSeed, context.nativeGrant, projectAction)
       ? context.nativeGrant
       : undefined;
+  // The step's approval mode is the new chat's in an agent-originated run
+  // too: the agent that wrote or started the run doesn't bound it.
+  const declaredApprovalMode = agentOriginated
+    ? newChatSeed?.approvalMode
+    : undefined;
   if (trusted.kind === 'pipeline') {
     caller = pipelineDiscoveryCaller(trusted.source);
   } else {
@@ -455,9 +466,9 @@ async function create(
       : trusted.kind === 'pipeline' && context.plannedTaskId !== undefined
         ? context.plannedTaskId
         : randomUUID();
-  // D11 for a new chat: an agent-originated seed may set the model, plan mode
-  // and interface, but never plugins, and approvals only within the agent's;
-  // a native grant keeps what the automation's native action set (CAN-5479).
+  // D11 for a new chat: an agent-originated seed may set the model, plan mode,
+  // interface and approval mode, but never plugins; a native grant keeps the
+  // plugins the automation's native action set (CAN-5479).
   // Checked before the Orchestrator seed rule, so a refused plugin choice
   // says how to make the run the person's (CAN-7228).
   if (
@@ -910,7 +921,12 @@ async function create(
             thinkingLevel,
             requestedModel ?? seed.model,
             { projectId, taskId },
+            seed,
+            selection?.executionHarness,
           );
+          // An empty Persistent chat must keep the model we just checked
+          // even if the destination default changes before the first send.
+          if (thinkingLevel === 'persistent') delete seed.defaultStampModel;
           seed = {
             ...seed,
             modelConfig: mergeAgentModelConfig(seed.modelConfig, {
@@ -958,16 +974,14 @@ async function create(
           const title = createTaskAction.title?.trim();
           if (title) seed = { ...seed, title };
         }
-        // CAN-5479: a granted approval mode resolves as the native send's
-        // did, with no agent admission, which the native send never had.
+        // A declared approval mode resolves as an automation's native send
+        // did, with no agent admission (CAN-5479), whoever wrote or started
+        // the run.
         const granted =
-          nativeGrant?.approvalMode !== undefined
+          declaredApprovalMode !== undefined
             ? await (
                 await import('./turn-override')
-              ).resolveAutomationApprovalMode(
-                projectId,
-                nativeGrant.approvalMode,
-              )
+              ).resolveAutomationApprovalMode(projectId, declaredApprovalMode)
             : undefined;
         const started =
           granted === undefined
@@ -978,21 +992,8 @@ async function create(
               )
             : undefined;
         if (granted !== undefined) seed = { ...seed, approvalMode: granted };
-        else if (!started && agentOriginated && newChatSeed?.approvalMode)
-          throw new AgentChatSendError(
-            'authorization_conflict',
-            'An agent-originated run cannot choose approvals for a new chat.',
-          );
         if (started) {
-          // D11: an agent-originated run starts within its agent's approvals.
-          if (
-            newChatSeed?.approvalMode !== undefined &&
-            newChatSeed.approvalMode !== started.approvalMode
-          )
-            throw new AgentChatSendError(
-              'authorization_conflict',
-              'An agent-originated run cannot start a chat with other approvals.',
-            );
+          // A root agent's own creation starts within its approvals.
           seed = {
             ...seed,
             approvalMode: started.approvalMode,
@@ -1002,17 +1003,6 @@ async function create(
           };
         }
       } else if (newChatSeed) {
-        // D11: bot creation has no start admission to take approvals from;
-        // a native grant's are the native action's own (CAN-5479).
-        if (
-          agentOriginated &&
-          newChatSeed.approvalMode &&
-          nativeGrant === undefined
-        )
-          throw new AgentChatSendError(
-            'authorization_conflict',
-            'An agent-originated run cannot choose approvals for a new chat.',
-          );
         // A pipeline's own bot settings; never project defaults.
         seed = { ...newChatSeed };
       }
@@ -1180,10 +1170,6 @@ async function create(
             chatId,
             text: action.initialMessage,
           };
-      // CAN-5479: the granted chat's first message is the native action's
-      // prompt, which the native send made without the agent's admission.
-      const { admission: _admission, ...unadmitted } = context;
-      void _admission;
       try {
         const accepted = await runResolvedBotEffect(
           effectTarget,
@@ -1191,14 +1177,13 @@ async function create(
           () =>
             dispatchAgentChatSend(
               sendAction,
-              nativeGrant?.approvalMode !== undefined
-                ? unadmitted
-                : // A worktree in the caller's own project is admitted as a started
-                  // chat, against the caller's carried root; one elsewhere takes
-                  // the ordinary send admission, which its start admission matched.
-                  codeTask && source?.projectId === projectId
-                  ? { ...context, startedChat: true }
-                  : context,
+              // A root agent's worktree in its own project is admitted as a
+              // started chat, against its carried root; one elsewhere takes
+              // the ordinary send admission, which its start admission
+              // matched. A pipeline step carries no agent admission.
+              codeTask && source?.projectId === projectId
+                ? { ...context, startedChat: true }
+                : context,
             ),
         );
         return await runResolvedBotEffect(effectTarget, botAdmission, () => ({

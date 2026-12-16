@@ -1,7 +1,8 @@
 /**
  * The single "can this chat be closed right now?" predicate.
  *
- * A chat stays open while its own turn is active (streaming, queued messages
+ * A Bot's Primary chat stays open even when idle. A chat also stays open
+ * while its own turn is active (streaming, queued messages
  * other than a lone hook placeholder, or a plan awaiting review), while it
  * has live managed delegates (queued, starting or running, even after the
  * parent turn ended), or while its provider runs background agents or
@@ -94,11 +95,16 @@ export function chatTabHasArchivableHistory(
 }
 
 /**
- * Why a chat cannot close: `active` for its own turn state, `delegates` when
+ * Why a chat cannot close: `primary` for a Bot's protected chat,
+ * `active` for its own turn state, `delegates` when
  * its live delegates hold it open, `background` when only its provider's
  * background agents or workflows do.
  */
-export type ChatCloseBlocker = 'active' | 'delegates' | 'background';
+export type ChatCloseBlocker =
+  | 'primary'
+  | 'active'
+  | 'delegates'
+  | 'background';
 
 /** Why a worktree, Work Entry or workspace cannot be removed right now. */
 export type RemovalBlocker = 'delegates' | 'background';
@@ -114,7 +120,7 @@ export type RemovalBlocker = 'delegates' | 'background';
  */
 export type ChatTabCloseFields = Pick<
   ChatTab,
-  'id' | 'kind' | 'status' | 'queuedMessages' | 'pendingPlanExit'
+  'id' | 'kind' | 'role' | 'status' | 'queuedMessages' | 'pendingPlanExit'
 > &
   QueuedHookPlaceholderTab;
 
@@ -151,10 +157,12 @@ export function getChatTabCloseBlocker(
   ) {
     return 'background';
   }
-  return null;
+  // A handoff can promote an idle tab while Close others is open. Check the
+  // role both when projecting the strip and before detaching its panel.
+  return tab.role === 'primary' ? 'primary' : null;
 }
 
-/** Whether the chat is busy and must stay open. */
+/** Whether the chat must stay open, including an idle Primary. */
 export function isChatTabBusy(
   tab: ChatTabCloseFields,
   projectId: string,

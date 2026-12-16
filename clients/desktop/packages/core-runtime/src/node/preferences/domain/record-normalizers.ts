@@ -8,8 +8,7 @@ import {
 } from '@canopy/protocol/installed-items';
 import { z } from 'zod';
 import {
-  DEFAULT_CHAT_DETAIL,
-  isChatDetail,
+  normalizeChatDetail,
   type ChatDetail,
 } from '@canopy/protocol/chat-detail';
 import {
@@ -745,27 +744,8 @@ export function normalizeParkedCodexPlugins(
   return records;
 }
 
-/**
- * The saved chat detail level. Preferences from before the setting existed
- * move over once from the two switches it replaced: "Show only recent steps"
- * on reads as `recent` (it already folded every run), else "Group tool calls"
- * on as `compact`, else the default. The next save writes `chatDetail` and
- * drops the old keys.
- */
 export function normalizeChatDetailPreference(
   data: Partial<PreferencesData> | Record<string, unknown> | undefined,
 ): ChatDetail {
-  if (data === undefined) return DEFAULT_CHAT_DETAIL;
-  if (isChatDetail(data.chatDetail)) return data.chatDetail;
-  if (
-    'chatLiveStepWindowEnabled' in data &&
-    data.chatLiveStepWindowEnabled === true
-  )
-    return 'recent';
-  if (
-    'chatGroupToolCallsEnabled' in data &&
-    data.chatGroupToolCallsEnabled === true
-  )
-    return 'compact';
-  return DEFAULT_CHAT_DETAIL;
+  return normalizeChatDetail(data?.chatDetail);
 }

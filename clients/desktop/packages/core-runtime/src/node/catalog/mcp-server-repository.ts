@@ -1,10 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import type {
-  InspectMcpRemovalResult,
-  McpRemovalSourceIdentity,
-} from '@canopy/protocol/mcp-removal';
+import type { InspectMcpRemovalResult } from '@canopy/protocol/mcp-removal';
 import { mcpRemovalStatePin } from './mcp-removal-handlers';
+import {
+  McpConfigRemovalEvidence,
+  McpRemovalEvidenceError,
+  mcpRemovalLeafIdentity,
+  type McpRemovalEvidenceHost,
+  type McpRemovalReceipt,
+} from './mcp-removal-evidence';
 import * as fs from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { normalizeInstalledAt } from '@canopy/protocol/installed-items';
@@ -104,7 +108,8 @@ export type McpRemovalRefusalCode =
   | 'index_unreadable'
   | 'index_missing'
   | 'identity_mismatch'
-  | 'state_changed';
+  | 'state_changed'
+  | 'previous_removal_pending';
 
 export class McpRemovalRefusedError extends Error {
   constructor(readonly code: McpRemovalRefusalCode) {
@@ -822,9 +827,13 @@ const RENAME_RETRY_DELAYS_MS = [50, 100, 150, 200, 250] as const;
 const RETRIED_RENAME_CODES: readonly string[] = ['EPERM', 'EACCES', 'EBUSY'];
 
 async function renameWithRetry(source: string, target: string): Promise<void> {
+  await retryTransientFs(() => fs.rename(source, target));
+}
+
+async function retryTransientFs(work: () => Promise<void>): Promise<void> {
   for (let attempt = 0; ; attempt += 1) {
     try {
-      await fs.rename(source, target);
+      await work();
       return;
     } catch (error) {
       // Not instanceof Error: fs errors come from another realm under Jest.
@@ -841,10 +850,74 @@ async function renameWithRetry(source: string, target: string): Promise<void> {
   }
 }
 
+// Outside the `.index.json.` temporary-file prefix and the server-file pattern.
+const PUBLICATION_JOURNAL_FILE = '.index-publication.json';
+
+/** The intent of a definition-and-index publication; holds no secrets. */
+type PublicationJournal = {
+  version: 1;
+  op: 'save';
+  serverId: string;
+  definitionSha256: string;
+  indexEntry: McpServerIndexEntry;
+};
+
+function sha256(text: string): string {
+  return createHash('sha256').update(text).digest('hex');
+}
+
+function parsePublicationJournal(text: string): PublicationJournal | undefined {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  if (!isJsonObject(value) || value.version !== 1) return undefined;
+  const { serverId, definitionSha256, indexEntry } = value;
+  if (
+    typeof serverId !== 'string' ||
+    serverId.length > 256 ||
+    !SAFE_MCP_SERVER_ID_RE.test(serverId)
+  ) {
+    return undefined;
+  }
+  if (
+    value.op !== 'save' ||
+    typeof definitionSha256 !== 'string' ||
+    !/^[a-f0-9]{64}$/.test(definitionSha256) ||
+    !isMcpServerIndexEntry(indexEntry) ||
+    indexEntry.id !== serverId ||
+    indexEntryProblem(indexEntry) !== undefined
+  ) {
+    return undefined;
+  }
+  return { version: 1, op: 'save', serverId, definitionSha256, indexEntry };
+}
+
+function asRemovalRefusal(error: unknown): unknown {
+  if (!(error instanceof McpConfigStateError)) return error;
+  return error.state === 'orphaned'
+    ? new McpRemovalRefusedError('index_missing')
+    : new McpRemovalRefusedError(`${error.document}_${error.state}`);
+}
+
 export interface McpServerDiskRepositoryOptions {
   readonly withProcessFileLock?: McpProcessFileLock;
   readonly rename?: (source: string, target: string) => Promise<void>;
+  /**
+   * The removal evidence store (CAN-10223). Without it, inspection and
+   * forced removal refuse; the other operations are unaffected.
+   */
+  readonly removalEvidence?: McpRemovalEvidenceHost;
+  /**
+   * Failures that never fail the caller: journal writes and removal, and
+   * recovery during `index.list` or before a removal turn.
+   */
+  readonly warn?: (message: string, error: unknown) => void;
 }
+
+const VALID_REMOVAL_CONFIG_ID = /^[a-f0-9-]{1,256}$/;
 
 export class McpServerDiskRepository {
   private readonly serverMutations = new Map<string, Promise<unknown>>();
@@ -854,6 +927,9 @@ export class McpServerDiskRepository {
   private readonly curatedCatalogPath: string;
   private readonly withProcessFileLock: McpProcessFileLock | undefined;
   private readonly rename: (source: string, target: string) => Promise<void>;
+  private readonly removalEvidence: McpRemovalEvidenceHost | undefined;
+  private readonly journalPath: string;
+  private readonly warn: (message: string, error: unknown) => void;
 
   constructor(
     readonly dataRoot: string,
@@ -864,6 +940,9 @@ export class McpServerDiskRepository {
     this.curatedCatalogPath = join(this.dir, 'curated-catalog.json');
     this.withProcessFileLock = options?.withProcessFileLock;
     this.rename = options?.rename ?? renameWithRetry;
+    this.removalEvidence = options?.removalEvidence;
+    this.journalPath = join(this.dir, PUBLICATION_JOURNAL_FILE);
+    this.warn = options?.warn ?? ((): void => undefined);
   }
 
   serverPath(id: string): string {
@@ -942,35 +1021,234 @@ export class McpServerDiskRepository {
     }
   }
 
-  async inspectRemovalDocuments(
+  /*
+   * Forced removal (CAN-10223). Every step below is one locked disk turn of
+   * this instance (the W5 lock on index.json), the same lock save and delete
+   * take, so a forced removal never interleaves with another writer of these
+   * files. The caller holds `withServerMutation(id)` across the steps; none
+   * of them takes it again (it is not reentrant). Each turn first runs the
+   * publication recovery, so a roll-forward after the inspection is seen by
+   * the pin check (state_changed), never slipped in after it.
+   */
+
+  // Caught, not thrown: a failed recovery leaves both files and the journal
+  // as they were, so the pins stay stable and a damaged index still
+  // quarantines (q-11).
+  private async recoverBeforeRemoval(): Promise<void> {
+    try {
+      await this.recoverPublication();
+    } catch (error) {
+      this.warn('MCP publication recovery failed before a removal turn', error);
+    }
+  }
+
+  private withRemovalTurn<T>(
+    work: (
+      evidence: McpConfigRemovalEvidence,
+      host: McpRemovalEvidenceHost,
+    ) => Promise<T>,
+  ): Promise<T> {
+    const host = this.removalEvidence;
+    if (!host)
+      return Promise.reject(
+        new Error('Device MCP removal repair is unavailable.'),
+      );
+    return this.withDiskMutation(async () => {
+      await this.recoverBeforeRemoval();
+      return work(new McpConfigRemovalEvidence(host), host);
+    });
+  }
+
+  /** Read-only receipt hints for candidates; lockless, never authority. */
+  listRemovalReceipts(): Promise<McpRemovalReceipt[]> {
+    const host = this.removalEvidence;
+    if (!host)
+      return Promise.reject(
+        new Error('Device MCP removal repair is unavailable.'),
+      );
+    return new McpConfigRemovalEvidence(host).listReceipts();
+  }
+
+  /**
+   * Exact documents, the server's durable recoveries and a pin over both
+   * documents and the leaf identity, all read in one locked turn after the
+   * publication recovery. It never repairs a receipt or infers custody.
+   */
+  inspectRemoval(
     id: string,
-    source: McpRemovalSourceIdentity | null | 'unexpected',
-  ): Promise<
-    Omit<InspectMcpRemovalResult, 'recoveries'> & { statePin?: string }
-  > {
-    const inspectedState = randomUUID();
-    const indexDoc = await this.readInspectionDocument(this.indexPath);
-    const index = classifyIndexDocument(indexDoc).kind;
-    const common = { serverId: id, index, inspectedState };
-    if (source === 'unexpected')
-      return { ...common, target: 'unexpected', scope: 'unavailable' };
-    const serverDoc = await this.readInspectionDocument(this.serverPath(id));
-    const target = classifyServerDocument(serverDoc, id).kind;
-    if ((target === 'absent') !== (source === null))
-      throw new McpRemovalRefusedError('state_changed');
-    return {
-      ...common,
-      target,
-      scope: 'preserve-evidence',
-      statePin: mcpRemovalStatePin(
-        inspectedState,
-        id,
+  ): Promise<InspectMcpRemovalResult & { statePin?: string }> {
+    return this.withServerMutation(id, () =>
+      this.withRemovalTurn(async (evidence, host) => {
+        try {
+          if (!(await fs.lstat(this.dir)).isDirectory())
+            throw new McpRemovalEvidenceError('unexpected_leaf');
+        } catch (error) {
+          if (!isAbsentError(error)) throw error;
+        }
+        const leaf = await host.source(id);
+        const inspectedState = randomUUID();
+        const indexDoc = await this.readInspectionDocument(this.indexPath);
+        const index = classifyIndexDocument(indexDoc).kind;
+        const common = { serverId: id, index, inspectedState };
+        let documents: Omit<InspectMcpRemovalResult, 'recoveries'> & {
+          statePin?: string;
+        };
+        if (leaf.kind === 'unexpected') {
+          documents = { ...common, target: 'unexpected', scope: 'unavailable' };
+        } else {
+          const source = leaf.kind === 'file' ? leaf.identity : null;
+          const serverDoc = await this.readInspectionDocument(
+            this.serverPath(id),
+          );
+          const target = classifyServerDocument(serverDoc, id).kind;
+          if ((target === 'absent') !== (source === null))
+            throw new McpRemovalRefusedError('state_changed');
+          documents = {
+            ...common,
+            target,
+            scope: 'preserve-evidence',
+            statePin: mcpRemovalStatePin(
+              inspectedState,
+              id,
+              source,
+              'text' in serverDoc ? serverDoc.text : null,
+              'text' in indexDoc ? indexDoc.text : null,
+              index,
+            ),
+          };
+        }
+        const recoveries = (await evidence.find(id)).map(
+          ({ recoveryId, custody, credentials, index: stage }) => ({
+            recoveryId,
+            custody,
+            credentials,
+            index: stage,
+          }),
+        );
+        // A concurrent rename must not look like a confirmed custody stage.
+        // Only durable receipt fields attest to progress, never file presence.
+        if (JSON.stringify(leaf) !== JSON.stringify(await host.source(id)))
+          throw new McpRemovalEvidenceError('source_changed');
+        return { ...documents, recoveries };
+      }),
+    );
+  }
+
+  /**
+   * Recomputes the inspection pin from the current bytes under the lock and
+   * creates the private receipt. Refuses a changed state and a server whose
+   * earlier removal has not completed.
+   */
+  prepareForcedRemoval(
+    id: string,
+    inspectedState: string,
+    statePin: string,
+  ): Promise<McpRemovalReceipt> {
+    return this.withRemovalTurn(async (evidence, host) => {
+      const source = mcpRemovalLeafIdentity(await host.source(id));
+      const indexDoc = await this.readInspectionDocument(this.indexPath);
+      const serverDoc = await this.readInspectionDocument(this.serverPath(id));
+      if (
+        statePin !==
+        mcpRemovalStatePin(
+          inspectedState,
+          id,
+          source,
+          'text' in serverDoc ? serverDoc.text : null,
+          'text' in indexDoc ? indexDoc.text : null,
+          classifyIndexDocument(indexDoc).kind,
+        )
+      )
+        throw new McpRemovalRefusedError('state_changed');
+      if (
+        (await evidence.find(id)).some(
+          (receipt) => receipt.index !== 'complete',
+        )
+      )
+        throw new McpRemovalRefusedError('previous_removal_pending');
+      const server = classifyServerDocument(serverDoc, id);
+      const configIds =
+        server.kind === 'valid'
+          ? server.value.file.server.configs.map((config) => config.id)
+          : null;
+      return evidence.prepare({
+        serverId: id,
         source,
-        'text' in serverDoc ? serverDoc.text : null,
-        'text' in indexDoc ? indexDoc.text : null,
-        index,
-      ),
-    };
+        configIds:
+          configIds &&
+          configIds.length <= 1024 &&
+          configIds.every((configId) => VALID_REMOVAL_CONFIG_ID.test(configId))
+            ? configIds
+            : null,
+      });
+    });
+  }
+
+  /** Read-only incarnation fence before a pending uninstall pointer is bound. */
+  validateRemovalCustody(
+    id: string,
+    recoveryId: string,
+  ): Promise<McpRemovalReceipt> {
+    return this.withRemovalTurn((evidence) =>
+      evidence.validateCustody(id, recoveryId),
+    );
+  }
+
+  /** The commit: the definition leaves its live path for the private slot. */
+  takeRemovalCustody(
+    id: string,
+    recoveryId: string,
+  ): Promise<McpRemovalReceipt> {
+    return this.withRemovalTurn((evidence) =>
+      evidence.takeCustody(id, recoveryId),
+    );
+  }
+
+  /** Records that the credential owner cleared the server's sign-ins. */
+  confirmRemovalCredentials(
+    id: string,
+    recoveryId: string,
+  ): Promise<McpRemovalReceipt> {
+    return this.withRemovalTurn((evidence) =>
+      evidence.confirmCredentials(id, recoveryId),
+    );
+  }
+
+  /**
+   * Removes only the target's row from a valid index, keeping every other
+   * row and its unknown fields. A damaged, unsupported or unreadable index
+   * is never rebuilt or reset: the receipt records `unresolved` and the
+   * index bytes stay as they were (Mike q-11(a)).
+   */
+  reconcileRemovalIndex(
+    id: string,
+    recoveryId: string,
+  ): Promise<McpRemovalReceipt> {
+    return this.withRemovalTurn(async (evidence) => {
+      const receipt = await evidence.assertRemoved(id, recoveryId);
+      if (!receipt.credentials)
+        throw new McpRemovalEvidenceError('stage_order');
+      const index = classifyIndexDocument(await this.readDoc(this.indexPath));
+      if (index.kind === 'valid') {
+        if (index.value.index.servers.some((row) => row.id === id)) {
+          const text = serializeIndexOutput({
+            ...index.value.raw,
+            servers: index.value.index.servers.filter((row) => row.id !== id),
+          });
+          await evidence.assertRemoved(id, recoveryId);
+          await this.writeTextAtomic(this.indexPath, text);
+        }
+        return evidence.confirmIndex(id, recoveryId, 'complete');
+      }
+      const complete =
+        index.kind === 'absent' &&
+        !(await this.definitionNames()).some(isServerFileName);
+      return evidence.confirmIndex(
+        id,
+        recoveryId,
+        complete ? 'complete' : 'unresolved',
+      );
+    });
   }
 
   private async writeTextAtomic(path: string, text: string): Promise<void> {
@@ -986,6 +1264,186 @@ export class McpServerDiskRepository {
       await fs.unlink(temporary).catch((): void => undefined);
       throw error;
     }
+  }
+
+  /**
+   * Publishes a definition change and its index row together. Committing the
+   * definition is the commit point; if the index write never lands, the next
+   * disk turn rolls it forward from the journal. Callers hold the disk turn
+   * and run `recoverPublication` before reading the state they publish from.
+   */
+  private async publishWithIndex(
+    journal: PublicationJournal,
+    commitDefinition: () => Promise<void>,
+    indexText: string,
+  ): Promise<void> {
+    await this.writeJournal(journal);
+    // A failure here keeps the journal: a rename can report failure after it
+    // took effect, so recovery's digest check decides.
+    await commitDefinition();
+    await this.writeTextAtomic(this.indexPath, indexText);
+    await this.removeJournal();
+  }
+
+  private async writeJournal(journal: PublicationJournal): Promise<void> {
+    try {
+      await fs.mkdir(this.dir, { recursive: true, mode: 0o700 });
+      // In place, not renamed: a torn journal predates every target rename.
+      // Exclusive create never opens what recovery couldn't remove (a link,
+      // FIFO or stale journal); O_NOFOLLOW is a no-op on Windows.
+      await retryTransientFs(() =>
+        fs.writeFile(this.journalPath, JSON.stringify(journal), {
+          encoding: 'utf8',
+          mode: 0o600,
+          flag: 'wx',
+        }),
+      );
+    } catch (error) {
+      // Publishing without restart recovery is the previous behaviour;
+      // refusing the save would not be.
+      this.warn('MCP publication journal could not be written', error);
+    }
+  }
+
+  private async removeJournal(): Promise<void> {
+    try {
+      await retryTransientFs(() => fs.unlink(this.journalPath));
+    } catch (error) {
+      if (!isAbsentError(error)) {
+        this.warn('MCP publication journal could not be removed', error);
+      }
+    }
+  }
+
+  /**
+   * Rolls an interrupted publication forward, never back. Throws, keeping the
+   * journal, when the state needed to decide can't be read or written.
+   */
+  private async recoverPublication(): Promise<void> {
+    const read = await this.readJournal();
+    if (read === 'irregular') {
+      await this.discardIrregularJournal();
+      return;
+    }
+    if ('error' in read) {
+      if (isAbsentError(read.error)) return;
+      throw new McpConfigStateError(
+        'index',
+        'unreadable',
+        'publication journal could not be read',
+      );
+    }
+    const journal = parsePublicationJournal(read.text);
+    if (journal) {
+      const definition = await this.readRecoveryTarget(
+        'server',
+        this.serverPath(journal.serverId),
+      );
+      if ('error' in definition && !isAbsentError(definition.error)) {
+        throw new McpConfigStateError(
+          'server',
+          'unreadable',
+          'journaled definition could not be read',
+        );
+      }
+      if (
+        'text' in definition &&
+        sha256(definition.text) === journal.definitionSha256
+      ) {
+        await this.rollSaveForward(journal.indexEntry);
+      }
+      // Otherwise it failed before the commit point or another writer has
+      // replaced the definition since; either way the index already agrees.
+    }
+    await this.removeJournal();
+  }
+
+  // A link to the journal isn't ours: it is written by exclusive create.
+  private readJournal(): Promise<DocumentRead | 'irregular'> {
+    return this.readRegularFile(this.journalPath, false);
+  }
+
+  // Anything but a regular file is unreadable and keeps the journal. Links
+  // are followed, as every other read of these files does; the rename that
+  // publishes them replaces the link.
+  private async readRecoveryTarget(
+    document: McpConfigDocumentKind,
+    path: string,
+  ): Promise<DocumentRead> {
+    const read = await this.readRegularFile(path, true);
+    if (read === 'irregular') {
+      throw new McpConfigStateError(document, 'unreadable', 'not a file');
+    }
+    return read;
+  }
+
+  // Never refuses: a leftover that can't be removed only costs recovery.
+  private async discardIrregularJournal(): Promise<void> {
+    this.warn('MCP publication journal is not a regular file', undefined);
+    try {
+      const stats = await fs.lstat(this.journalPath);
+      await (stats.isDirectory()
+        ? fs.rmdir(this.journalPath)
+        : fs.unlink(this.journalPath));
+    } catch (error) {
+      if (!isAbsentError(error)) {
+        this.warn('MCP publication journal could not be removed', error);
+      }
+    }
+  }
+
+  // A FIFO would block the read, and with it daemon startup. A swap after the
+  // stat is not guarded: these files share index.json's trust boundary, which
+  // is read the same way. A recovery that can't read refuses every mutation,
+  // so ride out the sharing violations Windows scanners cause.
+  private async readRegularFile(
+    path: string,
+    followLinks: boolean,
+  ): Promise<DocumentRead | 'irregular'> {
+    let read: DocumentRead | 'irregular' = 'irregular';
+    try {
+      await retryTransientFs(async () => {
+        const stats = followLinks ? await fs.stat(path) : await fs.lstat(path);
+        read = stats.isFile()
+          ? { text: await fs.readFile(path, 'utf8') }
+          : 'irregular';
+      });
+    } catch (error) {
+      return { error };
+    }
+    return read;
+  }
+
+  private async rollSaveForward(entry: McpServerIndexEntry): Promise<void> {
+    const indexDoc = await this.mutableIndexFrom(
+      await this.readRecoveryTarget('index', this.indexPath),
+      entry.id,
+    );
+    // No "already published" shortcut: an index-only writer can copy the
+    // definition's updatedAt onto a row that still has old routing fields.
+    // The overlay is idempotent, so a fully published row writes nothing.
+    const text = serializeIndexOutput(overlayIndexEntry(indexDoc, entry));
+    if (indexDoc && text === JSON.stringify(indexDoc.raw, null, 2)) return;
+    await this.writeTextAtomic(this.indexPath, text);
+  }
+
+  /**
+   * Startup reconciliation. Costs one `lstat` and creates nothing when no
+   * publication is pending. Once aborted it leaves the disk untouched; a
+   * recovery already past the abort check finishes inside its disk turn.
+   */
+  async recoverPendingPublication(signal?: AbortSignal): Promise<void> {
+    try {
+      await fs.lstat(this.journalPath);
+    } catch (error) {
+      if (isAbsentError(error)) return;
+    }
+    if (signal?.aborted) return;
+    await this.withDiskMutation(async () => {
+      // The wait for the lock can outlast a cancelled startup.
+      if (signal?.aborted) return;
+      await this.recoverPublication();
+    });
   }
 
   private async definitionNames(): Promise<string[]> {
@@ -1133,6 +1591,10 @@ export class McpServerDiskRepository {
     let changed = false;
     try {
       const result = await this.withDiskMutation(async () => {
+        // The list must keep working; a failed recovery keeps its journal.
+        await this.recoverPublication().catch((error: unknown): void => {
+          this.warn('MCP publication recovery failed', error);
+        });
         const current = requireMutableState(
           'index',
           classifyIndexDocument(await this.readDoc(this.indexPath)),
@@ -1195,10 +1657,14 @@ export class McpServerDiskRepository {
   }
 
   private async readMutableIndex(id: string): Promise<IndexDoc | undefined> {
-    const current = requireMutableState(
-      'index',
-      classifyIndexDocument(await this.readDoc(this.indexPath)),
-    );
+    return this.mutableIndexFrom(await this.readDoc(this.indexPath), id);
+  }
+
+  private async mutableIndexFrom(
+    read: DocumentRead,
+    id: string,
+  ): Promise<IndexDoc | undefined> {
+    const current = requireMutableState('index', classifyIndexDocument(read));
     if (current) return current;
     let names: string[];
     try {
@@ -1298,6 +1764,9 @@ export class McpServerDiskRepository {
       if (signal?.aborted) throw new Error('Operation cancelled');
       return this.withDiskMutation(async () => {
         if (signal?.aborted) throw new Error('Operation cancelled');
+        await this.recoverPublication();
+        // Losing the lease during recovery aborts; it must not publish.
+        if (signal?.aborted) throw new Error('Operation cancelled');
         const indexDoc = await this.readMutableIndex(id);
         const current = requireMutableState(
           'server',
@@ -1380,8 +1849,17 @@ export class McpServerDiskRepository {
         const indexText = serializeIndexOutput(
           overlayIndexEntry(indexDoc, entry),
         );
-        await this.writeTextAtomic(this.serverPath(id), output.text);
-        await this.writeTextAtomic(this.indexPath, indexText);
+        await this.publishWithIndex(
+          {
+            version: 1,
+            op: 'save',
+            serverId: id,
+            definitionSha256: sha256(output.text),
+            indexEntry: entry,
+          },
+          () => this.writeTextAtomic(this.serverPath(id), output.text),
+          indexText,
+        );
         return output.file;
       });
     });
@@ -1398,6 +1876,10 @@ export class McpServerDiskRepository {
     await this.withServerMutation(id, async () => {
       if (signal?.aborted) throw new Error('Operation cancelled');
       await this.withDiskMutation(async () => {
+        if (signal?.aborted) throw new Error('Operation cancelled');
+        await this.recoverPublication().catch((error: unknown): never => {
+          throw asRemovalRefusal(error);
+        });
         if (signal?.aborted) throw new Error('Operation cancelled');
         const serverDoc = await this.readDoc(targetPath);
         const indexDoc = await this.readDoc(this.indexPath);
@@ -1445,6 +1927,8 @@ export class McpServerDiskRepository {
         if (beforeDigest !== afterDigest) {
           throw new McpRemovalRefusedError('state_changed');
         }
+        // Not journaled: rolling a delete forward would drop the index row
+        // main reads the OAuth config IDs from when a failed delete is retried.
         try {
           await fs.unlink(targetPath);
         } catch (error) {

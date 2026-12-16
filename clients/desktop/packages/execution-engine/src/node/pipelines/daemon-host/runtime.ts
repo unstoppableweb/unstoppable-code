@@ -37,6 +37,7 @@ export interface DaemonPipelineRuntimeOptions {
   readonly executionsDir: string;
   readonly bundledActionsDir: string;
   readonly processEnvironment: Readonly<Record<string, string>>;
+  readonly admitLocalSandboxWrite?: ExecutionRuntime['admitLocalSandboxWrite'];
   readonly nodeProcess?: ExecutionRuntime['nodeProcess'];
   /** The launch's staged tsx CLI (CAN-6316 G1). */
   readonly tsxCli?: string;
@@ -145,6 +146,9 @@ export function createDaemonPipelineRuntime(
     getProjectPipelinesDir,
     getProjectPipelinesDirCandidates,
     processEnvironment: options.processEnvironment,
+    ...(options.admitLocalSandboxWrite && {
+      admitLocalSandboxWrite: options.admitLocalSandboxWrite,
+    }),
     ...(options.nodeProcess && { nodeProcess: options.nodeProcess }),
     ...(options.tsxCli && { tsxCli: options.tsxCli }),
     ...(options.resourceMonitor && {

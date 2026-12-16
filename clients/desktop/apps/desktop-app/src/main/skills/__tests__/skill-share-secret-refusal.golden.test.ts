@@ -29,7 +29,7 @@ import realFs, {
 } from 'node:fs';
 import realFsp from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { CatalogHostRefusedError } from '@canopy/core-runtime/node/catalog';
 import { COLLECTIONS_CHANNELS } from '@canopy/desktop-shared/constants/collection-channels';
 import { SKILLS_CHANNELS } from '@canopy/desktop-shared/constants/skill-channels';
@@ -68,6 +68,43 @@ import {
 // File-wide: the recovery rows start the skill service several times each,
 // which a loaded CI shard can take past the 5 s default.
 jest.setTimeout(20_000);
+
+// Each recovery row starts the skill service fresh, up to three times, and
+// @canopy/protocol is about 600 of the 1,300 modules a start loads and nearly
+// 90% of its time: schemas, with no state a start resets. Loading it again
+// for every start left gigabytes of garbage that pushed a row on a loaded CI
+// shard past its budget, so every start shares one copy of each protocol
+// file. Inside `jest.isolateModules` a module's factory runs again; this one
+// hands back the copy it loaded first.
+//
+// The mocks cover the whole file. The copy kept is whichever loads first:
+// the one this file's imports loaded, or one a start loaded inside its
+// isolated registry. Nothing here compares protocol identities, so either
+// holds. Module state added to protocol later would now outlive a start, so
+// a row that needs it reset must load that module fresh itself.
+const mockProtocolCopies = new Map<string, object>();
+// Where the module mapper sends @canopy/protocol, so the mocks follow it.
+const protocolRoot = dirname(require.resolve('@canopy/protocol'));
+let protocolFiles = 0;
+for (const entry of readdirSync(protocolRoot, { recursive: true })) {
+  const name = String(entry);
+  if (
+    !/\.tsx?$/.test(name) ||
+    /\.d\.ts$|\.test\.tsx?$|(^|[/\\])__(tests|fixtures)__([/\\]|$)/.test(name)
+  )
+    continue;
+  const file = join(protocolRoot, name);
+  protocolFiles += 1;
+  jest.doMock(file, () => {
+    if (!mockProtocolCopies.has(file))
+      mockProtocolCopies.set(file, jest.requireActual<object>(file));
+    return mockProtocolCopies.get(file);
+  });
+}
+// No files means the copies stopped being shared: fail here, not as a slow
+// row timing out on CI.
+if (protocolFiles === 0)
+  throw new Error(`No @canopy/protocol sources under ${protocolRoot}`);
 
 const mockOtherRequests: string[] = [];
 jest.mock('../../canopy-cloud/client', () => {

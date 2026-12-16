@@ -2269,6 +2269,8 @@ describe('local Collection store access checks (CAN-9911 T02)', () => {
         mismatchedBundle,
       );
       await writeFile(join(bundlesDir, `bundle-${ID_A}.json`), validBundle);
+      // An orphan whose Collection file name would be too long (ENAMETOOLONG).
+      await writeFile(join(bundlesDir, `bundle-${'f'.repeat(240)}.json`), '{}');
 
       const listed = await dispatcher.query(
         'core.catalog.collection.index.get',
@@ -2291,6 +2293,47 @@ describe('local Collection store access checks (CAN-9911 T02)', () => {
       expect(
         await readFile(join(bundlesDir, `bundle-${ID_B}.json`), 'utf8'),
       ).toBe(mismatchedBundle);
+    } finally {
+      await dispatcher.shutdown();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('converts a legacy bundle file its valid legacy index does not list', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'core-collection-store-'));
+    const { dispatcher } = makeStoreHarness(root);
+    try {
+      const bundlesDir = join(root, 'bundles');
+      await mkdir(bundlesDir, { recursive: true });
+      // The legacy writer saved a bundle before listing it in the index.
+      await writeFile(
+        join(bundlesDir, 'index.json'),
+        JSON.stringify({ version: 1, bundles: [] }),
+      );
+      await writeFile(
+        join(bundlesDir, `bundle-${ID_A}.json`),
+        JSON.stringify({
+          version: 1,
+          bundle: {
+            id: ID_A,
+            name: 'Unlisted bundle',
+            skills: [],
+            plugins: [],
+            updatedAt: '2026-01-02T00:00:00.000Z',
+          },
+        }),
+      );
+      for (const attempt of ['first read', 'retry']) {
+        const read = await dispatcher.query(
+          'core.catalog.collection.get',
+          { id: ID_A, read: 'config' },
+          { caller: storeCaller },
+        );
+        expect({ attempt, read }).toMatchObject({
+          attempt,
+          read: { status: 'found', collection: { name: 'Unlisted bundle' } },
+        });
+      }
     } finally {
       await dispatcher.shutdown();
       await rm(root, { recursive: true, force: true });

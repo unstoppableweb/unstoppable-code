@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type {
   AgentSessionEventHub,
   SessionEventTurn,
@@ -13,6 +14,8 @@ import {
 } from './agent-claude-turn-admission';
 import {
   canopyCapabilityUnavailableError,
+  canopyInvalidArgumentError,
+  canopyUnavailableError,
   CanopyOperationError,
   type PlatformOperatingSystem,
   type RuntimeHealthCheck,
@@ -49,7 +52,10 @@ import {
   NO_TURN_LAUNCH_REFERENCES,
   resolveSubagentLaunchReferences,
   resolveTurnLaunchReferences,
+  steeringUnavailableError,
+  turnRunNotFoundError,
   type SubagentExecutionWorker,
+  type TurnControlWorker,
   type TurnEventSink,
   type TurnExecutionWorker,
   type TurnLaunchReferencePort,
@@ -65,6 +71,8 @@ import {
   WORKER_AGENT_TURN_FAILED_CODE,
   type WorkerAgentSubagentRunParams,
   type WorkerAgentSubagentRunResult,
+  type WorkerAgentTurnControlParams,
+  type WorkerAgentTurnControlResult,
   type WorkerAgentTurnEvent,
   type WorkerAgentTurnLaunch,
   WorkerAgentTurnRunParamsSchema,
@@ -117,6 +125,18 @@ export const DAEMON_AGENT_HOST_IDLE_TIMEOUT_MS = 60_000;
  * run, its route lease and the host itself alive.
  */
 export const DAEMON_AGENT_HOST_HELPER_CANCEL_GRACE_MS = 5_000;
+
+/** How long a turn control may wait for the host's answer (CAN-9909 S2). */
+export const DAEMON_AGENT_HOST_CONTROL_TIMEOUT_MS = 10_000;
+
+/** The answers do not name exactly the open questions in the answer shape. */
+export const DAEMON_AGENT_QUESTION_ANSWERS_MESSAGE =
+  'Send an answer for each open question, keyed by its ID or index, or a dismiss.';
+
+/** The host never answered a control: it may still have been applied. */
+const CONTROL_UNANSWERED =
+  'The agent host did not answer; the control may have been applied.';
+const KEYED = { kind: 'same_idempotency_key' } as const;
 
 /** A running turn's result when its serving host ends first. */
 export const DAEMON_AGENT_HOST_LOST_MESSAGE =
@@ -214,6 +234,7 @@ export interface DaemonAgentWorkerOptions {
   readonly bindTimeoutMs?: number;
   readonly idleTimeoutMs?: number;
   readonly helperCancelGraceMs?: number;
+  readonly controlTimeoutMs?: number;
   /**
    * The owner channel the host's owner requests will travel on. This slice
    * holds it closed: a host post that answers no turn is refused typed and
@@ -265,7 +286,8 @@ export interface DaemonAgentOwnerPort {
  * agent host it launches on the first turn and stops once idle.
  */
 export interface DaemonAgentWorker extends RuntimeService {
-  readonly turns: TurnExecutionWorker;
+  /** Turn runs, and the controls of the running ones (CAN-9909 S2). */
+  readonly turns: TurnExecutionWorker & TurnControlWorker;
   /**
    * A turn run bound to a launch attempt (AQ-5b1): resolves once the host
    * prepared it, and rejects typed when it refused or never got ready.
@@ -439,6 +461,12 @@ interface RunningTurn {
   delivered: Promise<void>;
 }
 
+/** A host's answer to one turn control. */
+type ControlReply = Extract<
+  NonNullable<ReturnType<typeof parseDaemonAgentHostServingReply>>,
+  { kind: 'turn.control.result' }
+>;
+
 function lostResult(
   turn: RunningTurn,
   turnRunId: string,
@@ -502,6 +530,15 @@ class ServingAgentHost {
     {
       readonly host: ExecutionHostProcess;
       readonly settle: (result: DaemonAgentHelperResult) => void;
+    }
+  >();
+  /** Turn controls waiting for the host's answer, by request id. */
+  private readonly controls = new Map<
+    string,
+    {
+      readonly host: ExecutionHostProcess;
+      readonly turnRunId: string;
+      readonly settle: (reply: ControlReply | null) => void;
     }
   >();
   private idle: ReturnType<typeof setTimeout> | null = null;
@@ -603,6 +640,67 @@ class ServingAgentHost {
     if (!read || !launch || isOtherAgentTurn(params.providerId, launch))
       return undefined;
     return read(params, launch).catch(() => undefined);
+  }
+
+  /**
+   * One control for a running turn (CAN-9909 S2): only `answerWait` is
+   * served; it reaches the host the turn runs on and answers with the
+   * host's result. A run this worker does not hold running, or whose host
+   * ends first, answers `runNotFound`; a silent host times out unavailable.
+   */
+  control(
+    params: WorkerAgentTurnControlParams,
+  ): Promise<WorkerAgentTurnControlResult> {
+    const { turnRunId, control } = params;
+    const turn = this.running.get(turnRunId);
+    if (!turn || turn.terminal || turn.phase !== 'consumed')
+      return Promise.reject(turnRunNotFoundError());
+    if (control.kind !== 'answerWait')
+      return Promise.reject(steeringUnavailableError());
+    const requestId = randomUUID();
+    return new Promise((resolve, reject) => {
+      const entry = {
+        host: turn.host,
+        turnRunId,
+        settle: (reply: ControlReply | null): void => {
+          if (reply && 'result' in reply && reply.result.kind !== control.kind)
+            return;
+          if (!this.controls.delete(requestId)) return;
+          clearTimeout(timer);
+          if (!reply) reject(canopyUnavailableError(CONTROL_UNANSWERED, KEYED));
+          else if ('result' in reply) resolve(reply.result);
+          else if (reply.error === 'invalid_answers')
+            reject(
+              canopyInvalidArgumentError(DAEMON_AGENT_QUESTION_ANSWERS_MESSAGE),
+            );
+          else if (reply.error === 'unavailable')
+            reject(steeringUnavailableError());
+          else reject(turnRunNotFoundError());
+        },
+      };
+      this.controls.set(requestId, entry);
+      // Settling clears it; nothing settles before it is set.
+      const timer = setTimeout(
+        () => entry.settle(null),
+        this.options.controlTimeoutMs ?? DAEMON_AGENT_HOST_CONTROL_TIMEOUT_MS,
+      );
+      timer.unref?.();
+      if (
+        !this.post(turn.host, {
+          protocol: DAEMON_AGENT_HOST_PROTOCOL,
+          kind: 'turn.control',
+          turnRunId,
+          requestId,
+          control,
+        })
+      )
+        entry.settle({
+          kind: 'turn.control.result',
+          turnRunId,
+          requestId,
+          error: 'run_not_found',
+        });
+    });
   }
 
   /** An unbound run spends its permission as soon as the host is ready. */
@@ -1158,6 +1256,8 @@ class ServingAgentHost {
         )
           return;
         this.refuse(host);
+        if (Reflect.get(Object(message), 'kind') === 'turn.control.result')
+          return; // A control's answer, late or malformed, fails no run.
         // A reply that names a running turn but breaks its order fails that
         // turn typed; the host keeps serving the others.
         const named: unknown = Reflect.get(Object(message), 'turnRunId');
@@ -1209,6 +1309,15 @@ class ServingAgentHost {
         for (const [subagentRunId, entry] of [...this.subagents])
           if (entry.host === host)
             entry.settle(lostSubagentResult(subagentRunId));
+        // A control the lost host never answered finds no run.
+        for (const [requestId, entry] of [...this.controls])
+          if (entry.host === host)
+            entry.settle({
+              kind: 'turn.control.result',
+              turnRunId: entry.turnRunId,
+              requestId,
+              error: 'run_not_found',
+            });
         for (const entry of [...this.helpers.values()])
           if (entry.host === host) entry.settle(LOST_HELPER_RESULT);
       });
@@ -1248,6 +1357,12 @@ class ServingAgentHost {
       if (entry?.host !== host) return false;
       entry.settle(reply.result);
       return true;
+    }
+    if (reply.kind === 'turn.control.result') {
+      const entry = this.controls.get(reply.requestId);
+      if (entry?.host === host && entry.turnRunId === reply.turnRunId)
+        entry.settle(reply);
+      return this.host === host;
     }
     const turn = this.running.get(reply.turnRunId);
     if (turn?.host !== host) return false;
@@ -1373,7 +1488,10 @@ export function createDaemonAgentWorker(
     },
   });
   return {
-    turns: { run: (params, signal, sink) => serving.run(params, signal, sink) },
+    turns: {
+      run: (params, signal, sink) => serving.run(params, signal, sink),
+      control: (params) => serving.control(params),
+    },
     bindTurn: (params, attempt, signal, sink) =>
       serving.bind(params, attempt, signal, sink),
     subagents: {

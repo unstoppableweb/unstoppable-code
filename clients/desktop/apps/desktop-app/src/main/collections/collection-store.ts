@@ -4,7 +4,15 @@ import {
   CanopyOperationError,
   type PlatformOperatingSystem,
 } from '@canopy/core-runtime';
-import { CATALOG_COLLECTION_STORE_GRANT } from '@canopy/protocol/canopy-core';
+import {
+  CATALOG_COLLECTION_STORE_GRANT,
+  CatalogCollectionStoreIdSchema,
+} from '@canopy/protocol/canopy-core';
+import {
+  classifyError,
+  readErrorClassification,
+} from '@canopy/protocol/app-errors/classification';
+import { isMissingFileError } from '@canopy/desktop-shared/node/lib/fs-utils';
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import {
   resourceContextEnabled,
@@ -59,9 +67,8 @@ import { getDataDir, isSameDataRoot } from '../lib/paths';
  * Electron main's local Collection store on the daemon (CAN-9911 T02). The
  * daemon is the store's one writer on macOS, Linux and Windows: every read,
  * repair, save, delete, author link change and rollback is a call over main's
- * proven peer. Main never writes `<data>/collections`; a few retained
- * read-only callers (MCP inventory, the pipeline plugin resolver, recommended
- * plugins, installed-item status) still stat or read a config directly. An
+ * proven peer. Main never writes or reads `<data>/collections` itself; its
+ * former direct readers read through here since CAN-10233. An
  * unreachable or latched daemon, another data root spelling, or a daemon that
  * does not offer an operation throws before anything is sent, with no
  * in-process call; a write already sent is never replayed.
@@ -360,6 +367,42 @@ export async function readCollectionConfigForBackgroundAuthorization(
   id: string,
 ): Promise<CollectionConfigFile | null> {
   return readCollectionConfigWithRecovery(id);
+}
+
+export type BackgroundCollectionRead =
+  | { status: 'found'; file: CollectionConfigFile }
+  | { status: 'missing' }
+  | { status: 'unreadable' };
+
+/**
+ * One Collection for main's former direct readers (CAN-10233): MCP
+ * inventory, the pipeline plugin resolver, recommended plugins and
+ * installed-item status. An id the store can't name is missing, never sent;
+ * a config the daemon can't read is unreadable. A store outage throws,
+ * presented as the background service's outage (as the MCP server route's).
+ * The caller must authorize both the collection origin and its members.
+ */
+export async function readCollectionForBackgroundInventory(
+  id: string,
+): Promise<BackgroundCollectionRead> {
+  if (!CatalogCollectionStoreIdSchema.safeParse(id).success)
+    return { status: 'missing' };
+  try {
+    const file = await readCollectionConfigWithRecovery(id);
+    return file ? { status: 'found', file } : { status: 'missing' };
+  } catch (error) {
+    if (error instanceof CanopyOperationError) {
+      if (
+        error.payload.kind === 'unavailable' &&
+        readErrorClassification(error) === undefined
+      )
+        classifyError(error, 'external.service_unavailable');
+      throw error;
+    }
+    return isMissingFileError(error)
+      ? { status: 'missing' }
+      : { status: 'unreadable' };
+  }
 }
 
 /**

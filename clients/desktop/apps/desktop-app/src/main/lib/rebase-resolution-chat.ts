@@ -383,6 +383,8 @@ async function launchRebaseResolutionChatWithScopeLease(
           initiationSource: 'user',
           // Nobody typed this prompt, so analytics count it with automation.
           turnTrigger: 'automation',
+          // But the person's own action started it, so its completion pushes.
+          turnSource: 'person',
           skipBranchNaming: true,
           onBeforeChatEvent: (event) =>
             commitProviderChatEvent({

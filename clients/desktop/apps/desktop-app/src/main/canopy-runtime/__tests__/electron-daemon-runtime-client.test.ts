@@ -15,6 +15,13 @@ import type {
 } from '../../pipelines/daemon-pipeline-route';
 import type * as DaemonRoutableCallerModule from '../daemon-routable-caller';
 import type * as DesktopRuntimeIdentityModule from '../desktop-runtime-identity';
+import type * as JsdomModule from 'jsdom';
+import type * as ReactModule from 'react';
+import type * as ReactDomClientModule from 'react-dom/client';
+import type * as AppErrorRejectionModule from '../../ipc/app-error-rejection';
+import type * as PreloadIpcAppErrorsModule from '../../../preload/ipc-app-errors';
+import type * as AntigravitySettingsModule from '../../../renderer/src/lib/antigravity-settings';
+import type * as UnsupportedManagedHarnessesModule from '../../../renderer/src/hooks/useUnsupportedManagedHarnesses';
 
 /**
  * CAN-9913 L7-S1 / L7-S71 / L7-S77 / L7-S78 / PR 7.6: the daemon runtime
@@ -305,6 +312,31 @@ const mockCreatePipelineRoute =
     typeof createPipelineDaemonRoute
   >;
 
+const releasedFactory = (): object => ({});
+/**
+ * Unmocks each path and drops the factory a test registered for it.
+ * jest.dontMock keeps the factory for the rest of the file, and a factory
+ * made inside a test's isolate callback holds that callback's scope and,
+ * through it, the isolated module graph the test imported: about 360 MB for
+ * each such test until a later doMock replaces it. The paths stay unmocked,
+ * so the replacement factory is never called.
+ */
+function releaseMocks(paths: readonly string[]): void {
+  for (const path of paths) {
+    jest.doMock(path, releasedFactory);
+    jest.dontMock(path);
+  }
+}
+
+beforeAll(() => {
+  // Route fixtures need isolated host state, but share the real protocol
+  // catalog so each fixture doesn't retain another copy of its schemas.
+  const protocol = jest.requireActual<typeof ProtocolCanopyCoreModule>(
+    '@canopy/protocol/canopy-core',
+  );
+  jest.doMock('@canopy/protocol/canopy-core', () => protocol);
+});
+
 beforeEach(() => {
   mockHostPlatform.mockReset();
   mockHostPlatform.mockReturnValue('darwin');
@@ -325,6 +357,25 @@ beforeEach(() => {
     mockPipelineGateway as PipelineDaemonRouteGateway,
   );
 });
+
+// The module-scope mocks above outlive every test and record each call's
+// arguments. Tests that load module graphs in jest.isolateModulesAsync pass
+// objects from those graphs to them (daemonCloudAccountAdmissionIdentity gets
+// the daemon client), so one recorded call kept a whole graph, about 360 MB,
+// until the file ended and the worker ran out of heap (CAN-10272).
+afterEach(() => {
+  jest.clearAllMocks();
+});
+
+/**
+ * The digest the daemon reports for a cloud account key, as
+ * `cloudAccountCredentialDigest` computes it. Computed here rather than with
+ * the isolated module's copy: a `doMock` factory outlives its isolated
+ * registry, so a factory closing over that copy kept the registry alive.
+ */
+function credentialDigest(apiKey: string): string {
+  return createHash('sha256').update(apiKey, 'utf8').digest('hex');
+}
 
 describe('operations domain cutover seam (CAN-9913, CAN-9905)', () => {
   // daemon-operations-cutover is imported as a side effect above.
@@ -538,6 +589,17 @@ describe('electron-daemon-access onSession cloud-account route (CAN-9913)', () =
     caller: { clientInstanceId: string },
   ) => void;
 
+  const ON_SESSION_MOCKS = [
+    '@canopy/core-runtime/node/cloud-account/activation',
+    '../../lib/main-process-logging',
+    '../../lib/w5-flip-gate',
+    '../workspace-commit-events',
+    '../workspace-commit-event-handlers',
+    '../w5-read-cache',
+    '../../lib/worktrees-file-watcher',
+    '../electron-daemon-connection',
+  ];
+
   async function withOnSession(
     options: {
       selected: boolean;
@@ -617,6 +679,7 @@ describe('electron-daemon-access onSession cloud-account route (CAN-9913)', () =
       });
     } finally {
       await dispose();
+      releaseMocks(ON_SESSION_MOCKS);
     }
   }
 
@@ -864,7 +927,7 @@ describe('local-memory:list-snapshots IPC handler via core.memory.snapshot.list 
   });
 
   afterAll(() => {
-    for (const modulePath of MOCKED_MODULES) jest.dontMock(modulePath);
+    releaseMocks(MOCKED_MODULES);
   });
 
   function makeEvent(
@@ -3067,8 +3130,6 @@ it('routes shared workflows on Windows under the verified generation and never r
       jest
         .mocked(platform.hostPlatformOperatingSystem)
         .mockReturnValue('win32');
-      const { cloudAccountCredentialDigest } =
-        await import('../../canopy-cloud/daemon-account-route');
       jest.doMock('../electron-daemon-access', () => ({
         getElectronDaemonFilesContext: jest.fn().mockResolvedValue({
           canonicalDataRoot: '/data',
@@ -3093,9 +3154,7 @@ it('routes shared workflows on Windows under the verified generation and never r
                         credentialGeneration: generation,
                         state: unavailable ? 'unavailable' : 'active',
                         sessionExpired: expired,
-                        credentialDigest: cloudAccountCredentialDigest(
-                          account.apiKey,
-                        ),
+                        credentialDigest: credentialDigest(account.apiKey),
                         endpointAuthority: params.endpointAuthority,
                       }
                     : send(op, params);
@@ -3306,8 +3365,7 @@ it('routes shared workflows on Windows under the verified generation and never r
       expect(direct).not.toHaveBeenCalled();
     });
   } finally {
-    for (const path of [...Object.keys(modules), '../electron-daemon-access'])
-      jest.dontMock(path);
+    releaseMocks([...Object.keys(modules), '../electron-daemon-access']);
   }
   // Real read-retry waits (400 ms + 1.5 s) run several times here.
 }, 30000);
@@ -3411,8 +3469,6 @@ it('routes shared automation lists and public links to core-daemon, failing clos
       jest
         .mocked(platform.hostPlatformOperatingSystem)
         .mockReturnValue('win32');
-      const { cloudAccountCredentialDigest } =
-        await import('../../canopy-cloud/daemon-account-route');
       jest.doMock('../electron-daemon-access', () => ({
         getElectronDaemonFilesContext: jest.fn().mockResolvedValue({
           canonicalDataRoot: '/data',
@@ -3430,9 +3486,7 @@ it('routes shared automation lists and public links to core-daemon, failing clos
                         credentialGeneration: 4,
                         state: 'active',
                         sessionExpired: false,
-                        credentialDigest: cloudAccountCredentialDigest(
-                          account.apiKey,
-                        ),
+                        credentialDigest: credentialDigest(account.apiKey),
                         endpointAuthority: params.endpointAuthority,
                       }
                     : send(op, params),
@@ -3543,8 +3597,7 @@ it('routes shared automation lists and public links to core-daemon, failing clos
       expect(direct).not.toHaveBeenCalled();
     });
   } finally {
-    for (const path of [...Object.keys(modules), '../electron-daemon-access'])
-      jest.dontMock(path);
+    releaseMocks([...Object.keys(modules), '../electron-daemon-access']);
   }
 }, 30000);
 
@@ -3681,8 +3734,6 @@ describe('shared automation links on core-daemon (CAN-9910)', () => {
       await jest.isolateModulesAsync(async () => {
         for (const [path, mock] of Object.entries(modules))
           jest.doMock(path, () => mock);
-        const { cloudAccountCredentialDigest } =
-          await import('../../canopy-cloud/daemon-account-route');
         jest.doMock('../electron-daemon-access', () => ({
           getElectronDaemonFilesContext: jest.fn().mockResolvedValue({
             canonicalDataRoot: '/data',
@@ -3702,9 +3753,7 @@ describe('shared automation links on core-daemon (CAN-9910)', () => {
                         state: 'active',
                         credentialGeneration: 4,
                         sessionExpired: false,
-                        credentialDigest: cloudAccountCredentialDigest(
-                          account.apiKey,
-                        ),
+                        credentialDigest: credentialDigest(account.apiKey),
                         endpointAuthority: params.endpointAuthority,
                       })
                     : send(op, params),
@@ -3726,8 +3775,7 @@ describe('shared automation links on core-daemon (CAN-9910)', () => {
         expect(direct).not.toHaveBeenCalled();
       });
     } finally {
-      for (const path of [...Object.keys(modules), '../electron-daemon-access'])
-        jest.dontMock(path);
+      releaseMocks([...Object.keys(modules), '../electron-daemon-access']);
     }
   }
 
@@ -3919,8 +3967,6 @@ describe('shared workflow background reads on the daemon route (CAN-9910)', () =
         jest
           .mocked(platform.hostPlatformOperatingSystem)
           .mockReturnValue('linux');
-        const { cloudAccountCredentialDigest } =
-          await import('../../canopy-cloud/daemon-account-route');
         jest.doMock('../electron-daemon-access', () => ({
           getElectronDaemonFilesContext: jest.fn().mockResolvedValue({
             canonicalDataRoot: '/data',
@@ -3944,9 +3990,7 @@ describe('shared workflow background reads on the daemon route (CAN-9910)', () =
                       credentialGeneration: 3,
                       state: 'active',
                       sessionExpired: false,
-                      credentialDigest: cloudAccountCredentialDigest(
-                        key?.apiKey ?? '',
-                      ),
+                      credentialDigest: credentialDigest(key?.apiKey ?? ''),
                       endpointAuthority: params.endpointAuthority,
                     };
                   },
@@ -3971,8 +4015,7 @@ describe('shared workflow background reads on the daemon route (CAN-9910)', () =
         });
       });
     } finally {
-      for (const path of [...Object.keys(modules), '../electron-daemon-access'])
-        jest.dontMock(path);
+      releaseMocks([...Object.keys(modules), '../electron-daemon-access']);
     }
   }
 
@@ -4096,7 +4139,82 @@ describe('provider platform support for local windows (CAN-9913 PR 7.11ay)', () 
       .mockReturnValue({ get, acquire: jest.fn(), dispose: jest.fn() });
   });
 
-  afterEach(() => {
+  /**
+   * The picker harness, loaded once. Its cold imports once took the first
+   * refresh case past Jest's budget, and that case's still-mounted hooks then
+   * read the next case's window.
+   */
+  let harness: {
+    dom: JsdomModule.JSDOM;
+    act: typeof ReactModule.act;
+    createElement: typeof ReactModule.createElement;
+    createRoot: typeof ReactDomClientModule.createRoot;
+    toIpcRejection: typeof AppErrorRejectionModule.toIpcRejection;
+    preload: typeof PreloadIpcAppErrorsModule;
+    settings: typeof AntigravitySettingsModule;
+    antigravityPickerEntry: typeof UnsupportedManagedHarnessesModule.antigravityPickerEntry;
+  };
+  /** Unmounts a refresh case's picker and restores globals, even after a timeout. */
+  let releasePicker: (() => Promise<void>) | undefined;
+
+  function installPickerGlobals(
+    window: JsdomModule.JSDOM['window'],
+  ): () => void {
+    const globals = globalThis as Record<string, unknown>;
+    const saved = ['window', 'document', 'IS_REACT_ACT_ENVIRONMENT'].map(
+      (key) => [key, globals[key]] as const,
+    );
+    Object.assign(globalThis, {
+      window,
+      document: window.document,
+      IS_REACT_ACT_ENVIRONMENT: true,
+    });
+    return () => {
+      for (const [key, value] of saved) {
+        if (value === undefined) delete globals[key];
+        else globals[key] = value;
+      }
+    };
+  }
+
+  // Cold transforms of jsdom, react-dom and the renderer modules on a loaded
+  // CI runner, paid once here instead of inside the first case's 5 s budget.
+  beforeAll(async () => {
+    const { JSDOM } = await import('jsdom');
+    const { act, createElement } = await import('react');
+    const { toIpcRejection } = await import('../../ipc/app-error-rejection');
+    const preload = await import('../../../preload/ipc-app-errors');
+    const settings =
+      await import('../../../renderer/src/lib/antigravity-settings');
+    const { antigravityPickerEntry } =
+      await import('../../../renderer/src/hooks/useUnsupportedManagedHarnesses');
+    const dom = new JSDOM('<!doctype html><main></main>');
+    // react-dom reads the DOM globals when it loads.
+    const restoreGlobals = installPickerGlobals(dom.window);
+    try {
+      const { createRoot } = await import('react-dom/client');
+      harness = {
+        dom,
+        act,
+        createElement,
+        createRoot,
+        toIpcRejection,
+        preload,
+        settings,
+        antigravityPickerEntry,
+      };
+    } finally {
+      restoreGlobals();
+    }
+  }, 30_000);
+
+  afterAll(() => {
+    harness?.dom.window.close();
+  });
+
+  afterEach(async () => {
+    await releasePicker?.();
+    releasePicker = undefined;
     jest.restoreAllMocks();
   });
 
@@ -4174,20 +4292,43 @@ describe('provider platform support for local windows (CAN-9913 PR 7.11ay)', () 
   it.each([true, false])(
     'refreshes mounted picker and settings after an outage (supported: %s)',
     async (supported) => {
-      const { JSDOM } = await import('jsdom');
-      const { act, createElement } = await import('react');
-      const { toIpcRejection } = await import('../../ipc/app-error-rejection');
-      const preload = await import('../../../preload/ipc-app-errors');
-      const { useAntigravityHostSupport, readAntigravityHostSupport } =
-        await import('../../../renderer/src/lib/antigravity-settings');
-      const { antigravityPickerEntry } =
-        await import('../../../renderer/src/hooks/useUnsupportedManagedHarnesses');
-      const dom = new JSDOM('<!doctype html><main></main>');
-      const globals = globalThis as Record<string, unknown>;
-      const saved = ['window', 'document', 'IS_REACT_ACT_ENVIRONMENT'].map(
-        (key) => [key, globals[key]] as const,
-      );
+      const {
+        dom,
+        act,
+        createElement,
+        createRoot,
+        toIpcRejection,
+        preload,
+        settings: { useAntigravityHostSupport, readAntigravityHostSupport },
+        antigravityPickerEntry,
+      } = harness;
       const listeners = new Set<(status: { state: string }) => void>();
+      // The hooks subscribe after an unavailable read and unsubscribe once an
+      // answer lands, so the listener count is the refresh signal.
+      let onListeners = (): void => {};
+      let abandonWait = (): void => {};
+      let waiting: Promise<void> | undefined;
+      /** Runs trigger in act and holds act open until `size` listeners remain. */
+      function actUntilListeners(
+        size: number,
+        trigger: () => void = () => {},
+      ): Promise<void> {
+        const signal = new Promise<void>((resolve, reject) => {
+          abandonWait = (): void => reject(new Error('picker released'));
+          onListeners = (): void => {
+            if (listeners.size === size) resolve();
+          };
+        });
+        waiting = Promise.resolve(
+          act(async () => {
+            trigger();
+            onListeners();
+            await signal;
+            await jest.advanceTimersByTimeAsync(0);
+          }),
+        );
+        return waiting;
+      }
       const channel = 'antigravity-runtime:host-support';
       const hostSupported = jest.fn(() =>
         read().catch((error: unknown) =>
@@ -4209,8 +4350,10 @@ describe('provider platform support for local windows (CAN-9913 PR 7.11ay)', () 
           backgroundService: {
             onStatusChanged(listener: (status: { state: string }) => void) {
               listeners.add(listener);
+              onListeners();
               return (): void => {
                 listeners.delete(listener);
+                onListeners();
               };
             },
           },
@@ -4225,58 +4368,51 @@ describe('provider platform support for local windows (CAN-9913 PR 7.11ay)', () 
         const offered = useAntigravityHostSupport(true) === true;
         return JSON.stringify({ ...picker, offered });
       }
-      Object.assign(globalThis, {
-        window: dom.window,
-        document: dom.window.document,
-        IS_REACT_ACT_ENVIRONMENT: true,
+      const restoreGlobals = installPickerGlobals(dom.window);
+      const host = dom.window.document.body;
+      const root = createRoot(host);
+      jest.useFakeTimers({
+        doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'],
       });
-      try {
-        const { createRoot } = await import('react-dom/client');
-        const host = dom.window.document.body;
-        const root = createRoot(host);
-        jest.useFakeTimers({
-          doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'],
-        });
+      releasePicker = async (): Promise<void> => {
+        // A timed-out case must close its act scope, or React nests the next
+        // case's render inside it and never flushes it.
+        abandonWait();
+        await waiting?.catch(() => undefined);
         try {
-          isLatched.mockReturnValue(true);
-          await act(async () => {
-            root.render(createElement(Consumer));
-            await jest.advanceTimersByTimeAsync(0);
-          });
-          expect(hostSupported).toHaveBeenCalledTimes(1);
-          expect(JSON.parse(host.textContent)).toEqual({
-            listed: false,
-            unsupported: false,
-            offered: false,
-          });
-          expect(get).not.toHaveBeenCalled();
-          isLatched.mockReturnValue(false);
-          if (!supported)
-            query.mockResolvedValue({ ...answer, providerIds: [] });
-          await act(async () => {
-            for (const listener of [...listeners]) listener({ state: 'ok' });
-            await jest.advanceTimersByTimeAsync(0);
-          });
-          expect(JSON.parse(host.textContent)).toEqual({
-            listed: true,
-            unsupported: !supported,
-            offered: supported,
-          });
-          await expect(readAntigravityHostSupport()).resolves.toBe(supported);
-          expect(hostSupported).toHaveBeenCalledTimes(2);
-          expect(inProcess).not.toHaveBeenCalled();
-          expect(listeners.size).toBe(0);
-        } finally {
           act(() => root.unmount());
+        } finally {
           jest.useRealTimers();
+          listeners.clear();
+          restoreGlobals();
         }
-      } finally {
-        dom.window.close();
-        for (const [key, value] of saved) {
-          if (value === undefined) delete globals[key];
-          else globals[key] = value;
-        }
-      }
+      };
+      isLatched.mockReturnValue(true);
+      // act runs the render and its effects (the first read) only as it
+      // exits, so wait for the subscriptions in a second act.
+      act(() => root.render(createElement(Consumer)));
+      await actUntilListeners(2);
+      expect(hostSupported).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(host.textContent)).toEqual({
+        listed: false,
+        unsupported: false,
+        offered: false,
+      });
+      expect(get).not.toHaveBeenCalled();
+      isLatched.mockReturnValue(false);
+      if (!supported) query.mockResolvedValue({ ...answer, providerIds: [] });
+      await actUntilListeners(0, () => {
+        for (const listener of [...listeners]) listener({ state: 'ok' });
+      });
+      expect(JSON.parse(host.textContent)).toEqual({
+        listed: true,
+        unsupported: !supported,
+        offered: supported,
+      });
+      await expect(readAntigravityHostSupport()).resolves.toBe(supported);
+      expect(hostSupported).toHaveBeenCalledTimes(2);
+      expect(inProcess).not.toHaveBeenCalled();
+      expect(listeners.size).toBe(0);
     },
   );
 

@@ -17,6 +17,9 @@ static unsigned identity_checks, last_query_identity, retry_waits;
 static unsigned absence_queries;
 static ULONGLONG denial_started;
 static HANDLE inspected_process, type_duplicate;
+/* CAN-10259 phases 77-79: a File query that blocks, or answers inside the budget. */
+static HANDLE blocked_release;
+static DWORD blocked_thread;
 static WCHAR reused_path[MAX_PATH];
 static PWTS_PROCESS_INFO_EXW original_rows;
 static DWORD original_count;
@@ -38,6 +41,12 @@ static BOOL times_fixture(HANDLE process, LPFILETIME created, LPFILETIME exited,
   return result;
 }
 static DWORD WINAPI final_path_fixture(HANDLE handle, LPWSTR path, DWORD size, DWORD flags) {
+  if (phase == 78 && handle == type_duplicate) {
+    type_duplicate = NULL;
+    ++intercepted;
+    blocked_thread = GetCurrentThreadId();
+    assert(WaitForSingleObject(blocked_release, INFINITE) == WAIT_OBJECT_0);
+  }
   if (phase == 31 && handle == optional_duplicate) {
     optional_duplicate = NULL;
     ++arrival_path_queries;
@@ -287,6 +296,13 @@ static BOOL read_fixture(HANDLE process, LPCVOID address, LPVOID buffer, SIZE_T 
   return ReadProcessMemory(process, address, buffer, bytes, read);
 }
 static DWORD WINAPI file_type_fixture(HANDLE handle) {
+  if ((phase == 77 || phase == 79) && handle == type_duplicate) {
+    type_duplicate = NULL;
+    ++intercepted;
+    blocked_thread = GetCurrentThreadId();
+    if (phase == 77) assert(WaitForSingleObject(blocked_release, INFINITE) == WAIT_OBJECT_0);
+    else Sleep(3000); /* Past the old 2 s bound, well inside the 6 s test budget. */
+  }
   if ((phase == 71 || phase == 72) && handle == type_duplicate) {
     type_duplicate = NULL;
     ++intercepted;
@@ -392,7 +408,8 @@ static BOOL duplicate_fixture(HANDLE source, HANDLE handle, HANDLE target, LPHAN
     BOOL result = DuplicateHandle(source, handle, target, copy, access, inherit, options);
     if (result && phase >= 40 && GetProcessId(source) == child.dwProcessId && handle == tracked_file)
       deleted_duplicate = *copy;
-    if (result && (phase == 71 || phase == 72) && GetProcessId(source) == child.dwProcessId && handle == tracked_file) {
+    if (result && (phase == 71 || phase == 72 || (phase >= 77 && phase <= 79)) &&
+        GetProcessId(source) == child.dwProcessId && handle == tracked_file && !tracked_duplicates) {
       ++tracked_duplicates;
       type_duplicate = *copy;
     }
@@ -415,6 +432,9 @@ static BOOL duplicate_fixture(HANDLE source, HANDLE handle, HANDLE target, LPHAN
 #define VirtualQueryEx region_fixture
 #define QueryFullProcessImageNameW image_fixture
 #define Sleep sleep_fixture
+/* CAN-10259 phases 77-79: a short budget keeps the harness fast; 79 answers after
+ * longer than the old flat 2 s bound but inside the budget. */
+#define COLD_QUERY_BUDGET_MS 6000
 #define main shipped_main
 #include "process-identity.c"
 #undef main
@@ -440,10 +460,10 @@ static NTSTATUS NTAPI query_fixture(HANDLE process, ULONG kind, PVOID buffer,
   assert(address && sizeof query == sizeof address);
   memcpy(&query, &address, sizeof query);
   status = query(process, kind, buffer, size, needed);
-  if (status < 0 || kind != 51 || phase < 14 || (phase > 32 && phase != 38 && phase != 39 && phase != 71 && phase != 72) || GetProcessId(process) != child.dwProcessId)
+  if (status < 0 || kind != 51 || phase < 14 || (phase > 32 && phase != 38 && phase != 39 && phase != 71 && phase != 72 && (phase < 77 || phase > 79)) || GetProcessId(process) != child.dwProcessId)
     return status;
   ++handle_queries;
-  if (phase == 71 || phase == 72) return status;
+  if (phase == 71 || phase == 72 || (phase >= 77 && phase <= 79)) return status;
   assert(table->count <= (size - offsetof(HANDLE_TABLE, rows)) / sizeof(HANDLE_ROW));
   for (i = 0; i < table->count && table->rows[i].value != tracked_file; ++i) {}
   assert(i < table->count);
@@ -620,14 +640,14 @@ int main(int argc, char **argv) {
   assert(argc == 3);
   phase = atoi(argv[1]);
 #if defined(_M_ARM64)
-  assert((phase >= 0 && phase <= 69) || (phase >= 71 && phase <= 76));
+  assert((phase >= 0 && phase <= 69) || (phase >= 71 && phase <= 79));
 #else
-  assert((phase >= 0 && phase <= 69) || phase == 71 || phase == 72);
+  assert((phase >= 0 && phase <= 69) || phase == 71 || phase == 72 || (phase >= 77 && phase <= 79));
 #endif
   success = (phase >= 40 && phase != 52 && phase != 54 && phase != 56 && phase != 57 && phase != 58 && phase != 60 && phase < 63) || phase == 38 || phase == 39 || phase == 10 || phase == 26 || phase < 2 || phase == 4 || phase == 5 || phase == 7 || phase == 9 ||
             (phase >= 33 && phase <= 35) || phase == 51 ||
             phase == 14 || phase == 15 || phase == 16 || phase == 17 ||
-            phase == 22 || phase == 24 || phase == 25 || (phase >= 27 && phase <= 31);
+            phase == 22 || phase == 24 || phase == 25 || (phase >= 27 && phase <= 31) || phase == 79;
   assert(!parse_pid(argv[2], &fixture_exempt));
   assert(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token));
   assert(GetTokenInformation(token, TokenUser, user_bytes, sizeof user_bytes, &needed));
@@ -752,7 +772,31 @@ int main(int argc, char **argv) {
       assert(reserved && reserved == wcschr(mapped + 8, L'\\'));
     }
   }
-  result = cold_snapshot(fixture_exempt);
+  if (phase >= 77 && phase <= 79) {
+    blocked_release = CreateEventW(NULL, TRUE, FALSE, NULL);
+    assert(blocked_release);
+  }
+  {
+    ULONGLONG started = GetTickCount64();
+    result = cold_snapshot(fixture_exempt);
+    if (phase >= 77 && phase <= 79 && owner_is_user) {
+      ULONGLONG elapsed = GetTickCount64() - started;
+      /* 77/78 refuse when the budget runs out; 79 waits out a 3 s query. */
+      assert(blocked_thread && blocked_thread != GetCurrentThreadId());
+      assert(cold_query.blocked == (phase != 79));
+      if (phase == 79) assert(elapsed >= 3000);
+      else {
+        /* 32 ms covers two 15.6 ms tick steps between the two clocks' reads. */
+        assert(elapsed + 32 >= COLD_QUERY_BUDGET_MS && elapsed < COLD_QUERY_BUDGET_MS + 8000);
+        assert(cold_query.waited_ms > 0 && cold_query.waited_ms < COLD_QUERY_BUDGET_MS + 8000);
+        assert(!strcmp(cold_query.stage, phase == 77 ? "file-type" : "final-path"));
+      }
+      assert(fprintf(stderr, "fixture-blocked-query phase=%d blocked=%d stage=%s\n", phase,
+                     cold_query.blocked, cold_query.blocked ? cold_query.stage : "none") > 0);
+    }
+    /* Let an abandoned worker finish; it then waits for a request until exit. */
+    if (blocked_release) assert(SetEvent(blocked_release));
+  }
   if (phase >= 62 && phase <= 66 && owner_is_user) {
     assert(enumerations == 2);
     if (phase == 62 || phase == 63 || phase == 66) assert(identity_checks == 0);
@@ -815,6 +859,7 @@ int main(int argc, char **argv) {
   }
   if (ready) assert(CloseHandle(ready));
   if (stop) assert(CloseHandle(stop));
+  if (blocked_release) assert(CloseHandle(blocked_release));
   if (result != (owner_is_user && success ? 0 : 1)) fprintf(stderr, "fixture phase=%d snapshot-result=%d intercepted=%d owner-is-user=%d\n",
           phase, result, intercepted, owner_is_user);
   if (owner_is_user) {

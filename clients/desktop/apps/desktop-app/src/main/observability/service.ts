@@ -110,7 +110,10 @@ import {
   normalizePlanKey,
   subscriptionLabelForPlanType,
 } from '@canopy/protocol/telemetry';
-import type { AgentAuditInterfaceToolCall } from '@canopy/protocol/observability';
+import type {
+  AgentAuditInterfaceToolCall,
+  AgentTurnSource,
+} from '@canopy/protocol/observability';
 import {
   CODE_REVIEW_CHAT_PROJECT_ID,
   PIPELINE_EDITOR_PROJECT_ID,
@@ -909,6 +912,8 @@ export interface ChatTranscriptStartOptions {
   standaloneProjectId?: string;
   assistantMode?: AssistantMode;
   initiationSource?: UsageInitiationSource;
+  /** Who started the turn, from `classifyTurnSource`. */
+  turnSource?: AgentTurnSource;
   selectedRepoId?: string;
   workspaceLabel?: string;
   repoId?: string;
@@ -5733,6 +5738,9 @@ export class ObservabilityService {
     if (options.sdkSessionId) {
       entry.sdkSessionId = options.sdkSessionId;
     }
+    if (options.turnSource !== undefined) {
+      entry.turnSource = options.turnSource;
+    }
 
     this.openEntries.set(key, {
       entry,
@@ -5872,6 +5880,7 @@ export class ObservabilityService {
       | 'fileReferences'
       | 'planMode'
       | 'initiationSource'
+      | 'turnSource'
       | 'internalRow'
       | 'managedDelegationDeliveryId'
     > & { startsTurn: boolean },
@@ -7765,6 +7774,7 @@ export class ObservabilityService {
       toolCounts: defaultToolCounts(),
       hasTranscript: false,
       autonomous: true,
+      turnSource: 'continuation',
       ...(turn.userMessageId ? { userMessageId: turn.userMessageId } : {}),
     };
     const accountProxyRouted = previous.billingBasis === 'account_proxy';

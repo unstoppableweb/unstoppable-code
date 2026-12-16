@@ -14,11 +14,9 @@ import type {
   ResolvePullRequestResponse,
 } from '@canopy/desktop-shared/types';
 import {
-  CORE_INTEGRATION_GRANTS,
   CORE_PULL_REQUEST_GRANTS,
   GITHUB_INTEGRATION_ID,
   type CanopyCallerDescriptor,
-  type CoreIntegrationResourceListResult,
 } from '@canopy/protocol/canopy-core';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
@@ -30,7 +28,6 @@ import {
   runInGitHubProjection,
   type PullRequestListCapture,
   type PullRequestResolveCapture,
-  type RepositoryListCapture,
 } from '../github/projection-capture';
 import {
   getCachedRepoSlug,
@@ -50,6 +47,10 @@ import { validateGitHubMergeQueueRequest } from '../lib/github-merge-queue-read-
 import { validateAbsolutePath } from '../lib/validation';
 import { findRecordedRepository } from '../lib/workspace-recorded-repo';
 import type { CorePullRequestDispatcher } from './core-pull-request-adapter';
+import {
+  readGitHubRepositoriesInDaemon,
+  type GitHubRepositoriesRoute,
+} from './daemon-github-repositories-route';
 import type { WorkerGitDispatcher } from './worker-git-adapter';
 import {
   readRepositoryRemoteUrl,
@@ -72,9 +73,6 @@ export type GitHubPullRequestIpcDispatcher = CorePullRequestDispatcher &
 export type LazyCaller = () => CanopyCallerDescriptor;
 
 const LIST_LIMIT = 50;
-const REPOSITORY_PAGE = 200;
-// The host lists at most 300 repositories, so two pages of 200 suffice.
-const MAX_REPOSITORY_PAGES = 5;
 
 export function withGrant(
   caller: CanopyCallerDescriptor,
@@ -330,45 +328,18 @@ export async function getRepoSlugForIpc(
 }
 
 /**
- * `github:list-user-repos`: pages `core.integration.resource.list` (200 per
- * page) and returns the legacy rows of the snapshot the first page read, up
- * to 300, byte for byte.
+ * `github:list-user-repos` (CAN-9912 L6): core-daemon's listing rows, up to
+ * 300, byte for byte as Electron main returned them. There is no in-process
+ * fallback; a daemon failure passes through.
  */
 export async function listUserReposForIpc(
-  dispatcher: GitHubPullRequestIpcDispatcher,
-  resolveCaller: LazyCaller,
+  route: GitHubRepositoriesRoute = {},
 ): Promise<GitHubRepoSummary[]> {
-  const caller = withGrant(resolveCaller(), CORE_INTEGRATION_GRANTS.read);
-  const capture: RepositoryListCapture = { kind: 'repositories' };
   try {
-    await runInGitHubProjection(capture, async () => {
-      let cursor: string | null = null;
-      for (let page = 0; page < MAX_REPOSITORY_PAGES; page += 1) {
-        const result: CoreIntegrationResourceListResult =
-          await dispatcher.query(
-            'core.integration.resource.list',
-            {
-              integrationId: GITHUB_INTEGRATION_ID,
-              kinds: ['repository'],
-              query: null,
-              cursor,
-              limit: REPOSITORY_PAGE,
-            },
-            { caller },
-          );
-        cursor = result.nextCursor;
-        if (cursor === null) return;
-      }
-    });
+    return (await readGitHubRepositoriesInDaemon(route)).repos;
   } catch (error) {
-    // The first page's snapshot is the whole legacy answer; a later page
-    // failing (its snapshot replaced, say) does not change it.
-    if (capture.legacy !== undefined) return capture.legacy;
     throw hostError(error);
   }
-  if (capture.legacy === undefined)
-    throw new Error('Repository listing projection was not captured.');
-  return capture.legacy;
 }
 
 /** RC-14: canonical and legacy reads share the broker and its 20-second cache. */

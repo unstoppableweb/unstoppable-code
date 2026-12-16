@@ -4,9 +4,7 @@ import {
   MessageMediaRow,
   MessageMediaTile,
 } from '@canopy/ui-shared/components';
-import { AttachmentPreviewPopover } from '@/components/shared/AttachmentPreviewPopover';
 import { useDesktopMediaViewer } from '@/components/shared/useDesktopMediaViewer';
-import { useAttachmentHover } from '@/hooks/useAttachmentHover';
 import { getFilenameFromPath } from '@/lib/file-type';
 import type { SentAttachment } from '@/hooks/useSentAttachments';
 import { isCloudAttachmentPath } from '@/cloud-chats/cloud-chat-attachments';
@@ -24,9 +22,8 @@ import { ChatMarkdownFileTargetContext } from './chat-markdown-file-target';
  * themselves (a video as its first frame with a play mark), other files as
  * tiles with their type and name. Clicking an image or a video opens the
  * message's pictures and videos in the in-app viewer, at that one; clicking
- * a file opens it in the system's default app. Resting on a file shows its
- * preview. A cloud chat's attachments are the shared message media's instead
- * (CAN-6775).
+ * a file opens it in the system's default app. A cloud chat's attachments
+ * are the shared message media's instead (CAN-6775).
  */
 export function MessageImages({
   attachments,
@@ -41,14 +38,6 @@ export function MessageImages({
   readonly messageId?: string;
 }): JSX.Element | null {
   const addToast = useGitHubStore((state) => state.addToast);
-  const {
-    hoveredPath,
-    anchorRef,
-    handleMouseEnter,
-    handleMouseLeave,
-    popoverMouseEnter,
-    popoverMouseLeave,
-  } = useAttachmentHover();
   const chatTarget = useContext(ChatMarkdownFileTargetContext);
   const isPairedScope =
     chatTarget !== null && isPairedComputerId(chatTarget.projectId);
@@ -160,13 +149,6 @@ export function MessageImages({
                 key: absolutePath,
                 name,
                 ...(onOpen === undefined ? {} : { onOpen }),
-                ...(isPairedScope || workflowArchive
-                  ? {}
-                  : {
-                      onHoverStart: (anchor): void =>
-                        handleMouseEnter(absolutePath, anchor),
-                      onHoverEnd: handleMouseLeave,
-                    }),
               }}
             />
           ) : (
@@ -191,15 +173,6 @@ export function MessageImages({
         })}
       </MessageMediaRow>
       {viewer}
-      {!isPairedScope && hoveredPath && (
-        <AttachmentPreviewPopover
-          absolutePath={hoveredPath}
-          filename={getFilenameFromPath(hoveredPath)}
-          anchorRef={anchorRef}
-          onMouseEnter={popoverMouseEnter}
-          onMouseLeave={popoverMouseLeave}
-        />
-      )}
     </>
   );
 }

@@ -10,6 +10,7 @@ import type { HelperExecutionWorker } from '@canopy/core-runtime/node/agent/help
 import type { SignInExecutionWorker } from '@canopy/core-runtime/node/agent/sign-in';
 import type {
   SubagentExecutionWorker,
+  TurnControlWorker,
   TurnEventSink,
   TurnExecutionWorker,
 } from '@canopy/core-runtime/node/agent/turns';
@@ -17,6 +18,7 @@ import { createWorkerAgentHandlers } from '@canopy/core-runtime/node/agent/worke
 import {
   WORKER_AGENT_RUN_INSTRUCTION_DEFINITIONS,
   WORKER_AGENT_RUN_STREAM_DEFINITIONS,
+  WORKER_AGENT_TURN_CONTROL_INSTRUCTION_DEFINITIONS,
   type WorkerAgentTurnEvent,
   type WorkerAgentTurnEventsParams,
 } from '@canopy/protocol/canopy-core';
@@ -25,16 +27,23 @@ import {
  * The daemon's agent runs (CAN-6995 S5c-1, CAN-9909): `worker.agent.turn.run`
  * with its `worker.agent.turn.events` stream, and `worker.agent.subagent.run`,
  * on the agent worker's serving host. This is the only daemon module that
- * builds agent-run handlers. Helper and sign-in runs stay unregistered, as do
- * steer, control and the subagent events stream, which nothing feeds yet. The
+ * builds agent-run handlers. `worker.agent.turn.control` is served for the
+ * running turns' question waits (CAN-9909 S2). Helper and sign-in runs stay
+ * unregistered, as do steer and the subagent events stream. The
  * daemon composes it only behind the agent host gate, and no build opens the
  * gate yet. A run is served only from its launch; the daemon has no staged
  * closure to serve one without it.
  */
 
-// Turn and subagent runs, both from their launch.
-const DAEMON_AGENT_TURN_RUN_DEFINITIONS =
-  WORKER_AGENT_RUN_INSTRUCTION_DEFINITIONS;
+// Turn and subagent runs, both from their launch, and the running turns'
+// controls. Steer stays unregistered until the host serves it.
+const DAEMON_AGENT_TURN_RUN_DEFINITIONS = {
+  ...WORKER_AGENT_RUN_INSTRUCTION_DEFINITIONS,
+  'worker.agent.turn.control':
+    WORKER_AGENT_TURN_CONTROL_INSTRUCTION_DEFINITIONS[
+      'worker.agent.turn.control'
+    ],
+};
 // The subagent events stream stays unregistered: no worker emits them yet.
 const {
   'worker.agent.subagent.events': unservedSubagentEvents,
@@ -170,7 +179,8 @@ const unserved = (): Promise<never> =>
  * `epoch` names this start, so a cursor from another start is refused.
  */
 export function createDaemonAgentTurnModule(options: {
-  readonly turns: TurnExecutionWorker;
+  /** Without `control`, every turn control answers capability_unavailable. */
+  readonly turns: TurnExecutionWorker & Partial<TurnControlWorker>;
   readonly subagents: SubagentExecutionWorker;
   readonly epoch: string;
 }): RuntimeModule {
@@ -182,20 +192,22 @@ export function createDaemonAgentTurnModule(options: {
       Promise.resolve({
         turns: options.turns,
         subagents: options.subagents,
-        controls: { control: unserved },
+        controls: {
+          control: (params, signal) =>
+            options.turns.control?.(params, signal) ?? unserved(),
+        },
       }),
     sinkFor: (turnRunId) => log.sink(turnRunId),
   });
-  // Only the turn and subagent runs are registered; helper, sign-in, and turn
-  // control instructions never reach a handler here.
+  // Only the turn and subagent runs and turn control are registered; helper,
+  // sign-in and steer instructions never reach a handler here.
   const {
     'worker.agent.helper.run': unservedHelper,
     'worker.agent.signIn.run': unservedSignIn,
     'worker.agent.turn.steer': unservedTurnSteer,
-    'worker.agent.turn.control': unservedTurnControl,
     ...agentRuns
   } = instructions;
-  void [unservedHelper, unservedSignIn, unservedTurnSteer, unservedTurnControl];
+  void [unservedHelper, unservedSignIn, unservedTurnSteer];
   return defineRuntimeModule({
     name: 'worker.agent.turns',
     plane: 'worker',

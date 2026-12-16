@@ -252,8 +252,16 @@ export function createLocalSandboxStore(options: {
   sessionDataDir?: string | (() => string);
   userDataDir?: () => string;
   credentialLocations?: readonly string[];
+  /**
+   * Runs before every trusted write and throws to refuse it, so nothing is
+   * created or replaced. The daemon's compositions check its writes against
+   * `local_sandbox_state`'s ownership row here (CAN-8965); the store names no
+   * writer itself.
+   */
+  admitWrite?: () => void;
 }): LocalSandboxStore {
   const homeDir = options.homeDir ?? homedir();
+  const admitWrite = (): void => options.admitWrite?.();
 
   async function statePath(
     parts: readonly string[],
@@ -498,6 +506,7 @@ export function createLocalSandboxStore(options: {
     trusted: {
       bindOwner(owner: SandboxOwner, root: string): Promise<SandboxBinding> {
         return sandboxStateOperation(async () => {
+          admitWrite();
           check(sandboxOwner, owner);
           const id = environmentId(owner);
           const location = environmentPath(id);
@@ -571,8 +580,9 @@ export function createLocalSandboxStore(options: {
         scope: AccessScope,
         entry: SandboxAccessEntry,
       ): Promise<void> {
-        return sandboxStateOperation(() =>
-          mutate(accessPath(scope), async (file) => {
+        return sandboxStateOperation(async () => {
+          admitWrite();
+          return mutate(accessPath(scope), async (file) => {
             const current = await read(sandboxAccessList, file);
             const allowed = await checkedEntry(check(sandboxEntry, entry));
             if (!allowed) throw unsafeGrant();
@@ -591,12 +601,13 @@ export function createLocalSandboxStore(options: {
               { version: 1, entries: [...entries, allowed] },
               MAX_STATE_BYTES,
             );
-          }),
-        );
+          });
+        });
       },
       allowInEnvironment(id: string, entry: SandboxAccessEntry): Promise<void> {
-        return sandboxStateOperation(() =>
-          mutate(
+        return sandboxStateOperation(async () => {
+          admitWrite();
+          return mutate(
             environmentPath(id),
             async (file) => {
               const current = await readEnvironment(id);
@@ -624,8 +635,8 @@ export function createLocalSandboxStore(options: {
               await replaceSandboxJson(file, next, MAX_STATE_BYTES);
             },
             true,
-          ),
-        );
+          );
+        });
       },
     },
   };

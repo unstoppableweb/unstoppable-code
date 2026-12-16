@@ -107,7 +107,6 @@ import {
 } from '../lib/github-pat-env';
 import { getGitHubBroker } from '../lib/github-broker';
 import { probeGitHubPermissions } from '../lib/github-permissions';
-import { invalidateGitHubRepoListCache } from '../lib/github-repo-listing';
 import { invalidatePullRequestListingCache } from '../lib/github-pr-listing';
 import { resetGitHubPullRequestReadModel } from '../lib/github-pr-read-model';
 import { resetGitHubMergeQueueReadModel } from '../lib/github-merge-queue-read-model';
@@ -309,7 +308,6 @@ function resetGitHubCredentialState(): void {
   invalidateTokenCache();
   invalidateGitHubPatEnvCache();
   getGitHubBroker().resetCredentials();
-  invalidateGitHubRepoListCache();
   invalidatePullRequestListingCache();
   resetGitHubPullRequestReadModel();
   resetGitHubMergeQueueReadModel();

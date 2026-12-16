@@ -96,7 +96,10 @@ import {
   RemoteHostSession,
   type RemoteSecretRequestPort,
 } from './host/host-session';
-import type { ControllerBotIdentityRead } from './host/controller-bot-identity';
+import type {
+  ControllerBotIdentityRead,
+  ControllerBotImageUrlRead,
+} from './host/controller-bot-identity';
 import type { MainWindowPushSource } from './host/main-window-pushes';
 import type { RemoteUploadStore } from './host/uploads';
 import { TunnelBudget, TunnelDialer } from './host/tunnel-dialer';
@@ -247,12 +250,13 @@ export interface RemoteControlServiceDeps {
   /**
    * The Orchestrator's custom name for a phone's hello (CAN-10102). `read`
    * answers from the Bots registry as last read, undefined without a custom
-   * name; `refresh` re-reads it when a phone's session opens, so a rename
-   * shows by the phone's next hello. Absent, phones show "Orchestrator".
+   * name; `refresh` re-reads it when a phone's session opens, and the
+   * session cues the phone to read it again once that settles (CAN-10020).
+   * Absent, phones show "Orchestrator".
    */
   orchestratorName?: {
     readonly read: () => string | undefined;
-    readonly refresh: () => void;
+    readonly refresh: () => Promise<void>;
   };
   /**
    * A chat's Bot for a phone's `chat:get-state`, and the Orchestrator's
@@ -261,6 +265,13 @@ export interface RemoteControlServiceDeps {
    * identity and fall back to their own marks.
    */
   chatBotIdentity?: ControllerBotIdentityRead;
+  /**
+   * Where the cloud stores a Bot's image avatar, for that identity
+   * (CAN-10020), and the changes that may move it. Absent, phones get no
+   * picture.
+   */
+  botImageUrl?: ControllerBotImageUrlRead;
+  botImageChanges?: (listener: () => void) => () => void;
   /**
    * The Orchestrator's Primary chat ID a person's send may address, null
    * while the Bots experiment is off, for a phone's `bots:list`. Absent,
@@ -425,6 +436,12 @@ export interface RemoteControlServiceDeps {
     channel: string,
     request: unknown,
   ) => Promise<unknown>;
+  /**
+   * Takes the cloud's Bot trigger events (CAN-10221) for a session whose
+   * verified delegation names the `bot-triggers` client. Without it those
+   * sessions are refused the call.
+   */
+  serveBotTriggerDelivery?: (request: unknown) => Promise<unknown>;
   /** Hands a controller's account proxy sign-in redirect to the proxy here. */
   completeAccountProxySignIn?: (
     controllerDeviceId: string,
@@ -2439,7 +2456,10 @@ export class RemoteControlService {
         : {};
     // Before the phone's hello, which names its Orchestrator and carries its
     // avatar (CAN-10102, CAN-10020).
-    if (grant.kind === 'mobile') this.deps.orchestratorName?.refresh();
+    const registryRead =
+      grant.kind === 'mobile'
+        ? this.deps.orchestratorName?.refresh()
+        : undefined;
     // Every window of the session takes and releases edit holds as one owner.
     const holdOwner = `remote-session:${randomUUID()}`;
     const hostSession = new RemoteHostSession({
@@ -2484,6 +2504,13 @@ export class RemoteControlService {
         this.deps.orchestratorName?.read(),
       ...(this.deps.chatBotIdentity
         ? { chatBotIdentity: this.deps.chatBotIdentity }
+        : {}),
+      ...(this.deps.botImageUrl ? { botImageUrl: this.deps.botImageUrl } : {}),
+      ...(this.deps.orchestratorName
+        ? { refreshBotRegistry: this.deps.orchestratorName.refresh }
+        : {}),
+      ...(this.deps.botImageChanges
+        ? { botImageChanges: this.deps.botImageChanges }
         : {}),
       ...(this.deps.orchestratorPrimaryChatId
         ? { orchestratorPrimaryChatId: this.deps.orchestratorPrimaryChatId }
@@ -2561,11 +2588,21 @@ export class RemoteControlService {
             this.deps.serveWorkflowWebhookCall !== undefined
               ? { hostedWorkflowWebhooks: this.deps.serveWorkflowWebhookCall }
               : {}),
+            ...(grant.firstPartyClient === 'bot-triggers' &&
+            this.deps.serveBotTriggerDelivery !== undefined
+              ? { hostedBotTriggers: this.deps.serveBotTriggerDelivery }
+              : {}),
           }
         : {}),
     });
     if (hostSession.rpc.isClosed) return;
     this.hostSessions.add(hostSession);
+    // A registry first loaded after the phone's hello and its own read of
+    // the Orchestrator's identity: the phone reads it again (CAN-10020).
+    void registryRead?.then(
+      () => hostSession.cueBotIdentities(),
+      () => undefined,
+    );
     if (grant.kind === 'desktop' && this.deps.webPreview) {
       const create = (): TunnelDialer =>
         new TunnelDialer({

@@ -1,5 +1,11 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -424,6 +430,37 @@ describe('Agent Ledger engine lift (CAN-9905)', () => {
       'view-scope',
     ]) {
       expect(existsSync(join(MAIN_LEDGER, `${module}.ts`))).toBe(true);
+    }
+  });
+});
+
+describe('Agent Ledger quit order (CAN-9905)', () => {
+  it('unbinds the Ledger tools dispatcher before the Ledger storage it calls stops', () => {
+    const index = readFileSync(join(__dirname, '..', '..', 'index.ts'), 'utf8');
+    const start = index.indexOf('async function cleanupRuntimeResources(');
+    expect(start).toBeGreaterThan(-1);
+    // The function body ends at its first closing brace in column 0.
+    const end = index.indexOf('\n}\n', start);
+    expect(end).toBeGreaterThan(start);
+    const quit = index.slice(start, end);
+    const unbind = quit.indexOf('bindLedgerToolsDispatcher(null)');
+    expect(unbind).toBeGreaterThan(-1);
+    // One unbind only, so a leftover later call cannot hide behind this one.
+    expect(quit.indexOf('bindLedgerToolsDispatcher(null)', unbind + 1)).toBe(
+      -1,
+    );
+    // The Ledger stages, then the stage that closes the daemon session.
+    for (const stage of [
+      'ledger-sync',
+      'ledger-lifecycle',
+      'ledger-storage',
+      'electron-daemon-connections',
+    ]) {
+      const at = quit.search(
+        new RegExp(`\\.(?:run|bestEffort)\\(\\s*'${stage}'`),
+      );
+      expect(at).toBeGreaterThan(-1);
+      expect(unbind).toBeLessThan(at);
     }
   });
 });

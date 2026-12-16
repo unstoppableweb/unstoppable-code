@@ -7,11 +7,16 @@ import {
 import { createAutomationStoreModule } from '@canopy/core-runtime/node/automation/module';
 import { createCoreAutomationRunListHandlers } from '@canopy/core-runtime/node/automation/run-list';
 import {
+  notLiveEnd,
+  staleRunCandidates,
+} from '@canopy/core-runtime/node/automation/settlement';
+import {
   AUTOMATION_STORE_GRANT,
   AUTOMATION_GRANTS,
   AutomationStateResultSchema,
   AutomationSettlementSchema,
   AutomationCommitResultSchema,
+  AutomationRunSettledSchema,
   CoreAutomationRunRecordSchema,
   CoreAutomationRunListResultSchema,
   CORE_AUTOMATION_RUN_QUERY_DEFINITIONS,
@@ -154,6 +159,16 @@ async function find(
       ),
     ).run;
 }
+export const settleAutomationRun: typeof Store.settleAutomationRun = async (
+  params,
+) =>
+  AutomationRunSettledSchema.parse(
+    await dispatcher().instruction(
+      'core.automation.run.settle',
+      JSON.parse(JSON.stringify(params)),
+      { caller },
+    ),
+  );
 export const automationArchive: typeof Store.automationArchive = {
   waitForPendingWrites: () => Promise.resolve(),
   async appendRun(run) {
@@ -197,11 +212,13 @@ export const automationArchive: typeof Store.automationArchive = {
  * what is due. Tests drive later passes themselves.
  */
 let servedPasses = 0;
+let servedPass: Parameters<typeof Store.serveAutomationDuePasses>[0] = null;
 export const serveAutomationDuePasses: typeof Store.serveAutomationDuePasses = (
   pass,
 ) => {
   // A stop (null) ends the ask of the registration before it.
   const served = (servedPasses += 1);
+  servedPass = pass;
   if (!pass) return;
   void readAutomationState()
     .then(async ({ revision, state }) => {
@@ -218,3 +235,34 @@ export const serveAutomationDuePasses: typeof Store.serveAutomationDuePasses = (
     })
     .catch(() => undefined);
 };
+
+/**
+ * CAN-9910 A2-core: one pass of core-daemon's live-run check, as its clock
+ * runs it (packages/core-runtime/src/node/automation/scheduler.ts): main
+ * names the runs it holds, and each other run still running ends.
+ */
+export async function endRunsNotLive(
+  /** Main's live runs when no scheduler serves the pass (not started). */
+  liveOf?: () => readonly string[],
+  now = Date.now(),
+): Promise<string[]> {
+  const pass = servedPass;
+  const { state } = await readAutomationState();
+  const stale = staleRunCandidates(state?.recentRuns ?? [], now);
+  if (stale.length === 0) return [];
+  const live = liveOf
+    ? liveOf()
+    : pass && (await pass({ activityIds: [], revision: null })).live;
+  if (!live) return [];
+  const ended: string[] = [];
+  for (const run of stale) {
+    if (live.includes(run.id)) continue;
+    await dispatcher().instruction(
+      'core.automation.run.settle',
+      { run: notLiveEnd(run, Date.now()) },
+      { caller },
+    );
+    ended.push(run.id);
+  }
+  return ended;
+}

@@ -9,6 +9,8 @@ import {
   ChatEmptyState,
   ForkContextNotice,
   InterruptedCreditRefusalsProvider,
+  TRANSCRIPT_PAGE_LOAD_ERROR,
+  TranscriptPagingControls,
   TranscriptViewport,
 } from '@canopy/ui-shared/components';
 import {
@@ -155,7 +157,18 @@ export interface ChatTranscriptProps {
   readonly queuedPromptIds?: readonly string[];
   /** Canonical user-message identities of those queued sends. */
   readonly queuedPromptMessageIds?: readonly string[];
+  /**
+   * Loads the next older page. A rejection shows the shared paging notice; a
+   * host that shows its own history notice (a session-v2 binding's, in the
+   * composer) resolves instead, so the transcript doesn't repeat it.
+   */
   readonly onLoadOlder?: () => Promise<void>;
+  /**
+   * Which transcript the older pages belong to, when it can be replaced
+   * without a remount (a web chat's transcript epoch): a failure shown for
+   * one transcript, or one arriving late from it, never shows for the next.
+   */
+  readonly olderPagesKey?: string | number;
   /**
    * The chat's worktree, while the host knows it: a first turn starting
    * while its Git setup is pending reads as that setup, with its clock.
@@ -322,6 +335,7 @@ export function ChatTranscript({
   queuedPromptIds,
   queuedPromptMessageIds,
   onLoadOlder,
+  olderPagesKey,
   resultsComplete = false,
   worktreeSetup,
   foldSilentRuns = false,
@@ -334,6 +348,69 @@ export function ChatTranscript({
   const columnRef = useRef<HTMLDivElement>(null);
   const touchY = useRef<number | null>(null);
   const loadingOlder = useRef(false);
+  // An older page's failure shows the shared paging notice; its Try again
+  // asks again, and a scroll does not while it shows. The failure belongs to
+  // one transcript: a replaced one neither shows it nor takes a late answer.
+  const olderKey = `${chatId ?? ''}\u0000${olderPagesKey ?? ''}`;
+  // It says loading older than the oldest row failed, so it is kept with that
+  // row: a history replaced under the same key (the web core thread resets
+  // without moving the host's epoch) drops it, and rows streamed in below
+  // keep it.
+  const failureKey = `${olderKey}\u0000${inputMessages[0]?.messageId ?? ''}`;
+  const olderRequest = useRef(0);
+  const [olderFailure, setOlderFailure] = useState<{
+    readonly key: string;
+    readonly message: string;
+  } | null>(null);
+  const olderError =
+    olderFailure?.key === failureKey ? olderFailure.message : null;
+  // Try again keeps the notice's row, now loading, until the page answers, so
+  // keyboard focus stays in it (CAN-10261).
+  const [olderRetry, setOlderRetry] = useState<string | null>(null);
+  useEffect(() => {
+    olderRequest.current += 1;
+    loadingOlder.current = false;
+  }, [olderKey]);
+  const loadOlder = useCallback((): void => {
+    const viewport = scrollRef.current;
+    if (!viewport || !onLoadOlder || loadingOlder.current) return;
+    const request = ++olderRequest.current;
+    const key = failureKey;
+    loadingOlder.current = true;
+    setOlderFailure(null);
+    const height = viewport.scrollHeight;
+    const top = viewport.scrollTop;
+    void onLoadOlder()
+      .then(
+        () => {
+          if (request !== olderRequest.current) return;
+          // The paging row that held focus through a retry goes away: keep
+          // keyboard focus in the transcript instead of the page body.
+          const paging = viewport.querySelector(
+            '[data-testid="chat-transcript-paging"]',
+          );
+          if (paging?.contains(viewport.ownerDocument.activeElement))
+            viewport.focus({ preventScroll: true });
+          setOlderRetry(null);
+          requestAnimationFrame(() => {
+            viewport.scrollTop = top + viewport.scrollHeight - height;
+          });
+        },
+        () => {
+          // A stale page's failure would replace the newer one's.
+          if (request !== olderRequest.current) return;
+          setOlderRetry(null);
+          setOlderFailure({ key, message: TRANSCRIPT_PAGE_LOAD_ERROR });
+        },
+      )
+      .finally(() => {
+        if (request === olderRequest.current) loadingOlder.current = false;
+      });
+  }, [onLoadOlder, failureKey]);
+  const retryOlder = useCallback((): void => {
+    setOlderRetry(failureKey);
+    loadOlder();
+  }, [loadOlder, failureKey]);
   const outputlessResumes = useMemo(
     () => outputlessProjectedAutoResumes(inputMessages, status === 'streaming'),
     [inputMessages, status],
@@ -902,26 +979,8 @@ export function ChatTranscript({
         else if (viewport.scrollTop < readerScrollTop.current && !nearBottom)
           pinned.current = false;
         readerScrollTop.current = viewport.scrollTop;
-        if (
-          !pinned.current &&
-          viewport.scrollTop < 64 &&
-          onLoadOlder &&
-          !loadingOlder.current
-        ) {
-          loadingOlder.current = true;
-          const height = viewport.scrollHeight;
-          const top = viewport.scrollTop;
-          void onLoadOlder()
-            .then(() => {
-              requestAnimationFrame(() => {
-                viewport.scrollTop = top + viewport.scrollHeight - height;
-              });
-            })
-            .catch(() => {})
-            .finally(() => {
-              loadingOlder.current = false;
-            });
-        }
+        if (!pinned.current && viewport.scrollTop < 64 && olderError === null)
+          loadOlder();
       }}
     >
       {/* Desktop parity: the desktop message list centers its content on the
@@ -931,6 +990,15 @@ export function ChatTranscript({
         ref={columnRef}
         className="mx-auto flex w-full max-w-[var(--chat-reading-width)] chat-width-transition shrink-0 flex-col gap-2"
       >
+        {olderError !== null || olderRetry === failureKey ? (
+          <TranscriptPagingControls
+            loading={olderError === null}
+            error={olderError}
+            hasEarlier={false}
+            onLoadEarlier={retryOlder}
+            onReload={retryOlder}
+          />
+        ) : null}
         {turnGroups.length === 0 && forkContext ? (
           <ForkContextNotice mode={forkContext} />
         ) : null}

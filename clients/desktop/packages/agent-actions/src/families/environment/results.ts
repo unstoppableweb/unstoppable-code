@@ -212,7 +212,9 @@ export function modelListResult(list: AgentModelList): AgentModelListResult {
       provider: model.provider,
       available: model.available,
       isDefault: model.id === list.defaultModelId,
-      thinkingLevels: modelThinkingLevels(model),
+      thinkingLevels: model.codexPersistentAvailable
+        ? [...(modelThinkingLevels(model) ?? []), 'persistent']
+        : modelThinkingLevels(model),
       harnessChoices: model.harnessChoices?.length
         ? model.harnessChoices.map((choice) => ({
             harness: choice.harness,

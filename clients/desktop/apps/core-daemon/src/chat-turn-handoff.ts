@@ -51,6 +51,17 @@ export interface DaemonChatTurnHandoffs {
   readonly references: TurnLaunchReferencePort;
   /** The approval leases held now: one per run from claim win to its end. */
   leases(): number;
+  /**
+   * L2-1': whether an accepted run of this id is live here. A run that
+   * completed but whose end the I2 writer has not recorded yet is not, so
+   * its Stop still sees `accepted` and refuses `provider_stop` (fail closed).
+   */
+  holdsRun(turnRunId: string): boolean;
+  /**
+   * L2-1': cancels an accepted run's provider turn (its binding's revoke);
+   * false when no accepted run of this id is live here.
+   */
+  stopRun(turnRunId: string): boolean;
   handoff(host: {
     readonly getRepository: () => ChatStateV2Repository | undefined;
     readonly ownership: DaemonChatTurnOwnership;
@@ -77,6 +88,8 @@ export function createDaemonChatTurnHandoffs(
       authority.isAdmitted(admissionId, key, policyRevision),
     servesRoute: () => false,
   };
+  /** L2-1': the accepted runs' bindings, until each run's result settles. */
+  const live = new Map<string, { revoke(): unknown }>();
   const release = (turnRunId: string): void => {
     const lease = leases.get(turnRunId);
     if (!lease) return;
@@ -89,6 +102,14 @@ export function createDaemonChatTurnHandoffs(
     authority,
     references,
     leases: () => leases.size,
+    holdsRun: (turnRunId) => live.has(turnRunId),
+    stopRun: (turnRunId) => {
+      const binding = live.get(turnRunId);
+      if (!binding) return false;
+      live.delete(turnRunId);
+      binding.revoke();
+      return true;
+    },
     handoff:
       ({ getRepository, ownership }): DaemonChatTurnHandoff =>
       async ({ key, attemptRef, turnRunId, intent }) => {
@@ -124,6 +145,7 @@ export function createDaemonChatTurnHandoffs(
           .catch(() => undefined)
           .finally(() => {
             ended = true;
+            live.delete(turnRunId);
             release(turnRunId);
             if (accepted)
               ownership.publish(scope, {
@@ -140,6 +162,7 @@ export function createDaemonChatTurnHandoffs(
         const consumed = await binding.consume();
         if (consumed === 'accepted') {
           accepted = true;
+          if (!ended) live.set(turnRunId, binding);
           // The wake producer: a later claim on this chat parks behind it.
           if (!ended)
             ownership.publish(scope, {

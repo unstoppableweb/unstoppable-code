@@ -8,10 +8,16 @@ import {
 } from '../../kernel/runtime-profile-graph';
 import { CanopyOperationError } from '../../runtime/errors';
 import type { VaultIoClass, VaultMutationStep } from '../../vault/contracts';
+import {
+  GITHUB_PAT_FAMILY_ROW,
+  servedVaultFamilySeed,
+  type DaemonVaultFamilyRow,
+  type VaultCredentialKind,
+} from './families';
 import type {
-  GitHubCredentialAuthority,
   GitHubCredentialIdentity,
   GitHubCredentialMutation,
+  VaultFamilyAuthority,
 } from './github-credential-authority';
 
 function refused(
@@ -35,6 +41,7 @@ function unsupported(): never {
   });
 }
 function result(
+  credentialKind: VaultCredentialKind,
   outcome: GitHubCredentialMutation,
   configured: boolean,
 ): CoreIntegrationCredentialResult {
@@ -43,7 +50,7 @@ function result(
     outcome.kind === 'unchanged' ||
     (!configured && outcome.kind === 'absent')
   )
-    return { credentialKind: 'github.pat', configured };
+    return { credentialKind, configured };
   if (
     outcome.kind === 'blocked' &&
     ['locked', 'key_missing', 'unavailable'].includes(outcome.reason)
@@ -52,14 +59,53 @@ function result(
   throw refused(configured ? 'writeFailed' : 'removeFailed');
 }
 
+/** One `credential.set` family a core serves: its row, authority and generation. */
+export interface IntegrationCredentialFamily {
+  readonly row: DaemonVaultFamilyRow;
+  readonly authority: VaultFamilyAuthority;
+  readonly legacyGeneration: (
+    source: GitHubCredentialIdentity,
+  ) => Promise<string | null>;
+}
+
+/** The PAT alone (CAN-4415); see {@link createIntegrationCredentialFamiliesModule}. */
 export function createIntegrationCredentialModule(options: {
-  readonly authority: GitHubCredentialAuthority;
+  readonly authority: VaultFamilyAuthority;
   readonly identity: GitHubCredentialIdentity;
   readonly legacyGeneration: (
     source: GitHubCredentialIdentity,
   ) => Promise<string | null>;
 }): RuntimeModule {
+  return createIntegrationCredentialFamiliesModule({
+    identity: options.identity,
+    families: [
+      {
+        row: GITHUB_PAT_FAMILY_ROW,
+        authority: options.authority,
+        legacyGeneration: options.legacyGeneration,
+      },
+    ],
+  });
+}
+
+/**
+ * `credential.set` / `clear` by kind (CAN-10238): the kind names one active
+ * row's family; a reserved, unserved or unknown kind is
+ * `capability_unavailable`. The result echoes the kind.
+ */
+export function createIntegrationCredentialFamiliesModule(options: {
+  readonly identity: GitHubCredentialIdentity;
+  readonly families: readonly IntegrationCredentialFamily[];
+}): RuntimeModule {
   const identity = { ...options.identity };
+  const served = new Map<VaultCredentialKind, IntegrationCredentialFamily>();
+  for (const family of options.families) {
+    const { wire } = family.row;
+    if (family.row.state !== 'active' || wire.op !== 'credential.set') continue;
+    if (served.has(wire.kind))
+      throw new Error('Two credential families claim one kind.');
+    served.set(wire.kind, family);
+  }
   return defineRuntimeModule({
     name: 'core.integration.credentials',
     plane: 'core',
@@ -79,11 +125,15 @@ export function createIntegrationCredentialModule(options: {
           expectedLegacyGeneration,
           ifAbsent,
         }) => {
-          if (credentialKind !== 'github.pat') return unsupported();
+          const family = served.get(credentialKind);
+          if (!family) return unsupported();
+          // A seed this core doesn't serve for the row is unavailable.
+          if (ifAbsent && servedVaultFamilySeed(family.row) === null)
+            return unsupported();
           if (!expectedLegacyGeneration) throw refused('writeFailed');
           let generation: string | null;
           try {
-            generation = await options.legacyGeneration(identity);
+            generation = await family.legacyGeneration(identity);
           } catch {
             throw refused('storageUnavailable');
           }
@@ -97,9 +147,10 @@ export function createIntegrationCredentialModule(options: {
           };
           try {
             return result(
+              credentialKind,
               await (ifAbsent
-                ? options.authority.importIfAbsent(write)
-                : options.authority.set(write)),
+                ? family.authority.importIfAbsent(write)
+                : family.authority.set(write)),
               true,
             );
           } finally {
@@ -107,8 +158,9 @@ export function createIntegrationCredentialModule(options: {
           }
         },
         'core.integration.credential.clear': async ({ credentialKind }) => {
-          if (credentialKind !== 'github.pat') return unsupported();
-          return result(await options.authority.clear(), false);
+          const family = served.get(credentialKind);
+          if (!family) return unsupported();
+          return result(credentialKind, await family.authority.clear(), false);
         },
       },
     },

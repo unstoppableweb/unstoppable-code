@@ -56,6 +56,7 @@ import {
   type PipelineLocalMetadata,
 } from '../pipelines/pipeline-local-metadata-store';
 import {
+  grantsAuthority,
   runsAsAuthor,
   type OwnedPipelineFacts,
 } from './chat-automation-native-grant';
@@ -337,13 +338,13 @@ export function pipelineOwnerRecord(
 /**
  * Whether an agent wrote the pipeline and main granted its runs authority
  * (CAN-5479). A person's own grant protects nothing on their runs, so it
- * isn't one.
+ * isn't one, and neither is a grant of approvals alone (`grantsAuthority`).
  */
 export function isAgentGrantedPipeline(
   metadata: PipelineLocalMetadata,
 ): boolean {
   return (
-    metadata.agentAuthor !== undefined && metadata.nativeGrant !== undefined
+    metadata.agentAuthor !== undefined && grantsAuthority(metadata.nativeGrant)
   );
 }
 
@@ -454,10 +455,10 @@ export function installSuccessor(
  * from denied agents whichever record is deleted. Returns whether the
  * pipeline is hidden, or needs no hiding.
  */
-export function hideOrchestratorPipelineForSchedule(
+export async function hideOrchestratorPipelineForSchedule(
   activities: readonly ScheduledActivity[],
   pipelineId: string,
-): boolean {
+): Promise<boolean> {
   const metadata = userPipelineMetadata(pipelineId);
   if (metadata.agentHidden === true) return true;
   const owner = pipelineOwnerRecord(activities, pipelineId, metadata);
@@ -512,9 +513,9 @@ export async function handOffInstall(
     await dropCopy();
     return undefined;
   }
-  setUserPipelineOwnerAutomation(pipelineId, successor.id);
+  await setUserPipelineOwnerAutomation(pipelineId, successor.id);
   const undo = async (): Promise<void> => {
-    setUserPipelineOwnerAutomation(pipelineId, owner.id);
+    await setUserPipelineOwnerAutomation(pipelineId, owner.id);
     await dropCopy();
   };
   if (userPipelineMetadata(pipelineId).ownerAutomationId !== successor.id) {
@@ -528,12 +529,12 @@ export async function handOffInstall(
  * After a write that left `pipelineId` with more than one schedule, marks
  * its workflow, so a sourceless schedule still finds it when its owner goes.
  */
-export function markSharedWorkflowPage(
+export async function markSharedWorkflowPage(
   activities: readonly ScheduledActivity[],
   pipelineId: string,
-): void {
+): Promise<void> {
   if (pipelineSchedules(activities, pipelineId).length > 1)
-    markUserPipelineWorkflowPage(pipelineId);
+    await markUserPipelineWorkflowPage(pipelineId);
 }
 
 /**
@@ -544,10 +545,10 @@ export function markSharedWorkflowPage(
  * already owns, one kept as a workflow page, and one another record also
  * runs are left alone. Returns whether this call recorded the marker.
  */
-export function claimInstalledPipeline(
+export async function claimInstalledPipeline(
   activities: readonly ScheduledActivity[],
   activity: ScheduledActivity,
-): boolean {
+): Promise<boolean> {
   const { action } = activity;
   // Wherever it runs: every user workflow's page edits each schedule's
   // destination (CAN-5782), so a project or task target claims it too.
@@ -605,13 +606,13 @@ export function pipelineClaimSettled(
  * unless {@link pipelineClaimSettled}. Returns whether this call recorded
  * the marker.
  */
-export function claimPipelineForSchedule(
+export async function claimPipelineForSchedule(
   activities: readonly ScheduledActivity[],
   activity: ScheduledActivity,
   pipelineId: string,
-): boolean {
+): Promise<boolean> {
   if (pipelineClaimSettled(activities, activity, pipelineId)) return false;
-  setUserPipelineOwnerAutomation(pipelineId, activity.id);
+  await setUserPipelineOwnerAutomation(pipelineId, activity.id);
   return userPipelineMetadata(pipelineId).ownerAutomationId === activity.id;
 }
 
@@ -721,7 +722,7 @@ export function usesInputOnlyInRunScripts(
 export function reconcileInstalledPipelineOwner(
   activities: readonly ScheduledActivity[],
   activity: ScheduledActivity,
-): boolean {
+): Promise<boolean> {
   return claimInstalledPipeline(activities, activity);
 }
 
@@ -799,7 +800,7 @@ export function releaseOwnedPipeline(
   owner: Pick<ScheduledActivity, 'id' | 'action'>,
   pipelineId: string,
   lastScheduleValues?: WorkflowScheduleValues,
-): boolean {
+): Promise<boolean> {
   return releaseUserPipelineOwnerAutomation(pipelineId, {
     agentHidden: ownsOrchestratorPromptPipeline(owner),
     ...(lastScheduleValues ? { lastScheduleValues } : {}),
@@ -813,9 +814,9 @@ export const WORKFLOW_RELEASE_FAILED =
 /** A release an update runs once nothing can refuse it, and its undo. */
 export interface OwnedPipelineRelease {
   /** `false` when the release didn't persist; the update refuses then. */
-  release: () => boolean;
+  release: () => Promise<boolean>;
   /** Names the owner again, after the update's write failed. */
-  restore: () => void;
+  restore: () => Promise<void>;
 }
 
 /**
@@ -892,7 +893,7 @@ export function keptWorkflowPipeline(
 export function keepLastScheduleValues(
   pipelineId: string,
   lastScheduleValues: WorkflowScheduleValues,
-): boolean {
+): Promise<boolean> {
   return releaseUserPipelineOwnerAutomation(pipelineId, {
     agentHidden: false,
     lastScheduleValues,
@@ -1133,7 +1134,7 @@ export async function copyWorkflowPageFacts(
     first?.action.type === 'worktree_pipeline'
       ? scheduleValuesOf(first.action)
       : metadata.lastScheduleValues;
-  const recorded = releaseUserPipelineOwnerAutomation(copyId, {
+  const recorded = await releaseUserPipelineOwnerAutomation(copyId, {
     agentHidden:
       metadata.agentHidden === true ||
       (owner !== undefined && ownsOrchestratorPromptPipeline(owner)),

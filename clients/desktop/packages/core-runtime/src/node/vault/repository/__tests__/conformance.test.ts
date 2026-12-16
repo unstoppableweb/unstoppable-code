@@ -1,13 +1,44 @@
+import { createHash } from 'node:crypto';
 import { copyFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createFakeSecretProtection } from '../../../../platform/testing/fake-secret-protection';
-import { openVaultReadRepository } from '../read-repository';
-import { VAULT_STORE_FILE } from '../store';
-import { storeFixtureClock, storeFolder } from './store-fixtures';
+import type {
+  VaultFamilyWriter,
+  VaultRepository,
+} from '../../../../vault/contracts';
+import {
+  openVaultReadRepository,
+  type VaultReadRepository,
+} from '../read-repository';
+import {
+  VAULT_STORE_FILE,
+  type VaultMigrationUpdate,
+  type VaultStore,
+  type VaultStoreFaults,
+} from '../store';
+import {
+  putIntent,
+  storeFixtureClock,
+  storeFolder,
+  writeTestHeader,
+  type StoreFolder,
+} from './store-fixtures';
 import { createDaemonVault } from '../../daemon-vault';
 import { runVaultRepositoryConformance } from '../../../../vault/testing';
 import { createDurableVaultSubject } from './durable-subject';
+import {
+  GITHUB_PAT_OWNED_FAMILY_ROW,
+  type DaemonVaultFamilyRow,
+} from '../../families';
+import {
+  createVaultFamilyAuthority,
+  type VaultFamilyAuthority,
+} from '../../github-credential-authority';
+import {
+  VAULT_FAMILY_CLEARED,
+  type VaultFamilyJournal,
+} from '../family-custody';
 
 // The shared V0 kit, unchanged, on the durable store (CAN-5448).
 runVaultRepositoryConformance({ describe, it }, createDurableVaultSubject);
@@ -84,6 +115,32 @@ describe('native startup durable refusal', () => {
     },
   );
 
+  // CAN-9055 B3: a key slot write that outlasts the read budget refuses the
+  // migration slot, so the daemon declines the copy instead of stalling it.
+  it('refuses the migration slot when its key write outlasts the read budget', async () => {
+    const dir = storeFolder();
+    const kit = createFakeSecretProtection({ backend: 'macos_keychain' });
+    const write = jest.spyOn(kit.port, 'writeKeySlot');
+    kit.inject({ kind: 'abort' });
+    const vault = createDaemonVault({
+      secureDataRoot: dir.root,
+      platform: { os: 'darwin', secureFiles: dir.secureFiles },
+      slots: kit.port,
+      migrationSlots: ['remote-control-device-key'],
+      readTimeoutMs: 50,
+    });
+    try {
+      await expect(
+        vault.migrationSlot('remote-control-device-key'),
+      ).rejects.toThrow();
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(write.mock.calls[0]?.[2].signal.aborted).toBe(true);
+    } finally {
+      await vault.dispose();
+      dir.remove();
+    }
+  });
+
   it('a copied foreign vault refuses key use without creating a replacement slot', async () => {
     const source = storeFolder();
     const target = storeFolder();
@@ -128,6 +185,1314 @@ describe('native startup durable refusal', () => {
     } finally {
       source.remove();
       target.remove();
+    }
+  });
+});
+
+// CAN-10265 CF-0b (r6 §6 C′, q-15 "a"): each family's custody record lives in
+// its `slot_migration_v1:<family>` row and commits in the same transaction as
+// the family's put or delete intent; `owned` custody and the fenced clear.
+describe('family custody journal (CF-0b)', () => {
+  const SLOT = 'test.family';
+  const custody = (
+    expected: string | null,
+    next: string,
+    slot = SLOT,
+  ): VaultMigrationUpdate => ({ expected, next, slot, custody: true });
+  const metaRows = (store: VaultStore): unknown[] =>
+    store
+      .listIntents()
+      .map((intent) => intent.idempotencyKey)
+      .concat(store.readMigrationJournal(SLOT) ?? []);
+
+  describe('store', () => {
+    let dir: StoreFolder;
+    beforeEach(() => {
+      dir = storeFolder();
+    });
+    afterEach(() => dir.remove());
+
+    it('writes the record and the intent in one transaction, and refuses both on a stale record', async () => {
+      const store = await dir.opened();
+      try {
+        writeTestHeader(store);
+        expect(
+          store.recordIntent(putIntent('a'), custody(null, 'one')),
+        ).toMatchObject({
+          kind: 'written',
+        });
+        expect(metaRows(store)).toEqual(['a', 'one']);
+        // A stale expected value refuses the intent with the record.
+        expect(
+          store.recordIntent(putIntent('b'), custody(null, 'two')),
+        ).toEqual({
+          kind: 'not_written',
+          step: 'precondition',
+        });
+        const remove = {
+          ...putIntent('c', 'entry-a'),
+          kind: 'delete' as const,
+          expectedRevision: 0,
+        };
+        expect(store.recordIntent(remove, custody('stale', 'stale'))).toEqual({
+          kind: 'not_written',
+          step: 'precondition',
+        });
+        // A delete's fence leaves the record as it was.
+        expect(store.recordIntent(remove, custody('one', 'one'))).toMatchObject(
+          {
+            kind: 'written',
+          },
+        );
+        expect(metaRows(store)).toEqual(['a', 'c', 'one']);
+      } finally {
+        store.close();
+      }
+    });
+
+    it.each([
+      ['another family', custody(null, 'x', 'other.family'), putIntent('k')],
+      ["Copilot's rows", custody(null, 'x', 'copilot-account'), putIntent('k')],
+      [
+        'a copy slot',
+        { ...custody(null, 'x'), copy: true as const },
+        putIntent('k'),
+      ],
+      ['a retirement', { ...custody(null, 'x'), retire: 1 }, putIntent('k')],
+      ['an import key', custody(null, 'x'), putIntent(`migration:${SLOT}:k`)],
+    ])('refuses a custody record bound to %s', async (_name, update, draft) => {
+      const store = await dir.opened();
+      try {
+        writeTestHeader(store);
+        expect(store.recordIntent(draft, update)).toEqual({
+          kind: 'not_written',
+          step: 'precondition',
+        });
+        expect(store.listIntents()).toEqual([]);
+        expect(store.readMigrationJournal(SLOT)).toBeNull();
+        expect(store.readMigrationJournal('other.family')).toBeNull();
+      } finally {
+        store.close();
+      }
+    });
+
+    // The crash matrix: a fault before the sync, a lost sync, and a sync that
+    // landed but reported failure. Only a reopen shows the uncertain two.
+    it.each([
+      ['before the sync', 'beforeSync', false],
+      ['in a lost sync', 'lost', false],
+      ['in a sync that landed', 'landed', true],
+    ] as const)(
+      'lands the record with its intent or neither, faulted %s',
+      async (_name, fault, lands) => {
+        let armed = false;
+        const faults: VaultStoreFaults = {
+          beforeSync: () => {
+            if (armed && fault === 'beforeSync') throw new Error('injected');
+          },
+          sync: (commit) => {
+            if (!armed || fault === 'beforeSync') return commit();
+            if (fault === 'landed') commit();
+            throw new Error('injected');
+          },
+        };
+        const store = await dir.opened(faults);
+        try {
+          writeTestHeader(store);
+          armed = true;
+          const written = store.recordIntent(
+            putIntent('a'),
+            custody(null, 'one'),
+          );
+          armed = false;
+          expect(written.kind).toBe(
+            fault === 'beforeSync' ? 'not_written' : 'uncertain',
+          );
+          if (fault !== 'beforeSync') expect(store.reopen()).toBe(true);
+          expect(metaRows(store)).toEqual(lands ? ['a', 'one'] : []);
+        } finally {
+          store.close();
+        }
+      },
+    );
+  });
+
+  const identity = { brandId: 'canopy', build: 'development' };
+  const generation = (value: string): string =>
+    createHash('sha256').update(value).digest('hex');
+  interface Subject {
+    readonly store: VaultStore;
+    readonly reader: VaultReadRepository;
+    readonly journal: VaultFamilyJournal;
+    readonly writer: VaultFamilyWriter;
+    readonly legacy: { current: string | null };
+    readonly authority: VaultFamilyAuthority;
+    readonly folder: string;
+    readonly kit: ReturnType<typeof createFakeSecretProtection>;
+    stored(): Promise<string | null>;
+    /** Closes the store and keeps its files. */
+    close(): void;
+    /** Closes, runs `edit` on the file, and opens it again with the same key. */
+    restart(edit: (db: DatabaseSync) => void): Promise<Subject>;
+    /** Closes, writes through a reader without the family's journal, and reopens. */
+    unbound(
+      write: (writer: VaultFamilyWriter) => Promise<unknown>,
+    ): Promise<Subject>;
+    dispose(): void;
+  }
+  async function subject(
+    row: DaemonVaultFamilyRow = GITHUB_PAT_OWNED_FAMILY_ROW,
+    faults?: VaultStoreFaults,
+    from?: {
+      readonly dir: StoreFolder;
+      readonly kit: ReturnType<typeof createFakeSecretProtection>;
+    },
+    minProbeIntervalMs?: number,
+  ): Promise<Subject> {
+    const dir = from?.dir ?? storeFolder();
+    const kit =
+      from?.kit ?? createFakeSecretProtection({ backend: 'macos_keychain' });
+    const store = await dir.opened(faults);
+    const opened = await openVaultReadRepository({
+      store,
+      slots: kit.port,
+      signal: new AbortController().signal,
+      clock: storeFixtureClock,
+      minProbeIntervalMs,
+    });
+    if (opened.kind !== 'opened') throw new Error('Initialization refused');
+    const reader = opened.vault;
+    const journal = reader.openFamilyJournal(row.family);
+    if (!journal) throw new Error('No custody journal');
+    const writer = reader.writer(row.family);
+    const legacy = { current: 'ciphertext one' as string | null };
+    const authority = createVaultFamilyAuthority({
+      row,
+      identity,
+      repository: () => Promise.resolve(reader.repository),
+      probeKeyIfDue: () => reader.probeKeyIfDue(),
+      writer: () => Promise.resolve(writer),
+      journal: () => Promise.resolve(journal),
+      legacyGeneration: () =>
+        Promise.resolve(legacy.current && generation(legacy.current)),
+    });
+    return {
+      store,
+      reader,
+      journal,
+      writer,
+      legacy,
+      authority,
+      folder: dir.folder,
+      kit,
+      async stored(): Promise<string | null> {
+        const resolved = await authority.resolve(
+          row.readPurposes[0] ?? 'git-push',
+        );
+        if (resolved.kind !== 'available') return null;
+        const value = Buffer.from(resolved.material).toString('utf8');
+        resolved.material.fill(0);
+        return value;
+      },
+      close(): void {
+        reader.dispose();
+        store.close();
+      },
+      async restart(edit): Promise<Subject> {
+        reader.dispose();
+        store.close();
+        const db = new DatabaseSync(join(dir.folder, VAULT_STORE_FILE));
+        try {
+          edit(db);
+        } finally {
+          db.close();
+        }
+        return subject(row, faults, { dir, kit });
+      },
+      async unbound(write): Promise<Subject> {
+        reader.dispose();
+        store.close();
+        const raw = await dir.opened();
+        const opened = await openVaultReadRepository({
+          store: raw,
+          slots: kit.port,
+          signal: new AbortController().signal,
+          clock: storeFixtureClock,
+        });
+        if (opened.kind !== 'opened') throw new Error('Initialization refused');
+        try {
+          await write(opened.vault.writer(row.family));
+        } finally {
+          opened.vault.dispose();
+          raw.close();
+        }
+        return subject(row, faults, { dir, kit });
+      },
+      dispose(): void {
+        reader.dispose();
+        store.close();
+        dir.remove();
+      },
+    };
+  }
+  const write = (
+    target: Subject,
+    secret: string,
+    ifAbsent = false,
+  ): ReturnType<VaultFamilyAuthority['set']> => {
+    const input = {
+      source: identity,
+      legacyGeneration: target.legacy.current
+        ? generation(target.legacy.current)
+        : 'gone',
+      material: Buffer.from(secret),
+    };
+    return ifAbsent
+      ? target.authority.importIfAbsent(input)
+      : target.authority.set(input);
+  };
+
+  it('owns the PAT: the record commits with each put, names its pin, and outlives the legacy file', async () => {
+    const target = await subject();
+    try {
+      await expect(write(target, 'first-pat')).resolves.toEqual({
+        kind: 'committed',
+      });
+      const [entry] = await target.reader.repository.list();
+      expect(entry).toMatchObject({
+        family: 'github-pat.owned',
+        label: 'GitHub',
+        revision: 0,
+      });
+      const read = target.journal.read();
+      expect(read).toMatchObject({
+        kind: 'read',
+        record: {
+          version: 1,
+          family: 'github-pat.owned',
+          revision: 1,
+          custody: 'owned',
+          fence: {
+            source: identity,
+            pin: { ref: entry?.ref, revision: 0 },
+            legacyGeneration: generation('ciphertext one'),
+          },
+        },
+      });
+      await expect(write(target, 'second-pat')).resolves.toEqual({
+        kind: 'committed',
+      });
+      expect(target.journal.read()).toMatchObject({
+        record: { revision: 2, fence: { pin: { revision: 1 } } },
+      });
+      // Owned: the vault copy is authoritative, so a new legacy generation
+      // or a removed legacy file never deletes it.
+      target.legacy.current = 'ciphertext two';
+      expect(await target.stored()).toBe('second-pat');
+      target.legacy.current = null;
+      expect(await target.stored()).toBe('second-pat');
+      expect(await target.reader.repository.list()).toHaveLength(1);
+    } finally {
+      target.dispose();
+    }
+  });
+
+  // Every journaled entry point classifies the family the same way (§3 rule
+  // 2): custody × state × operation, each from a fresh vault. A seed writes
+  // `legacy`, a set `typed`; `after` is the next resolve.
+  const MIRROR_ROW: DaemonVaultFamilyRow = {
+    ...GITHUB_PAT_OWNED_FAMILY_ROW,
+    state: 'active',
+    custody: 'mirror',
+    seed: 'converge',
+  };
+  type Mutation = Awaited<ReturnType<VaultFamilyAuthority['set']>>;
+  /** A string is an available resolve of that secret. */
+  type Expected = Mutation | string;
+  const OPERATIONS = ['resolve', 'set', 'seed', 'clear'] as const;
+  type FamilyOperation = (typeof OPERATIONS)[number];
+  const committed = { kind: 'committed' } as const;
+  const unchanged = { kind: 'unchanged' } as const;
+  const missing = { kind: 'absent', reason: 'absent' } as const;
+  const stale = { kind: 'absent', reason: 'stale' } as const;
+  const unconfirmed = { kind: 'blocked', reason: 'unconfirmed' } as const;
+  const unavailable = { kind: 'blocked', reason: 'unavailable' } as const;
+  const unparsed = {
+    ...unavailable,
+    fenceReadFailure: 'parse_failed',
+  } as const;
+  const keyless = { kind: 'blocked', reason: 'locked' } as const;
+  interface Commits {
+    readonly faults: VaultStoreFaults;
+    /** Fails the entry commit (the second store write) of the next write. */
+    failNext(): void;
+  }
+  function commits(): Commits {
+    let writes = 0;
+    let fail = false;
+    return {
+      faults: {
+        beforeWrite: (): void => {
+          writes += 1;
+          if (fail && writes === 2) {
+            fail = false;
+            throw new Error('injected commit');
+          }
+        },
+      },
+      failNext(): void {
+        writes = 0;
+        fail = true;
+      },
+    };
+  }
+  async function failing(
+    fault: Commits,
+    run: () => Promise<Mutation>,
+  ): Promise<void> {
+    fault.failNext();
+    await expect(run()).resolves.toMatchObject(unavailable);
+  }
+  async function outcome(
+    target: Subject,
+    operation: FamilyOperation,
+  ): Promise<Expected> {
+    if (operation === 'set') return write(target, 'typed');
+    if (operation === 'seed') return write(target, 'legacy', true);
+    if (operation === 'clear') return target.authority.clear();
+    const resolved = await target.authority.resolve('git-push');
+    if (resolved.kind !== 'available') return resolved;
+    const value = Buffer.from(resolved.material).toString('utf8');
+    resolved.material.fill(0);
+    return value;
+  }
+  type Setup = (
+    target: Subject,
+    fault: Commits,
+    row: DaemonVaultFamilyRow,
+  ) => Promise<Subject>;
+  const held: Setup = async (target) => {
+    await expect(write(target, 'held')).resolves.toEqual(committed);
+    return target;
+  };
+  const FAMILY_STATES: Readonly<Record<string, Setup>> = {
+    unwritten: (target) => Promise.resolve(target),
+    // A record and no entry.
+    cleared: async (target) => {
+      await write(target, 'old');
+      await expect(target.authority.clear()).resolves.toEqual(committed);
+      return target;
+    },
+    // Cleared before any write: only the marker (finding 1).
+    'cleared before any write': async (target) => {
+      await expect(target.authority.clear()).resolves.toEqual(committed);
+      expect(target.journal.readStored()).toBe(VAULT_FAMILY_CLEARED);
+      return target;
+    },
+    held,
+    'held, legacy file moved': async (target) => {
+      await held(target, commits(), GITHUB_PAT_OWNED_FAMILY_ROW);
+      target.legacy.current = 'ciphertext two';
+      return target;
+    },
+    // A seed's create whose entry commit failed (finding 2).
+    'placeholder by seed': async (target, fault) => {
+      await failing(fault, () => write(target, 'never committed', true));
+      return target;
+    },
+    // Its replace of that placeholder failed too: the record names revision 1.
+    'placeholder by seed, replace failed': async (target, fault) => {
+      await failing(fault, () => write(target, 'never committed', true));
+      await failing(fault, () => write(target, 'never committed', true));
+      return target;
+    },
+    // A seed committed; a set's replace failed over its bytes.
+    'seeded, set failed': async (target, fault) => {
+      await expect(write(target, 'old', true)).resolves.toEqual(committed);
+      await failing(fault, () => write(target, 'never committed'));
+      return target;
+    },
+    // Seeded, cleared, then a set whose create failed (L5).
+    'placeholder by set': async (target, fault) => {
+      await write(target, 'old', true);
+      await expect(target.authority.clear()).resolves.toEqual(committed);
+      await failing(fault, () => write(target, 'never committed'));
+      return target;
+    },
+    'pinned, corrupt': async (target) => {
+      await held(target, commits(), GITHUB_PAT_OWNED_FAMILY_ROW);
+      return target.restart((db) =>
+        db.exec('UPDATE vault_entries SET tag = zeroblob(16)'),
+      );
+    },
+    // A replace whose entry commit failed: the record names a later revision.
+    unpinned: async (target, fault) => {
+      await held(target, fault, GITHUB_PAT_OWNED_FAMILY_ROW);
+      await failing(fault, () => write(target, 'never committed'));
+      return target;
+    },
+    damaged: async (target) => {
+      await held(target, commits(), GITHUB_PAT_OWNED_FAMILY_ROW);
+      return target.unbound((writer) =>
+        writer.put({
+          entryId: null,
+          expectedRevision: null,
+          family: 'github-pat.owned',
+          label: 'GitHub',
+          material: Buffer.from('second'),
+          expiresAt: null,
+          idempotencyKey: 'second-create',
+        }),
+      );
+    },
+    unreadable: async (target) => {
+      await held(target, commits(), GITHUB_PAT_OWNED_FAMILY_ROW);
+      expect(
+        target.store.writeMigrationJournal({
+          expected: target.journal.readStored(),
+          next: 'a record this build cannot read',
+          slot: 'github-pat.owned',
+        }).kind,
+      ).toBe('written');
+      return target;
+    },
+    // The other custody's authority wrote it (L2).
+    'other custody': async (target, _fault, row) => {
+      const other = createVaultFamilyAuthority({
+        row: row.custody === 'owned' ? MIRROR_ROW : GITHUB_PAT_OWNED_FAMILY_ROW,
+        identity,
+        repository: () => Promise.resolve(target.reader.repository),
+        probeKeyIfDue: () => target.reader.probeKeyIfDue(),
+        writer: () => Promise.resolve(target.writer),
+        journal: () => Promise.resolve(target.journal),
+        legacyGeneration: () => Promise.resolve(generation('ciphertext one')),
+      });
+      await expect(
+        other.set({
+          source: identity,
+          legacyGeneration: generation('ciphertext one'),
+          material: Buffer.from('held'),
+        }),
+      ).resolves.toEqual(committed);
+      return target;
+    },
+    locked: async (target) => {
+      await held(target, commits(), GITHUB_PAT_OWNED_FAMILY_ROW);
+      target.kit.inject({ kind: 'locked' });
+      return target.restart(() => undefined);
+    },
+  };
+  /** Per state: resolve, set, seed, clear. */
+  const FAMILY_TABLE: Readonly<
+    Record<
+      'owned' | 'mirror',
+      Readonly<
+        Record<string, readonly [Expected, Mutation, Mutation, Mutation]>
+      >
+    >
+  > = {
+    owned: {
+      unwritten: [missing, committed, committed, committed],
+      cleared: [missing, committed, stale, committed],
+      'cleared before any write': [missing, committed, stale, committed],
+      held: ['held', committed, unchanged, committed],
+      'held, legacy file moved': ['held', committed, unchanged, committed],
+      'placeholder by seed': [unconfirmed, committed, committed, committed],
+      'placeholder by seed, replace failed': [
+        unconfirmed,
+        committed,
+        committed,
+        committed,
+      ],
+      // Never a seed's to replace: a set wrote after it.
+      'seeded, set failed': [unconfirmed, committed, unconfirmed, committed],
+      'placeholder by set': [unconfirmed, committed, unconfirmed, committed],
+      // The write path refuses to replace a corrupt revision: clear, then set.
+      'pinned, corrupt': [unavailable, unavailable, unavailable, committed],
+      unpinned: [unconfirmed, committed, unconfirmed, committed],
+      damaged: [unconfirmed, unconfirmed, unconfirmed, committed],
+      unreadable: [unparsed, committed, unparsed, committed],
+      'other custody': [unparsed, committed, unparsed, committed],
+      locked: [keyless, keyless, keyless, committed],
+    },
+    mirror: {
+      unwritten: [missing, committed, committed, committed],
+      cleared: [missing, committed, committed, committed],
+      'cleared before any write': [missing, committed, committed, committed],
+      held: ['held', committed, unchanged, committed],
+      'held, legacy file moved': [stale, committed, committed, committed],
+      'placeholder by seed': [unconfirmed, committed, committed, committed],
+      // Unpinned under converge: resolve deletes it.
+      'placeholder by seed, replace failed': [
+        stale,
+        committed,
+        committed,
+        committed,
+      ],
+      'seeded, set failed': [stale, committed, committed, committed],
+      'placeholder by set': [unconfirmed, committed, committed, committed],
+      'pinned, corrupt': [unavailable, unavailable, unavailable, committed],
+      unpinned: [stale, committed, committed, committed],
+      damaged: [unconfirmed, unconfirmed, unconfirmed, committed],
+      unreadable: [unparsed, committed, unparsed, committed],
+      'other custody': [unparsed, committed, unparsed, committed],
+      locked: [keyless, keyless, keyless, committed],
+    },
+  };
+  /** The next resolve: what a commit wrote, or the state's own resolve. */
+  function after(
+    operation: FamilyOperation,
+    result: Expected,
+    before: Expected,
+  ): Expected {
+    if (typeof result !== 'string' && result.kind === 'committed')
+      return operation === 'set'
+        ? 'typed'
+        : operation === 'seed'
+          ? 'legacy'
+          : missing;
+    // A resolve that reports stale has deleted the copy.
+    if (operation === 'resolve')
+      return typeof result !== 'string' && result.kind === 'absent'
+        ? missing
+        : result;
+    return before;
+  }
+
+  it.each(
+    (['owned', 'mirror'] as const).flatMap((custody) =>
+      Object.entries(FAMILY_TABLE[custody]).flatMap(([state, expected]) =>
+        OPERATIONS.map(
+          (operation, index) =>
+            [custody, state, operation, expected[index], expected[0]] as const,
+        ),
+      ),
+    ),
+  )(
+    'classifies a journaled family: %s custody, %s, %s',
+    async (custody, state, operation, expected, before) => {
+      const row =
+        custody === 'owned' ? GITHUB_PAT_OWNED_FAMILY_ROW : MIRROR_ROW;
+      const setup = FAMILY_STATES[state];
+      if (!setup) throw new Error(`No setup for ${state}`);
+      const fault = commits();
+      let target = await subject(row, fault.faults);
+      try {
+        target = await setup(target, fault, row);
+        await expect(outcome(target, operation)).resolves.toEqual(expected);
+        if (expected === undefined) throw new Error('No expectation');
+        await expect(outcome(target, 'resolve')).resolves.toEqual(
+          after(operation, expected, before),
+        );
+      } finally {
+        target.dispose();
+      }
+    },
+  );
+
+  it('resolves a pinned copy on the first try once the due probe loads the key', async () => {
+    const dir = storeFolder();
+    const kit = createFakeSecretProtection({ backend: 'macos_keychain' });
+    const from = { dir, kit };
+    let target = await subject(GITHUB_PAT_OWNED_FAMILY_ROW, undefined, from);
+    try {
+      await expect(write(target, 'held')).resolves.toEqual(committed);
+      target.close();
+      kit.inject({ kind: 'locked' });
+      // Every probe is due, so the resolve's own probe is the one that unlocks.
+      target = await subject(GITHUB_PAT_OWNED_FAMILY_ROW, undefined, from, 0);
+      expect(await target.reader.repository.list()).toMatchObject([
+        { state: 'locked' },
+      ]);
+      kit.clearFaults();
+      await expect(outcome(target, 'resolve')).resolves.toBe('held');
+    } finally {
+      target.dispose();
+    }
+  });
+
+  it.each([
+    ['an unwritten family', false, false],
+    ['the cleared marker', false, true],
+    ['a record', true, true],
+    ['a copy another clear deleted first', true, false],
+  ] as const)(
+    'refuses a clear over %s once another authority saved after it listed the family (q-6)',
+    async (_name, written, clearedFirst) => {
+      let race: (() => Promise<void>) | null = null;
+      const target = await subject();
+      try {
+        if (written) await write(target, 'old');
+        if (clearedFirst)
+          await expect(target.authority.clear()).resolves.toEqual(committed);
+        const repository = target.reader.repository;
+        const raced: VaultRepository = {
+          get: (ref) => repository.get(ref),
+          list: async () => {
+            const rows = await repository.list();
+            const run = race;
+            race = null;
+            await run?.();
+            return rows;
+          },
+          admit: (pin) => repository.admit(pin),
+          status: () => repository.status(),
+        };
+        const clearing = createVaultFamilyAuthority({
+          row: GITHUB_PAT_OWNED_FAMILY_ROW,
+          identity,
+          repository: () => Promise.resolve(raced),
+          probeKeyIfDue: () => target.reader.probeKeyIfDue(),
+          writer: () => Promise.resolve(target.writer),
+          journal: () => Promise.resolve(target.journal),
+          legacyGeneration: () => Promise.resolve(generation('ciphertext one')),
+        });
+        race = async (): Promise<void> => {
+          // The listed copy is gone before the clear's own delete runs.
+          if (written && !clearedFirst)
+            await expect(target.authority.clear()).resolves.toEqual(committed);
+          await expect(write(target, 'saved')).resolves.toEqual(committed);
+        };
+        await expect(clearing.clear()).resolves.toEqual(unconfirmed);
+        expect(race).toBeNull();
+        expect(await target.stored()).toBe('saved');
+        // Once nothing races it, the clear deletes the copy.
+        await expect(clearing.clear()).resolves.toEqual(committed);
+        expect(await target.reader.repository.list()).toEqual([]);
+        await expect(write(target, 'legacy', true)).resolves.toEqual(stale);
+      } finally {
+        target.dispose();
+      }
+    },
+  );
+
+  it('leaves the cleared marker when a clear deletes a copy no record names, so a seed stays out', async () => {
+    const fault = commits();
+    let target = await subject(GITHUB_PAT_OWNED_FAMILY_ROW, fault.faults);
+    try {
+      // A placeholder with no record: a failed create whose rows went missing.
+      await failing(fault, () => write(target, 'never committed', true));
+      target = await target.restart((db) =>
+        db.exec(
+          "DELETE FROM vault_meta WHERE key LIKE 'slot_migration_%:github-pat.owned'",
+        ),
+      );
+      expect(target.journal.readStored()).toBeNull();
+      expect(await target.reader.repository.list()).toEqual([
+        expect.objectContaining({ state: 'unconfirmed' }),
+      ]);
+      // The marker commits with the delete intent, so a failed tombstone
+      // leaves it over the copy, which still reads as one no record names.
+      await failing(fault, () => target.authority.clear());
+      expect(target.journal.readStored()).toBe(VAULT_FAMILY_CLEARED);
+      await expect(outcome(target, 'resolve')).resolves.toEqual(unconfirmed);
+      await expect(write(target, 'legacy', true)).resolves.toEqual(unconfirmed);
+      await expect(target.authority.clear()).resolves.toEqual(committed);
+      expect(await target.reader.repository.list()).toEqual([]);
+      expect(target.journal.readStored()).toBe(VAULT_FAMILY_CLEARED);
+      await expect(write(target, 'legacy', true)).resolves.toEqual(stale);
+      await expect(write(target, 'typed')).resolves.toEqual(committed);
+      expect(await target.stored()).toBe('typed');
+    } finally {
+      target.dispose();
+    }
+  });
+
+  it('commits a repeat clear without a store write, so a failing store does not refuse it', async () => {
+    let fail = false;
+    const target = await subject(GITHUB_PAT_OWNED_FAMILY_ROW, {
+      beforeWrite: (): void => {
+        if (fail) throw new Error('injected write');
+      },
+    });
+    try {
+      await write(target, 'old');
+      await expect(target.authority.clear()).resolves.toEqual(committed);
+      fail = true;
+      await expect(target.authority.clear()).resolves.toEqual(committed);
+    } finally {
+      target.dispose();
+    }
+  });
+
+  it('refuses every write of the family that is not bound to its record', async () => {
+    const target = await subject();
+    try {
+      await expect(
+        target.writer.put({
+          entryId: null,
+          expectedRevision: null,
+          family: 'github-pat.owned',
+          label: 'GitHub',
+          material: Buffer.from('unbound'),
+          expiresAt: null,
+          idempotencyKey: 'unbound-put',
+        }),
+      ).resolves.toEqual({ kind: 'refused', reason: 'closure_unrecorded' });
+      expect(await target.reader.repository.list()).toEqual([]);
+      expect(target.journal.readStored()).toBeNull();
+      await expect(write(target, 'bound')).resolves.toEqual({
+        kind: 'committed',
+      });
+      const [entry] = await target.reader.repository.list();
+      if (!entry) throw new Error('No entry');
+      await expect(
+        target.writer.delete({
+          ref: entry.ref,
+          expectedRevision: entry.revision,
+          idempotencyKey: 'unbound-delete',
+        }),
+      ).resolves.toEqual({ kind: 'refused', reason: 'closure_unrecorded' });
+      expect(await target.stored()).toBe('bound');
+    } finally {
+      target.dispose();
+    }
+  });
+
+  it('fences an owned clear by its record: a write committed after the clear read it keeps the newer copy (q-6)', async () => {
+    let race: (() => Promise<void>) | null = null;
+    const target = await subject();
+    try {
+      await expect(write(target, 'older')).resolves.toEqual({
+        kind: 'committed',
+      });
+      const before = target.journal.readStored();
+      // The clear reads the record, then the entries. A write committed
+      // between the two leaves the entry revision the clear deletes current,
+      // so only the record CAS can refuse it.
+      const repository = target.reader.repository;
+      const raced: VaultRepository = {
+        get: (ref) => repository.get(ref),
+        list: async () => {
+          const run = race;
+          race = null;
+          await run?.();
+          return repository.list();
+        },
+        admit: (pin) => repository.admit(pin),
+        status: () => repository.status(),
+      };
+      const authority = (
+        over: VaultRepository,
+      ): ReturnType<typeof createVaultFamilyAuthority> =>
+        createVaultFamilyAuthority({
+          row: GITHUB_PAT_OWNED_FAMILY_ROW,
+          identity,
+          repository: () => Promise.resolve(over),
+          probeKeyIfDue: () => target.reader.probeKeyIfDue(),
+          writer: () => Promise.resolve(target.writer),
+          journal: () => Promise.resolve(target.journal),
+          legacyGeneration: () =>
+            Promise.resolve(
+              target.legacy.current && generation(target.legacy.current),
+            ),
+        });
+      const clearing = authority(raced);
+      // Another authority over the same journal (its own queue) saves.
+      const other = authority(repository);
+      race = async (): Promise<void> => {
+        await expect(
+          other.set({
+            source: identity,
+            legacyGeneration: generation('ciphertext one'),
+            material: Buffer.from('newer'),
+          }),
+        ).resolves.toEqual({ kind: 'committed' });
+      };
+      await expect(clearing.clear()).resolves.toEqual({
+        kind: 'blocked',
+        reason: 'unconfirmed',
+      });
+      expect(race).toBeNull();
+      expect(target.journal.readStored()).not.toBe(before);
+      expect(target.journal.read()).toMatchObject({
+        record: { revision: 2, fence: { pin: { revision: 1 } } },
+      });
+      expect(await target.stored()).toBe('newer');
+      // Once nothing races it, the same clear commits.
+      await expect(clearing.clear()).resolves.toEqual({ kind: 'committed' });
+      expect(await target.reader.repository.list()).toEqual([]);
+      await expect(write(target, 'newest')).resolves.toEqual({
+        kind: 'committed',
+      });
+      // A record that moved without a new entry refuses the delete as well.
+      const moved = target.journal.readStored();
+      race = (): Promise<void> => {
+        expect(
+          target.store.writeMigrationJournal({
+            expected: moved,
+            next: 'a record a write committed meanwhile',
+            slot: 'github-pat.owned',
+          }).kind,
+        ).toBe('written');
+        return Promise.resolve();
+      };
+      await expect(clearing.clear()).resolves.toEqual({
+        kind: 'blocked',
+        reason: 'unconfirmed',
+      });
+      expect(race).toBeNull();
+      expect(await target.reader.repository.list()).toEqual([
+        expect.objectContaining({
+          family: 'github-pat.owned',
+          state: 'available',
+        }),
+      ]);
+      // An unreadable record blocks reads and seeds but never a clear.
+      await expect(target.authority.resolve('git-push')).resolves.toEqual({
+        kind: 'blocked',
+        reason: 'unavailable',
+        fenceReadFailure: 'parse_failed',
+      });
+      await expect(write(target, 'seed', true)).resolves.toMatchObject({
+        kind: 'blocked',
+        reason: 'unavailable',
+      });
+      await expect(target.authority.clear()).resolves.toEqual({
+        kind: 'committed',
+      });
+      expect(await target.reader.repository.list()).toEqual([]);
+      // A set replaces it (a damaged record, or a newer build's codec after a
+      // downgrade), so the family is never unwritable for good.
+      expect(target.store.readMigrationJournal('github-pat.owned')).toBe(
+        'a record a write committed meanwhile',
+      );
+      await expect(write(target, 'saved again')).resolves.toEqual({
+        kind: 'committed',
+      });
+      expect(target.journal.read()).toMatchObject({
+        record: { revision: 1, custody: 'owned' },
+      });
+      expect(await target.stored()).toBe('saved again');
+    } finally {
+      target.dispose();
+    }
+  });
+
+  it.each([
+    ['saves', false],
+    ['seeds', true],
+  ] as const)(
+    'creates one entry when two first writes race: the later one %s under a record that moved',
+    async (_name, ifAbsent) => {
+      let race: (() => Promise<void>) | null = null;
+      const target = await subject();
+      try {
+        // The race lands after a write lists the family's entries: only a
+        // record read before the listing fences that stale empty snapshot.
+        const repository = target.reader.repository;
+        const raced: VaultRepository = {
+          get: (ref) => repository.get(ref),
+          list: async () => {
+            const rows = await repository.list();
+            const run = race;
+            race = null;
+            await run?.();
+            return rows;
+          },
+          admit: (pin) => repository.admit(pin),
+          status: () => repository.status(),
+        };
+        const authority = (
+          over: VaultRepository,
+        ): ReturnType<typeof createVaultFamilyAuthority> =>
+          createVaultFamilyAuthority({
+            row: GITHUB_PAT_OWNED_FAMILY_ROW,
+            identity,
+            repository: () => Promise.resolve(over),
+            probeKeyIfDue: () => target.reader.probeKeyIfDue(),
+            writer: () => Promise.resolve(target.writer),
+            journal: () => Promise.resolve(target.journal),
+            legacyGeneration: () =>
+              Promise.resolve(generation('ciphertext one')),
+          });
+        const input = (
+          secret: string,
+        ): Parameters<VaultFamilyAuthority['set']>[0] => ({
+          source: identity,
+          legacyGeneration: generation('ciphertext one'),
+          material: Buffer.from(secret),
+        });
+        const later = authority(raced);
+        // Another authority over the same writer and journal (its own queue).
+        const other = authority(repository);
+        race = async (): Promise<void> => {
+          await expect(other.set(input('first'))).resolves.toEqual({
+            kind: 'committed',
+          });
+        };
+        await expect(
+          ifAbsent
+            ? later.importIfAbsent(input('second'))
+            : later.set(input('second')),
+        ).resolves.toEqual({ kind: 'blocked', reason: 'unconfirmed' });
+        expect(race).toBeNull();
+        expect(await target.reader.repository.list()).toEqual([
+          expect.objectContaining({ revision: 0, state: 'available' }),
+        ]);
+        expect(target.journal.read()).toMatchObject({
+          record: { revision: 1, fence: { pin: { revision: 0 } } },
+        });
+        expect(await target.stored()).toBe('first');
+        // Retried, it sees the entry: a set replaces it, a seed keeps it.
+        await expect(
+          ifAbsent
+            ? later.importIfAbsent(input('second'))
+            : later.set(input('second')),
+        ).resolves.toEqual({ kind: ifAbsent ? 'unchanged' : 'committed' });
+        expect(await target.stored()).toBe(ifAbsent ? 'first' : 'second');
+        expect(await target.reader.repository.list()).toHaveLength(1);
+      } finally {
+        target.dispose();
+      }
+    },
+  );
+
+  it('refuses a bound create while the family has an entry, even under the current record', async () => {
+    const target = await subject();
+    try {
+      await expect(write(target, 'first')).resolves.toEqual({
+        kind: 'committed',
+      });
+      const stored = target.journal.readStored();
+      // The intent transaction checks the family's entries, not only the CAS.
+      await expect(
+        target.journal.bind(
+          'second-create',
+          {
+            kind: 'put',
+            expected: stored,
+            custody: 'owned',
+            source: identity,
+            legacyGeneration: generation('ciphertext one'),
+            by: 'set',
+          },
+          () =>
+            target.writer.put({
+              entryId: null,
+              expectedRevision: null,
+              family: 'github-pat.owned',
+              label: 'GitHub',
+              material: Buffer.from('second'),
+              expiresAt: null,
+              idempotencyKey: 'second-create',
+            }),
+        ),
+      ).resolves.toEqual({ kind: 'refused', reason: 'closure_unrecorded' });
+      expect(await target.reader.repository.list()).toHaveLength(1);
+      expect(target.journal.readStored()).toBe(stored);
+      expect(await target.stored()).toBe('first');
+      // Once a clear removes the entry, a create commits again.
+      await expect(target.authority.clear()).resolves.toEqual({
+        kind: 'committed',
+      });
+      await expect(write(target, 'after clear')).resolves.toEqual({
+        kind: 'committed',
+      });
+      expect(await target.stored()).toBe('after clear');
+    } finally {
+      target.dispose();
+    }
+  });
+
+  it('commits only the intent its record names: a retried older replace never lands under a newer record', async () => {
+    // The record commits with the put's intent; the entry's own commit fails.
+    let writes = 0;
+    let failCommit = false;
+    let target = await subject(GITHUB_PAT_OWNED_FAMILY_ROW, {
+      beforeWrite: () => {
+        writes += 1;
+        if (failCommit && writes === 2) throw new Error('injected commit');
+      },
+    });
+    try {
+      await expect(write(target, 'first')).resolves.toEqual({
+        kind: 'committed',
+      });
+      const [entry] = await target.reader.repository.list();
+      if (!entry) throw new Error('No entry');
+      const request = (
+        key: string,
+      ): Parameters<VaultFamilyWriter['put']>[0] => ({
+        ref: entry.ref,
+        expectedRevision: entry.revision,
+        label: 'GitHub',
+        material: Buffer.from(key),
+        expiresAt: null,
+        idempotencyKey: key,
+      });
+      const replace = (key: string): ReturnType<VaultFamilyWriter['put']> =>
+        target.journal.bind(
+          key,
+          {
+            kind: 'put',
+            expected: target.journal.readStored(),
+            custody: 'owned',
+            source: identity,
+            legacyGeneration: generation('ciphertext one'),
+            by: 'set',
+          },
+          () => target.writer.put(request(key)),
+        );
+      // Two replaces against the same revision both fail after their
+      // intents (and records) are durable: both records pin revision 1.
+      for (const key of ['older', 'newer']) {
+        writes = 0;
+        failCommit = true;
+        await expect(replace(key)).resolves.toMatchObject({
+          kind: 'unavailable',
+        });
+        failCommit = false;
+      }
+      expect(target.journal.read()).toMatchObject({
+        record: {
+          revision: 3,
+          fence: { pin: { revision: 1 } },
+          intent: 'newer',
+        },
+      });
+      // The older intent's retry reuses its durable intent, but the record
+      // names the newer one, so its bytes never commit.
+      await expect(target.writer.put(request('older'))).resolves.toMatchObject({
+        kind: 'unavailable',
+      });
+      expect(await target.reader.repository.list()).toEqual([
+        expect.objectContaining({ revision: 0 }),
+      ]);
+      await expect(target.authority.resolve('git-push')).resolves.toEqual({
+        kind: 'blocked',
+        reason: 'unconfirmed',
+      });
+      // A restart rebuilds the receipt from the durable intent: still refused.
+      target = await target.restart(() => undefined);
+      await expect(target.writer.put(request('older'))).resolves.toMatchObject({
+        kind: 'unavailable',
+      });
+      expect(await target.reader.repository.list()).toEqual([
+        expect.objectContaining({ revision: 0 }),
+      ]);
+      // The named intent's retry commits and is served.
+      await expect(target.writer.put(request('newer'))).resolves.toMatchObject({
+        kind: 'committed',
+        pin: { revision: 1 },
+      });
+      expect(await target.stored()).toBe('newer');
+      await expect(target.writer.put(request('older'))).resolves.toEqual({
+        kind: 'revision_conflict',
+        currentRevision: 1,
+      });
+      expect(await target.stored()).toBe('newer');
+    } finally {
+      target.dispose();
+    }
+  });
+
+  it.each([
+    [
+      "a newer build's marker",
+      "UPDATE vault_meta SET value = '2' WHERE key = 'slot_migration_format:github-pat.owned'",
+    ],
+    [
+      'a missing marker',
+      "DELETE FROM vault_meta WHERE key = 'slot_migration_format:github-pat.owned'",
+    ],
+    [
+      'a missing record',
+      "DELETE FROM vault_meta WHERE key = 'slot_migration_v1:github-pat.owned'",
+    ],
+  ])(
+    'recovers a family whose record rows hold %s: set and clear replace them, reads and seeds refuse',
+    async (_name, damage) => {
+      let target = await subject();
+      try {
+        await expect(write(target, 'first')).resolves.toEqual({
+          kind: 'committed',
+        });
+        target = await target.restart((db) => db.exec(damage));
+        await expect(target.authority.resolve('git-push')).resolves.toEqual({
+          kind: 'blocked',
+          reason: 'unavailable',
+          fenceReadFailure: 'parse_failed',
+        });
+        await expect(write(target, 'seed', true)).resolves.toEqual({
+          kind: 'blocked',
+          reason: 'unavailable',
+          fenceReadFailure: 'parse_failed',
+        });
+        // An explicit set replaces the entry and writes a record of its own.
+        await expect(write(target, 'saved')).resolves.toEqual({
+          kind: 'committed',
+        });
+        expect(target.journal.read()).toMatchObject({
+          record: { revision: 1, fence: { pin: { revision: 1 } } },
+        });
+        expect(await target.stored()).toBe('saved');
+        target = await target.restart((db) => db.exec(damage));
+        // A clear fences on the damaged rows as they are and leaves them.
+        const damaged = target.journal.readStored();
+        await expect(target.authority.clear()).resolves.toEqual({
+          kind: 'committed',
+        });
+        expect(await target.reader.repository.list()).toEqual([]);
+        expect(target.journal.readStored()).toBe(damaged);
+        await expect(write(target, 'again')).resolves.toEqual({
+          kind: 'committed',
+        });
+        expect(await target.stored()).toBe('again');
+      } finally {
+        target.dispose();
+      }
+    },
+  );
+
+  it("reopens a store another family's uncertain commit faulted before reading the record", async () => {
+    let armed = false;
+    const target = await subject(GITHUB_PAT_OWNED_FAMILY_ROW, {
+      sync: (commit) => {
+        if (!armed) return commit();
+        armed = false;
+        throw new Error('injected lost sync');
+      },
+    });
+    const other = target.reader.writer('linear-token');
+    const fault = async (key: string): Promise<void> => {
+      armed = true;
+      await expect(
+        other.put({
+          entryId: null,
+          expectedRevision: null,
+          family: 'linear-token',
+          label: 'Linear',
+          material: Buffer.from('other'),
+          expiresAt: null,
+          idempotencyKey: key,
+        }),
+      ).resolves.toMatchObject({ kind: 'outcome_unknown' });
+      expect(target.store.state).toBe('faulted');
+    };
+    try {
+      await expect(write(target, 'first')).resolves.toEqual({
+        kind: 'committed',
+      });
+      await fault('lost-one');
+      await expect(write(target, 'saved')).resolves.toEqual({
+        kind: 'committed',
+      });
+      expect(await target.stored()).toBe('saved');
+      await fault('lost-two');
+      await expect(target.authority.clear()).resolves.toEqual({
+        kind: 'committed',
+      });
+      expect(
+        (await target.reader.repository.list()).filter(
+          (entry) => entry.family === 'github-pat.owned',
+        ),
+      ).toEqual([]);
+    } finally {
+      target.dispose();
+    }
+  });
+
+  it('binds each record to its vault, family and codec', async () => {
+    const target = await subject();
+    try {
+      await expect(write(target, 'pat')).resolves.toEqual({
+        kind: 'committed',
+      });
+      const stored = target.journal.readStored();
+      if (stored === null) throw new Error('No record');
+      // One journal per family: no second journal, and no copy slot over it.
+      expect(target.reader.openFamilyJournal('github-pat.owned')).toBeNull();
+      expect(target.reader.openMigrationSlot('github-pat.owned')).toBeNull();
+      expect(target.reader.openFamilyJournal('copilot-account')).toBeNull();
+      // Copied to another family's row, it fails that family's MAC...
+      for (const slot of ['linear-token', 'remote-control-device-key']) {
+        expect(
+          target.store.writeMigrationJournal({
+            expected: null,
+            next: stored,
+            slot,
+          }),
+        ).toEqual({ kind: 'written', value: undefined });
+      }
+      const linear = target.reader.openFamilyJournal('linear-token');
+      expect(() => linear?.read()).toThrow(
+        'Family custody metadata is unavailable.',
+      );
+      // ...and never authenticates as a CAN-8407 migration journal.
+      const copy = target.reader.openMigrationSlot('remote-control-device-key');
+      expect(() => copy?.read()).toThrow('Migration metadata is unavailable.');
+      expect(
+        target.reader.openFamilyJournal('remote-control-device-key'),
+      ).toBeNull();
+      // A record this build can't verify (a newer codec or a forged MAC)
+      // reads as unavailable, never as a fence.
+      const envelope = JSON.parse(stored) as { payload: string };
+      const future = JSON.stringify({
+        ...JSON.parse(envelope.payload),
+        version: 2,
+      });
+      expect(
+        target.store.writeMigrationJournal({
+          expected: stored,
+          next: JSON.stringify({ payload: future, mac: '0'.repeat(64) }),
+          slot: 'github-pat.owned',
+        }).kind,
+      ).toBe('written');
+      await expect(target.authority.resolve('git-push')).resolves.toMatchObject(
+        {
+          kind: 'blocked',
+          reason: 'unavailable',
+        },
+      );
+    } finally {
+      target.dispose();
+    }
+  });
+
+  it('keeps the vault readable by pre-slot builds: a custody row never empties hasRecords', async () => {
+    let target = await subject();
+    try {
+      // A keyless clear on a fresh vault writes only the cleared marker.
+      target.kit.inject({ kind: 'locked' });
+      target = await target.restart(() => undefined);
+      expect(target.reader.repository.status().protection.state).toBe('locked');
+      await expect(target.authority.clear()).resolves.toEqual(committed);
+      // The store holds an exclusive lock while open.
+      target.close();
+      const db = new DatabaseSync(join(target.folder, VAULT_STORE_FILE), {
+        readOnly: true,
+      });
+      try {
+        expect(
+          db
+            .prepare(
+              "SELECT key, value FROM vault_meta WHERE key LIKE 'slot_migration_%' ORDER BY key",
+            )
+            .all(),
+        ).toEqual([
+          { key: 'slot_migration_format:github-pat.owned', value: '1' },
+          {
+            key: 'slot_migration_v1:github-pat.owned',
+            value: VAULT_FAMILY_CLEARED,
+          },
+        ]);
+        expect(
+          db.prepare('SELECT COUNT(*) AS n FROM vault_intents').get(),
+        ).toEqual({ n: 0 });
+        // Only the compatibility insert marks the intent sequence used.
+        expect(
+          db
+            .prepare(
+              "SELECT seq FROM sqlite_sequence WHERE name = 'vault_intents'",
+            )
+            .all(),
+        ).toEqual([{ seq: 0 }]);
+      } finally {
+        db.close();
+      }
+    } finally {
+      target.dispose();
     }
   });
 });

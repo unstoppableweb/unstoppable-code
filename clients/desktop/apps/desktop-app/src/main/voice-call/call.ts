@@ -105,6 +105,8 @@ export interface VoiceCallTimers {
 /** A call's paid cloud voice (`cloud-speech-host.ts`). */
 export interface CallCloudSpeech {
   synthesize(event: { id: string; epoch: number; text: string }): void;
+  /** Opens its connection ahead of the first phrase. */
+  warm(): void;
   /** An interruption: drops the requests in flight. */
   cancel(): void;
   close(): void;
@@ -127,6 +129,12 @@ export interface VoiceCallDeps {
     asr: AsrModelFiles;
     tts: TtsModelFiles;
   }): Promise<SpeechEngines>;
+  /**
+   * Calls `listener` each time a turn in `target`'s chat ends, so a handoff
+   * is reported as soon as its work finishes; returns its removal. Without
+   * it, handoffs are found finished by their regular checks alone.
+   */
+  onChatTurnEnded?(target: VoiceChatTarget, listener: () => void): () => void;
   /** The paid cloud voice, when `models.tts` is the cloud config. */
   cloudSpeech?(options: {
     readonly config: CloudTtsConfig;
@@ -247,8 +255,11 @@ export class VoiceCall {
    */
   private homeSendWaiter: ((outcome: VoiceHomeSendOutcome) => void) | null =
     null;
-  /** The handoffs it follows, by handoff ID. */
-  private readonly following = new Map<string, NodeJS.Timeout>();
+  /** The handoffs it follows, by handoff ID: their checks and turn-end listener. */
+  private readonly following = new Map<
+    string,
+    { readonly timer: NodeJS.Timeout; readonly offTurnEnded: () => void }
+  >();
   /** What the call's speech is billed as: voice mode or a call. */
   private surface: VoiceSpeechSurface = 'call';
   private cloud: CallCloudSpeech | null = null;
@@ -516,6 +527,8 @@ export class VoiceCall {
         reply: (command) => speech.tts.post(command),
         onFallback: (reason) => this.cloudFellBack(reason),
       });
+      // The first line the person hears shouldn't wait for the connection.
+      this.cloud.warm();
     }
     media.attachPorts(speech.mediaPorts.asr, speech.mediaPorts.tts);
     media.onGone(() => this.end('media_failed'));
@@ -701,8 +714,10 @@ export class VoiceCall {
       this.deps.timers.clearInterval(this.homeFollow);
     this.homeFollow = null;
     this.homeSendWaiter?.('blocked');
-    for (const timer of this.following.values())
-      this.deps.timers.clearInterval(timer);
+    for (const followed of this.following.values()) {
+      this.deps.timers.clearInterval(followed.timer);
+      followed.offTurnEnded();
+    }
     this.following.clear();
     this.conversation?.end();
     this.push({ kind: 'state', callId: this.callId, state: 'ended', reason });
@@ -893,17 +908,27 @@ export class VoiceCall {
     const target = this.target;
     if (target === null || this.following.has(handoffId)) return;
     let busy = false;
+    /** A turn ended during a check: check again once it settles. */
+    let again = false;
     let failures = 0;
     let polls = 0;
     const sentAt = this.deps.timers.now();
     const stop = (): void => {
-      const timer = this.following.get(handoffId);
-      if (timer !== undefined) this.deps.timers.clearInterval(timer);
+      const followed = this.following.get(handoffId);
+      if (followed !== undefined) {
+        this.deps.timers.clearInterval(followed.timer);
+        followed.offTurnEnded();
+      }
       this.following.delete(handoffId);
     };
     const poll = async (): Promise<void> => {
-      if (busy || this.ended) return;
+      if (this.ended) return;
+      if (busy) {
+        again = true;
+        return;
+      }
       busy = true;
+      again = false;
       try {
         polls += 1;
         const report = await agent.report(target, this.sessionId, handoffId);
@@ -945,11 +970,18 @@ export class VoiceCall {
       } finally {
         busy = false;
       }
+      if (again && this.following.has(handoffId)) void poll();
     };
-    this.following.set(
-      handoffId,
-      this.deps.timers.setInterval(() => void poll(), HANDOFF_POLL_MS),
+    const timer = this.deps.timers.setInterval(
+      () => void poll(),
+      HANDOFF_POLL_MS,
     );
+    // The chat's turn ending is checked at once, not at the next interval:
+    // a lookup's answer is spoken up to a check sooner.
+    const offTurnEnded =
+      this.deps.onChatTurnEnded?.(target, () => void poll()) ??
+      ((): void => undefined);
+    this.following.set(handoffId, { timer, offTurnEnded });
   }
 
   /** Times the voice agent's reply for the turn in progress. */

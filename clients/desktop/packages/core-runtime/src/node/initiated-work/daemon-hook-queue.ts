@@ -2,16 +2,22 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, open, rename, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
+  CORE_HOOK_QUEUE_HOOK_ACTION_REVISION as ACTIONS,
   CORE_HOOK_QUEUE_INSTRUCTION_DEFINITIONS,
+  CORE_HOOK_QUEUE_PLAN_REVISION as PLAN,
   CORE_HOOK_QUEUE_QUERY_DEFINITIONS,
+  CORE_HOOK_QUEUE_SCHEMA_REVISIONS,
   CORE_HOOK_QUEUE_STREAM_DEFINITIONS,
+  CORE_HOOK_QUEUE_TERMINAL_REVISION as TERMINAL,
   CORE_INITIATED_WORK_HOOK_CHAT_KIND,
   CORE_INITIATED_WORK_QUEUED_HOOK_CHAT_KIND,
   CORE_INITIATED_WORK_QUEUED_HOOK_PIPELINE_KIND,
+  CORE_INITIATED_WORK_RUN_KIND,
   type CanopyJsonValue,
   type CoreHookQueueHostAnswer,
   type CoreHookQueueHostRequest,
   type CoreHookQueuePayload,
+  type InitiatedWorkRunRecord,
   type OperationRecord,
 } from '@canopy/protocol/canopy-core';
 import { CanopyOperationError } from '../../runtime/errors';
@@ -25,7 +31,10 @@ import {
   damagedCopyPath,
   pruneDamagedCopies,
 } from '../damaged-copies';
-import { OperationLedgerRefusedError } from '../operations/ledger';
+import {
+  OperationLedgerRefusedError,
+  type OperationAcceptRequest,
+} from '../operations/ledger';
 import {
   OperationCancelRefusedError,
   type OperationService,
@@ -78,27 +87,82 @@ export interface DaemonHookQueueOptions {
   readonly onError?: (error: unknown, context: string) => void;
 }
 
-type Step = 'resume' | 'reconcile' | 'cancel';
-type Build = (generation: number) => CoreHookQueueHostRequest;
+type Step = 'resume' | 'reconcile' | 'cancel' | 'hookAction';
+type Build = (generation: number, cancel?: true) => CoreHookQueueHostRequest;
 interface Pending {
   readonly step: Step;
   readonly build: Build;
   readonly resolve: (answer: CoreHookQueueHostAnswer) => void;
+  /** A `hookAction` fails when its owner leaves; other steps wait for the next. */
+  readonly reject?: (error: Error) => void;
   /** Emitted to some subscription; until then it waits in the outbox. */
   delivered: boolean;
+  /** A terminal `hookAction`: its ordered output and the next sequence. */
+  readonly terminal?: {
+    readonly log?: (lines: readonly string[]) => Promise<void>;
+    next: number;
+    writes: Promise<unknown>;
+  };
 }
 interface Owner {
   readonly run: string;
   readonly clientInstanceId: string;
   readonly generation: number;
+  /** 2: launches `hookAction` steps; 3: terminals too; 4: gets the plan; 0: neither. */
+  readonly revision: number;
   readonly emit: (item: CoreHookQueueHostRequest) => boolean;
+}
+
+/** One chat, workflow or terminal action of a run the owner holds (CAN-9913 H1, H2a). */
+export type DaemonHookActionRequest = Omit<
+  Extract<CoreHookQueueHostRequest, { step: 'hookAction' }>,
+  'step' | 'requestId' | 'generation'
+>;
+
+/** A manual run's `core.initiatedWork.run` operation (CAN-9913 H1b). */
+export interface DaemonHookManualRun {
+  readonly operationId: string;
+  /** Completes it with its record, or ends it cancelled for `null`. */
+  finish(record: InitiatedWorkRunRecord | null): Promise<void>;
+}
+
+/** How the daemon's hook runner asks the owner to launch an action. */
+export interface DaemonHookHostActions {
+  /** Whether an owner that launches this kind (default chat) is attached. */
+  available(kind?: DaemonHookActionRequest['kind']): boolean;
+  /**
+   * Rejects `ownerUnavailable` when no such owner is attached or it leaves.
+   * A delivered terminal is stopped on abort and still answers `finished`;
+   * `onOutput` gets its lines in order, before that answer.
+   */
+  ask(
+    request: DaemonHookActionRequest,
+    signal: AbortSignal,
+    onOutput?: (lines: readonly string[]) => Promise<void>,
+  ): Promise<CoreHookQueueHostAnswer>;
+  /** Records a manual run's operation; absent, manual runs stay refused. */
+  readonly openRun?: (
+    run: Pick<OperationAcceptRequest, 'origin' | 'owner' | 'scope'>,
+  ) => Promise<DaemonHookManualRun>;
 }
 
 const ANSWERS: Record<Step, readonly CoreHookQueueHostAnswer['status'][]> = {
   resume: ['queued', 'model_unavailable', 'invalidated'],
   reconcile: ['started', 'not_started', 'lost'],
   cancel: ['cancelled', 'cancel_refused'],
+  hookAction: ['finished', 'invalidated', 'terminalOutput'],
 };
+const revisionFor = (kind: string): number =>
+  kind === 'terminal' ? TERMINAL : ACTIONS;
+
+function ownerUnavailable(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'unavailable',
+    code: 'core.initiatedWork.hookQueue.ownerUnavailable',
+    message: 'The desktop is not attached to the hook queue.',
+    retry: { kind: 'same_request', delayMs: 1_000 },
+  });
+}
 
 function refused(message: string): CanopyOperationError {
   return new CanopyOperationError({
@@ -155,6 +219,7 @@ export interface DaemonHookQueue {
   readonly module: RuntimeModule;
   readonly queue: HookQueue;
   readonly claims: HookChatClaims;
+  readonly hostActions: DaemonHookHostActions;
 }
 
 export function createDaemonHookQueue(
@@ -217,7 +282,7 @@ export function createDaemonHookQueue(
     operation: ref.operation,
   });
   const ask = (
-    step: Step,
+    step: Exclude<Step, 'hookAction'>,
     kind: HookQueueKind,
     ref: HookQueueEntryRef,
     saved?: HookQueueSavedEntry & { wire: CoreHookQueuePayload },
@@ -313,12 +378,100 @@ export function createDaemonHookQueue(
   const currentOwner = (context: CanopyHandlerContext): Owner => {
     if (owner?.clientInstanceId === context.caller.clientInstanceId)
       return owner;
-    throw new CanopyOperationError({
-      kind: 'unavailable',
-      code: 'core.initiatedWork.hookQueue.ownerUnavailable',
-      message: 'The desktop is not attached to the hook queue.',
-      retry: { kind: 'same_request', delayMs: 1_000 },
-    });
+    throw ownerUnavailable();
+  };
+  /** An owner change ends every `hookAction` its predecessor was asked. */
+  const failHookActions = (): void => {
+    for (const [requestId, waiting] of pending)
+      if (waiting.reject) {
+        // A replaced owner stops its terminals: they no longer belong to a run.
+        if (waiting.terminal)
+          owner?.emit(waiting.build(owner.generation, true));
+        pending.delete(requestId);
+        waiting.reject(ownerUnavailable());
+      }
+  };
+  const hostActions: DaemonHookHostActions = {
+    available: (kind = 'chat') => (owner?.revision ?? 0) >= revisionFor(kind),
+    ask: (request, signal, onOutput) =>
+      new Promise((resolve, reject) => {
+        const current = owner;
+        // Never sent to an owner below the kind's revision.
+        if (!current || current.revision < revisionFor(request.kind))
+          return reject(ownerUnavailable());
+        const requestId = randomUUID();
+        // The planned action goes only to an owner that reads it (H3a).
+        const { action, actionDigest, ...asked } = request;
+        const planned =
+          current.revision >= PLAN ? { action, actionDigest } : {};
+        const build: Build = (g, cancel) => ({
+          ...asked,
+          ...planned,
+          step: 'hookAction',
+          requestId,
+          generation: g,
+          ...(cancel && { cancel }),
+        });
+        const settle = (): void => {
+          pending.delete(requestId);
+          signal.removeEventListener('abort', onAbort);
+        };
+        const onAbort = (): void => {
+          // The owner stops the terminal; its `finished` answer still ends it.
+          if (waiting.terminal) {
+            if (!current.emit(build(current.generation, true)))
+              waiting.reject?.(ownerUnavailable());
+            return;
+          }
+          settle();
+          reject(new Error('Hook run cancelled.'));
+        };
+        const waiting: Pending = {
+          step: 'hookAction',
+          build,
+          resolve: (answer) => {
+            settle();
+            resolve(answer);
+          },
+          // A terminal fails only after the write under way lands (H2b).
+          reject: (error) => {
+            settle();
+            void (waiting.terminal?.writes ?? Promise.resolve()).then(() =>
+              reject(error),
+            );
+          },
+          delivered: true,
+          ...(request.kind === 'terminal' && {
+            terminal: { log: onOutput, next: 0, writes: Promise.resolve() },
+          }),
+        };
+        if (signal.aborted) return reject(new Error('Hook run cancelled.'));
+        signal.addEventListener('abort', onAbort, { once: true });
+        pending.set(requestId, waiting);
+        // Never held in the outbox: the run fails instead of waiting.
+        if (!current.emit(build(current.generation)))
+          waiting.reject?.(ownerUnavailable());
+      }),
+    openRun: async (run) => {
+      const { operationId } = (
+        await operations.admit({
+          kind: CORE_INITIATED_WORK_RUN_KIND,
+          status: 'running',
+          ...run,
+        })
+      ).operation;
+      return {
+        operationId,
+        finish: async (record): Promise<void> => {
+          if (record)
+            await operations.finish(operationId, {
+              status: 'completed',
+              outcome: record,
+            });
+          else await operations.finishCancelled(operationId);
+        },
+      };
+    },
   };
   const queueOperation = async (
     kind: HookQueueKind,
@@ -341,6 +494,8 @@ export function createDaemonHookQueue(
       instructions: CORE_HOOK_QUEUE_INSTRUCTION_DEFINITIONS,
       streams: CORE_HOOK_QUEUE_STREAM_DEFINITIONS,
     },
+    // CAN-9913 H1: the `hookAction` step and its `finished` answer.
+    schemaRevisions: CORE_HOOK_QUEUE_SCHEMA_REVISIONS,
     handlers: {
       queries: {
         'core.initiatedWork.chatClaim.lookup': (params, context) =>
@@ -477,19 +632,49 @@ export function createDaemonHookQueue(
               );
             return { status: 'finished' as const };
           }),
-        'core.initiatedWork.queue.resume': (params, context) => {
+        'core.initiatedWork.queue.resume': async (params, context) => {
           const current = currentOwner(context);
           const waiting = pending.get(params.requestId);
           if (!waiting || current.generation !== params.generation)
             return { status: 'stale' as const };
-          if (!ANSWERS[waiting.step].includes(params.answer.status))
+          const { answer } = params;
+          const terminal = waiting.terminal;
+          // Terminal fields fit a terminal ask only, and its output has no gap.
+          if (
+            !ANSWERS[waiting.step].includes(answer.status) ||
+            (answer.status === 'terminalOutput'
+              ? !terminal || answer.sequence > terminal.next
+              : !terminal &&
+                answer.status === 'finished' &&
+                answer.result.output !== undefined)
+          )
             throw new CanopyOperationError({
               kind: 'invalid_argument',
-              message: `A ${waiting.step} step cannot be answered ${params.answer.status}.`,
+              message: `A ${waiting.step} step cannot be answered ${answer.status} here.`,
               retry: { kind: 'never' },
             });
+          const live = (): boolean => pending.get(params.requestId) === waiting;
+          if (terminal && answer.status === 'terminalOutput') {
+            // Written once, in order (`next` moves only on a match); a repeat
+            // waits for that write, and a failed write stops the terminal and
+            // fails the ask (H3a).
+            if (answer.sequence === terminal.next && ++terminal.next)
+              terminal.writes = terminal.writes
+                .then(() => (live() ? terminal.log?.(answer.lines) : undefined))
+                .catch((error: unknown) => {
+                  if (live())
+                    current.emit(waiting.build(current.generation, true));
+                  waiting.reject?.(error as Error);
+                });
+            await terminal.writes;
+            return { status: live() ? 'ack' : 'stale' } as const;
+          }
+          // Every line is logged before the terminal's run moves on, and an
+          // owner that left meanwhile no longer settles it.
+          await terminal?.writes;
+          if (!live()) return { status: 'stale' as const };
           pending.delete(params.requestId);
-          waiting.resolve(params.answer);
+          waiting.resolve(answer);
           return { status: 'ack' as const };
         },
       },
@@ -506,15 +691,18 @@ export function createDaemonHookQueue(
             run: params.ownerRun,
             clientInstanceId: context.caller.clientInstanceId,
             generation: ++generation,
+            revision: params.revision ?? 0,
             emit: (item) => open && sink.emit(item) !== null,
           };
+          failHookActions();
           owner = me;
           // A new process first learns what is being recovered, then each
           // unanswered step, then what happened while nobody was attached.
           // The ledger itself hands it the entries of the previous run.
           if (takeover) for (const build of reserved.values()) send(build);
           for (const waiting of pending.values())
-            if (waiting.delivered) send(waiting.build, waiting);
+            if (waiting.delivered && !waiting.reject)
+              send(waiting.build, waiting);
           for (const held of outbox.splice(0)) send(held.build, held.waiting);
           if (!swept) {
             swept = true;
@@ -526,7 +714,9 @@ export function createDaemonHookQueue(
           }
           const detach = (): void => {
             open = false;
-            if (owner === me) owner = null;
+            if (owner !== me) return;
+            owner = null;
+            failHookActions();
           };
           context.signal.addEventListener(
             'abort',
@@ -541,5 +731,5 @@ export function createDaemonHookQueue(
       },
     },
   });
-  return { module, queue, claims };
+  return { module, queue, claims, hostActions };
 }

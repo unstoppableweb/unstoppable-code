@@ -9,6 +9,7 @@ import {
   skillContextSnapshot,
   skillResourceContextEnabled,
 } from './resource-lanes';
+import type { ResourceLane } from '@canopy/desktop-shared/lib/resource-lanes';
 import type {
   CreateSharedSkillRequest,
   DeleteSharedSkillRequest,
@@ -29,6 +30,7 @@ import {
 } from '@canopy/protocol/skills';
 import {
   assertCanopyCloudCapability,
+  type CanopyCloudConditionalResult,
   type CanopyCloudCredentialContext,
   requestCanopyCloudJson,
   requestCanopyCloudJsonConditional,
@@ -98,19 +100,9 @@ export async function listSharedSkills(
   request: ListSharedSkillsRequest,
 ): Promise<ListSharedSkillsResponse> {
   if (skillResourceContextEnabled()) {
-    return listSkillLanes(request, (lane, cursor, etag) => {
-      const query = sharedSkillQuery({ ...request, cursor });
-      query.set(
-        'shareScope',
-        lane.kind === 'personal' ? 'private' : 'organization',
-      );
-      if (lane.kind === 'organization')
-        query.set('organizationId', lane.organizationId);
-      return requestCanopyCloudJsonConditional<ListSharedSkillsResponse>(
-        `${API_PREFIX}/skills?${query.toString()}`,
-        { etag },
-      );
-    });
+    return listSkillLanes(request, (lane, cursor, etag) =>
+      listSharedSkillLane(request, lane, cursor, etag),
+    );
   }
   const query = sharedSkillQuery(request);
   const suffix = query.size > 0 ? `?${query.toString()}` : '';
@@ -118,6 +110,26 @@ export async function listSharedSkills(
     `${API_PREFIX}/skills${suffix}`,
   );
 }
+
+export function listSharedSkillLane(
+  request: ListSharedSkillsRequest,
+  lane: ResourceLane,
+  cursor: string | undefined,
+  etag: string | null,
+): Promise<CanopyCloudConditionalResult<ListSharedSkillsResponse>> {
+  const query = sharedSkillQuery({ ...request, cursor });
+  query.set(
+    'shareScope',
+    lane.kind === 'personal' ? 'private' : 'organization',
+  );
+  if (lane.kind === 'organization')
+    query.set('organizationId', lane.organizationId);
+  return requestCanopyCloudJsonConditional<ListSharedSkillsResponse>(
+    `${API_PREFIX}/skills?${query.toString()}`,
+    { etag },
+  );
+}
+
 function sharedSkillQuery(request: ListSharedSkillsRequest): URLSearchParams {
   const query = new URLSearchParams();
   if (request.limit !== undefined) query.set('limit', String(request.limit));

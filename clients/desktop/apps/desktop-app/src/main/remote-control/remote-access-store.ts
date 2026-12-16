@@ -9,7 +9,12 @@ import {
 } from '@canopy/protocol/device-relay';
 import { writeFileAtomically } from '../lib/atomic-file';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
-import { formatRemoteControlDeviceIdRecord } from '@canopy/core-runtime/node/vault';
+import { BRAND } from '@canopy/brand/current';
+import { compiledBuildIdentity } from '@canopy/core-runtime/node/build-identity';
+import {
+  formatRemoteControlDeviceIdRecord,
+  MIGRATION_RELEASE_FLAVORS,
+} from '@canopy/core-runtime/node/vault';
 import type { SecureStorageFailure } from '@canopy/execution-engine/types/secure-storage';
 import {
   getSecureStorageFailure,
@@ -186,13 +191,24 @@ function withoutNewGrants(
   };
 }
 
+function migratingBuild(): boolean {
+  try {
+    return MIGRATION_RELEASE_FLAVORS.includes(
+      compiledBuildIdentity(BRAND.id).build,
+    );
+  } catch {
+    return false;
+  }
+}
+
 /**
  * CAN-8407: the public record of this device's key that the daemon's
- * device-key copy slot reads. Compiled off; the slot's enable PR turns it on.
+ * device-key copy slot reads. Written only where that copy runs (CAN-9055
+ * B3): macOS builds of a migrating flavor, so no other host gains a file.
  */
 export const REMOTE_CONTROL_DEVICE_ID_RECORD = Object.freeze({
-  enabled: false,
-} as const);
+  enabled: hostOperatingSystem() === 'darwin' && migratingBuild(),
+});
 
 export interface RemoteAccessStoreOptions {
   settingsPath: string;

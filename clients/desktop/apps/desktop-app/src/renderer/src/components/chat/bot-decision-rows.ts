@@ -6,7 +6,7 @@ import type { KeepsOwnRow } from './tool-step-groups';
 
 /**
  * A Bot's Decided row (CAN-10156) is a turn-level row: it keeps its own row
- * when the turn folds and in the compact and recent looks, so the person
+ * when the turn folds or groups its steps, so the person
  * sees the decision and its Override without opening the turn. It reads a
  * call through the same check as the row (`readBotDecisionToolCall`), and
  * composes with the chat's other rules.

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { createTurnSessionEvents } from './session-events';
 import type { ConnectedExecutionHostChannel } from '@canopy/core-platform/execution-host/channel';
 import {
@@ -35,6 +36,7 @@ import {
   type DaemonAgentHelperResult,
   type DaemonAgentHelperUsage,
   type DaemonAgentHostReapRequest,
+  type DaemonAgentHostTurnControlRequest,
   type DaemonAgentHostReply,
   type DaemonAgentHostServingReply,
   type DaemonAgentTurnSession,
@@ -43,7 +45,11 @@ import {
   WORKER_AGENT_SUBAGENT_FAILED_CODE,
   WORKER_AGENT_TURN_FAILED_CODE,
   WORKER_AGENT_TURN_PAYLOAD_FORMAT,
+  WORKER_AGENT_TURN_QUESTION_LIMITS,
+  WorkerAgentTurnQuestionSchema,
   type WorkerAgentSubagentRunParams,
+  type WorkerAgentTurnControlResult,
+  type WorkerAgentTurnQuestion,
   type WorkerAgentTurnOutcome,
   type WorkerAgentTurnRunParams,
 } from '@canopy/protocol/canopy-core';
@@ -130,12 +136,79 @@ export type DaemonAgentTurnFrame =
         | 'question'
         | 'deferred_tools'
         | 'plan_review';
+      readonly question?: WorkerAgentTurnQuestion;
     }
   | {
       readonly kind: 'wait_resolved';
       readonly waitId: string;
       readonly resolution: 'answered' | 'cancelled' | 'expired';
     };
+
+/** How the person settled a question wait (CAN-9909 S2). */
+export type DaemonAgentQuestionResponse =
+  | {
+      readonly kind: 'answer';
+      /** Keyed by each question's id, or its index when it has none. */
+      readonly answers: Readonly<Record<string, unknown>>;
+    }
+  | { readonly kind: 'dismiss' };
+
+/**
+ * A running turn's question waits (CAN-9909 S2): `openQuestion` opens a
+ * `question` wait and settles with the daemon's `turn.control{answerWait}`.
+ * It rejects with no wait when the question cannot cross, and with the wait
+ * `cancelled` when `signal` aborts or the turn ends first.
+ */
+export interface DaemonAgentTurnWaits {
+  openQuestion(
+    question: {
+      readonly questions: readonly unknown[];
+      readonly toolUseId?: string;
+    },
+    signal?: AbortSignal,
+  ): Promise<DaemonAgentQuestionResponse>;
+}
+
+/** Whether answers name exactly the open questions, each in the answer shape. */
+function answersFit(
+  keys: readonly string[],
+  answers: Readonly<Record<string, unknown>>,
+): boolean {
+  if (Object.keys(answers).length !== keys.length) return false;
+  return keys.every((key) => {
+    const value: unknown = Object.prototype.hasOwnProperty.call(answers, key)
+      ? answers[key]
+      : undefined;
+    if (typeof value !== 'object' || value === null || Array.isArray(value))
+      return false;
+    const selectedOptions: unknown = Reflect.get(value, 'selectedOptions');
+    const freeformText: unknown = Reflect.get(value, 'freeformText');
+    return (
+      Object.keys(value).every((name) =>
+        ['selectedOptions', 'freeformText'].includes(name),
+      ) &&
+      Array.isArray(selectedOptions) &&
+      selectedOptions.every((option) => typeof option === 'string') &&
+      (freeformText === undefined || typeof freeformText === 'string')
+    );
+  });
+}
+
+/** A JSON copy of a value within `maxBytes`, else undefined (never parsed). */
+function jsonCopy(value: unknown, maxBytes: number): unknown {
+  try {
+    const text = JSON.stringify(value);
+    return text === undefined || Buffer.byteLength(text) > maxBytes
+      ? undefined
+      : JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+type TurnControlReply =
+  | { readonly result: WorkerAgentTurnControlResult }
+  | { readonly error: 'unavailable' | 'invalid_answers' };
 
 /**
  * What runs a turn inside a serving host (CAN-6995 S5c-1). It receives the
@@ -161,6 +234,8 @@ export interface DaemonAgentTurnHarness {
     readonly emit: (frame: DaemonAgentTurnFrame) => void;
     readonly accepted: () => void;
     readonly sessionEvents?: ReturnType<typeof createTurnSessionEvents>;
+    /** The turn's question waits; the host always supplies them. */
+    readonly waits?: DaemonAgentTurnWaits;
   }): Promise<Exclude<WorkerAgentTurnOutcome, 'cancelled'>>;
 }
 
@@ -350,6 +425,11 @@ function serveTurns(
   >();
   const subagents = new Map<string, AbortController>();
   const helpers = new Map<string, AbortController>();
+  // The controls of each started turn (CAN-9909 S2).
+  const controls = new Map<
+    string,
+    (control: DaemonAgentHostTurnControlRequest['control']) => TurnControlReply
+  >();
   const post = (reply: DaemonAgentHostServingReply): void =>
     channel.postMessage(reply);
   options.signal?.addEventListener(
@@ -379,6 +459,19 @@ function serveTurns(
     if (message.kind === 'refused') return;
     if (message.kind === 'turn.cancel') {
       running.get(message.turnRunId)?.abort();
+      return;
+    }
+    if (message.kind === 'turn.control') {
+      const { turnRunId, requestId } = message;
+      const reply = controls.get(turnRunId)?.(message.control);
+      const base = {
+        kind: 'turn.control.result',
+        turnRunId,
+        requestId,
+      } as const;
+      if (!reply) post({ ...base, error: 'run_not_found' });
+      else if ('error' in reply) post({ ...base, error: reply.error });
+      else post({ ...base, result: reply.result });
       return;
     }
     if (message.kind === 'turn.consume') {
@@ -426,6 +519,14 @@ function serveTurns(
     // Opened only once a harness takes the turn, so a refused turn never
     // reports session effects.
     let effects: ReturnType<typeof createTurnSessionEvents> | undefined;
+    // Open question waits, each settled once (CAN-9909 S2).
+    const waits = new Map<
+      string,
+      {
+        readonly keys: readonly string[];
+        settle(response: DaemonAgentQuestionResponse | null): void;
+      }
+    >();
     const claude = params.launch?.claude !== undefined;
     const servable = claude
       ? options.claudeHarness !== undefined && isPluginFreeClaudeTurn(params)
@@ -462,6 +563,9 @@ function serveTurns(
       message?: string,
     ): void => {
       if (!open) return;
+      // An open wait ends before the terminal envelope.
+      for (const wait of [...waits.values()]) wait.settle(null);
+      controls.delete(turnRunId);
       effects?.finish(outcome);
       event({ kind: 'terminal', outcome });
       open = false;
@@ -526,7 +630,81 @@ function serveTurns(
     controller.signal.addEventListener('abort', () => finish('cancelled'), {
       once: true,
     });
+    const openQuestion: DaemonAgentTurnWaits['openQuestion'] = (
+      question,
+      signal,
+    ) => {
+      const body = WorkerAgentTurnQuestionSchema.safeParse(
+        jsonCopy(
+          {
+            questions: question.questions,
+            ...(question.toolUseId !== undefined && {
+              toolUseId: question.toolUseId,
+            }),
+          },
+          WORKER_AGENT_TURN_QUESTION_LIMITS.bytes,
+        ),
+      );
+      const keys = (body.data?.questions ?? []).map((entry, index) => {
+        const key: unknown = Reflect.get(Object(entry), 'id');
+        return typeof key === 'string' && key.length > 0 ? key : String(index);
+      });
+      // A question that cannot cross, or whose answers could not name each
+      // question once, opens no wait: the tool fails closed.
+      if (
+        !open ||
+        !accepted ||
+        !body.success ||
+        signal?.aborted ||
+        new Set(keys).size !== keys.length ||
+        keys.some((key) => key.length > 512)
+      )
+        return Promise.reject(new Error('The question cannot be asked.'));
+      const waitId = randomUUID();
+      return new Promise((resolve, reject) => {
+        const settled = new AbortController();
+        const wait = {
+          keys,
+          settle: (response: DaemonAgentQuestionResponse | null): void => {
+            if (!waits.delete(waitId)) return;
+            settled.abort();
+            event({
+              kind: 'wait_resolved',
+              waitId,
+              resolution:
+                response?.kind === 'answer' ? 'answered' : 'cancelled',
+            });
+            if (response) resolve(response);
+            else reject(new Error('The question wait ended.'));
+          },
+        };
+        waits.set(waitId, wait);
+        signal?.addEventListener('abort', () => wait.settle(null), {
+          once: true,
+          signal: settled.signal,
+        });
+        event({
+          kind: 'wait_opened',
+          waitId,
+          waitKind: 'question',
+          question: body.data,
+        });
+      });
+    };
     const start = (): void => {
+      controls.set(turnRunId, (control) => {
+        if (control.kind !== 'answerWait') return { error: 'unavailable' };
+        const wait = waits.get(control.waitId);
+        if (!wait)
+          return { result: { kind: 'answerWait', outcome: 'not_open' } };
+        if (
+          control.response.kind === 'answer' &&
+          !answersFit(wait.keys, control.response.answers)
+        )
+          return { error: 'invalid_answers' };
+        wait.settle(control.response);
+        return { result: { kind: 'answerWait', outcome: 'settled' } };
+      });
       if (params.providerId === 'claude')
         effects = createTurnSessionEvents(
           { ...params.scope, turnRunId },
@@ -545,6 +723,7 @@ function serveTurns(
           }),
           signal: controller.signal,
           ...(effects && { sessionEvents: effects }),
+          waits: { openQuestion },
           // Acceptance only when the provider took the prompt (R4:75).
           accepted: () => {
             if (open && !accepted) {

@@ -4,9 +4,11 @@ import {
   MCP_REMOVAL_GRANT,
   type CORE_CATALOG_MCP_REMOVAL_QUERY_DEFINITIONS,
   type CORE_CATALOG_MCP_REMOVAL_INSTRUCTION_DEFINITIONS,
+  type CORE_CATALOG_MCP_REMOVAL_DAEMON_INSTRUCTION_DEFINITIONS,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
 import type {
+  ConfirmMcpRemovalCredentialsRequest,
   McpRemovalCandidatesResult,
   McpRemovalSourceIdentity,
   ForceMcpRemovalRequest,
@@ -54,11 +56,46 @@ export interface CoreMcpRemovalHost {
   candidates(): Promise<McpRemovalCandidatesResult>;
   inspect(
     request: InspectMcpRemovalRequest,
+    caller?: CanopyCallerDescriptor,
   ): Promise<InspectMcpRemovalResult & { statePin?: string }>;
   force(
     request: ForceMcpRemovalRequest,
     caller: CanopyCallerDescriptor,
   ): Promise<ForceMcpRemovalResult>;
+  /** The daemon-only confirm step (CAN-10223); absent on other hosts. */
+  confirmCredentials?(
+    request: ConfirmMcpRemovalCredentialsRequest,
+    caller: CanopyCallerDescriptor,
+  ): Promise<ForceMcpRemovalResult>;
+}
+
+export function removalAuthorizationError(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'permission_denied',
+    message: 'Device MCP forced removal requires authorization.',
+    retry: { kind: 'never' },
+  });
+}
+
+/**
+ * A host's typed refusal passes through when it fits the force error schema
+ * (retry `never`, no code or `removalUnavailable`); anything else is the
+ * generic unconfirmed answer, so no path, document or parser detail leaks.
+ */
+export function forcedRemovalError(error: unknown): CanopyOperationError {
+  if (
+    error instanceof CanopyOperationError &&
+    error.payload.retry?.kind === 'never' &&
+    (error.payload.code === undefined ||
+      error.payload.code === 'core.catalog.mcpServer.removalUnavailable')
+  )
+    return error;
+  return new CanopyOperationError({
+    kind: 'unavailable',
+    message:
+      'Device MCP removal could not be confirmed. Inspect removal before retrying.',
+    retry: { kind: 'never' },
+  });
 }
 
 /** No policy or storage duplicate: the host retains one repository and OAuth owner. */
@@ -69,14 +106,20 @@ export function createCoreMcpRemovalHandlers(host: CoreMcpRemovalHost): {
   instructions: CanopyDispatcherInstructionHandlerMap<
     typeof CORE_CATALOG_MCP_REMOVAL_INSTRUCTION_DEFINITIONS
   >;
+  daemonInstructions: CanopyDispatcherInstructionHandlerMap<
+    typeof CORE_CATALOG_MCP_REMOVAL_DAEMON_INSTRUCTION_DEFINITIONS
+  >;
 } {
   return {
     queries: {
       'core.catalog.mcpServer.removal.candidates': () => host.candidates(),
-      'core.catalog.mcpServer.removal.inspect': async (request) => {
+      'core.catalog.mcpServer.removal.inspect': async (request, context) => {
         let answer: Awaited<ReturnType<CoreMcpRemovalHost['inspect']>>;
         try {
-          answer = await host.inspect({ serverId: request.serverId });
+          answer = await host.inspect(
+            { serverId: request.serverId },
+            context.caller,
+          );
         } catch {
           throw new CanopyOperationError({
             kind: 'unavailable',
@@ -100,11 +143,7 @@ export function createCoreMcpRemovalHandlers(host: CoreMcpRemovalHost): {
       'core.catalog.mcpServer.removal.force': async (request, context) => {
         // Also guard direct handler use; request fields can never confer this grant.
         if (!context.caller.grants.includes(MCP_REMOVAL_GRANT))
-          throw new CanopyOperationError({
-            kind: 'permission_denied',
-            message: 'Device MCP forced removal requires authorization.',
-            retry: { kind: 'never' },
-          });
+          throw removalAuthorizationError();
         try {
           return await host.force(
             {
@@ -117,13 +156,31 @@ export function createCoreMcpRemovalHandlers(host: CoreMcpRemovalHost): {
             },
             context.caller,
           );
-        } catch {
+        } catch (error) {
+          throw forcedRemovalError(error);
+        }
+      },
+    },
+    daemonInstructions: {
+      'core.catalog.mcpServer.removal.confirmCredentials': async (
+        request,
+        context,
+      ) => {
+        if (!context.caller.grants.includes(MCP_REMOVAL_GRANT))
+          throw removalAuthorizationError();
+        if (!host.confirmCredentials)
           throw new CanopyOperationError({
-            kind: 'unavailable',
-            message:
-              'Device MCP removal could not be confirmed. Inspect removal before retrying.',
+            kind: 'capability_unavailable',
+            message: 'Device MCP removal confirmation is not served here.',
             retry: { kind: 'never' },
           });
+        try {
+          return await host.confirmCredentials(
+            { serverId: request.serverId, recoveryId: request.recoveryId },
+            context.caller,
+          );
+        } catch (error) {
+          throw forcedRemovalError(error);
         }
       },
     },

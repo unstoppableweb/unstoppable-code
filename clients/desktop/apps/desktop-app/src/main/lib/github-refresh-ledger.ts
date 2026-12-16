@@ -1,5 +1,7 @@
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
+import { savedReferencesOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
+import { worktreeRowFor } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import {
   CORE_PULL_REQUEST_WATCH_LEDGER_GRANTS,
   type CanopyCallerDescriptor,
@@ -21,7 +23,8 @@ import { getDataDir, isSameDataRoot } from './paths';
  *
  * Unavailable daemon: every call rejects and the poller already tolerates
  * that, so a worktree re-polls at its steady interval with no schedule
- * hint. There is no in-process fallback.
+ * hint. Latched removals also get one best-effort retry on recovery.
+ * There is no in-process fallback.
  */
 
 export type GitHubRefreshLedgerEntry = CorePullRequestWatchLedgerEntry;
@@ -120,6 +123,8 @@ function record(
   args: { projectId: string; worktreeId: string; createdAt?: string },
   outcome: CorePullRequestWatchLedgerOutcome,
 ): Promise<GitHubRefreshLedgerEntry> {
+  // A new poll supersedes a queued removal, including during reconnect.
+  forgetRemoval(removalKey(args.projectId, args.worktreeId));
   return onDaemon(async (client, signal) => {
     const result = await client.instruction(
       'core.pullRequest.watchLedger.record',
@@ -184,16 +189,104 @@ export function recordGitHubRefreshFailure(args: {
   return record(args, { kind: 'failure', at: args.failedAt });
 }
 
-/** The daemon serializes it with records, so a neighbor's write is never lost. */
+interface PendingRemoval {
+  storageKey?: string;
+  projectId: string;
+  worktreeId: string;
+  dataRoot: string;
+}
+
+// Advisory only. Older hints can still age out under the daemon's size cap.
+const MAX_PENDING_REMOVALS = 128;
+const pendingRemovals = new Map<string, PendingRemoval>();
+let unsubscribe: (() => void) | undefined;
+let draining = false;
+
+function removalKey(projectId: string, worktreeId: string): string {
+  return JSON.stringify([projectId, worktreeId]);
+}
+
+function forgetRemoval(key: string): void {
+  if (pendingRemovals.delete(key) && pendingRemovals.size === 0) {
+    unsubscribe?.();
+    unsubscribe = undefined;
+  }
+}
+
+async function sendRemoval(
+  pending: PendingRemoval,
+  queued: boolean,
+): Promise<void> {
+  const { projectId, worktreeId: uuid, storageKey } = pending;
+  await onDaemon(async (client, signal) => {
+    // After retirement the daemon can no longer resolve the old key from W5.
+    for (const worktreeId of savedReferencesOfWorktreeRow({
+      uuid,
+      storageKey,
+    })) {
+      signal.throwIfAborted();
+      if (
+        pending.dataRoot !== getDataDir() ||
+        (queued && pendingRemovals.get(removalKey(projectId, uuid)) !== pending)
+      )
+        return;
+      // A legacy key that is another listed worktree's own ID names that
+      // worktree, so its entry stays.
+      if (worktreeId !== uuid && worktreeRowFor(projectId, worktreeId))
+        continue;
+      await client.instruction(
+        'core.pullRequest.watchLedger.remove',
+        { projectId, worktreeId },
+        { signal },
+      );
+    }
+  });
+}
+
+async function retryRemovals(): Promise<void> {
+  if (draining) return;
+  draining = true;
+  try {
+    for (const [key, pending] of pendingRemovals) {
+      if (!selectDaemonPrWatchLedger()) break;
+      await sendRemoval(pending, true).catch(() => undefined);
+      if (pendingRemovals.get(key) === pending) forgetRemoval(key);
+    }
+  } finally {
+    draining = false;
+  }
+}
+
 export async function removeGitHubRefreshLedgerEntry(
   projectId: string,
   worktreeId: string,
+  storageKey?: string,
 ): Promise<void> {
-  await onDaemon((client, signal) =>
-    client.instruction(
-      'core.pullRequest.watchLedger.remove',
-      { projectId, worktreeId },
-      { signal },
-    ),
-  );
+  const health = getElectronDaemonHealth();
+  const key = removalKey(projectId, worktreeId);
+  const dataRoot = getDataDir();
+  const previous = pendingRemovals.get(key);
+  const pending = {
+    projectId,
+    worktreeId,
+    dataRoot,
+    storageKey:
+      storageKey ??
+      (previous?.dataRoot === dataRoot ? previous.storageKey : undefined),
+  };
+  if (!health.isLatched()) {
+    forgetRemoval(key);
+    return sendRemoval(pending, false);
+  }
+
+  pendingRemovals.delete(key);
+  pendingRemovals.set(key, pending);
+  if (pendingRemovals.size > MAX_PENDING_REMOVALS) {
+    const oldest = pendingRemovals.keys().next();
+    if (!oldest.done) pendingRemovals.delete(oldest.value);
+  }
+  unsubscribe ??= health.onStatusChanged((status) => {
+    if (status.state === 'ok') void retryRemovals();
+  });
+  throw new Error('The PR watch ledger is not routed to core-daemon here.');
 }

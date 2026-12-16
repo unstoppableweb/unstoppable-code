@@ -22,6 +22,7 @@ import { request as httpRequest } from 'node:http';
 import { BRAND } from '@canopy/brand/current';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import type * as CloudConfig from '../canopy-cloud/config';
+import type * as SkillCatalogRoute from '../lib/daemon-skill-catalog-route';
 import type * as Instrumentation from '@canopy/desktop-instrumentation/node';
 import {
   CanopyOperationError,
@@ -31,6 +32,7 @@ import {
 } from '@canopy/core-runtime';
 import type { CanopyClientError as CanopyClientErrorType } from '@canopy/core-client';
 import { PLUGINS_CHANNELS } from '@canopy/desktop-shared/constants/plugin-channels';
+import { SKILLS_CHANNELS } from '@canopy/desktop-shared/constants/skill-channels';
 import { createMemoryVaultRepository } from '@canopy/core-runtime/vault/testing';
 import {
   CLOUD_ACCOUNT_VAULT_FAMILY,
@@ -2626,6 +2628,18 @@ describe('daemon account provisioning from the app sign-in (CAN-9094)', () => {
         updatedAt: 'now',
       },
     );
+  /** A guest the desktop minted; only the desktop writes its own record. */
+  const guest = (apiKey: string): { apiKey: string } =>
+    Object.assign(signedIn(apiKey), {
+      authMode: 'guest',
+      credentialSource: 'guest',
+    });
+  /** A desktop OAuth sign-in, the only way the desktop store replaces a guest. */
+  const oauth = (apiKey: string): { apiKey: string } =>
+    Object.assign(signedIn(apiKey), {
+      authMode: 'oauth',
+      credentialSource: 'oauth_desktop',
+    });
   /** An entry as another client sends it. */
   const wire = (entry: { apiKey: string }): Record<string, CanopyJsonValue> => {
     const parsed = CloudAccountEntryJsonSchema.parse(
@@ -2641,9 +2655,17 @@ describe('daemon account provisioning from the app sign-in (CAN-9094)', () => {
     readonly session: DaemonCloudAccountSession;
     /** Every provision this app's route delivered, as the daemon received it. */
     readonly sent: CoreCloudAccountProvisionParams[];
+    /** The held key; throws unless custody reads, so a clear is a read null. */
     held(): Promise<string | null>;
+    /** The held record's guest markers, as custody stores them. */
+    heldKind(): Promise<{
+      readonly authMode: string;
+      readonly credentialSource: string;
+    } | null>;
     provisionElsewhere(entry: { apiKey: string } | null): Promise<void>;
     recover(): void;
+    /** While unreachable, this app's client rejects as a down daemon does. */
+    reach(up: boolean): void;
     stop(): Promise<void>;
   }> {
     const memory = createMemoryVaultRepository();
@@ -2689,10 +2711,14 @@ describe('daemon account provisioning from the app sign-in (CAN-9094)', () => {
       state: 'active',
       lease: { leaseId: 'lease-1' },
     };
+    let up = true;
+    const unreachable = (): Promise<never> =>
+      Promise.reject(new Error('The daemon is unreachable.'));
     const client: DaemonCloudAccountClient = {
       signal,
-      query: () => custody(caller),
+      query: () => (up ? custody(caller) : unreachable()),
       instruction: (_name, params) => {
+        if (!up) return unreachable();
         sent.push(params);
         return provision(params, caller);
       },
@@ -2702,7 +2728,18 @@ describe('daemon account provisioning from the app sign-in (CAN-9094)', () => {
       sent,
       held: async () => {
         const read = await services.authority.read();
-        return read.kind === 'ok' ? (read.record?.apiKey ?? null) : null;
+        if (read.kind !== 'ok') throw new Error(`Custody is ${read.kind}.`);
+        return read.record?.apiKey ?? null;
+      },
+      heldKind: async () => {
+        const read = await services.authority.read();
+        if (read.kind !== 'ok') throw new Error(`Custody is ${read.kind}.`);
+        return read.record
+          ? {
+              authMode: read.record.authMode,
+              credentialSource: read.record.credentialSource,
+            }
+          : null;
       },
       provisionElsewhere: async (entry) => {
         const view = await custody(otherClient);
@@ -2719,6 +2756,9 @@ describe('daemon account provisioning from the app sign-in (CAN-9094)', () => {
       recover: () => {
         recoveries += 1;
         lease.lease = { leaseId: `lease-${recoveries}` };
+      },
+      reach: (next) => {
+        up = next;
       },
       stop: async () => {
         await graph.shutdown('test');
@@ -2761,6 +2801,127 @@ describe('daemon account provisioning from the app sign-in (CAN-9094)', () => {
       ]);
       expect(await daemon.held()).toBeNull();
       expect(route.provisioned()).toBe(false);
+    } finally {
+      await daemon.stop();
+    }
+  });
+
+  it('a sign-out while the daemon is unreachable reaches it on the next reach (CAN-10243)', async () => {
+    let current: { apiKey: string } | null = signedIn('csk-one');
+    const route = createDaemonCloudAccountRoute({
+      endpointAuthority: () => endpointAuthority,
+      selected: true,
+      current: () => Promise.resolve(current),
+    });
+    const daemon = await daemonAccount();
+    try {
+      route.observe(daemon.session);
+      await route.idle();
+      expect(await daemon.held()).toBe('csk-one');
+      // The desktop's own record clears first; the daemon can't be reached.
+      daemon.reach(false);
+      current = null;
+      route.changed(null);
+      await route.idle();
+      expect(await daemon.held()).toBe('csk-one');
+      // The next reach: a recovered lease observes and sends the fenced clear.
+      daemon.reach(true);
+      daemon.recover();
+      route.observe(daemon.session);
+      await route.idle();
+      expect(await daemon.held()).toBeNull();
+      expect(daemon.sent.at(-1)?.entry).toBeNull();
+      expect(route.provisioned()).toBe(false);
+    } finally {
+      await daemon.stop();
+    }
+  });
+
+  it('a sign-out that quits before the daemon is reached clears it on the next launch (CAN-10243)', async () => {
+    let current: { apiKey: string } | null = signedIn('csk-one');
+    const launch = (): ReturnType<typeof createDaemonCloudAccountRoute> =>
+      createDaemonCloudAccountRoute({
+        endpointAuthority: () => endpointAuthority,
+        selected: true,
+        current: () => Promise.resolve(current),
+      });
+    const daemon = await daemonAccount();
+    try {
+      const first = launch();
+      first.observe(daemon.session);
+      await first.idle();
+      daemon.reach(false);
+      current = null;
+      first.changed(null);
+      await first.idle();
+      // Quit: the first launch's route is gone with its unsent intent.
+      expect(await daemon.held()).toBe('csk-one');
+      daemon.reach(true);
+      daemon.recover();
+      const next = launch();
+      next.observe(daemon.session);
+      await next.idle();
+      expect(await daemon.held()).toBeNull();
+      expect(next.provisioned()).toBe(false);
+    } finally {
+      await daemon.stop();
+    }
+  });
+
+  it('provisions a guest like any sign-in, and the OAuth sign-in or sign-out that replaces it on the desktop replaces it through the fence (CAN-10243)', async () => {
+    // Only transitions the desktop store admits: a guest leaves by OAuth sign-in
+    // (manual saves and plain clears answer guest-protected), then signs out.
+    let current: { apiKey: string } | null = guest('csk-guest');
+    const route = createDaemonCloudAccountRoute({
+      endpointAuthority: () => endpointAuthority,
+      selected: true,
+      current: () => Promise.resolve(current),
+    });
+    const daemon = await daemonAccount();
+    try {
+      route.observe(daemon.session);
+      await route.idle();
+      expect(await daemon.held()).toBe('csk-guest');
+      expect(await daemon.heldKind()).toEqual({
+        authMode: 'guest',
+        credentialSource: 'guest',
+      });
+      current = oauth('csk-oauth');
+      route.changed(current);
+      await route.idle();
+      expect(await daemon.held()).toBe('csk-oauth');
+      expect(await daemon.heldKind()).toEqual({
+        authMode: 'oauth',
+        credentialSource: 'oauth_desktop',
+      });
+      current = null;
+      route.changed(null);
+      await route.idle();
+      expect(await daemon.held()).toBeNull();
+      current = guest('csk-guest-two');
+      route.changed(current);
+      await route.idle();
+      expect(await daemon.held()).toBe('csk-guest-two');
+      expect(await daemon.heldKind()).toEqual({
+        authMode: 'guest',
+        credentialSource: 'guest',
+      });
+      // OAuth sign-in and sign-out while the daemon is unreachable: the held
+      // guest is cleared on the next reach.
+      daemon.reach(false);
+      current = oauth('csk-oauth-two');
+      route.changed(current);
+      current = null;
+      route.changed(null);
+      await route.idle();
+      expect(await daemon.held()).toBe('csk-guest-two');
+      daemon.reach(true);
+      daemon.recover();
+      route.observe(daemon.session);
+      await route.idle();
+      expect(await daemon.held()).toBeNull();
+      for (const params of daemon.sent)
+        expect(params.expectedCredentialGeneration).toEqual(expect.any(Number));
     } finally {
       await daemon.stop();
     }
@@ -4830,5 +4991,683 @@ describe('org project catalog on core-daemon (CAN-9912 L6 A1)', () => {
     await tick();
     expect(catalog.peek(ORG)).toBeNull();
     catalog.dispose();
+  });
+});
+
+describe('shared skills through core-daemon (CAN-9911 S2)', () => {
+  const sk = {
+    platform: 'darwin' as PlatformOperatingSystem,
+    down: false,
+    advertised: true,
+    lanes: false,
+    capable: true,
+    send: ((): Promise<unknown> => Promise.resolve(undefined)) as (
+      op: string,
+    ) => Promise<unknown>,
+  };
+  const initial = { ...sk };
+  const callers: unknown[] = [];
+  const sent: Array<[string, unknown]> = [];
+  const cloud = {
+    json: jest.fn(),
+    conditional: jest.fn(),
+    noContent: jest.fn(),
+  };
+  const capability = jest.fn();
+  const WINDOW = { sender: { id: 7 } };
+  const REMOTE = { sender: { id: 98 } };
+  const DETAIL = { id: 'sk-1', owner: { type: 'user', id: 'u1' }, extra: [1] };
+  const PAGE = { skills: [DETAIL], nextCursor: 'c2' };
+  const PUBLIC = { externalId: 'pub-1', sharePath: '/s/1' };
+  const actual = <T extends object>(path: string): T =>
+    jest.requireActual<T>(path);
+
+  const MOCKS: ReadonlyArray<[string, () => unknown]> = [
+    [
+      '@canopy/core-platform',
+      () => ({
+        ...actual('@canopy/core-platform'),
+        hostPlatformOperatingSystem: () => sk.platform,
+      }),
+    ],
+    [
+      '../remote-control/host/bridge-window',
+      () => ({
+        ...actual('../remote-control/host/bridge-window'),
+        isRemoteBridgeSender: ({ id }: { id: number }) => id === 98,
+      }),
+    ],
+    [
+      // Its own health: other describes' mocks may still be registered.
+      '../canopy-runtime/electron-daemon-health',
+      () => ({
+        getElectronDaemonHealth: () => ({
+          isLatched: (): boolean => false,
+          setConsumerEnabled: jest.fn(),
+          noteFallback: jest.fn(),
+        }),
+      }),
+    ],
+    [
+      '../canopy-runtime/electron-daemon-access',
+      () => {
+        const { markUnreachable } = actual<{
+          markUnreachable: (error: unknown, reason: string) => Error;
+        }>('../canopy-runtime/electron-daemon-connection');
+        const { getDataDir } = actual<{ getDataDir: () => string }>(
+          '../lib/paths',
+        );
+        const { signal } = new AbortController();
+        const call = (op: string, params: unknown): Promise<unknown> => {
+          sent.push([op, params]);
+          return sk.send(op);
+        };
+        const client = {
+          signal,
+          manifest: { has: (): boolean => sk.advertised },
+          query: call,
+          instruction: call,
+        };
+        return {
+          getElectronDaemonFilesContext: () =>
+            Promise.resolve({
+              canonicalDataRoot: getDataDir(),
+              authorityId: 'a',
+            }),
+          getElectronDaemonConnections: () => ({
+            get: (caller: unknown) => {
+              if (sk.down)
+                return Promise.reject(
+                  markUnreachable(new Error('closed'), 'connection_lost'),
+                );
+              callers.push(caller);
+              return Promise.resolve({ signal, client });
+            },
+          }),
+        };
+      },
+    ],
+    [
+      '../lib/canopy-cloud-account-store',
+      () => ({
+        ...actual('../lib/canopy-cloud-account-store'),
+        peekCanopyCloudAccountId: () => 'acct-1',
+      }),
+    ],
+    [
+      '../canopy-cloud/client',
+      () => ({
+        ...actual('../canopy-cloud/client'),
+        assertCanopyCloudCapability: (...args: unknown[]) => {
+          capability(...args);
+          return sk.capable
+            ? Promise.resolve()
+            : Promise.reject(new Error('skills-crud-v1 unsupported'));
+        },
+        requestCanopyCloudJson: cloud.json,
+        requestCanopyCloudJsonConditional: cloud.conditional,
+        requestCanopyCloudNoContent: cloud.noContent,
+        runWithCanopyCloudAccountBinding: (
+          _account: unknown,
+          _changed: unknown,
+          run: () => Promise<unknown>,
+        ) => run(),
+      }),
+    ],
+    [
+      '../skills/resource-lanes',
+      () => ({
+        ...actual('../skills/resource-lanes'),
+        skillResourceContextEnabled: () => sk.lanes,
+        skillContextSnapshot: () => Promise.resolve('snap'),
+        assertSkillContext: () => Promise.resolve(),
+        assertSkillContextSnapshot: () => Promise.resolve(),
+        // One personal lane, read through the route's lane fetch.
+        listSkillLanes: async (
+          _request: unknown,
+          fetch: (...lane: unknown[]) => Promise<{ body?: unknown }>,
+        ) => (await fetch({ kind: 'personal' }, undefined, '"e1"')).body,
+      }),
+    ],
+    [
+      '../skills/skill-install-context',
+      () => ({
+        ...actual('../skills/skill-install-context'),
+        getSharedSkillInstallIds: () => Promise.resolve(new Set(['b', 'a'])),
+      }),
+    ],
+  ];
+
+  type Route = (event: unknown, arg: unknown) => Promise<unknown>;
+  let route: Record<string, Route>;
+  let ClientError: typeof CanopyClientErrorType;
+  const ROUTES: ReadonlyArray<[string, string, unknown, unknown]> = [
+    [
+      'list',
+      'listSharedSkillsViaDaemon',
+      { limit: 5 },
+      { page: PAGE, etag: null },
+    ],
+    ['get', 'getSharedSkillViaDaemon', 'sk-1', DETAIL],
+    [
+      'publishToPublic',
+      'publishSkillPublicShareViaDaemon',
+      'sk-1',
+      { publicShare: PUBLIC },
+    ],
+    ['revokePublic', 'revokeSkillPublicShareViaDaemon', 'sk-1', null],
+  ];
+  /** Main's in-process cloud client answers what the cloud sent the daemon. */
+  const mainAnswers = (answer: unknown): void => {
+    cloud.json.mockResolvedValue(
+      (answer as { page?: unknown })?.page ?? answer,
+    );
+    cloud.noContent.mockResolvedValue(undefined);
+  };
+
+  function reset(platform: PlatformOperatingSystem = 'darwin'): void {
+    Object.assign(sk, initial, { platform });
+    callers.length = 0;
+    sent.length = 0;
+    for (const fn of [...Object.values(cloud), capability]) fn.mockReset();
+    for (const fn of Object.values(cloud))
+      fn.mockRejectedValue(new Error('in-process cloud call'));
+  }
+
+  beforeAll(async () => {
+    await jest.isolateModulesAsync(async () => {
+      for (const [path, factory] of MOCKS) jest.doMock(path, factory);
+      route = (await import('../lib/daemon-skill-shared-route')) as never;
+      ({ CanopyClientError: ClientError } =
+        await import('@canopy/core-client'));
+      (await import('../skills/skill-handlers')).registerSkillHandlers();
+    });
+  });
+  afterAll(() => {
+    for (const [path] of MOCKS) jest.dontMock(path);
+  });
+  beforeEach(() => reset());
+
+  describe.each(['darwin', 'linux', 'win32'] as const)('on %s', (platform) => {
+    beforeEach(() => reset(platform));
+
+    it.each(ROUTES)(
+      '%s: the daemon answers from its peer-only sender; a decline gets the same answer from main',
+      async (op, name, arg, answer) => {
+        sk.send = (): Promise<unknown> => Promise.resolve(answer);
+        const routed = await route[name](WINDOW, arg);
+        const grant = ['list', 'get'].includes(op) ? 'read' : 'write';
+        expect(sent).toEqual([
+          [
+            `core.catalog.skill.shared.${op}`,
+            expect.objectContaining({
+              _meta: { expectedCloudAccountId: 'acct-1' },
+            }),
+          ],
+        ]);
+        expect(callers).toEqual([
+          expect.objectContaining({
+            clientInstanceId: `electron-main:skill-shared-${grant}`,
+            grants: [`core.catalog.skill.shared.${grant}`],
+          }),
+        ]);
+        expect(capability).toHaveBeenCalledWith('skills-crud-v1', undefined);
+        expect(cloud.json).not.toHaveBeenCalled();
+        // Rollback: a daemon without the op declines, and main answers the
+        // same value, byte for byte.
+        reset(platform);
+        sk.advertised = false;
+        mainAnswers(answer);
+        const fallback = await route[name](WINDOW, arg);
+        expect(JSON.stringify(fallback)).toBe(JSON.stringify(routed));
+        expect(sent).toEqual([]);
+      },
+    );
+
+    it.each(ROUTES)(
+      '%s: a window fails closed with the daemon down; Remote Control runs in process; no capability, no send',
+      async (_op, name, arg, answer) => {
+        sk.down = true;
+        await expect(route[name](WINDOW, arg)).rejects.toThrow(
+          "The app's background service is unavailable. Try again in a moment.",
+        );
+        expect(cloud.json).not.toHaveBeenCalled();
+        expect(capability).not.toHaveBeenCalled();
+        mainAnswers(answer);
+        await route[name](REMOTE, arg);
+        expect(capability).toHaveBeenCalledTimes(1);
+        reset(platform);
+        sk.capable = false;
+        await expect(route[name](WINDOW, arg)).rejects.toThrow(
+          'skills-crud-v1 unsupported',
+        );
+        expect(sent).toEqual([]);
+      },
+    );
+  });
+
+  it('keeps lanes, owner checks and installed copies in main; serves the IPC channels', async () => {
+    sk.lanes = true;
+    sk.send = (op): Promise<unknown> =>
+      Promise.resolve(
+        op.endsWith('.list')
+          ? { page: PAGE, etag: '"e2"' }
+          : op.endsWith('.get')
+            ? DETAIL
+            : { publicShare: PUBLIC },
+      );
+    // The handler imports the route when called: mocks apply in a registry.
+    await jest.isolateModulesAsync(async () => {
+      const ipc = (channel: string, arg: unknown): unknown =>
+        (handlers.get(channel) as Handler)(WINDOW, arg);
+      await expect(
+        ipc(SKILLS_CHANNELS.SHARED_LIST, { createdBy: 'me' }),
+      ).resolves.toEqual(PAGE);
+      await expect(ipc(SKILLS_CHANNELS.SHARED_GET, 'sk-1')).resolves.toEqual({
+        ...DETAIL,
+        installedCopyIds: ['a', 'b'],
+      });
+      // A lane public-link change checks the share's context first.
+      await expect(
+        ipc(SKILLS_CHANNELS.SHARED_PUBLISH_PUBLIC, 'sk-1'),
+      ).resolves.toEqual(PUBLIC);
+      await ipc(SKILLS_CHANNELS.SHARED_REVOKE_PUBLIC, 'sk-1');
+    });
+    expect(sent.map(([op]) => op.split('.').pop())).toEqual([
+      'list',
+      'get',
+      'get',
+      'publishToPublic',
+      'get',
+      'revokePublic',
+    ]);
+    expect(sent[0]?.[1]).toEqual({
+      createdBy: 'me',
+      shareScope: 'private',
+      ifNoneMatch: '"e1"',
+      _meta: { expectedCloudAccountId: 'acct-1' },
+    });
+    // A cloud refusal reaches main's callers as its cloud client error.
+    sk.send = (): Promise<never> =>
+      Promise.reject(
+        new ClientError({
+          kind: 'not_found',
+          code: 'core.catalog.skill.shared.notFound',
+          message: 'Skill not found',
+          retry: { kind: 'never' },
+          details: { httpStatus: 404, validatedServerError: true },
+        }),
+      );
+    const refused = route['getSharedSkillViaDaemon'](WINDOW, 'sk-1');
+    await expect(refused).rejects.toThrow('Skill not found');
+    await expect(refused).rejects.toMatchObject({
+      code: 'http-error',
+      status: 404,
+    });
+  });
+});
+
+describe('skill residual reads through core-daemon (CAN-9911)', () => {
+  const st = {
+    platform: 'darwin' as PlatformOperatingSystem,
+    down: false,
+    lanes: false,
+    account: false,
+    reply: ((): Promise<unknown> => Promise.resolve(undefined)) as (
+      op: string,
+    ) => Promise<unknown>,
+  };
+  const initial = { ...st };
+  const sent: Array<[string, unknown]> = [];
+  const FRAME = {};
+  const event = (id: number): unknown => ({
+    sender: { id, mainFrame: FRAME, isDestroyed: (): boolean => false },
+    senderFrame: FRAME,
+  });
+  const WINDOW = event(7);
+  const REMOTE = event(98);
+  const A = 'aaaaaaaa-0000-5000-8000-000000000001';
+  const ROWS = [{ externalId: A, name: 'A', description: '', publisher: 'P' }];
+  const RAW = '---\nname: Mine\n---\nBody\n';
+  const COMMAND = {
+    serverId: 'srv-1',
+    transport: 'command',
+    connectionStatus: 'unknown',
+    reachability: 'unknown',
+    configs: [{ configId: 'c1', authStatus: 'unsupported' }],
+  };
+  const READINESS = {
+    status: 'ready',
+    requirements: [
+      {
+        id: 'mcp-linear',
+        kind: 'mcp',
+        displayName: 'linear',
+        required: false,
+        affectedSteps: [],
+        setupHint: 'Connect the linear MCP server in Settings.',
+        status: 'unknown',
+        detail: 'Availability could not be verified automatically.',
+      },
+    ],
+  };
+  const DEPS = { dependencies: [{ kind: 'mcp' as const, name: 'linear' }] };
+  const actual = <T extends object>(path: string): T =>
+    jest.requireActual<T>(path);
+  const MOCKS: ReadonlyArray<[string, () => unknown]> = [
+    [
+      'electron',
+      () => {
+        const electron = actual<{ BrowserWindow: object }>('electron');
+        Object.assign(electron.BrowserWindow, { fromWebContents: () => ({}) });
+        return electron;
+      },
+    ],
+    [
+      '@canopy/core-platform',
+      () => ({
+        ...actual('@canopy/core-platform'),
+        hostPlatformOperatingSystem: () => st.platform,
+      }),
+    ],
+    [
+      '../remote-control/host/bridge-window',
+      () => ({
+        ...actual('../remote-control/host/bridge-window'),
+        isRemoteBridgeSender: ({ id }: { id: number }) => id === 98,
+      }),
+    ],
+    [
+      '../canopy-runtime/electron-daemon-health',
+      () => ({
+        getElectronDaemonHealth: () => ({
+          isLatched: (): boolean => false,
+          setConsumerEnabled: jest.fn(),
+          noteFallback: jest.fn(),
+        }),
+      }),
+    ],
+    [
+      '../canopy-runtime/electron-daemon-access',
+      () => {
+        const { markUnreachable } = actual<{
+          markUnreachable: (error: unknown, reason: string) => Error;
+        }>('../canopy-runtime/electron-daemon-connection');
+        const { getDataDir } = actual<{ getDataDir: () => string }>(
+          '../lib/paths',
+        );
+        const { signal } = new AbortController();
+        const client = {
+          signal,
+          query: (op: string, params: unknown): Promise<unknown> => {
+            sent.push([op, params]);
+            return st.reply(op);
+          },
+        };
+        return {
+          getElectronDaemonFilesContext: () =>
+            Promise.resolve({
+              canonicalDataRoot: getDataDir(),
+              authorityId: 'a',
+            }),
+          getElectronDaemonConnections: () => ({
+            get: () =>
+              st.down
+                ? Promise.reject(
+                    markUnreachable(new Error('closed'), 'connection_lost'),
+                  )
+                : Promise.resolve({ signal, client }),
+          }),
+        };
+      },
+    ],
+    [
+      '../skills/resource-lanes',
+      () => ({
+        ...actual('../skills/resource-lanes'),
+        skillResourceContextEnabled: () => st.lanes,
+      }),
+    ],
+    [
+      '../local-only/hosted-features',
+      () => ({
+        ...actual('../local-only/hosted-features'),
+        accountMcpConnectionsAvailable: () => st.account,
+      }),
+    ],
+    [
+      '../canopy-cloud/publisher-skill-catalog',
+      () => ({ listPublisherSkills: () => Promise.resolve(ROWS) }),
+    ],
+    [
+      '../pipelines/pipeline-package-install-store',
+      () => ({
+        ...actual('../pipelines/pipeline-package-install-store'),
+        listCapabilityPackageInstalls: () =>
+          Promise.resolve([
+            {
+              owner: { kind: 'skill', localId: 'mine' },
+              originExternalId: A,
+              distributionMode: 'package',
+              packageDigest: 'sha256:d',
+            },
+          ]),
+      }),
+    ],
+    [
+      '../skills/skill-install-context',
+      () => ({
+        ...actual('../skills/skill-install-context'),
+        filterStoredSkillContexts: (rows: unknown) => Promise.resolve(rows),
+      }),
+    ],
+    [
+      '../skills/skill-service',
+      () => ({
+        ...actual('../skills/skill-service'),
+        loadSkills: () => ({
+          success: true,
+          data: [{ name: 'mine', sourceId: 'custom:app' }],
+        }),
+        readRawSkill: () => Promise.resolve(RAW),
+      }),
+    ],
+    [
+      '../skills/skill-dependency-readiness',
+      () => ({
+        ...actual('../skills/skill-dependency-readiness'),
+        getSkillDependencyReadiness: () => Promise.resolve(READINESS),
+      }),
+    ],
+  ];
+
+  type Route = typeof SkillCatalogRoute;
+  let route: Route;
+  let ClientError: typeof CanopyClientErrorType;
+  let local: Record<string, Handler>;
+  const declined = (): Promise<never> =>
+    Promise.reject(
+      new ClientError({
+        kind: 'unavailable',
+        code: 'core.catalog.skillsUnavailable',
+        message: 'Skills cannot be read right now.',
+        retry: { kind: 'same_request' },
+        details: { reason: 'read_failed' },
+      }),
+    );
+  const answers = (op: string): Promise<unknown> =>
+    Promise.resolve(
+      op.endsWith('publisher.list')
+        ? { skills: ROWS }
+        : op.endsWith('file.read')
+          ? { entryId: 'e', content: RAW, binary: false, truncated: false }
+          : { readiness: READINESS, mcpStatuses: [COMMAND] },
+    );
+
+  beforeAll(async () => {
+    await jest.isolateModulesAsync(async () => {
+      for (const [path, factory] of MOCKS) jest.doMock(path, factory);
+      route = await import('../lib/daemon-skill-catalog-route');
+      ({ CanopyClientError: ClientError } =
+        await import('@canopy/core-client'));
+      (await import('../skills/skill-handlers')).registerSkillHandlers();
+      local = Object.fromEntries(
+        [
+          SKILLS_CHANNELS.MARKETPLACE_LIST,
+          SKILLS_CHANNELS.READ_RAW,
+          SKILLS_CHANNELS.DEPENDENCY_READINESS,
+        ].map((channel) => [channel, handlers.get(channel) as Handler]),
+      );
+    });
+  });
+  afterAll(() => {
+    for (const [path] of MOCKS) jest.dontMock(path);
+  });
+  function reset(platform: PlatformOperatingSystem = 'darwin'): void {
+    Object.assign(st, initial, { platform, reply: answers });
+    sent.length = 0;
+  }
+  beforeEach(() => reset());
+
+  describe.each(['darwin', 'linux', 'win32'] as const)('on %s', (platform) => {
+    beforeEach(() => reset(platform));
+    const inProcess = jest.fn();
+    const CASES: ReadonlyArray<
+      [string, string, () => Promise<unknown>, unknown, unknown]
+    > = [
+      [
+        'publisher list',
+        'core.catalog.skill.publisher.list',
+        () => route.listWindowPublisherSkills(inProcess),
+        {},
+        ROWS,
+      ],
+      [
+        'raw skill',
+        'core.catalog.skill.file.read',
+        () => route.readWindowRawSkill('mine', inProcess),
+        {
+          skill: { sourceId: 'custom:app', skillName: 'mine' },
+          filePath: 'SKILL.md',
+        },
+        RAW,
+      ],
+      [
+        'dependency readiness',
+        'core.catalog.skill.dependencyReadiness.get',
+        () => route.readWindowSkillDependencies(DEPS, inProcess),
+        DEPS,
+        READINESS,
+      ],
+    ];
+
+    it.each(CASES)(
+      '%s: the daemon answers; a decline or the context gate gets the same answer from main',
+      async (_name, op, call, params, answer) => {
+        inProcess.mockReset().mockResolvedValue(answer);
+        const routed = await call();
+        expect(sent).toEqual([[op, params]]);
+        expect(inProcess).not.toHaveBeenCalled();
+        reset(platform);
+        st.reply = declined;
+        expect(JSON.stringify(await call())).toBe(JSON.stringify(routed));
+        expect(inProcess).toHaveBeenCalledTimes(1);
+        reset(platform);
+        st.lanes = true;
+        await call();
+        expect(sent).toEqual([]);
+        expect(inProcess).toHaveBeenCalledTimes(2);
+      },
+    );
+
+    it.each(CASES)(
+      '%s: a window fails closed with the daemon down',
+      async (_name, _op, call) => {
+        inProcess.mockReset();
+        st.down = true;
+        await expect(call()).rejects.toThrow(
+          'Skills cannot be read right now.',
+        );
+        expect(inProcess).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  it("keeps main's identity rule, binary files, and its own MCP state in main", async () => {
+    const inProcess = jest.fn().mockResolvedValue('main');
+    for (const id of ['../escape', 'github:x/y']) {
+      await expect(route.readWindowRawSkill(id, inProcess)).resolves.toBe(
+        'main',
+      );
+    }
+    expect(sent).toEqual([]);
+    st.reply = (): Promise<unknown> =>
+      Promise.resolve({
+        entryId: 'e',
+        content: '',
+        binary: true,
+        truncated: false,
+      });
+    await expect(route.readWindowRawSkill('mine', inProcess)).resolves.toBe(
+      'main',
+    );
+    const readiness = jest.fn().mockResolvedValue(READINESS);
+    st.account = true;
+    await route.readWindowSkillDependencies(DEPS, readiness);
+    expect(sent).toHaveLength(1);
+    st.account = false;
+    for (const status of [
+      { ...COMMAND, handler: 'account' },
+      {
+        ...COMMAND,
+        transport: 'http',
+        handler: 'canopy',
+        configs: [{ configId: 'c1', authStatus: 'not_connected' }],
+      },
+    ]) {
+      st.reply = (): Promise<unknown> =>
+        Promise.resolve({ readiness: READINESS, mcpStatuses: [status] });
+      await route.readWindowSkillDependencies(DEPS, readiness);
+    }
+    expect(readiness).toHaveBeenCalledTimes(3);
+    expect(sent).toHaveLength(3);
+  });
+
+  it('serves the IPC channels to windows from the daemon and Remote Control in process', async () => {
+    const overlaid = [
+      {
+        ...ROWS[0],
+        installedSkillName: 'mine',
+        installedPackageDigest: 'sha256:d',
+      },
+    ];
+    // The handlers import the route when called: mocks apply in a registry.
+    await jest.isolateModulesAsync(async () => {
+      for (const from of [WINDOW, REMOTE]) {
+        sent.length = 0;
+        await expect(
+          local[SKILLS_CHANNELS.MARKETPLACE_LIST](from),
+        ).resolves.toEqual(overlaid);
+        await expect(
+          local[SKILLS_CHANNELS.READ_RAW](from, 'mine'),
+        ).resolves.toBe(RAW);
+        await expect(
+          local[SKILLS_CHANNELS.DEPENDENCY_READINESS](from, DEPS),
+        ).resolves.toEqual(READINESS);
+        expect(sent.map(([op]) => op)).toEqual(
+          from === WINDOW
+            ? [
+                'core.catalog.skill.publisher.list',
+                'core.catalog.skill.file.read',
+                'core.catalog.skill.dependencyReadiness.get',
+              ]
+            : [],
+        );
+      }
+    });
+    // Main's request check runs first, on either path.
+    await expect(
+      local[SKILLS_CHANNELS.DEPENDENCY_READINESS](WINDOW, { dependencies: 1 }),
+    ).rejects.toThrow('Invalid skill dependency readiness request');
   });
 });

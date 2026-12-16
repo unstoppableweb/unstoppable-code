@@ -87,6 +87,7 @@ import { useSplitStepOnboardingEnabled } from './components/onboarding/split-ste
 import { useOnboardingReplayStore } from './components/onboarding/split-steps/onboardingReplay';
 import { DevPagesShell } from './components/pages/DevPagesShell';
 import { MainPage } from './components/pages/MainPage';
+import { StandaloneChatPage } from './components/pages/StandaloneChatPage';
 import { WorktreeErrorNotice } from './components/worktree/WorktreeErrorNotice';
 import { isDevPage } from './components/pages/dev-pages';
 import { PipelineEditorRuntimeBridge } from './components/pipeline/PipelineEditorRuntimeBridge';
@@ -283,12 +284,6 @@ const HomePage = lazy(() => {
     return { default: module.HomePage };
   });
 });
-
-const StandaloneChatPage = lazy(() =>
-  import('./components/pages/StandaloneChatPage').then((m) => ({
-    default: m.StandaloneChatPage,
-  })),
-);
 
 const WorkflowsPage = lazy(() =>
   import('./components/pages/WorkflowsPage').then((m) => ({

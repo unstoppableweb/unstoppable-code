@@ -325,7 +325,7 @@ export function TurnOutcomeControl({
   ) : (
     <span
       tabIndex={hasSteps ? 0 : undefined}
-      className="focus-ring rounded-sm whitespace-nowrap"
+      className="focus-ring rounded-sm whitespace-normal text-pretty"
       {...triggerProps}
     >
       {content}
@@ -333,7 +333,7 @@ export function TurnOutcomeControl({
   );
 
   return (
-    <span className={`inline-flex flex-shrink-0 ${STEP_ROW_DETAIL_INK_CLASS}`}>
+    <span className={`inline-flex min-w-0 ${STEP_ROW_DETAIL_INK_CLASS}`}>
       <HoverCard
         // Without loaded steps the card could only say the counts again, so
         // the words stand alone: a tooltip never repeats a visible label.
@@ -364,7 +364,7 @@ export function TurnOutcomeControl({
         // sits 4px inside the edge.
         surfacePadding="frame"
         surfaceClassName="w-max min-w-45 max-w-80"
-        triggerWrapperClassName="z-10 flex-shrink-0"
+        triggerWrapperClassName="z-10 min-w-0"
         dataTestId="turn-outcome-tooltip-surface"
       >
         {trigger}

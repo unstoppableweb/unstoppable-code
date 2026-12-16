@@ -77,16 +77,22 @@ import {
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import type * as MainProcessLogging from '../lib/main-process-logging';
 import type * as InProcessPlanWrites from './helpers/in-process-plan-writes';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 
 // No daemon process here: tracked-plans writes run the daemon's own writer in
-// process (CAN-9910).
-jest.mock('../lib/daemon-plan-write-route', () =>
-  jest
+// process (CAN-9910). The record write is a mock so a case can have the
+// daemon refuse it.
+jest.mock('../lib/daemon-plan-write-route', () => {
+  const route = jest
     .requireActual<
       typeof InProcessPlanWrites
     >('./helpers/in-process-plan-writes')
-    .inProcessPlanWriteRoute(),
-);
+    .inProcessPlanWriteRoute();
+  return {
+    ...route,
+    writePlanRecordOnDaemon: jest.fn(route.writePlanRecordOnDaemon),
+  };
+});
 
 // A loaded machine runs the restart case's fresh module graph slowly.
 jest.setTimeout(60_000);
@@ -1106,6 +1112,54 @@ describe('tracked plan lifecycle (CAN-4165 golden)', () => {
       persistence.removePlanShareChangeListener(onShare);
       usage.mockRestore();
     }
+  });
+
+  // Changed on purpose in CAN-9910 (Ruling 9798, one path per op). The
+  // daemon is the plans file's only writer: when it refuses a worktree's
+  // clear, main no longer removes the file itself. The refusal reaches the
+  // caller and the plans stay on disk for a later clear.
+  it("leaves a worktree's plans in place when the daemon refuses the clear", async () => {
+    const other = { projectId: WORKSPACE_ID, worktreeId: 'golden-wt-refused' };
+    const file = join(
+      dataDir,
+      'workspaces',
+      WORKSPACE_ID,
+      'plans',
+      `${other.worktreeId}.json`,
+    );
+    await invoke(IPC_CHANNELS.trackedPlansCreate, {
+      ...other,
+      source: 'claude',
+      content: '# Kept on refusal',
+    });
+    const kept = readFileSync(file, 'utf8');
+    const route = await import('../lib/daemon-plan-write-route');
+    const refused = new CanopyOperationError({
+      kind: 'unavailable',
+      message:
+        "Couldn't save the plan because the app's background service is unavailable. Try again in a moment.",
+      retry: { kind: 'never' },
+    });
+    const write = jest.mocked(route.writePlanRecordOnDaemon);
+    write.mockClear();
+    write.mockRejectedValueOnce(refused);
+    await expect(
+      persistence.deleteTrackedPlansForWorktree(
+        other.projectId,
+        other.worktreeId,
+      ),
+    ).rejects.toBe(refused);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledWith({
+      scope: other,
+      write: { kind: 'clear' },
+    });
+    expect(readFileSync(file, 'utf8')).toBe(kept);
+    await persistence.deleteTrackedPlansForWorktree(
+      other.projectId,
+      other.worktreeId,
+    );
+    expect(() => readFileSync(file, 'utf8')).toThrow();
   });
 
   // Changed on purpose in CAN-4165 PR 3b. Desktop used to store a plan with

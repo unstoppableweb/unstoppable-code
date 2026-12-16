@@ -1,12 +1,15 @@
 import {
+  canopyCapabilityUnavailableError,
   createCanopyDispatcher,
   createDirectLocalWorkerTransport,
   createWorkerExecutorReceipts,
 } from '@canopy/core-runtime';
 import {
   agentRunLaunchUnavailableError,
+  createWorkerAgentTurnControlHandlers,
   type ChatTurnRunRef,
   type SubagentExecutionWorker,
+  type TurnControlWorker,
   type TurnEventSink,
   type TurnExecutionWorker,
 } from '@canopy/core-runtime/node/agent/turns';
@@ -18,6 +21,7 @@ import {
 } from '@canopy/core-runtime/node/operations';
 import {
   WORKER_AGENT_RUN_INSTRUCTION_DEFINITIONS,
+  WORKER_AGENT_TURN_CONTROL_INSTRUCTION_DEFINITIONS,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
 
@@ -29,7 +33,8 @@ import type { DaemonAgentHostOptions } from './agent-host';
  * injection point that composes them.
  */
 export interface DaemonAgentRunWorkers {
-  readonly turns: TurnExecutionWorker;
+  /** With `control`, the chat host can answer its runs' waits (CAN-9909 S2). */
+  readonly turns: TurnExecutionWorker & Partial<TurnControlWorker>;
   readonly subagents: SubagentExecutionWorker;
   /**
    * Stops a live run without settling its chat turn, as a crash would. A
@@ -87,10 +92,19 @@ export interface DaemonChatLocalWorker {
   close(): Promise<void>;
 }
 
+/** The runs, and their controls for the core's `answerWait` (CAN-9909 S2). */
+const CHAT_HOST_WORKER_INSTRUCTIONS = {
+  ...WORKER_AGENT_RUN_INSTRUCTION_DEFINITIONS,
+  'worker.agent.turn.control':
+    WORKER_AGENT_TURN_CONTROL_INSTRUCTION_DEFINITIONS[
+      'worker.agent.turn.control'
+    ],
+};
+
 /**
- * The chat host's builtin local worker: `worker.agent.turn.run` and
- * `worker.agent.subagent.run` on a private in-process dispatcher over
- * `createWorkerAgentRunHandlers`, wrapped in executor receipts so a reply the
+ * The chat host's builtin local worker: `worker.agent.turn.run`,
+ * `worker.agent.subagent.run` and `worker.agent.turn.control` on a private
+ * in-process dispatcher, wrapped in executor receipts so a reply the
  * core never received resolves by key and keyed retries replay. Its
  * `LocalWorkerExecution` registers the `core.delegation` domain for those two
  * kinds on construction, so build it once per operation service.
@@ -100,12 +114,21 @@ export function createDaemonChatLocalWorker(options: {
   workers: Pick<DaemonAgentRunWorkers, 'turns' | 'subagents'>;
   sinkFor: (turnRunId: string) => TurnEventSink | null;
 }): DaemonChatLocalWorker {
-  const instructions = WORKER_AGENT_RUN_INSTRUCTION_DEFINITIONS;
+  const instructions = CHAT_HOST_WORKER_INSTRUCTIONS;
   const receipts = createWorkerExecutorReceipts(instructions);
+  const { turns } = options.workers;
   const handlers = createWorkerChatHandlers({
-    turns: options.workers.turns,
+    turns,
     subagents: options.workers.subagents,
     sinkFor: options.sinkFor,
+  });
+  // A worker without controls refuses them as unavailable.
+  const controls = createWorkerAgentTurnControlHandlers({
+    controls: {
+      control: (params, signal) =>
+        turns.control?.(params, signal) ??
+        Promise.reject(canopyCapabilityUnavailableError()),
+    },
   });
   const dispatcher = createCanopyDispatcher({
     profile: 'core+worker',
@@ -115,7 +138,11 @@ export function createDaemonChatLocalWorker(options: {
     definitions: { queries: {}, instructions, streams: {} },
     handlers: {
       queries: {},
-      instructions: receipts.wrap(handlers.instructions),
+      instructions: receipts.wrap({
+        ...handlers.instructions,
+        'worker.agent.turn.control':
+          controls.instructions['worker.agent.turn.control'],
+      }),
       streams: {},
     },
   });

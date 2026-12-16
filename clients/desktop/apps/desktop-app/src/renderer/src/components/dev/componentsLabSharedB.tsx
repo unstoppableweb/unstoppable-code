@@ -314,14 +314,11 @@ export function ChatDetailSheet(): JSX.Element {
   return (
     <SpecimenPanel title="ChatDetailControl">
       <SpecimenGrid min={280}>
+        <SpecimenCell label="Default">
+          <ChatDetailPicker initial="compact" />
+        </SpecimenCell>
         <SpecimenCell label="Detailed">
           <ChatDetailPicker initial="detailed" />
-        </SpecimenCell>
-        <SpecimenCell label="Recent (the default)">
-          <ChatDetailPicker initial="recent" />
-        </SpecimenCell>
-        <SpecimenCell label="Compact">
-          <ChatDetailPicker initial="compact" />
         </SpecimenCell>
         <SpecimenCell label="Loading: the saved level is not known yet">
           <ChatDetailControl value={null} onChange={noop} />

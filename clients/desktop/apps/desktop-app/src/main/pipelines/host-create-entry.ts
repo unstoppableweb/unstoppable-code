@@ -334,7 +334,7 @@ async function dispatchCreation(
 ): Promise<CreationResponse> {
   const port =
     deps.projectBotPortFor?.(trusted, taskId) ??
-    createDesktopPipelineProjectBotPort(trusted, undefined, taskId);
+    createDesktopPipelineProjectBotPort(trusted, taskId);
   const call: AgentActionCall<CanopyInjectedToolRuntime> = {
     actorKey: `pipeline:${trusted.executionId}`,
     host: unattendedDeliveryHost,

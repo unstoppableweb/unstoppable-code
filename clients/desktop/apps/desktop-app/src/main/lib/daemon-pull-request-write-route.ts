@@ -15,7 +15,6 @@ import type {
   CorePullRequestMergeParams,
   CorePullRequestPatch,
 } from '@canopy/protocol/canopy-core';
-import { isDaemonRoutableWindowCaller } from '../canopy-runtime/daemon-routable-caller';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 import {
   daemonWorktreeReadUnavailable,
@@ -23,7 +22,8 @@ import {
 } from '../canopy-runtime/electron-daemon-worktree-access';
 
 /**
- * Window PR writes use main's proven-peer session and daemon GitHub leases.
+ * PR writes use main's proven-peer session and daemon GitHub leases, for
+ * every caller main admitted (CAN-9913 R1 DEBT: main vouches for them).
  * An unselected host, unreachable session or absent manifest operation sends
  * nothing and retains compatibility. Create/update/merge and close/reopen also
  * retain their explicit pre-mutation refusal fallback; metadata never falls
@@ -232,15 +232,19 @@ export function createDaemonPullRequestWriteRoute(
 
   /** The session, or null to write in process; decided before any send. */
   const open = async (
-    caller: CanopyCallerDescriptor,
     operation: string,
   ): Promise<DaemonPullRequestWriteClient | null> => {
-    // Only main's own windows: never a remote device, an agent action, a
-    // relay surface or a caller main built for itself (CAN-8983).
-    if (!selected || !isDaemonRoutableWindowCaller(caller)) return null;
+    // DEBT(R1, CAN-9913): every caller main admitted (window, relay, Remote
+    // Control, agent action, wire) writes on main's own proven-peer session;
+    // remove before Dec 24, once callers bind their own daemon identity.
+    // DEBT(R1, CAN-9913): an unselected host stays in process (R5); remove
+    // before Dec 24.
+    if (!selected) return null;
     const client = await attach(options);
-    // A daemon this app attached to but did not launch holds no lifecycle
-    // grant for this peer, and advertises none of the writes.
+    // DEBT(R1, CAN-9913): a daemon this app attached to but did not launch
+    // (older daemon, unproven peer, R5) holds no lifecycle grant for this
+    // peer and advertises none of the writes, so main writes in process;
+    // remove before Dec 24.
     return client?.manifest.has('operations', operation) ? client : null;
   };
 
@@ -259,7 +263,8 @@ export function createDaemonPullRequestWriteRoute(
       return written;
     } catch (error) {
       const payload = payloadOf(error);
-      // Before any GitHub request: the in-process path may still write.
+      // DEBT(R1, CAN-9913): before any GitHub request, a daemon with no
+      // credential lets main write with the GitHub CLI; remove before Dec 24.
       if (payload?.code === NO_CREDENTIAL && !client.signal.aborted)
         return null;
       if (pullRequestId !== null) dropCached(pullRequestId);
@@ -289,7 +294,7 @@ export function createDaemonPullRequestWriteRoute(
 
   return {
     async create(caller, params) {
-      const client = await open(caller, 'core.pullRequest.create');
+      const client = await open('core.pullRequest.create');
       return (
         client &&
         sent(client, null, () =>
@@ -302,7 +307,7 @@ export function createDaemonPullRequestWriteRoute(
       );
     },
     async update(caller, input) {
-      const client = await open(caller, 'core.pullRequest.update');
+      const client = await open('core.pullRequest.update');
       return (
         client &&
         sent(client, input.pullRequestId, () =>
@@ -319,7 +324,7 @@ export function createDaemonPullRequestWriteRoute(
       );
     },
     async merge(caller, prepare) {
-      const client = await open(caller, 'core.pullRequest.merge');
+      const client = await open('core.pullRequest.merge');
       const params = client && (await prepare());
       return (
         client &&
@@ -348,7 +353,11 @@ export function registerDaemonPullRequestWriteRoute(
   };
 }
 
-/** The daemon's created pull request, or null to create in process. */
+/**
+ * The daemon's created pull request, or null to create in process.
+ * DEBT(R1, CAN-9913): with no route registered (composition not run), the
+ * write stays in process; remove before Dec 24.
+ */
 export function routePullRequestCreate(
   caller: CanopyCallerDescriptor,
   params: CorePullRequestCreateParams,
@@ -443,7 +452,8 @@ export function createDaemonPullRequestLifecycleWriteRoute(
             (code === LEASE_NOT_FOUND || isLeaseRefusal(error))
           )
             throw writeUnavailable(idempotencyKey);
-          // Close/reopen alone retain their established no-mutation fallback.
+          // DEBT(R1, CAN-9913): close/reopen alone keep their no-mutation
+          // fallback (no credential, not sent); remove before Dec 24.
           if (IN_PROCESS_REFUSALS.has(code)) return null;
         }
         dropCached(pullRequestId);
@@ -487,6 +497,9 @@ export async function writePullRequestLifecycleOnDaemon<T>(
   inProcess: () => Promise<T>,
   idempotencyKey?: string,
 ): Promise<T> {
+  // DEBT(R1, CAN-9913): no registered route (composition not run) and the
+  // route's null (R5 host, no credential, not sent) stay in process; remove
+  // before Dec 24.
   if (activeLifecycleRoute === null) return inProcess();
   const result = await activeLifecycleRoute.write(
     operation,
@@ -497,11 +510,10 @@ export async function writePullRequestLifecycleOnDaemon<T>(
   return result !== null ? result : inProcess();
 }
 
-/** Refuses a local window's lifecycle write before a caller's pre-close side effect. */
-export async function preflightPullRequestLifecycleWrite(
-  caller: CanopyCallerDescriptor,
-): Promise<void> {
-  if (activeLifecycleRoute && isDaemonRoutableWindowCaller(caller)) {
-    await activeLifecycleRoute.preflight?.();
-  }
+/**
+ * Refuses any routed caller's lifecycle write before its pre-close side
+ * effect when the daemon is down (CAN-9913).
+ */
+export async function preflightPullRequestLifecycleWrite(): Promise<void> {
+  await activeLifecycleRoute?.preflight?.();
 }

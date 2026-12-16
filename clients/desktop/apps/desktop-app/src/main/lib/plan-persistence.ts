@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { access, readFile, rm } from 'node:fs/promises';
+import { access, readFile } from 'node:fs/promises';
 import type {
   CreateTrackedPlanRequest,
   PlanComment,
@@ -1355,10 +1355,9 @@ export async function deleteTrackedPlan(
 /**
  * Removes the worktree's plans file on the daemon. A worktree with no plans
  * file has nothing to remove, so it is done without the daemon: under this
- * lock no write can create the file, every one being this process's. A
- * worktree being deleted loses its plans even when no daemon can be reached:
- * a clear the daemon refused before it was sent removes the file here, under
- * the same lock. No daemon write can land meanwhile; each is sent under it.
+ * lock no write can create the file, every one being this process's. The
+ * daemon is the file's only writer: a clear it refuses, or can't be sent,
+ * rejects with its error and leaves the file for a later clear.
  */
 export async function deleteTrackedPlansForWorktree(
   projectId: string,
@@ -1372,22 +1371,8 @@ export async function deleteTrackedPlansForWorktree(
     } catch (error) {
       if (isMissingFileError(error)) return;
     }
-    try {
-      await writePlanRecordOnDaemon({ scope, write: { kind: 'clear' } });
-    } catch (error) {
-      if (!isClearNotSent(error)) throw error;
-      await rm(filePath, { force: true });
-    }
+    await writePlanRecordOnDaemon({ scope, write: { kind: 'clear' } });
   });
-}
-
-/** A clear the daemon route refused before sending: nothing can land. */
-function isClearNotSent(error: unknown): boolean {
-  return (
-    error instanceof CanopyOperationError &&
-    error.payload.kind === 'unavailable' &&
-    error.payload.retry.kind === 'never'
-  );
 }
 
 /**

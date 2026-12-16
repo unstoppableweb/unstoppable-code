@@ -80,10 +80,11 @@ export async function resolveAutomationApprovalMode(
       readApprovalPreferencesForSurface(surface),
     ]);
   return resolveApprovalMode({
-    // Scheduled activities and pipeline steps are locally authored by the
-    // user, so an explicit choice is authoritative like a per-tab mode.
-    // Repository hook modes use `hookMode` and are clamped by
-    // `resolveApprovalMode`.
+    // A scheduled activity's or pipeline step's explicit choice is
+    // authoritative like a per-tab mode, also when an agent wrote or edited
+    // the workflow or started its run (the step's declared approval mode is
+    // honored then too). Repository hook modes use `hookMode` and are clamped
+    // by `resolveApprovalMode`.
     tabMode: override,
     workspaceDefault: workspaceApprovals.defaultMode,
     canopyJsonDefault: manifestApprovals.defaultMode,

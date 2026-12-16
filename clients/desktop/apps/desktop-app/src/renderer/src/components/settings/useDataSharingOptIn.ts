@@ -259,10 +259,20 @@ export function useDataSharingOptIn({
       }
     }, [feature, organizationId, reload, snapshot]);
 
+  // Saved as a preferences patch over the hints as just read, which
+  // core-daemon commits (core.config.document.update, CAN-8398). A failed
+  // read saves nothing and a failed save is not durable: the hint stays.
   const dismiss = useCallback(async (): Promise<void> => {
     try {
-      const result = await window.api.dismissDataSharingOptInHint({ feature });
-      if (result.status === 'saved') void reload();
+      const fresh = await reload();
+      if (fresh?.preferences.status !== 'ready') return;
+      await window.api.savePreferences({
+        dataSharingOptInHints: {
+          ...fresh.preferences.value.dataSharingOptInHints,
+          [feature]: { dismissedAt: new Date().toISOString() },
+        },
+      });
+      void reload();
     } catch {
       // A failed dismissal is not durable; the hint stays.
     }

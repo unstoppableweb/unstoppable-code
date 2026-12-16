@@ -18,6 +18,10 @@ import {
 } from '@canopy/core-runtime/node/initiated-work/hook-queue-portable';
 import { OperationCancelRefusedError } from '@canopy/core-runtime/node/operations/service';
 import {
+  CORE_HOOK_QUEUE_HOOK_ACTION_REVISION as ACTIONS,
+  CORE_HOOK_QUEUE_PLAN_REVISION as PLAN,
+  CORE_HOOK_QUEUE_TERMINAL_BATCH as BATCH,
+  CORE_HOOK_QUEUE_TERMINAL_REVISION as TERMINAL,
   CORE_INITIATED_WORK_QUEUED_HOOK_CHAT_KIND,
   CORE_INITIATED_WORK_QUEUED_HOOK_PIPELINE_KIND,
   type CoreHookQueueHostAnswer,
@@ -35,7 +39,14 @@ import type { ElectronDaemonOwnerClient } from './electron-daemon-owner';
  * daemon's host steps arrive on one ordered subscription that main answers
  * once per request id. A replayed step joins the answer already under way.
  * Absolute paths stay in main: details are sent relative to the worktree and
- * rebuilt below it. There is no in-process fallback.
+ * rebuilt below it. There is no in-process fallback. Where the daemon
+ * advertises revision 2, main also launches the chat or workflow action of
+ * a hook run the daemon asks for with a `hookAction` step (CAN-9913 H1).
+ * With a terminal handler and revision 3 on both queue methods, main also
+ * runs a hook's interactive terminal: its lines go back in order on the
+ * subscription that asked, and that subscription ending stops it (H2a).
+ * At revision 4 every ask carries the action the daemon planned, and an ask
+ * without one launches nothing (H3a).
  */
 
 /** Every platform: the owner session exists wherever main spawned the daemon. */
@@ -101,20 +112,36 @@ export interface DaemonHookQueueRouteOptions {
     queueId: string,
   ) => Promise<boolean>;
   readonly onError: (error: unknown, context: string) => void;
+  /** Launches a daemon hook run's chat or workflow action (CAN-9913 H1). */
+  readonly hookAction?: (
+    request: Extract<CoreHookQueueHostRequest, { step: 'hookAction' }>,
+  ) => Promise<CoreHookQueueHostAnswer>;
+  /** Runs a hook's interactive terminal to its exit (CAN-9913 H2a); absent, none are run. */
+  readonly terminal?: (
+    request: HookAction,
+    signal: AbortSignal,
+    onLines: (lines: readonly string[]) => void,
+  ) => Promise<CoreHookQueueHostAnswer>;
 }
+
+type HookAction = Extract<CoreHookQueueHostRequest, { step: 'hookAction' }>;
 
 type Correlated = Extract<
   CoreHookQueueHostRequest,
   { step: 'resume' | 'reconcile' | 'cancel' }
 >;
+type EntryStep = Exclude<CoreHookQueueHostRequest, { step: 'hookAction' }>;
 type Subscription = {
   readonly client: ElectronDaemonOwnerClient;
   handle?: CanopyClientStreamHandle<CoreHookQueueHostRequest, object>;
+  /** The revision it was opened at; 0 when none was sent. */
+  revision?: number;
 };
 
 const UNREADABLE =
   "This queued hook work's saved details could not be read, so it was not run.";
 const RETRY_MAX_MS = 30_000;
+const UNDELIVERED = 'Terminal output was lost, so the terminal was stopped.';
 const text = (message: string, fallback: string): string =>
   message.slice(0, 1_024) || fallback;
 
@@ -127,11 +154,19 @@ export function createDaemonHookQueueRoute(
 } {
   const ownerRun = randomUUID();
   const hosts = new Map<HookQueueKind, HookQueueHost>();
-  const early: CoreHookQueueHostRequest[] = [];
+  const early: EntryStep[] = [];
   const answers = new Map<string, Promise<CoreHookQueueHostAnswer>>();
   const releases = new Map<string, () => void>();
   const entries = new Map<string, { kind: HookQueueKind; queueId: string }>();
   const claimChats = new Map<string, string>();
+  /**
+   * Terminals by ask, with their subscription, their stop (`true`: a cancel)
+   * and generation; kept after exit so a replay never launches one again.
+   */
+  const terminals = new Map<
+    string,
+    [Subscription, (cancel?: true) => void, number]
+  >();
   let subscription: Subscription | null = null;
   let opening: Promise<ElectronDaemonOwnerClient> | undefined;
   let retryMs = 1_000;
@@ -223,7 +258,10 @@ export function createDaemonHookQueueRoute(
       : resumed;
   };
 
-  const reply = (item: Correlated, result: CoreHookQueueHostAnswer): void => {
+  const reply = (
+    item: Pick<Correlated, 'requestId' | 'generation'>,
+    result: CoreHookQueueHostAnswer,
+  ): void => {
     const client = subscription?.client;
     // Unsent answers are asked again on the next subscription.
     if (!client) return;
@@ -241,10 +279,7 @@ export function createDaemonHookQueueRoute(
       );
   };
 
-  const dispatch = (
-    host: HookQueueHost,
-    item: CoreHookQueueHostRequest,
-  ): void => {
+  const dispatch = (host: HookQueueHost, item: EntryStep): void => {
     const ref: HookQueueEntryRef = {
       kind: item.kind,
       operationId: item.operationId,
@@ -278,13 +313,160 @@ export function createDaemonHookQueueRoute(
     }
   };
 
+  const runTerminal = (
+    from: Subscription,
+    item: HookAction,
+    launch: NonNullable<DaemonHookQueueRouteOptions['terminal']>,
+  ): void => {
+    const stop = new AbortController();
+    const buffer: string[] = [];
+    // `done`: it exited; `due`: a flush is already scheduled.
+    let [queued, sequence, broken, done, due] = [0, 0, false, false, false];
+    let sent = Promise.resolve();
+    /** A cancel only stops it; otherwise its output is no longer sent. */
+    const halt = (cancel?: true): void => {
+      broken ||= !cancel;
+      stop.abort();
+    };
+    terminals.set(item.requestId, [from, halt, item.generation]);
+    const resume = (
+      answer: CoreHookQueueHostAnswer,
+    ): Promise<{ status: 'ack' | 'stale' }> =>
+      from.client.instruction('core.initiatedWork.queue.resume', {
+        requestId: item.requestId,
+        generation: item.generation,
+        answer,
+      });
+    /** Sends what is buffered a batch at a time; a later call finds it sent. */
+    const flush = async (): Promise<void> => {
+      while (buffer.length > 0 && !broken) {
+        let [count, chars] = [0, 0];
+        while (
+          count < Math.min(buffer.length, BATCH.lines) &&
+          chars + buffer[count].length <= BATCH.chars
+        )
+          chars += buffer[count++].length;
+        const lines = buffer.splice(0, count);
+        const answer = { status: 'terminalOutput', sequence, lines } as const;
+        sequence += 1;
+        if ((await resume(answer)).status !== 'ack') throw new Error('Stale.');
+        queued -= chars + count;
+      }
+    };
+    const onLines = (lines: readonly string[]): void => {
+      if (broken || done) return;
+      for (const line of lines)
+        for (let at = 0; at === 0 || at < line.length; at += BATCH.chars) {
+          // Counted per piece, as sent: an empty one still costs one.
+          queued += Math.min(line.length - at, BATCH.chars) + 1;
+          buffer.push(line.slice(at, at + BATCH.chars));
+        }
+      // Output not yet acknowledged past four answers stops the terminal.
+      if (queued > 4 * BATCH.chars) return halt();
+      if (due) return;
+      due = true;
+      sent = sent
+        .then(() => ((due = false), flush()))
+        .catch((error: unknown) => {
+          options.onError(error, 'hook-queue-terminal-output');
+          halt();
+        });
+    };
+    void Promise.resolve()
+      .then(() => launch(item, stop.signal, onLines))
+      .catch((error: unknown): CoreHookQueueHostAnswer => {
+        options.onError(error, 'hook-queue-terminal');
+        return { status: 'invalidated', message: 'The hook terminal failed.' };
+      })
+      .then(async (result) => {
+        done = true;
+        // A stopped terminal does not wait on output its daemon never acked.
+        if (!broken) await sent;
+        // Never sent late, nor on a later subscription.
+        if (subscription !== from) return;
+        await resume(
+          broken && result.status === 'finished'
+            ? {
+                ...result,
+                // Lost lines fail it, even when it exited 0 (H2b).
+                result: { ...result.result, success: false },
+                lines: [...result.lines.slice(0, 31), UNDELIVERED],
+              }
+            : result,
+        ).catch((error: unknown) => {
+          // The daemon must not wait on an answer that never comes.
+          options.onError(error, 'hook-queue-terminal-answer');
+          ended(from);
+        });
+      });
+  };
+
   const receive = (item: CoreHookQueueHostRequest): void => {
+    if (
+      item.step === 'hookAction' &&
+      !item.cancel &&
+      !item.action &&
+      (subscription?.revision ?? 0) >= PLAN
+    )
+      return reply(item, {
+        status: 'invalidated',
+        message: 'This hook action was not planned.',
+      });
+    if (
+      item.step === 'hookAction' &&
+      (item.cancel || item.kind === 'terminal')
+    ) {
+      const from = subscription;
+      const terminal = terminals.get(item.requestId);
+      // A cancel stops only that terminal, on its subscription, and launches
+      // nothing; a replay joins the terminal under way.
+      if (
+        item.cancel &&
+        terminal?.[0] === from &&
+        terminal[2] === item.generation
+      )
+        terminal[1](true);
+      if (item.cancel || !from || terminal) return;
+      if (options.terminal && (from.revision ?? 0) >= TERMINAL)
+        return runTerminal(from, item, options.terminal);
+      return reply(item, {
+        status: 'invalidated',
+        message: 'This app does not run hook terminals.',
+      });
+    }
+    if (item.step === 'hookAction') {
+      // A replayed ask joins the launch already under way.
+      let work = answers.get(item.requestId);
+      if (!work) {
+        work = (
+          options.hookAction?.(item) ??
+          Promise.resolve({
+            status: 'invalidated' as const,
+            message: 'This app does not launch hook actions.',
+          })
+        ).catch((error: unknown) => {
+          options.onError(error, 'hook-queue-hookAction');
+          return {
+            status: 'invalidated' as const,
+            message: 'The hook action could not be launched.',
+          };
+        });
+        answers.set(item.requestId, work);
+      }
+      void work.then((result) => reply(item, result));
+      return;
+    }
     const host = hosts.get(item.kind);
     if (host) dispatch(host, item);
     else early.push(item);
   };
 
   const ended = (ended: Subscription): void => {
+    for (const [id, [from, halt]] of terminals)
+      if (from === ended) {
+        halt();
+        terminals.delete(id);
+      }
     if (subscription !== ended) return;
     subscription = null;
     ended.handle?.close();
@@ -306,9 +488,25 @@ export function createDaemonHookQueueRoute(
     // Set first: frames can precede the open result.
     subscription = opened;
     try {
+      const revisions = client.manifest?.schemaRevisions;
+      const served = (name: string): number =>
+        revisions?.get(`core.initiatedWork.queue.${name}`) ?? 0;
+      const requests = served('hostRequests');
+      // 3 needs both handlers and both methods at 3; 4 also hostRequests at
+      // 4 (H3a); 2 is as before.
+      opened.revision = !options.hookAction
+        ? 0
+        : options.terminal && Math.min(requests, served('resume')) >= TERMINAL
+          ? Math.min(requests, PLAN)
+          : requests >= ACTIONS
+            ? ACTIONS
+            : 0;
       opened.handle = await client.openStream(
         'core.initiatedWork.queue.hostRequests',
-        { ownerRun },
+        {
+          ownerRun,
+          ...(opened.revision ? { revision: opened.revision } : {}),
+        },
         {
           onFrame: (frame) => {
             if (subscription !== opened) return;
@@ -319,6 +517,8 @@ export function createDaemonHookQueueRoute(
       );
     } catch (error) {
       if (subscription === opened) subscription = null;
+      // Frames before a failed open must not leave a terminal running.
+      ended(opened);
       throw error;
     }
     retryMs = 1_000;
@@ -571,6 +771,8 @@ export function createDaemonHookQueueRoute(
       closed = true;
       const current = subscription;
       subscription = null;
+      for (const [, halt] of terminals.values()) halt();
+      terminals.clear();
       current?.handle?.close();
     },
   };

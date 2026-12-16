@@ -16,6 +16,11 @@ export {
   type DaemonPipelineDefinitionWriter,
 } from './daemon-definitions';
 export { isDaemonPipelineDefinitionOwner } from './core-pipeline-definitions';
+export {
+  createPipelineLocalMetadataFence,
+  createPipelineLocalMetadataService,
+  type PipelineLocalMetadataFence,
+} from './daemon-local-metadata-service';
 // The organization copies guard and the package install ledger read are the
 // daemon's and the CLI's own in-process client's, never Electron main's, so
 // they stay off the shared barrel main loads (CAN-9910).

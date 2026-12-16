@@ -328,6 +328,16 @@ export interface DaemonChatTurnAttemptsOptions {
     | { readonly queueEntryId: string; readonly mutations: ChatMutationList }
     | undefined;
   /**
+   * L2-1': an accepted run's provider stop by its turnRunId. `held` says
+   * whether this process holds the run live; `revoke` cancels it and runs
+   * only after the Stop's end is durable. Absent, an accepted run's Stop
+   * refuses `provider_stop` as before.
+   */
+  readonly providerStop?: {
+    held(turnRunId: string): boolean;
+    revoke(turnRunId: string): void;
+  };
+  /**
    * The unaccepted turn end an attempt records, as main does: `failed` for a
    * refused claim (a failed dispatch), `cancelled` for a Stop (D4-Stop).
    */
@@ -816,6 +826,9 @@ export function createDaemonChatTurnAttempts(
         ? {
             ...current,
             state: 'claimed',
+            // L2-1': the intent stays on the record, so a provider Stop's
+            // resume relaunches with the same settings.
+            intent: input.intent,
             claim: {
               launchRequestId: input.launchRequestId,
               intentDigest: digest,
@@ -908,8 +921,10 @@ export function createDaemonChatTurnAttempts(
    * D4-Stop (§4): tombstones an admitted attempt or invalidates a claimant
    * that has not handed off, with the `cancelled` end, once. The record
    * keeps `stopRequestId`, so the same Stop replays `stopped`; any other
-   * settled attempt is `already_settled`; a run the worker accepted refuses
-   * `provider_stop`.
+   * settled attempt is `already_settled`. A run the worker accepted is
+   * stopped at its provider through `providerStop` (L2-1') and ends
+   * `cancelled` with the same replay key; one this process does not hold
+   * (or with no `providerStop` composed) refuses `provider_stop`.
    */
   const stopAttempt = async (
     scope: LaunchInput['scope'],
@@ -927,9 +942,41 @@ export function createDaemonChatTurnAttempts(
         located.attemptRef,
       );
       if (!record || !matches(record)) return 'not_found';
-      if (record.state === 'stopped' && record.stopRequestId === stopRequestId)
+      if (
+        (record.state === 'stopped' || record.state === 'ended') &&
+        record.stopRequestId === stopRequestId
+      )
         return 'stopped';
-      if (record.state === 'accepted') throw providerStopUnserved();
+      if (record.state === 'accepted') {
+        // L2-1': the Stop reaches the provider through the run's live
+        // binding; a run this process does not hold is never pretended
+        // stopped. The end is written first, so a failed write leaves the
+        // run live and the Stop retryable, and a run that ended on its own
+        // meanwhile is never revoked.
+        const run = record.claim?.turnRunId;
+        const stop = options.providerStop;
+        if (!run || !stop?.held(run)) throw providerStopUnserved();
+        const ended = await transition(
+          repository,
+          { scope, ...record },
+          (current) =>
+            current.state === 'accepted'
+              ? {
+                  ...current,
+                  state: 'ended',
+                  outcome: 'cancelled',
+                  stopRequestId,
+                }
+              : undefined,
+        );
+        if (!ended) return 'already_settled';
+        tally.stopped += 1;
+        // A crash between the durable cancelled end and this revoke leaves
+        // the provider turn running until the agent host is torn down;
+        // acceptable, as the in-process host dies with the daemon.
+        stop.revoke(run);
+        return 'stopped';
+      }
       if (record.state !== 'admitted' && record.state !== 'claimed')
         return 'already_settled';
       const stopped = await transition(

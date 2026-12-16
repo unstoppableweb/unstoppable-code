@@ -55,6 +55,15 @@ export interface ChatTurnStateCommit {
   incarnation?: number;
 }
 
+/** Whether `commit` ended a turn in its chat, with any outcome. */
+export function chatTurnEnded(commit: ChatTurnStateCommit): boolean {
+  return (
+    commit.state.phase === 'idle' &&
+    commit.state.lastEnded !== undefined &&
+    (commit.effects ?? []).some((effect) => effect.type === 'chat.idle')
+  );
+}
+
 export type ChatTurnPauseObservation = {
   type: 'PauseOpened' | 'PauseClosed';
   ownerKind: 'approval' | 'question';

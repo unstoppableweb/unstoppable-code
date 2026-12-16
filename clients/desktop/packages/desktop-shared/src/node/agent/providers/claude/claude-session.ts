@@ -315,6 +315,23 @@ const CLAUDE_RECEIPT_QUEUE_LIMIT = 256;
 export const CLAUDE_STOP_TIMEOUT_MS = 10_000;
 const CLAUDE_PICKED_MESSAGE_LIMIT = 256;
 
+/**
+ * The hosted SDK attempt hook (CAN-9909 G0-3b-2): every SDK attempt's options
+ * pass through it last, before `query()`; a throw fails the attempt before
+ * any CLI starts. Only the daemon agent host installs one, never main.
+ */
+export type HostedClaudeSdkAttempt = (options: QueryOptions) => QueryOptions;
+let hostedClaudeSdkAttempt: HostedClaudeSdkAttempt | undefined;
+
+/** Installs the process's hosted attempt hook; a second install throws. */
+export function installHostedClaudeSdkAttempt(
+  hook: HostedClaudeSdkAttempt,
+): void {
+  if (hostedClaudeSdkAttempt)
+    throw new Error('A hosted Claude SDK attempt hook is already installed.');
+  hostedClaudeSdkAttempt = hook;
+}
+
 /** How long a CLI may outlive its session's query loop before it is SIGKILLed. */
 const CLAUDE_CLI_EXIT_GRACE_MS = 5_000;
 
@@ -5208,7 +5225,8 @@ export class ClaudeCodeProvider implements AgentProvider {
         const attempt = Symbol();
         latestConnectorAttempt = attempt;
         latestConnectorLaunch = undefined;
-        const queryOptions = buildSdkOptions(attempt);
+        const built = buildSdkOptions(attempt);
+        const queryOptions = hostedClaudeSdkAttempt?.(built) ?? built;
         const resumeSessionId = queryOptions.resume;
         if (invocationProvider === 'claude') {
           getExecutionObservabilityIngest().beginClaudeQuery(
@@ -5502,6 +5520,8 @@ export class ClaudeCodeProvider implements AgentProvider {
                   getForegroundTurn() === undefined &&
                   messageQueue.length === 0
                 ) {
+                  // Fire and forget, never unhandled: a host that shows no
+                  // suggestions may refuse it.
                   void sendPromptSuggestion(
                     interfacePort,
                     {
@@ -5511,7 +5531,7 @@ export class ClaudeCodeProvider implements AgentProvider {
                     },
                     data.suggestion,
                     turnUserMessageId,
-                  );
+                  ).catch(() => undefined);
                 }
                 continue;
               }

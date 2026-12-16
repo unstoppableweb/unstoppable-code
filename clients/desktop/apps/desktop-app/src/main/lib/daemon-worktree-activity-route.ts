@@ -22,6 +22,7 @@ import {
   PIPELINE_EDITOR_PROJECT_ID,
   PLAN_EXPLORE_CHAT_PROJECT_ID,
   SHARED_CONTAINER_VIEWER_PROJECT_ID,
+  type ActivityReadFullOutputResponse,
   type ActivityReadWorkflowAgentTranscriptResponse,
   type RemoteControlEntityEnvelope,
 } from '@canopy/desktop-shared/types';
@@ -45,6 +46,8 @@ import { isAppManagedChatWorkspace } from './paths';
  * - `activity:read-workflow-run` -> `core.worktree.activityWorkflowRun.read`
  * - `activity:read-workflow-agent-transcript` ->
  *   `core.worktree.activityWorkflowAgentTranscript.read`
+ * - `activity:read-full-output` -> `core.worktree.activityFullOutput.read`
+ *   (CAN-8398; main checks the caller and path first)
  *
  * Pure read-only route selected on macOS, Linux, and Windows. An unselected
  * host, a viewer or sentinel workspace, an older daemon that does not
@@ -71,6 +74,7 @@ const TURN_FILE_DIFF_OPERATION = 'core.worktree.activityTurnFileDiff.get';
 const WORKFLOW_RUN_OPERATION = 'core.worktree.activityWorkflowRun.read';
 const WORKFLOW_AGENT_TRANSCRIPT_OPERATION =
   'core.worktree.activityWorkflowAgentTranscript.read';
+const FULL_OUTPUT_OPERATION = 'core.worktree.activityFullOutput.read';
 const LEASE_REQUIRED_MESSAGE =
   'This operation requires a live client lease on this connection.';
 
@@ -104,6 +108,8 @@ function unavailableActivityError(operation: string): CanopyOperationError {
       'core.worktree.activityWorkflowRun.daemonUnavailable',
     [WORKFLOW_AGENT_TRANSCRIPT_OPERATION]:
       'core.worktree.activityWorkflowAgentTranscript.daemonUnavailable',
+    [FULL_OUTPUT_OPERATION]:
+      'core.worktree.activityFullOutput.daemonUnavailable',
   };
   return new CanopyOperationError({
     kind: 'unavailable',
@@ -389,6 +395,31 @@ export async function readActivityWorkflowAgentTranscriptInDaemon(
           ? { initialPrompt: result.initialPrompt }
           : {}),
       };
+    },
+    inProcess,
+  );
+}
+
+/**
+ * A background output file's newest lines (`activity:read-full-output`,
+ * CAN-8398): the daemon's answer where selected, else `inProcess`. The path
+ * is one main already checked for a local caller; the daemon checks it again
+ * against its own temp folders.
+ */
+export async function readActivityFullOutputInDaemon(
+  params: { readonly outputFile: string },
+  inProcess: () => Promise<ActivityReadFullOutputResponse>,
+): Promise<ActivityReadFullOutputResponse> {
+  if (!selectDaemonWorktreeActivity()) {
+    return inProcess();
+  }
+  return runActivityQuery(
+    FULL_OUTPUT_OPERATION,
+    async (session) => {
+      const result = await session.query(FULL_OUTPUT_OPERATION, {
+        outputFile: params.outputFile,
+      });
+      return { lines: result.lines, truncated: result.truncated };
     },
     inProcess,
   );

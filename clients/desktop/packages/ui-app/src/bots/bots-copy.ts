@@ -659,6 +659,13 @@ export const BOT_TRIGGERS_COPY = {
   /** GitHub's event lines, before any project is pinned. */
   pinnedProjects: 'its pinned projects',
   webhookAvailableSoon: 'Available soon',
+  webhookUrlLoading: 'Loading the webhook URL',
+  webhookUrlNone: 'This URL no longer works.',
+  copyUrl: 'Copy URL',
+  regenerateUrl: 'Regenerate URL',
+  regenerate: 'Regenerate',
+  regenerateTitle: 'Regenerate URL?',
+  regenerateBody: 'Anything using the old URL stops working.',
   moreActions: 'More actions',
   changeLabel: 'Change label',
   labelPicker: 'Label',
@@ -677,4 +684,85 @@ export const BOT_TRIGGERS_COPY = {
   unreadable:
     'Couldn’t save, because this Bot’s settings file couldn’t be read. Try again.',
   saveFailed: 'The change wasn’t saved. Try again.',
+  /** The Linear tab's connection for this computer (CAN-10221). */
+  linear: {
+    turnOn: 'Turn on',
+    connectAgain: 'Connect again',
+    connectHere: 'Connect this computer',
+    connecting: 'Opening Linear…',
+    retry: 'Try again',
+    signedOut: 'Log in to connect Linear.',
+    loadFailed: 'Couldn’t check your Linear connection.',
+    unavailable: 'Linear isn’t available for your account.',
+    notPaired:
+      'Linear can’t reach this computer yet. Pair it for agents, then come back.',
+    continueInBrowser: 'Finish connecting to Linear in your browser.',
+    needsAttention: 'Your Linear connection needs attention.',
+    askAdminAnyWorkspace: (appUser: string): string =>
+      `Ask a Linear admin to install the ${appUser} app.`,
+    /** Around the workspace's name, which is shown masked. */
+    askAdmin: (appUser: string): readonly [string, string] => [
+      `Ask a Linear admin to install the ${appUser} app in `,
+      '.',
+    ],
+    /** Around the other computer's name, which is shown masked. */
+    elsewhere: ['Linear starts Bots on ', '.'] as const,
+    moveBody: [
+      'Bots on ',
+      ' stop getting Linear events. Pick the same workspace in Linear to move it here.',
+    ] as const,
+    notConnectedNotice:
+      'Linear events won’t start this Bot until Linear is connected.',
+    moveTitle: 'Move Linear to this computer?',
+    move: 'Move',
+    refusals: {
+      computer_not_paired:
+        'This computer isn’t paired for agents, so Linear can’t reach it.',
+      too_many_attempts:
+        'Too many connection attempts. Try again in a few minutes.',
+      failed: 'Couldn’t start connecting to Linear. Try again.',
+    },
+    sharedHandle:
+      'Its name has no letters or numbers, so other such Bots share this too.',
+  },
+} as const;
+
+/**
+ * A Bot's conversations (CAN-10248): its Primary chat, pinned first under a
+ * stable role name that a generated title never replaces (the wording the
+ * mobile app's Primary chat row uses), and its other chats, Tasks and
+ * messaging channel conversations, found from the Bot page.
+ */
+export const BOT_CONVERSATIONS_COPY = {
+  primaryChat: 'Primary chat',
+  primaryChatDetail: 'Your ongoing conversation',
+  open: 'Conversations',
+  newChat: 'New chat',
+  panelLabel: (botName: string): string => `${botName} conversations`,
+  close: 'Close conversations',
+  searchLabel: 'Search conversations',
+  searchPlaceholder: 'Search conversations',
+  filterLabel: 'Show',
+  filterAll: 'All',
+  filterChats: 'Chats',
+  filterTasks: 'Tasks',
+  filterChannels: 'Channels',
+  filterAttention: 'Needs you',
+  sourceChat: 'Chat',
+  sourceTask: 'Task',
+  noMatches: 'No conversations match.',
+  /** A conversation's ••• menu beside its row. */
+  rowActions: 'Conversation actions',
+  archive: 'Archive',
+  working: 'Working',
+  unread: 'Unread',
+  needsAttention: 'Needs your answer',
+  /**
+   * The Conversations button's count of other conversations with something
+   * new, spoken after its label: a waiting answer outranks unread replies.
+   */
+  countLabel: (count: number, needsAttention: boolean): string =>
+    needsAttention
+      ? `${count} ${count === 1 ? 'needs' : 'need'} you`
+      : `${count} unread`,
 } as const;

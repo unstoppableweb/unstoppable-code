@@ -1,45 +1,72 @@
+import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, mkdir, open, readdir, rename } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
-import type { PlatformSecureFileServices } from '@canopy/core-runtime';
 import {
-  createDirectoryDurably,
-  writeFileAtomically,
-} from '../lib/atomic-file';
-import { isAbsentError } from './config-repository-format';
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  rename as renameOnce,
+  stat,
+  unlink,
+} from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
+import type { PlatformSecureFileServices } from '../../platform/platform-services';
+import {
+  ensureFolderChainDurable,
+  folderIdentityOf,
+  type ConfirmedFolders,
+} from '../../storage/folder-chain-durability';
 import {
   McpRemovalEvidenceError,
   MCP_REMOVAL_RECEIPT_MAX_BYTES,
   type McpRemovalEvidenceHost,
   type McpRemovalLeaf,
-} from './config-removal-evidence';
-import { validateMcpRemovalId } from './config-removal-policy';
+} from './mcp-removal-evidence';
 
-/** Trusted host composition only; none of these paths are public request fields. */
-export function createMcpRemovalEvidenceHost(options: {
-  root: string | (() => string);
-  dataRoot: string | (() => string);
-  serverPath(serverId: string): string;
-  secureFiles: PlatformSecureFileServices;
-  assertAdmission(): void;
+const DEVICE_ID_RE = /^[a-f0-9-]{1,256}$/;
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isAbsentError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    error.code === 'ENOENT'
+  );
+}
+
+const confirmedFolders: ConfirmedFolders = new Map();
+
+/**
+ * The daemon's writer of `<data>/mcp-servers/removal-evidence` (CAN-10223):
+ * private operation folders, bounded receipts and the rename-only custody
+ * move of `server-<id>.json`. Writes are plain durable `fs` calls (exclusive
+ * create for a prepared receipt, temporary file plus `fsync` plus rename
+ * afterwards, folder flushes), like the repository's config and index
+ * writes. They do not pass the runtime writer admission: the
+ * `mcp_removal_evidence` row stays `transitionOwner: legacy` until W2's bulk
+ * flip of the MCP rows (recorded debt). Only the repository's locked disk
+ * turns call this host.
+ */
+export function createMcpRemovalEvidenceDiskHost(options: {
+  readonly dataRoot: string;
+  readonly serverPath: (serverId: string) => string;
+  readonly secureFiles: PlatformSecureFileServices;
+  /** Retries transient Windows sharing violations; defaults to one rename. */
+  readonly rename?: (source: string, target: string) => Promise<void>;
 }): McpRemovalEvidenceHost {
-  const root = (): string =>
-    typeof options.root === 'string' ? options.root : options.root();
-  const dataRoot = (): string =>
-    typeof options.dataRoot === 'string'
-      ? options.dataRoot
-      : options.dataRoot();
+  const dataRoot = resolve(options.dataRoot);
+  const root = join(dataRoot, 'mcp-servers', 'removal-evidence');
+  const renameFile = options.rename ?? renameOnce;
   const operation = (id: string): string => {
-    if (
-      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
-        id,
-      )
-    )
+    if (!UUID_RE.test(id))
       throw new McpRemovalEvidenceError('receipt_unusable');
-    return join(root(), id);
+    return join(root, id);
   };
   const source = (id: string): string => {
-    validateMcpRemovalId(id);
+    if (!DEVICE_ID_RE.test(id))
+      throw new McpRemovalEvidenceError('receipt_unusable');
     return options.serverPath(id);
   };
   const sourceParent = async (id: string): Promise<void> => {
@@ -54,17 +81,17 @@ export function createMcpRemovalEvidenceHost(options: {
   };
   const leaf = async (path: string): Promise<McpRemovalLeaf> => {
     try {
-      const stat = await lstat(path, { bigint: true });
-      if (!stat.isFile() || stat.nlink !== BigInt(1))
+      const stats = await lstat(path, { bigint: true });
+      if (!stats.isFile() || stats.nlink !== BigInt(1))
         return { kind: 'unexpected' };
       return {
         kind: 'file',
         identity: {
-          device: String(stat.dev),
-          inode: String(stat.ino),
-          birth: String(stat.birthtimeNs),
-          modified: String(stat.mtimeNs),
-          size: String(stat.size),
+          device: String(stats.dev),
+          inode: String(stats.ino),
+          birth: String(stats.birthtimeNs),
+          modified: String(stats.mtimeNs),
+          size: String(stats.size),
         },
       };
     } catch (error) {
@@ -88,26 +115,49 @@ export function createMcpRemovalEvidenceHost(options: {
       throw new McpRemovalEvidenceError('unexpected_leaf');
   };
   const assertPrivateOperation = async (id: string): Promise<void> => {
-    await privateDirectory(root(), 'verify');
+    await privateDirectory(root, 'verify');
     await privateDirectory(operation(id), 'verify');
   };
   const flush = async (path: string): Promise<void> => {
     if ((await options.secureFiles.syncDirectory(path)) !== 'flushed')
       throw new Error('Device MCP removal durability could not be confirmed.');
   };
+  const durableFolder = (folder: string): Promise<void> =>
+    ensureFolderChainDurable(
+      [folder],
+      {
+        mkdir: (path) => mkdir(path, { recursive: true, mode: 0o700 }),
+        identity: async (path) => {
+          const stats = await stat(path, { bigint: true });
+          if (!stats.isDirectory())
+            throw new McpRemovalEvidenceError('unexpected_leaf');
+          return folderIdentityOf(stats);
+        },
+        dirname,
+        flush,
+      },
+      { dataRoot, confirmed: confirmedFolders },
+    );
+  const writeSynced = async (path: string, text: string): Promise<void> => {
+    const handle = await open(path, 'wx', 0o600);
+    try {
+      await handle.writeFile(text, 'utf8');
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+  };
   return {
-    assertAdmission: () => options.assertAdmission(),
     createOperation: async (id) => {
-      options.assertAdmission();
-      const created = await mkdir(root(), { recursive: true, mode: 0o700 });
+      const created = await mkdir(root, { recursive: true, mode: 0o700 });
       await privateDirectory(
-        root(),
+        root,
         created === undefined ? 'verify' : 'restrict',
       );
-      await createDirectoryDurably(root(), { dataRoot: dataRoot() });
+      await durableFolder(root);
       await mkdir(operation(id), { mode: 0o700 });
       await privateDirectory(operation(id), 'restrict');
-      await createDirectoryDurably(operation(id), { dataRoot: dataRoot() });
+      await durableFolder(operation(id));
     },
     assertPrivateOperation,
     source: async (id) => {
@@ -161,28 +211,32 @@ export function createMcpRemovalEvidenceHost(options: {
       }
     },
     writeReceipt: async (receipt, exclusive) => {
-      options.assertAdmission();
       await assertPrivateOperation(receipt.recoveryId);
       const text = JSON.stringify(receipt);
       if (Buffer.byteLength(text, 'utf8') > MCP_REMOVAL_RECEIPT_MAX_BYTES)
         throw new McpRemovalEvidenceError('receipt_unusable');
-      await writeFileAtomically(
-        join(operation(receipt.recoveryId), 'receipt.json'),
-        text,
-        {
-          mode: 0o600,
-          durable: true,
-          overwrite: !exclusive,
-          admittedWriter: {
-            namespace: 'mcp_removal_evidence',
-            writer: 'electron_main',
-            module: 'main/mcp/config-removal-disk',
-          },
-        },
-      );
+      const folder = operation(receipt.recoveryId);
+      const target = join(folder, 'receipt.json');
+      // Exclusive: the operation folder was just created with a plain
+      // (non-recursive) mkdir under the lock, so nothing else names it. A
+      // crash never leaves a partly written receipt under the real name.
+      if (exclusive && (await leaf(target)).kind !== 'absent')
+        throw new McpRemovalEvidenceError('evidence_conflict');
+      const temporary = join(folder, `.receipt.json.${randomUUID()}.tmp`);
+      try {
+        await writeSynced(temporary, text);
+        await renameFile(temporary, target);
+      } catch (error) {
+        await unlink(temporary).catch((): void => undefined);
+        throw error;
+      }
+      await flush(folder);
+    },
+    flushReceipt: async (id) => {
+      await assertPrivateOperation(id);
+      await flush(operation(id));
     },
     moveToEvidence: async (serverId, id) => {
-      options.assertAdmission();
       await assertPrivateOperation(id);
       await sourceParent(serverId);
       const path = join(operation(id), 'evidence');
@@ -190,10 +244,11 @@ export function createMcpRemovalEvidenceHost(options: {
         throw new McpRemovalEvidenceError('evidence_conflict');
       if ((await leaf(source(serverId))).kind !== 'file')
         throw new McpRemovalEvidenceError('unexpected_leaf');
-      // Only the holder of the repository lease writes this exclusive private
-      // slot. Native no-replace uses link+unlink, which is not custody rename.
-      // Another OS process racing inside private storage is not excluded.
-      await rename(source(serverId), path);
+      // Only the holder of the repository's lock writes this exclusive
+      // private slot. Native no-replace uses link+unlink, which is not a
+      // custody rename. Another OS process racing inside private storage is
+      // not excluded.
+      await renameFile(source(serverId), path);
     },
     flushCustody: async (serverId, id, sourceExisted) => {
       await assertPrivateOperation(id);
@@ -202,12 +257,12 @@ export function createMcpRemovalEvidenceHost(options: {
     },
     listOperations: async (limit) => {
       try {
-        await privateDirectory(root(), 'verify');
+        await privateDirectory(root, 'verify');
       } catch (error) {
         if (isAbsentError(error)) return [];
         throw error;
       }
-      const entries = await readdir(root(), { withFileTypes: true });
+      const entries = await readdir(root, { withFileTypes: true });
       if (entries.length > limit)
         throw new McpRemovalEvidenceError('receipt_limit');
       if (entries.some((entry) => !entry.isDirectory()))

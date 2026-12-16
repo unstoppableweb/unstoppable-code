@@ -206,12 +206,16 @@ async function runIdentity(): Promise<{
   });
   return { operationId: run.operation.operationId, actionIndex: 0 };
 }
-function launch(identity: {
-  operationId: string;
-  actionIndex: number;
-}): ReturnType<typeof HookPipelineModule.launchHookPipeline> {
+function launch(
+  identity: {
+    operationId: string;
+    actionIndex: number;
+  },
+  signal?: AbortSignal,
+): ReturnType<typeof HookPipelineModule.launchHookPipeline> {
   return hookPipeline.launchHookPipeline({
     identity,
+    ...(signal && { signal }),
     action: {
       type: 'pipeline',
       source: 'local',
@@ -848,4 +852,21 @@ it('ends a throwing queued workflow start as failed and runs the next entry', as
   await until(
     async () => (await queueOperation(queueId(second))).status === 'completed',
   );
+});
+
+it('CAN-9913 H3a: a hook run stopped while its workflow is authorized starts nothing', async () => {
+  clearActivity();
+  const stop = new AbortController();
+  mockBeforeAuthorization = (): Promise<void> => {
+    stop.abort();
+    return Promise.resolve();
+  };
+  await expect(launch(await runIdentity(), stop.signal)).rejects.toThrow(
+    'Hook run cancelled.',
+  );
+  expect(mockStarts).toHaveLength(0);
+  expect(mockReservations.size).toBe(0);
+  // Stopped before it was prepared: nothing is reserved either.
+  await expect(launch(await runIdentity(), stop.signal)).rejects.toThrow();
+  expect(mockStarts).toHaveLength(0);
 });

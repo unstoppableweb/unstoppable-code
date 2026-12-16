@@ -8,6 +8,7 @@ import {
   inspectMcpRemovalThroughCore,
   forceMcpRemovalThroughCore,
   mcpHarnessInstallRecordsThroughCore,
+  mcpHarnessStagingThroughCore,
 } from '../canopy-runtime/mcp-removal-dispatch';
 import {
   getProxyStateThroughCore,
@@ -92,21 +93,21 @@ import {
   McpOrdinaryRemovalError,
   type McpOrdinaryRemovalOptions,
 } from '../mcp/config-removal-service';
-import { sameMcpRemovalLeaf } from '../mcp/config-removal-evidence';
 import {
-  MCP_REMOVAL_GRANT,
-  McpScopeFillSchema,
-  type CanopyCallerDescriptor,
-} from '@canopy/protocol/canopy-core';
+  reconcileForcedRemoval,
+  runForcedRemoval,
+  type ForcedRemovalHost,
+} from '../mcp/forced-removal';
+import {
+  confirmRemovalCredentialsInDaemon,
+  forceRemovalInDaemon,
+} from '../lib/daemon-mcp-curated-route';
+import { McpScopeFillSchema } from '@canopy/protocol/canopy-core';
 import { MCP_SCOPE_CLAIM_EXCLUSIONS_MAX } from '@canopy/protocol/canopy-core/core/integration/mcp-scope-claims';
 import type {
   ForceMcpRemovalRequest,
   ForceMcpRemovalResult,
-  McpRemovalCandidatesResult,
-  InspectMcpRemovalRequest,
-  InspectMcpRemovalResult,
 } from '@canopy/protocol/mcp-removal';
-import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import {
   McpConfigNotFoundError,
   McpConfigStateError,
@@ -178,7 +179,7 @@ import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window'
 import { StoredSecretError } from '../lib/stored-secrets';
 import {
   readPreferencesFile,
-  readPreferencesFileDetailed,
+  syncPreferencesFromAuthority,
   updatePreferencesFile,
 } from '../lib/preferences-store';
 import { getMcpHttpProxyService } from '../mcp/http-proxy-service';
@@ -209,6 +210,7 @@ import {
 import { sendToAllWindows } from '../lib/window-send';
 import { confirmSetUpHarnesses } from '../lib/confirm-set-up-harnesses';
 import {
+  createInventoryCollectionReader,
   listDetectedMcpServersForSelections,
   overlayDetectedStandaloneOAuthState,
   selectionNeedsMainOnlyDetectedInventory,
@@ -253,9 +255,13 @@ import {
   MCP_HARNESS_STAGERS,
   forgetMcpServerHarnessInstalls,
   installMcpServerForHarnesses,
+  installMcpServerForHarnessesOnCore,
+  mainMcpHarnessStagingFacts,
   resyncMcpServerHarnessInstalls,
   retryMcpServerHarnessInstall,
+  retryMcpServerHarnessInstallOnCore,
   withMcpHarnessInstalls,
+  type McpHarnessInstallAdmission,
   type McpHarnessInstallDeps,
 } from '../mcp/harness-installs';
 import {
@@ -601,104 +607,69 @@ export async function rewriteMcpServerRefsOutcome(
   });
 }
 
-function removalService(
-  caller?: CanopyCallerDescriptor,
-  validateCurrent?: () => Promise<void>,
-  finish?: {
-    serverId: string;
-    recoveryId: string;
-    context?: WorkspaceContext;
-  },
-): McpConfigRemovalService {
+function removalService(): McpConfigRemovalService {
   return new McpConfigRemovalService({
     repository: configRepository,
-    authorizeForce: () =>
-      Promise.resolve(
-        caller?.authorityId === LOCAL_DESKTOP_AUTHORITY_ID &&
-          caller.grants.includes(MCP_REMOVAL_GRANT),
-      ),
-    clearServerCredentials: async (serverId, validateCurrent) => {
-      await clearMcpOAuthTokensForServer(serverId, validateCurrent);
-    },
     clearConfigCredentials: async (serverId, configId, validateCurrent) => {
       await clearMcpOAuthToken(serverId, configId, validateCurrent);
     },
-    recordRecovery: async (serverId, recoveryId, source) => {
-      await updatePreferencesFile(async (current) => {
-        const entries = current.pendingInstalledItemUninstalls ?? [];
-        const matching = entries.filter(
-          (intent) =>
-            intent.target.kind === 'mcp-server' &&
-            intent.target.serverId === serverId,
-        );
-        if (matching.length === 0) return {};
-        if (matching.length !== 1)
-          throw new Error('Device MCP uninstall recovery is ambiguous.');
-        const pending = matching[0];
-        if (finish) {
-          if (
-            finish.serverId !== serverId ||
-            finish.recoveryId !== recoveryId ||
-            pending.mcpRemoval?.version !== 1 ||
-            pending.mcpRemoval.recoveryId !== recoveryId ||
-            (pending.context !== undefined &&
-              (finish.context === undefined ||
-                !isSameWorkspaceContext(pending.context, finish.context)))
-          )
-            throw new Error(
-              'Device MCP uninstall recovery belongs to another workspace scope.',
-            );
-        }
-        await validateCurrent?.();
-        if (
-          pending.mcpRemoval?.version === 1 &&
-          pending.mcpRemoval.recoveryId === recoveryId
-        ) {
-          if (finish?.context !== undefined && pending.context === undefined) {
-            const replacement = { ...pending, context: finish.context };
-            return {
-              pendingInstalledItemUninstalls: entries.map((intent) =>
-                intent === pending ? replacement : intent,
-              ),
-            };
-          }
-          return {};
-        }
-        if (
-          pending.mcpRemoval?.version === 1 ||
-          (pending.mcpRemoval?.version === 2 &&
-            source !== null &&
-            !sameMcpRemovalLeaf(pending.mcpRemoval.source, source))
-        )
-          throw new Error('Device MCP uninstall recovery identity changed.');
-        const replacement = {
-          ...pending,
-          ...(finish?.context !== undefined && pending.context === undefined
-            ? { context: finish.context }
-            : {}),
-          mcpRemoval: { version: 1 as const, recoveryId },
-        };
-        return {
-          pendingInstalledItemUninstalls: entries.map((intent) =>
-            intent === pending ? replacement : intent,
-          ),
-        };
-      });
-    },
-    removed: async (serverId) => {
-      await forgetMcpServerHarnessInstalls(
-        harnessInstallRecords,
-        serverId,
-      ).catch((error: unknown) => {
-        logMainProcessError('MCP harness install cleanup failed', error);
-      });
-      await notifyConfigIndexChanged().catch((error: unknown) => {
-        logMainProcessError('MCP inventory notification failed', error);
-      });
-    },
+    removed: publishMcpServerRemoved,
   });
 }
 
+/** After a confirmed removal: harness installs and the inventory. */
+async function publishMcpServerRemoved(serverId: string): Promise<void> {
+  await forgetMcpServerHarnessInstalls(harnessInstallRecords, serverId).catch(
+    (error: unknown) => {
+      logMainProcessError('MCP harness install cleanup failed', error);
+    },
+  );
+  await notifyConfigIndexChanged().catch((error: unknown) => {
+    logMainProcessError('MCP inventory notification failed', error);
+  });
+}
+
+/**
+ * Forced removal runs on core-daemon (CAN-10223); main holds only the OAuth
+ * tokens it clears between the daemon's custody and confirm steps.
+ */
+const forcedRemovalHost: ForcedRemovalHost = {
+  repository: configRepository,
+  daemon: {
+    force: forceRemovalInDaemon,
+    confirmCredentials: confirmRemovalCredentialsInDaemon,
+  },
+  clearCredentials: async (serverId, validateCurrent) => {
+    await clearMcpOAuthTokensForServer(serverId, validateCurrent);
+  },
+  removed: publishMcpServerRemoved,
+  warn: logMainProcessWarn,
+  refreshPreferences: syncPreferencesFromAuthority,
+};
+
+/**
+ * The uninstall fence on core-daemon: the receipt is complete and the
+ * definition still absent, under main's server lease (CAN-10223).
+ */
+export function reconcileForcedDeviceMcpRemoval<T>(
+  serverId: string,
+  recoveryId: string,
+  reconcile: () => Promise<T>,
+): Promise<T> {
+  return reconcileForcedRemoval(
+    forcedRemovalHost,
+    serverId,
+    recoveryId,
+    reconcile,
+  );
+}
+
+/**
+ * A finishing force belongs to exactly one pending uninstall of this server,
+ * bound to this recovery and to the caller's workspace scope. Read-only: a
+ * legacy intent without a scope takes the caller's only once the daemon
+ * reports custody (`bindFinishDeviceMcpRemovalScope`).
+ */
 async function assertFinishDeviceMcpRemovalIntent(
   serverId: string,
   recoveryId: string,
@@ -727,57 +698,65 @@ async function assertFinishDeviceMcpRemovalIntent(
 }
 
 /**
- * Discovery does not depend on inventory; partial hints never authorize removal.
- * The list is complete only over authoritative preferences: a damaged or
- * missing main file may serve last-good data from before a saved uninstall,
- * so its receipts are listed as hints and the result is incomplete (CAN-7362).
+ * After the daemon reported custody for this recovery, a legacy intent
+ * without a scope takes the finishing caller's, as base's `recordRecovery`
+ * did once the receipt validated. Queued with other preference saves; it
+ * changes nothing if the intent no longer matches or the scope changed.
+ * True only when the intent ends scoped (bound here, or already scoped, which
+ * the reconcile re-checks). Custody already committed, so a failed save is
+ * logged, not thrown: the intent stays unscoped and resumable, and the caller
+ * must not reconcile it unscoped.
  */
-export async function listDeviceMcpRemovalCandidates(): Promise<McpRemovalCandidatesResult> {
-  const discovered = await configRepository.removalCandidates();
-  const ids = new Set(discovered.serverIds);
-  const pending = new Set<string>();
-  let incomplete = discovered.incomplete;
+async function bindFinishDeviceMcpRemovalScope(
+  serverId: string,
+  recoveryId: string,
+  context: WorkspaceContext,
+  validateCurrent?: () => Promise<void>,
+): Promise<boolean> {
+  let scoped = false;
   try {
-    const read = await readPreferencesFileDetailed({ includeServed: true });
-    // 'absent' is a device with no saved preferences, so no saved uninstalls.
-    if (read.authority === 'unreadable') incomplete = true;
-    const preferences =
-      read.authority === 'unreadable' ? read.served : read.preferences;
-    for (const intent of preferences?.pendingInstalledItemUninstalls ?? []) {
+    await updatePreferencesFile(async (current) => {
+      scoped = false;
+      const entries = current.pendingInstalledItemUninstalls ?? [];
+      const latest = entries.filter(
+        (intent) =>
+          intent.target.kind === 'mcp-server' &&
+          intent.target.serverId === serverId,
+      );
+      const target = latest.length === 1 ? latest[0] : undefined;
       if (
-        intent.target.kind === 'mcp-server' &&
-        /^[a-f0-9-]{1,256}$/.test(intent.target.serverId)
-      ) {
-        pending.add(intent.target.serverId);
-        ids.add(intent.target.serverId);
+        target === undefined ||
+        target.mcpRemoval?.version !== 1 ||
+        target.mcpRemoval.recoveryId !== recoveryId
+      )
+        return null;
+      if (target.context !== undefined) {
+        scoped = true;
+        return null;
       }
-    }
-  } catch {
-    incomplete = true;
+      try {
+        await validateCurrent?.();
+      } catch {
+        return null;
+      }
+      scoped = true;
+      return {
+        pendingInstalledItemUninstalls: entries.map((intent) =>
+          intent === target ? { ...target, context } : intent,
+        ),
+      };
+    });
+    return scoped;
+  } catch (error) {
+    logMainProcessWarn('MCP uninstall scope could not be saved', {
+      error: error instanceof Error ? error.name : 'unknown',
+    });
+    return false;
   }
-  const sorted = [...ids].sort(
-    (a, b) =>
-      Number(pending.has(b)) - Number(pending.has(a)) || a.localeCompare(b),
-  );
-  return {
-    candidates: sorted.slice(0, 256).map((serverId) => ({
-      serverId,
-      pendingUninstall: pending.has(serverId),
-    })),
-    incomplete: incomplete || sorted.length > 256,
-  };
-}
-
-/** Only the grant-checked core catalog host calls these device-only projections. */
-export function inspectDeviceMcpRemoval(
-  request: InspectMcpRemovalRequest,
-): Promise<InspectMcpRemovalResult> {
-  return removalService().inspect(request);
 }
 
 export async function forceDeviceMcpRemoval(
   request: ForceMcpRemovalRequest,
-  caller: CanopyCallerDescriptor,
   validateCurrent?: () => Promise<void>,
 ): Promise<ForceMcpRemovalResult> {
   const finishAdmission = request.finishUninstall
@@ -793,32 +772,40 @@ export async function forceDeviceMcpRemoval(
           await validateCurrent?.();
           await finishAdmission?.admission?.validateCurrent();
         };
-  const finish =
-    request.finishUninstall && request.recoveryId
-      ? {
-          serverId: request.serverId,
-          recoveryId: request.recoveryId,
-          context: finishAdmission?.context,
-        }
-      : undefined;
-  if (finish) {
+  if (request.finishUninstall && request.recoveryId) {
     await validateRepair?.();
     await assertFinishDeviceMcpRemovalIntent(
-      finish.serverId,
-      finish.recoveryId,
-      finish.context,
+      request.serverId,
+      request.recoveryId,
+      finishAdmission?.context,
     );
   }
-  const outcome = await removalService(caller, validateRepair, finish).force(
+  const outcome = await runForcedRemoval(
+    forcedRemovalHost,
     request,
     validateRepair,
   );
+  const scoped =
+    request.finishUninstall &&
+    request.recoveryId !== undefined &&
+    finishAdmission?.context !== undefined &&
+    outcome.custody &&
+    outcome.recoveryId === request.recoveryId
+      ? await bindFinishDeviceMcpRemovalScope(
+          request.serverId,
+          request.recoveryId,
+          finishAdmission.context,
+          validateRepair,
+        )
+      : true;
   if (
     !request.finishUninstall ||
     outcome.status !== 'complete' ||
     !request.recoveryId
   )
     return outcome;
+  // An unscoped legacy intent would prune outside the caller's workspace.
+  if (!scoped) return { ...outcome, uninstall: 'pending' };
   try {
     const { installedItemService } =
       await import('../installed-items/installed-item-service');
@@ -3370,68 +3357,104 @@ export function registerMcpServerHandlers(
   );
 
   // One Add for every harness (CAN-6815). The renderer calls these only
-  // while the `customize-discovery` Labs experiment is on.
+  // while the `customize-discovery` Labs experiment is on. This computer's
+  // windows stage and commit through the core (CAN-9911 T14B-2b): main
+  // stages Copilot only, and a core outage fails closed, never writing the
+  // record here. Remote Control windows keep the main path.
+  // Refresh on failure too. A lost commit reply also needs a second
+  // notification once the daemon has finished with the lease.
   registerIpcHandler(
     MCP_SERVER_CHANNELS.INSTALL_FOR_HARNESSES,
     async (event, request: unknown) => {
       const { harnessInstallReceipt, ...parsed } =
         harnessInstallRequestSchema.parse(request);
       if (harnessInstallReceipt !== undefined) assertLocalOAuthCaller(event);
+      const local = resolveRemoteBridgeSender(event.sender) === null;
+      const { staging, records } =
+        mcpHarnessStagingThroughCore.withRefresh(installedMcpChanged);
+      const deps = { ...harnessInstallDeps, records };
+      const install = (
+        admission?: McpHarnessInstallAdmission,
+      ): ReturnType<typeof installMcpServerForHarnesses> =>
+        local
+          ? installMcpServerForHarnessesOnCore(
+              deps,
+              staging,
+              mainMcpHarnessStagingFacts,
+              parsed,
+              admission,
+            )
+          : installMcpServerForHarnesses(deps, parsed, admission);
       // The window that asked reloads the index it shows; every window
       // rereads installed-item status, so a fresh Add never reads
       // "Unavailable" (not in the installed list).
-      const result = await configRepository.withServerMutation(
+      const result = configRepository.withServerMutation(
         parsed.serverId,
         async () => {
-          if (harnessInstallReceipt === undefined)
-            return installMcpServerForHarnesses(harnessInstallDeps, parsed);
+          if (harnessInstallReceipt === undefined) return install();
           const scope = captureHarnessSaveScope();
           const assertCurrent = (): void => {
             if (!scope?.isCurrent())
               throw new Error('The account changed. Reopen this connection.');
           };
-          assertCurrent();
-          const file = await configRepository.readServerForMutation(
-            parsed.serverId,
-          );
-          assertCurrent();
-          const config = file?.server.configs.find((entry) => entry.enabled);
-          const receipt = file && scope?.receipt(file);
-          if (
-            file === undefined ||
-            config?.id !== parsed.configId ||
-            receipt === undefined ||
-            !timingSafeEqual(
-              Buffer.from(receipt, 'hex'),
-              Buffer.from(harnessInstallReceipt, 'hex'),
-            )
-          )
-            throw new Error(
-              'The saved configuration changed. Reopen this connection.',
+          // Rereads the saved file and checks the keyed receipt, with the
+          // account checked before and after the read; never a new receipt.
+          const readReceiptedFile = async (): Promise<McpServerFile> => {
+            assertCurrent();
+            const file = await configRepository.readServerForMutation(
+              parsed.serverId,
             );
-          return installMcpServerForHarnesses(harnessInstallDeps, parsed, {
-            file,
+            assertCurrent();
+            const config = file?.server.configs.find((entry) => entry.enabled);
+            const receipt = file && scope?.receipt(file);
+            if (
+              file === undefined ||
+              config?.id !== parsed.configId ||
+              receipt === undefined ||
+              !timingSafeEqual(
+                Buffer.from(receipt, 'hex'),
+                Buffer.from(harnessInstallReceipt, 'hex'),
+              )
+            )
+              throw new Error(
+                'The saved configuration changed. Reopen this connection.',
+              );
+            return file;
+          };
+          return install({
+            file: await readReceiptedFile(),
             assertCurrent,
+            revalidate: async () => {
+              await readReceiptedFile();
+            },
           });
         },
       );
-      installedMcpChanged();
-      return result;
+      return result.finally(installedMcpChanged);
     },
   );
 
   registerIpcHandler(
     MCP_SERVER_CHANNELS.RETRY_HARNESS_INSTALL,
-    async (_event, request: unknown) => {
+    async (event, request: unknown) => {
       const parsed = harnessRetryRequestSchema.parse(request);
+      const local = resolveRemoteBridgeSender(event.sender) === null;
+      const { staging, records } =
+        mcpHarnessStagingThroughCore.withRefresh(installedMcpChanged);
+      const deps = { ...harnessInstallDeps, records };
       // The window that asked reloads the index it shows; every window
       // rereads installed-item status.
-      const result = await configRepository.withServerMutation(
-        parsed.serverId,
-        () => retryMcpServerHarnessInstall(harnessInstallDeps, parsed),
+      const result = configRepository.withServerMutation(parsed.serverId, () =>
+        local
+          ? retryMcpServerHarnessInstallOnCore(
+              deps,
+              staging,
+              mainMcpHarnessStagingFacts,
+              parsed,
+            )
+          : retryMcpServerHarnessInstall(deps, parsed),
       );
-      installedMcpChanged();
-      return result;
+      return result.finally(installedMcpChanged);
     },
   );
 
@@ -4053,8 +4076,14 @@ export function registerMcpServerHandlers(
     MCP_SERVER_CHANNELS.LIST_DETECTED,
     async (event, request: ListDetectedMcpServersRequest) => {
       const selections = request.selections;
-      if (await selectionNeedsMainOnlyDetectedInventory(selections)) {
-        return listDetectedMcpServersForSelections(selections);
+      const readCollection = createInventoryCollectionReader();
+      if (
+        await selectionNeedsMainOnlyDetectedInventory(
+          selections,
+          readCollection,
+        )
+      ) {
+        return listDetectedMcpServersForSelections(selections, readCollection);
       }
       const { value, servedByDaemon } = await listDetectedMcpServersInDaemon(
         {
@@ -4070,7 +4099,7 @@ export function registerMcpServerHandlers(
             ? { mcpHttpAuthPreferences: selections.mcpHttpAuthPreferences }
             : {}),
         },
-        () => listDetectedMcpServersForSelections(selections),
+        () => listDetectedMcpServersForSelections(selections, readCollection),
         { windowCall: isLocalWindowCall(event) },
       );
       if (!servedByDaemon) return value;

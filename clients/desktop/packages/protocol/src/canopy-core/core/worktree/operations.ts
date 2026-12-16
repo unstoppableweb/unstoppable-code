@@ -255,6 +255,41 @@ export type CoreWorkspaceReadinessGetResult = z.output<
   typeof CoreWorkspaceReadinessGetResultSchema
 >;
 
+/** At most this many slash commands come back for one worktree (CAN-8398). */
+export const CORE_WORKTREE_SLASH_COMMANDS_MAX = 4096;
+
+export const CoreWorktreeSlashCommandsListParamsSchema = z.strictObject({
+  workspaceId: id,
+  worktreeId: id,
+  _meta: CanopyQueryRequestMetadataSchema.optional(),
+});
+export type CoreWorktreeSlashCommandsListParams = z.output<
+  typeof CoreWorktreeSlashCommandsListParamsSchema
+>;
+
+/**
+ * The slash commands a worktree's last provider discovery saved
+ * (`editor:list-slash-commands`, CAN-8398). `discovered` is false when the
+ * worktree has none saved; `providerType` is the provider discovery ran for.
+ */
+export const CoreWorktreeSlashCommandsListResultSchema = z.strictObject({
+  discovered: z.boolean(),
+  providerType: z.string().min(1).max(64).optional(),
+  commands: z
+    .array(
+      z.strictObject({
+        name: text,
+        description: text.optional(),
+        displayName: text.optional(),
+        insertText: text.optional(),
+      }),
+    )
+    .max(CORE_WORKTREE_SLASH_COMMANDS_MAX),
+});
+export type CoreWorktreeSlashCommandsListResult = z.output<
+  typeof CoreWorktreeSlashCommandsListResultSchema
+>;
+
 /**
  * Daemon-served worktree read queries (CAN-9912). Kept in their own registry
  * so only the daemon composes handlers; desktop and web core dispatchers keep
@@ -339,6 +374,17 @@ export const CORE_WORKTREE_READ_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
       ],
       params: CoreWorktreeRepoEntriesListParamsSchema,
       result: CoreWorktreeRepoEntriesListResultSchema,
+      error: CoreWorktreeReadErrorSchema,
+    }),
+    'core.worktree.slashCommands.list': defineCanopyQuery({
+      plane: 'core',
+      domain: 'worktree',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: ['core.worktree.read'],
+      params: CoreWorktreeSlashCommandsListParamsSchema,
+      result: CoreWorktreeSlashCommandsListResultSchema,
       error: CoreWorktreeReadErrorSchema,
     }),
   },

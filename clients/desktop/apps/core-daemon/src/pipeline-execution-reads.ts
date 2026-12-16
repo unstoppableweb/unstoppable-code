@@ -90,6 +90,11 @@ import {
   type WorkflowProvenanceLog,
 } from '@canopy/protocol/pipelines';
 import { daemonBundledPipelinesDir } from './execution-hosts';
+import type { PipelineLocalMetadataFile } from '@canopy/core-runtime/node/pipeline/store';
+import { DAEMON_PIPELINE_LOCAL_METADATA_CODEC } from '@canopy/core-runtime/node/pipeline/store/daemon';
+import { createDaemonPipelineLocalMetadataStore } from './pipeline-local-metadata';
+
+type LocalMetadataFile = PipelineLocalMetadataFile<Record<string, unknown>>;
 
 export { CORE_PIPELINE_EXECUTION_CALLER_GRANTS, loadExecutionState };
 
@@ -237,19 +242,19 @@ function parseQueuedHookEntry(
   });
 }
 
+/** A user pipeline's entry, through the daemon's store (CAN-9910 O3a). */
 function readUserPipelineMetadataRecord(
-  raw: unknown,
+  file: LocalMetadataFile,
   pipelineId: string,
 ): Record<string, unknown> | undefined {
-  if (!isRecord(raw) || raw.version !== 1 || !isRecord(raw.entries))
-    return undefined;
-  const entry = raw.entries[`stored:user:${pipelineId}`];
-  return isRecord(entry) ? entry : undefined;
+  return file.entries[
+    DAEMON_PIPELINE_LOCAL_METADATA_CODEC.userPipelineKey(pipelineId)
+  ];
 }
 
 function scheduledUserPipelineIdFromRaw(
   activity: Record<string, unknown>,
-  localMetadataRaw: unknown,
+  localMetadataRaw: LocalMetadataFile,
   hasStoredUserPipeline: (pipelineId: string) => boolean,
 ): string | undefined {
   const action = activity.action;
@@ -563,9 +568,8 @@ export function createDaemonPipelineExecutionReadHost(
     'initiated-work',
     'hook-queue',
   );
-  const localMetadataPath = path.join(
+  const localMetadata = createDaemonPipelineLocalMetadataStore(
     options.dataRoot,
-    'pipeline-local-metadata.json',
   );
   const automationsPath = path.join(options.dataRoot, 'automations.json');
   const botsPath = path.join(options.dataRoot, 'bots.json');
@@ -980,16 +984,12 @@ export function createDaemonPipelineExecutionReadHost(
       if (presence !== 'present') {
         return { history: null };
       }
-      const localMetadataRaw = await readJsonFileOrNull(localMetadataPath);
+      const localMetadataRaw = localMetadata.read();
       const readLog = workflowProvenanceLogReader();
       const history = await assembleWorkflowHistoryView(pipelineId, {
         workflowLog: (id): Promise<WorkflowProvenanceLog | undefined> => {
           const entry = readUserPipelineMetadataRecord(localMetadataRaw, id);
-          const raw = normalizeWorkflowProvenanceLog(
-            entry && 'workflowProvenance' in entry
-              ? entry.workflowProvenance
-              : undefined,
-          );
+          const raw = normalizeWorkflowProvenanceLog(entry?.workflowProvenance);
           return Promise.resolve(raw ? readLog(raw) : undefined);
         },
         scheduleProvenance: async () => {

@@ -1231,11 +1231,20 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
       ) {
         attempts += 1;
         const listing = await list(['alpha']);
-        const key = outcome(listing);
+        // An empty listing is the empty directory Node makes at `alpha`
+        // before it turns it into a junction (or removes it on EBUSY): a
+        // real in-root directory, unchanged across the whole listing, so
+        // listing it empty is true. Counted apart so the evidence shows it.
+        const key =
+          listing.state === 'listed' && listing.entries.length === 0
+            ? 'listed-empty'
+            : outcome(listing);
         tally[key] = (tally[key] ?? 0) + 1;
         // Only the in-root directory's own names may ever come back.
         if (listing.state === 'listed')
-          expect(names(listing)).toEqual(['workspace.json:file:6']);
+          expect([[], ['workspace.json:file:6']]).toContainEqual(
+            names(listing),
+          );
       }
       const count = await swap.stop();
       evidence('list workspace-swap racer', count);
@@ -1248,6 +1257,7 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
       // outside the root, which the walk reads as root-level, as reads do.
       expectOnly(tally, [
         'listed',
+        'listed-empty',
         'absent',
         'unsafe-path',
         'io',

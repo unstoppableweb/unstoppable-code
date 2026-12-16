@@ -12,14 +12,11 @@ import {
   type SharedBotDetail,
 } from '@canopy/protocol/bots';
 import {
-  CanopyCloudClientError,
   requestCanopyCloudJson,
   requestCanopyCloudNoContent,
-  resolveCanopyCloudCredentialContext,
   withDialogReadBound,
   type CanopyCloudCredentialContext,
 } from '../../canopy-cloud/client';
-import { getCanopyCloudBaseUrl } from '../../canopy-cloud/config';
 import type {
   BotShareClient as CoreBotShareClient,
   PublishedPublicLink,
@@ -113,26 +110,3 @@ export const botShareClient: BotShareClient = {
       { method: 'DELETE', credentialContext },
     ),
 };
-
-/**
- * The signed-in credential, with the account it belongs to, read from one
- * stored account entry; null when signed out or the cloud is off.
- */
-export async function resolveBotShareCredential(): Promise<CanopyCloudCredentialContext | null> {
-  try {
-    return await resolveCanopyCloudCredentialContext();
-  } catch (error) {
-    if (error instanceof CanopyCloudClientError) return null;
-    throw error;
-  }
-}
-
-/** The cloud's web page for a share path, or null without a cloud. */
-export function botShareWebUrl(path: string): string | null {
-  try {
-    const base = getCanopyCloudBaseUrl().replace(/\/+$/, '');
-    return `${base}${path.startsWith('/') ? path : `/${path}`}`;
-  } catch {
-    return null;
-  }
-}

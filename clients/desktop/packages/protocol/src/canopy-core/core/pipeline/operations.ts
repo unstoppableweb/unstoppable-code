@@ -20,6 +20,10 @@ import {
   PipelineDefinitionImportResultSchema,
   PipelineDefinitionReceiptGetParamsSchema,
   PipelineDefinitionReceiptGetResultSchema,
+  PipelineDefinitionMetadataReadParamsSchema,
+  PipelineDefinitionMetadataReadResultSchema,
+  PipelineDefinitionMetadataUpdateParamsSchema,
+  PipelineDefinitionMetadataUpdateResultSchema,
   PipelineDefinitionReceiptRecordRecoveredParamsSchema,
   PipelineDefinitionReceiptRecordRecoveredResultSchema,
   PipelineDefinitionReceiptUnpinParamsSchema,
@@ -186,6 +190,18 @@ export const PIPELINE_DEFINITION_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
       idempotency: 'inherent',
       requiredGrants: [...PIPELINE_DEFINITION_RECEIPT_GRANTS],
     }),
+    // Owner only (CAN-9910 O3a): the same CAN-7523 exception, moves with E1.
+    'core.pipeline.definition.metadata.read': defineCanopyQuery({
+      plane: 'core',
+      domain: 'pipeline',
+      version: 1,
+      placement: 'core-only',
+      params: PipelineDefinitionMetadataReadParamsSchema,
+      result: PipelineDefinitionMetadataReadResultSchema,
+      error: PipelineDefinitionQueryErrorSchema,
+      idempotency: 'inherent',
+      requiredGrants: [...PIPELINE_DEFINITION_RECEIPT_GRANTS],
+    }),
   },
 );
 
@@ -259,6 +275,17 @@ export const PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS =
         requiredGrants: [...PIPELINE_DEFINITION_RECEIPT_GRANTS],
       },
     ),
+    'core.pipeline.definition.metadata.update': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'pipeline',
+      version: 1,
+      placement: 'core-only',
+      params: PipelineDefinitionMetadataUpdateParamsSchema,
+      result: PipelineDefinitionMetadataUpdateResultSchema,
+      error: PipelineDefinitionInstructionErrorSchema,
+      idempotency: 'keyed',
+      requiredGrants: [...PIPELINE_DEFINITION_RECEIPT_GRANTS],
+    }),
     'core.pipeline.definition.setEnabled': defineCanopyInstruction({
       plane: 'core',
       domain: 'pipeline',

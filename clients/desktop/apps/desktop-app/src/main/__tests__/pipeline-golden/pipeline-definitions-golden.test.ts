@@ -30,6 +30,7 @@ import type * as C9910CoreClientOutcome from '@canopy/core-client/outcome';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import {
+  existsSync,
   linkSync,
   mkdirSync,
   readdirSync,
@@ -39,6 +40,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import type * as NodeFs from 'node:fs';
+import type * as LocalMetadataClient from '../../pipelines/pipeline-local-metadata-client';
 import type * as InvocableInventoryDaemonHelper from '../helpers/invocable-inventory-daemon';
 import type * as NodeFsPromises from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
@@ -138,6 +140,7 @@ import {
 } from '@canopy/desktop-shared/types';
 import {
   reviewHeldWorkflowRefusal,
+  isAgentGrantedPipeline,
   scheduledUserPipelineId,
   scheduleRunAgentAuthor,
   schedulePersonTakeover,
@@ -796,7 +799,7 @@ describe('desktop IPC', () => {
         ).resolves.toMatchObject({ success });
     } finally {
       await service.delete({ id, keepPipeline: true });
-      markUserPipelineWorkflowPage(world.userPipelineId);
+      await markUserPipelineWorkflowPage(world.userPipelineId);
     }
   });
 
@@ -1825,6 +1828,317 @@ describe('agent saves of new-chat plugins', () => {
       success: true,
     });
   });
+});
+
+describe('first ownership of a legacy workflow (CAN-9910 O3b)', () => {
+  it('refuses both first-use paths when the daemon is unavailable, without a local write', async () => {
+    const {
+      getUserPipelineOwner,
+      bindUnownedUserPipeline,
+      PipelineNowOwnedError,
+    } = await import('../../pipelines/pipeline-owner-policy');
+    const client = jest.requireActual<typeof LocalMetadataClient>(
+      '../../pipelines/pipeline-local-metadata-client',
+    );
+    const metadata = jest.requireMock<typeof LocalMetadataClient>(
+      '../../pipelines/pipeline-local-metadata-client',
+    );
+    const route =
+      await import('../../canopy-runtime/daemon-pipeline-definition-route');
+    const saved = saveStoredPipeline({
+      name: 'Legacy owner binding',
+      description: '',
+      icon: '',
+      content: parsePipelineText(GOLDEN_USER_PIPELINE_YAML),
+    });
+    const id = saved.data?.id;
+    if (!id) throw new Error('Legacy workflow was not saved');
+    const path = getPipelineLocalMetadataFilePath();
+    const snapshot = (): string | null =>
+      existsSync(path) ? readFileSync(path, 'utf8') : null;
+    const before = snapshot();
+    const instruction = jest.fn(
+      (): Promise<never> => Promise.reject(new Error('Daemon disconnected.')),
+    );
+    const owner = jest
+      .spyOn(route, 'desktopDefinitionOwnerClient')
+      .mockResolvedValueOnce({ instruction, query: instruction })
+      .mockRejectedValue(new Error('No background service owner session.'));
+    const update = jest
+      .spyOn(metadata, 'updateUserPipelineMetadata')
+      .mockImplementation(client.updateUserPipelineMetadata);
+    try {
+      await expect(getUserPipelineOwner(id)).rejects.toThrow();
+      await expect(bindUnownedUserPipeline(id, 'personal')).rejects.toThrow();
+      expect(owner).toHaveBeenCalledTimes(2);
+      expect(instruction).toHaveBeenCalledWith(
+        'core.pipeline.definition.metadata.update',
+        expect.objectContaining({
+          definitionId: id,
+          patches: [{ kind: 'bindOwnerIfAbsent', owner: 'personal' }],
+        }),
+      );
+      expect(snapshot()).toBe(before);
+
+      // Even if main's earlier read saw no owner, only the winner returned
+      // by the daemon may proceed. Never install a second copy of the reply.
+      update.mockResolvedValue({
+        outcome: 'unchanged',
+        entry: { owner: 'org:11111111-2222-4333-8444-555555555555' },
+      });
+      await expect(
+        bindUnownedUserPipeline(id, 'personal'),
+      ).rejects.toBeInstanceOf(PipelineNowOwnedError);
+      await expect(getUserPipelineOwner(id)).rejects.toBeInstanceOf(
+        PipelineNowOwnedError,
+      );
+      update.mockResolvedValue({ outcome: 'written', entry: {} });
+      await expect(getUserPipelineOwner(id)).rejects.toThrow();
+      update.mockResolvedValue({
+        outcome: 'write_failed',
+        entry: { owner: 'personal' },
+      });
+      await expect(getUserPipelineOwner(id)).rejects.toThrow();
+      update.mockResolvedValue({
+        outcome: 'written',
+        entry: { owner: 'personal' },
+      });
+      await expect(
+        bindUnownedUserPipeline(id, 'personal'),
+      ).resolves.toBeUndefined();
+      const organization = 'org:aaaaaaaa-2222-4333-8444-555555555555';
+      update.mockResolvedValue({
+        outcome: 'written',
+        entry: { owner: organization },
+      });
+      await expect(
+        bindUnownedUserPipeline(id, 'org:AAAAAAAA-2222-4333-8444-555555555555'),
+      ).resolves.toBeUndefined();
+      expect(update).toHaveBeenLastCalledWith(id, [
+        { kind: 'bindOwnerIfAbsent', owner: organization },
+      ]);
+      expect(snapshot()).toBe(before);
+    } finally {
+      update.mockRestore();
+      owner.mockRestore();
+      deleteStoredPipeline(id);
+    }
+  });
+
+  it("refuses a person's authorized start when its chosen owner cannot be confirmed", async () => {
+    const policy = await import('../../pipelines/pipeline-owner-policy');
+    const { startPipelineExecutionFromMain } =
+      await import('../../pipelines/pipeline-handlers');
+    const { backgroundExecutionDeniedMessage } =
+      await import('@canopy/execution-engine/lib/automation-context-copy');
+    const pipeline = parsePipelineText(
+      'pipeline:\n  name: First global run\n  scope: global\n  on: dispatch\n  jobs:\n    greet:\n      steps:\n        - run: echo hello\n',
+    );
+    const saved = saveStoredPipeline({
+      name: 'First global run',
+      description: '',
+      icon: '',
+      content: pipeline,
+    });
+    const id = saved.data?.id;
+    if (!id) throw new Error('Legacy workflow was not saved');
+    const choice = jest
+      .spyOn(policy, 'resolveExecutionOwnerContext')
+      .mockResolvedValue({ owner: 'personal', bindUserPipelineId: id });
+    const metadata = jest.requireMock<typeof LocalMetadataClient>(
+      '../../pipelines/pipeline-local-metadata-client',
+    );
+    const update = jest
+      .spyOn(metadata, 'updateUserPipelineMetadata')
+      .mockResolvedValue({ outcome: 'write_failed' });
+    const start = (): Promise<PipelineExecutionStartResult> =>
+      startPipelineExecutionFromMain({
+        pipeline,
+        options: {
+          pipelineId: id,
+          inputs: {},
+          scope: 'global',
+          initiationSource: 'user',
+          requestedOwner: 'personal',
+        },
+        getWindow: () => null,
+      });
+    try {
+      const result = await start();
+      expect(choice).toHaveBeenCalledWith(
+        expect.objectContaining({
+          person: { requestedOwner: 'personal' },
+          userPipelineId: id,
+        }),
+      );
+      expect(update).toHaveBeenCalledWith(id, [
+        { kind: 'bindOwnerIfAbsent', owner: 'personal' },
+      ]);
+      expect(result).toMatchObject({
+        success: false,
+        error: backgroundExecutionDeniedMessage('unknown-provenance'),
+      });
+      update.mockResolvedValue({
+        outcome: 'unchanged',
+        entry: { owner: 'org:11111111-2222-4333-8444-555555555555' },
+      });
+      await expect(start()).resolves.toMatchObject({
+        success: false,
+        errorCode: new policy.PipelineNowOwnedError().code,
+      });
+      expect(policy.readUserPipelineLocalRunOwner(id)).toBeUndefined();
+    } finally {
+      update.mockRestore();
+      choice.mockRestore();
+      deleteStoredPipeline(id);
+    }
+  });
+
+  it.each(['prepare', 'restore'])(
+    'keeps a competing daemon owner during import %s',
+    async (step) => {
+      const { recordPrecommitUserPipelineOwnerDurable } =
+        await import('../../pipelines/pipeline-local-metadata-store');
+      const { updateUserPipelineMetadata } =
+        await import('../../pipelines/pipeline-local-metadata-client');
+      const { readUserPipelineLocalRunOwner } =
+        await import('../../pipelines/pipeline-owner-policy');
+      const legacy = await world.saveUserPipeline(
+        GOLDEN_USER_PIPELINE_YAML,
+        'legacy-during-import',
+      );
+      const created = randomUUID();
+      const lock = storeModule.withStoredPipelineDefinitionLock;
+      const spy = jest.spyOn(storeModule, 'withStoredPipelineDefinitionLock');
+      const writes: Promise<unknown>[] = [];
+      // The test client runs the daemon service synchronously under its promise.
+      const race = (): void => {
+        spy.mockImplementationOnce((run) => {
+          writes.push(
+            updateUserPipelineMetadata(legacy, [
+              { kind: 'bindOwnerIfAbsent', owner: 'personal' },
+            ]),
+          );
+          return lock(run);
+        });
+      };
+      try {
+        if (step === 'prepare') race();
+        const result = recordPrecommitUserPipelineOwnerDurable(
+          created,
+          'personal',
+        );
+        if (!result.ok) throw new Error(result.message);
+        expect(readUserPipelineLocalRunOwner(created)).toBe('personal');
+        if (step === 'restore') race();
+        result.restore();
+        expect(await Promise.all(writes)).toEqual([
+          { outcome: 'written', entry: { owner: 'personal' } },
+        ]);
+        expect(readUserPipelineLocalRunOwner(created)).toBeUndefined();
+        expect(readUserPipelineLocalRunOwner(legacy)).toBe('personal');
+      } finally {
+        spy.mockRestore();
+        deleteStoredPipeline(legacy);
+      }
+    },
+  );
+
+  it('accepts a repeated choice of the same organization with different UUID casing', async () => {
+    const { bindUnownedUserPipeline, resolveExecutionOwnerContext } =
+      await import('../../pipelines/pipeline-owner-policy');
+    const background =
+      await import('../../services/background-execution-context');
+    const id = await world.saveUserPipeline(
+      GOLDEN_USER_PIPELINE_YAML,
+      'legacy-org-choice',
+    );
+    const enabled = jest
+      .spyOn(background, 'backgroundExecutionContextEnabled')
+      .mockReturnValue(true);
+    const requestedOwner = 'org:AAAAAAAA-2222-4333-8444-555555555555';
+    try {
+      await bindUnownedUserPipeline(id, requestedOwner);
+      await expect(
+        resolveExecutionOwnerContext({
+          explicit: undefined,
+          captured: undefined,
+          scope: 'global',
+          parentExecutionId: undefined,
+          projectId: undefined,
+          worktreeId: undefined,
+          userPipelineId: id,
+          person: { requestedOwner },
+        }),
+      ).resolves.toEqual({ owner: requestedOwner.toLowerCase() });
+    } finally {
+      enabled.mockRestore();
+      deleteStoredPipeline(id);
+    }
+  });
+
+  it('keeps a daemon binding when a synchronous first use had already seen no owner', async () => {
+    const { getUserPipelineOwner, readUserPipelineLocalRunOwner } =
+      await import('../../pipelines/pipeline-owner-policy');
+    const id = await world.saveUserPipeline(
+      GOLDEN_USER_PIPELINE_YAML,
+      'legacy-scope-race',
+    );
+    try {
+      expect(readUserPipelineLocalRunOwner(id)).toBeUndefined();
+      await expect(getUserPipelineOwner(id)).resolves.toBe('personal');
+      // The scope resolver's earlier read is stale by the time it takes writer.lock.
+      recordUserPipelineOwner(id, 'org:11111111-2222-4333-8444-555555555555');
+      expect(readUserPipelineLocalRunOwner(id)).toBe('personal');
+    } finally {
+      deleteStoredPipeline(id);
+    }
+  });
+
+  it.each(['reinstall', 'editor save'])(
+    'refuses a legacy %s on a failed binding',
+    async (action) => {
+      const { recordInstalledPipelineOwner } =
+        await import('../../pipelines/pipeline-package-service');
+      const { backgroundExecutionDeniedMessage } =
+        await import('@canopy/execution-engine/lib/automation-context-copy');
+      const metadata = jest.requireMock<typeof LocalMetadataClient>(
+        '../../pipelines/pipeline-local-metadata-client',
+      );
+      const id = await world.saveUserPipeline(
+        GOLDEN_USER_PIPELINE_YAML,
+        'legacy-bind-failure',
+      );
+      const update = jest
+        .spyOn(metadata, 'updateUserPipelineMetadata')
+        .mockResolvedValue({ outcome: 'write_failed' });
+      const error = backgroundExecutionDeniedMessage('unknown-provenance');
+      try {
+        if (action === 'reinstall') {
+          await expect(recordInstalledPipelineOwner(id, false)).rejects.toThrow(
+            error,
+          );
+        } else {
+          await expect(
+            invokeIpc(PIPELINE_CHANNELS.SAVE, {
+              id,
+              name: 'Blocked save',
+              description: '',
+              icon: '',
+              content: parsePipelineText(GOLDEN_USER_PIPELINE_YAML),
+            }),
+          ).resolves.toMatchObject({ success: false, error });
+        }
+        expect(update).toHaveBeenCalledWith(id, [
+          { kind: 'bindOwnerIfAbsent', owner: 'personal' },
+        ]);
+        expect(getStoredPipeline(id).data?.info.revision).toBe(1);
+      } finally {
+        update.mockRestore();
+        deleteStoredPipeline(id);
+      }
+    },
+  );
 });
 
 // CAN-4139: every caller's writes reach core, which owns user revisions.
@@ -5266,11 +5580,11 @@ describe('workflow schedules (CAN-5782)', () => {
     }
   });
 
-  // CAN-9959: a routine's saved permission belongs to the content it was
-  // given for. An agent's later change keeps it only while that content
-  // stands, whether or not Bots shows a card for the change.
+  // A routine's approval mode is its workflow's own: an agent's change to the
+  // workflow, and its renames after, keep the mode the steps ask for, which
+  // an agent-originated run honors, whether or not Bots shows a card.
   it.each([true, false])(
-    "keeps a routine's permission through an agent's rename only while its workflow is unchanged (Bots on: %s)",
+    "keeps a routine's approval mode through an agent's edits and renames (Bots on: %s)",
     async (botsOn) => {
       const runtime = goldenWorktreeActionRuntime(world.worktreePath, {
         chatId: 'routine-agent',
@@ -5327,24 +5641,21 @@ describe('workflow schedules (CAN-5782)', () => {
               },
               runtime,
             ),
-          // What its next run could have: the mode its steps ask for, and the
-          // recorded permission with whether it is for what is stored now.
+          // What its next run could have: the mode its steps ask for, and
+          // whether its workflow holds a native grant or counts as
+          // agent-granted. An approval mode alone needs neither.
           permission: () => {
-            const current = stored();
-            const text = JSON.stringify(current?.content);
-            const grant = readPipelineLocalMetadata({
+            const text = JSON.stringify(stored()?.content);
+            const metadata = readPipelineLocalMetadata({
               type: 'stored',
               source: 'user',
               value: pipelineId,
-            }).nativeGrant;
+            });
             return {
               prompt: /Summarize [a-z ]*issues/.exec(text)?.[0],
               asksFor: /"approval_mode":"([^"]*)"/.exec(text)?.[1],
-              recorded: grant?.approvalMode,
-              holds:
-                grant !== undefined &&
-                grant.pipelineRevision === current?.info.revision &&
-                grant.contentHash === nativeGrantContentHash(current.content),
+              grant: metadata.nativeGrant !== undefined,
+              agentGranted: isAgentGrantedPipeline(metadata),
             };
           },
         };
@@ -5353,15 +5664,10 @@ describe('workflow schedules (CAN-5782)', () => {
       const kept = {
         prompt: 'Summarize new issues',
         asksFor: 'full-access',
-        recorded: 'full-access',
-        holds: true,
+        grant: false,
+        agentGranted: false,
       };
-      const gone = {
-        prompt: 'Summarize all issues',
-        asksFor: undefined,
-        recorded: undefined,
-        holds: false,
-      };
+      const edited = { ...kept, prompt: 'Summarize all issues' };
       mockBotsExperiment = botsOn;
       mockScheduleCards.length = 0;
       try {
@@ -5372,30 +5678,18 @@ describe('workflow schedules (CAN-5782)', () => {
         expect(changed.permission()).toEqual(kept);
         expect(await changed.rename('Golden routine C')).toMatchObject(done);
         expect(changed.permission()).toEqual(kept);
-        // The agent's prompt: the permission isn't for it, and no later
-        // change makes it so.
+        // The agent's prompt keeps the mode the workflow asks for, and its
+        // renames after keep it too, with no grant minted for it.
         expect(
           await changed.changePrompt('new issues', 'all issues'),
         ).toMatchObject(done);
-        expect(changed.permission()).toMatchObject({ holds: false });
+        expect(changed.permission()).toEqual(edited);
         expect(await changed.rename('Golden routine D')).toMatchObject(done);
-        expect(changed.permission()).toEqual(gone);
+        expect(changed.permission()).toEqual(edited);
         expect(await changed.rename('Golden routine E')).toMatchObject(done);
-        expect(changed.permission()).toEqual(gone);
+        expect(changed.permission()).toEqual(edited);
         // No change asks the person, Bots on or off (2026-12-11).
         expect(mockScheduleCards).toHaveLength(0);
-
-        // The exact content it was given for, put back: it applies again.
-        const restored = await routine();
-        expect(
-          await restored.changePrompt('new issues', 'all issues'),
-        ).toMatchObject(done);
-        expect(restored.permission()).toMatchObject({ holds: false });
-        expect(
-          await restored.changePrompt('all issues', 'new issues'),
-        ).toMatchObject(done);
-        expect(await restored.rename('Golden routine F')).toMatchObject(done);
-        expect(restored.permission()).toEqual(kept);
 
         // Stored records, as main parses them from disk.
         const rewrite = (
@@ -5413,29 +5707,30 @@ describe('workflow schedules (CAN-5782)', () => {
           change(entry);
           writeFileSync(path, JSON.stringify(file));
         };
-        const withoutHash = (entry: Record<string, unknown>): void => {
-          const { contentHash, ...grant } = entry.nativeGrant as Record<
-            string,
-            unknown
-          >;
-          expect(contentHash).toBeDefined();
-          entry.nativeGrant = grant;
-        };
-        // One that names no content is none: a workflow only a person wrote
-        // keeps its own settings, an agent's keeps nothing.
+        // A grant of approvals alone stored before this change grants
+        // nothing: the agent's workflow isn't agent-granted, and its next
+        // update drops it and keeps the mode.
         const older = await routine();
-        rewrite(older.pipelineId, withoutHash);
-        expect(older.permission()).toMatchObject({ recorded: undefined });
-        expect(await older.rename('Golden routine G')).toMatchObject(done);
-        expect(older.permission()).toEqual(kept);
-        rewrite(older.pipelineId, withoutHash);
-        expect(await older.rename('Golden routine H')).toMatchObject(done);
-        expect(older.permission()).toEqual({
-          ...gone,
-          prompt: 'Summarize new issues',
+        expect(
+          await older.changePrompt('new issues', 'all issues'),
+        ).toMatchObject(done);
+        const current = getStoredPipelineBySource(
+          'user',
+          older.pipelineId,
+        ).data;
+        rewrite(older.pipelineId, (entry) => {
+          entry.nativeGrant = {
+            automationId: routineIds.at(-1),
+            pipelineRevision: current?.info.revision,
+            contentHash: nativeGrantContentHash(current?.content),
+            approvalMode: 'full-access',
+          };
         });
-        // An agent's content whose author was lost, or never confirmed,
-        // isn't taken for the person's.
+        expect(older.permission()).toEqual({ ...edited, grant: true });
+        expect(await older.rename('Golden routine G')).toMatchObject(done);
+        expect(older.permission()).toEqual(edited);
+        // So does an agent's content whose author was lost, or never
+        // confirmed.
         for (const lose of [
           (entry: Record<string, unknown>): void => {
             delete entry.agentAuthor;
@@ -5452,7 +5747,7 @@ describe('workflow schedules (CAN-5782)', () => {
           ).toMatchObject(done);
           rewrite(unowned.pipelineId, lose);
           expect(await unowned.rename('Golden routine I')).toMatchObject(done);
-          expect(unowned.permission()).toEqual(gone);
+          expect(unowned.permission()).toEqual(edited);
         }
       } finally {
         for (const id of routineIds)
@@ -5475,8 +5770,9 @@ describe('workflow schedules (CAN-5782)', () => {
     let bot: { botId: string };
     let other: { botId: string };
     let botChat: ReturnType<typeof goldenWorktreeActionRuntime>;
-    // CAN-9910 S-B: main's only proposal-store writes are the switch and
-    // routine undo (CAN-9953), through the route's Always allow setter.
+    // CAN-9910: the switch is core-daemon's to write (Settings goes through
+    // core.bots.proposals.answer); main's routine changes read it from the
+    // shared file, so the test writes that file as the daemon does.
     let proposals: {
       setAlwaysAllowBotChanges: (enabled: boolean) => Promise<void>;
     };
@@ -5641,10 +5937,17 @@ describe('workflow schedules (CAN-5782)', () => {
       bot = await store.create({ name: `Golden always ${tag}` });
       other = await store.create({ name: `Golden other ${tag}` });
       botChat = chatOf(bot.botId);
-      const { setBotAlwaysAllow } = await import('../../lib/daemon-bots-route');
+      const { getFallbackBotProposalStore } =
+        await import('../../lib/daemon-bots-route');
+      const { writeBotAlwaysAllow } =
+        await import('@canopy/core-runtime/node/bots/proposals');
       proposals = {
         setAlwaysAllowBotChanges: (enabled): Promise<void> =>
-          setBotAlwaysAllow(enabled),
+          writeBotAlwaysAllow(
+            getFallbackBotProposalStore(),
+            enabled,
+            'settings',
+          ),
       };
       await proposals.setAlwaysAllowBotChanges(true);
     });
@@ -6738,7 +7041,7 @@ describe('workflow schedules (CAN-5782)', () => {
           schedule(pipelineId, { topic: 'first' }),
         ),
       );
-      setUserPipelineOwnerAutomation(pipelineId, owner);
+      await setUserPipelineOwnerAutomation(pipelineId, owner);
       const second = createdId(
         await invokeIpc(
           IPC_CHANNELS.automationsCreate,
@@ -6751,7 +7054,7 @@ describe('workflow schedules (CAN-5782)', () => {
           schedule(orchestratorId, { bot_id: 'app_advisor', prompt: 'Hi' }),
         ),
       );
-      setUserPipelineOwnerAutomation(orchestratorId, orchestratorOwner);
+      await setUserPipelineOwnerAutomation(orchestratorId, orchestratorOwner);
       // CAN-6065: an Orchestrator workflow takes a second schedule too.
       const orchestratorSecond = createdId(
         await invokeIpc(
@@ -7036,7 +7339,7 @@ describe('workflow schedules (CAN-5782)', () => {
         { agentAuthor: author },
       );
       const grantedOwner = agentOwner.ok ? (agentOwner.activity?.id ?? '') : '';
-      setUserPipelineOwnerAutomation(grantedId, grantedOwner);
+      await setUserPipelineOwnerAutomation(grantedId, grantedOwner);
       const stored = getStoredPipelineBySource('user', grantedId);
       const revision = stored.data?.info.revision;
       if (revision === undefined)
@@ -7044,7 +7347,7 @@ describe('workflow schedules (CAN-5782)', () => {
       expect(
         setUserPipelineAgentAuthorIfCurrent(grantedId, author, { revision }),
       ).toBe('written');
-      setUserPipelineNativeGrant(grantedId, {
+      await setUserPipelineNativeGrant(grantedId, {
         automationId: grantedOwner,
         pipelineRevision: stored.data?.info.revision ?? 0,
         contentHash: nativeGrantContentHash(stored.data?.content),
@@ -7070,7 +7373,7 @@ describe('workflow schedules (CAN-5782)', () => {
           },
         }),
       );
-      setUserPipelineOwnerAutomation(installedId, installedOwner);
+      await setUserPipelineOwnerAutomation(installedId, installedOwner);
       await upsertCapabilityPackageInstall(
         getPipelinePackageInstallStorePath(),
         {
@@ -8237,7 +8540,7 @@ describe('workflow schedules (CAN-5782)', () => {
           schedule(pipelineId, { topic: 'first' }),
         ),
       );
-      setUserPipelineOwnerAutomation(pipelineId, owner);
+      await setUserPipelineOwnerAutomation(pipelineId, owner);
       const second = createdId(
         await invokeIpc(
           IPC_CHANNELS.automationsCreate,
@@ -8861,7 +9164,7 @@ describe('workflow schedules (CAN-5782)', () => {
       const ownedAfterUpdate = ownerOf(pipelineId) === installed;
       // A copy installed before the marker was recorded folds on restart,
       // in the mutation queue ahead of the next write.
-      setUserPipelineOwnerAutomation(pipelineId, null);
+      await setUserPipelineOwnerAutomation(pipelineId, null);
       const service = getAutomationsService();
       await service.start();
       service.stop();
@@ -8959,7 +9262,7 @@ describe('workflow schedules (CAN-5782)', () => {
           schedule(pageId, { topic: 'first' }),
         ),
       );
-      setUserPipelineOwnerAutomation(pageId, owner);
+      await setUserPipelineOwnerAutomation(pageId, owner);
       const listed = (await invokeIpc(PIPELINE_CHANNELS.LIST)) as IPCResult<
         PipelineInfo[]
       >;
@@ -9971,8 +10274,11 @@ describe('workflow schedules (CAN-5782)', () => {
     try {
       // A claim whose marker write fails is no outcome: that attempt stops
       // unfinished, and the next one claims again.
-      const real = atomicFile.writeFileAtomicallySync;
-      const failing = jest.spyOn(atomicFile, 'writeFileAtomicallySync');
+      // The daemon writes the marker (CAN-9910 O3a); its write fails here.
+      const metadataClient = jest.requireMock<typeof LocalMetadataClient>(
+        '../../pipelines/pipeline-local-metadata-client',
+      );
+      const failing = jest.spyOn(metadataClient, 'updateUserPipelineMetadata');
       const failedClaim = installSharedBotWorkflowRoutine(
         bot.botId,
         importKey,
@@ -9981,13 +10287,7 @@ describe('workflow schedules (CAN-5782)', () => {
           ...sharedWorkflowStores,
           createRoutine: createSharedBotRoutine,
           claimPipeline: async (key, claimed) => {
-            failing.mockImplementation((file, data, options) => {
-              if (String(file) !== getPipelineLocalMetadataFilePath())
-                return real(file, data, options);
-              throw Object.assign(new Error('ENOSPC: no space left'), {
-                code: 'ENOSPC',
-              });
-            });
+            failing.mockResolvedValue({ outcome: 'write_failed' });
             try {
               await sharedWorkflowStores.claimPipeline(key, claimed);
             } finally {
@@ -10597,7 +10897,12 @@ describe("updating a shared Bot's workflow routines (CAN-9550)", () => {
     };
     const organization = 'org:6f1c2a5e-0b7d-4c1e-9a43-2f8d6b0c7e11';
     edit('r1', 'One, mine');
-    recordUserPipelineOwner(pipelineOf('r1'), organization);
+    // Simulate an explicit transfer, which first-use binding cannot do.
+    const { updateUserPipelineMetadata } =
+      await import('../../pipelines/pipeline-local-metadata-client');
+    await updateUserPipelineMetadata(pipelineOf('r1'), [
+      { kind: 'owner', owner: organization },
+    ]);
     edit('r2', 'Two, mine');
     edit('r3', 'Three, mine');
     expect((await review(v2)).locallyEdited).toEqual(['One', 'Three']);
@@ -10619,7 +10924,9 @@ describe("updating a shared Bot's workflow routines (CAN-9550)", () => {
         : Promise.resolve();
     expect(await update(v3)).toBe('failed');
     atPoint = null;
-    recordUserPipelineOwner(pipelineOf('r1'), SHARED_WORKFLOW_OWNER);
+    await updateUserPipelineMetadata(pipelineOf('r1'), [
+      { kind: 'owner', owner: SHARED_WORKFLOW_OWNER },
+    ]);
     expect((await review(v2)).locallyEdited).toEqual([]);
     await service.update({ id: (await only('r1')).id, name: 'One, renamed' });
     expect((await review(v2)).locallyEdited).toEqual(['One, renamed']);
@@ -12036,6 +12343,10 @@ describe("the workflow page's copy on a daemon route (CAN-7507)", () => {
     expect(seen).toEqual([{ owner: 'personal', agentAuthor: null }]);
     useGoldenRoute(null);
     const id = copied.data?.id ?? '';
+    expect(
+      readPipelineLocalMetadata({ type: 'stored', source: 'user', value: id })
+        .owner,
+    ).toBe('personal');
     expect(await invokeIpc(PIPELINE_CHANNELS.DELETE, id)).toEqual({
       success: true,
     });
@@ -12051,6 +12362,10 @@ describe("the workflow page's copy on a daemon route (CAN-7507)", () => {
     expect(seen).toEqual([{ owner: 'personal', agentAuthor: null }]);
     useGoldenRoute(null);
     const id = copied.data?.id ?? '';
+    expect(
+      readPipelineLocalMetadata({ type: 'stored', source: 'user', value: id })
+        .owner,
+    ).toBe('personal');
     expect(await invokeIpc(PIPELINE_CHANNELS.DELETE, id)).toEqual({
       success: true,
     });
@@ -16026,23 +16341,39 @@ describe('a routine run follows the workflow it started (CAN-9951)', () => {
         await settled.mock.results[0]?.value;
         return result;
       });
-    // The daemon refuses the save of that early end once.
+    // The daemon refuses the save of that early end once, and the retry's
+    // save is slow. A list reads the loaded state unqueued: while a save of
+    // the end is refused or still writing, the run reads as running.
     let refused = false;
+    const shown: unknown[] = [];
+    const showRun = async (): Promise<void> => {
+      for (const run of (await getAutomationsService().list()).recentRuns)
+        if (run.activityId === id) shown.push(run.status);
+    };
     const send = jest
       .spyOn(port, 'commitAutomationState')
       .mockImplementation(async (input, edit) => {
-        if (
-          !refused &&
-          input.recentRuns.some(
-            (row) =>
-              rowOf(row, 'activityId', id) && statusOf(row) === 'failure',
-          )
-        ) {
+        const ending = input.recentRuns.some(
+          (row) => rowOf(row, 'activityId', id) && statusOf(row) === 'failure',
+        );
+        if (!refused && ending) {
           refused = true;
+          await showRun();
           throw daemonUnavailable();
         }
-        return commit(input, edit);
+        const committed = await commit(input, edit);
+        if (ending) {
+          await new Promise((resolve) => setTimeout(resolve, 60));
+          await showRun();
+        }
+        return committed;
       });
+    const notified = jest.spyOn(
+      AutomationsService.prototype as unknown as {
+        notifyRunWatchers: (run: ScheduledActivityRun) => void;
+      },
+      'notifyRunWatchers',
+    );
     // The retry's failure-count read is slow: the run shows its end only
     // with its count.
     const settlement = port.automationArchive.settlement.bind(
@@ -16063,7 +16394,15 @@ describe('a routine run follows the workflow it started (CAN-9951)', () => {
         status: 'failure',
       });
       expect(await activity(id)).toMatchObject({ failureCount: 1 });
+      expect(shown).toEqual(['running', 'running']);
+      // The run told its watcher when it started the workflow; neither the
+      // refused save nor its retry tells it again.
+      const runId = response.run.id;
+      expect(
+        notified.mock.calls.filter(([entry]) => entry.id === runId),
+      ).toHaveLength(1);
     } finally {
+      notified.mockRestore();
       slow.mockRestore();
       send.mockRestore();
       dispatch.mockRestore();
@@ -16071,11 +16410,18 @@ describe('a routine run follows the workflow it started (CAN-9951)', () => {
     }
   });
 
-  it('keeps a run cancellable when the archive refuses its cancellation', async () => {
+  it('stops a run here when core-daemon refuses its cancellation, answers a typed unavailable with its repair step, keeps no copy and lets the daemon end it (CAN-9910 A2-core)', async () => {
     const id = await routine(SUCCESS_YAML, { ifCommand: 'sleep 5' });
     const service = getAutomationsService();
     const port = await import('../../lib/daemon-automation-store-route');
-    const started = service.runNow({ id });
+    const daemon = port as unknown as typeof AutomationDaemon;
+    const dispatch = jest.spyOn(
+      AutomationsService.prototype as unknown as {
+        executeAction: (...args: unknown[]) => Promise<unknown>;
+      },
+      'executeAction',
+    );
+    const started = service.runNow({ id }).catch(() => undefined);
     let runId: string | undefined;
     expect(
       await pollUntil(async () => {
@@ -16089,36 +16435,66 @@ describe('a routine run follows the workflow it started (CAN-9951)', () => {
       }),
     ).toBe(true);
     if (runId === undefined) throw new Error('No cancellable run.');
-    // Refuse only the cancellation: Run now commits the running row before
-    // it archives it, so the run's own first append may still be in flight.
-    const appendRun = port.automationArchive.appendRun.bind(
-      port.automationArchive,
-    );
-    const append = jest
-      .spyOn(port.automationArchive, 'appendRun')
-      .mockImplementation((run) =>
-        run.status === 'canceled'
+    // Refuse only the cancellation's end.
+    const settle = port.settleAutomationRun;
+    const refuse = jest
+      .spyOn(port, 'settleAutomationRun')
+      .mockImplementation((params) =>
+        params.run.status === 'canceled'
           ? Promise.reject(daemonUnavailable())
-          : appendRun(run),
+          : settle(params),
       );
     try {
       await expect(service.cancelRun({ runId })).rejects.toMatchObject({
-        payload: { kind: 'unavailable' },
+        payload: {
+          kind: 'unavailable',
+          message: expect.stringContaining('restart the app') as unknown,
+        },
       });
+      // Stopped here all the same: nothing is left to cancel.
+      expect(await service.cancelRun({ runId })).toMatchObject({ ok: false });
+      await started;
     } finally {
-      append.mockRestore();
+      refuse.mockRestore();
     }
-    // Nothing changed: the run still runs and can still be canceled.
-    expect(await runOf(runId)).toMatchObject({
-      status: 'running',
-      cancellable: true,
-    });
-    expect(await service.cancelRun({ runId })).toMatchObject({
-      ok: true,
-      run: { status: 'canceled' },
-    });
-    await started;
-    expect(await ended(runId)).toMatchObject({ status: 'canceled' });
+    try {
+      // The action never starts, and main keeps no owed end.
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(
+        [
+          ...(
+            Reflect.get(service, 'settlementRetries') as Map<string, unknown>
+          ).keys(),
+        ].filter((key) => key.endsWith(runId ?? '')),
+      ).toEqual([]);
+      // Whichever end lands, the run never stays running.
+      // Main no longer holds it, so the daemon's next pass ends it.
+      expect(
+        await daemon.endRunsNotLive(() =>
+          (Reflect.get(service, 'liveRunIds') as () => string[]).call(service),
+        ),
+      ).toEqual([runId]);
+      expect((await service.listRuns({ activityId: id })).runs).toEqual([
+        expect.objectContaining({
+          id: runId,
+          status: 'failure',
+          error: expect.stringContaining(
+            'stopped tracking this run',
+          ) as unknown,
+        }),
+      ]);
+      // The daemon then asks again at its new revision: main reloads.
+      const { revision } = await port.readAutomationState();
+      await (
+        Reflect.get(service, 'runDueCheck') as (
+          only: ReadonlySet<string>,
+          revision: string | null,
+        ) => Promise<unknown>
+      ).call(service, new Set([id]), revision);
+      expect(await runOf(runId)).toMatchObject({ status: 'failure' });
+    } finally {
+      dispatch.mockRestore();
+    }
   });
 
   it('keeps an acknowledged cancellation whose state save was refused when the owed completion settles after the outage', async () => {
@@ -16442,8 +16818,13 @@ describe('a routine run follows the workflow it started (CAN-9951)', () => {
         failureCount: 0,
         lastResult: { status: 'success' },
       });
-      // Its watcher hears the workflow's outcome, once.
+      // Its watcher hears the workflow's outcome, once. The run reads as
+      // ended from the cache before its save lands and the watcher hears
+      // (CAN-9951 follow-up DEBT), so wait, bounded, for the notification.
       const runId = response.run.id;
+      const watcherHeard = (): boolean =>
+        notified.mock.calls.some(([entry]) => entry.id === runId);
+      expect(await pollUntil(() => Promise.resolve(watcherHeard()))).toBe(true);
       expect(
         notified.mock.calls
           .map(([entry]) => entry)
@@ -23173,6 +23554,33 @@ describe('project share links on the daemon (CAN-9910 S1)', () => {
     } finally {
       for (const spy of down) spy.mockRestore();
       await clearProjectPipelineRemoteMetadataByRemoteId(remoteId);
+    }
+  });
+});
+
+describe("main's standalone workflow markers go to the daemon alone (CAN-9910 O3a)", () => {
+  it('a daemon that cannot take the write leaves the file as it was, with no write in main', async () => {
+    const client = jest.requireActual<typeof LocalMetadataClient>(
+      '../../pipelines/pipeline-local-metadata-client',
+    );
+    const route =
+      await import('../../canopy-runtime/daemon-pipeline-definition-route');
+    const owner = jest
+      .spyOn(route, 'desktopDefinitionOwnerClient')
+      .mockRejectedValue(new Error('No background service owner session.'));
+    const path = getPipelineLocalMetadataFilePath();
+    const before = existsSync(path) ? readFileSync(path, 'utf8') : null;
+    try {
+      await expect(
+        client.updateUserPipelineMetadata(world.userPipelineId, [
+          { kind: 'ownerAutomation', automationId: 'never-written' },
+          { kind: 'personApproval', approval: null },
+        ]),
+      ).resolves.toEqual({ outcome: 'write_failed' });
+      expect(owner).toHaveBeenCalledTimes(1);
+      expect(existsSync(path) ? readFileSync(path, 'utf8') : null).toBe(before);
+    } finally {
+      owner.mockRestore();
     }
   });
 });

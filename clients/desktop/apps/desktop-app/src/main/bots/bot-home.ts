@@ -10,7 +10,6 @@ export {
   assertBotTurnHomeAvailable,
   assertCustomBotHomeAvailable,
   assertCustomBotHomeAvailableForShareRecord,
-  customBotLifecycleProbe,
   customHomeQueue,
   ensureBotTurnHome,
   flushBotInstructionsDurably,

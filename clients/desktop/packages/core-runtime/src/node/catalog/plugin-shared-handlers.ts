@@ -6,6 +6,8 @@ import {
   PluginSharedPublishToPublicResultSchema,
   PluginSharedSummarySchema,
   type CORE_CATALOG_PLUGIN_SHARED_OPERATIONS,
+  type CORE_CATALOG_SKILL_SHARED_INSTRUCTION_DEFINITIONS,
+  type CORE_CATALOG_SKILL_SHARED_QUERY_DEFINITIONS,
   type CanopyErrorKind,
   type CanopyJsonValue,
   type CanopyOperationCode,
@@ -41,10 +43,20 @@ import type {
 export interface SharedPluginCloudPort {
   readonly requests: CloudAccountRequestPort;
   readonly apiPrefix: string;
+  /** Whose codes and wording failures carry; shared plugins by default. */
+  readonly subject?: SharedCloudSubject;
 }
 
-type SharedPluginOperation =
-  (typeof CORE_CATALOG_PLUGIN_SHARED_OPERATIONS)[number];
+/** The code prefix and noun a failure carries (CAN-9911 S2: skills too). */
+export interface SharedCloudSubject {
+  readonly code: `core.${string}`;
+  readonly noun: string;
+}
+
+const PLUGIN: SharedCloudSubject = {
+  code: 'core.catalog.plugin.shared',
+  noun: 'plugin',
+};
 
 type Params = Record<string, unknown>;
 
@@ -150,8 +162,12 @@ function mapCloudStatus(
   response: CloudAccountResponse,
   parsed: ParsedServerError,
   retryable: boolean,
+  { code, noun }: SharedCloudSubject,
 ): CanopyOperationError {
   const { status, requestId, retryAfterMs } = response;
+  const required = (response.body as Record<string, unknown> | null)?.[
+    'requiredPackageVersion'
+  ];
   const details: Record<string, CanopyJsonValue> = {
     httpStatus: status,
     validatedServerError: parsed.validated,
@@ -166,6 +182,9 @@ function mapCloudStatus(
       : {}),
     ...(requestId !== undefined ? { requestId } : {}),
     ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+    ...(parsed.validated && typeof required === 'number'
+      ? { requiredPackageVersion: required }
+      : {}),
   };
   const detail = parsed.message;
 
@@ -181,57 +200,57 @@ function mapCloudStatus(
     status !== 429
   ) {
     return fail('unavailable', 'Cloud service returned an invalid response.', {
-      code: 'core.catalog.plugin.shared.cloudUnavailable',
+      code: `${code}.cloudUnavailable`,
       details,
     });
   }
 
   if (status === 404) {
-    return fail('not_found', detail ?? 'The shared plugin was not found.', {
-      code: 'core.catalog.plugin.shared.notFound',
+    return fail('not_found', detail ?? `The shared ${noun} was not found.`, {
+      code: `${code}.notFound`,
       details,
     });
   }
   if (status === 401) {
     return fail(
       'unauthenticated',
-      detail ?? 'Cloud account authentication is required for shared plugins.',
-      { code: 'core.catalog.plugin.shared.capabilityUnavailable', details },
+      detail ?? `Cloud account authentication is required for shared ${noun}s.`,
+      { code: `${code}.capabilityUnavailable`, details },
     );
   }
   if (status === 403) {
     return fail(
       'permission_denied',
-      detail ?? 'Cloud account not authorized for shared plugins.',
-      { code: 'core.catalog.plugin.shared.capabilityUnavailable', details },
+      detail ?? `Cloud account not authorized for shared ${noun}s.`,
+      { code: `${code}.capabilityUnavailable`, details },
     );
   }
   if (status === 409) {
     return fail(
       'conflict',
-      detail ?? 'The shared plugin changed on the cloud.',
-      { code: 'core.catalog.plugin.shared.invalidRequest', details },
+      detail ?? `The shared ${noun} changed on the cloud.`,
+      { code: `${code}.invalidRequest`, details },
     );
   }
   if (status === 501) {
     return fail(
       'capability_unavailable',
-      detail ?? 'Shared plugins are not supported on this server.',
-      { code: 'core.catalog.plugin.shared.capabilityUnavailable', details },
+      detail ?? `Shared ${noun}s are not supported on this server.`,
+      { code: `${code}.capabilityUnavailable`, details },
     );
   }
   if (status >= 400 && status < 500 && status !== 408 && status !== 429) {
     return fail(
       'invalid_argument',
       detail ?? 'The request was rejected by the cloud.',
-      { code: 'core.catalog.plugin.shared.invalidRequest', details },
+      { code: `${code}.invalidRequest`, details },
     );
   }
   return fail(
     'unavailable',
     detail ?? 'Cloud service temporarily unavailable.',
     {
-      code: 'core.catalog.plugin.shared.cloudUnavailable',
+      code: `${code}.cloudUnavailable`,
       retry: retryable ? { kind: 'same_request' } : NEVER,
       details,
     },
@@ -241,6 +260,7 @@ function mapCloudStatus(
 function mapPortRefusal(
   refusal: CloudAccountRequestRefusal,
   retryable: boolean,
+  { code, noun }: SharedCloudSubject,
 ): CanopyOperationError {
   switch (refusal.reason) {
     case 'inactive':
@@ -248,20 +268,20 @@ function mapPortRefusal(
     case 'signed_out':
       return fail(
         'capability_unavailable',
-        'No cloud account is provisioned for shared plugins.',
-        { code: 'core.catalog.plugin.shared.hostUnattached' },
+        `No cloud account is provisioned for shared ${noun}s.`,
+        { code: `${code}.hostUnattached` },
       );
     case 'account_mismatch':
       return fail(
         'failed_precondition',
         "The background service's cloud account is not the signed-in account.",
-        { code: 'core.catalog.plugin.shared.accountMismatch' },
+        { code: `${code}.accountMismatch` },
       );
     case 'session_expired':
       return fail(
         'unauthenticated',
-        'Cloud account session has expired for shared plugins.',
-        { code: 'core.catalog.plugin.shared.capabilityUnavailable' },
+        `Cloud account session has expired for shared ${noun}s.`,
+        { code: `${code}.capabilityUnavailable` },
       );
     case 'rejected': {
       const parsed = parseServerError(refusal.body);
@@ -287,9 +307,9 @@ function mapPortRefusal(
       return fail(
         'unauthenticated',
         parsed.message ??
-          'Cloud account authentication is required for shared plugins.',
+          `Cloud account authentication is required for shared ${noun}s.`,
         {
-          code: 'core.catalog.plugin.shared.capabilityUnavailable',
+          code: `${code}.capabilityUnavailable`,
           details,
         },
       );
@@ -297,18 +317,18 @@ function mapPortRefusal(
     case 'invalid_response':
       return fail(
         'internal',
-        'Cloud returned an invalid shared plugin response.',
-        { code: 'core.catalog.plugin.shared.failed' },
+        `Cloud returned an invalid shared ${noun} response.`,
+        { code: `${code}.failed` },
       );
     case 'path':
     case 'audience':
     case 'invalid_request':
-      return fail('invalid_argument', 'Invalid shared plugin request.', {
-        code: 'core.catalog.plugin.shared.invalidRequest',
+      return fail('invalid_argument', `Invalid shared ${noun} request.`, {
+        code: `${code}.invalidRequest`,
       });
     case 'revoked':
       return fail('unavailable', 'Cloud account session was closed.', {
-        code: 'core.catalog.plugin.shared.cloudUnavailable',
+        code: `${code}.cloudUnavailable`,
         retry: NEVER,
       });
     case 'unavailable':
@@ -318,7 +338,7 @@ function mapPortRefusal(
         'unavailable',
         'Cloud account credential store is unavailable.',
         {
-          code: 'core.catalog.plugin.shared.cloudUnavailable',
+          code: `${code}.cloudUnavailable`,
           retry: retryable ? { kind: 'same_request' } : NEVER,
         },
       );
@@ -326,27 +346,30 @@ function mapPortRefusal(
       // The port's own deadline stays distinct from a network failure.
       return refusal.timedOut
         ? fail('deadline_exceeded', 'Cloud request timed out.', {
-            code: 'core.catalog.plugin.shared.cloudUnavailable',
+            code: `${code}.cloudUnavailable`,
             retry: retryable ? { kind: 'same_request' } : NEVER,
           })
         : fail('unavailable', 'Cloud request failed.', {
-            code: 'core.catalog.plugin.shared.cloudUnavailable',
+            code: `${code}.cloudUnavailable`,
             retry: retryable ? { kind: 'same_request' } : NEVER,
           });
   }
 }
 
-interface CloudResultSchema<T> {
+export interface CloudResultSchema<T> {
   safeParse(value: unknown): { success: true; data: T } | { success: false };
 }
 
 /** For the 204 ops: any 2xx body is discarded, as the in-process client does. */
-const DISCARD_BODY: CloudResultSchema<null> = {
+export const DISCARD_BODY: CloudResultSchema<null> = {
   safeParse: () => ({ success: true, data: null }),
 };
 
-interface CloudSendOptions {
-  operation: SharedPluginOperation;
+export interface CloudSendOptions {
+  operation:
+    | (typeof CORE_CATALOG_PLUGIN_SHARED_OPERATIONS)[number]
+    | keyof typeof CORE_CATALOG_SKILL_SHARED_QUERY_DEFINITIONS
+    | keyof typeof CORE_CATALOG_SKILL_SHARED_INSTRUCTION_DEFINITIONS;
   path: string;
   method?: CloudAccountRequestMethod;
   body?: unknown;
@@ -354,6 +377,7 @@ interface CloudSendOptions {
   metadata?: CanopyHandlerContext['metadata'];
   retryable: boolean;
   ifNoneMatch?: string;
+  headers?: Readonly<Record<string, string>>;
 }
 
 /**
@@ -361,10 +385,12 @@ interface CloudSendOptions {
  * with a 2xx response, or a 304 when `ifNoneMatch` was sent; every refusal or
  * other status throws its typed error.
  */
-async function cloudSend(
+export async function cloudSend(
   port: SharedPluginCloudPort,
   opts: CloudSendOptions,
 ): Promise<CloudAccountResponse> {
+  const subject = port.subject ?? PLUGIN;
+  const { code } = subject;
   const rawExpectedAccountId = opts.metadata?.expectedCloudAccountId;
   let expectedAccountId: string | undefined;
   if (rawExpectedAccountId !== undefined) {
@@ -373,7 +399,7 @@ async function cloudSend(
       throw fail(
         'failed_precondition',
         "The background service's cloud account is not the signed-in account.",
-        { code: 'core.catalog.plugin.shared.accountMismatch' },
+        { code: `${code}.accountMismatch` },
       );
     }
     expectedAccountId = trimmed;
@@ -391,6 +417,7 @@ async function cloudSend(
       ...(opts.ifNoneMatch !== undefined
         ? { ifNoneMatch: opts.ifNoneMatch }
         : {}),
+      ...(opts.headers !== undefined ? { headers: opts.headers } : {}),
       ...(expectedAccountId !== undefined ? { expectedAccountId } : {}),
       ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
       requireValidated401: true,
@@ -399,33 +426,34 @@ async function cloudSend(
     if (cause instanceof CanopyOperationError) throw cause;
     if (opts.signal?.aborted) {
       throw fail('cancelled', 'Cloud request was cancelled.', {
-        code: 'core.catalog.plugin.shared.cloudUnavailable',
+        code: `${code}.cloudUnavailable`,
         retry: NEVER,
         cause,
       });
     }
     throw fail('unavailable', 'Cloud request failed.', {
-      code: 'core.catalog.plugin.shared.cloudUnavailable',
+      code: `${code}.cloudUnavailable`,
       retry: opts.retryable ? { kind: 'same_request' } : NEVER,
       cause,
     });
   }
   if (result.kind === 'refused') {
-    throw mapPortRefusal(result, opts.retryable);
+    throw mapPortRefusal(result, opts.retryable, subject);
   }
   if (result.status === 304 && opts.ifNoneMatch !== undefined) {
     return result;
   }
   if (result.status < 200 || result.status > 299) {
     const parsed = parseServerError(result.body);
-    throw mapCloudStatus(result, parsed, opts.retryable);
+    throw mapCloudStatus(result, parsed, opts.retryable, subject);
   }
   return result;
 }
 
-function parseCloudResult<T>(
+export function parseCloudResult<T>(
   response: CloudAccountResponse,
   result: CloudResultSchema<T>,
+  { code, noun }: SharedCloudSubject = PLUGIN,
 ): T {
   const parsed = result.safeParse(response.body);
   if (!parsed.success) {
@@ -433,9 +461,9 @@ function parseCloudResult<T>(
     // never a pass-through. The cloud request was sent (httpStatus says so).
     throw fail(
       'internal',
-      'Cloud returned an invalid shared plugin response.',
+      `Cloud returned an invalid shared ${noun} response.`,
       {
-        code: 'core.catalog.plugin.shared.failed',
+        code: `${code}.failed`,
         details: {
           httpStatus: response.status,
           invalidCloudResult: true,
@@ -449,14 +477,18 @@ function parseCloudResult<T>(
   return parsed.data;
 }
 
-async function cloudRequest<T>(
+export async function cloudRequest<T>(
   port: SharedPluginCloudPort,
   opts: CloudSendOptions & {
     /** The op's result contract for a 2xx body. */
     result: CloudResultSchema<T>;
   },
 ): Promise<T> {
-  return parseCloudResult(await cloudSend(port, opts), opts.result);
+  return parseCloudResult(
+    await cloudSend(port, opts),
+    opts.result,
+    port.subject,
+  );
 }
 
 function pluginPath(port: SharedPluginCloudPort, remoteId: string): string {

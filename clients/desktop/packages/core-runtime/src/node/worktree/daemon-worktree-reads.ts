@@ -11,6 +11,7 @@ import {
   type CoreWorktreeBaseBranchGetResult,
   type CoreWorktreeEffectiveGetResult,
   type CoreWorktreeRepoEntriesListResult,
+  type CoreWorktreeSlashCommandsListResult,
   type CoreWorktreeSummaryBatchGetResult,
   type CoreWorktreeSummaryData,
   type CoreWorktreeSummaryGetResult,
@@ -39,6 +40,7 @@ import {
   createWorkspaceReadinessReader,
   type WorkspaceReadinessReaderOptions,
 } from './workspace-readiness';
+import { createWorktreeSlashCommandsReader } from './worktree-slash-commands';
 import {
   projectCoreSummaryGetResult,
   readWorktreeSummaryFileFromDataRoot,
@@ -60,6 +62,7 @@ export const CORE_WORKTREE_READ_OPERATIONS: readonly string[] = [
   'core.worktree.effective.get',
   'core.worktree.repoEntries.list',
   'core.workspace.readiness.get',
+  'core.worktree.slashCommands.list',
 ];
 
 /** Grants required for the daemon's worktree read module. */
@@ -185,6 +188,7 @@ export function createCoreWorktreeReadModule(
     dataRoot,
     ...options.effective,
   });
+  const readSlashCommands = createWorktreeSlashCommandsReader({ dataRoot });
   const readReadiness = createWorkspaceReadinessReader({
     dataRoot,
     ...options.effective,
@@ -301,6 +305,15 @@ export function createCoreWorktreeReadModule(
           for (const worktreeId of params.worktreeIds ?? [params.workspaceId])
             assertWorkspaceWorktreeIds(params.workspaceId, worktreeId);
           return readEffective(params);
+        },
+        // CAN-8398: the saved discovery only; the caller filters by provider.
+        'core.worktree.slashCommands.list': async ({
+          workspaceId,
+          worktreeId,
+        }): Promise<CoreWorktreeSlashCommandsListResult> => {
+          assertWorkspaceWorktreeIds(workspaceId, worktreeId);
+          assertSupportedSummaryWorkspace(workspaceId);
+          return readSlashCommands({ workspaceId, worktreeId });
         },
         'core.workspace.readiness.get': async (
           params,

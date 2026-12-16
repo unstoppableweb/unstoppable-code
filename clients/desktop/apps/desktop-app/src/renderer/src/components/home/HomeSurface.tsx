@@ -1491,7 +1491,7 @@ function HomeSurfaceContent({
         ) {
           return;
         }
-        store.addAttachments(imported);
+        store.addAttachments(imported, target);
         store.setSendError(null);
       } catch (error) {
         const appError = toAppError(resolveClientAppError(error));

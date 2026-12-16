@@ -179,14 +179,8 @@ const WORK_STEPS: readonly WorkRow[] = [
   { label: 'Ran the tests', icon: <TerminalIcon size="md" /> },
 ];
 
-/**
- * The steps the drawn chat lists under its "Worked for" line at each level
- * of detail: none, the latest two, or all of them.
- */
 function workRows(chatDetail: ChatDetail): readonly WorkRow[] {
-  if (chatDetail === 'detailed') return WORK_STEPS;
-  if (chatDetail === 'recent') return WORK_STEPS.slice(2);
-  return [];
+  return chatDetail === 'detailed' ? WORK_STEPS : [];
 }
 
 /** macOS: close, minimize and zoom, at the window's leading edge. */

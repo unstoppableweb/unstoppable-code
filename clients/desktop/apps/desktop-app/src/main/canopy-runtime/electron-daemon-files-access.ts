@@ -1,3 +1,4 @@
+import { waitForElectronDaemonRetryLease } from './electron-daemon-retry-lease';
 import { retryElectronW5RecordPorts } from './electron-w5-record-port';
 import type { ReadEvidenceCursor } from '@canopy/desktop-shared/lib/bounded-read-evidence';
 import { snapshotFilesWorkCounters } from '@canopy/desktop-shared/node/work-counters';
@@ -74,8 +75,8 @@ export function retryDesktopDaemonFilesConnection(
       getElectronDaemonCallerLifetime().ownerFor(sender),
       { reprobe: true },
     );
-    // A reused session may still be reconnecting: that is not reached yet.
-    return session.lease.state === 'active';
+    await waitForElectronDaemonRetryLease(session);
+    return true;
   };
   return health.retry(async () => {
     const results = await Promise.allSettled([

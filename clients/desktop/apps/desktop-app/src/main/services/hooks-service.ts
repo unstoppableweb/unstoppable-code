@@ -266,6 +266,34 @@ export function runHookCommand(
 }
 
 /**
+ * A manual run's options, as its in-process run reads them, for the chat
+ * and workflow actions core-daemon asks main to launch (CAN-9913 H1b); null
+ * when the trigger has no actions or no current PR snapshot.
+ */
+export async function manualHookRunOptions(
+  request: HookRunRequest,
+  getWindow: RunHookOptions['getWindow'],
+): Promise<RunHookOptions | null> {
+  const resolved = await resolveHookForRun(request);
+  if (!resolved.hook) return null;
+  const snapshotRef = await readCurrentPrTrackingSnapshot({
+    projectId: resolved.workspaceId,
+    worktreeId: request.worktreeId,
+    repoStorageKey: resolved.repoStorageKey,
+  });
+  if (!snapshotRef.snapshot) return null;
+  return resolvedHookRunOptions({
+    projectId: resolved.workspaceId,
+    worktreeId: request.worktreeId,
+    hook: resolved.hook,
+    cwd: resolved.cwd,
+    timeoutSeconds: null,
+    snapshotRef: { ...snapshotRef, snapshot: snapshotRef.snapshot },
+    getWindow,
+  });
+}
+
+/**
  * The hook a run request names, resolved from the target's layered
  * configuration, with its checkout and PR tracking location. `hook` is null
  * when the trigger has no actions there.

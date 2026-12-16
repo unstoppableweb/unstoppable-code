@@ -51,10 +51,9 @@ import {
   type WorkspacePluginsUpdateOutcome,
   type WorkspacePluginsUserChange,
 } from './workspace-plugin-defaults';
-import {
-  updateWorkspaceRetention,
-  WorkspaceRetentionRefusedError,
-} from './workspace-retention';
+import { forwardedIdempotencyKey } from './daemon-workspace-metadata-route';
+import { sendWorkspaceRetentionUpdate } from './daemon-worktree-settings-route';
+import { WorkspaceRetentionRefusedError } from './workspace-retention';
 import {
   ScriptHookSettingsRefusedError,
   setWorktreeHooksPaused,
@@ -442,31 +441,23 @@ export const desktopWorkspaceGuardedHost: CoreWorkspaceGuardedHost = {
         );
     return { workspaceId: outcome.workspaceId };
   },
-  async updateRetention(input, call) {
-    const projection = takeWorkspaceMetadataProjection(
-      'core.workspace.retention.update',
+  // #11 is decided only by the daemon (CAN-4414): a wire caller (the renderer
+  // relay, an agent) the dispatcher admitted with `core.workspace.write` is
+  // forwarded on main's session with its own key, scoped to its principal.
+  // The daemon's decided result is returned as its receipt stored it, so a
+  // same-key replay answers the original decision.
+  updateRetention(input, call) {
+    return wireRefusals(() =>
+      sendWorkspaceRetentionUpdate({
+        workspaceId: input.workspaceId,
+        ...revisioned(input.expectedRevision),
+        patch: input.patch,
+        idempotencyKey: forwardedIdempotencyKey(
+          call.caller,
+          call.idempotencyKey,
+        ),
+      }),
     );
-    const outcome = projection
-      ? await runWorkspaceMetadataProjection(projection)
-      : await wireRefusals(() =>
-          updateWorkspaceRetention(
-            {
-              workspaceId: input.workspaceId,
-              ...revisioned(input.expectedRevision),
-              patch: input.patch,
-              source: 'workspace_settings',
-              idempotencyKey: call.idempotencyKey,
-            },
-            wireCall(call, {
-              admitAddress: () =>
-                admitWorkspace(input.workspaceId, 'not-found'),
-            }),
-          ),
-        );
-    return {
-      workspaceId: outcome.workspaceId,
-      activityBaselineRecorded: outcome.activityBaselineRecorded,
-    };
   },
   async updateWorktree(input, call) {
     const projection = takeWorkspaceMetadataProjection('core.worktree.update');

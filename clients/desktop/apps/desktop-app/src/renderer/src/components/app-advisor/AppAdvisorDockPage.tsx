@@ -19,7 +19,15 @@ import {
   POSTHOG_REPLAY_BLOCK_CLASS,
   POSTHOG_REPLAY_MASK_CLASS,
 } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
-import { useLayoutEffect, useRef, useState, type JSX } from 'react';
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type JSX,
+} from 'react';
 import type { AppAdvisorDockRect } from '@canopy/desktop-shared/types';
 import { APP_ADVISOR_PROJECT_ID } from '@canopy/desktop-shared/types';
 import {
@@ -30,7 +38,12 @@ import {
   findActiveCustomBot,
   useSharedBotsSnapshot,
 } from '@canopy/app-state/bots';
-import { BotOpeningRegion } from '@canopy/ui-app/bots';
+import {
+  BotConversationsButton,
+  BotNewChatButton,
+  BotOpeningRegion,
+  botConversationsCount,
+} from '@canopy/ui-app/bots';
 import { OrchestratorGlyph } from '@canopy/ui-app/orchestrator/OrchestratorGlyph';
 import {
   OrchestratorName,
@@ -60,11 +73,25 @@ import {
   subscribeBrowserOverlayTopology,
 } from '@/lib/browserNativeOverlay';
 import { botHistorySearchProjectId } from '@/lib/bots/bot-history';
-import { useShownCustomBot } from '@/components/bots/useBotWorkspace';
+import {
+  usePrimaryPresentationBot,
+  useShownCustomBot,
+} from '@/components/bots/useBotWorkspace';
+import {
+  BOT_CONVERSATIONS_TEST_ID,
+  DesktopBotConversationsPanel,
+  startBotNewChat,
+  useBotConversationsModel,
+  type BotConversationsModel,
+} from '@/components/bots/DesktopBotConversations';
 import { DesktopBotModeControl } from '@/components/bots/DesktopBotModeControl';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 import { useBotOpeningStore } from '@/stores/botOpeningStore';
 import { useBotShareDialogStore } from '@/stores/botShareDialogStore';
+import {
+  setBotConversationsOpen,
+  useBotConversationsStore,
+} from '@/stores/botConversationsStore';
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useCurrentUiStateStore } from '@/stores/currentUiStateStore';
@@ -109,7 +136,61 @@ function useOpeningTitleBot(shown: BotRecord | null): BotRecord | null {
   return findActiveCustomBot(snapshot, openingBotId) ?? shown;
 }
 
-function AppAdvisorDockTopBar(): JSX.Element {
+/**
+ * The Bot whose conversations the page can list (CAN-10248): the shown custom
+ * Bot, or the Orchestrator while it has a Primary chat, which it does only
+ * with Bots on (BOTS-20). Null otherwise, and the page keeps its old header.
+ */
+function useConversationsBot(): BotRecord | null {
+  const customBot = useShownCustomBot();
+  const orchestrator = usePrimaryPresentationBot(APP_ADVISOR_PROJECT_ID);
+  return customBot ?? orchestrator;
+}
+
+/** The Bot page's Conversations and New chat (CAN-10248). */
+function BotConversationsNav({
+  bot,
+  model,
+  panelId,
+}: {
+  bot: BotRecord;
+  model: BotConversationsModel;
+  panelId: string;
+}): JSX.Element {
+  const open = useBotConversationsStore((s) => s.open);
+  const count = useMemo(
+    () => botConversationsCount(model.conversations, model.shownKey),
+    [model],
+  );
+  return (
+    <div className="electron-no-drag flex shrink-0 items-center gap-1">
+      <BotConversationsButton
+        open={open}
+        onToggle={(): void => setBotConversationsOpen(!open)}
+        count={count}
+        panelId={panelId}
+        testId="app-advisor-dock-conversations"
+      />
+      <BotNewChatButton
+        onNewChat={(): void => {
+          setBotConversationsOpen(false);
+          startBotNewChat(bot.botId);
+        }}
+        testId="app-advisor-dock-new-chat"
+      />
+    </div>
+  );
+}
+
+function AppAdvisorDockTopBar({
+  conversationsBot,
+  conversations,
+  conversationsPanelId,
+}: {
+  conversationsBot: BotRecord | null;
+  conversations: BotConversationsModel;
+  conversationsPanelId: string;
+}): JSX.Element {
   const openDocked = useAppAdvisorStore((s) => s.openDocked);
   const activeWorkEntryId = useActiveWorkEntryId();
   const openCommandPalette = useNavigationStore((s) => s.openCommandPalette);
@@ -174,6 +255,13 @@ function AppAdvisorDockTopBar(): JSX.Element {
                   botName={titleBot.name}
                 />
               </>
+            )}
+            {conversationsBot !== null && (
+              <BotConversationsNav
+                bot={conversationsBot}
+                model={conversations}
+                panelId={conversationsPanelId}
+              />
             )}
           </div>
         ),
@@ -391,11 +479,7 @@ function AppAdvisorDockSlot(): JSX.Element {
   return (
     <div
       ref={slotRef}
-      className="relative min-h-0 flex-1"
-      // Reaches up over the top bar's bottom edge, which draws nothing
-      // there, so the docked page's cards have room for their top edge line
-      // (the page starts its cards this far down).
-      style={{ marginTop: -APP_ADVISOR_DOCK_EDGE_ROOM_PX }}
+      className="relative min-h-0 min-w-0 flex-1"
       data-testid="app-advisor-dock-slot"
       // The Orchestrator's native view paints over this slot: tooltips of
       // this window, and menus while the page's still frame is captured, are
@@ -427,14 +511,105 @@ function AppAdvisorDockSlot(): JSX.Element {
   );
 }
 
+/**
+ * The shown Bot's Conversations beside its page (CAN-10248): a side panel
+ * when the page is wide, above the page when it is narrow. The page's slot
+ * shrinks to make room, so the Bot page stays live beside it.
+ */
+function BotConversationsAside({
+  id,
+  bot,
+  model,
+}: {
+  id: string;
+  bot: BotRecord | null;
+  model: BotConversationsModel;
+}): JSX.Element | null {
+  const open = useBotConversationsStore((s) => s.open);
+  const orchestratorName = useOrchestratorName();
+  if (bot === null || !open) return null;
+  const orchestrator = bot.botId === APP_ADVISOR_BOT_ID;
+  return (
+    <div
+      id={id}
+      className="flex h-1/2 min-h-0 w-full shrink-0 flex-col @3xl:order-last @3xl:h-auto @3xl:w-80"
+      // The row reaches up over the top bar's bottom edge for the page's
+      // cards; the panel starts below that edge.
+      style={{ paddingTop: APP_ADVISOR_DOCK_EDGE_ROOM_PX }}
+      data-testid={`${BOT_CONVERSATIONS_TEST_ID}-aside`}
+    >
+      <DesktopBotConversationsPanel
+        // A new Bot starts on All with an empty search.
+        key={bot.botId}
+        botId={bot.botId}
+        botName={orchestrator ? orchestratorName : bot.name}
+        botGlyph={
+          orchestrator ? (
+            <OrchestratorGlyph
+              size="xs"
+              fallback={
+                <AppAdvisorIcon
+                  size={16}
+                  aria-hidden="true"
+                  className="shrink-0 fg-secondary"
+                />
+              }
+            />
+          ) : (
+            <BotGlyph value={bot.glyph} size="xs" />
+          )
+        }
+        model={model}
+      />
+    </div>
+  );
+}
+
 export function AppAdvisorDockPage(): JSX.Element {
+  const conversationsPanelId = useId();
+  const bot = useConversationsBot();
+  const open = useBotConversationsStore((s) => s.open);
+  // One list for the button's count and the panel; it polls only while the
+  // panel shows.
+  const conversations = useBotConversationsModel(bot, open);
+  // The panel belongs to the Bot it opened on and to this page: it closes
+  // when the page shows another Bot or none, and when the page closes.
+  const botId = bot?.botId ?? null;
+  useEffect(() => {
+    setBotConversationsOpen(false);
+  }, [botId]);
+  useEffect(() => (): void => setBotConversationsOpen(false), []);
   return (
     <section
       className="flex h-full flex-col"
       data-testid="app-advisor-dock-page"
     >
-      <AppAdvisorDockTopBar />
-      <AppAdvisorDockSlot />
+      <AppAdvisorDockTopBar
+        conversationsBot={bot}
+        conversations={conversations}
+        conversationsPanelId={conversationsPanelId}
+      />
+      <div
+        // Reaches up over the top bar's bottom edge, which draws nothing
+        // there, so the docked page's cards have room for their top edge line
+        // (the page starts its cards this far down).
+        style={{ marginTop: -APP_ADVISOR_DOCK_EDGE_ROOM_PX }}
+        className="@container flex min-h-0 flex-1 flex-col"
+      >
+        {/* A container query styles what is inside the container, never the
+            container itself, so the layout is one level in. The panel comes
+            first, so its place in the reading order matches
+            where it shows when narrow (above the page); wide, it moves to
+            the page's end. */}
+        <div className="flex min-h-0 flex-1 flex-col @3xl:flex-row">
+          <BotConversationsAside
+            id={conversationsPanelId}
+            bot={bot}
+            model={conversations}
+          />
+          <AppAdvisorDockSlot />
+        </div>
+      </div>
     </section>
   );
 }

@@ -1,16 +1,5 @@
-import {
-  ForceMcpRemovalRequestSchema,
-  InspectMcpRemovalRequestSchema,
-  type ForceMcpRemovalResult,
-  type InspectMcpRemovalResult,
-} from '@canopy/protocol/mcp-removal';
+import type { McpRemovalLeafIdentity } from '@canopy/core-runtime/node/catalog/mcp-removal-evidence';
 import type { McpConfigRepository, McpRemovalPlan } from './config-repository';
-import {
-  McpRemovalEvidenceError,
-  McpRemovalPreparationError,
-  type McpRemovalLeafIdentity,
-  type McpRemovalReceipt,
-} from './config-removal-evidence';
 import {
   McpRemovalRefusedError,
   validateMcpRemovalId,
@@ -37,25 +26,16 @@ function sameSource(
   );
 }
 
+/**
+ * Ordinary removal in Electron main. Forced removal runs on core-daemon
+ * (CAN-10223, `forced-removal.ts`); this service never writes evidence.
+ */
 export interface McpConfigRemovalServiceHost {
   repository: McpConfigRepository;
-  /** Trusted caller/grant/approval decision for the stronger operation, not a request flag. */
-  authorizeForce(serverId: string): Promise<boolean>;
-  /** Exact server-scoped cleanup, implemented solely by the existing OAuth owner. */
-  clearServerCredentials(
-    serverId: string,
-    validateCurrent?: () => Promise<void>,
-  ): Promise<void>;
   clearConfigCredentials(
     serverId: string,
     configId: string,
     validateCurrent?: () => Promise<void>,
-  ): Promise<void>;
-  /** Persist a pending uninstall's exact receipt pointer before custody, never stage claims. */
-  recordRecovery?(
-    serverId: string,
-    recoveryId: string,
-    source: McpRemovalLeafIdentity | null,
   ): Promise<void>;
   /** Publish only confirmed removal; must not perform account deletion or prune refs. */
   removed(serverId: string): Promise<void>;
@@ -86,33 +66,6 @@ export class McpOrdinaryRemovalError extends Error {
     this.name = 'McpOrdinaryRemovalError';
     this.serverUnlinked = phase === 'indexUpdate';
   }
-}
-
-export class McpRemovalInspectionError extends Error {
-  readonly code = 'inspection_unavailable';
-  constructor() {
-    super(
-      'Device MCP removal inspection is unavailable. No removal was attempted.',
-    );
-    this.name = 'McpRemovalInspectionError';
-  }
-}
-
-function result(
-  serverId: string,
-  status: ForceMcpRemovalResult['status'],
-  receipt?: McpRemovalReceipt,
-  code?: ForceMcpRemovalResult['code'],
-): ForceMcpRemovalResult {
-  return {
-    serverId,
-    status,
-    ...(receipt ? { recoveryId: receipt.recoveryId } : {}),
-    custody: receipt?.custody ?? false,
-    credentials: receipt?.credentials ?? false,
-    index: receipt?.index ?? 'pending',
-    ...(code ? { code } : {}),
-  };
 }
 
 /** One authority. Interfaces must project this through the core catalog boundary. */
@@ -239,128 +192,5 @@ export class McpConfigRemovalService {
       );
     }
     await this.host.removed(serverId).catch((): void => undefined);
-  }
-
-  inspect(raw: unknown): Promise<InspectMcpRemovalResult> {
-    const { serverId } = InspectMcpRemovalRequestSchema.parse(raw);
-    return this.host.repository
-      .withServerMutation(serverId, () =>
-        this.host.repository.inspectRemoval(serverId),
-      )
-      .catch(() => {
-        throw new McpRemovalInspectionError();
-      });
-  }
-
-  force(
-    raw: unknown,
-    validateCurrent?: () => Promise<void>,
-  ): Promise<ForceMcpRemovalResult> {
-    const request = ForceMcpRemovalRequestSchema.parse(raw);
-    const { serverId } = request;
-    const repository = this.host.repository;
-    return repository.withServerMutation(serverId, async () => {
-      try {
-        await validateCurrent?.();
-      } catch {
-        return result(serverId, 'refused', undefined, 'state_changed');
-      }
-      // No disk-queue turn is held across authorization or OAuth cleanup.
-      let authorized = false;
-      try {
-        authorized = await this.host.authorizeForce(serverId);
-      } catch {
-        /* fail closed */
-      }
-      if (!authorized)
-        return result(serverId, 'refused', undefined, 'authorization_required');
-      try {
-        await validateCurrent?.();
-      } catch {
-        return result(serverId, 'refused', undefined, 'state_changed');
-      }
-      let receipt: McpRemovalReceipt | undefined;
-      let custodyAttempted = false;
-      try {
-        if (request.inspectedState !== undefined) {
-          receipt = await repository.prepareForcedRemoval(
-            serverId,
-            request.inspectedState,
-          );
-        }
-        const id = receipt?.recoveryId ?? request.recoveryId;
-        if (id === undefined)
-          return result(serverId, 'refused', undefined, 'state_changed');
-        receipt = await repository.validateRemovalCustody(serverId, id);
-        await validateCurrent?.();
-        await this.host.recordRecovery?.(serverId, id, receipt.source);
-        await validateCurrent?.();
-        custodyAttempted = true;
-        receipt = await repository.takeRemovalCustody(
-          serverId,
-          id,
-          validateCurrent,
-        );
-      } catch (error) {
-        if (error instanceof McpRemovalPreparationError)
-          return {
-            ...result(serverId, 'unknown', receipt, 'custody_failed'),
-            recoveryId: error.recoveryId,
-          };
-        const refused =
-          error instanceof McpRemovalRefusedError ||
-          error instanceof McpRemovalEvidenceError;
-        const code =
-          error instanceof McpRemovalRefusedError &&
-          error.code === 'previous_removal_pending'
-            ? 'previous_removal_pending'
-            : refused
-              ? 'state_changed'
-              : 'custody_failed';
-        return {
-          ...result(
-            serverId,
-            refused && !receipt && !custodyAttempted ? 'refused' : 'unknown',
-            receipt,
-            code,
-          ),
-          ...(request.recoveryId ? { recoveryId: request.recoveryId } : {}),
-        };
-      }
-      try {
-        if (!receipt.credentials) {
-          await repository.readRemovalRecovery(serverId, receipt.recoveryId);
-          await validateCurrent?.();
-          await this.host.clearServerCredentials(serverId, validateCurrent);
-          receipt = await repository.confirmRemovalCredentials(
-            serverId,
-            receipt.recoveryId,
-            validateCurrent,
-          );
-        }
-      } catch {
-        return result(serverId, 'unknown', receipt, 'credentials_failed');
-      }
-      try {
-        await validateCurrent?.();
-        receipt = await repository.reconcileRemovalIndex(
-          serverId,
-          receipt.recoveryId,
-          validateCurrent,
-        );
-      } catch {
-        return result(serverId, 'unknown', receipt, 'index_failed');
-      }
-      if (receipt.index !== 'complete')
-        return result(serverId, 'unresolved', receipt, 'index_unresolved');
-      // Refresh failure cannot turn a confirmed removal into a replayable failure.
-      try {
-        await validateCurrent?.();
-      } catch {
-        return result(serverId, 'unknown', receipt, 'state_changed');
-      }
-      await this.host.removed(serverId).catch((): void => undefined);
-      return result(serverId, 'complete', receipt);
-    });
   }
 }

@@ -47,9 +47,10 @@ import { preserveRuntimeCauseError } from './runtime-cause-error';
 /*
  * CAN-3166: Universal dispatcher adapter and compatibility projections for
  * `core.initiatedWork.hookRun.*`. IPC handlers in `ipc/hooks.ts` project
- * through `DesktopCanopyDispatcher`, whose handlers route window requests to
- * `core-daemon` via `daemon-hooks-route.ts` with pre-start fallback to
- * Electron main when needed.
+ * through `DesktopCanopyDispatcher`, whose handlers route every admitted
+ * caller to `core-daemon` via `daemon-hooks-route.ts` (R1 DEBT, CAN-9913),
+ * with pre-start fallback to Electron main only for hostActionRequired hooks
+ * and an older or unproven-peer daemon.
  */
 
 interface HookRunProjectionContext {

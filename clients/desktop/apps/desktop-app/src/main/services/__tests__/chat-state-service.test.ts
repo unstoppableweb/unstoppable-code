@@ -33136,6 +33136,70 @@ describe('chat state service', () => {
         'local-held',
       ]);
     });
+    it.each([false, true])(
+      'rechecks an agent’s saved Persistent selection after setup (account changed: %s)',
+      async (changed) => {
+        const readiness = jest
+          .spyOn(senderContext, 'agentSendTargetReadiness')
+          .mockResolvedValue('ready');
+        const validation = jest
+          .spyOn(senderContext, 'revalidateAgentSenderRequest')
+          .mockResolvedValue(undefined);
+        const { target, settle } = heldService({
+          overrides: { submit: undefined },
+        });
+        try {
+          await target.command(
+            envelope('create-codex', {
+              type: 'chat.create_tab',
+              tabId: CHAT.chatId,
+              providerType: 'codex',
+              model: mockPersistentModel,
+              modelConfig: { thinkingLevel: 'persistent' },
+            }),
+          );
+          const { agentSent, agentSenderProvenance, hiddenContext } =
+            reviewAgentRequest('agent-wait');
+          await expect(
+            target.command(
+              envelope('agent-setup', {
+                type: 'chat.send_message',
+                chatId: CHAT.chatId,
+                userMessageId: 'agent-wait',
+                text: 'Review the changes',
+                agentSent,
+                agentSenderProvenance,
+                hiddenContext,
+                agentSendSetup: { version: 1, startedChat: true },
+              }),
+            ),
+          ).resolves.toMatchObject({ outcome: 'applied' });
+          expect(target.isAwaitingWorktreeSetup(turn('agent-wait'))).toBe(true);
+          if (changed) mockAccountKey = 'replacement';
+          settle('ready');
+          await released(target, 'agent-wait');
+          await settled();
+          if (!changed) {
+            expect(dispatched).toMatchObject([
+              {
+                model: mockPersistentModel,
+                modelConfig: { thinkingLevel: 'persistent' },
+              },
+            ]);
+            return;
+          }
+          expect(dispatched).toEqual([]);
+          await expect(target.turnOutcome(turn('agent-wait'))).resolves.toBe(
+            'failed',
+          );
+        } finally {
+          mockAccountKey = 'initial';
+          validation.mockRestore();
+          readiness.mockRestore();
+        }
+      },
+    );
+
     it('ends a held slash prompt unsent after an account change', async () => {
       const { target, settle } = heldService();
       await target.command(

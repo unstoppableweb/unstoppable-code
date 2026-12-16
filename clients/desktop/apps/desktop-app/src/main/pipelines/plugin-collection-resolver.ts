@@ -1,6 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { safeReadJson } from '../lib/fs-utils';
-import { getCollectionConfigFilePath } from '../lib/paths';
+import { readCollectionForBackgroundInventory } from '../collections/collection-store';
 import type { ChatTabPluginSelections } from '@canopy/desktop-shared/types';
 import type { CollectionConfigFile } from '@canopy/desktop-shared/types/collections';
 import type {
@@ -168,12 +167,12 @@ function withChatExtras(
     : selections;
 }
 
-function mergeExtraSelections(
+async function mergeExtraSelections(
   selections: ChatTabPluginSelections,
   extras: ChatTabPluginSelections,
   missingOptionalDefaults: ResolvedPipelinePluginCollectionSnapshot['missingOptionalDefaults'],
   sourceCollectionIds: string[],
-): void {
+): Promise<void> {
   for (const ref of extras.skillRefs) {
     addSkillSelection(selections, ref);
   }
@@ -182,10 +181,17 @@ function mergeExtraSelections(
   }
   addExtraMcpSelections(selections, extras);
 
-  for (const collectionId of extras.collectionIds) {
-    const collectionFile = safeReadJson<CollectionConfigFile>(
-      getCollectionConfigFilePath(collectionId),
-    );
+  // The daemon owns <data>/collections (CAN-10233). An invalid id or an
+  // unreadable config is not found; a store outage throws.
+  const reads = await Promise.all(
+    extras.collectionIds.map((collectionId) =>
+      readCollectionForBackgroundInventory(collectionId),
+    ),
+  );
+  for (const [index, collectionId] of extras.collectionIds.entries()) {
+    const read = reads[index];
+    const collectionFile: CollectionConfigFile | null =
+      read?.status === 'found' ? read.file : null;
     if (!collectionFile?.collection) {
       missingOptionalDefaults.push({
         defaultKey: `collection:${collectionId}`,
@@ -310,7 +316,7 @@ export async function resolvePipelinePluginCollections(
       cloneSelections(selections),
       preference.extraSelections,
     );
-    mergeExtraSelections(
+    await mergeExtraSelections(
       selections,
       preference.extraSelections,
       missingOptionalDefaults,

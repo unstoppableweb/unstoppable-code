@@ -3,6 +3,7 @@ import {
   releaseSplitLock,
 } from '../services/split-lock-service';
 import { useFakeSplitLockKeys } from './split-lock-key-fixture';
+import { registerGitHubRepositoriesRouteSuite } from './github-repositories-route-suite';
 import { beginExclusiveGitAction } from '../services/git-action-exclusion';
 import {
   finishGitActionCancellationScope,
@@ -169,6 +170,8 @@ const caller: CanopyCallerDescriptor = {
   interfaceKind: 'desktop',
   grants: [],
 };
+// The IPC sender check; the route suite swaps in the real derivation.
+let resolveCaller: (event: unknown) => CanopyCallerDescriptor = () => caller;
 function adoptHostRealmErrors(): () => void {
   const ordinary = Function.prototype[Symbol.hasInstance];
   Object.defineProperty(Error, Symbol.hasInstance, {
@@ -232,7 +235,7 @@ beforeAll(() => {
           mainFrame: { isDestroyed: () => false, detached: false },
         },
       }) as unknown as BrowserWindow,
-    { dispatcher: runtime, resolveCaller: () => caller },
+    { dispatcher: runtime, resolveCaller: (event) => resolveCaller(event) },
   );
 });
 afterAll(async () => {
@@ -1234,5 +1237,18 @@ describe('pull request reads fail closed for local windows (CAN-9913 PR 7.11o)',
   });
 });
 
+// CAN-9912 L6: github:list-user-repos and main's resource.list GitHub port
+// read core-daemon's listing only.
+registerGitHubRepositoriesRouteSuite({
+  listUserRepos: () => {
+    const handler = mockHandlers.get(IPC_CHANNELS.githubListUserRepos);
+    if (!handler) throw new Error('github:list-user-repos is not registered.');
+    return handler;
+  },
+  runtime: () => runtime,
+  setResolveCaller: (resolve) => {
+    resolveCaller = resolve ?? ((): CanopyCallerDescriptor => caller);
+  },
+});
 // CAN-9912 L6 P0: the poller's refresh ledger goes to core-daemon only.
 registerPrWatchLedgerRouteSuite();

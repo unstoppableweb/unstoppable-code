@@ -28,18 +28,30 @@ const timestamp = z.iso.datetime({ offset: true });
 const revision = z.number().int().nonnegative();
 const keyedMeta = CanopyRequestMetadataSchema.extend({ idempotencyKey: id });
 
+/**
+ * Schema revision 2 of `core.workspace.update` (CAN-10226): `requireKind`,
+ * with a Cowork project's unbounded name and any color string. A core that
+ * predates it refuses the field as unknown, so a client sends `requireKind`
+ * only to a core that advertises the revision. The web core does not.
+ */
+export const CORE_WORKSPACE_UPDATE_REQUIRE_KIND_REVISION = 2;
+
 export const CoreWorkspaceUpdateParamsSchema = z.strictObject({
   workspaceId: id,
   // Enforced when present (DM-3(a)): desktop reads publish no revision for a
   // workspace W5 never wrote, and these field-scoped patches lose no edit.
   expectedRevision: revision.optional(),
+  // A Cowork save's precondition (CAN-10226, revision 2): a workspace of
+  // another kind is `core.workspace.notFound`, with nothing written.
+  requireKind: z.literal('cowork').optional(),
   patch: z
     .strictObject({
-      name: z.string().min(1).max(256).regex(/\S/).optional(),
-      color: z
-        .string()
-        .regex(/^#[0-9A-Fa-f]{6}$/)
-        .optional(),
+      // Unbounded, and any color string: a Cowork project stores what its
+      // settings save sent (CAN-10226). Each host refuses what its project
+      // kind does not take: the desktop core a code project's name over 256
+      // characters or off-palette color, the web core its REST rules.
+      name: z.string().min(1).regex(/\S/).optional(),
+      color: z.string().optional(),
       pinned: z.boolean().optional(),
       collapsed: z.boolean().optional(),
       itemSortMode: z.enum(['manual', 'last-updated']).optional(),
@@ -107,10 +119,9 @@ export type CoreWorkspaceUpdateParams = z.output<
 >;
 
 // The `core.workspace.get` projection, typed workspace fields included
-// (CAN-5373), with the update's bounded name. Its stamps follow the read
-// (DM-2): a host omits a revision or time it lacks. The web core returns all.
+// (CAN-5373). Its stamps follow the read (DM-2): a host omits a revision or
+// time it lacks. The web core returns all.
 export const CoreWorkspaceUpdateResultSchema = CoreWorkspaceSchema.safeExtend({
-  name: z.string().min(1).max(256),
   // The save landed but a best-effort side effect did not, such as syncing
   // host ports to the project's sandbox (CAN-6114). Absent when none failed.
   warnings: z.array(z.string()).optional(),

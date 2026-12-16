@@ -188,6 +188,16 @@ export interface DaemonResourceContextGuard {
     localId: string,
     signal?: AbortSignal,
   ): Promise<() => Promise<void>>;
+  /**
+   * CAN-9913 L7: main's foreground check of a hosted resource read under
+   * `before` (taken before the read): refuses like main's lanes, including
+   * `context-mismatch` once the selection moved since `before`.
+   */
+  assertRemoteOwner(
+    owner: unknown,
+    before: CoreWorkspaceContextSnapshot,
+    signal?: AbortSignal,
+  ): Promise<void>;
   /** Whether the policy plane is on (organization projects available). */
   enforced(): boolean;
 }
@@ -207,12 +217,18 @@ export function createDaemonResourceContextGuard<
   const guard = {
     // `entry` (S-E2) also declines an installed Collection; the snapshot the
     // check was made on is the entry fence's.
+    // A `remote` target is a hosted resource's owner, read under `before`.
     async check(
-      localId: string,
+      target:
+        | string
+        | { remote: unknown; before: CoreWorkspaceContextSnapshot },
       entry = false,
       signal?: AbortSignal,
     ): Promise<CoreWorkspaceContextSnapshot | null> {
-      const before = await options.context.get();
+      const before =
+        typeof target === 'string'
+          ? await options.context.get()
+          : target.before;
       const synced = options.context.accountId();
       if (before.accountEpoch === 0)
         decline('The workspace context has not reached the daemon yet.');
@@ -230,14 +246,18 @@ export function createDaemonResourceContextGuard<
           throw new ResourceContextRefusal('access-removed', true);
         decline('Cloud account custody has not reached the daemon yet.');
       }
-      const binding = await options
-        .findReceipt('collections', localId)
-        .catch(() => {
-          throw new ResourceContextRefusal('receipt-unreadable', false);
-        });
+      const binding =
+        typeof target === 'string'
+          ? await options.findReceipt('collections', target).catch(() => {
+              throw new ResourceContextRefusal('receipt-unreadable', false);
+            })
+          : undefined;
       const id = account.entry?.accountId ?? undefined;
       let resource: ResourceContextInput<Receipt>['resource'] = {
-        owner: { type: 'user', id: 'local', name: null },
+        owner:
+          typeof target === 'string'
+            ? { type: 'user', id: 'local', name: null }
+            : target.remote,
       };
       if (binding && entry)
         decline('An installed Collection is read in the desktop app.');
@@ -322,6 +342,13 @@ export function createDaemonResourceContextGuard<
         )
           throw new ResourceContextRefusal('context-mismatch', false);
       };
+    },
+    async assertRemoteOwner(
+      owner: unknown,
+      before: CoreWorkspaceContextSnapshot,
+      signal?: AbortSignal,
+    ): Promise<void> {
+      await guard.check({ remote: owner, before }, false, signal);
     },
     enforced: (): boolean => options.context.organizationProjectsAvailable(),
   };

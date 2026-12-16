@@ -81,6 +81,8 @@ export function createAutomationStoreModule(
           await store.append(run, ctx.signal);
           return {};
         },
+        'core.automation.run.settle': (params, ctx) =>
+          store.settle(params, ctx.signal),
         'core.automation.run.delete': async ({ activityId }, ctx) => {
           await store.delete(activityId, ctx.signal);
           return {};

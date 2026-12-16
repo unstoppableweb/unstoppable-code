@@ -300,12 +300,20 @@ export function useWorktreeChatRenderState<U>(
 export function useChatTabStrip(
   worktreeKey: string | null,
 ): readonly ChatTabStripTab[] {
+  return useChatTabStripSelector(worktreeKey, (tabs) => tabs);
+}
+
+/** Subscribe only to the strip fields a panel needs, even on a tab switch. */
+export function useChatTabStripSelector<T>(
+  worktreeKey: string | null,
+  selector: (tabs: readonly ChatTabStripTab[]) => T,
+): T {
   const renderStores = useChatRenderStores();
   const store =
     worktreeKey === null
       ? NO_TAB_STRIP_STORE
       : renderStores.tabStrip(worktreeKey);
-  return useStore(store);
+  return useStoreWithEqualityFn(store, selector);
 }
 
 /**

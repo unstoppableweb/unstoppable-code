@@ -235,6 +235,7 @@ export async function settleInternalRootW5(
       ? (await readdir(w5)).filter(
           (name) =>
             name !== 'destructive-lifecycles' &&
+            name !== 'destructive-lifecycles-backup' &&
             !diagnosis.files.some(
               (issue) =>
                 issue.path === `w5/${name}` &&

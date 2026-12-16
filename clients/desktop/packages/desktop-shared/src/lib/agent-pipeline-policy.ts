@@ -17,8 +17,7 @@ export const AGENT_PIPELINE_SESSION_AUTHORITY_POLICY_ERROR =
  * D11 at save time for a step that starts a new chat: an agent-originated
  * run refuses plugins on it, so an agent's save is refused when they are
  * written literally. An expression is left to the run-time check. The new
- * chat's approval mode comes from the agent's start admission, which is only
- * known when the step runs, so it stays a run-time check.
+ * chat's declared approval mode is honored, whoever wrote the pipeline.
  */
 export const AGENT_PIPELINE_NEW_CHAT_PLUGINS_POLICY_ERROR =
   "Agents can't give a workflow's new chats plugins. Ask the person to add them.";

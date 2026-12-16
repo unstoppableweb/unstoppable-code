@@ -962,7 +962,18 @@ function deliverChatActivityNotification(
     body,
     category: 'Chat',
     ...(isBotToast
-      ? { visible: isBotChatSeen(options.projectId, options.worktreeId) }
+      ? {
+          visible: isBotChatSeen(options.projectId, options.worktreeId, {
+            chatId: options.chatId,
+            scope:
+              chatStoreApi().getState().worktreeChats[
+                worktreeKey({
+                  projectId: options.projectId,
+                  worktreeId: options.worktreeId,
+                })
+              ],
+          }),
+        }
       : {
           projectId: options.projectId,
           worktreeId: options.worktreeId,

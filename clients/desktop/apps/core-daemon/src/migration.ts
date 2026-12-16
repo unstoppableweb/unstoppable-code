@@ -20,6 +20,7 @@ import {
   migrationOfferFrame,
   migrationResultFrame,
   migrationRefusedFrame,
+  MIGRATION_RELEASE_FLAVORS,
   MIGRATION_SLOTS_AT_PIN,
   createRemoteControlDeviceKeyPorts,
   createRemoteControlDeviceKeySnapshot,
@@ -47,8 +48,12 @@ import {
 import type { CanopyFramedAuthOptions } from '@canopy/core-transport';
 import { CORE_MIGRATION_INSTRUCTION_DEFINITIONS } from '@canopy/protocol/canopy-core';
 
-/** No runtime switch, environment variable or token holder can enable this. */
-export const MIGRATION_PRODUCTION_ENABLED = false;
+/**
+ * Compiled on for the device key's copy (CAN-9055 B3), and only in a
+ * MIGRATION_RELEASE_FLAVORS build. No runtime switch, environment variable
+ * or token holder can change it.
+ */
+export const MIGRATION_PRODUCTION_ENABLED = true;
 const maxFrames =
   CORE_MIGRATION_INSTRUCTION_DEFINITIONS[
     'core.vaultMigration.exchange'
@@ -399,12 +404,18 @@ export function prepareDaemonMigration(options: {
   if (!claimed.ok) return { kind: 'not_launcher', reason: claimed.reason };
   const release =
     options.build.buildId !== '' && options.build.flavor !== 'development';
-  if (options.enabled === true && release)
+  // CAN-9055 B3: rc and stable have no release order until B4.
+  const migrates = MIGRATION_RELEASE_FLAVORS.includes(options.build.flavor);
+  if (options.enabled === true && release && migrates)
     return { kind: 'ready', channel: claimed.channel };
   claimed.channel.close();
   return {
     kind: 'disabled',
-    reason: release ? 'release-gate-and-v5-ports' : 'development-build',
+    reason: !release
+      ? 'development-build'
+      : !migrates
+        ? 'flavor-not-enabled'
+        : 'release-gate-and-v5-ports',
   };
 }
 
@@ -424,10 +435,15 @@ export interface DaemonMigrationFacts {
 
 /**
  * Prerequisites with no production source yet (CAN-9055 Q3). While any is
- * listed, admission refuses every launcher, even with the switch on.
+ * listed, admission refuses every launcher, even with the switch on. B3 moved
+ * va-3-injection-closure and can-4507-entitlements to the build: afterSign
+ * fails a migration build unless its finished app proves them
+ * (scripts/lib/check-migration-role-package.mjs assertSignedMigrationPackage),
+ * and admission takes only a launcher signed as that build (CanopyBuildId,
+ * hardened runtime). Not a waiver.
  */
 export const DEVICE_KEY_MIGRATION_PREREQUISITES: readonly string[] =
-  Object.freeze(['va-3-injection-closure', 'can-4507-entitlements']);
+  Object.freeze([]);
 
 /**
  * Release order from the build number (CAN-9055 Q9a): the release workflow's
@@ -534,8 +550,8 @@ export type DaemonMigrationHook = (
 
 /**
  * The device key's copy over the launcher channel (CAN-8407 5w-3). Nothing
- * for a channel that isn't ready; a ready one without its per-spawn auth or
- * facts is closed and refuses startup. A slot that cannot open declines.
+ * for a channel that isn't ready; a ready one without its per-spawn auth is
+ * closed and refuses startup. No facts, or a slot that cannot open, declines.
  */
 export function daemonDeviceKeyMigration(options: {
   readonly prepared: ReturnType<typeof prepareDaemonMigration>;
@@ -552,7 +568,13 @@ export function daemonDeviceKeyMigration(options: {
   const { prepared, migrationAuth, facts } = options;
   if (prepared.kind !== 'ready') return undefined;
   const { channel } = prepared;
-  if (!migrationAuth || !facts) {
+  // CAN-9055 Q9a: no facts (a called run compiles no build number) declines
+  // as a locked slot does; the launcher reads the end and keeps its launch.
+  if (!facts) {
+    channel.close();
+    return undefined;
+  }
+  if (!migrationAuth) {
     channel.close();
     throw new Error('Migration channel unavailable.');
   }

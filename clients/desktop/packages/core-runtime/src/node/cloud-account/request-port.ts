@@ -6,6 +6,7 @@ import {
   LEDGER_MIRROR_CAPABILITIES_HEADER,
   LEDGER_MIRROR_VERSION_HEADER,
 } from '@canopy/protocol/ledger-sync';
+import { PIPELINE_PACKAGE_VERSION_HEADER } from '@canopy/protocol/pipelines';
 
 /**
  * Daemon cloud-account custody, consumer side (CAN-6997).
@@ -203,6 +204,8 @@ const EXTRA_HEADERS: ReadonlyMap<string, RegExp> = new Map([
   // version 2 rows with their global owners, and operations and parents.
   [LEDGER_MIRROR_VERSION_HEADER.toLowerCase(), /^[12]$/],
   [LEDGER_MIRROR_CAPABILITIES_HEADER.toLowerCase(), /^operations$/],
+  // The capability package version a shared-skill read speaks (CAN-9911 S2).
+  [PIPELINE_PACKAGE_VERSION_HEADER.toLowerCase(), /^[1-9][0-9]{0,2}$/],
 ]);
 
 /** The names CloudAccountRequest.headers may carry. */

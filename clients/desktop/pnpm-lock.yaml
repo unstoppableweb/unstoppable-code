@@ -717,6 +717,9 @@ importers:
       '@canopy/core-transport':
         specifier: workspace:*
         version: link:../core-transport
+      '@canopy/mcp-oauth-core':
+        specifier: workspace:*
+        version: link:../mcp-oauth-core
       '@canopy/pipeline-interop':
         specifier: workspace:*
         version: link:../pipeline-interop

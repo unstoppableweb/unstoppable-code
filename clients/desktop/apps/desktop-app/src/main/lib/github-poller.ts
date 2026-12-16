@@ -164,6 +164,7 @@ const COMMENT_COLLECTION_HOOK_TRIGGERS = new Set<HookTriggerName>([
 ]);
 
 interface TrackedWorktree {
+  storageKey?: string;
   projectId: string;
   worktreeId: string;
   lastCheckedAt: number;
@@ -404,8 +405,9 @@ function sweptTargetKey(key: string, repoStorageKey: string): string {
 function ensureTracked(
   projectId: string,
   worktreeId: string,
-  createdAt?: string,
+  row?: Pick<WorktreeData, 'createdAt' | 'storageKey'>,
 ): TrackedWorktree | undefined {
+  const createdAt = row?.createdAt;
   if (isWorkspaceTargetRemovalPending(projectId, worktreeId)) return undefined;
   const key = worktreeKey(projectId, worktreeId);
   let entry = tracked.get(key);
@@ -425,6 +427,12 @@ function ensureTracked(
     };
     tracked.set(key, entry);
   }
+  // The W5 row can be gone by the time the daemon retries cleanup.
+  if (
+    row?.storageKey ||
+    (createdAt !== undefined && createdAt !== entry.createdAt)
+  )
+    entry.storageKey = row?.storageKey;
   entry.createdAt = createdAt ?? entry.createdAt;
 
   return entry;
@@ -1100,6 +1108,11 @@ async function applyRepoRefreshes(
         worktreeId,
         repoStorageKey: target.repoStorageKey,
         committedHead,
+        // Bot triggers (CAN-10219) read the same diff; no GitHub call of their own.
+        observe: (advance) =>
+          import('../bots/bot-trigger-github').then((github) =>
+            github.observeGitHubPrAdvanceForBots(projectId, advance),
+          ),
         ...(hookActionsByTrigger !== null
           ? {
               commit: {
@@ -2122,7 +2135,7 @@ export function syncTrackedWorktrees(
 
     for (const worktree of item.worktrees) {
       const key = worktreeKey(item.id, worktree.uuid);
-      const entry = ensureTracked(item.id, worktree.uuid, worktree.createdAt);
+      const entry = ensureTracked(item.id, worktree.uuid, worktree);
       if (!entry) continue;
       nextKeys.add(key);
       entry.steadyHydrationGeneration += 1;
@@ -2187,12 +2200,12 @@ export function syncTrackedWorktrees(
 function removeTrackedKey(key: string): void {
   const previous = tracked.get(key);
   if (previous)
-    // Best effort, like every other ledger call: if core-daemon is not
-    // reachable the row stays until the ledger's size cap prunes it.
+    // The ledger client retries latched removals once on recovery.
     trackDetachedWork(() =>
       removeGitHubRefreshLedgerEntry(
         previous.projectId,
         previous.worktreeId,
+        previous.storageKey,
       ).catch(() => undefined),
     );
   tracked.delete(key);
@@ -2220,7 +2233,7 @@ export function reconcileTrackedWorkspaceWorktrees(
   for (const worktree of worktrees) {
     const key = worktreeKey(workspaceId, worktree.uuid);
     const isNew = !tracked.has(key);
-    const entry = ensureTracked(workspaceId, worktree.uuid, worktree.createdAt);
+    const entry = ensureTracked(workspaceId, worktree.uuid, worktree);
     if (!entry) continue;
     // Reconciliation snapshots carry identity only (id/branch/createdAt), so
     // status may only be seeded for NEW entries — overwriting an existing
@@ -2260,7 +2273,7 @@ export function startPolling(getWindow: () => BrowserWindow | null): void {
       const row = list.worktrees.find((worktree) =>
         isSavedReferenceOfWorktreeRow(worktree, worktreeId),
       );
-      if (!row || !ensureTracked(projectId, row.uuid, row.createdAt)) return;
+      if (!row || !ensureTracked(projectId, row.uuid, row)) return;
       enqueueFastRefresh(projectId, row.uuid);
     },
   );
@@ -2300,7 +2313,9 @@ export function suspendTrackingForE2e(
 }
 
 subscribeWorkspaceTargetRemoval((projectId, worktreeId) => {
+  const wasTracked = tracked.has(worktreeKey(projectId, worktreeId));
   stopTracking(projectId, worktreeId);
+  if (wasTracked) return;
   trackDetachedWork(() =>
     removeGitHubRefreshLedgerEntry(projectId, worktreeId).catch(
       () => undefined,

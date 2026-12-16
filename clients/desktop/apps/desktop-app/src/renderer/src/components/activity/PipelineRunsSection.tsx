@@ -8,7 +8,10 @@ import {
 } from 'react';
 import { useChatStore } from '@/stores/chatStore';
 import { useGitHubStore } from '@/stores/githubStore';
-import { usePipelineRunsStore } from '@/stores/pipelineRunsStore';
+import {
+  usePipelineRunRows,
+  usePipelineRunsStore,
+} from '@/stores/pipelineRunsStore';
 import { retainAppAdvisorWatchersBridge } from '@/stores/appAdvisorWatchersStore';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 import { useActivitySectionChrome } from '@/components/shared/panel-section';
@@ -136,7 +139,7 @@ export function PipelineRunsSection({
   useEffect(() => retainAppAdvisorWatchersBridge(), []);
   const selectedWorktree = useChatStore((s) => s.selectedWorktree);
   const summaries = usePipelineRunsStore((s) => s.summaries);
-  const rowStatesById = usePipelineRunsStore((s) => s.rowStatesById);
+  const rowStatesById = usePipelineRunRows();
   const advisorSnapshotsByExecutionId = usePipelineRunsStore(
     (s) => s.advisorSnapshotsByExecutionId,
   );

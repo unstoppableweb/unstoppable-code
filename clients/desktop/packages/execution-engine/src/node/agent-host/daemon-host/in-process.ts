@@ -58,6 +58,10 @@ export interface InProcessDaemonAgentHostOptions {
   readonly resolveCwd?: CodexTurnHarnessOptions['resolveCwd'];
   /** Tests only: the turn harness in place of the Codex one. */
   readonly harness?: DaemonAgentTurnHarness;
+  /** The core daemon's Claude turn harness (G0-3b-2); absent, they fail. */
+  readonly claudeHarness?: NonNullable<
+    DaemonAgentHostServeOptions['claudeHarness']
+  >;
   /** Tests only: the helper runners in place of the provider ones. */
   readonly helpers?: DaemonAgentHelperHarness;
   /** Tests only: what serves the channel in place of the production host. */
@@ -135,6 +139,11 @@ export function startInProcessDaemonAgentHost(
     ...(turns.refusal && { refusal: turns.refusal.bind(turns) }),
     run: (input) => track(input, (tracked) => turns.run(tracked)),
   };
+  const claude = options.claudeHarness;
+  const claudeHarness: DaemonAgentHostServeOptions['claudeHarness'] =
+    claude && {
+      run: (input) => track(input, (tracked) => claude.run(tracked)),
+    };
 
   let stopping = false;
   const stop = async (code: number): Promise<void> => {
@@ -168,6 +177,7 @@ export function startInProcessDaemonAgentHost(
   (options.serve ?? serveDaemonAgentHost)(served, {
     helpers,
     ...(harness && { harness }),
+    ...(claudeHarness && { claudeHarness }),
     signal: lifetime.signal,
   });
 }

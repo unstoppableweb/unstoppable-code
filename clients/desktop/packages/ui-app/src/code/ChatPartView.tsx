@@ -684,6 +684,15 @@ function coercePart(value: unknown): RemoteControlChatPart | null {
   };
 }
 
+export function readAgentSubParts(
+  data: Record<string, unknown>,
+): RemoteControlChatPart[] {
+  const blocks = data['subBlocks'];
+  return Array.isArray(blocks)
+    ? blocks.map(coercePart).filter((part) => part !== null)
+    : [];
+}
+
 // Record over the union → every tool family must be listed (a new family fails
 // to compile here). The Set is derived from it.
 const TOOL_FAMILY_FLAGS: Record<RemoteControlChatToolFamily, true> = {
@@ -1153,12 +1162,7 @@ function ChatPartContent({
       );
     }
     case 'agent': {
-      const rawSubBlocks = Array.isArray(data['subBlocks'])
-        ? data['subBlocks']
-        : [];
-      const subParts = rawSubBlocks
-        .map((sub) => coercePart(sub))
-        .filter((sub): sub is RemoteControlChatPart => sub !== null);
+      const subParts = readAgentSubParts(data);
       const subBlocks =
         subParts.length > 0
           ? subParts

@@ -1,3 +1,4 @@
+import type { PublisherSkillSummary } from '@canopy/protocol';
 import type { DesktopPublisherSkill } from '@canopy/desktop-shared/types/skills';
 import { listPublisherSkills } from '../canopy-cloud/publisher-skill-catalog';
 import { listCapabilityPackageInstalls } from '../pipelines/pipeline-package-install-store';
@@ -9,7 +10,16 @@ import { filterStoredSkillContexts } from './skill-install-context';
 export async function listDesktopPublisherSkills(): Promise<
   DesktopPublisherSkill[]
 > {
-  const rows = await listPublisherSkills();
+  return overlayPublisherSkillInstalls(await listPublisherSkills());
+}
+
+/**
+ * Main's own install records over the public rows, read only. Core-daemon's
+ * `core.catalog.skill.publisher.list` answers the rows (CAN-9911).
+ */
+export async function overlayPublisherSkillInstalls(
+  rows: PublisherSkillSummary[],
+): Promise<DesktopPublisherSkill[]> {
   if (rows.length === 0) return rows;
   try {
     const records = await listCapabilityPackageInstalls(

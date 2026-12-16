@@ -55,12 +55,17 @@ import {
   type AgentTranscriptInjectedPrompt,
   type PersistedChatMessage,
 } from '@canopy/desktop-shared/types';
-import { resolveAiCreditsScopeOwner } from '../agents/work-owner';
+import {
+  resolveAiCreditsScopeOwner,
+  resolveSessionWorkOwner,
+} from '../agents/work-owner';
 import { assertTurnModelGatewayRoute } from '../lib/model-gateway-turn';
 import { codexServiceTierForModelConfig } from '@canopy/execution-engine/lib/codex-model-config';
 import { assertPersistentPromptDispatch } from '../model-routing/codex-persistent-prompt';
 import { applyAgentSessionCodexSpeed } from '@canopy/execution-engine/lib/codex-speed';
 import {
+  admittedQuickTurnModel,
+  applyQuickTurnModel,
   applyQuickTurnThinking,
   quickTurnModelConfig,
 } from '../lib/quick-turn-model-config';
@@ -1566,6 +1571,21 @@ export async function dispatchAppAdvisorChatMessage(
         ),
       );
     let session = await acquireSession();
+    // A quick turn also runs on a faster model when the session it reused
+    // can switch in place (see the worktree dispatch).
+    const quickModel =
+      request.quickTurn === true
+        ? await admittedQuickTurnModel({
+            model,
+            harness: executionHarness,
+            chat: request,
+            sessionReused: session === sessionBeforeDispatch,
+            speed: modelConfig.speed,
+            workOwner: () => resolveSessionWorkOwner(request),
+          })
+        : undefined;
+    const turnQuickModel = (): ChatModel | undefined =>
+      session === sessionBeforeDispatch ? quickModel : undefined;
     const authoritativeGlobalInstructionsSnapshot =
       getSessionGlobalInstructionsSnapshot(
         request.projectId,
@@ -1705,6 +1725,10 @@ export async function dispatchAppAdvisorChatMessage(
     // speed; the in-session admission runs again right before `turn/start`.
     const applyModelSettings = async (): Promise<void> => {
       await applyAgentSessionCodexSpeed(session, modelConfig.speed);
+      await applyQuickTurnModel(session, {
+        quick: turnQuickModel(),
+        chat: model,
+      });
       await applyQuickTurnThinking(session, request.quickTurn === true, {
         turn: modelConfig.thinkingLevel,
         chat: chatModelConfig.thinkingLevel,
@@ -1730,9 +1754,10 @@ export async function dispatchAppAdvisorChatMessage(
         worktreeId: request.worktreeId,
         chatId: request.chatId,
         provider: providerType,
-        model,
+        // The model this turn runs on: a quick turn's, or the chat's.
+        model: turnQuickModel() ?? model,
         requestedModel: selectedModel,
-        modelSource: getModelSource(model),
+        modelSource: getModelSource(turnQuickModel() ?? model),
         executionHarness,
         serviceTier:
           executionHarness === 'codex'

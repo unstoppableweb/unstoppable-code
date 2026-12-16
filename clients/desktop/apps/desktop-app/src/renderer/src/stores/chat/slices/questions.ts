@@ -464,7 +464,10 @@ export const createQuestionsSlice: StateCreator<
         const visibleKey = getVisibleWorktreeKey(activeChatSelection(state));
         const isBotTarget = isBotProjectId(event.projectId);
         const shouldMarkUnread = isBotTarget
-          ? !isBotChatSeen(event.projectId, event.worktreeId)
+          ? !isBotChatSeen(event.projectId, event.worktreeId, {
+              chatId: event.chatId,
+              scope: currentWc,
+            })
           : currentWc === undefined ||
             currentWc.activeTabId !== event.chatId ||
             // A collapsed chat panel is not on screen even as the active tab.

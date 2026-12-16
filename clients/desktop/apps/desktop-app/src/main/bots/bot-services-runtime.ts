@@ -73,12 +73,6 @@ export function getBotHomeService(): BotHomeService {
   return cachedHome.service;
 }
 
-export async function customBotLifecycleProbe(): Promise<
-  (botId: BotId) => 'unknown_bot' | 'archived' | null
-> {
-  return getBotHomeService().customBotLifecycleProbe();
-}
-
 export async function assertCustomBotHomeAvailable(
   botId: BotId,
   options?: BotHomeAvailabilityOptions,

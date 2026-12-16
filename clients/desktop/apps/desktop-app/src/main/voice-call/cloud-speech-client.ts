@@ -169,6 +169,20 @@ export class CloudSpeechSession {
     return this.fallenBackReason !== null;
   }
 
+  /**
+   * Opens the connection now, so the first phrase (often the short line
+   * that answers the person's first request) doesn't wait for it. A failed
+   * open is retried by that phrase, which falls back as before.
+   */
+  warm(): void {
+    if (this.closed || this.fallenBack) return;
+    const opening = this.open();
+    opening.catch(() => {
+      // Only this attempt: a later one the first phrase started stays.
+      if (this.connection === opening) this.connection = null;
+    });
+  }
+
   /** The worker's `synthesize`: answers it with audio or `fallback`. */
   synthesize(event: { id: string; epoch: number; text: string }): void {
     void this.answer(event);

@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, type Dirent } from 'node:fs';
 import {
   copyFile,
+  lstat,
   mkdir,
   open,
   readdir,
@@ -13,6 +14,7 @@ import { basename, dirname, join } from 'node:path';
 import {
   CatalogCollectionRevisionSchema,
   CatalogCollectionStoreConfigSchema,
+  CatalogCollectionStoreIdSchema,
   CatalogCollectionStoreIndexEntrySchema,
   type CatalogCollectionStoreBytesState,
   type CatalogCollectionStoreConfig,
@@ -117,6 +119,7 @@ export type CollectionStoreExpectation =
 
 const SAFE_ID_RE = /^[a-f0-9-]+$/;
 const COLLECTION_CONFIG_FILE_RE = /^collection-([a-f0-9-]+)\.json$/;
+const LEGACY_BUNDLE_FILE_RE = /^bundle-([a-f0-9-]+)\.json$/;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -293,6 +296,11 @@ const COMPLETE_SCHEMA = {
   memberCountsSchema: 1 as const,
   authorLinkSchema: 1 as const,
 };
+
+/** A legacy id the store cannot name (an overlong one fails lstat) is skipped. */
+function isStoreId(id: string): boolean {
+  return CatalogCollectionStoreIdSchema.safeParse(id).success;
+}
 
 function assertSafeId(id: string): void {
   if (!id || !SAFE_ID_RE.test(id))
@@ -619,31 +627,69 @@ export function createCollectionStore(
     };
   }
 
-  async function readLegacyBundleIndex(): Promise<{
-    bundles: Array<{ id: string }>;
-  } | null> {
+  /**
+   * Every legacy bundle to convert (CAN-10233): the ids the legacy index
+   * lists, in its order, then every other bundle file by name. The legacy
+   * writer saved a bundle before listing it, so the index alone can miss
+   * one; a damaged index lists nothing. Null when there is neither a legacy
+   * index nor a bundle file. An I/O failure throws, so no index is published
+   * that ends the conversion.
+   */
+  async function listLegacyBundleIds(): Promise<string[] | null> {
+    const listed = await readLegacyBundleIndexIds();
+    let entries: Dirent[] = [];
     try {
-      const raw = await readFile(join(bundlesDir, 'index.json'), 'utf8');
-      const parsed: unknown = JSON.parse(raw);
-      if (
-        !isRecord(parsed) ||
-        parsed.version !== 1 ||
-        !Array.isArray(parsed.bundles)
-      )
-        return { bundles: [] };
-      return {
-        bundles: parsed.bundles.filter(
-          (entry): entry is { id: string } =>
-            isRecord(entry) && typeof entry.id === 'string',
-        ),
-      };
+      entries = await readdir(bundlesDir, { withFileTypes: true });
     } catch (error) {
-      // An I/O failure must not publish an index that ends the conversion.
-      if (isErrno(error)) {
-        if (errnoOf(error) === 'ENOENT') return null;
-        throw error;
-      }
-      return { bundles: [] };
+      if (errnoOf(error) !== 'ENOENT') throw error;
+    }
+    // Files only: a directory by a bundle's name would fail every conversion.
+    const files = entries
+      .filter((entry) => entry.isFile())
+      .map((entry) => entry.name)
+      .sort()
+      .flatMap((name) => {
+        const id = LEGACY_BUNDLE_FILE_RE.exec(name)?.[1];
+        return id ? [id] : [];
+      });
+    if (!listed && files.length === 0) return null;
+    return [...new Set([...(listed ?? []), ...files])];
+  }
+
+  /** Null when there is no legacy index; a damaged one lists nothing. */
+  async function readLegacyBundleIndexIds(): Promise<string[] | null> {
+    let raw: string;
+    try {
+      raw = await readFile(join(bundlesDir, 'index.json'), 'utf8');
+    } catch (error) {
+      if (errnoOf(error) === 'ENOENT') return null;
+      throw error;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return [];
+    }
+    if (
+      !isRecord(parsed) ||
+      parsed.version !== 1 ||
+      !Array.isArray(parsed.bundles)
+    )
+      return [];
+    return parsed.bundles.flatMap((entry) =>
+      isRecord(entry) && typeof entry.id === 'string' ? [entry.id] : [],
+    );
+  }
+
+  /** Any entry at a config's path, readable or not, is the record to keep. */
+  async function configExists(id: string): Promise<boolean> {
+    try {
+      await lstat(configPath(id));
+      return true;
+    } catch (error) {
+      if (errnoOf(error) === 'ENOENT') return false;
+      throw error;
     }
   }
 
@@ -651,7 +697,7 @@ export function createCollectionStore(
     id: string,
   ): Promise<CatalogCollectionStoreConfig | null> {
     try {
-      if (!SAFE_ID_RE.test(id)) throw new Error(`Invalid bundle id ${id}`);
+      if (!isStoreId(id)) throw new Error(`Invalid bundle id ${id}`);
       const raw = await readFile(join(bundlesDir, `bundle-${id}.json`), 'utf8');
       const parsed: unknown = JSON.parse(raw);
       const bundle = isRecord(parsed) ? parsed.bundle : undefined;
@@ -696,11 +742,17 @@ export function createCollectionStore(
   async function migrateLegacyBundles(
     call: StoreCall,
   ): Promise<CollectionStoreIndexFile> {
-    const legacyIndex = await readLegacyBundleIndex();
-    if (!legacyIndex) return { version: 2, collections: [] };
+    const ids = await listLegacyBundleIds();
+    // Nothing legacy on disk (fresh installs) leaves the store as it was. A
+    // legacy index with nothing to convert still publishes an empty index,
+    // which also ends the plugin catalog's legacy-index fallback.
+    if (!ids) return { version: 2, collections: [] };
     const collections: CatalogCollectionStoreConfig[] = [];
-    for (const entry of legacyIndex.bundles) {
-      const collection = await readLegacyBundleConfig(entry.id);
+    for (const id of ids) {
+      // A Collection config is newer than its bundle: never replace it. The
+      // reconcile after a conversion lists it from disk.
+      if (isStoreId(id) && (await configExists(id))) continue;
+      const collection = await readLegacyBundleConfig(id);
       if (collection) {
         collections.push(collection);
         await writeConfigFile(collection);
@@ -708,6 +760,7 @@ export function createCollectionStore(
     }
     const index: CollectionStoreIndexFile = {
       version: 2,
+      ...COMPLETE_SCHEMA,
       collections: collections.map((collection) => toIndexEntry(collection)),
     };
     await writeIndexFile(call, index.collections);

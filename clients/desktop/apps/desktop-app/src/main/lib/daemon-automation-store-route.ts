@@ -8,6 +8,8 @@ import {
   AUTOMATION_STORE_GRANT,
   type AutomationEdit,
   type AutomationRunFind,
+  type AutomationRunSettle,
+  type AutomationRunSettled,
   type AutomationStateCommit,
   type AutomationStateResult,
   type CoreAutomationRunRecord,
@@ -145,6 +147,20 @@ async function find(
   ).run;
 }
 
+/**
+ * CAN-9910 A2-core: ends a run on core-daemon with main's decisions, in
+ * order behind the history writes already sent. Main keeps no copy of an
+ * end this refuses.
+ */
+export function settleAutomationRun(
+  params: AutomationRunSettle,
+): Promise<AutomationRunSettled> {
+  const settle = structuredClone(params);
+  return enqueue((client) =>
+    client.instruction('core.automation.run.settle', settle),
+  );
+}
+
 export const automationArchive = {
   waitForPendingWrites(activityId: string): Promise<void> {
     void activityId;
@@ -192,6 +208,8 @@ export const automationArchive = {
 export interface AutomationDuePassResult {
   status: 'done' | 'busy' | 'not_ready';
   unconfirmed: { activityId: string; runId: string }[];
+  /** Every run main holds in flight (CAN-9910 A2-core). */
+  live?: string[];
 }
 export type AutomationDuePass = (request: {
   activityIds: readonly string[];

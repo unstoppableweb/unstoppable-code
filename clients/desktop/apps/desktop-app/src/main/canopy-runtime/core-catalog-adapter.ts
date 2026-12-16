@@ -1,4 +1,9 @@
-import { createDesktopMcpRemovalHost } from './core-mcp-removal-host';
+import { forceDesktopMcpRemoval } from './core-mcp-removal-host';
+import {
+  forcedRemovalError,
+  removalAuthorizationError,
+} from '@canopy/core-runtime/node/catalog/mcp-removal-handlers';
+import { MCP_REMOVAL_GRANT } from '@canopy/protocol/canopy-core';
 import {
   CatalogMutationRuns,
   createCoreCollectionEntryHandlers,
@@ -72,9 +77,10 @@ export function createCoreCatalogAdapter(options: {
     host: options.skillHost ?? createDesktopSkillCatalogHost(),
     runs,
   });
-  const removal = createCoreMcpRemovalHandlers(
-    options.mcpRemovalHost ?? createDesktopMcpRemovalHost(),
-  );
+  // Tests may inject a host; production serves removal on core-daemon.
+  const removal = options.mcpRemovalHost
+    ? createCoreMcpRemovalHandlers(options.mcpRemovalHost)
+    : undefined;
   const proxy = createDesktopMcpProxyHandlers(
     options.mcpProxyHost ?? createDesktopMcpProxyHost(),
   );
@@ -100,12 +106,12 @@ export function createCoreCatalogAdapter(options: {
   );
   return {
     queries: {
-      // Both production reads use the daemon. Main keeps the one-use pin
-      // for force, which still requires its separate grant and OAuth owner.
-      'core.catalog.mcpServer.removal.candidates': options.mcpRemovalHost
+      // Both production reads use the daemon, which keeps the one-use pin
+      // for force (CAN-10223); main keeps only its owner fence.
+      'core.catalog.mcpServer.removal.candidates': removal
         ? removal.queries['core.catalog.mcpServer.removal.candidates']
         : (params) => listRemovalCandidatesInDaemon(params),
-      'core.catalog.mcpServer.removal.inspect': options.mcpRemovalHost
+      'core.catalog.mcpServer.removal.inspect': removal
         ? removal.queries['core.catalog.mcpServer.removal.inspect']
         : async ({ serverId }) => {
             const { mcpConfigRepository } = await import('../mcp/config-store');
@@ -155,9 +161,28 @@ export function createCoreCatalogAdapter(options: {
           ),
     },
     instructions: {
-      // Keep MCP removal force in Electron main alongside inspect until the
-      // MCP config and OAuth token store rows flip to daemon ownership.
-      ...removal.instructions,
+      // CAN-10223: served by core-daemon, fail closed (no in-process
+      // fallback, q-69). Main clears the OAuth tokens it still holds between
+      // the daemon's custody and confirm steps. Not under the shared
+      // handler's catch-all, so the route's outage stays typed.
+      'core.catalog.mcpServer.removal.force': removal
+        ? removal.instructions['core.catalog.mcpServer.removal.force']
+        : async (request, context) => {
+            if (!context.caller.grants.includes(MCP_REMOVAL_GRANT))
+              throw removalAuthorizationError();
+            try {
+              return await forceDesktopMcpRemoval({
+                serverId: request.serverId,
+                mode: request.mode,
+                ...(request.finishUninstall ? { finishUninstall: true } : {}),
+                ...(request.inspectedState !== undefined
+                  ? { inspectedState: request.inspectedState }
+                  : { recoveryId: request.recoveryId }),
+              });
+            } catch (error) {
+              throw forcedRemovalError(error);
+            }
+          },
       ...harnessInstalls.instructions,
       ...proxy.instructions,
       'core.catalog.selection.update': options.host

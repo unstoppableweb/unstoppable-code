@@ -37,10 +37,13 @@ import type {
   PipelineAgentChatAddress,
   PipelinePreferenceLocator,
 } from '@canopy/execution-engine/types/pipeline';
+import type {
+  CanopyJsonValue,
+  PipelineDefinitionMetadataPatch,
+} from '@canopy/protocol/canopy-core';
 import {
   appendWorkflowProvenanceEvent,
   normalizeWorkflowProvenanceLog,
-  PERSON_WORKFLOW_ACTOR,
   workflowProvenanceEvent,
   type WorkflowProvenanceAuthor,
   type WorkflowProvenanceEvent,
@@ -55,6 +58,11 @@ import {
 } from '@canopy/protocol/workspace-context';
 import { getPipelineLocalMetadataFilePath } from '../lib/paths';
 import { workflowAuthorForAgentChat } from '../lib/workflow-provenance-author';
+import {
+  metadataUpdateLanded,
+  updateUserPipelineMetadata,
+  type UserPipelineMetadataUpdate,
+} from './pipeline-local-metadata-client';
 
 /**
  * Main-only facts about a user pipeline that never travel with its content:
@@ -413,6 +421,15 @@ function userPipelineKey(pipelineId: string): string {
   });
 }
 
+/*
+ * CAN-9910 O3a: the daemon writes the standalone markers below through
+ * `core.pipeline.definition.metadata.update`. Main's reads stay on this
+ * module's synchronous reader, and the definition-coupled markers on its
+ * writer. Both are TRANSITIONAL. Remaining writes take the shared writer.lock.
+ * O3b moved the legacy first-use owner bindings (owner policy, first
+ * authorized run) to the daemon's `bindOwnerIfAbsent` patch.
+ */
+
 /**
  * How Electron main reads a stored entry and names a user pipeline's, for a
  * trusted composition of the same file over another host (CAN-7057).
@@ -459,11 +476,28 @@ function readMetadataFile(): ReturnType<typeof metadataStore.read> {
   return metadataStore.read();
 }
 
-function updateUserPipelineEntry(
-  pipelineId: string,
-  update: (entry: PipelineLocalMetadata) => PipelineLocalMetadata,
-): void {
-  metadataStore.updateUserPipeline(pipelineId, update);
+/**
+ * TRANSITIONAL (CAN-9910 O3a, Ruling 23:11): main writes the file beside
+ * the daemon only under the definitions writer.lock, as the daemon does, so
+ * neither read-modify-write loses the other's entry. Reentrant under a
+ * write that already holds it; a lock that can't be taken writes nothing.
+ */
+function underWriterLock(
+  write: () => PipelineLocalMetadataWriteOutcome,
+): PipelineLocalMetadataWriteOutcome {
+  const locked = withStoredPipelineDefinitionLock(() => ({
+    ok: true,
+    value: write(),
+  }));
+  if (locked.ok) return locked.value;
+  warn(`Metadata write skipped: ${locked.message}`);
+  return 'failed';
+}
+
+function writeUnderLock(
+  file: ReturnType<typeof metadataStore.read>,
+): PipelineLocalMetadataWriteOutcome {
+  return underWriterLock(() => metadataStore.write(file));
 }
 
 /** Whether stored owners can be read; a missing file counts as readable. */
@@ -491,11 +525,29 @@ export function userPipelineLocalMetadataSnapshot(): (
   return (pipelineId) => entries[userPipelineKey(pipelineId)] ?? {};
 }
 
+/**
+ * TRANSITIONAL (CAN-9910 O3b, before 2026-12-24). Save, import and install
+ * still need this until daemon import preparation lands. The synchronous
+ * scope binding in pipeline-editor/workflow-scope-resolution.ts (CAN-4737)
+ * remains separate. The admission qualification pins the caller count.
+ */
 export function recordUserPipelineOwner(
   pipelineId: string,
   owner: string,
 ): void {
-  updateUserPipelineEntry(pipelineId, (entry) => ({ ...entry, owner }));
+  // A scope read can precede a daemon bind. Check again under the same
+  // lock so the resolver's read-back sees the winner.
+  const locked = withStoredPipelineDefinitionLock(() => {
+    const file = readMetadataFile();
+    const key = userPipelineKey(pipelineId);
+    const previous = file.entries[key];
+    if (!file.unreadable && previous?.owner === undefined) {
+      file.entries[key] = { ...previous, owner };
+      metadataStore.write(file);
+    }
+    return { ok: true, value: undefined };
+  });
+  if (!locked.ok) warn(`Metadata write skipped: ${locked.message}`);
 }
 
 /**
@@ -551,6 +603,22 @@ export function recordPrecommitUserPipelineOwnerDurable(
       message: 'Invalid workflow owner context.',
     };
   }
+  // The sidecar holds every definition. Reading it before taking the lock
+  // would let an import erase a concurrent first-use binding on another ID.
+  const locked =
+    withStoredPipelineDefinitionLock<PrecommitUserPipelineOwnerResult>(() => ({
+      ok: true,
+      value: prepareOwnerUnderLock(pipelineId, normalizedOwner),
+    }));
+  return locked.ok
+    ? locked.value
+    : { ok: false, reason: 'write_failed', message: locked.message };
+}
+
+function prepareOwnerUnderLock(
+  pipelineId: string,
+  normalizedOwner: string,
+): PrecommitUserPipelineOwnerResult {
   const metadata = readMetadataFile();
   if (metadata.unreadable === true) {
     return {
@@ -580,12 +648,16 @@ export function recordPrecommitUserPipelineOwnerDurable(
   metadata.entries[key] = { ...previous, owner: normalizedOwner };
   const outcome = metadataStore.write(metadata);
   const restore = (): void => {
-    const current = readMetadataFile();
-    if (current.unreadable === true)
+    const restored = underWriterLock(() => {
+      const current = readMetadataFile();
+      if (current.unreadable === true) return 'unreadable';
+      if (previous === undefined) delete current.entries[key];
+      else current.entries[key] = previous;
+      return metadataStore.write(current);
+    });
+    if (restored === 'unreadable')
       throw new Error(PIPELINE_METADATA_UNREADABLE_MESSAGE);
-    if (previous === undefined) delete current.entries[key];
-    else current.entries[key] = previous;
-    if (!confirmRequiredMetadataWrite(metadataStore.write(current)))
+    if (!confirmRequiredMetadataWrite(restored))
       throw new Error('The previous workflow metadata could not be confirmed.');
   };
   if (confirmRequiredMetadataWrite(outcome)) return { ok: true, restore };
@@ -652,7 +724,7 @@ export function confirmCommittedUserPipelineOwnerDurable(
         const outcome =
           previous?.owner === normalizedOwner
             ? 'unchanged'
-            : metadataStore.write({
+            : writeUnderLock({
                 ...metadata,
                 entries: {
                   ...metadata.entries,
@@ -857,14 +929,14 @@ export function setUserPipelineAgentAuthorIfCurrent(
           ? 'unchanged'
           : 'write_failed';
       metadata.entries[key] = next;
-      const outcome = metadataStore.write(metadata);
+      const outcome = writeUnderLock(metadata);
       if (expected.requireDurable) {
         if (confirmRequiredMetadataWrite(outcome)) return 'written';
         if (outcome !== 'unflushed') return 'write_failed';
         // Restore the prior metadata before the definition writer compensates.
         if (previous === undefined) delete metadata.entries[key];
         else metadata.entries[key] = previous;
-        return confirmRequiredMetadataWrite(metadataStore.write(metadata))
+        return confirmRequiredMetadataWrite(writeUnderLock(metadata))
           ? 'write_failed'
           : 'restore_unconfirmed';
       }
@@ -960,13 +1032,13 @@ function prepareUserMarkerWrite(
         markerWritePending: true,
       };
     }
-    const outcome = unchanged ? 'unchanged' : metadataStore.write(metadata);
+    const outcome = unchanged ? 'unchanged' : writeUnderLock(metadata);
     const restore = (): void => {
       if (unchanged) return;
       const current = readMetadataFile();
       if (entry === undefined) delete current.entries[key];
       else current.entries[key] = entry;
-      if (!confirmRequiredMetadataWrite(metadataStore.write(current)))
+      if (!confirmRequiredMetadataWrite(writeUnderLock(current)))
         throw new Error(
           'The previous workflow metadata could not be confirmed.',
         );
@@ -1080,16 +1152,13 @@ export function userPipelinePersonAuthorship(
  * Records that a person wrote the pipeline's content, whose digest is
  * `contentHash`, now (CAN-7228), after their editor save commits.
  */
-export function recordUserPipelinePersonAuthored(
+export async function recordUserPipelinePersonAuthored(
   pipelineId: string,
   contentHash: string,
-): void {
-  const personAuthoredAt = new Date().toISOString();
-  updateUserPipelineEntry(pipelineId, (entry) => ({
-    ...entry,
-    personAuthoredAt,
-    personAuthoredContentHash: contentHash,
-  }));
+): Promise<void> {
+  await updateUserPipelineMetadata(pipelineId, [
+    { kind: 'personAuthored', at: new Date().toISOString(), contentHash },
+  ]);
 }
 
 /**
@@ -1097,38 +1166,31 @@ export function recordUserPipelinePersonAuthored(
  * or a schedule of it, after them. Returns whether it is gone when read back;
  * the store logs a failed write instead of throwing.
  */
-export function clearUserPipelinePersonAuthored(pipelineId: string): boolean {
+export async function clearUserPipelinePersonAuthored(
+  pipelineId: string,
+): Promise<boolean> {
+  const result = await updateUserPipelineMetadata(pipelineId, [
+    { kind: 'clearPersonAuthored' },
+  ]);
   // An unreadable store reads as empty: that is no proof the stamp is gone.
-  if (!isPipelineLocalMetadataReadable()) return false;
-  const key = userPipelineKey(pipelineId);
-  if (!readMetadataFile().entries[key]?.personAuthoredAt) return true;
-  updateUserPipelineEntry(pipelineId, (entry) => {
-    const { personAuthoredAt, personAuthoredContentHash, ...rest } = entry;
-    void personAuthoredAt;
-    void personAuthoredContentHash;
-    return rest;
-  });
-  return (
-    isPipelineLocalMetadataReadable() &&
-    !readMetadataFile().entries[key]?.personAuthoredAt
-  );
+  return metadataUpdateLanded(result) && !result.entry?.personAuthoredAt;
 }
 
 /**
  * Puts back a person's authorship that an agent's schedule write cleared
  * before it failed to land (CAN-7228), unless anything wrote it since.
  */
-export function restoreUserPipelinePersonAuthored(
+export async function restoreUserPipelinePersonAuthored(
   pipelineId: string,
   authorship: PersonAuthorship,
-): void {
-  const current = readMetadataFile().entries[userPipelineKey(pipelineId)];
-  if (current?.personAuthoredAt !== undefined || current?.agentAuthor) return;
-  updateUserPipelineEntry(pipelineId, (entry) => ({
-    ...entry,
-    personAuthoredAt: authorship.at,
-    personAuthoredContentHash: authorship.contentHash,
-  }));
+): Promise<void> {
+  await updateUserPipelineMetadata(pipelineId, [
+    {
+      kind: 'restorePersonAuthored',
+      at: authorship.at,
+      contentHash: authorship.contentHash,
+    },
+  ]);
 }
 
 /**
@@ -1166,16 +1228,15 @@ export function recordUserPipelineOwnerReported(
   readonly wasPending: boolean;
 } {
   let wasPending = false;
-  const outcome = metadataStore.updateUserPipelineReported(
-    pipelineId,
-    (entry) => {
+  const outcome = underWriterLock(() =>
+    metadataStore.updateUserPipelineReported(pipelineId, (entry) => {
       wasPending = entry.markerWritePending === true;
       const owned =
         record.owner === undefined ? entry : { ...entry, owner: record.owner };
       return record.markPending
         ? { ...owned, markerWritePending: true }
         : owned;
-    },
+    }),
   );
   return { outcome, wasPending };
 }
@@ -1186,11 +1247,13 @@ export function recordUserPipelineOwnerReported(
  * can't be taken back stays, and the workflow stays refused for runs.
  */
 export function clearUserPipelineMarkerWritePending(pipelineId: string): void {
-  metadataStore.updateUserPipelineReported(pipelineId, (entry) => {
-    const { markerWritePending, ...rest } = entry;
-    void markerWritePending;
-    return rest;
-  });
+  underWriterLock(() =>
+    metadataStore.updateUserPipelineReported(pipelineId, (entry) => {
+      const { markerWritePending, ...rest } = entry;
+      void markerWritePending;
+      return rest;
+    }),
+  );
 }
 
 /**
@@ -1199,38 +1262,28 @@ export function clearUserPipelineMarkerWritePending(pipelineId: string): void {
  * so neither lands without the other, and makes the content the person's
  * (CAN-7228). Callers have checked that no native grant would be dropped.
  */
-export function recordPersonApprovalTakeover(
+export async function recordPersonApprovalTakeover(
   pipelineId: string,
   approval: PipelinePersonApproval,
   via: WorkflowProvenanceVia,
-): void {
-  const personAuthoredAt = new Date().toISOString();
-  updateUserPipelineEntry(pipelineId, (entry) => {
-    const { agentAuthor, personApprovedDigest, ...rest } = entry;
-    void personApprovedDigest;
-    return {
-      ...rest,
-      personAuthoredAt,
-      personAuthoredContentHash: approval.contentHash,
-      ...(agentAuthor && {
-        workflowProvenance: appendWorkflowWrite(
-          entry,
-          workflowProvenanceEvent(
-            'made_yours',
-            { actor: PERSON_WORKFLOW_ACTOR, via },
-            { at: personAuthoredAt },
-          ),
-        ),
+): Promise<void> {
+  // A legacy agent author's provenance names its chat as only main can.
+  const previous = readMetadataFile().entries[userPipelineKey(pipelineId)];
+  const migratedAuthor =
+    previous?.agentAuthor && previous.workflowProvenance === undefined
+      ? workflowAuthorForAgentChat(previous.agentAuthor.chat)
+      : undefined;
+  await updateUserPipelineMetadata(pipelineId, [
+    {
+      kind: 'approvalTakeover',
+      at: new Date().toISOString(),
+      approval: { ...approval },
+      via,
+      ...(migratedAuthor && {
+        migratedAuthor: migratedAuthor as unknown as CanopyJsonValue,
       }),
-      personApprovedDigest: {
-        contentHash: approval.contentHash,
-        revision: approval.revision,
-        ...(approval.packageDigest === undefined
-          ? {}
-          : { packageDigest: approval.packageDigest }),
-      },
-    };
-  });
+    },
+  ]);
 }
 
 /**
@@ -1238,32 +1291,16 @@ export function recordPersonApprovalTakeover(
  * content for timed fires (CAN-5782). Main alone writes it, through
  * `pipeline-person-approval.ts`, which checks the stored revision first.
  */
-export function setUserPipelinePersonApproval(
+export async function setUserPipelinePersonApproval(
   pipelineId: string,
   approval: PipelinePersonApproval | null,
-): void {
-  const key = userPipelineKey(pipelineId);
-  if (
-    approval === null &&
-    !readMetadataFile().entries[key]?.personApprovedDigest
-  )
-    return;
-  updateUserPipelineEntry(pipelineId, (entry) => {
-    const { personApprovedDigest, ...rest } = entry;
-    void personApprovedDigest;
-    return approval === null
-      ? rest
-      : {
-          ...rest,
-          personApprovedDigest: {
-            contentHash: approval.contentHash,
-            revision: approval.revision,
-            ...(approval.packageDigest === undefined
-              ? {}
-              : { packageDigest: approval.packageDigest }),
-          },
-        };
-  });
+  expectedRevision?: number,
+): Promise<UserPipelineMetadataUpdate> {
+  return updateUserPipelineMetadata(
+    pipelineId,
+    [{ kind: 'personApproval', approval: approval && { ...approval } }],
+    expectedRevision,
+  );
 }
 
 /**
@@ -1271,17 +1308,20 @@ export function setUserPipelinePersonApproval(
  * owns the pipeline (CAN-5479). Main alone writes it, when it generates the
  * pipeline from the automation's chat action; never from a request body.
  */
-export function setUserPipelineNativeGrant(
+export async function setUserPipelineNativeGrant(
   pipelineId: string,
   grant: PipelineNativeGrant | null,
-): void {
-  const key = userPipelineKey(pipelineId);
-  if (grant === null && !readMetadataFile().entries[key]?.nativeGrant) return;
-  updateUserPipelineEntry(pipelineId, (entry) => {
-    const { nativeGrant, ...rest } = entry;
-    void nativeGrant;
-    return grant === null ? rest : { ...rest, nativeGrant: grant };
-  });
+): Promise<void> {
+  await updateUserPipelineMetadata(pipelineId, [nativeGrantPatch(grant)]);
+}
+
+export function nativeGrantPatch(
+  grant: PipelineNativeGrant | null,
+): PipelineDefinitionMetadataPatch {
+  return {
+    kind: 'nativeGrant',
+    grant: grant as unknown as CanopyJsonValue | null,
+  };
 }
 
 /**
@@ -1289,43 +1329,32 @@ export function setUserPipelineNativeGrant(
  * `chat_plugins` defaults stand for (CAN-5479). Main alone writes them, when
  * it generates the pipeline.
  */
-export function setUserPipelineChatPluginDefaults(
+export async function setUserPipelineChatPluginDefaults(
   pipelineId: string,
   defaults: readonly ChatPluginDefault[] | null,
-): void {
-  const key = userPipelineKey(pipelineId);
-  if (
-    (defaults === null || defaults.length === 0) &&
-    !readMetadataFile().entries[key]?.chatPluginDefaults
-  )
-    return;
-  updateUserPipelineEntry(pipelineId, (entry) => {
-    const { chatPluginDefaults, ...rest } = entry;
-    void chatPluginDefaults;
-    return defaults === null || defaults.length === 0
-      ? rest
-      : { ...rest, chatPluginDefaults: [...defaults] };
-  });
+): Promise<void> {
+  await updateUserPipelineMetadata(pipelineId, [
+    chatPluginDefaultsPatch(defaults),
+  ]);
+}
+
+export function chatPluginDefaultsPatch(
+  defaults: readonly ChatPluginDefault[] | null,
+): PipelineDefinitionMetadataPatch {
+  return {
+    kind: 'chatPluginDefaults',
+    defaults: defaults && (defaults as unknown as CanopyJsonValue[]),
+  };
 }
 
 /** `null` clears the owning automation (CAN-4551). */
-export function setUserPipelineOwnerAutomation(
+export async function setUserPipelineOwnerAutomation(
   pipelineId: string,
   automationId: string | null,
-): void {
-  const key = userPipelineKey(pipelineId);
-  if (
-    automationId === null &&
-    !readMetadataFile().entries[key]?.ownerAutomationId
-  )
-    return;
-  updateUserPipelineEntry(pipelineId, (entry) => {
-    const { ownerAutomationId, ...rest } = entry;
-    void ownerAutomationId;
-    return automationId === null
-      ? rest
-      : { ...rest, ownerAutomationId: automationId };
-  });
+): Promise<void> {
+  await updateUserPipelineMetadata(pipelineId, [
+    { kind: 'ownerAutomation', automationId },
+  ]);
 }
 
 /**
@@ -1344,23 +1373,20 @@ export interface ReleasedOwnerFacts {
  * owner and still a workflow page in between. Returns whether the write is
  * read back; a write this store failed (it logs and never throws) is not.
  */
-export function releaseUserPipelineOwnerAutomation(
+export async function releaseUserPipelineOwnerAutomation(
   pipelineId: string,
   facts: ReleasedOwnerFacts,
-): boolean {
-  updateUserPipelineEntry(pipelineId, (entry) => {
-    const { ownerAutomationId, ...rest } = entry;
-    void ownerAutomationId;
-    return {
-      ...rest,
-      workflowPage: true,
-      ...(facts.agentHidden ? { agentHidden: true } : {}),
-      ...(facts.lastScheduleValues
-        ? { lastScheduleValues: facts.lastScheduleValues }
-        : {}),
-    };
-  });
-  const written = readMetadataFile().entries[userPipelineKey(pipelineId)];
+): Promise<boolean> {
+  const { entry: written } = await updateUserPipelineMetadata(pipelineId, [
+    {
+      kind: 'releaseOwnerAutomation',
+      agentHidden: facts.agentHidden,
+      ...(facts.lastScheduleValues && {
+        lastScheduleValues:
+          facts.lastScheduleValues as unknown as CanopyJsonValue,
+      }),
+    },
+  ]);
   return (
     written?.workflowPage === true &&
     written.ownerAutomationId === undefined &&
@@ -1374,14 +1400,10 @@ export function releaseUserPipelineOwnerAutomation(
  * CAN-5782: marks a pipeline a workflow page (a second schedule targets
  * it). A schedule writing it again drops the last removed one's values.
  */
-export function markUserPipelineWorkflowPage(pipelineId: string): void {
-  const current = readMetadataFile().entries[userPipelineKey(pipelineId)];
-  if (current?.workflowPage && !current.lastScheduleValues) return;
-  updateUserPipelineEntry(pipelineId, (entry) => {
-    const { lastScheduleValues, ...rest } = entry;
-    void lastScheduleValues;
-    return { ...rest, workflowPage: true };
-  });
+export async function markUserPipelineWorkflowPage(
+  pipelineId: string,
+): Promise<void> {
+  await updateUserPipelineMetadata(pipelineId, [{ kind: 'workflowPage' }]);
 }
 
 /**
@@ -1389,17 +1411,13 @@ export function markUserPipelineWorkflowPage(pipelineId: string): void {
  * pipeline itself (`agentHidden`), not by the record its owner marker
  * names. Returns whether the flag is read back.
  */
-export function markUserPipelineAgentHidden(pipelineId: string): boolean {
-  if (readMetadataFile().entries[userPipelineKey(pipelineId)]?.agentHidden)
-    return true;
-  updateUserPipelineEntry(pipelineId, (entry) => ({
-    ...entry,
-    agentHidden: true,
-  }));
-  return (
-    readMetadataFile().entries[userPipelineKey(pipelineId)]?.agentHidden ===
-    true
-  );
+export async function markUserPipelineAgentHidden(
+  pipelineId: string,
+): Promise<boolean> {
+  const { entry } = await updateUserPipelineMetadata(pipelineId, [
+    { kind: 'agentHidden' },
+  ]);
+  return entry?.agentHidden === true;
 }
 
 /** Removes a sidecar only if the definition store confirms its absence. */

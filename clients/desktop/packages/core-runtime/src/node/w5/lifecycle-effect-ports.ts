@@ -27,8 +27,8 @@ export interface W5LiveResourcePort {
    * fences, releases and commits share the holder, a release by another holder
    * of the same scope leaves this one's cancellations in place, and nested
    * calls join the enclosing holder. In process only: the holder follows
-   * `work`'s async context. A token or lease form for a holder that crosses a
-   * process is CAN-4737's (L8).
+   * `work`'s async context. A holder that crosses a process is the lease form,
+   * {@link W5LiveStateLeasePort}.
    */
   holdFences<T>(work: () => Promise<T>): Promise<T>;
   /**
@@ -55,6 +55,36 @@ export interface W5LiveResourcePort {
   ): Promise<void>;
   /** Drains the worktree's pending telemetry, then purges its observability data. */
   purgeObservability(target: WorktreeRecordTarget): Promise<void>;
+}
+
+/**
+ * One fence holder held across a process (CAN-9912 D3-2, CAN-10006): the
+ * process that owns the live state (Electron main) runs every call with this
+ * lease's `holderId` as one holder, as {@link W5LiveResourcePort.holdFences}
+ * does in process. Each member resolves only once the owner confirmed it for
+ * this holder; an owner that is gone, refused, or did not answer in time
+ * rejects with a `W5LiveStateError` and nothing is assumed done.
+ */
+export interface W5LiveStateLease {
+  readonly holderId: string;
+  fenceWorktree(target: WorktreeRecordTarget): Promise<void>;
+  releaseWorktreeFence(target: WorktreeRecordTarget): Promise<void>;
+  commitWorktreeFence(target: WorktreeRecordTarget): Promise<void>;
+  /**
+   * Stops everything in the owner's process that can write into the worktree,
+   * in {@link W5LiveResourcePort.drainWorktree}'s order.
+   */
+  drainWorktree(target: WorktreeRecordTarget): Promise<void>;
+}
+
+/** The lease form of {@link W5LiveResourcePort}'s fences and drain. */
+export interface W5LiveStateLeasePort {
+  /**
+   * Runs `work` with one new lease and ends the holder after it settles. A
+   * lease whose owner went away meanwhile refuses every later call: the
+   * owner released its fences when it went.
+   */
+  holdFences<T>(work: (lease: W5LiveStateLease) => Promise<T>): Promise<T>;
 }
 
 // ---------------------------------------------------------------------------

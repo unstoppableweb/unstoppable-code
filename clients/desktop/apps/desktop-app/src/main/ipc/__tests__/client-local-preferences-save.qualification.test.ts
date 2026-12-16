@@ -757,6 +757,33 @@ describe('main Cursor connection over core-daemon (CAN-9909, RC-10)', () => {
   class FakeCursorDaemonRefusal extends Error {}
   let cursor: typeof CursorConnectionModule;
   let runtimeStatus: typeof CursorRuntimeStatusModule;
+  // daemon-cursor-route's real imports, as this file's registry already holds
+  // them (CAN-9905). The route cases below load the real route in a fresh
+  // jest.isolateModules registry so its session owner, health latch and
+  // daemon access are their own. Without these shared instances that fresh
+  // registry also re-evaluated the whole protocol, client and runtime graph
+  // per case, 6-10 s on a contended CPU and past the 5 s test timeout. Only
+  // the route itself needs to be fresh. lib/paths stays out: it has a
+  // file-level mock that a later jest.dontMock would remove.
+  const ROUTE_SHARED_IMPORTS = [
+    '@canopy/protocol/canopy-core',
+    '@canopy/core-client',
+    '@canopy/core-runtime',
+    '@canopy/core-platform',
+    '../../canopy-runtime/electron-daemon-connection',
+    '../../lib/main-process-logging',
+  ] as const;
+  /** Call outside the isolate; run the result inside it. */
+  const shareRouteImports = (): (() => void) => {
+    const loaded = ROUTE_SHARED_IMPORTS.map(
+      (dependency) =>
+        [dependency, jest.requireActual<object>(dependency)] as const,
+    );
+    return (): void => {
+      for (const [dependency, instance] of loaded)
+        jest.doMock(dependency, () => instance);
+    };
+  };
 
   beforeAll(() => {
     const send = (operation: string, params: unknown): Promise<unknown> => {
@@ -1947,40 +1974,46 @@ describe('main Cursor connection over core-daemon (CAN-9909, RC-10)', () => {
     });
     const { getDataDir } = await import('../../lib/paths');
     let route!: typeof DaemonCursorRouteModule;
-    jest.isolateModules(() => {
-      jest.doMock('../../canopy-runtime/electron-daemon-health', () => ({
-        getElectronDaemonHealth: (): {
-          isLatched: () => boolean;
-          setConsumerEnabled: () => void;
-          noteFallback: () => void;
-        } => ({
-          isLatched: (): boolean => true,
-          setConsumerEnabled: (): void => undefined,
-          noteFallback: (): void => undefined,
-        }),
-      }));
-      jest.doMock('../../canopy-runtime/electron-daemon-access', () => ({
-        getElectronDaemonFilesContext: (): Promise<{
-          authorityId: string;
-          canonicalDataRoot: string;
-        }> =>
-          Promise.resolve({
-            authorityId: 'a',
-            canonicalDataRoot: getDataDir(),
+    const useSharedImports = shareRouteImports();
+    try {
+      jest.isolateModules(() => {
+        useSharedImports();
+        jest.doMock('../../canopy-runtime/electron-daemon-health', () => ({
+          getElectronDaemonHealth: (): {
+            isLatched: () => boolean;
+            setConsumerEnabled: () => void;
+            noteFallback: () => void;
+          } => ({
+            isLatched: (): boolean => true,
+            setConsumerEnabled: (): void => undefined,
+            noteFallback: (): void => undefined,
           }),
-        getElectronDaemonConnections: (): { get: typeof getConnMock } => ({
-          get: getConnMock,
-        }),
-      }));
-      route = jest.requireActual<typeof DaemonCursorRouteModule>(
-        '../../cursor/daemon-cursor-route',
-      );
-    });
-    for (const mockedPath of [
-      '../../canopy-runtime/electron-daemon-health',
-      '../../canopy-runtime/electron-daemon-access',
-    ])
-      jest.dontMock(mockedPath);
+        }));
+        jest.doMock('../../canopy-runtime/electron-daemon-access', () => ({
+          getElectronDaemonFilesContext: (): Promise<{
+            authorityId: string;
+            canonicalDataRoot: string;
+          }> =>
+            Promise.resolve({
+              authorityId: 'a',
+              canonicalDataRoot: getDataDir(),
+            }),
+          getElectronDaemonConnections: (): { get: typeof getConnMock } => ({
+            get: getConnMock,
+          }),
+        }));
+        route = jest.requireActual<typeof DaemonCursorRouteModule>(
+          '../../cursor/daemon-cursor-route',
+        );
+      });
+    } finally {
+      for (const mockedPath of [
+        '../../canopy-runtime/electron-daemon-health',
+        '../../canopy-runtime/electron-daemon-access',
+        ...ROUTE_SHARED_IMPORTS,
+      ])
+        jest.dontMock(mockedPath);
+    }
 
     // Reserve fails closed while latched.
     await expect(
@@ -2051,36 +2084,42 @@ describe('main Cursor connection over core-daemon (CAN-9909, RC-10)', () => {
     }> = () =>
       Promise.resolve({ authorityId: 'a', canonicalDataRoot: getDataDir() });
     let route!: typeof DaemonCursorRouteModule;
-    jest.isolateModules(() => {
-      jest.doMock('../../canopy-runtime/electron-daemon-health', () => ({
-        getElectronDaemonHealth: (): {
-          isLatched: () => boolean;
-          setConsumerEnabled: () => void;
-          noteFallback: () => void;
-        } => ({
-          isLatched: (): boolean => false,
-          setConsumerEnabled: (): void => undefined,
-          noteFallback: (): void => undefined,
-        }),
-      }));
-      jest.doMock('../../canopy-runtime/electron-daemon-access', () => ({
-        getElectronDaemonFilesContext: (): Promise<{
-          authorityId: string;
-          canonicalDataRoot: string;
-        }> => context(),
-        getElectronDaemonConnections: (): { get: typeof getConn } => ({
-          get: getConn,
-        }),
-      }));
-      route = jest.requireActual<typeof DaemonCursorRouteModule>(
-        '../../cursor/daemon-cursor-route',
-      );
-    });
-    for (const mockedPath of [
-      '../../canopy-runtime/electron-daemon-health',
-      '../../canopy-runtime/electron-daemon-access',
-    ])
-      jest.dontMock(mockedPath);
+    const useSharedImports = shareRouteImports();
+    try {
+      jest.isolateModules(() => {
+        useSharedImports();
+        jest.doMock('../../canopy-runtime/electron-daemon-health', () => ({
+          getElectronDaemonHealth: (): {
+            isLatched: () => boolean;
+            setConsumerEnabled: () => void;
+            noteFallback: () => void;
+          } => ({
+            isLatched: (): boolean => false,
+            setConsumerEnabled: (): void => undefined,
+            noteFallback: (): void => undefined,
+          }),
+        }));
+        jest.doMock('../../canopy-runtime/electron-daemon-access', () => ({
+          getElectronDaemonFilesContext: (): Promise<{
+            authorityId: string;
+            canonicalDataRoot: string;
+          }> => context(),
+          getElectronDaemonConnections: (): { get: typeof getConn } => ({
+            get: getConn,
+          }),
+        }));
+        route = jest.requireActual<typeof DaemonCursorRouteModule>(
+          '../../cursor/daemon-cursor-route',
+        );
+      });
+    } finally {
+      for (const mockedPath of [
+        '../../canopy-runtime/electron-daemon-health',
+        '../../canopy-runtime/electron-daemon-access',
+        ...ROUTE_SHARED_IMPORTS,
+      ])
+        jest.dontMock(mockedPath);
+    }
 
     // status.get is still in flight when setup.reserve starts: both use the
     // one long-lived session owner, so neither closes the other's session.
@@ -4406,15 +4445,25 @@ describe('App Advisor config reads come from the authority its updates commit in
           { readGit },
           {
             routeToDaemon: true,
-            daemonRoute: (params, context) => {
+            daemonRoute: async (params, context) => {
               routedUpdates.push({
                 namespace: params.namespace,
                 expectedRevision: params.expectedRevision,
               });
-              return daemonUpdate(params, {
+              const committed = await daemonUpdate(params, {
                 ...context,
                 metadata: { idempotencyKey: params._meta.idempotencyKey },
               });
+              // Stands in for main's refresh on the daemon's
+              // core.config.committed event, already finished here (in
+              // production it runs asynchronously). This fixture's
+              // subscription delivers no events, so without it each changing
+              // update waits out the adapter's whole bounded catch-up
+              // (about 1 s each), most of Jest's 5 s budget.
+              const port = mockSelected.port;
+              if (!port?.refresh) throw new Error('daemon-owned port missing');
+              await port.refresh();
+              return committed;
             },
           },
         );
@@ -4451,7 +4500,9 @@ describe('App Advisor config reads come from the authority its updates commit in
             expectedRevision: read.revision,
           });
           expect(committed.value).toMatchObject(patch);
+          daemonReadSpy.mockClear();
           const after = await get({ namespace, scope: {} }, advisor);
+          expect(daemonReadSpy).toHaveBeenCalledTimes(1);
           expect(after.revision).toBe(committed.revision);
         }
 

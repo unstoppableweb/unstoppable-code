@@ -137,22 +137,6 @@ async function readCachedMarketplaces(): Promise<
     : null;
 }
 
-export function buildMainSharedBotDocument(
-  botId: BotId,
-  include: SharedBotInclude,
-): Promise<BuiltSharedBotDocument> {
-  return buildSharedBotDocument(botId, include, {
-    readBot: readVisibleBot,
-    readInstructions: async (id) => (await readBotInstructions(id)).content,
-    readPluginSelections: async (id) =>
-      (await readBotSettings(id)).definition.pluginSelections,
-    readMarketplaces: readCachedMarketplaces,
-    listActivities: listShareActivities,
-    // The one install gate (CAN-9523), as the import uses.
-    checkInstallable: checkSharedBotDocumentInstallable,
-  });
-}
-
 /**
  * CAN-9910: the copies one core-daemon share call may need, one per
  * include choice, built read-only from one read of the Bot's files, its

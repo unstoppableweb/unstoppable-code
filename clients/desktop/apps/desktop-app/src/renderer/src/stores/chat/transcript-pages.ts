@@ -12,6 +12,7 @@ import type {
   PersistedChatTab,
 } from '@canopy/desktop-shared/types';
 import type { TranscriptPage } from '@canopy/agent-transcript/transcript-storage';
+import { TRANSCRIPT_PAGE_LOAD_ERROR } from '@canopy/ui-shared/components';
 import { sanitizePersistedChatMessages } from '@/lib/chatMessageSanitization';
 import { preservePendingUserMessages } from './optimistic-presentation';
 import type { ChatMessage, ChatTab } from './types';
@@ -36,7 +37,8 @@ import { useActivityStore } from '../activityStore';
 import { chatBackendFor, servesTurnPages } from './backend';
 import { retireFinishedPendingTurn } from './canonical-changes';
 
-export const TRANSCRIPT_PAGE_LOAD_ERROR = "Couldn't load messages.";
+// Shared with the web transcript's older-page notice.
+export { TRANSCRIPT_PAGE_LOAD_ERROR };
 
 /**
  * Whether a transcript loads its newest page before it can page back: it is

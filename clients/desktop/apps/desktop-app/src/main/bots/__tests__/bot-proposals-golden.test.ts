@@ -259,8 +259,15 @@ import {
   type BotApprovalRowView,
 } from '@canopy/desktop-shared/lib/bot-approvals';
 import { codexMcpToolResult } from '@canopy/agent-transcript/lib/codex-mcp-tool-results';
-import { APP_ADVISOR_TOOL_ENTRIES } from '@canopy/desktop-shared/lib/app-advisor-tools';
-import { parseBotDecision } from '@canopy/desktop-shared/lib/bot-decisions';
+import {
+  APP_ADVISOR_TOOL_ENTRIES,
+  getCanonicalAppAdvisorToolKey,
+} from '@canopy/desktop-shared/lib/app-advisor-tools';
+import {
+  isRecordDecisionToolName,
+  parseBotDecision,
+} from '@canopy/desktop-shared/lib/bot-decisions';
+import { getRemoteChannelDisposition } from '@canopy/desktop-shared/remote-control/channel-dispositions';
 import {
   createBotApprovalStore,
   type BotApprovalStore,
@@ -438,6 +445,26 @@ jest.mock('../../lib/bot-proposals-lazy', (): object => {
 });
 let mockBotProposalsLoader: BotProposalsLazy.BotProposalsLogicLoader | null =
   null;
+
+/**
+ * CAN-9913: Jest keeps every test function, and with it the describe scope it
+ * was written in, until this file ends. A describe that loads an isolated
+ * module registry into a describe-level variable assigns this to it once its
+ * tests are done, so the registry can be collected. Nothing reads it after.
+ */
+const RELEASED: never = undefined as never;
+/**
+ * CAN-9913: called first in a describe whose isolated module registries hand
+ * callbacks to this file's shared mocks (electron's ipcMain, electron-log).
+ * Once its tests are done it drops the calls those mocks recorded, whose
+ * arguments would keep each registry alive until this file ends.
+ * Implementations stay.
+ */
+function releaseIsolatedRegistriesAfterAll(): void {
+  afterAll(() => {
+    jest.clearAllMocks();
+  });
+}
 
 describe('Bot proposals (CAN-8128)', () => {
   it('nothing changes until accept; accept creates as the person', async () => {
@@ -5298,6 +5325,7 @@ describe('Wake checks a Bot proposes for its own routines (CAN-9816)', () => {
 });
 
 describe('organization-suggested Bots on this desktop (CAN-9817)', () => {
+  releaseIsolatedRegistriesAfterAll();
   const ORG_ID = '00000000-0000-4000-8000-0000000000aa';
   const DESIGN = '00000000-0000-4000-8000-00000000e001';
   const suggested = (
@@ -5881,6 +5909,7 @@ describe('organization-suggested Bots on this desktop (CAN-9817)', () => {
 });
 
 describe("an organization's suggested Bots in the member's Bots list (CAN-9818)", () => {
+  releaseIsolatedRegistriesAfterAll();
   const ORG_ID = '00000000-0000-4000-8000-0000000000aa';
   const DESIGN = '00000000-0000-4000-8000-00000000e001';
   const NOTES = '00000000-0000-4000-8000-00000000e002';
@@ -6475,6 +6504,9 @@ describe('Wake check hint and write rule (CAN-9816)', () => {
 describe('daemon bots route seam (CAN-9910)', () => {
   it('routes trusted local callers on darwin and win32, falls back on attached-win32/missing-manifest, refuses a local window during a daemon outage (CAN-9913), preserves post-send retry contract, and keeps remote callers in-process', async () => {
     let os: 'darwin' | 'linux' | 'win32' = 'darwin';
+    // CAN-9910: whether core-daemon serves Bot sharing (an E2E build without
+    // CANOPY_E2E_DAEMON_CLOUD_ACCOUNT=1 doesn't).
+    let shareSelected = true;
     let peerAvailable = true;
     let ownerAvailable: boolean | 'silent' = true;
     let manifestHasOperation = true;
@@ -6548,6 +6580,17 @@ describe('daemon bots route seam (CAN-9910)', () => {
           ...jest.requireActual<object>('@canopy/core-platform'),
           hostPlatformOperatingSystem: (): 'darwin' | 'linux' | 'win32' => os,
         }));
+        jest.doMock(
+          '@canopy/core-runtime/node/cloud-account/activation',
+          (): object => ({
+            ...jest.requireActual<object>(
+              '@canopy/core-runtime/node/cloud-account/activation',
+            ),
+            get CLOUD_ACCOUNT_AUTHORITY_COMPOSITION_SELECTED(): boolean {
+              return shareSelected;
+            },
+          }),
+        );
         jest.doMock('../../canopy-runtime/electron-daemon-access', () => ({
           getElectronDaemonConnections: (): { get: typeof peerGet } => ({
             get: peerGet,
@@ -6573,7 +6616,15 @@ describe('daemon bots route seam (CAN-9910)', () => {
           BotArchiveIncompleteError: class BotArchiveIncompleteError extends Error {},
         }));
         jest.doMock('../deletion', () => ({
-          BotDeleteError: class BotDeleteError extends Error {},
+          // As the real class: the adapter maps a refusal by its reason.
+          BotDeleteError: class BotDeleteError extends Error {
+            constructor(
+              readonly reason: string,
+              message?: string,
+            ) {
+              super(message ?? reason);
+            }
+          },
         }));
         jest.doMock('@canopy/core-runtime/node/bots/monitor-store', () => ({
           BotMonitorError: class BotMonitorError extends Error {},
@@ -6934,51 +6985,245 @@ describe('daemon bots route seam (CAN-9910)', () => {
         }
         expect(ownerInstruction).not.toHaveBeenCalled();
 
-        // Always allow stays the person's whatever state the daemon is in:
-        // Settings shows it and turns it off, and the next change of every
-        // kind asks. `daemon` is the store of one that comes back, of this
-        // build or another: it read the switch while it was on.
-        const dir = mkdtempSync(join(tmpdir(), 'always-allow-no-daemon-'));
+        // The outages below note a fallback, which latches the shared health
+        // record; the steps after them expect a daemon that isn't latched, as
+        // a reconnect leaves it. Step 7 drives this same spy per outage.
+        jest
+          .spyOn(getElectronDaemonHealth(), 'isLatched')
+          .mockReturnValue(false);
+        // CAN-9910 (Ruling 21:41 Q3): the Always allow switch in Settings is
+        // core-daemon's, on every OS: the read is core.bots.proposals.get
+        // {kind: 'always_allow'}, the write core.bots.proposals.answer
+        // {answer: 'set_always_allow'}. `daemon` is the daemon's own store,
+        // on the same data folder as main's routine-undo handle.
+        const dir = mkdtempSync(join(tmpdir(), 'always-allow-daemon-'));
         const previousDataDir = process.env.CANOPY_DATA_DIR;
         process.env.CANOPY_DATA_DIR = dir;
         try {
           const daemon = fixture({ dir });
-          const skipsCard = async (name: string): Promise<boolean> =>
-            (
-              await daemon.service.propose({
-                // A chat each: five open cards are a chat's limit.
-                proposer: { ...chat, chatId: `chat ${name}` },
-                change: { kind: 'create', draft: { name } },
-              })
-            ).applied !== null;
           const routineRevision = (): Promise<number | null> =>
             route.getFallbackBotProposalStore().alwaysAllowRevision();
+          const refusal = {
+            payload: {
+              kind: 'unavailable',
+              code: 'core.bots.storageFailed',
+              message: 'Always allow isn’t available right now. Try again.',
+            },
+          };
+          // This build's daemon, reachable.
+          ownerAvailable = true;
+          proposalsRevision = CORE_BOTS_PROPOSALS_SCHEMA_REVISION;
+          for (const platform of ['darwin', 'linux', 'win32'] as const) {
+            os = platform;
+            ownerQuery.mockClear();
+            ownerInstruction.mockClear();
+            ownerQuery.mockImplementation(async () => ({
+              kind: 'always_allow',
+              enabled: await daemon.service.alwaysAllowBotChanges(),
+            }));
+            await daemon.service.setAlwaysAllowBotChanges(true);
+            expect({ platform, on: await route.readBotAlwaysAllow() }).toEqual({
+              platform,
+              on: true,
+            });
+            expect(ownerQuery.mock.calls).toEqual([
+              ['core.bots.proposals.get', { kind: 'always_allow' }],
+            ]);
+            ownerUpdateImpl = (): Promise<unknown> =>
+              Promise.resolve({ view: null, error: null });
+            await route.setBotAlwaysAllow(false);
+            const sent: unknown[] = ownerInstruction.mock.calls[0] ?? [];
+            expect(ownerInstruction).toHaveBeenCalledTimes(1);
+            expect(sent.slice(0, 2)).toEqual([
+              'core.bots.proposals.answer',
+              { answer: 'set_always_allow', enabled: false },
+            ]);
+            // Main wrote nothing: the switch is still the daemon's "on".
+            expect(await routineRevision()).not.toBeNull();
+            await daemon.service.setAlwaysAllowBotChanges(false);
+          }
+          ownerQuery.mockReset();
+          ownerQuery.mockImplementation(() => undefined);
+
+          // Fail closed: a daemon of another build, or one that can't be
+          // reached, refuses both the read and the write. Main never answers
+          // from its own file, and never writes it.
+          os = 'darwin';
           for (const [state, available, revision] of [
             ['another build', true, 2],
             ['unreachable', false, CORE_BOTS_PROPOSALS_SCHEMA_REVISION],
-            ['silent', 'silent', CORE_BOTS_PROPOSALS_SCHEMA_REVISION],
           ] as const) {
             await daemon.service.setAlwaysAllowBotChanges(true);
-            expect(await skipsCard(`${state} on`)).toBe(true);
-            expect(await routineRevision()).not.toBeNull();
+            const before = await routineRevision();
+            expect(before).not.toBeNull();
             ownerAvailable = available;
             proposalsRevision = revision;
-            expect(await route.readBotAlwaysAllow()).toBe(true);
-            await route.setBotAlwaysAllow(false);
-            expect(await route.readBotAlwaysAllow()).toBe(false);
-            expect(await routineRevision()).toBeNull();
-            expect(await skipsCard(`${state} off`)).toBe(false);
-            // On and off again, with nothing left waiting for the daemon.
-            await route.setBotAlwaysAllow(true);
-            expect(await route.readBotAlwaysAllow()).toBe(true);
-            await route.setBotAlwaysAllow(false);
-            expect(await skipsCard(`${state} off again`)).toBe(false);
+            ownerQuery.mockClear();
+            ownerInstruction.mockClear();
+            await expect(route.readBotAlwaysAllow()).rejects.toMatchObject(
+              refusal,
+            );
+            await expect(route.setBotAlwaysAllow(false)).rejects.toMatchObject(
+              refusal,
+            );
+            await expect(route.setBotAlwaysAllow(true)).rejects.toMatchObject(
+              refusal,
+            );
+            expect({ state, sent: ownerQuery.mock.calls.length }).toEqual({
+              state,
+              sent: 0,
+            });
+            expect(ownerInstruction).not.toHaveBeenCalled();
+            // The switch the person set is untouched: still on, same write.
+            expect(await routineRevision()).toBe(before);
+            expect(await daemon.service.alwaysAllowBotChanges()).toBe(true);
+            ownerAvailable = true;
+            proposalsRevision = CORE_BOTS_PROPOSALS_SCHEMA_REVISION;
+            await daemon.service.setAlwaysAllowBotChanges(false);
           }
         } finally {
           if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
           else process.env.CANOPY_DATA_DIR = previousDataDir;
           rmSync(dir, { recursive: true, force: true });
         }
+
+        // CAN-9910 (Ruling 21:41 Q2): Bot sharing is core-daemon's on every
+        // OS, with no in-process arm: the Share dialog's three channels and a
+        // delete's share steps each send their one operation over main's
+        // owner session, and an unreachable daemon refuses with nothing sent.
+        const shareRoute = await import('../../lib/daemon-bots-share-route');
+        const { MAIN_BOT_DELETION_HOST } = await import('../deletion-host');
+        const shareBot = 'bot_01bbbbbbbbbbbbbbbbbbbbbbbb';
+        const stateRequest = { botId: shareBot, recordOnly: true };
+        const publishRequest = {
+          botId: shareBot,
+          retryPublicLink: true,
+          expectedSharedBotId: 'shared-1',
+          expectedAccountId: 'u1',
+          expectedContentHash: 'h1',
+          expectedUpdatedAt: '2026-12-07T10:00:00.000Z',
+          expectedPublicShareId: null,
+        };
+        const stopRequest = {
+          botId: shareBot,
+          expectedSharedBotId: 'shared-1',
+        };
+        const refusedByDaemon = {
+          ok: false,
+          reason: 'failed',
+          message: 'Refused by the daemon.',
+        };
+        // [operation, main's call, the daemon's answer, what main sends,
+        // what main's caller gets]
+        const shareCalls: ReadonlyArray<
+          readonly [string, () => Promise<unknown>, unknown, object, unknown]
+        > = [
+          [
+            'core.bots.share.state',
+            () => shareRoute.getBotShareStateInDaemon(stateRequest),
+            { sharedBotId: null },
+            { request: stateRequest, builds: [] },
+            { sharedBotId: null },
+          ],
+          [
+            'core.bots.share.publish',
+            () => shareRoute.publishBotShareInDaemon(publishRequest),
+            refusedByDaemon,
+            { request: publishRequest, builds: [] },
+            refusedByDaemon,
+          ],
+          [
+            'core.bots.share.stop',
+            () => shareRoute.stopBotShareInDaemon(stopRequest),
+            { ok: true },
+            { request: stopRequest },
+            { ok: true },
+          ],
+          [
+            'core.bots.share.deletion',
+            () => MAIN_BOT_DELETION_HOST.share.takeDeleteAcceptance(shareBot),
+            { call: 'takeDeleteAcceptance', accepted: true },
+            { call: 'takeDeleteAcceptance', botId: shareBot },
+            true,
+          ],
+          [
+            'core.bots.share.deletion',
+            () => MAIN_BOT_DELETION_HOST.share.stopForDelete(shareBot, true),
+            { call: 'stopForDelete', stopped: { ok: true } },
+            { call: 'stopForDelete', botId: shareBot, acceptUnreadable: true },
+            { ok: true },
+          ],
+        ];
+        expect(shareRoute.DAEMON_BOTS_SHARE_PLATFORMS).toEqual({
+          darwin: true,
+          linux: true,
+          win32: true,
+        });
+        for (const platform of ['darwin', 'linux', 'win32'] as const) {
+          os = platform;
+          for (const [
+            operation,
+            send,
+            answer,
+            params,
+            expected,
+          ] of shareCalls) {
+            ownerInstruction.mockClear();
+            ownerUpdateImpl = (): Promise<unknown> => Promise.resolve(answer);
+            const answered: unknown = await send();
+            const sent: unknown[] = ownerInstruction.mock.calls[0] ?? [];
+            expect({
+              platform,
+              sent: sent.slice(0, 2),
+              answered,
+            }).toEqual({
+              platform,
+              sent: [operation, params],
+              answered: expected,
+            });
+            expect(ownerInstruction).toHaveBeenCalledTimes(1);
+          }
+          // A failed restore's undo never runs in main's queue.
+          const undo = jest.fn(() => Promise.resolve());
+          await expect(
+            MAIN_BOT_DELETION_HOST.share.runIfUnshared(shareBot, undo),
+          ).resolves.toBe(false);
+          expect(undo).not.toHaveBeenCalled();
+        }
+        os = 'darwin';
+        ownerAvailable = false;
+        ownerInstruction.mockClear();
+        const shareUnavailable =
+          'Bot sharing isn’t available right now. Try again.';
+        for (const [, send] of shareCalls.slice(0, 4))
+          await expect(send()).rejects.toThrow(shareUnavailable);
+        // A delete's stop never rejects: it fails, so the delete stops.
+        await expect(
+          MAIN_BOT_DELETION_HOST.share.stopForDelete(shareBot, false),
+        ).resolves.toEqual({
+          ok: false,
+          reason: 'failed',
+          message: shareUnavailable,
+        });
+        expect(ownerInstruction).not.toHaveBeenCalled();
+        ownerAvailable = true;
+        // Where core-daemon doesn't serve sharing (an E2E build without its
+        // Cloud-account fixture), every share call refuses before main
+        // dials it; nothing runs in main.
+        shareSelected = false;
+        ownerGet.mockClear();
+        for (const [, send] of shareCalls.slice(0, 4))
+          await expect(send()).rejects.toThrow(shareUnavailable);
+        await expect(
+          MAIN_BOT_DELETION_HOST.share.stopForDelete(shareBot, false),
+        ).resolves.toMatchObject({ ok: false, reason: 'failed' });
+        expect(ownerGet).not.toHaveBeenCalled();
+        expect(ownerInstruction).not.toHaveBeenCalled();
+        shareSelected = true;
+        ownerQuery.mockReset();
+        ownerQuery.mockImplementation(() => undefined);
+        ownerInstruction.mockClear();
+
         expect(ownerInstruction).not.toHaveBeenCalled();
         ownerAvailable = true;
         proposalsRevision = CORE_BOTS_PROPOSALS_SCHEMA_REVISION;
@@ -7404,6 +7649,24 @@ describe('daemon bots route seam (CAN-9910)', () => {
               ).rejects.toMatchObject({
                 payload: { code: 'core.bots.sharingNotStopped' },
               });
+              // CAN-9910: main's runtime has no share queue. A ticked or
+              // no-choice archive from the window, and any Remote Control
+              // archive, is core-daemon's stop-then-archive, so an outage
+              // refuses it in the same words and nothing runs in main.
+              for (const [caller, params] of [
+                [windowCaller, { botId, stopSharing: true }],
+                [windowCaller, { botId }],
+                [remoteCaller, { botId, stopSharing: false }],
+              ] as const) {
+                await expect(
+                  dispatch.instruction('core.bots.archive', params, { caller }),
+                ).rejects.toMatchObject({
+                  payload: {
+                    code: 'core.bots.sharingNotStopped',
+                    message: shareRefusals.sharing_not_stopped,
+                  },
+                });
+              }
               expect(ownerInstruction).not.toHaveBeenCalled();
               end();
             }
@@ -7466,7 +7729,9 @@ describe('daemon bots route seam (CAN-9910)', () => {
         // 8. A read the daemon can't take before the send refuses a local
         // window and reads nothing in process; any other caller (Remote
         // Control) still reads in process. Both note the outage.
-        jest.spyOn(health, 'isLatched').mockReturnValueOnce(false);
+        const latchedOnce = jest
+          .spyOn(health, 'isLatched')
+          .mockReturnValueOnce(false);
         peerAvailable = false;
         const preSendFallback = jest.fn(() => Promise.resolve({ bots: [] }));
         await expect(
@@ -7479,12 +7744,18 @@ describe('daemon bots route seam (CAN-9910)', () => {
         expect(preSendFallback).toHaveBeenCalledTimes(1);
         expect(getElectronDaemonHealth().getStatus().state).toBe('unavailable');
         peerAvailable = true;
+        // CAN-9913: a fresh spy (step 7 restored its own). Jest keeps an
+        // unrestored spy, and with it this registry, until the file ends.
+        latchedOnce.mockRestore();
 
         route.resetDaemonBotsRouteForTesting();
       });
     } finally {
       gate.enabled = true;
       forgetDoMock('@canopy/core-platform');
+      // CAN-9913: its factory reads this case's scope, and with it the route
+      // this case loaded, until the path is mocked again.
+      forgetDoMock('@canopy/core-runtime/node/cloud-account/activation');
       forgetDoMock('../../canopy-runtime/electron-daemon-access');
       forgetDoMock('../../canopy-runtime/electron-daemon-owner');
       forgetDoMock('../../pipelines/daemon-pipeline-owner');
@@ -11119,7 +11390,7 @@ describe('Bot proposals leaf (CAN-10058)', () => {
     );
   });
 
-  it("CAN-9910 S-B: startup unlock builds no proposal service or notice delivery in main, even with no host platform; owed notices are core-daemon's", () => {
+  it("CAN-9910 S-B: startup unlock builds no proposal service or notice delivery in main, even with no host platform; owed notices are core-daemon's", async () => {
     const warned: string[] = [];
     let failing = true;
     let loads = 0;
@@ -11132,7 +11403,7 @@ describe('Bot proposals leaf (CAN-10058)', () => {
       );
     });
     try {
-      jest.isolateModules(() => {
+      await jest.isolateModulesAsync(async () => {
         jest.dontMock('../../lib/daemon-bots-route');
         // No host platform: main used to own Bots here (the fallback route).
         jest.doMock('@canopy/core-platform', () => ({
@@ -11163,6 +11434,11 @@ describe('Bot proposals leaf (CAN-10058)', () => {
         expect(Object.keys(route)).not.toEqual(
           expect.arrayContaining(['getFallbackBotProposalNoticeDelivery']),
         );
+        // CAN-9913: the modules this load imports lazily (main's daemon
+        // access, for its preferences) resolve here, in this registry. Left
+        // to resolve after it closes, they load into the file's registry and
+        // register this registry's listeners there until the file ends.
+        await new Promise((resolve) => setImmediate(resolve));
       });
     } finally {
       mockBotProposalsLoader = null;
@@ -11625,7 +11901,7 @@ describe('Override on a Decided row over bots:decision-override (IPC_CHANNELS.bo
     expect(bot.read()).toEqual(transcript(decision));
   });
 
-  it('keeps the Decided row in view in a folded turn and outside the compact and recent step line, after a reload too', () => {
+  it('keeps the Decided row in view in a folded turn and outside the grouped steps, after a reload too', () => {
     // A finished turn as the chat reads it back from disk: a command, the
     // decision, a garbled decision, a reply, and the decision's Override.
     const persisted: PersistedChatMessage[] = [
@@ -11758,7 +12034,7 @@ describe('Override on a Decided row over bots:decision-override (IPC_CHANNELS.bo
     if (bash.type !== 'tool_use') throw new Error('expected a tool call');
     expect(keepsOwnRow({ ...bash, toolUseId: 'toolu_other' })).toBe(true);
     expect(keepsOwnRow(bash)).toBe(false);
-    // Compact and recent: the Decided row is its own row between the step
+    // The Decided row is its own row between the step
     // lines, never one of the "N steps".
     for (const messages of [assistant, folded]) {
       const segments = segmentCleanSteps(messages, keepsOwnRow);
@@ -11803,6 +12079,317 @@ describe('Override on a Decided row over bots:decision-override (IPC_CHANNELS.bo
   });
 });
 
+// CAN-9199 L2-2: the daemon commits the Override under the daemon route.
+describe('Override committed by the daemon chat host (core.chat.botDecision.override, CAN-9199 L2-2)', () => {
+  const OP = 'core.chat.botDecision.override';
+  const request = {
+    projectId: 'app-advisor',
+    worktreeId: 'main',
+    chatId: 'chat-1',
+    toolUseId: 'toolu_1',
+  };
+  const wire = {
+    scope: { workspaceId: 'app-advisor', worktreeId: 'main' },
+    chatId: 'chat-1',
+    toolUseId: 'toolu_1',
+  };
+  const decision = {
+    what: 'Merged the docs fix',
+    reason: 'Checks were green',
+    actionClass: 'merge',
+    undoable: true,
+  };
+  const recordDecision = (
+    input: object,
+    options: { toolName?: string; isError?: boolean } = {},
+  ): PersistedChatMessage[] => {
+    const toolName =
+      options.toolName ??
+      APP_ADVISOR_TOOL_REGISTRY.record_decision.claudeToolName;
+    return [
+      {
+        id: 'a1',
+        role: 'assistant',
+        timestamp: 1,
+        blocks: [
+          {
+            type: 'tool_use',
+            toolUseId: 'toolu_1',
+            toolName,
+            input: JSON.stringify(input),
+          },
+          {
+            type: 'tool_result',
+            toolUseId: 'toolu_1',
+            toolName,
+            output: 'Recorded.',
+            isError: options.isError ?? false,
+          },
+        ],
+      },
+    ];
+  };
+  // The daemon owns chat storage under these rows.
+  const daemonRows = ['chat_storage_v2', 'chat_storage_manifests'].map(
+    (id) => ({
+      id,
+      transitionOwner: 'daemon',
+      currentWriters: ['daemon'],
+      schemaVersion: 1,
+      backupPolicy: 'required_before_flip',
+    }),
+  );
+  const desktopCaller = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-main:chat-lifecycle',
+    authorityId: 'daemon',
+    interfaceKind: 'desktop',
+    grants: ['core.chat.write'],
+  };
+  const context = (caller: object = desktopCaller): never =>
+    ({
+      requestId: 'r1',
+      caller,
+      metadata: {},
+      signal: new AbortController().signal,
+    }) as never;
+
+  type Handler = (params: unknown, context: never) => Promise<unknown>;
+  // One transaction at a time over the whole transcript, as the repository
+  // runs them, with a wait inside like production's I/O.
+  async function daemonChat(
+    tabs: { id: string; messages: PersistedChatMessage[] }[],
+    options: { bots?: boolean; ownership?: object[] } = {},
+  ): Promise<{
+    override: Handler;
+    read: (chatId?: string) => PersistedChatMessage[] | undefined;
+    reads: () => number;
+    confined: () => readonly string[];
+  }> {
+    const { createDaemonChatBotDecisionModule } =
+      await import('../../../../../core-daemon/src/chat-host-bot-decision');
+    let queue: Promise<unknown> = Promise.resolve();
+    let reads = 0;
+    const confined: string[] = [];
+    const repository = {
+      transactWith: (
+        _scope: unknown,
+        build: (current: {
+          tabsFile: { tabs: typeof tabs };
+        }) => { type: string; chatId: string; message: PersistedChatMessage }[],
+      ): Promise<unknown> => {
+        const run = queue.then(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 1));
+          for (const mutation of build({ tabsFile: { tabs } }))
+            tabs
+              .find(({ id }) => id === mutation.chatId)
+              ?.messages.push(mutation.message);
+        });
+        queue = run;
+        return run;
+      },
+    };
+    const module = createDaemonChatBotDecisionModule({
+      dataRoot: tmpdir(),
+      ownership: (options.ownership ?? daemonRows) as never,
+      getRepository: () => {
+        reads += 1;
+        return repository as never;
+      },
+      isBotsEnabled: () => Promise.resolve(options.bots ?? true),
+      confine: (scope) => {
+        confined.push(scope.workspaceId);
+        return Promise.resolve();
+      },
+    });
+    expect(Object.keys(module.handlers.instructions)).toEqual([OP]);
+    return {
+      override: (module.handlers.instructions as Record<string, Handler>)[OP],
+      read: (chatId = 'chat-1') =>
+        tabs.find(({ id }) => id === chatId)?.messages,
+      reads: () => reads,
+      confined: () => confined,
+    };
+  }
+
+  it('writes nothing for a failed, garbled or other call, a missing chat, a non-Bot scope or Bots off', async () => {
+    for (const messages of [
+      recordDecision(decision, { isError: true }),
+      recordDecision(decision, { toolName: 'Bash' }),
+      recordDecision({ what: 'x' }),
+    ]) {
+      const chat = await daemonChat([{ id: 'chat-1', messages }]);
+      await expect(chat.override(wire, context())).resolves.toEqual({
+        status: 'not-found',
+      });
+      expect(chat.read()).toEqual(messages);
+    }
+    const chat = await daemonChat([
+      { id: 'chat-1', messages: recordDecision(decision) },
+    ]);
+    await expect(
+      chat.override({ ...wire, chatId: 'chat-2' }, context()),
+    ).resolves.toEqual({ status: 'not-found' });
+    await expect(
+      chat.override(
+        { ...wire, scope: { workspaceId: 'project-1', worktreeId: 'main' } },
+        context(),
+      ),
+    ).resolves.toEqual({ status: 'not-found' });
+    const off = await daemonChat(
+      [{ id: 'chat-1', messages: recordDecision(decision) }],
+      { bots: false },
+    );
+    await expect(off.override(wire, context())).resolves.toEqual({
+      status: 'unavailable',
+    });
+    // Only the Bot scope is confined and read; Bots off reads nothing.
+    expect(chat.confined()).toEqual(['app-advisor']);
+    expect(chat.reads() + off.reads() + off.confined().length).toBe(1);
+  });
+
+  it('refuses another interface, bad ids and a daemon without the chat storage rows before any read', async () => {
+    const chat = await daemonChat([
+      { id: 'chat-1', messages: recordDecision(decision) },
+    ]);
+    await expect(
+      chat.override(
+        wire,
+        context({ ...desktopCaller, interfaceKind: 'remote-control' }),
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+    await expect(
+      chat.override({ ...wire, chatId: '../x' }, context()),
+    ).rejects.toMatchObject({ payload: { kind: 'invalid_argument' } });
+    const unowned = await daemonChat(
+      [{ id: 'chat-1', messages: recordDecision(decision) }],
+      { ownership: [] },
+    );
+    await expect(unowned.override(wire, context())).rejects.toMatchObject({
+      payload: {
+        kind: 'capability_unavailable',
+        details: { reason: 'ownership' },
+      },
+    });
+    expect(
+      chat.reads() +
+        unowned.reads() +
+        chat.confined().length +
+        unowned.confined().length,
+    ).toBe(0);
+  });
+
+  it('routes bots:decision-override to the daemon on every platform with no fallback, and main writes nothing there', async () => {
+    const { overrideBotDecisionOnDaemon, routeChatBotDecisionOverride } =
+      await import('../../canopy-runtime/daemon-chat-bot-decision-route');
+    const { DAEMON_CHAT_LIFECYCLE_PLATFORMS } =
+      await import('../../canopy-runtime/daemon-chat-lifecycle-route');
+    expect(DAEMON_CHAT_LIFECYCLE_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
+    const instruction = jest.fn(() =>
+      Promise.resolve({ status: 'recorded', kind: 'undo' }),
+    );
+    const session = (): Promise<{ instruction: jest.Mock }> =>
+      Promise.resolve({ instruction });
+    await expect(
+      overrideBotDecisionOnDaemon(request, {
+        route: () => 'in_process',
+        platform: () => 'win32',
+        session,
+      }),
+    ).resolves.toBeNull();
+    expect(instruction).not.toHaveBeenCalled();
+    for (const platform of ['win32', 'linux', 'darwin'] as const)
+      await expect(
+        overrideBotDecisionOnDaemon(request, {
+          route: () => 'daemon',
+          platform: () => platform,
+          session,
+        }),
+      ).resolves.toEqual({ status: 'recorded', kind: 'undo' });
+    expect(instruction).toHaveBeenCalledWith(OP, wire, { signal: undefined });
+    const closed = new AbortController();
+    closed.abort();
+    await expect(
+      overrideBotDecisionOnDaemon(request, {
+        route: () => 'daemon',
+        platform: () => 'linux',
+        session: () =>
+          Promise.resolve({
+            instruction: jest.fn(() => Promise.reject(new Error('gone'))),
+            signal: closed.signal,
+          }),
+      }),
+    ).rejects.toMatchObject({ outcome: 'outcome_unknown' });
+    await expect(
+      routeChatBotDecisionOverride({
+        route: () => 'in_process',
+        platform: () => 'linux',
+      })(wire, context()),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'capability_unavailable',
+        details: { reason: 'unserved', operation: OP },
+      },
+    });
+    expect(getRemoteChannelDisposition(IPC_CHANNELS.botDecisionOverride)).toBe(
+      'blocked',
+    );
+    // No window reaches it over the relay, so main's Bot modes check holds.
+    for (const surface of ['main', 'app-advisor'] as const)
+      expect(relayAllows(surface, 'instruction', OP)).toBe(false);
+
+    const updateChat = jest.fn(() => Promise.resolve({ chatFound: true }));
+    const routed = createBotDecisionOverrideHandler({
+      isTrustedSender: () => true,
+      isEnabled: () => true,
+      updateChat,
+      daemon: () => Promise.resolve({ status: 'already', kind: 'undo' }),
+    });
+    await expect(routed({} as never, request)).resolves.toEqual({
+      status: 'already',
+      kind: 'undo',
+    });
+    const refused = createBotDecisionOverrideHandler({
+      isTrustedSender: () => true,
+      isEnabled: () => false,
+      updateChat,
+      daemon: () => Promise.reject(new Error('never asked')),
+    });
+    await expect(refused({} as never, request)).resolves.toEqual({
+      status: 'unavailable',
+    });
+    expect(updateChat).not.toHaveBeenCalled();
+  });
+
+  it('recognizes RecordDecision brand-neutrally, exactly as the App Advisor registry does', () => {
+    const names = APP_ADVISOR_TOOL_ENTRIES.flatMap((entry) => [
+      entry.claudeToolName,
+      entry.codexToolName,
+      entry.claudeToolName.replace(/^mcp__[^_]+_/, 'mcp__unstoppable-code_'),
+      entry.codexToolName.replace(/^[^_]+_/, 'unstoppable-code_'),
+    ]);
+    expect(names).toContain(
+      'mcp__unstoppable-code_app_advisor__RecordDecision',
+    );
+    for (const name of [...names, 'RecordDecision', 'Bash'])
+      expect([name, isRecordDecisionToolName(name)]).toEqual([
+        name,
+        getCanonicalAppAdvisorToolKey(name) === 'record_decision',
+      ]);
+    // The brand is one namespace slug: no nested or upper-case names.
+    for (const name of [
+      'mcp__x__y_app_advisor__RecordDecision',
+      'a_b_app_advisor_record_decision',
+      'Canopy_app_advisor_record_decision',
+    ])
+      expect([name, isRecordDecisionToolName(name)]).toEqual([name, false]);
+  });
+});
+
 // A Bot chat's ids, and the turn origins of a person's own message.
 const CHAT = { worktreeId: 'w', chatId: 'c' } as const;
 /** A caller its creator declared a chat turn (CAN-10162 C4). */
@@ -11811,6 +12398,12 @@ type WatcherService = ReturnType<typeof getAppAdvisorWatcherService>;
 const PERSON_TURN: TurnBotModeOrigins = { kind: 'set', origins: [] };
 
 describe('Bot mode gate (CAN-10154)', () => {
+  // CAN-9913: spies on a case's isolated modules. Jest keeps a spy's restore,
+  // and with it that registry, until the spy is restored.
+  const isolatedSpies: { mockRestore(): void }[] = [];
+  afterEach(() => {
+    for (const spy of isolatedSpies.splice(0)) spy.mockRestore();
+  });
   type Effective = Awaited<ReturnType<BotModeGateDeps['readMode']>>;
   const ORG: WorkspaceContext = { kind: 'organization', organizationId: 'o' };
   const effective = (mode: BotMode, cappedByOrg = false): Effective => ({
@@ -12078,13 +12671,16 @@ describe('Bot mode gate (CAN-10154)', () => {
       const enabled = jest
         .spyOn(rollout, 'isBotModesEnabled')
         .mockReturnValue(true);
+      isolatedSpies.push(enabled);
       const readMode = jest
         .spyOn(botMode, 'getEffectiveBotMode')
         .mockResolvedValue(effective('read-only'));
+      isolatedSpies.push(readMode);
       // A person's turn: the Bot's own mode decides (CAN-10162).
-      jest
+      const turnOrigins = jest
         .spyOn(await import('../bot-mode-origins'), 'readTurnBotModeOrigins')
         .mockResolvedValue(PERSON_TURN);
+      isolatedSpies.push(turnOrigins);
       const memory = await execute('save_memory', { content: canary }, runtime);
       const push = await execute(
         'dispatch_action',
@@ -14369,6 +14965,9 @@ describe('RunCheck through the Bot mode gate (CAN-10170 RC3)', () => {
   const ARGS = { projectId: 'p', worktreeId: 'w', check: 'test' };
   // The RC2 rows stop every run at quit, so this block loads its own runner.
   let runCheckTool: typeof RunCheckToolModule.runCheckTool;
+  afterAll(() => {
+    runCheckTool = RELEASED;
+  });
   beforeAll(async () => {
     await jest.isolateModulesAsync(async () => {
       ({ runCheckTool } = await import('../../app-advisor/run-check-tool'));
@@ -14908,6 +15507,7 @@ describe('RunCheck through the Bot mode gate (CAN-10170 RC3)', () => {
 });
 
 describe('Bot mode approvals store (CAN-10157 S6a)', () => {
+  releaseIsolatedRegistriesAfterAll();
   const sha = (text: string): string =>
     createHash('sha256').update(text).digest('hex');
   const chat = { projectId: 'p1', worktreeId: 'w1', chatId: 'c1' };

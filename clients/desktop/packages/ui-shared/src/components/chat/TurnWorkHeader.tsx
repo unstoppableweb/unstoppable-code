@@ -1,3 +1,4 @@
+import { STEP_ROW_TYPOGRAPHY_CLASS } from '../../primitives/control-button-shared';
 import { Tooltip } from '../../primitives/Tooltip';
 
 import {
@@ -375,7 +376,7 @@ export const TurnWorkHeader = forwardRef<
           // 8px gap and 4px of padding), about 15px from its glyph. In a
           // narrow panel the words wrap rather than run out of view.
           <span
-            className={`relative ${foldable ? 'pl-1 ' : '-ml-1 '}flex min-w-0 flex-wrap items-center gap-1 text-s ${STEP_ROW_DETAIL_INK_CLASS} [&_[data-turn-separator]]:px-1`}
+            className={`relative ${foldable ? 'pl-1 ' : '-ml-1 '}flex min-w-0 flex-wrap items-center gap-1 ${STEP_ROW_TYPOGRAPHY_CLASS} ${STEP_ROW_DETAIL_INK_CLASS} [&_[data-turn-separator]]:px-1`}
             data-turn-work-header-outcome=""
           >
             {outcome}

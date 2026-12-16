@@ -9,7 +9,10 @@ import {
   type JSX,
   type ReactNode,
 } from 'react';
-import type { ChatDetail } from '@canopy/protocol/chat-detail';
+import {
+  DEFAULT_CHAT_DETAIL,
+  type ChatDetail,
+} from '@canopy/protocol/chat-detail';
 import { buttonClassName } from '../primitives/Button';
 
 /**
@@ -54,8 +57,7 @@ export function useChatAppName(): string | undefined {
   return useContext(ChatAppNameContext);
 }
 
-// Without a host choice every step keeps its own row.
-const ChatDetailContext = createContext<ChatDetail>('detailed');
+const ChatDetailContext = createContext<ChatDetail>(DEFAULT_CHAT_DETAIL);
 
 /**
  * How much of an agent's work the transcript shows (Appearance → "Chat
@@ -81,33 +83,23 @@ export function useChatDetail(): ChatDetail {
   return useContext(ChatDetailContext);
 }
 
-/**
- * Completed turns open folded. Detailed and Compact work also folds when it
- * finishes on screen, leaving the answer under "Worked for …"; Recent keeps
- * its between-reply groups in place. Collapse only on that transition so a
- * reader can reopen a completed turn.
- */
+/** Fold once when work finishes so readers can reopen a completed turn. */
 export function useTurnCollapse(
   complete: boolean,
-  detail: ChatDetail,
 ): readonly [boolean, Dispatch<SetStateAction<boolean>>] {
   const [collapsed, setCollapsed] = useState(complete);
   const wasComplete = useRef(complete);
   useEffect(() => {
-    if (!wasComplete.current && complete && detail !== 'recent') {
+    if (!wasComplete.current && complete) {
       setCollapsed(true);
     }
     wasComplete.current = complete;
-  }, [complete, detail]);
+  }, [complete]);
   return [collapsed, setCollapsed];
 }
 
-/**
- * Whether the transcript folds the work between two replies into one line:
- * every chat detail but `detailed`.
- */
 export function useGroupToolCalls(): boolean {
-  return useContext(ChatDetailContext) !== 'detailed';
+  return useChatDetail() !== 'detailed';
 }
 
 /** Set by a step row around the words of its badge line. */

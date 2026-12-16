@@ -1516,6 +1516,23 @@ function ChatInputContent({
   const continueTabOnProvider = useChatStore((s) => s.continueTabOnProvider);
   const setSelectedRepoId = useChatStore((s) => s.setSelectedRepoId);
   const selectedWorktree = useChatStore((s) => s.selectedWorktree);
+  // The scope this composer imports into, which its strip's videos are read
+  // through: a pulled-out chat's own worktree, not the main window's pick.
+  const attachmentScopeProjectId = (targetOverride ?? selectedWorktree)
+    ?.projectId;
+  const attachmentScopeWorktreeId = (targetOverride ?? selectedWorktree)
+    ?.worktreeId;
+  const attachmentViewerTargetFor = useCallback(
+    (): { projectId: string; worktreeId: string } | undefined =>
+      attachmentScopeProjectId !== undefined &&
+      attachmentScopeWorktreeId !== undefined
+        ? {
+            projectId: attachmentScopeProjectId,
+            worktreeId: attachmentScopeWorktreeId,
+          }
+        : undefined,
+    [attachmentScopeProjectId, attachmentScopeWorktreeId],
+  );
   // What this chat's scope serves (CAN-6175 D4): a cloud tab hides the
   // controls its web core refuses.
   const scopeCapabilities = useScopeCapabilities({
@@ -11575,6 +11592,7 @@ function ChatInputContent({
               ) : undefined
             }
             attachments={pendingAttachments}
+            viewerTargetFor={attachmentViewerTargetFor}
             onRemove={(absolutePath): void => {
               if (editingState) {
                 editingState.onRemoveAttachment(absolutePath);

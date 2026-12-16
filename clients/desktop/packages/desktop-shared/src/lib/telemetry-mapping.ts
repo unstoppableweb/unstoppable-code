@@ -410,6 +410,9 @@ export function mapAuditEntryToTurnPayload(
       MAX_TELEMETRY_CLIENT_ID_LENGTH,
     );
   }
+  if (entry.turnSource !== undefined) {
+    payload.turnSource = entry.turnSource;
+  }
   if (entry.pipelineExecutionId !== undefined) {
     payload.clientPipelineExecutionId = clampId(
       entry.pipelineExecutionId,

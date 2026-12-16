@@ -49,6 +49,18 @@ export async function runAsLocalFenceHolder<T>(
 }
 
 /**
+ * Runs `operation` as `holder`, which outlives it (CAN-9912 D3-2): a holder
+ * held across a process runs each of its requests here and is released by
+ * its owner, never by the operation's end.
+ */
+export function runInLocalFenceHolder<T>(
+  holder: LocalFenceHolder,
+  operation: () => Promise<T>,
+): Promise<T> {
+  return holderContext.run(holder, operation);
+}
+
+/**
  * Defers a cleanup callback until the enclosing {@link runAsLocalFenceHolder}
  * exits. Returns `true` when attached to an active scoped holder, or `false`
  * when no scoped holder is active (so the caller should release immediately).

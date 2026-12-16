@@ -90,7 +90,11 @@ interface Revisioned {
 export interface CoreWorkspaceMetadataHost {
   /** The result is the workspace as the decision left it (DM-2). */
   update(
-    input: Revisioned & { patch: WorkspaceMetadataPatch<string> },
+    input: Revisioned & {
+      patch: WorkspaceMetadataPatch<string>;
+      /** A Cowork save's precondition (CAN-10226). */
+      requireKind?: 'cowork';
+    },
     call: CoreWorkspaceMetadataCall,
   ): Promise<CoreWorkspaceUpdateResult>;
   /**
@@ -283,6 +287,9 @@ export function createCoreWorkspaceMetadataHandlers(
           {
             ...revisioned(params.workspaceId, params.expectedRevision),
             patch: updatePatch(params.patch),
+            ...(params.requireKind !== undefined && {
+              requireKind: params.requireKind,
+            }),
           },
           call(context),
         ),

@@ -54,7 +54,15 @@ import {
   withOwnerDefinitionSources,
   withOwnerVisibleGet,
 } from './daemon-definition-owner-sources';
-import type { PipelineLocalMetadataStore } from './store/local-metadata';
+import type {
+  PipelineLocalMetadataCodec,
+  PipelineLocalMetadataStore,
+} from './store/local-metadata';
+import {
+  createPipelineLocalMetadataService,
+  type PipelineLocalMetadataFence,
+  type PipelineLocalMetadataService,
+} from './daemon-local-metadata-service';
 import {
   createDurableReplayFileWriter,
   createPipelineDefinitionReplayStore,
@@ -77,6 +85,8 @@ export interface DaemonPipelineDefinitionSources {
   readonly normalizeOptions?: PipelineDefinitionServiceOptions['normalizeOptions'];
   /** The canonical data root the store reads and writes. */
   readonly dataRoot: string;
+  /** The store's writer lock and revision check for metadata writes (CAN-9910). */
+  readonly localMetadataFence?: PipelineLocalMetadataFence;
 }
 
 /**
@@ -106,7 +116,14 @@ export interface DaemonPipelineDefinitionHostOptions {
    * deleted user definition takes with it (CAN-7057). Trusted
    * composition only: the entry codec comes with it.
    */
-  readonly localMetadata?: PipelineLocalMetadataStore<object>;
+  readonly localMetadata?: PipelineLocalMetadataStore<Record<string, unknown>>;
+  /**
+   * How the daemon reads an entry (CAN-9910 O3a): with it and the sources'
+   * fence, the host serves the owner's metadata reads and writes.
+   */
+  readonly localMetadataCodec?: PipelineLocalMetadataCodec<
+    Record<string, unknown>
+  >;
   /**
    * The owner channel (CAN-7522): with it, the owner checks each edit,
    * delete and copy before it commits and applies its effects, and
@@ -440,7 +457,7 @@ function otherRoot(): CanopyOperationError {
 }
 
 export interface DaemonDefinitionSidecarOptions {
-  readonly localMetadata: PipelineLocalMetadataStore<object>;
+  readonly localMetadata: PipelineLocalMetadataStore<Record<string, unknown>>;
   /** Trusted composition only; defaults to the compiled ownership rows. */
   readonly ownership?: readonly StorageOwnershipRow[];
   /** The daemon's own OS, which decides the platform-scoped rows. */
@@ -547,6 +564,7 @@ export function createDaemonPipelineDefinitionHost(
     }
   };
   let service: Promise<PipelineDefinitionService> | undefined;
+  let metadata: PipelineLocalMetadataService | undefined;
   const ownerEffects =
     options.owner && createDaemonDefinitionOwnerEffects(options.owner);
   const receipts = createDaemonDefinitionReceipts(options);
@@ -583,6 +601,16 @@ export function createDaemonPipelineDefinitionHost(
               } catch (error) {
                 throw notOwned(error);
               }
+            if (
+              options.localMetadata &&
+              options.localMetadataCodec &&
+              sources.localMetadataFence
+            )
+              metadata = createPipelineLocalMetadataService({
+                store: options.localMetadata,
+                codec: options.localMetadataCodec,
+                fence: sources.localMetadataFence,
+              });
             const writer = options.localMetadata
               ? createDaemonDefinitionSidecarWriter(sources.writer, {
                   localMetadata: options.localMetadata,
@@ -630,6 +658,28 @@ export function createDaemonPipelineDefinitionHost(
           });
         return service;
       }),
+    localMetadata: async () => {
+      await host.load();
+      // Writes claim the daemon under the rows the sidecar delete checks.
+      try {
+        assertStorageWriteAllowed(
+          'pipeline_local_metadata',
+          'daemon',
+          ownership,
+          options.platform,
+        );
+      } catch (error) {
+        throw notOwned(error);
+      }
+      if (!metadata)
+        throw new CanopyOperationError({
+          kind: 'unavailable',
+          code: 'core.pipeline.sourceUnavailable',
+          message: 'This daemon does not keep workflow metadata.',
+          retry: { kind: 'never' },
+        });
+      return metadata;
+    },
   };
   // Whenever an owner attaches, it reconciles what a write left half done,
   // in this run or a crashed one (CAN-7522).
@@ -690,6 +740,9 @@ export const DAEMON_PIPELINE_DEFINITION_DEFINITIONS = {
       I['core.pipeline.definition.receipt.unpin'],
     'core.pipeline.definition.receipt.recordRecovered':
       I['core.pipeline.definition.receipt.recordRecovered'],
+    // Owner only too (CAN-9910 O3a), as is the metadata read.
+    'core.pipeline.definition.metadata.update':
+      I['core.pipeline.definition.metadata.update'],
     'core.pipeline.definition.upsert': I['core.pipeline.definition.upsert'],
     'core.pipeline.definition.delete': I['core.pipeline.definition.delete'],
     'core.pipeline.definition.duplicate':
@@ -727,6 +780,8 @@ export function createCorePipelineDefinitionModule(
           served['core.pipeline.definition.receipt.unpin'],
         'core.pipeline.definition.receipt.recordRecovered':
           served['core.pipeline.definition.receipt.recordRecovered'],
+        'core.pipeline.definition.metadata.update':
+          served['core.pipeline.definition.metadata.update'],
         'core.pipeline.definition.upsert':
           served['core.pipeline.definition.upsert'],
         'core.pipeline.definition.delete':

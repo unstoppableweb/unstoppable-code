@@ -657,11 +657,11 @@ export function registerLedgerDaemonWriterSuite(): void {
           ...INCARNATION,
         }),
       ).rejects.toMatchObject({ reason: 'STORAGE_UNAVAILABLE' });
-      // The enable send follows an un-awaited facts read. Stop, rebind and the
-      // scope read ask once each; wait for the enable's ask too, so it cannot
-      // land in a later test (the LG-3a adapter test asserts no ask at all).
-      await filesContextAsked(askedBeforeSync + 4);
-      expect(mockFilesContext.mock.calls.length - askedBeforeSync).toBe(4);
+      // Stop, rebind and the scope read ask once each. The enable follows an
+      // un-awaited facts read that resolves after the stop, so it sends
+      // nothing and never asks (the LG-3a adapter test asserts no ask at all).
+      await filesContextAsked(askedBeforeSync + 3);
+      expect(mockFilesContext.mock.calls.length - askedBeforeSync).toBe(3);
       await expect(
         lifecycle.whenLedgerLifecycleIdle(),
       ).resolves.toBeUndefined();
@@ -672,6 +672,7 @@ export function registerLedgerDaemonWriterSuite(): void {
       ).resolves.toBeUndefined();
       await new Promise((settle) => setTimeout(settle, 0));
       expect(existsSync(join(dataDir, 'ledger'))).toBe(false);
+      expect(mockFilesContext.mock.calls.length - askedBeforeSync).toBe(3);
     });
 
     it('G2: a latched daemon is not asked and nothing runs in process', async () => {
@@ -1469,6 +1470,427 @@ export function registerLedgerDaemonWriterSuite(): void {
           lastAttemptAt: null,
         },
       ]);
+    });
+  });
+
+  describe("Agent Ledger sync: a late facts read never turns the daemon's sync back on (CAN-9905)", () => {
+    const MOCKED = [
+      '../daemon-ledger-lifecycle-route',
+      '../../lib/install-identity',
+      '../../lib/installation-generation',
+      '../../lib/canopy-cloud-account-store',
+      '../../services/telemetry-sync-service',
+    ];
+    const mockControls: unknown[] = [];
+    /** Each facts read waits on its own release, in call order. */
+    const mockReads: Array<(deviceId: string) => void> = [];
+    /** When set, each dispatched control stays in flight until settled here. */
+    let mockHeldSends: Array<{
+      resolve: () => void;
+      reject: (error: Error) => void;
+    }> | null = null;
+    /** The next sharing snapshot throws, so that facts read fails. */
+    let mockFailNextSharingRead = false;
+    /** When set, each account read (after the sharing snapshot) waits here. */
+    let mockAccountReads: Array<() => void> | null = null;
+    /** The summaries visibility the next sharing snapshot reads. */
+    let mockSharingVisibility = 'off';
+    let mockSharingChanged: () => void = () => undefined;
+    let sync: typeof SyncHostModule;
+
+    const enables = (): unknown[] =>
+      mockControls.filter(
+        (control) =>
+          (control as { action: string; enabled?: boolean }).action ===
+            'enable' && (control as { enabled: boolean }).enabled,
+      );
+    const settle = (): Promise<void> =>
+      new Promise((done) => setImmediate(done));
+
+    beforeAll(() => {
+      jest.doMock('../daemon-ledger-lifecycle-route', () => ({
+        controlLedgerSyncOnDaemon: (control: unknown): Promise<void> => {
+          mockControls.push(control);
+          const held = mockHeldSends;
+          return held === null
+            ? Promise.resolve()
+            : new Promise((resolve, reject) =>
+                held.push({ resolve: () => resolve(), reject }),
+              );
+        },
+      }));
+      jest.doMock('../../lib/install-identity', () => ({
+        getInstallId: (): Promise<string> =>
+          new Promise((release) => mockReads.push(release)),
+      }));
+      jest.doMock('../../lib/installation-generation', () => ({
+        readInstallationGeneration: (): Promise<number> => Promise.resolve(1),
+      }));
+      jest.doMock('../../lib/canopy-cloud-account-store', () => ({
+        readCanopyCloudAccountWithStatus: (): Promise<null> =>
+          mockAccountReads === null
+            ? Promise.resolve(null)
+            : new Promise((release) =>
+                mockAccountReads?.push(() => release(null)),
+              ),
+        subscribeCanopyCloudAccountChanges: (): (() => void) => () => undefined,
+      }));
+      jest.doMock('../../services/telemetry-sync-service', () => ({
+        getTelemetrySyncService: (): unknown => ({
+          getSummariesSharing: () => {
+            if (mockFailNextSharingRead) {
+              mockFailNextSharingRead = false;
+              throw new Error('sharing unreadable');
+            }
+            return { visibility: mockSharingVisibility, prohibited: false };
+          },
+          subscribeSummariesSharing: (listener: () => void) => {
+            mockSharingChanged = listener;
+            return (): void => undefined;
+          },
+        }),
+      }));
+    });
+
+    afterAll(() => {
+      for (const name of MOCKED) jest.dontMock(name);
+    });
+
+    beforeEach(async () => {
+      mockControls.length = 0;
+      mockReads.length = 0;
+      mockHeldSends = null;
+      mockFailNextSharingRead = false;
+      mockSharingVisibility = 'off';
+      mockAccountReads = null;
+      mockSharingChanged = (): void => undefined;
+      await jest.isolateModulesAsync(async () => {
+        sync = await import('../sync-host');
+      });
+    });
+
+    it('an enable whose facts read is still pending is not sent once sync is turned off', async () => {
+      sync.setLedgerSyncEnabled(true);
+      sync.setLedgerSyncEnabled(false);
+      expect(mockReads).toHaveLength(1);
+      mockReads[0]('device-a');
+      await settle();
+      expect(mockControls).toEqual([{ action: 'enable', enabled: false }]);
+    });
+
+    it('an enable whose facts read is still pending is not sent once sync is stopped', async () => {
+      sync.setLedgerSyncEnabled(true);
+      await sync.stopLedgerSync();
+      mockReads[0]('device-a');
+      await settle();
+      expect(mockControls).toEqual([{ action: 'stop' }]);
+    });
+
+    it('off then on again while the first read is pending sends exactly one enable, with the newer facts', async () => {
+      sync.setLedgerSyncEnabled(true);
+      sync.setLedgerSyncEnabled(false);
+      sync.setLedgerSyncEnabled(true);
+      expect(mockReads).toHaveLength(2);
+      mockReads[0]('device-old');
+      await settle();
+      mockReads[1]('device-new');
+      await settle();
+      expect(enables()).toHaveLength(1);
+      expect(enables()[0]).toMatchObject({
+        action: 'enable',
+        enabled: true,
+        facts: { deviceId: 'device-new' },
+      });
+    });
+
+    it('a facts send whose read is still pending is not sent once sync is stopped', async () => {
+      sync.setLedgerSyncEnabled(true);
+      mockReads[0]('device-a');
+      await settle();
+      mockSharingChanged();
+      expect(mockReads).toHaveLength(2);
+      await sync.stopLedgerSync();
+      mockReads[1]('device-a');
+      await settle();
+      expect(
+        mockControls.map((control) => (control as { action: string }).action),
+      ).toEqual(['enable', 'stop']);
+    });
+
+    /** Each control as `action:deviceId`, so send order is visible. */
+    const sent = (): string[] =>
+      mockControls.map((control) => {
+        const { action, facts } = control as {
+          action: string;
+          facts?: { deviceId: string | null };
+        };
+        return facts ? `${action}:${facts.deviceId}` : action;
+      });
+
+    it('n1: a facts refresh whose read finishes first never reaches the daemon before the enable, which goes out once with the newer facts', async () => {
+      sync.setLedgerSyncEnabled(true);
+      mockSharingChanged();
+      expect(mockReads).toHaveLength(2);
+      mockReads[1]('device-b');
+      await settle();
+      expect(mockControls).toEqual([]);
+      mockReads[0]('device-a');
+      await settle();
+      expect(sent()).toEqual(['enable:device-b']);
+      expect(mockControls[0]).toMatchObject({
+        action: 'enable',
+        enabled: true,
+      });
+    });
+
+    it('n1: an enable whose read saw sharing before a newer change goes out with the newer facts, never the stale ones', async () => {
+      const accountReads: Array<() => void> = [];
+      mockAccountReads = accountReads;
+      mockSharingVisibility = 'organization';
+      sync.setLedgerSyncEnabled(true);
+      mockReads[0]('device-a');
+      await settle();
+      expect(accountReads).toHaveLength(1);
+      mockSharingVisibility = 'off';
+      mockSharingChanged();
+      mockReads[1]('device-a');
+      await settle();
+      accountReads[0]();
+      await settle();
+      expect(mockControls).toEqual([]);
+      accountReads[1]();
+      await settle();
+      expect(mockControls).toHaveLength(1);
+      expect(mockControls[0]).toMatchObject({
+        action: 'enable',
+        enabled: true,
+        facts: { summaries: 'off' },
+      });
+    });
+
+    it('n1: a failed enable read never falls back to sharing a newer pending change replaces', async () => {
+      sync.setLedgerSyncEnabled(true);
+      mockSharingVisibility = 'organization';
+      mockSharingChanged();
+      mockReads[1]('device-a');
+      await settle();
+      mockSharingVisibility = 'off';
+      mockSharingChanged();
+      mockFailNextSharingRead = true;
+      mockReads[0]('device-a');
+      await settle();
+      expect(mockControls).toEqual([]);
+      mockReads[2]('device-a');
+      await settle();
+      expect(mockControls).toHaveLength(1);
+      expect(mockControls[0]).toMatchObject({
+        action: 'enable',
+        enabled: true,
+        facts: { summaries: 'off' },
+      });
+    });
+
+    it('n1: an older refresh never follows a newer one: when the later read finishes first, only the newer facts are sent', async () => {
+      sync.setLedgerSyncEnabled(true);
+      mockReads[0]('device-a');
+      await settle();
+      mockSharingChanged();
+      mockSharingChanged();
+      expect(mockReads).toHaveLength(3);
+      mockReads[2]('device-c');
+      await settle();
+      expect(sent()).toEqual(['enable:device-a']);
+      mockReads[1]('device-b');
+      await settle();
+      expect(sent()).toEqual(['enable:device-a', 'facts:device-c']);
+    });
+
+    it('n1: refreshes read while a send is in flight go out once, with the newest facts only', async () => {
+      const held: NonNullable<typeof mockHeldSends> = [];
+      mockHeldSends = held;
+      sync.setLedgerSyncEnabled(true);
+      mockReads[0]('device-a');
+      await settle();
+      mockSharingChanged();
+      mockSharingChanged();
+      mockReads[1]('device-b');
+      mockReads[2]('device-c');
+      await settle();
+      expect(sent()).toEqual(['enable:device-a']);
+      held[0].resolve();
+      await settle();
+      expect(sent()).toEqual(['enable:device-a', 'facts:device-c']);
+      expect(held).toHaveLength(2);
+    });
+
+    it('n1: stop is sent at once, not held behind a send still in flight', async () => {
+      const held: NonNullable<typeof mockHeldSends> = [];
+      mockHeldSends = held;
+      sync.setLedgerSyncEnabled(true);
+      mockReads[0]('device-a');
+      await settle();
+      mockSharingChanged();
+      mockReads[1]('device-b');
+      let stopped = false;
+      const stopping = sync.stopLedgerSync().then(() => {
+        stopped = true;
+      });
+      await settle();
+      expect(sent()).toEqual(['enable:device-a', 'stop']);
+      held[0].resolve();
+      await settle();
+      expect(stopped).toBe(false);
+      held[1].resolve();
+      await stopping;
+      expect(stopped).toBe(true);
+      expect(sent()).toEqual(['enable:device-a', 'stop']);
+    });
+
+    it('n1: sharing read while a send is in flight is never sent ahead of a newer change whose read is still pending', async () => {
+      const held: NonNullable<typeof mockHeldSends> = [];
+      mockHeldSends = held;
+      sync.setLedgerSyncEnabled(true);
+      mockReads[0]('device-a');
+      await settle();
+      mockSharingVisibility = 'organization';
+      mockSharingChanged();
+      mockReads[1]('device-a');
+      await settle();
+      mockSharingVisibility = 'off';
+      mockSharingChanged();
+      held[0].resolve();
+      await settle();
+      expect(sent()).toEqual(['enable:device-a']);
+      mockReads[2]('device-a');
+      await settle();
+      expect(mockControls).toHaveLength(2);
+      expect(mockControls[1]).toMatchObject({
+        action: 'facts',
+        facts: { summaries: 'off' },
+      });
+    });
+
+    it('n1: when the newest refresh read fails, the newest facts read successfully still go out', async () => {
+      const held: NonNullable<typeof mockHeldSends> = [];
+      mockHeldSends = held;
+      sync.setLedgerSyncEnabled(true);
+      mockReads[0]('device-a');
+      await settle();
+      mockSharingChanged();
+      mockReads[1]('device-b');
+      await settle();
+      mockFailNextSharingRead = true;
+      mockSharingChanged();
+      mockReads[2]('device-c');
+      await settle();
+      expect(sent()).toEqual(['enable:device-a']);
+      held[0].resolve();
+      await settle();
+      expect(sent()).toEqual(['enable:device-a', 'facts:device-b']);
+      expect(mockControls[1]).toEqual({
+        action: 'facts',
+        facts: {
+          deviceId: 'device-b',
+          installationGeneration: 1,
+          summaries: 'off',
+          summariesProhibited: false,
+          lapsedOrganizationIds: [],
+          fastTiming: false,
+        },
+      });
+    });
+
+    it('n1: when the enable read fails, the next facts this generation reads go out as the enable', async () => {
+      mockFailNextSharingRead = true;
+      sync.setLedgerSyncEnabled(true);
+      mockSharingChanged();
+      mockReads[0]('device-a');
+      await settle();
+      expect(mockControls).toEqual([]);
+      mockReads[1]('device-b');
+      await settle();
+      expect(sent()).toEqual(['enable:device-b']);
+      expect(mockControls[0]).toMatchObject({
+        action: 'enable',
+        enabled: true,
+      });
+      mockSharingChanged();
+      mockReads[2]('device-c');
+      await settle();
+      expect(sent()).toEqual(['enable:device-b', 'facts:device-c']);
+    });
+
+    it('n1: a send waits until the previous one settles, and an enable the daemon refused goes out again with the next facts', async () => {
+      const held: NonNullable<typeof mockHeldSends> = [];
+      mockHeldSends = held;
+      sync.setLedgerSyncEnabled(true);
+      mockReads[0]('device-a');
+      await settle();
+      expect(sent()).toEqual(['enable:device-a']);
+      mockSharingChanged();
+      mockReads[1]('device-b');
+      await settle();
+      expect(sent()).toEqual(['enable:device-a']);
+      held[0].reject(new Error('daemon refused'));
+      await settle();
+      expect(sent()).toEqual(['enable:device-a', 'enable:device-b']);
+      mockSharingChanged();
+      mockReads[2]('device-c');
+      await settle();
+      expect(sent()).toHaveLength(2);
+      held[1].resolve();
+      await settle();
+      expect(sent()).toEqual([
+        'enable:device-a',
+        'enable:device-b',
+        'facts:device-c',
+      ]);
+    });
+
+    it('n1: a refresh queued behind a pending read sends nothing once sync is turned off', async () => {
+      sync.setLedgerSyncEnabled(true);
+      mockReads[0]('device-a');
+      await settle();
+      mockSharingChanged();
+      mockSharingChanged();
+      mockReads[2]('device-c');
+      await settle();
+      expect(sent()).toEqual(['enable:device-a']);
+      sync.setLedgerSyncEnabled(false);
+      mockReads[1]('device-b');
+      await settle();
+      expect(mockControls).toEqual([
+        expect.objectContaining({ action: 'enable', enabled: true }),
+        { action: 'enable', enabled: false },
+      ]);
+    });
+
+    it('n1: a new enable is not held up by a read the previous generation still waits on', async () => {
+      sync.setLedgerSyncEnabled(true);
+      mockSharingChanged();
+      mockReads[1]('device-b');
+      sync.setLedgerSyncEnabled(false);
+      sync.setLedgerSyncEnabled(true);
+      expect(mockReads).toHaveLength(3);
+      mockReads[2]('device-new');
+      await settle();
+      expect(sent()).toEqual(['enable', 'enable:device-new']);
+      mockReads[0]('device-old');
+      await settle();
+      expect(sent()).toEqual(['enable', 'enable:device-new']);
+    });
+
+    it('n1: a refresh whose facts read fails sends nothing, leaves no unhandled rejection and does not hold up the next one', async () => {
+      sync.setLedgerSyncEnabled(true);
+      mockReads[0]('device-a');
+      await settle();
+      mockFailNextSharingRead = true;
+      mockSharingChanged();
+      mockSharingChanged();
+      mockReads[1]('device-b');
+      mockReads[2]('device-c');
+      await settle();
+      expect(sent()).toEqual(['enable:device-a', 'facts:device-c']);
     });
   });
 

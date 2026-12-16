@@ -18,16 +18,12 @@ import {
   parseSuggestionsState,
   type SuggestionsState,
 } from '@canopy/protocol/suggestions';
-import { isDataSharingOptInFeature } from '@canopy/protocol/canopy-server';
 import type {
   MessagingChannelListeningPreferences,
   MessagingChannelListeningRequest,
 } from '@canopy/protocol/messaging-channels';
 import { setMessagingChannelListening } from '../lib/messaging-channel-listening';
-import type {
-  DataSharingOptInResult,
-  DataSharingOptInDismissResult,
-} from '@canopy/desktop-shared/types';
+import type { DataSharingOptInResult } from '@canopy/desktop-shared/types';
 import { enableTelemetrySharingForFeatureInDaemon } from '../lib/daemon-telemetry-sharing-route';
 import { broadcastPreferencesChanged } from '../lib/preferences-broadcast';
 import { getMainWindow } from '../lib/main-window-focus';
@@ -1403,50 +1399,6 @@ export function registerPreferenceHandlers(
       }
     },
   );
-  registerIpcHandler(
-    IPC_CHANNELS.telemetrySharingDismissOptInHint,
-    async (
-      _event,
-      request: unknown,
-    ): Promise<DataSharingOptInDismissResult> => {
-      if (!isRecord(request) || !isDataSharingOptInFeature(request.feature))
-        return { status: 'refused', reason: 'invalid-request' };
-      const feature = request.feature;
-      let preferencesUnavailable = false;
-      try {
-        await updatePreferencesFile(
-          (previous) => {
-            if (peekPreferencesLoadError() !== null) {
-              preferencesUnavailable = true;
-              throw new Error('preferences-unavailable');
-            }
-            return {
-              dataSharingOptInHints: {
-                ...previous.dataSharingOptInHints,
-                [feature]: { dismissedAt: new Date().toISOString() },
-              },
-            };
-          },
-          () => {
-            ++preferencesSaveGeneration;
-          },
-        );
-        broadcastPreferencesSynced(
-          preferencesSaveResult(await readLatestPreferencesFile()),
-        );
-        broadcastPreferencesChanged();
-        return { status: 'saved' };
-      } catch {
-        return {
-          status: 'refused',
-          reason: preferencesUnavailable
-            ? 'preferences-unavailable'
-            : 'save-failed',
-        };
-      }
-    },
-  );
-
   registerIpcHandler(
     IPC_CHANNELS.preferencesSetPipelineDisabled,
     async (_event, request: unknown) => {

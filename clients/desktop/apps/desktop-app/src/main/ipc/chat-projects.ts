@@ -73,6 +73,7 @@ import {
   updateCoworkWorkspace,
 } from '../lib/cowork-workspace-crud';
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
+import { partlySaved } from '../lib/daemon-workspace-metadata-route';
 import { deleteWorkspace } from '../lib/workspace-deletion';
 import { getCoworkWorkspaceRootDir } from '../lib/paths';
 import { validateId } from '../lib/validation';
@@ -219,17 +220,22 @@ async function createChatProject(
 }
 
 /**
- * A save splits by owner (A28'(a)): its Cowork settings, as their own
- * decision, project `core.workspace.cowork.update`, whose boundary retries a
- * stale-file refusal (W5d2 P2), then its name, color and Always show project
- * `core.workspace.update` over the unkeyed save of the rest, explicit default
- * plugins included. The whole save is admitted first, so a refusal writes no
- * part. The settings land first, so explicit default plugins win over a
- * preset chosen in the same save (CAN-7661).
+ * A save splits by owner (A28'(a)), each part its own write, in order: its
+ * Cowork settings project `core.workspace.cowork.update`, whose boundary
+ * retries a stale-file refusal (W5d2 P2); its name, color and Always show are
+ * `core.workspace.update`, decided only by the daemon (CAN-10226); explicit
+ * default plugins are still written in process, last. The whole save is
+ * admitted first, so a refusal writes no part. The settings land first, so
+ * explicit default plugins win over a preset chosen in the same save
+ * (CAN-7661). A part failing after an earlier one committed is "may have
+ * been saved".
  */
 async function updateChatProject(
   req: UpdateChatProjectRequest,
-  commands: Pick<ProjectedWorkspaceMetadataCommands, 'updateCoworkMetadata'> &
+  commands: Pick<
+    ProjectedWorkspaceMetadataCommands,
+    'admitCoworkPresentation'
+  > &
     Pick<ProjectedWorkspaceGuardedCommands, 'updateCoworkSettings'>,
 ): Promise<void> {
   const workspaceId = resolveCoworkWorkspaceId(req.projectId);
@@ -251,27 +257,34 @@ async function updateChatProject(
     ...(alwaysShow !== undefined && { alwaysShow }),
   };
   const hasPresentation = Object.keys(presentation).length > 0;
+  const parts: (() => Promise<unknown>)[] = [];
   // An empty save still applies the selected preset again, as before.
   if (
     Object.values(settings).some((value) => value !== undefined) ||
     (!hasPresentation && defaultPluginSelections === undefined)
   )
-    await commands.updateCoworkSettings({
-      projectId: workspaceId,
-      ...settings,
-    });
-  const saveRest = (): Promise<void> =>
-    updateCoworkWorkspace({
-      projectId: workspaceId,
-      ...presentation,
-      ...(defaultPluginSelections !== undefined && { defaultPluginSelections }),
-    });
-  if (hasPresentation)
-    await commands.updateCoworkMetadata(
-      { workspaceId, patch: presentation },
-      saveRest,
+    parts.push(() =>
+      commands.updateCoworkSettings({ projectId: workspaceId, ...settings }),
     );
-  else if (defaultPluginSelections !== undefined) await saveRest();
+  if (hasPresentation)
+    parts.push(
+      commands.admitCoworkPresentation({ workspaceId, patch: presentation }),
+    );
+  // Named debt (CAN-10226): the Cowork plugins owner moves these.
+  if (defaultPluginSelections !== undefined)
+    parts.push(() =>
+      updateCoworkWorkspace({
+        projectId: workspaceId,
+        defaultPluginSelections,
+      }),
+    );
+  for (const [at, part] of parts.entries()) {
+    try {
+      await part();
+    } catch (error) {
+      throw at === 0 ? error : partlySaved(error);
+    }
+  }
   recordStandaloneProjectCrudTelemetry({
     action: 'update',
     projectId: workspaceId,
@@ -907,8 +920,8 @@ export function registerChatProjectHandlers(runtime: {
       const guarded = projectedWorkspaceGuardedCommands(target);
       await serializeChatProjectOperation(() =>
         updateChatProject(req, {
-          updateCoworkMetadata: (request, save) =>
-            metadata.updateCoworkMetadata(request, save),
+          admitCoworkPresentation: (request) =>
+            metadata.admitCoworkPresentation(request),
           updateCoworkSettings: (request) =>
             guarded.updateCoworkSettings(request),
         }),

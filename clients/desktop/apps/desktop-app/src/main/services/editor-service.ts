@@ -23,6 +23,7 @@ import {
   type WorktreeDiscovery,
 } from '@canopy/desktop-shared/types';
 import type { RemoteControlEditorSkippedMod } from '@canopy/protocol/remote-control/shell';
+import type { CoreWorktreeSlashCommandsListResult } from '@canopy/protocol/canopy-core';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import {
   chatInheritsProjectDefaults,
@@ -39,6 +40,7 @@ import {
   type CollectionEnabledRefs,
 } from '@canopy/desktop-shared/lib/slash-invocable-inventory';
 import { getDesktopCanopyRuntime } from '../canopy-runtime/desktop-runtime-access';
+import { listWorktreeSlashCommandsInDaemon } from '../canopy-runtime/daemon-worktree-slash-commands-route';
 import { resolveWorktreeCwd } from '../lib/resolve-worktree';
 import { mergePluginSelections } from '../lib/plugin-selection-utils';
 import { validateId } from '../lib/validation';
@@ -106,7 +108,8 @@ async function readWorktree(
  * desktop discovery system (`discoverWorktreeEnvironment`) persists results
  * to `worktrees.json`; we never re-run discovery here — the portal pulls a
  * cached snapshot. If the worktree hasn't been discovered yet the list is
- * empty.
+ * empty. Read by core-daemon (`core.worktree.slashCommands.list`, CAN-8398)
+ * once the caller is known to hold the worktree read.
  */
 export async function listEditorSlashCommands(
   payload: RemoteControlEditorListSlashCommandsPayload,
@@ -115,25 +118,45 @@ export async function listEditorSlashCommands(
   validateId(payload.projectId, 'projectId');
   validateId(payload.worktreeId, 'worktreeId');
 
-  const worktree = await readWorktree(
-    payload.projectId,
-    payload.worktreeId,
-    session,
+  const caller = editorReadCaller(session);
+  if (!caller.grants.includes('core.worktree.read')) return [];
+  const saved = await listWorktreeSlashCommandsInDaemon(
+    { workspaceId: payload.projectId, worktreeId: payload.worktreeId },
+    async (): Promise<CoreWorktreeSlashCommandsListResult> => {
+      const worktree = await readWorktree(
+        payload.projectId,
+        payload.worktreeId,
+        session,
+      );
+      if (!worktree?.discovery) return { discovered: false, commands: [] };
+      return {
+        discovered: true,
+        ...(worktree.discovery.providerType
+          ? { providerType: worktree.discovery.providerType }
+          : {}),
+        commands: worktree.discovery.slashCommands.map((cmd) => ({
+          name: cmd.name,
+          description: cmd.description,
+          ...(cmd.displayName ? { displayName: cmd.displayName } : {}),
+          ...(cmd.insertText ? { insertText: cmd.insertText } : {}),
+        })),
+      };
+    },
   );
-  if (!worktree?.discovery) {
+  if (!saved.discovered) {
     return [];
   }
 
-  const providerType = payload.providerType ?? worktree.discovery.providerType;
+  const providerType = payload.providerType ?? saved.providerType;
   if (
     providerType &&
-    worktree.discovery.providerType &&
-    worktree.discovery.providerType !== providerType
+    saved.providerType &&
+    saved.providerType !== providerType
   ) {
     return [];
   }
 
-  return worktree.discovery.slashCommands.map((cmd) => ({
+  return saved.commands.map((cmd) => ({
     name: cmd.name,
     description: cmd.description,
     ...(cmd.displayName ? { displayName: cmd.displayName } : {}),

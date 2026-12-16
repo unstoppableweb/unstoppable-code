@@ -7,6 +7,8 @@ import {
 import { DAEMON_LEASE_REQUIRED_MESSAGE } from '@canopy/core-runtime/runtime/errors';
 import {
   CANOPY_INSTRUCTION_DEFINITIONS,
+  CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS,
+  CORE_WORKSPACE_COWORK_LIST_MAX_ITEMS,
   CoreWorkspaceRepoRulesApplyErrorSchema,
   PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS,
   PIPELINE_DEFINITION_QUERY_DEFINITIONS,
@@ -25,6 +27,7 @@ import {
 } from '@canopy/core-runtime/node/pipeline';
 import type * as ImportModule from '../daemon-pipeline-definition-import';
 import type { DaemonPipelineOwnerImportClient } from '../daemon-pipeline-definition-import';
+import type { DesktopPipelineDefinitionHandlers } from '../core-pipeline-definition-adapter';
 import {
   ELECTRON_DAEMON_DEFINITIONS,
   type ElectronDaemonClient,
@@ -35,12 +38,14 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import {
   createDaemonWorkspaceMetadataRoute,
+  forwardedIdempotencyKey,
   registerDaemonWorkspaceMetadataRoute,
   type DaemonWorkspaceMetadataClient,
 } from '../../lib/daemon-workspace-metadata-route';
 import { createOrgMemberMultiRepoSync } from '../../lib/org-member-multi-repo-sync';
 import { readWorkspaceConfig } from '../../lib/workspace-persistence';
 import type * as WorkspaceRepositories from '../../lib/workspace-repositories';
+import type * as ChatProjects from '../../ipc/chat-projects';
 import { CanopyClientError } from '@canopy/core-client';
 import {
   createDaemonWorkspaceTypeConvertRoute,
@@ -55,11 +60,13 @@ import type { CoreWorkspaceHooksUpdateParams } from '@canopy/protocol/canopy-cor
 import {
   IPC_CHANNELS,
   SHARED_CONTAINER_VIEWER_PROJECT_ID,
+  type StandaloneProjectPreset,
 } from '@canopy/desktop-shared/types';
 import {
   decodeIpcAppError,
   formatIpcLegacyError,
 } from '@canopy/protocol/app-errors/ipc-rejection';
+import { readErrorClassification } from '@canopy/protocol/app-errors/classification';
 import {
   createDaemonWorkspaceRepoRulesRoute,
   daemonWorkspaceRepoRulesRoute,
@@ -123,9 +130,15 @@ import {
   routeWorkspaceRetentionUpdate,
   routeWorktreeMove,
   routeWorktreeUpdate,
+  sendWorkspaceRetentionUpdate,
   WORKTREE_SETTINGS_DAEMON_UNAVAILABLE_CODE,
   type DaemonWorktreeSettingsClient,
+  type RetentionRefusal,
 } from '../../lib/daemon-worktree-settings-route';
+import { WorkspaceRetentionRefusedError } from '../../lib/workspace-retention';
+import { withArchivedWorkspaceOperationLock } from '../../lib/archived-containers';
+import { acquireWorkspaceArchiveRetentionLease } from '../../services/split-lock-service';
+import { createCoreWorkspaceGuardedAdapter } from '../core-workspace-guarded-adapter';
 import {
   createDaemonOperationListRoute,
   registerDaemonOperationListRoute,
@@ -144,7 +157,17 @@ import { PipelineTransientRetries } from '../../pipelines/transient-error-retry-
 import { CORE_PIPELINE_CONTROL_KIND } from '@canopy/core-runtime/node/pipeline';
 import type * as DaemonAccess from '../electron-daemon-access';
 import type * as DaemonHealth from '../electron-daemon-health';
-import { markUnreachable } from '../electron-daemon-connection';
+import {
+  daemonUnreachableReason,
+  electronDaemonRefusal,
+  isElectronDaemonRefusal,
+  markUnreachable,
+} from '../electron-daemon-connection';
+import * as DaemonMcpCuratedRoute from '../../lib/daemon-mcp-curated-route';
+import * as WebCoreCalls from '../../organization-capabilities/web-core-calls';
+import * as WorkspacePersistence from '../../lib/workspace-persistence';
+import * as WorkspacePluginDefaults from '../../lib/workspace-plugin-defaults';
+import { registerRecommendedConnectorsHandlers } from '../../ipc/recommended-connectors';
 import {
   CORE_INITIATED_WORK_RUN_KIND,
   OPERATION_GRANTS,
@@ -7294,7 +7317,7 @@ describe('worktree settings and retention fail closed on daemon outage (CAN-9913
     },
   );
 
-  it('keeps unselected hosts, Remote Control and non-window callers, keyed retries and reserved workspaces in process even during an outage (a grouping save is routed since revision 3, CAN-9912)', async () => {
+  it('keeps unselected hosts, Remote Control and non-window callers, keyed retries and reserved workspaces in process for worktree saves even during an outage, and refuses each retention save unsent (CAN-4414)', async () => {
     const session = jest.fn<Promise<DaemonWorktreeSettingsClient>, []>();
     const onFallback = jest.fn();
     const afterSave = jest.fn(() => Promise.resolve());
@@ -7317,9 +7340,16 @@ describe('worktree settings and retention fail closed on daemon outage (CAN-9913
       await expect(routeWorktreeMove(moveRequest, windowCaller)).resolves.toBe(
         false,
       );
+      // CAN-4414: retention is daemon-only, so an unselected host refuses it.
       await expect(
         routeWorkspaceRetentionUpdate(retentionRequest, windowCaller, refused),
-      ).resolves.toBeNull();
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'capability_unavailable',
+          details: { operation: 'core.workspace.retention.update' },
+          retry: { kind: 'never' },
+        },
+      });
     } finally {
       unregisterUnselected();
     }
@@ -7348,10 +7378,34 @@ describe('worktree settings and retention fail closed on daemon outage (CAN-9913
         await expect(routeWorktreeMove(moveRequest, caller)).resolves.toBe(
           false,
         );
+      }
+      // CAN-4414: a caller main doesn't send for is refused unsent; a
+      // Remote Control bridge is sent, so the latched daemon refuses it.
+      for (const caller of [
+        undefined,
+        { ...windowCaller, principalId: 'remote-device:controller' },
+        { ...windowCaller, clientInstanceId: 'electron-main:advisor' },
+      ]) {
         await expect(
           routeWorkspaceRetentionUpdate(retentionRequest, caller, refused),
-        ).resolves.toBeNull();
+        ).rejects.toMatchObject({
+          payload: { kind: 'permission_denied', retry: { kind: 'never' } },
+        });
       }
+      await expect(
+        routeWorkspaceRetentionUpdate(
+          retentionRequest,
+          bridgeCaller(sender, 'controller'),
+          refused,
+        ),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          code: WORKTREE_SETTINGS_DAEMON_UNAVAILABLE_CODE,
+          details: { reason: 'latched', effects: 'none' },
+          retry: { kind: 'same_request' },
+        },
+      });
       await expect(
         routeWorktreeUpdate(
           { ...updateRequest, idempotencyKey: 'caller-key' },
@@ -7364,19 +7418,58 @@ describe('worktree settings and retention fail closed on daemon outage (CAN-9913
           windowCaller,
         ),
       ).resolves.toBe(false);
+      // A keyed retention save is sent with its key scoped to the caller's
+      // principal, so the latched refusal names that key for a retry.
       await expect(
         routeWorkspaceRetentionUpdate(
           { ...retentionRequest, idempotencyKey: 'caller-key' },
           windowCaller,
           refused,
         ),
-      ).resolves.toBeNull();
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          details: {
+            idempotencyKey: forwardedIdempotencyKey(windowCaller, 'caller-key'),
+            reason: 'latched',
+          },
+          retry: { kind: 'same_idempotency_key' },
+        },
+      });
       await expect(
         routeWorktreeUpdate(
           { ...updateRequest, workspaceId: SHARED_CONTAINER_VIEWER_PROJECT_ID },
           windowCaller,
         ),
       ).resolves.toBe(false);
+      // Read-only and fence-reserved scopes are refused before any send.
+      await expect(
+        routeWorkspaceRetentionUpdate(
+          {
+            ...retentionRequest,
+            workspaceId: SHARED_CONTAINER_VIEWER_PROJECT_ID,
+          },
+          windowCaller,
+          refused,
+        ),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'failed_precondition',
+          details: { reason: 'read-only-scope' },
+        },
+      });
+      await expect(
+        routeWorkspaceRetentionUpdate(
+          { ...retentionRequest, workspaceId: 'plan-explore-chat' },
+          windowCaller,
+          refused,
+        ),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'invalid_argument',
+          details: { reason: 'invalid-request' },
+        },
+      });
       expect(session).not.toHaveBeenCalled();
       expect(onFallback).not.toHaveBeenCalled();
       expect(afterSave).not.toHaveBeenCalled();
@@ -7385,7 +7478,7 @@ describe('worktree settings and retention fail closed on daemon outage (CAN-9913
     }
   });
 
-  it('keeps unadvertised ops, attached non-peer retention, null prepare, and non-unreachable session error rethrow unchanged', async () => {
+  it('keeps unadvertised worktree ops and null prepare in process, refuses unadvertised and attached non-peer retention unsent, and rethrows a non-unreachable session error unchanged', async () => {
     const instruction = jest.fn(() => Promise.resolve({}));
     const afterSave = jest.fn(() => Promise.resolve());
     let offered = new Set<string>();
@@ -7414,15 +7507,22 @@ describe('worktree settings and retention fail closed on daemon outage (CAN-9913
       await expect(routeWorktreeMove(moveRequest, windowCaller)).resolves.toBe(
         false,
       );
+      const unserved = {
+        payload: {
+          kind: 'capability_unavailable',
+          details: { operation: 'core.workspace.retention.update' },
+          retry: { kind: 'never' },
+        },
+      };
       await expect(
         routeWorkspaceRetentionUpdate(retentionRequest, windowCaller, refused),
-      ).resolves.toBeNull();
+      ).rejects.toMatchObject(unserved);
 
       // Attached non-peer advertises retention without peer-only core.worktree.update.
       offered = new Set(['core.workspace.retention.update']);
       await expect(
         routeWorkspaceRetentionUpdate(retentionRequest, windowCaller, refused),
-      ).resolves.toBeNull();
+      ).rejects.toMatchObject(unserved);
 
       // Null revision returns null from prepare -> keeps in process.
       offered = new Set(['core.worktree.update']);
@@ -7463,6 +7563,701 @@ describe('worktree settings and retention fail closed on daemon outage (CAN-9913
     } finally {
       unregisterUnexpected();
     }
+  });
+
+  describe('retention decided only by the daemon (CAN-4414)', () => {
+    const relayCaller: CanopyCallerDescriptor = {
+      principalId: 'local-desktop-renderer:main',
+      clientInstanceId: 'electron-main:renderer-relay',
+      authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+      interfaceKind: 'desktop',
+      grants: ['core.workspace.write'],
+    };
+    const typedRefusal = (reason: RetentionRefusal, message: string): Error =>
+      new WorkspaceRetentionRefusedError(reason, message);
+
+    interface Sent {
+      readonly operation: string;
+      readonly params: unknown;
+      readonly idempotencyKey: string;
+    }
+
+    function daemon(
+      options: {
+        readonly platform?: 'darwin' | 'linux' | 'win32';
+        readonly answer?: () => Promise<unknown>;
+        readonly offered?: readonly string[];
+      } = {},
+    ): {
+      readonly sent: Sent[];
+      readonly saves: unknown[];
+      readonly session: jest.Mock;
+      readonly unregister: () => void;
+    } {
+      const sent: Sent[] = [];
+      const saves: unknown[] = [];
+      const offered = new Set(
+        options.offered ?? [
+          'core.workspace.retention.update',
+          'core.worktree.update',
+        ],
+      );
+      const session = jest.fn(() =>
+        Promise.resolve({
+          signal: new AbortController().signal,
+          manifest: {
+            has: (kind: string, name: string): boolean =>
+              kind === 'operations' && offered.has(name),
+          },
+          instruction: (
+            operation: string,
+            params: unknown,
+            call: { metadata: { idempotencyKey: string } },
+          ): Promise<unknown> => {
+            sent.push({
+              operation,
+              params,
+              idempotencyKey: call.metadata.idempotencyKey,
+            });
+            return options.answer
+              ? options.answer()
+              : Promise.resolve({
+                  workspaceId: 'golden-ws',
+                  activityBaselineRecorded: true,
+                });
+          },
+        } as unknown as DaemonWorktreeSettingsClient),
+      );
+      const unregister = registerDaemonWorktreeSettingsRoute(
+        createDaemonWorktreeSettingsRoute({
+          platform: options.platform ?? 'darwin',
+          reachable: () => true,
+          session,
+          unreachableReason: () => null,
+          readWorktreeRevision: () => Promise.resolve(null),
+          afterSave: (save) => {
+            saves.push(save);
+          },
+        }),
+      );
+      return { sent, saves, session, unregister };
+    }
+
+    /** The IPC projection; main's own dispatcher must never be reached. */
+    const ipc = (
+      caller: CanopyCallerDescriptor,
+    ): ReturnType<typeof projectedWorkspaceGuardedCommands> =>
+      projectedWorkspaceGuardedCommands({
+        dispatcher: {
+          instruction: () => {
+            throw new Error('Decided in process.');
+          },
+        } as never,
+        caller,
+      });
+
+    /** A wire call main's kernel admitted, through the registered handler. */
+    const wire = async (
+      caller: CanopyCallerDescriptor,
+      idempotencyKey: string,
+      patch: { archiveRetentionDays: number | null } = {
+        archiveRetentionDays: 14,
+      },
+      expectedRevision?: number,
+    ): Promise<unknown> =>
+      createCoreWorkspaceGuardedAdapter().instructions[
+        'core.workspace.retention.update'
+      ](
+        {
+          workspaceId: 'golden-ws',
+          ...(expectedRevision !== undefined && { expectedRevision }),
+          patch,
+          _meta: { idempotencyKey },
+        },
+        {
+          caller,
+          metadata: { idempotencyKey },
+          signal: new AbortController().signal,
+        } as never,
+      );
+
+    it.each(['darwin', 'linux', 'win32'] as const)(
+      'sends window, bridge, keyed and wire saves on main session on %s and answers with the daemon decision, Auto Delete baseline included',
+      async (platform) => {
+        const { sent, saves, unregister } = daemon({ platform });
+        try {
+          const bridge = bridgeCaller(sender, 'controller');
+          for (const caller of [windowCaller, bridge])
+            await expect(
+              ipc(caller).updateRetention({
+                workspaceId: 'golden-ws',
+                patch: { archiveRetentionDays: 14, autoArchiveDays: 30 },
+                source: 'workspace_settings',
+              }),
+            ).resolves.toEqual({
+              workspaceId: 'golden-ws',
+              activityBaselineRecorded: true,
+            });
+          await expect(
+            ipc(windowCaller).updateRetention({
+              workspaceId: 'golden-ws',
+              patch: { archiveRetentionDays: 14 },
+              source: 'workspace_settings',
+              idempotencyKey: 'caller-key',
+            }),
+          ).resolves.toMatchObject({ activityBaselineRecorded: true });
+          await expect(wire(relayCaller, 'relay-key')).resolves.toEqual({
+            workspaceId: 'golden-ws',
+            activityBaselineRecorded: true,
+          });
+          expect(
+            sent.map(({ operation, params }) => [operation, params]),
+          ).toEqual([
+            [
+              'core.workspace.retention.update',
+              expect.objectContaining({
+                workspaceId: 'golden-ws',
+                patch: { archiveRetentionDays: 14, autoArchiveDays: 30 },
+              }),
+            ],
+            [
+              'core.workspace.retention.update',
+              expect.objectContaining({
+                patch: { archiveRetentionDays: 14, autoArchiveDays: 30 },
+              }),
+            ],
+            [
+              'core.workspace.retention.update',
+              expect.objectContaining({ patch: { archiveRetentionDays: 14 } }),
+            ],
+            [
+              'core.workspace.retention.update',
+              expect.objectContaining({ patch: { archiveRetentionDays: 14 } }),
+            ],
+          ]);
+          const [windowKey, bridgeKey, keyed, relayed] = sent.map(
+            ({ idempotencyKey }) => idempotencyKey,
+          );
+          // An unkeyed IPC save mints a fresh key; a keyed one, as a wire
+          // call's, is scoped to its caller's principal.
+          expect(windowKey).not.toBe(bridgeKey);
+          expect(keyed).toBe(
+            forwardedIdempotencyKey(windowCaller, 'caller-key'),
+          );
+          expect(relayed).toBe(
+            forwardedIdempotencyKey(relayCaller, 'relay-key'),
+          );
+          expect(relayed).not.toBe(
+            forwardedIdempotencyKey({ principalId: 'agent:1' }, 'relay-key'),
+          );
+          expect(saves).toHaveLength(4);
+          expect(saves[0]).toEqual({
+            operation: 'core.workspace.retention.update',
+            workspaceId: 'golden-ws',
+          });
+        } finally {
+          unregister();
+        }
+      },
+    );
+
+    it('answers with the daemon baseline decision whichever way it went', async () => {
+      const { unregister } = daemon({
+        answer: () =>
+          Promise.resolve({
+            workspaceId: 'golden-ws',
+            activityBaselineRecorded: false,
+          }),
+      });
+      try {
+        await expect(
+          routeWorkspaceRetentionUpdate(
+            {
+              ...retentionRequest,
+              patch: { archiveRetentionDays: 14, autoArchiveDays: 7 },
+            },
+            windowCaller,
+            typedRefusal,
+          ),
+        ).resolves.toEqual({
+          workspaceId: 'golden-ws',
+          activityBaselineRecorded: false,
+        });
+      } finally {
+        unregister();
+      }
+    });
+
+    it('refuses a lost or malformed answer as may have been saved, keyed for a forwarded caller', async () => {
+      for (const answer of [
+        (): Promise<unknown> => Promise.reject(new Error('socket closed')),
+        (): Promise<unknown> =>
+          Promise.reject(
+            new CanopyClientError({
+              kind: 'unavailable',
+              message: 'The runtime is unavailable.',
+              retry: { kind: 'never' },
+            }),
+          ),
+        (): Promise<unknown> => Promise.resolve({ workspaceId: 'golden-ws' }),
+      ]) {
+        const { sent, saves, unregister } = daemon({ answer });
+        try {
+          const lost = await ipc(windowCaller)
+            .updateRetention({
+              workspaceId: 'golden-ws',
+              patch: { archiveRetentionDays: 14 },
+              source: 'workspace_settings',
+            })
+            .catch((error: unknown) => error);
+          expect(lost).toBeInstanceOf(CanopyOperationError);
+          expect(lost).toMatchObject({
+            payload: {
+              kind: 'unavailable',
+              message:
+                'This change may have been saved. Check the project before trying again.',
+              details: { idempotencyKey: sent[0]?.idempotencyKey },
+              retry: { kind: 'after_refresh', resource: 'workspaces' },
+            },
+          });
+          const forwarded = forwardedIdempotencyKey(relayCaller, 'relay-key');
+          const keyed = await wire(relayCaller, 'relay-key').catch(
+            (error: unknown) => error,
+          );
+          expect(keyed).toMatchObject({
+            payload: {
+              kind: 'unavailable',
+              details: { idempotencyKey: forwarded },
+              retry: { kind: 'same_idempotency_key' },
+            },
+          });
+          // A same-key resend can't apply it twice: the outage, not refresh-first.
+          expect(readErrorClassification(keyed)?.code).toBe(
+            'external.background_service_unavailable',
+          );
+          // Sent once each; nothing was resent or decided in process.
+          expect(sent).toHaveLength(2);
+          expect(saves).toHaveLength(2);
+        } finally {
+          unregister();
+        }
+      }
+    });
+
+    /** A window's save through the registered `workspace:set-archive-retention` handler. */
+    async function retentionThroughIpc(): Promise<
+      ReturnType<typeof decodeIpcAppError>
+    > {
+      const electron = await import('electron');
+      const { registerWorkspaceHandlers } =
+        await import('../../ipc/workspaces');
+      const handlers = new Map<
+        string,
+        (event: unknown, request: unknown) => Promise<unknown>
+      >();
+      const handle = jest
+        .spyOn(electron.ipcMain, 'handle')
+        .mockImplementation(((
+          channel: string,
+          handler: (event: unknown, request: unknown) => Promise<unknown>,
+        ) => {
+          handlers.set(channel, handler);
+        }) as never);
+      const mockedRegister = jest.mocked(registerIpcHandler);
+      const previousImpl = mockedRegister.getMockImplementation();
+      mockedRegister.mockImplementation(
+        jest.requireActual<{ registerIpcHandler: typeof registerIpcHandler }>(
+          '../../ipc/register',
+        ).registerIpcHandler,
+      );
+      try {
+        registerWorkspaceHandlers(() => null, {
+          dispatcher: {
+            instruction: () => Promise.reject(new Error('Decided in process.')),
+          } as never,
+          resolveCaller: () => windowCaller,
+        });
+      } finally {
+        if (previousImpl) mockedRegister.mockImplementation(previousImpl);
+        else mockedRegister.mockReset();
+        handle.mockRestore();
+      }
+      const channel = IPC_CHANNELS.workspaceSetArchiveRetention;
+      const handler = handlers.get(channel);
+      if (!handler) throw new Error(`${channel} handler missing`);
+      const rejection = await handler(
+        { sender: { id: 11, isDestroyed: (): boolean => false } },
+        { workspaceId: 'golden-ws', archiveRetentionDays: 14 },
+      ).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      if (!(rejection instanceof Error))
+        throw new Error(`${channel} did not reject`);
+      return decodeIpcAppError(
+        formatIpcLegacyError(
+          channel,
+          `${rejection.name}: ${rejection.message}`,
+        ),
+      );
+    }
+
+    // CAN-10276: neither presents as app.unexpected. A lost reply may have
+    // been saved, so it's refresh-first; a save main never sent is the outage.
+    it.each(['socket closed', 'unavailable', 'malformed answer'] as const)(
+      "presents a window save's lost reply (%s) as external.state_changed through workspace:set-archive-retention",
+      async (lost) => {
+        const { sent, saves, unregister } = daemon({
+          answer: () =>
+            lost === 'socket closed'
+              ? Promise.reject(new Error('socket closed'))
+              : lost === 'unavailable'
+                ? Promise.reject(
+                    new CanopyClientError({
+                      kind: 'unavailable',
+                      message: 'The runtime is unavailable.',
+                      retry: { kind: 'never' },
+                    }),
+                  )
+                : Promise.resolve({ workspaceId: 'golden-ws' }),
+        });
+        try {
+          const decoded = await retentionThroughIpc();
+          expect(decoded?.appError).toMatchObject({
+            code: 'external.state_changed',
+          });
+          expect(decoded?.operationFailure).toEqual({
+            status: 'unavailable',
+            retry: { kind: 'after_refresh', resource: 'workspaces' },
+          });
+          expect(sent).toHaveLength(1);
+          expect(saves).toHaveLength(1);
+        } finally {
+          unregister();
+        }
+      },
+    );
+
+    it('presents a window save refused unsent for an unregistered route as external.background_service_unavailable through workspace:set-archive-retention', async () => {
+      const decoded = await retentionThroughIpc();
+      expect(decoded?.appError).toMatchObject({
+        code: 'external.background_service_unavailable',
+      });
+      expect(decoded?.operationFailure).toEqual({
+        status: 'unavailable',
+        retry: { kind: 'after_refresh', resource: 'workspaces' },
+      });
+    });
+
+    it.each([
+      ['an older daemon', []],
+      ['an attached non-peer', ['core.workspace.retention.update']],
+    ] as const)(
+      'presents a window save refused unsent by %s as external.background_service_unavailable through workspace:set-archive-retention',
+      async (_label, offered) => {
+        const { sent, saves, unregister } = daemon({ offered });
+        try {
+          const decoded = await retentionThroughIpc();
+          expect(decoded?.appError).toMatchObject({
+            code: 'external.background_service_unavailable',
+          });
+          expect(decoded?.operationFailure).toEqual({
+            status: 'capability_unavailable',
+            retry: { kind: 'never' },
+          });
+          expect(sent).toEqual([]);
+          expect(saves).toEqual([]);
+        } finally {
+          unregister();
+        }
+      },
+    );
+
+    it('keeps the typed retention refusals for IPC and the daemon payload for wire callers', async () => {
+      const refusal = {
+        kind: 'failed_precondition',
+        message: 'Cowork retention is managed through cowork settings',
+        details: { reason: 'cowork_workspace' },
+        retry: { kind: 'never' },
+      } as const;
+      const { sent, unregister } = daemon({
+        answer: () => Promise.reject(new CanopyClientError(refusal)),
+      });
+      try {
+        const ipcRefusal = await ipc(windowCaller)
+          .updateRetention({
+            workspaceId: 'golden-ws',
+            patch: { archiveRetentionDays: 14 },
+            source: 'workspace_settings',
+          })
+          .catch((error: unknown) => error);
+        expect(ipcRefusal).toBeInstanceOf(WorkspaceRetentionRefusedError);
+        expect(ipcRefusal).toMatchObject({
+          reason: 'unsupported-for-cowork',
+          message: refusal.message,
+        });
+        await expect(wire(relayCaller, 'relay-key')).rejects.toMatchObject({
+          payload: refusal,
+        });
+        expect(sent).toHaveLength(2);
+      } finally {
+        unregister();
+      }
+    });
+
+    it("keeps the daemon's in-progress answer to a forwarded key, as the in-process decision gave it", async () => {
+      const inProgress = {
+        kind: 'unavailable',
+        code: 'core.workspace.requestInProgress',
+        message: 'This request is still in progress.',
+        retry: { kind: 'same_idempotency_key' },
+      } as const;
+      const { sent, saves, unregister } = daemon({
+        answer: () => Promise.reject(new CanopyClientError(inProgress)),
+      });
+      try {
+        await expect(wire(relayCaller, 'relay-key')).rejects.toMatchObject({
+          payload: inProgress,
+        });
+        // An unkeyed IPC save's fresh key can't be in progress: the answer
+        // leaves its outcome unknown.
+        await expect(
+          ipc(windowCaller).updateRetention({
+            workspaceId: 'golden-ws',
+            patch: { archiveRetentionDays: 14 },
+            source: 'workspace_settings',
+          }),
+        ).rejects.toMatchObject({
+          payload: {
+            message:
+              'This change may have been saved. Check the project before trying again.',
+            retry: { kind: 'after_refresh', resource: 'workspaces' },
+          },
+        });
+        expect(sent).toHaveLength(2);
+        expect(saves).toHaveLength(2);
+      } finally {
+        unregister();
+      }
+    });
+
+    it('refuses an overlapping same-key retry at once, unsent, with the in-progress answer, while a new key still finds the hold busy', async () => {
+      const answer = {
+        workspaceId: 'golden-ws',
+        activityBaselineRecorded: true,
+      };
+      const inProgress = {
+        kind: 'unavailable',
+        code: 'core.workspace.requestInProgress',
+        message: 'This request is still in progress.',
+        retry: { kind: 'same_idempotency_key' },
+      } as const;
+      const keyReused = {
+        kind: 'conflict',
+        code: 'core.workspace.idempotencyKeyReused',
+        message: 'This request was already completed with different details.',
+        retry: { kind: 'never' },
+      } as const;
+      const releases: (() => void)[] = [];
+      const { sent, unregister } = daemon({
+        answer: () =>
+          new Promise<unknown>((resolve) => {
+            releases.push(() => resolve(answer));
+          }),
+      });
+      const settled = (): Promise<void> =>
+        new Promise((resolve) => setImmediate(resolve));
+      const keyedIpc = (archiveRetentionDays = 14): Promise<unknown> =>
+        ipc(windowCaller).updateRetention({
+          workspaceId: 'golden-ws',
+          patch: { archiveRetentionDays },
+          source: 'workspace_settings',
+          idempotencyKey: 'relay-key',
+        });
+      try {
+        const attempt = wire(relayCaller, 'relay-key');
+        // Overlapping before the first attempt's session is even open.
+        await expect(wire(relayCaller, 'relay-key')).rejects.toMatchObject({
+          payload: inProgress,
+        });
+        await settled();
+        expect(sent).toHaveLength(1);
+        await expect(wire(relayCaller, 'relay-key')).rejects.toMatchObject({
+          payload: inProgress,
+        });
+        // The receipt's fingerprint leaves the expected revision out.
+        await expect(
+          wire(relayCaller, 'relay-key', { archiveRetentionDays: 14 }, 9),
+        ).rejects.toMatchObject({ payload: inProgress });
+        // The key with another patch is reused, as the daemon's receipt says.
+        await expect(
+          wire(relayCaller, 'relay-key', { archiveRetentionDays: 30 }),
+        ).rejects.toMatchObject({ payload: keyReused });
+        await expect(wire(relayCaller, 'other-key')).rejects.toMatchObject({
+          payload: { details: { reason: 'retention_busy' } },
+        });
+        // The same raw key from another principal is another request.
+        await expect(keyedIpc()).rejects.toMatchObject({
+          name: 'WorkspaceRetentionRefusedError',
+          reason: 'retention-busy',
+        });
+        expect(sent).toHaveLength(1);
+        releases.shift()?.();
+        await expect(attempt).resolves.toEqual(answer);
+
+        // A keyed IPC save's overlapping retry gets the same answer.
+        const ipcAttempt = keyedIpc();
+        await settled();
+        expect(sent).toHaveLength(2);
+        await expect(keyedIpc()).rejects.toMatchObject({ payload: inProgress });
+        await expect(keyedIpc(30)).rejects.toMatchObject({
+          payload: keyReused,
+        });
+        expect(sent).toHaveLength(2);
+        releases.shift()?.();
+        await expect(ipcAttempt).resolves.toEqual(answer);
+
+        // Once settled, the same key is sent again for the daemon's receipt.
+        const resent = wire(relayCaller, 'relay-key');
+        await settled();
+        releases.shift()?.();
+        await expect(resent).resolves.toEqual(answer);
+        const forwarded = forwardedIdempotencyKey(relayCaller, 'relay-key');
+        expect(sent.map(({ idempotencyKey }) => idempotencyKey)).toEqual([
+          forwarded,
+          forwardedIdempotencyKey(windowCaller, 'relay-key'),
+          forwarded,
+        ]);
+      } finally {
+        for (const release of releases) release();
+        unregister();
+      }
+    });
+
+    it('refuses a save still waiting for the hold, unsent, once its route is unregistered or replaced', async () => {
+      for (const replace of [false, true]) {
+        const { sent, session, unregister } = daemon();
+        let unlock: (() => void) | undefined;
+        const unlocked = new Promise<void>((resolve) => {
+          unlock = resolve;
+        });
+        let locked: (() => void) | undefined;
+        const lockHeld = new Promise<void>((resolve) => {
+          locked = resolve;
+        });
+        const lock = withArchivedWorkspaceOperationLock('golden-ws', () => {
+          locked?.();
+          return unlocked;
+        });
+        await lockHeld;
+        const queued = routeWorkspaceRetentionUpdate(
+          retentionRequest,
+          windowCaller,
+          typedRefusal,
+        ).catch((error: unknown) => error);
+        unregister();
+        const replacement = replace ? daemon() : undefined;
+        try {
+          unlock?.();
+          await lock;
+          const refusal = await queued;
+          expect(refusal).toMatchObject({
+            payload: {
+              kind: 'unavailable',
+              retry: { kind: 'after_refresh', resource: 'workspaces' },
+            },
+          });
+          expect(readErrorClassification(refusal)?.code).toBe(
+            'external.background_service_unavailable',
+          );
+          expect(session).not.toHaveBeenCalled();
+          expect(sent).toEqual([]);
+          if (replacement) expect(replacement.session).not.toHaveBeenCalled();
+        } finally {
+          replacement?.unregister();
+        }
+      }
+    });
+
+    it('refuses an invalid patch, a busy retention lease and an unregistered route with nothing sent', async () => {
+      const { sent, session, unregister } = daemon();
+      try {
+        await expect(
+          ipc(windowCaller).updateRetention({
+            workspaceId: 'golden-ws',
+            patch: { archiveRetentionDays: -1 },
+            source: 'workspace_settings',
+          }),
+        ).rejects.toMatchObject({
+          name: 'WorkspaceRetentionRefusedError',
+          reason: 'invalid-patch',
+        });
+        // A patch the wire can't carry, from a caller that skipped main's
+        // validation, is refused untyped.
+        await expect(
+          sendWorkspaceRetentionUpdate({
+            workspaceId: 'golden-ws',
+            patch: { archiveRetentionDays: 1.5 },
+          }),
+        ).rejects.toMatchObject({
+          payload: {
+            kind: 'invalid_argument',
+            details: { reason: 'invalid-patch' },
+          },
+        });
+        const release = acquireWorkspaceArchiveRetentionLease('golden-ws');
+        try {
+          await expect(
+            routeWorkspaceRetentionUpdate(
+              retentionRequest,
+              windowCaller,
+              typedRefusal,
+            ),
+          ).rejects.toMatchObject({
+            name: 'WorkspaceRetentionRefusedError',
+            reason: 'retention-busy',
+          });
+          await expect(wire(relayCaller, 'relay-key')).rejects.toMatchObject({
+            payload: { details: { reason: 'retention_busy' } },
+          });
+        } finally {
+          release();
+        }
+        expect(session).not.toHaveBeenCalled();
+        expect(sent).toEqual([]);
+      } finally {
+        unregister();
+      }
+      await expect(
+        routeWorkspaceRetentionUpdate(retentionRequest, windowCaller, refused),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          retry: { kind: 'after_refresh', resource: 'workspaces' },
+        },
+      });
+      await expect(wire(relayCaller, 'relay-key')).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          retry: { kind: 'after_refresh', resource: 'workspaces' },
+        },
+      });
+    });
+
+    it('keeps no in-process retention decider or projection in main', () => {
+      const read = (file: string): string =>
+        readFileSync(join(__dirname, '..', file), 'utf8');
+      const retention = read('../lib/workspace-retention.ts');
+      expect(retention).not.toContain('updateWorkspaceRetention');
+      expect(retention).not.toContain('touchAllWorkspaceTargets');
+      expect(retention).not.toContain('withW5Commit');
+      expect(read('../lib/workspace-guarded-host.ts')).not.toContain(
+        "takeWorkspaceMetadataProjection(\n      'core.workspace.retention.update'",
+      );
+      expect(read('workspace-guarded-dispatch.ts')).not.toContain(
+        "'core.workspace.retention.update': projection",
+      );
+    });
   });
 
   it.each(['latched', 'connection_lost'] as const)(
@@ -7570,6 +8365,305 @@ describe('worktree settings and retention fail closed on daemon outage (CAN-9913
     },
   );
 
+  // CAN-10276: a lost reply may have landed, so it presents refresh-first;
+  // a default plugins save refused before the send presents as the outage.
+  // Neither falls through to app.unexpected.
+  it.each(['darwin', 'linux', 'win32'] as const)(
+    'presents worktree settings and default plugins lost replies as external.state_changed and plugin outages as external.background_service_unavailable on %s',
+    async (platform) => {
+      const electron = await import('electron');
+      const { registerWorktreeHandlers } = await import('../../ipc/worktrees');
+      const { registerWorkspaceHandlers } =
+        await import('../../ipc/workspaces');
+      const handlers = new Map<
+        string,
+        (event: unknown, request: unknown) => Promise<unknown>
+      >();
+      const handle = jest
+        .spyOn(electron.ipcMain, 'handle')
+        .mockImplementation(((
+          channel: string,
+          handler: (event: unknown, request: unknown) => Promise<unknown>,
+        ) => {
+          handlers.set(channel, handler);
+        }) as never);
+      const dispatcherInstruction = jest.fn(() =>
+        Promise.reject(new Error('unexpected in-process fallback')),
+      );
+      const mockedRegister = jest.mocked(registerIpcHandler);
+      const previousImpl = mockedRegister.getMockImplementation();
+      mockedRegister.mockImplementation(
+        jest.requireActual<{ registerIpcHandler: typeof registerIpcHandler }>(
+          '../../ipc/register',
+        ).registerIpcHandler,
+      );
+      try {
+        registerWorktreeHandlers(() => null, {
+          dispatcher: { instruction: dispatcherInstruction } as never,
+          resolveCaller: () => windowCaller,
+        });
+        registerWorkspaceHandlers(() => null, {
+          dispatcher: { instruction: dispatcherInstruction } as never,
+          resolveCaller: () => windowCaller,
+        });
+        registerRecommendedConnectorsHandlers({
+          dispatcher: { instruction: dispatcherInstruction } as never,
+          resolveCaller: () => windowCaller,
+        });
+      } finally {
+        if (previousImpl) mockedRegister.mockImplementation(previousImpl);
+        else mockedRegister.mockReset();
+        handle.mockRestore();
+      }
+      const ipcEvent = {
+        sender: { id: 11, isDestroyed: (): boolean => false },
+      };
+      const invoke = async (
+        channel: string,
+        request: unknown,
+      ): Promise<ReturnType<typeof decodeIpcAppError>> => {
+        const handler = handlers.get(channel);
+        if (!handler) throw new Error(`${channel} handler missing`);
+        const rejection = await handler(ipcEvent, request).then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+        expect(rejection).toBeInstanceOf(Error);
+        return rejection instanceof Error
+          ? decodeIpcAppError(
+              formatIpcLegacyError(
+                channel,
+                `${rejection.name}: ${rejection.message}`,
+              ),
+            )
+          : undefined;
+      };
+      const lost = jest.fn(() =>
+        Promise.reject(new Error('connection closed before the reply')),
+      );
+      const client: DaemonWorktreeSettingsClient = {
+        instruction: lost as never,
+        signal: new AbortController().signal,
+        manifest: {
+          has: (): boolean => true,
+          schemaRevisions: new Map([['core.worktree.update', 3]]),
+        },
+      };
+      const afterSave = jest.fn(() => Promise.resolve());
+      const pluginsSession = jest.fn(() =>
+        Promise.reject(new Error('daemon connection_lost')),
+      );
+      let reachable = true;
+      const route = createDaemonWorktreeSettingsRoute({
+        platform,
+        reachable: () => reachable,
+        session: () => Promise.resolve(client),
+        pluginsSession,
+        unreachableReason: () => 'connection_lost',
+        readWorktreeRevision: () =>
+          Promise.resolve({ status: 'eligible', revision: 3 } as never),
+        afterSave,
+      });
+      const unregister = registerDaemonWorktreeSettingsRoute(route);
+      try {
+        // worktree:set-pinned, sent and its reply lost: refresh first.
+        const pinned = await invoke(IPC_CHANNELS.worktreeSetPinned, {
+          projectId: 'golden-ws',
+          worktreeId: 'golden-wt',
+          pinned: true,
+        });
+        expect(pinned?.appError).toMatchObject({
+          code: 'external.state_changed',
+        });
+        expect(pinned?.operationFailure).toMatchObject({
+          status: 'unavailable',
+          retry: { kind: 'after_refresh', resource: 'workspaces' },
+        });
+        expect(lost).toHaveBeenCalledTimes(1);
+        expect(afterSave).toHaveBeenCalledWith({
+          operation: 'core.worktree.update',
+          workspaceId: 'golden-ws',
+        });
+        // worktree:reorder shares the send: the same refresh-first answer.
+        const moved = await invoke(IPC_CHANNELS.worktreeReorder, moveRequest);
+        expect(moved?.appError).toMatchObject({
+          code: 'external.state_changed',
+        });
+        expect(lost).toHaveBeenCalledTimes(2);
+        // workspace:save-default-plugins, unreachable then latched: never
+        // sent, the coded outage with the held key's same-key retry.
+        const save = {
+          projectId: 'golden-ws',
+          defaultPluginSelections: {
+            collectionIds: [],
+            skillRefs: [],
+            pluginRefs: [],
+          },
+        };
+        for (const latched of [false, true]) {
+          reachable = !latched;
+          const plugins = await invoke(
+            IPC_CHANNELS.workspaceSaveDefaultPlugins,
+            save,
+          );
+          expect(plugins?.appError).toMatchObject({
+            code: 'external.background_service_unavailable',
+          });
+          expect(plugins?.operationFailure).toEqual({
+            status: 'unavailable',
+            retry: { kind: 'same_idempotency_key' },
+          });
+        }
+        expect(pluginsSession).toHaveBeenCalledTimes(1);
+        expect(lost).toHaveBeenCalledTimes(2);
+        expect(dispatcherInstruction).not.toHaveBeenCalled();
+        // workspace:save-default-plugins sent and its reply lost, through
+        // the registered handler: refresh-first only, the held key never
+        // shown to the window, and a same retry reuses it inside main.
+        reachable = true;
+        const prepare = jest
+          .spyOn(WorkspacePersistence, 'prepareDaemonPluginDefaultsSave')
+          .mockResolvedValue('golden-preimage');
+        const spies = [
+          prepare,
+          jest
+            .spyOn(WorkspacePersistence, 'prepareDaemonLegacyAccountSave')
+            .mockResolvedValue('golden-preimage'),
+          jest
+            .spyOn(WebCoreCalls, 'requireRecommendationAccount')
+            .mockResolvedValue('golden-account'),
+          jest
+            .spyOn(WebCoreCalls, 'isRecommendationAccount')
+            .mockReturnValue(true),
+          jest
+            .spyOn(CanopyCloudAccountStore, 'withSignedInCanopyCloudAccount')
+            .mockImplementation(((_check: unknown, run: () => unknown) =>
+              run()) as never),
+          jest
+            .spyOn(DaemonMcpCuratedRoute, 'selectDaemonMcpCuratedPeer')
+            .mockReturnValue(true),
+          jest
+            .spyOn(DaemonMcpCuratedRoute, 'onDaemonSession')
+            .mockImplementation((async (
+              run: (session: unknown) => Promise<unknown>,
+            ) => {
+              // The lost connection aborts the catalog session too, which
+              // tags the save's error unreachable.
+              try {
+                return await run({ manifest: { has: (): boolean => true } });
+              } catch (error) {
+                throw markUnreachable(error, 'connection_lost');
+              }
+            }) as never),
+          jest
+            .spyOn(WorkspacePluginDefaults, 'prepareLegacyMcpAccountAdd')
+            .mockResolvedValue({
+              kind: 'save',
+              next: save.defaultPluginSelections,
+            } as never),
+        ];
+        const sentKeys = (): unknown[] =>
+          lost.mock.calls.map(
+            (call) =>
+              (
+                call as unknown[] as [
+                  unknown,
+                  { _meta: { idempotencyKey: string } },
+                ]
+              )[1]._meta.idempotencyKey,
+          );
+        const unregisterSent = registerDaemonWorktreeSettingsRoute(
+          createDaemonWorktreeSettingsRoute({
+            platform,
+            session: () => Promise.resolve(client),
+            pluginsSession: () => Promise.resolve(client),
+            unreachableReason: () => null,
+            readWorktreeRevision: () => Promise.resolve(null),
+          }),
+        );
+        try {
+          for (const attempt of [1, 2]) {
+            const lostPlugins = await invoke(
+              IPC_CHANNELS.workspaceSaveDefaultPlugins,
+              save,
+            );
+            expect(lostPlugins?.appError).toMatchObject({
+              code: 'external.state_changed',
+            });
+            expect(lostPlugins?.operationFailure).toEqual({
+              status: 'unavailable',
+              retry: { kind: 'after_refresh', resource: 'workspaces' },
+            });
+            const [key] = sentKeys().slice(-1);
+            expect(JSON.stringify(lostPlugins)).not.toContain(String(key));
+            expect(JSON.stringify(lostPlugins)).not.toContain(
+              'connection closed',
+            );
+            expect(sentKeys()).toHaveLength(2 + attempt);
+          }
+          expect(new Set(sentKeys().slice(2)).size).toBe(1);
+          expect(prepare).toHaveBeenCalledTimes(1);
+          // A recommended connector's Use here on legacy account refs saves
+          // through the same route: its lost reply stays refresh-first
+          // instead of a failed project's rebuilt payload.
+          const useHere = await invoke(
+            IPC_CHANNELS.recommendedConnectorsUseHere,
+            {
+              accountKey: 'a'.repeat(64),
+              projectId: 'golden-ws',
+              ref: { serverId: 'linear', configId: 'cfg-1' },
+              replaceConfigIds: [],
+              expectedOwner: { organizationId: 'org-1', projectId: 'p-1' },
+            },
+          );
+          expect(useHere?.appError).toMatchObject({
+            code: 'external.state_changed',
+          });
+          // The same defaults as the held save: one more send on its key.
+          expect(
+            WorkspacePluginDefaults.prepareLegacyMcpAccountAdd,
+          ).toHaveBeenCalledTimes(1);
+          expect(sentKeys()).toHaveLength(5);
+          expect(new Set(sentKeys().slice(2)).size).toBe(1);
+        } finally {
+          unregisterSent();
+          for (const spy of spies) spy.mockRestore();
+        }
+        // Every daemon session busy: nothing sent, and retryable (the
+        // daemon may be healthy) instead of the outage's Restart the app.
+        const unregisterBusy = registerDaemonWorktreeSettingsRoute(
+          createDaemonWorktreeSettingsRoute({
+            platform,
+            session: () => Promise.resolve(client),
+            pluginsSession: () => Promise.reject(electronDaemonRefusal()),
+            unreachableReason: daemonUnreachableReason,
+            refused: isElectronDaemonRefusal,
+            readWorktreeRevision: () => Promise.resolve(null),
+          }),
+        );
+        try {
+          const busy = await invoke(
+            IPC_CHANNELS.workspaceSaveDefaultPlugins,
+            save,
+          );
+          expect(busy?.appError).toMatchObject({
+            code: 'external.service_unavailable',
+          });
+          expect(busy?.operationFailure).toEqual({
+            status: 'unavailable',
+            retry: { kind: 'same_idempotency_key' },
+          });
+          expect(sentKeys()).toHaveLength(5);
+          expect(dispatcherInstruction).not.toHaveBeenCalled();
+        } finally {
+          unregisterBusy();
+        }
+      } finally {
+        unregister();
+      }
+    },
+  );
+
   it('keeps Cowork outage payloads unchanged and propagates a throwing successful Cowork afterSave once', async () => {
     const refreshError = new Error('cowork refresh failed');
     const afterSave = jest.fn(() => Promise.reject(refreshError));
@@ -7593,6 +8687,7 @@ describe('worktree settings and retention fail closed on daemon outage (CAN-9913
       const outageError = await routeCoworkSettingsUpdate(
         {
           workspaceId: 'golden-ws',
+          settings: {},
           prepareSettings: () => Promise.resolve({}),
         },
         windowCaller,
@@ -7636,6 +8731,7 @@ describe('worktree settings and retention fail closed on daemon outage (CAN-9913
         routeCoworkSettingsUpdate(
           {
             workspaceId: 'golden-ws',
+            settings: {},
             prepareSettings: () => Promise.resolve({}),
           },
           windowCaller,
@@ -8108,7 +9204,7 @@ describe('pipeline-definition reads served by core-daemon (CAN-9910 PR-1)', () =
 
   /** A daemon route whose reads answer, and main handlers that must not read. */
   async function routed(route: Record<string, unknown> = {}): Promise<{
-    adapter: ReturnType<typeof createCorePipelineDefinitionHandlers>;
+    adapter: DesktopPipelineDefinitionHandlers;
     daemon: Record<string, jest.Mock>;
     local: Record<string, jest.Mock>;
   }> {
@@ -8315,5 +9411,488 @@ describe('pipeline-definition reads served by core-daemon (CAN-9910 PR-1)', () =
       return presentation.pipeline('listed', 'curated', 'curated:one');
     });
     expect(presented).toEqual({ kind: 'info', info });
+  });
+});
+
+describe('Cowork window settings saves decided only by core-daemon (CAN-9913 S1a)', () => {
+  const projectId = 'cowork-parity';
+  const operation = 'core.workspace.cowork.update';
+  type Preset = StandaloneProjectPreset & { description?: string };
+  const preset: Preset = {
+    id: 'one',
+    name: 'One',
+    pluginSelections: { collectionIds: [], skillRefs: [], pluginRefs: [] },
+  };
+  const presets = (count: number): Preset[] =>
+    Array.from({ length: count }, (_, i) => ({ ...preset, id: String(i) }));
+  const urlPage = (length: number): { kind: 'url'; url: string } => ({
+    kind: 'url' as const,
+    url: 'https://example.org/dashboard?filters='.padEnd(length, 'a'),
+  });
+  const describedPreset: Preset = {
+    ...preset,
+    description: 'Existing preset detail',
+  };
+  const selections = (key: string, item: (i: number) => unknown): Preset => ({
+    ...preset,
+    pluginSelections: {
+      ...preset.pluginSelections,
+      [key]: Array.from({ length: 1001 }, (_, i) => item(i)),
+    },
+  });
+  const manyCollections = selections('collectionIds', (i) => `c-${i}`);
+  // The sixth gap the sweep found: every preset selection list, not only
+  // collection ids, was capped at 1,000 on the wire and unbounded in main.
+  const manySkills = selections('skillRefs', (i) => ({
+    sourceId: 'source',
+    skillName: `skill-${i}`,
+  }));
+  const wireParams =
+    CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS[operation].params;
+
+  it('keeps the preset text App Advisor writes at the window boundary', async () => {
+    const { appAdvisorActionSchema } =
+      await import('../../app-advisor/definitions');
+    const input = {
+      type: 'standalone-chat.update_settings',
+      projectId,
+      presets: [describedPreset],
+    };
+    expect(appAdvisorActionSchema.parse(input)).toMatchObject(input);
+  });
+
+  it("caps preset lists at the IPC boundary's own walk limit, no lower", async () => {
+    const { ARRAY_BOUNDS_MAX_NODES } =
+      await import('@canopy/core-runtime/runtime/array-bounds');
+    expect(CORE_WORKSPACE_COWORK_LIST_MAX_ITEMS).toBe(ARRAY_BOUNDS_MAX_NODES);
+  });
+
+  // Every fixture main's admission takes, the wire takes; every one it
+  // refuses, the wire refuses. Shapes the wire took before still parse.
+  const fixtures = [
+    ['empty', {}],
+    ['model and description', { defaultModel: 'model', description: 'hello' }],
+    ['retention', { archiveRetentionDays: 0, autoArchiveDays: 36500 }],
+    [
+      'clear',
+      { archiveRetentionDays: null, autoArchiveDays: null, startPage: null },
+    ],
+    ['bad retention', { autoArchiveDays: 0 }],
+    [
+      'starter prompts',
+      {
+        starterPrompts: Array.from({ length: 15 }, (_, i) => ({
+          id: String(i),
+          text: 'x'.repeat(2000),
+        })),
+      },
+    ],
+    [
+      'duplicate prompts',
+      {
+        starterPrompts: [
+          { id: 'a', text: 'hello' },
+          { id: 'a', text: 'there' },
+        ],
+      },
+    ],
+    ['file', { startPage: { kind: 'file', path: 'docs/guide.html' } }],
+    ['invalid file', { startPage: { kind: 'file', path: '../guide.html' } }],
+    ['blank file name', { startPage: { kind: 'file', path: '   ' } }],
+    ['long file path', { startPage: { kind: 'file', path: 'a'.repeat(4097) } }],
+    [
+      'uppercase URL',
+      { startPage: { kind: 'url', url: 'HTTPS://example.org/' } },
+    ],
+    ['invalid protocol', { startPage: { kind: 'url', url: 'file:///etc/' } }],
+    ['unparsable URL', { startPage: { kind: 'url', url: 'https://a b' } }],
+    ['4096 character URL', { startPage: urlPage(4096) }],
+    ['4097 character URL', { startPage: urlPage(4097) }],
+    ['50 presets', { presets: presets(50), defaultPresetId: '0' }],
+    ['51 presets', { presets: presets(51), defaultPresetId: '0' }],
+    ['1001 collections', { presets: [manyCollections] }],
+    ['1001 skills', { presets: [manySkills] }],
+    ['preset description', { presets: [describedPreset] }],
+    // Ruling 21:49 (b): the wire strips a preset key it does not carry.
+    ['extra preset key', { presets: [{ ...describedPreset, color: 'red' }] }],
+  ] as const;
+  it.each(fixtures)(
+    'admission and wire agree on %s',
+    async (_label, settings) => {
+      const { admitCoworkSettingsChange, CoworkWorkspaceRecordRefusedError } =
+        await import('../../lib/cowork-workspace-records');
+      let admitted = true;
+      try {
+        // Fixtures include shapes main must refuse.
+        admitCoworkSettingsChange({ projectId, ...settings } as never);
+      } catch (error) {
+        if (!(error instanceof CoworkWorkspaceRecordRefusedError)) throw error;
+        admitted = false;
+      }
+      const wire = wireParams.safeParse({
+        workspaceId: projectId,
+        settings,
+        _meta: { idempotencyKey: 'parity' },
+      });
+      expect(wire.success).toBe(admitted);
+    },
+  );
+
+  const windowCaller = localCaller(new FakeSender(11));
+  const dispatcher = { instruction: jest.fn() };
+  const commands = projectedWorkspaceGuardedCommands({
+    caller: windowCaller,
+    dispatcher: dispatcher as never,
+  });
+  // Parses what main sends with the daemon's own params schema.
+  const instruction = jest.fn((_name: string, params: unknown) => {
+    wireParams.parse(params);
+    return Promise.resolve({ workspaceId: projectId });
+  });
+  const session = jest.fn(() =>
+    Promise.resolve({
+      instruction,
+      signal: new AbortController().signal,
+      manifest: {
+        has: (kind: string, name: string): boolean =>
+          kind === 'operations' && name === operation,
+      },
+    } as unknown as DaemonWorktreeSettingsClient),
+  );
+  let unregister: () => void;
+  let previous: string | undefined;
+  let root: string;
+  let manifestPath: string;
+  let closeStore: (() => Promise<void>) | undefined;
+  beforeEach(async () => {
+    previous = process.env.CANOPY_DATA_DIR;
+    root = mkdtempSync(join(tmpdir(), 's1app-'));
+    const dir = join(root, 'workspaces', projectId);
+    manifestPath = join(dir, 'workspace.json');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(root, 'workspaces', 'index.json'),
+      JSON.stringify({
+        version: 1,
+        workspaces: [
+          {
+            id: projectId,
+            name: 'Parity',
+            type: 'cowork',
+            color: '#7C3AED',
+            collapsed: false,
+            order: 0,
+          },
+        ],
+      }),
+    );
+    writeFileSync(
+      manifestPath,
+      JSON.stringify({ version: 1, type: 'cowork', repos: [], cowork: {} }),
+    );
+    process.env.CANOPY_DATA_DIR = root;
+    const { installRoutedW5GoldenStore } =
+      await import('../../lib/__tests__/fixtures/w5-routed-golden-store');
+    closeStore = await installRoutedW5GoldenStore();
+    unregister = registerDaemonWorktreeSettingsRoute(
+      createDaemonWorktreeSettingsRoute({
+        platform: 'win32',
+        session,
+        unreachableReason: () => null,
+        readWorktreeRevision: () => Promise.resolve(null),
+      }),
+    );
+  });
+  afterEach(async () => {
+    unregister();
+    await closeStore?.();
+    if (previous === undefined) delete process.env.CANOPY_DATA_DIR;
+    else process.env.CANOPY_DATA_DIR = previous;
+    rmSync(root, { recursive: true, force: true });
+    jest.clearAllMocks();
+  });
+  const untouched = (): void =>
+    expect(
+      (JSON.parse(readFileSync(manifestPath, 'utf8')) as { cowork?: unknown })
+        .cowork,
+    ).toEqual({});
+
+  // The five C2 saves: in process before, now each reaches the daemon whole
+  // (daemon-w5.test.ts proves the daemon writes and reads them back).
+  it.each([
+    ['dashboard URL', { startPage: urlPage(4097) }],
+    ['preset list', { presets: presets(51) }],
+    ['preset with 1001 collections', { presets: [manyCollections] }],
+    ['preset with a description', { presets: [describedPreset] }],
+    ['blank file name', { startPage: { kind: 'file', path: '   ' } }],
+  ] as const)(
+    'sends a window save of a %s to the daemon',
+    async (_label, settings) => {
+      await expect(
+        commands.updateCoworkSettings({ projectId, ...settings } as never),
+      ).resolves.toEqual({ workspaceId: projectId });
+      expect(instruction).toHaveBeenCalledTimes(1);
+      expect(instruction.mock.calls[0]?.[1]).toMatchObject({
+        workspaceId: projectId,
+        settings,
+      });
+      expect(dispatcher.instruction).not.toHaveBeenCalled();
+      untouched();
+    },
+  );
+
+  it('strips a preset key the wire does not carry and sends the rest whole', async () => {
+    await expect(
+      commands.updateCoworkSettings({
+        projectId,
+        presets: [{ ...describedPreset, color: 'red' } as Preset],
+      }),
+    ).resolves.toEqual({ workspaceId: projectId });
+    expect(instruction).toHaveBeenCalledTimes(1);
+    // Whole-object equality on settings: the stripped key is absent.
+    expect(instruction.mock.calls[0]?.[1]).toEqual(
+      expect.objectContaining({ settings: { presets: [describedPreset] } }),
+    );
+    expect(dispatcher.instruction).not.toHaveBeenCalled();
+    untouched();
+  });
+
+  const key = 'original-cowork-key';
+  const request = { projectId, description: 'After', idempotencyKey: key };
+  const unavailable = {
+    payload: {
+      kind: 'unavailable',
+      details: { idempotencyKey: key },
+      retry: { kind: 'same_idempotency_key' },
+    },
+  };
+
+  it("retries a lost reply on the daemon with the window's original key", async () => {
+    instruction.mockRejectedValueOnce(new Error('lost reply'));
+    await expect(commands.updateCoworkSettings(request)).rejects.toMatchObject(
+      unavailable,
+    );
+    await expect(commands.updateCoworkSettings(request)).resolves.toEqual({
+      workspaceId: projectId,
+    });
+    expect(instruction).toHaveBeenCalledTimes(2);
+    for (const n of [1, 2])
+      expect(instruction).toHaveBeenNthCalledWith(
+        n,
+        operation,
+        {
+          workspaceId: projectId,
+          settings: { description: 'After' },
+          _meta: { idempotencyKey: key },
+        },
+        expect.objectContaining({ metadata: { idempotencyKey: key } }),
+      );
+    expect(dispatcher.instruction).not.toHaveBeenCalled();
+    untouched();
+  });
+
+  it('resends an unkeyed save whose reply was lost with its first key', async () => {
+    instruction.mockRejectedValueOnce(new Error('lost reply'));
+    const lost = await commands
+      .updateCoworkSettings({ projectId, description: 'After' })
+      .catch((error: unknown) => error);
+    expect(lost).toMatchObject({ payload: { kind: 'unavailable' } });
+    await commands.updateCoworkSettings({ projectId, description: 'After' });
+    const keys = instruction.mock.calls.map(
+      (call) =>
+        (call as unknown[])[2] as { metadata: { idempotencyKey: string } },
+    );
+    expect(keys[1]?.metadata.idempotencyKey).toBe(
+      keys[0]?.metadata.idempotencyKey,
+    );
+  });
+
+  // An outage before the send or a lost reply keeps its key and code-free
+  // payload, and presents as the outage, never a defect (CAN-9913).
+  describe('through chat-project:update', () => {
+    let chatProjects: typeof ChatProjects;
+    beforeAll(async () => {
+      chatProjects = await import('../../ipc/chat-projects');
+    }, 60_000);
+    it.each(['latched', 'connection_lost', 'lost reply'] as const)(
+      'presents a %s Cowork save as external.background_service_unavailable',
+      async (outage) => {
+        if (outage === 'lost reply')
+          instruction.mockRejectedValueOnce(new Error('lost reply'));
+        else {
+          unregister();
+          unregister = registerDaemonWorktreeSettingsRoute(
+            createDaemonWorktreeSettingsRoute({
+              platform: 'win32',
+              reachable: () => outage !== 'latched',
+              session: () => Promise.reject(new Error(`daemon ${outage}`)),
+              unreachableReason: () => 'connection_lost',
+              readWorktreeRevision: () => Promise.resolve(null),
+            }),
+          );
+        }
+        const electron = await import('electron');
+        const handlers = new Map<
+          string,
+          (event: unknown, request: unknown) => Promise<unknown>
+        >();
+        const handle = jest
+          .spyOn(electron.ipcMain, 'handle')
+          .mockImplementation(((
+            channel: string,
+            handler: (event: unknown, request: unknown) => Promise<unknown>,
+          ) => {
+            handlers.set(channel, handler);
+          }) as never);
+        const mockedRegister = jest.mocked(registerIpcHandler);
+        const previousImpl = mockedRegister.getMockImplementation();
+        mockedRegister.mockImplementation(
+          jest.requireActual<{ registerIpcHandler: typeof registerIpcHandler }>(
+            '../../ipc/register',
+          ).registerIpcHandler,
+        );
+        try {
+          chatProjects.registerChatProjectHandlers({
+            dispatcher: dispatcher as never,
+            resolveCaller: () => windowCaller,
+          });
+        } finally {
+          if (previousImpl) mockedRegister.mockImplementation(previousImpl);
+          else mockedRegister.mockReset();
+          handle.mockRestore();
+        }
+        const handler = handlers.get(IPC_CHANNELS.chatProjectUpdate);
+        if (!handler) throw new Error('chat-project:update handler missing');
+        const save = { projectId, description: `After ${outage}` };
+        const rejection = await handler(
+          { sender: { id: 11, isDestroyed: (): boolean => false } },
+          save,
+        ).then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+        expect(rejection).toBeInstanceOf(Error);
+        if (!(rejection instanceof Error)) return;
+        const decoded = decodeIpcAppError(
+          formatIpcLegacyError(
+            IPC_CHANNELS.chatProjectUpdate,
+            `${rejection.name}: ${rejection.message}`,
+          ),
+        );
+        expect(decoded?.appError).toMatchObject({
+          code: 'external.background_service_unavailable',
+        });
+        expect(decoded?.operationFailure).toEqual({
+          status: 'unavailable',
+          retry: { kind: 'same_idempotency_key' },
+        });
+        expect(dispatcher.instruction).not.toHaveBeenCalled();
+        untouched();
+        // The held key settles on the healthy daemon's resend.
+        if (outage !== 'lost reply') {
+          unregister();
+          unregister = registerDaemonWorktreeSettingsRoute(
+            createDaemonWorktreeSettingsRoute({
+              platform: 'win32',
+              session,
+              unreachableReason: () => null,
+              readWorktreeRevision: () => Promise.resolve(null),
+            }),
+          );
+        }
+        await handler(
+          { sender: { id: 11, isDestroyed: (): boolean => false } },
+          save,
+        );
+        const keys = instruction.mock.calls.map(
+          (call) =>
+            (call as unknown[])[2] as { metadata: { idempotencyKey: string } },
+        );
+        expect(keys).toHaveLength(outage === 'lost reply' ? 2 : 1);
+        if (outage === 'lost reply')
+          expect(keys[1]?.metadata.idempotencyKey).toBe(
+            keys[0]?.metadata.idempotencyKey,
+          );
+      },
+    );
+  });
+
+  it('refuses a window save as unavailable when the route is unregistered', async () => {
+    unregister();
+    await expect(commands.updateCoworkSettings(request)).rejects.toMatchObject(
+      unavailable,
+    );
+    expect(session).not.toHaveBeenCalled();
+    expect(dispatcher.instruction).not.toHaveBeenCalled();
+    untouched();
+  });
+
+  it.each(['shared-container-viewer', 'plan-explore-chat', 'code-review-chat'])(
+    'refuses read-only or reserved %s before either decision path',
+    async (id) => {
+      await expect(
+        commands.updateCoworkSettings({ projectId: id }),
+      ).rejects.toMatchObject({
+        name: 'CoworkWorkspaceRecordRefusedError',
+        reason: 'invalid-request',
+      });
+      expect(session).not.toHaveBeenCalled();
+      expect(dispatcher.instruction).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['a malformed revision', { ...request, expectedRevision: -1 }],
+    [
+      'a non-string preset name',
+      { projectId, presets: [{ ...preset, name: 7 }] },
+    ],
+    [
+      'a non-string preset description',
+      { projectId, presets: [{ ...preset, description: ['x'] }] },
+    ],
+  ])(
+    'refuses %s as invalid-request, sending and writing nothing',
+    async (_label, save) => {
+      await expect(
+        commands.updateCoworkSettings(save as never),
+      ).rejects.toMatchObject({
+        name: 'CoworkWorkspaceRecordRefusedError',
+        reason: 'invalid-request',
+      });
+      expect(instruction).not.toHaveBeenCalled();
+      expect(dispatcher.instruction).not.toHaveBeenCalled();
+      untouched();
+    },
+  );
+
+  it('keeps the chat-project:update bridge grant, projection and dispatcher key', async () => {
+    const bridge = bridgeCaller(new FakeSender(12), 'controller');
+    const remoteDispatch = jest.fn(() => {
+      const projection = takeWorkspaceMetadataProjection(operation);
+      if (!projection) throw new Error('Missing Cowork projection');
+      projection.outcome = { value: { workspaceId: projectId } };
+      return Promise.resolve();
+    });
+    const remote = projectedWorkspaceGuardedCommands({
+      caller: bridge,
+      dispatcher: { instruction: remoteDispatch } as never,
+    });
+    await expect(
+      remote.updateCoworkSettings({ projectId, description: 'After' }),
+    ).resolves.toEqual({ workspaceId: projectId });
+    expect(remoteDispatch).toHaveBeenCalledWith(
+      operation,
+      {
+        workspaceId: projectId,
+        settings: { description: 'After' },
+        _meta: { idempotencyKey: expect.any(String) as string },
+      },
+      {
+        caller: { ...bridge, grants: ['core.workspace.write'] },
+        metadata: { idempotencyKey: expect.any(String) as string },
+      },
+    );
+    expect(session).not.toHaveBeenCalled();
   });
 });

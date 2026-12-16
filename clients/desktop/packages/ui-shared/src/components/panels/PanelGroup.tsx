@@ -19,7 +19,10 @@ import {
   computeDropTarget,
   type DropTargetResult,
 } from '../../panels/drop-geometry';
-import { scheduleWindowAnimationFrame } from '../../lib/window-registry';
+import {
+  scheduleWindowAnimationFrame,
+  scheduleWindowTimeout,
+} from '../../lib/window-registry';
 import type {
   PanelContentProps,
   PanelDropEdge,
@@ -247,6 +250,14 @@ const AdoptedPanelTabContent = memo(function AdoptedPanelTabContent({
 const TITLE_EDGE_SCAN_LIMIT = 400;
 
 /**
+ * How long after a tab switch content reading "at its top" keeps the divider.
+ * Content can mount after the switch and reach its position later (a chat
+ * mounts once visible, then pins to its newest message), so its first
+ * layouts look like a list at its top. Covers that settling.
+ */
+const TITLE_EDGE_SWITCH_SETTLE_MS = 250;
+
+/**
  * Whether any rendered scroller meeting the title strip is scrolled down.
  * Walks only rendered elements whose top meets the strip: a scroller that
  * meets it has only such ancestors inside the body, so the walk stays near
@@ -413,18 +424,50 @@ function PanelGroupComponent({
   // the top. Adopted content reapplies its own scroll offset after the move,
   // so it is measured again on the next frame. Scrolls are measured the same
   // way, at most once a frame, rather than from the event's target.
+  //
+  // Right after a tab switch, or after a group hidden behind a maximized
+  // sibling is shown again, the content may not have reached its position
+  // yet, so for a moment it reads as at its top. Hiding the divider then
+  // would blink it off and back on. Until the content settles, only a
+  // scrolled reading applies; whether it is at its top is decided after.
   const tracksTitleEdge = tabStyle === 'fill';
   const [contentScrolled, setContentScrolled] = useState(false);
+  const titleEdgePanelIdRef = useRef(group.activePanelId);
+  const titleEdgeHiddenRef = useRef(false);
   useLayoutEffect(() => {
     const body = bodyRef.current;
     if (!tracksTitleEdge || body === null) return undefined;
+    // A group hidden behind a maximized sibling has no layout to measure:
+    // keep the last reading and measure again once it is shown.
+    if (!isGroupVisible) {
+      titleEdgeHiddenRef.current = true;
+      return undefined;
+    }
+    const shownAgain = titleEdgeHiddenRef.current;
+    titleEdgeHiddenRef.current = false;
+    const switchedTab = titleEdgePanelIdRef.current !== group.activePanelId;
+    titleEdgePanelIdRef.current = group.activePanelId;
+    const settles = switchedTab || shownAgain;
     // Set before the frame is requested and cleared by its callback, so it
     // stays correct where the frame runs synchronously (no rAF).
     let frameScheduled = false;
     let scheduledFrame: IDisposable | null = null;
+    let settling = settles;
     const measure = (): void => {
-      setContentScrolled(isTitleStripScrollerScrolled(body));
+      const scrolled = isTitleStripScrollerScrolled(body);
+      if (!scrolled && settling) return;
+      setContentScrolled(scrolled);
     };
+    const settleTimer = settles
+      ? scheduleWindowTimeout(
+          body,
+          () => {
+            settling = false;
+            measure();
+          },
+          TITLE_EDGE_SWITCH_SETTLE_MS,
+        )
+      : null;
     const measureNextFrame = (): void => {
       // Coalesce: one pending measurement serves every event until it runs.
       if (frameScheduled) return;
@@ -446,12 +489,13 @@ function PanelGroupComponent({
     });
     return (): void => {
       scheduledFrame?.dispose();
+      settleTimer?.dispose();
       body.removeEventListener('scroll', measureNextFrame, { capture: true });
       body.removeEventListener(PANEL_CONTENT_ADOPTED_EVENT, measureNextFrame, {
         capture: true,
       });
     };
-  }, [tracksTitleEdge, group.activePanelId, collapsedEdge]);
+  }, [tracksTitleEdge, isGroupVisible, group.activePanelId, collapsedEdge]);
 
   // Latest-render snapshot so the one-shot observer sees current values.
   const dropSnapshotRef = useRef({ group, callbacks });

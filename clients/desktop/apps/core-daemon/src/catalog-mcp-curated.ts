@@ -14,7 +14,11 @@ import {
   createCoreCatalogMcpCuratedHandlers,
 } from '@canopy/core-runtime/node/catalog/mcp-curated-handlers';
 import { createCoreRemoteImageCache } from '@canopy/core-runtime/node/catalog/mcp-remote-image-cache';
-import { createDaemonMcpRemovalHost } from '@canopy/core-runtime/node/catalog/mcp-removal-core';
+import {
+  createDaemonMcpRemovalHost,
+  type DaemonMcpRemovalPreferences,
+} from '@canopy/core-runtime/node/catalog/mcp-removal-core';
+import type { McpServerDiskRepository } from '@canopy/core-runtime/node/catalog/mcp-servers';
 import { createCoreMcpRemovalHandlers } from '@canopy/core-runtime/node/catalog/mcp-removal-handlers';
 import {
   assertExpectedCloudAccount,
@@ -28,6 +32,8 @@ import {
   CORE_CATALOG_MCP_CURATED_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_MCP_CURATED_QUERY_DEFINITIONS,
   CORE_CATALOG_MCP_CURATED_STREAM_DEFINITIONS,
+  CORE_CATALOG_MCP_REMOVAL_DAEMON_INSTRUCTION_DEFINITIONS,
+  CORE_CATALOG_MCP_REMOVAL_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_MCP_REMOVAL_QUERY_DEFINITIONS,
   CORE_CATALOG_MCP_REMOVAL_SCHEMA_REVISIONS,
   CORE_CATALOG_RECOMMENDED_CONNECTORS_INSTRUCTION_DEFINITIONS,
@@ -56,6 +62,7 @@ import {
   createCapabilitySetupRelayHandlers,
   type CapabilitySetupRelay,
 } from './catalog-capability-setup';
+import { createDaemonMcpServerRepository } from './mcp-servers';
 
 const WEB_CORE_CONNECTIONS_PATH = '/api/cloud/core/connections';
 const CONNECTION_TOKEN_PREFIX = 'cwc_';
@@ -89,6 +96,9 @@ export const CORE_CATALOG_MCP_CURATED_OPERATIONS: readonly string[] = [
   ...Object.keys(CORE_CATALOG_MCP_CURATED_INSTRUCTION_DEFINITIONS),
   ...Object.keys(CORE_CATALOG_MCP_CURATED_STREAM_DEFINITIONS),
   ...Object.keys(CORE_CATALOG_MCP_REMOVAL_QUERY_DEFINITIONS),
+  // CAN-10223: forced removal and its confirm step (MCP_REMOVAL_GRANT).
+  ...Object.keys(CORE_CATALOG_MCP_REMOVAL_INSTRUCTION_DEFINITIONS),
+  ...Object.keys(CORE_CATALOG_MCP_REMOVAL_DAEMON_INSTRUCTION_DEFINITIONS),
   'core.catalog.recommendedConnectors.list',
   'core.catalog.recommendedConnectors.dismiss',
   'core.catalog.suggestedBots.hide',
@@ -177,6 +187,16 @@ export interface DaemonCatalogMcpCuratedOptions {
     params: CatalogRecommendedConnectorsUseHereParams,
     context: CanopyHandlerContext,
   ) => Promise<CatalogRecommendedConnectorsUseHereResult>;
+  /**
+   * The `core.catalog.mcpServer` module's locked repository (CAN-10223), so
+   * removal and the server writes share one instance and lock. Without it
+   * (tests), this module builds its own locked one.
+   */
+  readonly mcpServerRepository?: McpServerDiskRepository;
+  /** The daemon's preference document, once composed (removal pointers). */
+  readonly removalPreferences?: () => DaemonMcpRemovalPreferences | undefined;
+  /** After a forced removal's custody: drop the server's cached health. */
+  readonly onMcpServerCustody?: (serverId: string) => void;
 }
 
 type PluginsUpdateOutcome = {
@@ -719,9 +739,18 @@ export function createDaemonCatalogMcpCurated(
 
   const removalHandlers = createCoreMcpRemovalHandlers(
     createDaemonMcpRemovalHost({
-      dataRoot: options.dataRoot,
-      secureFiles: options.secureFiles,
+      repository:
+        options.mcpServerRepository ??
+        createDaemonMcpServerRepository(options.dataRoot, {
+          secureFiles: options.secureFiles,
+        }),
       readPendingUninstallServerIds,
+      ...(options.removalPreferences && {
+        preferences: options.removalPreferences,
+      }),
+      ...(options.onMcpServerCustody && {
+        onCustody: options.onMcpServerCustody,
+      }),
     }),
   );
 
@@ -988,7 +1017,7 @@ export function createDaemonCatalogMcpCurated(
     definitions: {
       queries: {
         ...CORE_CATALOG_MCP_CURATED_QUERY_DEFINITIONS,
-        // Both removal reads. No force or credential-clearing delete here.
+        // Both removal reads (CAN-9911 T15a).
         ...CORE_CATALOG_MCP_REMOVAL_QUERY_DEFINITIONS,
         'core.catalog.recommendedConnectors.list':
           CORE_CATALOG_RECOMMENDED_CONNECTORS_QUERY_DEFINITIONS[
@@ -1010,6 +1039,11 @@ export function createDaemonCatalogMcpCurated(
           ],
         // CAN-9911: the organization-admin capability setup writes.
         ...CAPABILITY_SETUP_RELAY_INSTRUCTION_DEFINITIONS,
+        // CAN-10223: forced removal (custody) and its daemon-only confirm
+        // step, under MCP_REMOVAL_GRANT. No credential is cleared here:
+        // Electron main clears the OAuth tokens it holds between the two.
+        ...CORE_CATALOG_MCP_REMOVAL_INSTRUCTION_DEFINITIONS,
+        ...CORE_CATALOG_MCP_REMOVAL_DAEMON_INSTRUCTION_DEFINITIONS,
       },
       streams: CORE_CATALOG_MCP_CURATED_STREAM_DEFINITIONS,
     },
@@ -1023,6 +1057,8 @@ export function createDaemonCatalogMcpCurated(
         ...curatedHandlers.instructions,
         'core.catalog.suggestedBots.hide': hideSuggestedBot,
         ...capabilitySetupHandlers.instructions,
+        ...removalHandlers.instructions,
+        ...removalHandlers.daemonInstructions,
       },
       streams: curatedHandlers.streams,
     },

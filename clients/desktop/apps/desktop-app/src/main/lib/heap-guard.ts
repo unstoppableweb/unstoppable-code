@@ -3,7 +3,6 @@ import type { HeapGuard } from '@canopy/core-runtime/node/heap-guard';
 import { dropGitHubPullRequestReadCache } from '@canopy/desktop-shared/node/github/github-pr-read-model';
 import { dropGitHubMergeQueueReadCache } from '@canopy/desktop-shared/node/github/merge-queue-read-model';
 import { dropPullRequestListingCache } from './github-pr-listing';
-import { dropGitHubRepoListCache } from './github-repo-listing';
 import { logMainProcessInfo, logMainProcessWarn } from './main-process-logging';
 
 let activeGuard: HeapGuard | undefined;
@@ -27,12 +26,6 @@ export function startHeapGuard(): void {
         priority: 'low',
         order: 10,
         shed: dropPullRequestListingCache,
-      },
-      {
-        id: 'main:github-repo-listing',
-        priority: 'low',
-        order: 20,
-        shed: dropGitHubRepoListCache,
       },
       {
         id: 'main:github-pr-read-model',

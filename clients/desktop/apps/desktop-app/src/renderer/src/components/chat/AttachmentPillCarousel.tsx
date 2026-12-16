@@ -14,11 +14,17 @@ import {
 import { LinearLogo } from '@canopy/ui-shared/icons';
 import { useHorizontalOverflowScroll } from '@canopy/ui-shared/lib';
 import { isCloudAttachmentPath } from '@/cloud-chats/cloud-chat-attachments';
-import { useAttachmentHover } from '@/hooks/useAttachmentHover';
 import { useFilePreview } from '@/hooks/useFilePreview';
-import { IMAGE_FILENAME, PREVIEWABLE_IMAGE_FILENAME } from '@/lib/file-type';
-import { AttachmentPreviewPopover } from '@/components/shared/AttachmentPreviewPopover';
-import { useDesktopMediaViewer } from '@/components/shared/useDesktopMediaViewer';
+import {
+  IMAGE_FILENAME,
+  PREVIEWABLE_IMAGE_FILENAME,
+  VIDEO_FILENAME,
+} from '@/lib/file-type';
+import {
+  useDesktopMediaViewer,
+  type DesktopMediaTarget,
+} from '@/components/shared/useDesktopMediaViewer';
+import { isStagedDraftAttachment } from '@/lib/draftAttachmentStaging';
 import { FileTypeIcon } from '@canopy/ui-shared/icons';
 import {
   AttachmentCardTile,
@@ -32,26 +38,35 @@ interface AttachmentPillCarouselProps {
   onRemove: (absolutePath: string) => void;
   /** Tiles that lead the strip (the code selections staged on the draft). */
   leading?: ReactNode;
+  /**
+   * The scope an attachment was imported under, which the media viewer reads
+   * a video through when its tile opens the viewer. Without it, or when it
+   * has no answer, the chat's own target. Hosts pass it because their import
+   * scope need not be that target: Home's draft, a pulled-out chat's own
+   * worktree.
+   */
+  viewerTargetFor?: (absolutePath: string) => DesktopMediaTarget | undefined;
 }
 
 /** Characters of a text file shown on its card: about its first lines. */
 const TEXT_SNIPPET_LENGTH = 400;
 
 /**
- * An attachment the strip shows as its picture: an image the preview handler
- * can draw. It has no hover card; clicking it opens the media viewer.
+ * What the strip shows as a picture: an image the preview handler can draw,
+ * or a video as its first frame. Clicking either opens the media viewer.
  */
-function isPicture(attachment: AttachmentMeta): boolean {
-  return (
-    attachment.promptKind !== 'linear-ticket' &&
-    PREVIEWABLE_IMAGE_FILENAME.test(attachment.filename)
-  );
+function mediaKind(attachment: AttachmentMeta): 'image' | 'video' | null {
+  if (attachment.promptKind === 'linear-ticket') return null;
+  if (PREVIEWABLE_IMAGE_FILENAME.test(attachment.filename)) return 'image';
+  if (VIDEO_FILENAME.test(attachment.filename)) return 'video';
+  return null;
 }
 
 /**
- * One attachment: an image as a square thumbnail, any other file as a card
- * with a glimpse of its content above its name. An image given `onOpen`
- * opens in the media viewer, growing out of its tile (`lightbox`).
+ * One attachment: an image as a square thumbnail, a video as the same square
+ * of its first frame under a play mark, any other file as a card with a
+ * glimpse of its content above its name. A picture given `onOpen` opens in
+ * the media viewer, growing out of its tile (`lightbox`).
  */
 function AttachmentTile({
   attachment,
@@ -64,9 +79,15 @@ function AttachmentTile({
 }): JSX.Element {
   // A Linear ticket is a generated prompt file: its card names the ticket.
   const previewable = attachment.promptKind !== 'linear-ticket';
-  const state = useFilePreview(attachment.absolutePath, previewable);
+  const video = mediaKind(attachment) === 'video';
+  const state = useFilePreview(attachment.absolutePath, previewable, {
+    videoFrame: video,
+  });
   const preview = state.status === 'ready' ? state.preview : null;
+  // A video keeps its square tile and play mark even where the OS draws no
+  // frame for it.
   const image =
+    video ||
     preview?.kind === 'image' ||
     (state.status === 'loading' &&
       previewable &&
@@ -76,6 +97,7 @@ function AttachmentTile({
     return (
       <ComposerImageTile
         src={preview?.kind === 'image' ? preview.content : null}
+        kind={video ? 'video' : 'image'}
         alt={attachment.filename}
         edgeTestId="attachment-image-edge"
         {...(onOpen === undefined ? {} : { onOpen })}
@@ -129,23 +151,16 @@ function AttachmentTile({
 /**
  * The composer's attachments: a strip of tiles that scrolls sideways (a plain
  * mouse wheel pans it too), led by any code selections. Hovering a tile shows
- * its remove button in the corner and, for a file, a larger preview above it.
- * Clicking an image opens the composer's images in the media viewer at that
- * one, the way a sent message's pictures open; an image has no hover card.
+ * its remove button in the corner. Clicking an image or a video opens the
+ * composer's images and videos in the media viewer at that one, the way a
+ * sent message's pictures open.
  */
 export const AttachmentPillCarousel = memo(function AttachmentPillCarousel({
   attachments,
   onRemove,
   leading,
+  viewerTargetFor,
 }: AttachmentPillCarouselProps): JSX.Element {
-  const {
-    hoveredPath,
-    anchorRef,
-    handleMouseEnter,
-    handleMouseLeave,
-    popoverMouseEnter,
-    popoverMouseLeave,
-  } = useAttachmentHover();
   const strip = useHorizontalOverflowScroll<HTMLDivElement>();
   const chatTarget = useContext(ChatMarkdownFileTargetContext);
   const {
@@ -153,33 +168,38 @@ export const AttachmentPillCarousel = memo(function AttachmentPillCarousel({
     viewer,
     tileLightbox,
   } = useDesktopMediaViewer(chatTarget ?? undefined);
-  // The composer's images, in attach order: the viewer's set. A cloud
-  // chat's attachment has no file on this computer for the viewer to read
-  // (its picture is only the cached thumbnail), so it opens nothing.
+  // The composer's images and videos, in attach order: the viewer's set. A
+  // cloud chat's attachment has no file on this computer for the viewer to
+  // read (its picture is only the cached thumbnail), so it opens nothing.
+  // Nor does a video staged in a Cowork draft's private app data: the viewer
+  // reads videos through workspace file roots, which do not reach it, so its
+  // tile shows its frame without opening.
   const pictures = useMemo(
     () =>
-      attachments.flatMap((attachment) =>
-        isPicture(attachment) && !isCloudAttachmentPath(attachment.absolutePath)
-          ? [{ absolutePath: attachment.absolutePath, kind: 'image' as const }]
-          : [],
-      ),
-    [attachments],
+      attachments.flatMap((attachment) => {
+        const kind = mediaKind(attachment);
+        const { absolutePath } = attachment;
+        // Each item carries its own import scope, so moving through the set
+        // reads every video where it lives.
+        const viewerTarget = viewerTargetFor?.(absolutePath);
+        return kind !== null &&
+          !isCloudAttachmentPath(absolutePath) &&
+          !(kind === 'video' && isStagedDraftAttachment(absolutePath))
+          ? [
+              {
+                absolutePath,
+                kind,
+                ...(viewerTarget === undefined ? {} : { target: viewerTarget }),
+              },
+            ]
+          : [];
+      }),
+    [attachments, viewerTargetFor],
   );
   const placeOf = useCallback(
     (absolutePath: string): number =>
       pictures.findIndex((picture) => picture.absolutePath === absolutePath),
     [pictures],
-  );
-
-  const hoveredAttachment = hoveredPath
-    ? attachments.find((a) => a.absolutePath === hoveredPath)
-    : undefined;
-
-  const onTileMouseEnter = useCallback(
-    (attachment: AttachmentMeta, e: React.MouseEvent<HTMLDivElement>): void => {
-      handleMouseEnter(attachment.absolutePath, e.currentTarget);
-    },
-    [handleMouseEnter],
   );
 
   return (
@@ -197,21 +217,11 @@ export const AttachmentPillCarousel = memo(function AttachmentPillCarousel({
         {attachments.map((attachment) => {
           const { absolutePath } = attachment;
           const place = placeOf(absolutePath);
-          // A picture is its own preview: no hover card, no name tooltip.
-          const hoverable = !isPicture(attachment);
           return (
             <div
               key={absolutePath}
               className="group relative shrink-0"
               data-testid="attachment-pill"
-              {...(hoverable
-                ? {
-                    title: attachment.filename,
-                    onMouseEnter: (e: React.MouseEvent<HTMLDivElement>): void =>
-                      onTileMouseEnter(attachment, e),
-                    onMouseLeave: handleMouseLeave,
-                  }
-                : {})}
             >
               <AttachmentTile
                 attachment={attachment}
@@ -230,16 +240,6 @@ export const AttachmentPillCarousel = memo(function AttachmentPillCarousel({
             </div>
           );
         })}
-        {hoveredPath && (
-          <AttachmentPreviewPopover
-            absolutePath={hoveredPath}
-            filename={hoveredAttachment?.filename}
-            anchorRef={anchorRef}
-            placement="above"
-            onMouseEnter={popoverMouseEnter}
-            onMouseLeave={popoverMouseLeave}
-          />
-        )}
       </div>
       {viewer}
     </>

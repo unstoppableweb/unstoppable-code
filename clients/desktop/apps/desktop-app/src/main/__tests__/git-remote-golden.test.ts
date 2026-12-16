@@ -69,6 +69,8 @@ import {
   isHostAbsolute,
 } from '@canopy/core-platform/git-read/host';
 import { createDaemonLocalRepositoryModule } from '@canopy/core-runtime/node/workspace/local-repositories';
+import { retryDesktopDaemonFilesConnection } from '../canopy-runtime/electron-daemon-files-access';
+import { waitForElectronDaemonRetryLease } from '../canopy-runtime/electron-daemon-retry-lease';
 import { leaseElectronW5RecordPort } from '../canopy-runtime/electron-w5-record-port';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 import { createDaemonGitWriteRoute } from '../canopy-runtime/daemon-git-write-route';
@@ -1626,6 +1628,7 @@ describe('CAN-9912 pre-flight reads on the real connection service: per-session 
   /** Scripted next attaches; an empty script connects a new client. */
   let attaches: Attach[] = [];
   let attachCount = 0;
+  const leaseListeners = new Set<() => void>();
   /** Runs as acquire() observes a session, before its final checks. */
   let onSessionHook: (() => void) | undefined;
   /** Runs inside each `reached` notification an attach sends. */
@@ -1802,9 +1805,21 @@ describe('CAN-9912 pre-flight reads on the real connection service: per-session 
           if (event.kind === 'reached') onReachedHook?.();
         },
         onSession: () => onSessionHook?.(),
+        onLeaseActive: () => {
+          for (const listener of leaseListeners) listener();
+        },
       });
     route.resetDaemonLocalRepositorySessionForTests();
+    leaseListeners.clear();
     spies.push(
+      jest
+        .spyOn(access, 'onElectronDaemonLeaseActive')
+        .mockImplementation((listener) => {
+          leaseListeners.add(listener);
+          return (): void => {
+            leaseListeners.delete(listener);
+          };
+        }),
       jest
         .spyOn(access, 'getElectronDaemonConnections')
         .mockImplementation(() => service),
@@ -2164,6 +2179,115 @@ describe('CAN-9912 pre-flight reads on the real connection service: per-session 
       doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'],
     });
   };
+
+  it('CAN-9909: Try again waits for both the Files and W5 leases to become active again', async () => {
+    const lifetime = createElectronDaemonCallerLifetime();
+    spies.push(
+      jest
+        .spyOn(access, 'getElectronDaemonCallerLifetime')
+        .mockReturnValue(lifetime),
+    );
+    const sender = {
+      id: 7,
+      isDestroyed: (): boolean => false,
+      on: jest.fn(),
+      removeListener: jest.fn(),
+    };
+    const retry = (): ReturnType<typeof retryDesktopDaemonFilesConnection> =>
+      retryDesktopDaemonFilesConnection(sender, {
+        ...callerFor('electron-web-contents:7'),
+        authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+      });
+    const port = leaseElectronW5RecordPort();
+    try {
+      await port.transport.commit(commit);
+      await expect(retry()).resolves.toMatchObject({ state: 'ok' });
+      expect(clients).toHaveLength(2);
+      const gates = clients.map((client, index) => {
+        const held = gate();
+        client.acquireGate = held.promise;
+        client.evict?.(`lease-${index}`);
+        return held;
+      });
+      await turns();
+      daemon.noteFallback('workspace_records', 'host_unavailable');
+      const pending = retry();
+      await turns();
+      expect(daemon.getStatus().retry).toBe('running');
+      expect(leaseListeners.size).toBe(2);
+      gates[0].open();
+      await turns();
+      expect(daemon.getStatus().retry).toBe('running');
+      expect(leaseListeners.size).toBe(1);
+      gates[1].open();
+      await expect(pending).resolves.toMatchObject({
+        state: 'ok',
+        retry: 'idle',
+      });
+      expect(leaseListeners.size).toBe(0);
+      await expect(port.transport.commit(commit)).resolves.toEqual(applied);
+    } finally {
+      port.close();
+      lifetime.disposeAll();
+    }
+  });
+
+  it.each(['failed', 'timeout'] as const)(
+    'CAN-9909: a %s lease ends the wait and removes both listeners',
+    async (outcome) => {
+      fakeLeaseClock();
+      const owner = new AbortController();
+      try {
+        const session = await service.get(
+          callerFor('electron-main:files'),
+          owner.signal,
+        );
+        const acquire = Promise.withResolvers<void>();
+        if (outcome === 'failed') {
+          clients[0].acquireGate = acquire.promise;
+          clients[0].evict?.('lease-0');
+          await turns();
+        }
+        const remove = jest.spyOn(session.signal, 'removeEventListener');
+        // Keep the timeout case pending even when the real connection renews.
+        const waiting = waitForElectronDaemonRetryLease(
+          outcome === 'failed'
+            ? session
+            : {
+                ...session,
+                lease: { ...session.lease, state: 'reconnecting' },
+              },
+        );
+        const [listener] = leaseListeners;
+        expect(listener).toBeDefined();
+        const timeout =
+          localRepositoryClient.CANOPY_CONNECTION_DEFAULTS.deliveryTimeoutMs;
+        const failure = expect(waiting).rejects.toThrow(
+          outcome === 'failed' ? /lease ended/ : /Timed out/,
+        );
+        if (outcome === 'failed') {
+          acquire.reject(
+            new CanopyClientError({
+              kind: 'unavailable',
+              message: 'Lease refused.',
+              retry: { kind: 'never' },
+            }),
+          );
+        } else {
+          await jest.advanceTimersByTimeAsync(timeout - 1);
+          expect(leaseListeners.size).toBe(1);
+          await jest.advanceTimersByTimeAsync(1);
+        }
+        await failure;
+        if (outcome === 'failed') expect(session.lease.state).toBe('failed');
+        expect(leaseListeners.size).toBe(0);
+        expect(remove).toHaveBeenCalledWith('abort', listener);
+      } finally {
+        owner.abort();
+        jest.useRealTimers();
+      }
+    },
+  );
 
   it('CAN-9912 lease fence: W5 recovery blocks initial acquire and eviction re-acquire without cleanup replay', async () => {
     const owner = new AbortController();
@@ -4867,15 +4991,76 @@ describe('pull request writes fail closed on a pre-send daemon outage (CAN-9913 
     }
   });
 
-  it('still writes in process for a Remote Control bridge, an unselected host or an unadvertised write', async () => {
-    let lifecycle = register('win32');
+  /**
+   * R1 DEBT (CAN-9913, Ruling 15:41 Dec 15): every caller main's dispatcher
+   * admitted takes the daemon on main's own session, as a window does.
+   */
+  const FORWARDED: ReadonlyArray<[string, CanopyCallerDescriptor]> = [
+    ['Remote Control bridge', REMOTE],
+    [
+      'relay surface',
+      {
+        ...WINDOW,
+        principalId: 'local-desktop-renderer:main',
+        clientInstanceId: 'renderer-relay:00000000-0000-4000-8000-000000000003',
+      },
+    ],
+    [
+      'agent action',
+      { ...WINDOW, interfaceKind: 'mcp', clientInstanceId: 'agent-action:1' },
+    ],
+    ['CLI wire caller', { ...WINDOW, interfaceKind: 'cli' }],
+    ['another authority', { ...WINDOW, authorityId: 'another-authority' }],
+  ];
+
+  it.each(OSES)(
+    '%s: every caller main admitted writes on the daemon once, never in process (R1)',
+    async (os) => {
+      const lifecycle = register(os);
+      for (const [name, caller] of FORWARDED) {
+        mockInstruction.mockClear();
+        for (const op of OPS)
+          expect([name, op, await attempt(lifecycle, op, caller)]).toEqual([
+            name,
+            op,
+            { answer: ANSWER, inProcess: false },
+          ]);
+        expect(mockInstruction.mock.calls.map(([op]) => op)).toEqual(OPS);
+      }
+      expect(inProcess).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(OSES)(
+    '%s: a latched daemon refuses every admitted caller with no in-process write, and the pre-close preflight refuses too',
+    async (os) => {
+      const lifecycle = register(os);
+      latched = true;
+      for (const [name, caller] of FORWARDED) {
+        for (const op of OPS)
+          expect([name, op, await attempt(lifecycle, op, caller)]).toEqual([
+            name,
+            op,
+            refused(op),
+          ]);
+        await expect(
+          writeRoute.preflightPullRequestLifecycleWrite(),
+        ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      }
+      expect(inProcess).not.toHaveBeenCalled();
+      expect(mockGet).not.toHaveBeenCalled();
+      expect(mockInstruction).not.toHaveBeenCalled();
+      expect(prepare).not.toHaveBeenCalled();
+    },
+  );
+
+  it('still writes in process on an unselected host or for an unadvertised write (R5)', async () => {
+    let lifecycle = register('win32', {
+      darwin: true,
+      linux: true,
+      win32: false,
+    });
     latched = true;
-    for (const op of OPS)
-      expect([op, await attempt(lifecycle, op, REMOTE)]).toEqual([
-        op,
-        expect.objectContaining({ inProcess: true }),
-      ]);
-    lifecycle = register('win32', { darwin: true, linux: true, win32: false });
     for (const op of OPS)
       expect([op, await attempt(lifecycle, op)]).toEqual([
         op,

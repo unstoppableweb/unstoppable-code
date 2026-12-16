@@ -91,7 +91,7 @@ function ChatsCard({
 
 /**
  * `/account/appearance`: how chats look and behave, saved on the account.
- * It holds "Chat detail", the same picture tiles desktop shows under
+ * It holds "Chat detail", the same picker desktop shows under
  * Settings → Appearance, and, while Labs "Steer by default" is on, "When a
  * turn is running" (CAN-7352), which loads on its own. The chat detail
  * level shows its requested value while the save runs and goes back if the

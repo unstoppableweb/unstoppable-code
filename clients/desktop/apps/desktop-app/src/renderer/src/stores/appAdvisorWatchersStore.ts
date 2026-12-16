@@ -1,5 +1,5 @@
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
-import { create } from 'zustand';
+import { create, type StoreApi } from 'zustand';
 import type {
   AppAdvisorWatcherChatFiringHoldRequest,
   AppAdvisorWatcherCreateRequest,
@@ -146,6 +146,15 @@ function pruneDeleteErrors(
 let completedRefreshInFlight = false;
 let completedRefreshQueued = false;
 
+// Each bridge read creates new arrays. Chat and tray selectors subscribe to
+// both lists, so keep an empty result stable across mounts and broadcasts.
+function watcherList(
+  previous: AppAdvisorWatcherSummary[],
+  next: AppAdvisorWatcherSummary[],
+): AppAdvisorWatcherSummary[] {
+  return previous.length === 0 && next.length === 0 ? previous : next;
+}
+
 /**
  * Best-effort refresh of the completed-fire history. Separate from the
  * visible-list flow so a missing bridge method (older preload, unit tests)
@@ -157,7 +166,7 @@ let completedRefreshQueued = false;
  * single follow-up read that reflects the latest broadcast.
  */
 async function refreshCompletedWatchers(
-  set: (partial: Partial<AppAdvisorWatchersStore>) => void,
+  set: StoreApi<AppAdvisorWatchersStore>['setState'],
 ): Promise<void> {
   const api =
     typeof window !== 'undefined' ? window.api?.appAdvisor : undefined;
@@ -169,7 +178,12 @@ async function refreshCompletedWatchers(
   completedRefreshInFlight = true;
   try {
     const completedWatchers = await api.listCompletedWatchers();
-    set({ completedWatchers });
+    set((state) => ({
+      completedWatchers: watcherList(
+        state.completedWatchers,
+        completedWatchers,
+      ),
+    }));
   } catch {
     // Keep the previous history snapshot on failure.
   } finally {
@@ -199,7 +213,7 @@ export const useAppAdvisorWatchersStore = create<AppAdvisorWatchersStore>(
       }
       return api.onWatchersChanged((next) => {
         set((state) => ({
-          watchers: next,
+          watchers: watcherList(state.watchers, next),
           hydrated: true,
           deleteErrors: pruneDeleteErrors(state.deleteErrors, next),
         }));
@@ -217,7 +231,7 @@ export const useAppAdvisorWatchersStore = create<AppAdvisorWatchersStore>(
       try {
         const watchers = await api.listWatchers();
         set((state) => ({
-          watchers,
+          watchers: watcherList(state.watchers, watchers),
           loading: false,
           hydrated: true,
           error: null,
