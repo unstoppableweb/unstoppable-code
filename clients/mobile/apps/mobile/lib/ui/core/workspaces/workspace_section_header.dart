@@ -1,10 +1,17 @@
 import 'package:flutter/material.dart';
+import 'package:mobile/core/design-system/icon-button/canopy_icon_button.dart';
 import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
+import 'package:mobile/core/design-system/pressable/canopy_pressable.dart';
 import 'package:mobile/core/design-system/skeleton/canopy_skeleton.dart';
+import 'package:mobile/ui/core/design_tokens.dart';
+import 'package:mobile/ui/core/motion.dart';
 import 'package:mobile/ui/core/typography.dart';
+import 'package:mobile/ui/core/workspaces/project_tint.dart';
 
-/// Project header shared by mobile computer navigation flows.
+/// A project's header, the top of its card in mobile computer navigation:
+/// its glyph on its color, its name over what it holds, a new chat button
+/// and a chevron that turns as it opens. A tap opens or closes it in place.
 class WorkspaceSectionHeader extends StatelessWidget {
   const WorkspaceSectionHeader({
     super.key,
@@ -20,107 +27,92 @@ class WorkspaceSectionHeader extends StatelessWidget {
   });
   final String id, name, itemLabel;
   final CanopyGlyph icon;
-  final Color accent;
+
+  /// The project's color; null draws it in the secondary ink, as temporary
+  /// projects are.
+  final Color? accent;
   final bool collapsed, createTaskEnabled;
   final VoidCallback onToggle;
   final VoidCallback? onCreateTask;
+
+  /// The glyph tile's size; a card's rail runs under its center.
+  static const double tileSize = 36;
+
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Padding(
-          padding: const EdgeInsets.symmetric(vertical: 4),
-          child: CanopySkeletonSurface(
-            color: theme.colorScheme.surfaceContainerLow,
-            radius: 12,
-            child: Material(
-              color: theme.colorScheme.surfaceContainerLow,
-              borderRadius: BorderRadius.circular(12),
-              child: InkWell(
-                onTap: onToggle,
-                borderRadius: BorderRadius.circular(12),
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(10, 8, 4, 8),
-                  child: Row(
+    final colors = AppColors.of(context);
+    return Semantics(
+      expanded: !collapsed,
+      child: CanopyPressable(
+        onTap: onToggle,
+        pressedScale: 0.99,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 60),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 10, 4, 10),
+            child: Row(
+              children: [
+                CanopySkeletonBlock(
+                  radius: tileSize * 0.31,
+                  child: ProjectGlyphTile(
+                    glyph: icon,
+                    tint: ProjectTint.of(context, accent),
+                    size: tileSize,
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      CanopySkeletonBlock(
-                        radius: 8,
-                        child: Container(
-                          width: 32,
-                          height: 32,
-                          decoration: BoxDecoration(
-                            color: accent.withValues(alpha: 0.18),
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: Center(
-                            child: CanopyIcon(
-                              glyph: icon,
-                              size: 20,
-                              tint: accent,
-                            ),
-                          ),
+                      Text(
+                        name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: AppTypography.strongTitle.copyWith(
+                          color: colors.foreground,
                         ),
                       ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              name,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.titleSmall?.copyWith(
-                                fontWeight: AppTypography.emphasisWeight,
-                                fontVariations:
-                                    AppTypography.emphasisVariations,
-                              ),
-                            ),
-                            Text(
-                              itemLabel,
-                              style: theme.textTheme.bodySmall?.copyWith(
-                                color: theme.colorScheme.onSurfaceVariant,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      if (onCreateTask case final createTask?)
-                        IconButton(
-                          key: ValueKey('create-task-$id'),
-                          icon: CanopyIcon(
-                            tint: theme.colorScheme.onSurfaceVariant,
-                            glyph: CanopyGlyph.plusMedium,
-                            size: 20,
-                          ),
-                          tooltip: 'New task in $name',
-                          constraints: const BoxConstraints(
-                            minWidth: 48,
-                            minHeight: 48,
-                          ),
-                          color: theme.colorScheme.onSurfaceVariant,
-                          onPressed: createTaskEnabled ? createTask : null,
-                        ),
-                      SizedBox(
-                        width: 36,
-                        child: CanopyIcon(
-                          glyph: collapsed
-                              ? CanopyGlyph.chevronRightMedium
-                              : CanopyGlyph.chevronDownMedium,
-                          size: 20,
-                          tint: theme.colorScheme.onSurfaceVariant,
+                      Text(
+                        itemLabel,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: AppTypography.bodySmall.copyWith(
+                          color: colors.foregroundSecondary,
                         ),
                       ),
                     ],
                   ),
                 ),
-              ),
+                if (onCreateTask case final createTask?)
+                  CanopyIconButton(
+                    key: ValueKey('create-task-$id'),
+                    glyph: CanopyGlyph.plusMedium,
+                    tooltip: 'New task in $name',
+                    size: CanopyIconButtonSize.small,
+                    tint: colors.foregroundSecondary,
+                    onPressed: createTaskEnabled ? createTask : null,
+                  ),
+                SizedBox(
+                  width: 36,
+                  child: AnimatedRotation(
+                    turns: collapsed ? 0 : 0.25,
+                    duration: AppMotion.reduced(context)
+                        ? Duration.zero
+                        : AppMotion.standard,
+                    curve: AppMotion.ease,
+                    child: CanopyIcon(
+                      glyph: CanopyGlyph.chevronRightMedium,
+                      size: 20,
+                      tint: colors.foregroundSecondary,
+                    ),
+                  ),
+                ),
+              ],
             ),
           ),
         ),
-      ],
+      ),
     );
   }
 }

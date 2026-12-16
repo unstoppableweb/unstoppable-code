@@ -300,6 +300,10 @@ class ConnectionView {
   /// hello (CAN-10102); none means "Orchestrator".
   final String? orchestratorName;
 
+  /// The avatar the person picked for the computer's Orchestrator, from
+  /// its hello (CAN-10020): an icon or emoji only; none means its own mark.
+  final BotGlyphView? orchestratorGlyph;
+
   const ConnectionView({
     required this.computerId,
     required this.phase,
@@ -312,6 +316,7 @@ class ConnectionView {
     required this.session,
     required this.voiceCall,
     this.orchestratorName,
+    this.orchestratorGlyph,
   });
 
   @override
@@ -326,7 +331,8 @@ class ConnectionView {
       reconnectNoticeVisible.hashCode ^
       session.hashCode ^
       voiceCall.hashCode ^
-      orchestratorName.hashCode;
+      orchestratorName.hashCode ^
+      orchestratorGlyph.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -343,7 +349,8 @@ class ConnectionView {
           reconnectNoticeVisible == other.reconnectNoticeVisible &&
           session == other.session &&
           voiceCall == other.voiceCall &&
-          orchestratorName == other.orchestratorName;
+          orchestratorName == other.orchestratorName &&
+          orchestratorGlyph == other.orchestratorGlyph;
 }
 
 enum LinkPhase {

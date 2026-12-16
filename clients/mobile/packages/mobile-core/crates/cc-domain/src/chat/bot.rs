@@ -3,6 +3,8 @@
 //! `@canopy/protocol/remote-control`). Display only. Reading it never fails
 //! the chat state: an invalid glyph or one of an unknown kind becomes the
 //! default glyph, and an invalid `bot` is dropped. Older computers send none.
+//! An image avatar comes as the default glyph plus `imageUrl`, where the
+//! cloud stores it (CAN-10020); an invalid URL is dropped.
 use crate::dart::{Dv, DvMap};
 
 /// The theme colors an icon or emoji glyph may use (`BOT_THEME_COLORS`).
@@ -24,6 +26,9 @@ pub const BOT_IMAGE_MAX_BYTES: usize = 128 * 1024;
 
 /// Longest Bot name, in UTF-16 units after trimming (`BOT_NAME_MAX_LENGTH`).
 pub const BOT_NAME_MAX_LENGTH: usize = 40;
+
+/// Longest Bot picture URL (`REMOTE_BOT_IMAGE_URL_MAX_LENGTH`).
+pub const BOT_IMAGE_URL_MAX_LENGTH: usize = 2048;
 
 const ICON_NAME_MAX_LENGTH: usize = 64;
 const EMOJI_MAX_LENGTH: usize = 32;
@@ -58,6 +63,11 @@ pub enum BotGlyph {
     Image {
         media_type: String,
         data: String,
+    },
+    /// An image avatar the cloud stores at this https URL
+    /// ([`bot_image_url`]). A host that can't load it shows the default mark.
+    ImageUrl {
+        url: String,
     },
 }
 
@@ -176,6 +186,72 @@ fn valid_glyph(map: &DvMap) -> Option<BotGlyph> {
     }
 }
 
+/// A Bot picture's URL (`RemoteBotImageUrlSchema`): an absolute https URL
+/// of printable ASCII within the length limit, with a host and no user
+/// info, so the phone never sends credentials to it. `None` otherwise.
+///
+/// Stricter than the computer's WHATWG `URL` check where it matters here:
+/// printable ASCII only (an unencoded IDN host is refused; the cloud's
+/// storage URLs are ASCII), a host of URL host characters, and a numeric
+/// port. Host syntax beyond that is left to the phone's fetch, which fails
+/// closed.
+pub fn bot_image_url(value: &Dv) -> Option<String> {
+    let url = value.as_str()?;
+    if url.len() > BOT_IMAGE_URL_MAX_LENGTH || !url.bytes().all(|b| b.is_ascii_graphic()) {
+        return None;
+    }
+    let rest = url
+        .get(..8)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("https://"))
+        .map(|_| &url[8..])?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains(['@', '\\']) {
+        return None;
+    }
+    // A bracketed IPv6 host holds colons of its own.
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(inner) => {
+            let (host, rest) = inner.split_once(']')?;
+            let port = if rest.is_empty() {
+                None
+            } else {
+                Some(rest.strip_prefix(':')?)
+            };
+            (host, port)
+        }
+        None => match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        },
+    };
+    let host_ok = !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':' | b'%'));
+    let port_ok =
+        port.is_none_or(|port| port.is_empty() || port.parse::<u16>().is_ok_and(|port| port > 0));
+    (host_ok && port_ok).then(|| url.to_owned())
+}
+
+/// Whether `project_id` is a Bot's own project: the Orchestrator's
+/// (`app-advisor`) or a custom Bot's (`bot--` and its ULID), as
+/// `botIdForProjectId` reads it.
+pub fn is_bot_project(project_id: &str) -> bool {
+    project_id == "app-advisor"
+        || project_id
+            .strip_prefix("bot--")
+            .is_some_and(|ulid| is_bot_id(&format!("bot_{ulid}")))
+}
+
+/// A glyph, or its picture's URL when one is sent beside it; anything
+/// invalid or of an unknown kind is [`BotGlyph::Default`].
+pub fn bot_glyph_with_image(glyph: &Dv, image_url: &Dv) -> BotGlyph {
+    match bot_image_url(image_url) {
+        Some(url) => BotGlyph::ImageUrl { url },
+        None => bot_glyph(glyph),
+    }
+}
+
 /// A glyph; anything invalid or of an unknown kind is [`BotGlyph::Default`].
 pub fn bot_glyph(value: &Dv) -> BotGlyph {
     as_map(value)
@@ -194,6 +270,6 @@ pub fn bot_identity(value: &Dv) -> Option<BotIdentity> {
     Some(BotIdentity {
         bot_id: bot_id.to_owned(),
         name: name.to_owned(),
-        glyph: bot_glyph(map.get("glyph")),
+        glyph: bot_glyph_with_image(map.get("glyph"), map.get("imageUrl")),
     })
 }

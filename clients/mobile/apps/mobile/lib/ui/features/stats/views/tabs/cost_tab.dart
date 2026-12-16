@@ -1,21 +1,21 @@
 import 'package:flutter/material.dart';
+import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/data/protocol/generated/usage.dart';
+import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/format.dart';
 import 'package:mobile/ui/features/stats/stats_aggregation.dart';
-import 'package:mobile/ui/features/stats/views/widgets/breakdown_table.dart';
 import 'package:mobile/ui/features/stats/views/widgets/stacked_bar_time_series.dart';
+import 'package:mobile/ui/features/stats/views/widgets/stats_header.dart';
+import 'package:mobile/ui/features/stats/views/widgets/stats_palette.dart';
 import 'package:mobile/ui/features/stats/views/widgets/stats_section.dart';
-import 'package:mobile/ui/features/stats/views/widgets/stats_tab_list.dart';
-
-enum _CostDim { provider, model }
+import 'package:mobile/ui/features/stats/views/widgets/stats_share_list.dart';
 
 const String _costDisclaimer =
     "Standard list price for these AI interactions. What you're actually "
     'billed may differ on subscription plans.';
 
-/// Observed cost over time with a Provider|Model toggle: a folded stacked
-/// chart of `totalCostUsd` per bucket, the list-price disclaimer, and a
-/// `[key | observed cost]` breakdown table sorted by total desc.
+/// Observed cost over time by provider or model: a stacked chart of
+/// `totalCostUsd` per bucket with the list-price note, then each key's share.
 class CostTab extends StatefulWidget {
   const CostTab({super.key, required this.usage});
 
@@ -26,16 +26,14 @@ class CostTab extends StatefulWidget {
 }
 
 class _CostTabState extends State<CostTab> {
-  _CostDim _dim = _CostDim.provider;
+  StatsDimension _dimension = StatsDimension.provider;
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
     final usage = widget.usage;
-    final buckets = _dim == _CostDim.provider
+    final buckets = _dimension == StatsDimension.provider
         ? usage.costByProvider
         : usage.costByModel;
-
     final series = foldTopKeys(
       pivotBuckets<TelemetryCostBucket>(
         buckets,
@@ -46,60 +44,61 @@ class _CostTabState extends State<CostTab> {
       ),
     );
     final breakdown = aggregateCostBreakdown(buckets);
-    final dimLabel = _dim == _CostDim.provider ? 'provider' : 'model';
-
-    return StatsTabList(
+    final total = breakdown.fold<double>(0, (sum, row) => sum + row.total);
+    final brightness = Theme.of(context).brightness;
+    final fallback = AppColors.of(context).foregroundMuted;
+    return StatsSectionBody(
       children: [
-        // Title and toggle are stacked (not a single Row) so the long title and
-        // the Provider/Model control never contend for width and overflow on a
-        // phone.
-        const SectionTitle('Observed cost over time'),
-        const SizedBox(height: 8),
-        Align(
-          alignment: Alignment.centerLeft,
-          child: SegmentedButton<_CostDim>(
-            segments: const [
-              ButtonSegment(value: _CostDim.provider, label: Text('Provider')),
-              ButtonSegment(value: _CostDim.model, label: Text('Model')),
-            ],
-            selected: {_dim},
-            onSelectionChanged: (selection) =>
-                setState(() => _dim = selection.first),
-          ),
-        ),
-        const SizedBox(height: 8),
-        Text(
-          _costDisclaimer,
-          style: theme.textTheme.labelSmall?.copyWith(
-            color: theme.colorScheme.onSurfaceVariant,
-          ),
-        ),
-        const SizedBox(height: 12),
-        StackedBarTimeSeries(
-          series: series,
-          granularity: usage.range.granularity,
-        ),
-        const SizedBox(height: 24),
-        SectionTitle('Observed cost by $dimLabel'),
-        const SizedBox(height: 8),
-        if (breakdown.isEmpty)
-          Text(
-            'No observed cost recorded for this range.',
-            style: theme.textTheme.bodyMedium?.copyWith(
-              color: theme.colorScheme.onSurfaceVariant,
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const StatsHeading('Observed cost over time'),
+            StatsDimensionControl(
+              selected: _dimension,
+              onChanged: (next) => setState(() => _dimension = next),
             ),
-          )
-        else
-          BreakdownTable(
-            keyHeader: dimLabel,
-            rowKeys: [for (final row in breakdown) row.key],
-            columns: [
-              BreakdownColumn(
-                header: 'Observed cost',
-                valueForRow: (i) => formatCurrency(breakdown[i].total),
+            const SizedBox(height: 12),
+            StackedBarTimeSeries(
+              series: series,
+              granularity: usage.range.granularity,
+              totalLabel: 'observed',
+              valueFormatter: formatCurrency,
+              axisFormatter: (value) => '\$${formatCompact(value)}',
+              footnote: _costDisclaimer,
+            ),
+          ],
+        ),
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            StatsHeading('By ${_dimension.label.toLowerCase()}'),
+            if (breakdown.isEmpty)
+              const StatsEmptyCard(
+                glyph: CanopyGlyph.dollar,
+                message: 'No observed cost recorded for this range.',
+              )
+            else
+              StatsShareList(
+                rows: [
+                  for (final row in breakdown)
+                    (
+                      label: row.key,
+                      value: row.total,
+                      valueLabel: formatCurrency(row.total),
+                      detail: total <= 0
+                          ? null
+                          : '${formatPercent(row.total, total)} of observed cost',
+                      color: statsKeyColor(
+                        series,
+                        row.key,
+                        brightness,
+                        fallback: fallback,
+                      ),
+                    ),
+                ],
               ),
-            ],
-          ),
+          ],
+        ),
       ],
     );
   }

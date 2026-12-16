@@ -12,11 +12,8 @@ import 'package:mobile/ui/core/launch_view.dart';
 import 'package:mobile/ui/core/typography.dart';
 
 import 'voice_mode_controller.dart';
+import 'voice_mode_presentation.dart';
 import 'voice_mode_state.dart';
-
-/// The Orchestrator's project, whose chats show its default glyph when the
-/// computer predates sending the chat's Bot.
-const _orchestratorProjectId = 'app-advisor';
 
 /// Who the person is talking to in a [size] square: the chat's Bot glyph;
 /// for an Orchestrator chat from a computer that sends none, the
@@ -37,7 +34,7 @@ class VoiceModeIdentity extends StatelessWidget {
   Widget build(BuildContext context) {
     final bot = this.bot;
     if (bot != null) return BotGlyph(value: bot.glyph, size: size);
-    if (projectId == _orchestratorProjectId) {
+    if (projectId == voiceOrchestratorProjectId) {
       return BotGlyph(value: const BotGlyphView.default_(), size: size);
     }
     return ExcludeSemantics(
@@ -54,23 +51,28 @@ class VoiceModeIdentity extends StatelessWidget {
   }
 }
 
-/// The voice view's focal point: [identity] inside a ring that swells with
-/// the microphone's level while the person talks and with the computer's
-/// while it speaks. Dashed while the agent thinks or handed-off work runs, a
-/// progress ring while the speech models download, and still with a muted
-/// badge while muted. It animates between level samples with a ticker, and
-/// holds still with animations off, while muted and while the app is paused
-/// (no frames are drawn then).
+/// The voice view's focal point: [identity] as a [size] tile inside an aura
+/// that is the call's level meter. Its rings and glow swell with the
+/// microphone's level while the person talks (in the info blue) and with the
+/// computer's while it speaks (in the special purple). A slowly turning
+/// dashed ring while the agent thinks or handed-off work runs, a progress
+/// ring while connecting or downloading the speech models, and still with a
+/// muted badge while muted. Below 64px it draws a compact single ring for
+/// the bar. It animates with a ticker only while a level or the dashed ring
+/// moves, holds still with animations off (still colored by who talks), and
+/// draws nothing while the app is paused (no frames are drawn then).
 class VoiceModeFocal extends StatefulWidget {
   const VoiceModeFocal({
     super.key,
     required this.controller,
     required this.identity,
-    this.size = 168,
+    this.size = 132,
   });
 
   final VoiceModeController controller;
   final Widget identity;
+
+  /// The identity tile's side; the aura spreads around it.
   final double size;
 
   @override
@@ -81,7 +83,11 @@ class _VoiceModeFocalState extends State<VoiceModeFocal>
     with SingleTickerProviderStateMixin {
   late final Ticker _ticker = createTicker(_tick);
   final _level = ValueNotifier<double>(0);
+  final _turn = ValueNotifier<double>(0);
   bool _animationsOff = false;
+
+  /// One turn of the dashed ring takes this long.
+  static const _turnPeriod = Duration(seconds: 12);
 
   @override
   void initState() {
@@ -106,9 +112,15 @@ class _VoiceModeFocalState extends State<VoiceModeFocal>
     _sync();
   }
 
-  /// Which level drives the ring now, or null while it rests.
+  bool get _dashed {
+    final state = widget.controller.state;
+    return state.phase == VoiceModePhase.thinking ||
+        (state.phase == VoiceModePhase.listening && state.handoffWorking);
+  }
+
+  /// Which level drives the aura now, or null while it rests.
   double Function()? get _source {
-    if (_animationsOff) return null;
+    if (_animationsOff || _dashed) return null;
     final controller = widget.controller;
     return switch (controller.state.phase) {
       VoiceModePhase.listening => () => controller.inputLevel,
@@ -119,16 +131,22 @@ class _VoiceModeFocalState extends State<VoiceModeFocal>
 
   void _sync() {
     if (!mounted) return;
-    final moving = _source != null;
+    final moving = _source != null || (_dashed && !_animationsOff);
     if (moving && !_ticker.isActive) {
       _ticker.start();
     } else if (!moving && _ticker.isActive) {
       _ticker.stop();
-      _level.value = 0;
     }
+    if (_source == null) _level.value = 0;
   }
 
-  void _tick(Duration _) {
+  void _tick(Duration elapsed) {
+    if (_dashed) {
+      _turn.value =
+          elapsed.inMilliseconds %
+          _turnPeriod.inMilliseconds /
+          _turnPeriod.inMilliseconds;
+    }
     final source = _source;
     if (source == null) return;
     // Ease toward the latest sample: levels arrive about every 100 ms.
@@ -142,6 +160,7 @@ class _VoiceModeFocalState extends State<VoiceModeFocal>
     widget.controller.removeListener(_sync);
     _ticker.dispose();
     _level.dispose();
+    _turn.dispose();
     super.dispose();
   }
 
@@ -150,66 +169,96 @@ class _VoiceModeFocalState extends State<VoiceModeFocal>
     final colors = AppColors.of(context);
     final state = widget.controller.state;
     final size = widget.size;
-    final ring = colors.accent;
-    final dashed =
-        state.phase == VoiceModePhase.thinking ||
-        (state.phase == VoiceModePhase.listening && state.handoffWorking);
+    final compact = size < 64;
+    final box = size * (compact ? 1.5 : 1.8);
     final muted = state.phase == VoiceModePhase.muted;
     final percent = state.downloadPercent;
-    final Widget outline = switch (state.phase) {
+    // The person in the info blue; the agent, and its thinking or
+    // handed-off work, in the special purple.
+    final tint = voiceModeTalker(state) == VoiceModeTalker.person && !_dashed
+        ? colors['fg-info']
+        : colors['fg-special'];
+    final Widget aura = switch (state.phase) {
       VoiceModePhase.preparing || VoiceModePhase.connecting => SizedBox.square(
-        dimension: size,
+        dimension: size * (compact ? 1.3 : 1.36),
         child: CircularProgressIndicator(
           key: const ValueKey('voice-mode-focal-progress'),
           value: percent == null ? (_animationsOff ? 0 : null) : percent / 100,
-          strokeWidth: 3,
-          color: ring,
+          strokeWidth: compact ? 2 : 3,
+          strokeCap: StrokeCap.round,
+          color: colors.foreground,
           backgroundColor: colors.border,
         ),
       ),
-      _ when dashed => CustomPaint(
-        size: Size.square(size),
-        painter: _DashedRing(color: ring),
+      // The dashes are painted once and turned as a layer, so the slow turn
+      // composites each frame instead of repainting the ring.
+      _ when _dashed => ValueListenableBuilder<double>(
+        valueListenable: _turn,
+        builder: (context, turn, ring) =>
+            Transform.rotate(angle: turn * 2 * math.pi, child: ring),
+        child: RepaintBoundary(
+          child: CustomPaint(
+            size: Size.square(box),
+            painter: _Aura(
+              tile: size,
+              color: tint,
+              level: 0,
+              compact: compact,
+              dashedTurn: 0,
+            ),
+          ),
+        ),
+      ),
+      _ when muted => CustomPaint(
+        size: Size.square(box),
+        painter: _Aura(
+          tile: size,
+          color: colors.border,
+          level: 0,
+          compact: compact,
+          glow: false,
+        ),
       ),
       _ => ValueListenableBuilder<double>(
         valueListenable: _level,
-        builder: (context, level, child) => Transform.scale(
-          scale: 1 + level * 0.18,
-          child: Opacity(
-            opacity: muted ? 0.4 : 0.5 + level * 0.5,
-            child: child,
-          ),
-        ),
-        child: Container(
-          width: size,
-          height: size,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            border: Border.all(color: muted ? colors.border : ring, width: 3),
+        builder: (context, level, _) => CustomPaint(
+          size: Size.square(box),
+          painter: _Aura(
+            tile: size,
+            color: tint,
+            level: level,
+            compact: compact,
           ),
         ),
       ),
     };
+    final badge = compact ? 16.0 : 32.0;
     return Column(
       mainAxisSize: MainAxisSize.min,
       spacing: 8,
       children: [
         SizedBox.square(
           key: const ValueKey('voice-mode-focal'),
-          dimension: size * 1.2,
+          dimension: box,
           child: Stack(
             alignment: Alignment.center,
+            clipBehavior: Clip.none,
             children: [
-              outline,
-              widget.identity,
+              aura,
+              SizedBox.square(
+                dimension: size,
+                child: FittedBox(child: widget.identity),
+              ),
               if (muted)
                 Positioned(
-                  // On the ring, down and to the right.
-                  right: math.max(0, size * 0.25 - 16),
-                  bottom: math.max(0, size * 0.25 - 16),
+                  // On the tile's corner, down and to the right.
+                  right: (box - size) / 2 - badge / 3,
+                  bottom: (box - size) / 2 - badge / 3,
                   child: Container(
                     key: const ValueKey('voice-mode-focal-muted'),
-                    padding: EdgeInsets.all(size >= 96 ? 6 : 1),
+                    width: badge,
+                    height: badge,
+                    alignment: Alignment.center,
                     decoration: BoxDecoration(
                       color: colors['bg-destructive'],
                       shape: BoxShape.circle,
@@ -217,7 +266,7 @@ class _VoiceModeFocalState extends State<VoiceModeFocal>
                     ),
                     child: CanopyIcon(
                       glyph: CanopyGlyph.microphoneOff,
-                      size: size >= 96 ? 20 : 14,
+                      size: compact ? 10 : 16,
                       tint: colors['fg-emphasis'],
                     ),
                   ),
@@ -230,6 +279,7 @@ class _VoiceModeFocalState extends State<VoiceModeFocal>
             '$percent%',
             style: AppTypography.bodySmall.copyWith(
               color: colors.foregroundMuted,
+              fontFeatures: const [FontFeature.tabularFigures()],
             ),
           ),
       ],
@@ -237,26 +287,92 @@ class _VoiceModeFocalState extends State<VoiceModeFocal>
   }
 }
 
-class _DashedRing extends CustomPainter {
-  const _DashedRing({required this.color});
+/// The aura around a [tile]-sized identity: a soft glow and concentric
+/// rings in [color] that grow and brighten with [level], or a dashed ring
+/// turned by [dashedTurn] (a fraction of a full turn). Rings start clear of
+/// the tile's rounded corners.
+class _Aura extends CustomPainter {
+  const _Aura({
+    required this.tile,
+    required this.color,
+    required this.level,
+    required this.compact,
+    this.glow = true,
+    this.dashedTurn,
+  });
 
+  final double tile;
   final Color color;
+  final double level;
+  final bool compact;
+  final bool glow;
+  final double? dashedTurn;
 
   @override
   void paint(Canvas canvas, Size size) {
+    final center = size.center(Offset.zero);
+    final half = tile / 2;
+    if (glow) {
+      final radius = half * (compact ? 1.4 : 1.5 + 0.35 * level);
+      canvas.drawCircle(
+        center,
+        radius,
+        Paint()
+          ..shader = RadialGradient(
+            colors: [
+              color.withValues(alpha: (compact ? 0.22 : 0.26) + 0.3 * level),
+              color.withValues(alpha: 0),
+            ],
+            stops: const [0.45, 1],
+          ).createShader(Rect.fromCircle(center: center, radius: radius)),
+      );
+    }
+    final turn = dashedTurn;
+    if (turn != null) {
+      _dashes(canvas, center, half * 1.3, turn);
+      return;
+    }
+    final stroke = compact ? 2.0 : 1.5;
+    final rings = compact ? 1 : 2;
+    for (var i = 0; i < rings; i++) {
+      final radius = compact
+          ? half * (1.28 + 0.12 * level)
+          : half * (1.28 + 0.2 * i) + half * (0.08 + 0.12 * i) * level;
+      final alpha = compact
+          ? 0.7 + 0.3 * level
+          : (0.6 - 0.25 * i) * (0.55 + 0.45 * level);
+      canvas.drawCircle(
+        center,
+        radius,
+        Paint()
+          ..color = color.withValues(alpha: alpha)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = stroke,
+      );
+    }
+  }
+
+  void _dashes(Canvas canvas, Offset center, double radius, double turn) {
     final paint = Paint()
       ..color = color
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 3
+      ..strokeWidth = compact ? 2 : 3
       ..strokeCap = StrokeCap.round;
-    final rect = Offset.zero & size;
-    const dashes = 24;
-    const sweep = 2 * math.pi / dashes;
+    final rect = Rect.fromCircle(center: center, radius: radius);
+    final dashes = compact ? 12 : 28;
+    final sweep = 2 * math.pi / dashes;
+    final start = turn * 2 * math.pi;
     for (var i = 0; i < dashes; i++) {
-      canvas.drawArc(rect.deflate(1.5), i * sweep, sweep * 0.55, false, paint);
+      canvas.drawArc(rect, start + i * sweep, sweep * 0.5, false, paint);
     }
   }
 
   @override
-  bool shouldRepaint(_DashedRing old) => old.color != color;
+  bool shouldRepaint(_Aura old) =>
+      old.tile != tile ||
+      old.color != color ||
+      old.level != level ||
+      old.compact != compact ||
+      old.glow != glow ||
+      old.dashedTurn != dashedTurn;
 }

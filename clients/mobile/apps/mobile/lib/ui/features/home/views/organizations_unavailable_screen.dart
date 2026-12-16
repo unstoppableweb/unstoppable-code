@@ -3,6 +3,11 @@ import 'dart:async';
 import 'package:mobile/core/design-system/app-bar/canopy_app_bar.dart';
 import 'package:mobile/core/design-system/app-bar/canopy_scaffold.dart';
 import 'package:flutter/material.dart';
+import 'package:mobile/core/design-system/button/canopy_button.dart';
+import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
+import 'package:mobile/ui/core/design_tokens.dart';
+import 'package:mobile/ui/core/typography.dart';
+import 'package:mobile/ui/core/workspaces/project_tint.dart';
 import 'package:provider/provider.dart';
 import 'package:mobile/ui/features/auth/view_models/auth_view_model.dart';
 import 'package:mobile/ui/core/navigation/home_navigation_scope.dart';
@@ -28,45 +33,48 @@ class OrganizationsUnavailableScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
+    final colors = AppColors.of(context);
     return CanopyScaffold(
       appBar: CanopyAppBar(
         leading: HomeMenuButton.maybeOf(context, designSystem: true),
         content: const Text('Members'),
       ),
       body: Builder(
-        builder: (context) => Padding(
-          padding: CanopyScaffold.contentPaddingOf(context),
-          child: Center(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 24),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    Icons.cloud_off_outlined,
-                    size: 48,
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
-                  const SizedBox(height: 16),
-                  Text(
-                    "Couldn't load your organizations",
-                    style: theme.textTheme.titleLarge,
-                    textAlign: TextAlign.center,
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    'Check your connection and try again.',
-                    style: theme.textTheme.bodyMedium?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
-                    ),
-                    textAlign: TextAlign.center,
-                  ),
-                  const SizedBox(height: 24),
-                  const _RetryButton(),
-                ],
+        builder: (context) => SingleChildScrollView(
+          padding:
+              CanopyScaffold.contentPaddingOf(context) +
+              const EdgeInsets.fromLTRB(20, 16, 20, 24),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: ProjectGlyphTile(
+                  glyph: CanopyGlyph.cloud,
+                  tint: ProjectTint.of(context, null),
+                  size: 48,
+                ),
               ),
-            ),
+              const SizedBox(height: 20),
+              Semantics(
+                header: true,
+                child: Text(
+                  "Couldn't load your organizations",
+                  style: AppTypography.largeTitle.copyWith(
+                    color: colors.foreground,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                'Check your connection and try again.',
+                style: AppTypography.bodyLarge.copyWith(
+                  color: colors.foregroundSecondary,
+                ),
+              ),
+              const SizedBox(height: 28),
+              const _RetryButton(),
+            ],
           ),
         ),
       ),
@@ -88,19 +96,11 @@ class _RetryButton extends StatelessWidget {
     final isLoading = context.select<AuthViewModel, bool>(
       (auth) => auth.isLoadingOrganizations,
     );
-    if (isLoading) {
-      return const Padding(
-        padding: EdgeInsets.symmetric(vertical: 8),
-        child: SizedBox(
-          height: 24,
-          width: 24,
-          child: CircularProgressIndicator(strokeWidth: 2),
-        ),
-      );
-    }
-    return FilledButton(
+    return CanopyButton(
+      label: 'Retry',
+      expand: true,
+      loading: isLoading,
       onPressed: () => unawaited(_retry(context)),
-      child: const Text('Retry'),
     );
   }
 

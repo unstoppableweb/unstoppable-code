@@ -1,23 +1,17 @@
 import 'package:flutter/material.dart';
-import 'package:mobile/ui/core/typography.dart';
+import 'package:mobile/core/design-system/card/canopy_card.dart';
+import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
+import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:mobile/data/protocol/generated/usage.dart';
+import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/format.dart';
+import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/features/stats/stats_aggregation.dart';
+import 'package:mobile/ui/features/stats/views/widgets/stats_metric_tile.dart';
 import 'package:mobile/ui/features/stats/views/widgets/stats_section.dart';
-import 'package:mobile/ui/features/stats/views/widgets/stats_tab_list.dart';
-import 'package:mobile/ui/features/stats/views/widgets/status_badge.dart';
 
-/// Fixed height of a headline tile, grown with the user's text
-/// scale so the label/value/trend stack cannot overflow at accessibility sizes.
-double _headlineCardHeight(BuildContext context) {
-  final textScale = MediaQuery.textScalerOf(
-    context,
-  ).scale(1).clamp(1.0, double.infinity).toDouble();
-  return 120 * textScale;
-}
-
-/// The organization Overview: server-driven headline card grid plus the Most
-/// Expensive Runs list. Output matches the pre-tabs screen exactly.
+/// The Overview: the leading headline as a hero with its sparkline, the
+/// other headlines two to a row, then the most expensive runs.
 class OverviewTab extends StatelessWidget {
   const OverviewTab({super.key, required this.usage});
 
@@ -25,174 +19,162 @@ class OverviewTab extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final runs = usage.mostExpensiveRuns;
-
-    return StatsTabList(
+    final headline = usage.headline;
+    final runs = usage.mostExpensiveRuns.take(10).toList();
+    if (headline.isEmpty && runs.isEmpty) {
+      return const StatsEmptyCard(
+        glyph: CanopyGlyph.chart4,
+        message: 'No activity for this range.',
+      );
+    }
+    final rest = headline.skip(1).toList();
+    return StatsSectionBody(
       children: [
-        Text(
-          rangeLabel(usage.range),
-          style: theme.textTheme.labelMedium?.copyWith(
-            color: theme.colorScheme.onSurfaceVariant,
-          ),
-        ),
-        const SizedBox(height: 12),
-        LayoutBuilder(
-          builder: (context, constraints) => GridView(
-            shrinkWrap: true,
-            physics: const NeverScrollableScrollPhysics(),
-            // Phones retain the established two-up layout, including narrow
-            // 320px viewports. Tablets can add columns while keeping cards
-            // compact. A width-derived `childAspectRatio` made each card as
-            // tall as it was wide (~325px on an iPad).
-            gridDelegate: constraints.maxWidth < 600
-                ? SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: 2,
-                    mainAxisSpacing: 12,
-                    crossAxisSpacing: 12,
-                    mainAxisExtent: _headlineCardHeight(context),
-                  )
-                : SliverGridDelegateWithMaxCrossAxisExtent(
-                    maxCrossAxisExtent: 280,
-                    mainAxisSpacing: 12,
-                    crossAxisSpacing: 12,
-                    mainAxisExtent: _headlineCardHeight(context),
-                  ),
+        if (headline.isNotEmpty)
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: 12,
             children: [
-              for (final card in usage.headline) _HeadlineCard(card: card),
+              StatsHeroMetric(
+                card: headline.first,
+                series: headlineSeries(usage, headline.first),
+              ),
+              for (var i = 0; i < rest.length; i += 2)
+                IntrinsicHeight(
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    spacing: 12,
+                    children: [
+                      Expanded(child: StatsMetricTile(card: rest[i])),
+                      if (i + 1 < rest.length)
+                        Expanded(child: StatsMetricTile(card: rest[i + 1]))
+                      else
+                        const Spacer(),
+                    ],
+                  ),
+                ),
             ],
           ),
-        ),
-        if (runs.isNotEmpty) ...[
-          const SizedBox(height: 24),
-          const SectionTitle('Most expensive runs'),
-          const SizedBox(height: 4),
-          for (final run in runs.take(10)) _ExpensiveRunRow(run: run),
-        ],
+        if (runs.isNotEmpty)
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const StatsHeading('Most expensive runs'),
+              CanopyCard(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 6),
+                  child: Column(
+                    children: [for (final run in runs) _RunRow(run: run)],
+                  ),
+                ),
+              ),
+            ],
+          ),
       ],
     );
   }
 }
 
-class _HeadlineCard extends StatelessWidget {
-  const _HeadlineCard({required this.card});
-
-  final TelemetryHeadlineCard card;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final trend = formatTrend(card.value, card.previousValue);
-
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Text(
-              card.label,
-              style: theme.textTheme.labelMedium?.copyWith(
-                color: theme.colorScheme.onSurfaceVariant,
-              ),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-            Text(
-              formatHeadlineValue(card.value, card.unit),
-              style: theme.textTheme.headlineSmall?.copyWith(
-                fontWeight: AppTypography.emphasisWeight,
-                fontVariations: AppTypography.emphasisVariations,
-              ),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-            Text(
-              trend ?? '—',
-              style: theme.textTheme.labelSmall?.copyWith(
-                color: theme.colorScheme.onSurfaceVariant,
-              ),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _ExpensiveRunRow extends StatelessWidget {
-  const _ExpensiveRunRow({required this.run});
+class _RunRow extends StatelessWidget {
+  const _RunRow({required this.run});
 
   final TelemetryExpensiveRun run;
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final muted = theme.textTheme.labelSmall?.copyWith(
-      color: theme.colorScheme.onSurfaceVariant,
+    final colors = AppColors.of(context);
+    final tone = turnStatusTone(run.status);
+    final ink = statusToneInk(context, tone);
+    final secondary = AppTypography.bodySmall.copyWith(
+      fontSize: 12,
+      height: 16 / 12,
+      color: colors.foregroundSecondary,
+      fontFeatures: statsFigures,
     );
-
     final meta = [
       run.authorName ?? 'Unknown',
       eventTypeLabel(run.eventType),
       run.branchName,
     ].join(' · ');
-
     final detail = [
-      run.provider,
-      if (run.model != null) run.model!,
+      if (run.model case final model?) model else run.provider,
       '${formatCompact(run.inputTokens + run.outputTokens)} tokens',
-      if (run.durationMs != null) formatDuration(run.durationMs!),
+      if (run.durationMs case final duration?) formatDuration(duration),
       formatRelativeTime(run.startedAtIso),
     ].join(' · ');
-
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 8),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              StatusBadge(status: run.status),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  run.label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.bodyMedium?.copyWith(
-                    fontWeight: AppTypography.emphasisWeight,
-                    fontVariations: AppTypography.emphasisVariations,
+    return MergeSemantics(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 10, 16, 10),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Semantics(
+              label: turnStatusLabel(run.status),
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: statsWash(context, ink),
+                  borderRadius: BorderRadius.circular(AppRadii.md + 1),
+                ),
+                child: SizedBox.square(
+                  dimension: 32,
+                  child: Center(
+                    child: CanopyIcon(
+                      glyph: switch (tone) {
+                        StatusTone.positive => CanopyGlyph.circleCheck,
+                        StatusTone.negative => CanopyGlyph.circleX,
+                        StatusTone.active => CanopyGlyph.loader,
+                        StatusTone.neutral => CanopyGlyph.circleDashed,
+                      },
+                      size: 18,
+                      tint: ink,
+                    ),
                   ),
                 ),
               ),
-              const SizedBox(width: 8),
-              Text(
-                formatCurrency(run.totalCostUsd),
-                style: theme.textTheme.bodyMedium?.copyWith(
-                  fontWeight: AppTypography.emphasisWeight,
-                  fontVariations: AppTypography.emphasisVariations,
-                ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                spacing: 2,
+                children: [
+                  Text(
+                    run.label,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: AppTypography.strong.copyWith(
+                      fontSize: 14,
+                      height: 20 / 14,
+                      color: colors.foreground,
+                    ),
+                  ),
+                  Text(
+                    meta,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: secondary,
+                  ),
+                  Text(
+                    detail,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: secondary.copyWith(color: colors.foregroundMuted),
+                  ),
+                ],
               ),
-            ],
-          ),
-          const SizedBox(height: 4),
-          Text(
-            meta,
-            style: muted,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-          ),
-          Text(
-            detail,
-            style: muted,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-          ),
-        ],
+            ),
+            const SizedBox(width: 12),
+            Text(
+              formatCurrency(run.totalCostUsd),
+              style: AppTypography.heavy.copyWith(
+                fontSize: 15,
+                height: 20 / 15,
+                color: colors.foreground,
+                fontFeatures: statsFigures,
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

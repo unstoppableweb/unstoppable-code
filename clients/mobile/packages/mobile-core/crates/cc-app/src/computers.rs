@@ -15,18 +15,22 @@
 use crate::{
     account::Scope,
     api::{
-        AccountView, AppLifecycle, ConnectionView, Notice, NoticeCode, SavedComputerView, SetupRow,
-        SwitcherRow,
+        AccountView, AppLifecycle, BotGlyphView, ConnectionView, Notice, NoticeCode,
+        SavedComputerView, SetupRow, SwitcherRow,
     },
     bridge::{Inner, RelaySnapshot},
+    chats::Peer as SessionPeer,
     copy::computers::{self as copy, CopyKey},
     error::{Error, Result},
     failures,
     ports::Notice as RelayNotice,
+    push::{Delivery, Filter, Subscription},
 };
+use cc_domain::chat::bot::BotGlyph;
 use cc_domain::computers::{
     self as rules, LinkPhase, SetupInputs, SetupStatus, policy, valid_computer_id,
 };
+use cc_protocol::dto::desktop_value;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -137,13 +141,31 @@ pub(crate) enum Msg {
     ScopeEnded {
         binding: u64,
     },
+    /// `computer` pushed `bots:changed`, or its pushes were dropped: read
+    /// the Orchestrator's name and avatar again (CAN-10020).
+    BotsChanged {
+        computer: String,
+    },
+    /// A `bots:list` read for the Orchestrator's identity of link
+    /// revision `rev` finished; `None` when it failed.
+    OrchestratorRead {
+        epoch: u64,
+        computer: String,
+        rev: u64,
+        reply: Option<Value>,
+    },
 }
+
+/// The pushes the account follows: the Orchestrator's identity cue.
+const PUSHES: [&str; 1] = ["bots:changed"];
 
 /// The service's handle: its inbox and published view.
 #[derive(Clone)]
 pub(crate) struct Handle {
     inbox: mpsc::UnboundedSender<Msg>,
     view: watch::Receiver<Arc<AccountView>>,
+    /// The `bots:changed` pushes; the service lives as long as the core.
+    _pushes: Arc<Subscription>,
 }
 
 impl Handle {
@@ -158,8 +180,29 @@ impl Handle {
             &inner.relay_snapshot(),
         );
         let (publish, view) = watch::channel(Arc::new(actor.view()));
+        let pushes = inbox.clone();
+        let subscription = inner.pushes.subscribe(
+            Filter {
+                computer: None,
+                channels: &PUSHES,
+                unreadable: false,
+                sessions: false,
+            },
+            Box::new(move |delivery| {
+                let computer = match delivery {
+                    Delivery::Push(push) => push.computer.clone(),
+                    Delivery::Lagged { computer, .. } => computer,
+                    Delivery::Opened => return true,
+                };
+                pushes.send(Msg::BotsChanged { computer }).is_ok()
+            }),
+        );
         runtime.spawn(actor.run(rx, publish));
-        Self { inbox, view }
+        Self {
+            inbox,
+            view,
+            _pushes: Arc::new(subscription),
+        }
     }
     pub(crate) fn view(&self) -> watch::Receiver<Arc<AccountView>> {
         self.view.clone()
@@ -232,6 +275,16 @@ struct Link {
     voice_call: bool,
     /// The Orchestrator's custom name from the hello (CAN-10102).
     orchestrator_name: Option<String>,
+    /// The Orchestrator's picked avatar from the hello, or its picture's
+    /// URL from `bots:list` (CAN-10020).
+    orchestrator_glyph: Option<BotGlyph>,
+    /// The link revision whose `bots:list` read is running.
+    orchestrator_read: Option<u64>,
+    /// `orchestrator_glyph` is a picture kept from before the latest hello,
+    /// which only that hello's `bots:list` read may confirm.
+    orchestrator_kept: bool,
+    /// A cue arrived while it ran: read again once it settles.
+    orchestrator_again: bool,
     /// `_target != null`: a computer to reconnect to.
     target: bool,
     recovery_expired: bool,
@@ -260,6 +313,10 @@ impl Link {
             host_name: None,
             voice_call: false,
             orchestrator_name: None,
+            orchestrator_glyph: None,
+            orchestrator_read: None,
+            orchestrator_kept: false,
+            orchestrator_again: false,
             target: false,
             recovery_expired: false,
             revision: 0,
@@ -486,6 +543,7 @@ impl Actor {
             | Msg::ConnectDone { epoch, .. }
             | Msg::CleanupDone { epoch, .. }
             | Msg::Probed { epoch, .. }
+            | Msg::OrchestratorRead { epoch, .. }
                 if epoch != self.epoch => {}
             Msg::Discovered { flow, result, .. } => self.discovered(flow, result),
             Msg::Opened {
@@ -513,6 +571,13 @@ impl Actor {
                     self.find_computers();
                 }
             }
+            Msg::BotsChanged { computer } => self.read_orchestrator(&computer),
+            Msg::OrchestratorRead {
+                computer,
+                rev,
+                reply,
+                ..
+            } => self.orchestrator_read(&computer, rev, reply),
             Msg::Suspended { token } => self.suspended(token),
             Msg::ScopeEnded { binding } => {
                 // The binding of the next scope is not this one's: its
@@ -796,6 +861,7 @@ impl Actor {
             link.host_name = None;
             link.voice_call = false;
             link.orchestrator_name = None;
+            link.orchestrator_glyph = None;
         }
         let (abort, aborted) = watch::channel(false);
         link.connecting = Some(Connecting {
@@ -872,9 +938,96 @@ impl Actor {
         link.host_name = hello["name"].as_str().map(String::from);
         link.voice_call = hello["features"]["voiceCall"] == true;
         link.orchestrator_name = rules::orchestrator_name(hello["orchestratorName"].as_str());
+        // The hello is plain JSON, which `desktop_value` reads as itself. It
+        // never carries a picture: one the link already shows (a resume or
+        // reconnect) stays until the `bots:list` read below settles it, so
+        // it doesn't flicker to the mark.
+        let glyph = rules::orchestrator_glyph(&desktop_value(&hello["orchestratorGlyph"]));
+        link.orchestrator_kept =
+            glyph.is_none() && matches!(link.orchestrator_glyph, Some(BotGlyph::ImageUrl { .. }));
+        if !link.orchestrator_kept {
+            link.orchestrator_glyph = glyph;
+        }
         link.code = None;
         link.phase = LinkPhase::Connected;
         self.recovery_cancel(id);
+        // The hello can't carry a picture's URL, and a computer may have
+        // stored it since: `bots:list` names both (CAN-10020).
+        self.read_orchestrator(id);
+    }
+
+    /// Reads the Orchestrator's name and avatar from `bots:list`
+    /// (`PhoneOrchestratorIdentity`) for an online link; one read at a time.
+    fn read_orchestrator(&mut self, id: &str) {
+        let (Some(inner), Some(scope)) = (self.inner.upgrade(), self.scope.clone()) else {
+            return;
+        };
+        let (epoch, inbox) = (self.epoch, self.inbox.clone());
+        let Some(link) = self.link_mut(id) else {
+            return;
+        };
+        if !link.online() {
+            return;
+        }
+        let rev = link.revision;
+        if link.orchestrator_read == Some(rev) {
+            link.orchestrator_again = true;
+            return;
+        }
+        link.orchestrator_read = Some(rev);
+        link.orchestrator_again = false;
+        let computer = id.to_owned();
+        let sent = inner.request(
+            &SessionPeer::main(computer.clone(), scope),
+            "bots:list",
+            vec![],
+        );
+        tokio::spawn(async move {
+            let reply = match sent {
+                Ok(reply) => reply.await.ok().and_then(Result::ok),
+                Err(_) => None,
+            };
+            let _ = inbox.send(Msg::OrchestratorRead {
+                epoch,
+                computer,
+                rev,
+                reply,
+            });
+        });
+    }
+
+    /// Applies a `bots:list` read's Orchestrator identity to the link it was
+    /// read for. A failed read, or a computer that predates the identity,
+    /// keeps what the link shows, except a picture kept from before the
+    /// hello, which gives way to the hello's own mark.
+    fn orchestrator_read(&mut self, id: &str, rev: u64, reply: Option<Value>) {
+        let Some(link) = self.link_mut(id) else {
+            return;
+        };
+        if link.orchestrator_read != Some(rev) {
+            return;
+        }
+        link.orchestrator_read = None;
+        if rev != link.revision || !link.online() {
+            return;
+        }
+        match reply
+            .as_ref()
+            .and_then(|reply| rules::orchestrator_identity(&desktop_value(reply)))
+        {
+            Some(identity) => {
+                link.orchestrator_name = identity.name;
+                link.orchestrator_glyph = identity.glyph;
+            }
+            // Unconfirmed, a picture kept across the reconnect may have been
+            // Reset meanwhile: the hello's mark stands instead.
+            None if link.orchestrator_kept => link.orchestrator_glyph = None,
+            None => {}
+        }
+        link.orchestrator_kept = false;
+        if std::mem::take(&mut link.orchestrator_again) {
+            self.read_orchestrator(id);
+        }
     }
 
     fn connect_done(&mut self, id: &str, rev: u64, relay_was_open: bool, result: Result<()>) {
@@ -903,6 +1056,7 @@ impl Actor {
                 link.host_name = None;
                 link.voice_call = false;
                 link.orchestrator_name = None;
+                link.orchestrator_glyph = None;
                 link.phase = LinkPhase::Failed;
                 link.recovery_expired = true;
                 link.code = None;
@@ -960,6 +1114,7 @@ impl Actor {
         link.host_name = None;
         link.voice_call = false;
         link.orchestrator_name = None;
+        link.orchestrator_glyph = None;
         self.stop_session(id);
     }
 
@@ -2212,6 +2367,7 @@ impl Actor {
                     session: l.sessions,
                     voice_call: l.voice_call && l.phase == LinkPhase::Connected,
                     orchestrator_name: l.orchestrator_name.clone(),
+                    orchestrator_glyph: l.orchestrator_glyph.as_ref().map(BotGlyphView::from),
                 })
                 .collect(),
         }

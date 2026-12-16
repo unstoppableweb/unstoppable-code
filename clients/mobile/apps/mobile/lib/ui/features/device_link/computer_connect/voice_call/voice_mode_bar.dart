@@ -1,10 +1,10 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
+import 'package:mobile/ui/core/motion.dart';
 import 'package:mobile/ui/core/typography.dart';
 
 import 'voice_mode_controller.dart';
@@ -70,7 +70,7 @@ class VoiceModeBar extends StatelessWidget {
                   child: VoiceModeFocal(
                     controller: controller,
                     identity: identity,
-                    size: 32,
+                    size: 26,
                   ),
                 ),
                 Expanded(
@@ -105,11 +105,12 @@ class VoiceModeBar extends StatelessWidget {
                     ? CanopyGlyph.microphoneOff
                     : CanopyGlyph.microphone,
                 tooltip: muted ? 'Unmute' : 'Mute',
-                tint: muted ? colors['fg-destructive'] : null,
-                background: muted ? colors['bg-destructive-muted'] : null,
+                // Filled while on, as in the view.
+                tint: muted ? colors.background : null,
+                background: muted ? colors.foreground : null,
                 onPressed: state.live
                     ? () {
-                        unawaited(HapticFeedback.selectionClick());
+                        unawaited(AppHaptic.selection.play());
                         unawaited(controller.setMuted(!muted));
                       }
                     : null,
@@ -119,7 +120,10 @@ class VoiceModeBar extends StatelessWidget {
                 glyph: CanopyGlyph.speaker,
                 tooltip: 'Audio output',
                 onPressed: state.live
-                    ? () => unawaited(showVoiceRouteSheet(context, controller))
+                    ? () {
+                        unawaited(AppHaptic.selection.play());
+                        unawaited(showVoiceRouteSheet(context, controller));
+                      }
                     : null,
               ),
               VoiceModeIconButton(
@@ -131,7 +135,7 @@ class VoiceModeBar extends StatelessWidget {
               const SizedBox(width: 4),
               _EndButton(
                 onPressed: () {
-                  unawaited(HapticFeedback.mediumImpact());
+                  unawaited(AppHaptic.medium.play());
                   unawaited(controller.end());
                 },
               ),

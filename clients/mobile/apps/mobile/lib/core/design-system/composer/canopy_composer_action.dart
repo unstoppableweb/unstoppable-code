@@ -1,7 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
+import 'package:mobile/ui/core/motion.dart';
 
 /// Circular primary or stop action: a filled [diameter] circle centered in a
 /// [touchTarget] square, which is also the space it takes in the composer
@@ -36,12 +39,15 @@ class CanopyComposerAction extends StatelessWidget {
     final colors = AppColors.of(context);
     final error = Theme.of(context).colorScheme.error;
     final stopTint = error.withValues(alpha: 0.7);
+    final onPressed = this.onPressed;
     final enabled = onPressed != null;
+    // Send fills with the accent only when there is something to send; at
+    // rest it is a quiet, slightly smaller circle, so the change reads.
     final surfaceColor = stopping
         ? error.withValues(alpha: 0.1)
         : enabled
         ? colors.accent
-        : colors.surfaceRaised;
+        : colors['bg-muted'];
     final foregroundColor = stopping
         ? enabled
               ? stopTint
@@ -49,39 +55,52 @@ class CanopyComposerAction extends StatelessWidget {
         : enabled
         ? colors.onAccent
         : colors.disabledTint;
-    return Material(
-      type: MaterialType.transparency,
-      child: IconButton(
-        tooltip: stopping ? 'Stop' : 'Send',
-        onPressed: onPressed,
-        style: IconButton.styleFrom(
-          fixedSize: const Size.square(diameter),
-          minimumSize: const Size.square(diameter),
-          padding: EdgeInsets.zero,
-          tapTargetSize: MaterialTapTargetSize.padded,
-          visualDensity: VisualDensity.standard,
-          backgroundColor: surfaceColor,
-          disabledBackgroundColor: surfaceColor,
-          foregroundColor: foregroundColor,
-          disabledForegroundColor: foregroundColor,
-          shape: const CircleBorder(),
+    final resting = !stopping && !enabled && !busy;
+    return AnimatedScale(
+      scale: resting && !AppMotion.reduced(context) ? 0.9 : 1,
+      duration: AppMotion.standard,
+      curve: AppMotion.spring,
+      child: Material(
+        type: MaterialType.transparency,
+        child: IconButton(
+          tooltip: stopping ? 'Stop' : 'Send',
+          onPressed: onPressed == null
+              ? null
+              : () {
+                  unawaited(
+                    (stopping ? AppHaptic.medium : AppHaptic.light).play(),
+                  );
+                  onPressed();
+                },
+          style: IconButton.styleFrom(
+            fixedSize: const Size.square(diameter),
+            minimumSize: const Size.square(diameter),
+            padding: EdgeInsets.zero,
+            tapTargetSize: MaterialTapTargetSize.padded,
+            visualDensity: VisualDensity.standard,
+            backgroundColor: surfaceColor,
+            disabledBackgroundColor: surfaceColor,
+            foregroundColor: foregroundColor,
+            disabledForegroundColor: foregroundColor,
+            shape: const CircleBorder(),
+          ),
+          icon: busy
+              ? const SizedBox.square(
+                  dimension: iconSize,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : stopping
+              ? CanopyIcon(
+                  glyph: CanopyGlyph.stopFilled,
+                  size: stopIconSize,
+                  tint: foregroundColor,
+                )
+              : CanopyIcon(
+                  glyph: CanopyGlyph.arrowUp,
+                  size: iconSize,
+                  tint: foregroundColor,
+                ),
         ),
-        icon: busy
-            ? const SizedBox.square(
-                dimension: iconSize,
-                child: CircularProgressIndicator(strokeWidth: 2),
-              )
-            : stopping
-            ? CanopyIcon(
-                glyph: CanopyGlyph.stopFilled,
-                size: stopIconSize,
-                tint: foregroundColor,
-              )
-            : CanopyIcon(
-                glyph: CanopyGlyph.arrowUp,
-                size: iconSize,
-                tint: foregroundColor,
-              ),
       ),
     );
   }

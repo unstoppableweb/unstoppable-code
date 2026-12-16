@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:mobile/core/design-system/card/canopy_card.dart';
 import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/data/models/workspace_context.dart';
 import 'package:mobile/services/speech_recognizer.dart';
@@ -18,7 +19,8 @@ import 'voice_call/voice_mode_controls.dart';
 
 enum _Busy { sending, startingVoice }
 
-/// Home's composer, pinned to the bottom of the selected computer's Home.
+/// Home's composer, floating in the dock at the bottom of the selected
+/// computer's Home.
 /// It always sends to the computer's Orchestrator: Send opens its Primary
 /// chat (a new chat when it has none) with the draft, and voice mode opens
 /// it already listening. Home shows it only where the Orchestrator is
@@ -207,9 +209,35 @@ class _ComputerHomeComposerState extends State<ComputerHomeComposer> {
                 ),
               ),
             ),
-          input,
+          _DockShadow(child: input),
         ],
       );
     },
+  );
+}
+
+/// Lifts the composer's pill off the lists scrolling under it: the dock's
+/// raised shadow in light mode (dark mode keeps the pill's hairline). The
+/// pill sits inside the composer's own 8px margin, which the shadow follows.
+class _DockShadow extends StatelessWidget {
+  const _DockShadow({required this.child});
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Stack(
+    children: [
+      Positioned.fill(
+        child: Padding(
+          padding: const EdgeInsets.all(8),
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(28),
+              boxShadow: CanopyCard.shadow(context, raised: true),
+            ),
+          ),
+        ),
+      ),
+      child,
+    ],
   );
 }

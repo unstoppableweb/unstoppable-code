@@ -415,6 +415,9 @@ class MessageMarkdown extends StatefulWidget {
 }
 
 class _MessageMarkdownState extends State<MessageMarkdown> {
+  /// Space above a heading after other blocks.
+  static const double _sectionGap = 16;
+
   /// Parse result and tap recognizers are memoized per [MessageMarkdown.text]
   /// and rebuilt ONLY when it changes:
   ///
@@ -499,7 +502,12 @@ class _MessageMarkdownState extends State<MessageMarkdown> {
 
     final children = <Widget>[];
     for (var i = 0; i < _blocks.length; i++) {
-      if (i > 0) children.add(const SizedBox(height: 6));
+      if (i > 0) {
+        // A heading starts a new section, so it takes extra room above.
+        children.add(
+          SizedBox(height: _blocks[i] is MessageHeading ? _sectionGap : 8),
+        );
+      }
       children.add(_blockWidget(theme, colors, base, _blocks[i]));
     }
     return Column(
@@ -519,20 +527,27 @@ class _MessageMarkdownState extends State<MessageMarkdown> {
       case MessageParagraph(:final spans):
         return _richText(theme, colors, base, spans);
       case MessageHeading(:final level, :final spans):
-        final scale = switch (level) {
-          1 => 1.25,
-          2 => 1.15,
-          _ => 1.05,
+        // The expressive heavy and strong weights, so a reply's sections
+        // outrank its prose; deeper levels step down to the strong weight.
+        final (scale, weight) = switch (level) {
+          1 => (1.25, AppTypography.heavy),
+          2 => (1.125, AppTypography.heavy),
+          _ => (1.0, AppTypography.strong),
         };
-        return _richText(
-          theme,
-          colors,
-          base?.copyWith(
-            fontSize: (base.fontSize ?? 14) * scale,
-            fontWeight: AppTypography.emphasisWeight,
-            fontVariations: AppTypography.emphasisVariations,
+        return Semantics(
+          header: true,
+          child: _richText(
+            theme,
+            colors,
+            base?.copyWith(
+              fontSize: (base.fontSize ?? 14) * scale,
+              height: 1.3,
+              letterSpacing: level <= 2 ? -0.2 : null,
+              fontWeight: weight.fontWeight,
+              fontVariations: weight.fontVariations,
+            ),
+            spans,
           ),
-          spans,
         );
       case MessageCodeBlock(:final code):
         final style = base?.copyWith(
@@ -541,15 +556,17 @@ class _MessageMarkdownState extends State<MessageMarkdown> {
           height: AppTypography.code.height,
           fontWeight: AppTypography.regularWeight,
           fontVariations: AppTypography.regularVariations,
-          color: colors.foreground.withValues(alpha: 0.8),
+          color: colors.foreground.withValues(alpha: 0.85),
         );
         return Container(
           width: double.infinity,
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-          // Desktop `prose-pre`: fg-primary at 6% behind fg-primary at 80%.
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          // Code sits on the raised surface with a hairline, so it reads as
+          // a separate object on the page in both appearances.
           decoration: BoxDecoration(
-            color: colors.foreground.withValues(alpha: 0.06),
-            borderRadius: BorderRadius.circular(6),
+            color: colors.surfaceRaised,
+            border: Border.all(color: colors.border),
+            borderRadius: BorderRadius.circular(AppRadii.lg),
           ),
           child: widget.selectable
               ? SelectableText(
@@ -565,7 +582,13 @@ class _MessageMarkdownState extends State<MessageMarkdown> {
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              SizedBox(width: 20, child: Text('$marker ', style: base)),
+              SizedBox(
+                width: 20,
+                child: Text(
+                  '$marker ',
+                  style: base?.copyWith(color: colors.foregroundSecondary),
+                ),
+              ),
               Expanded(child: _richText(theme, colors, base, spans)),
             ],
           ),

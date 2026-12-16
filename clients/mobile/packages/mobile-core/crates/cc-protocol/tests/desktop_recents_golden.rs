@@ -14,11 +14,21 @@
 //! Home's composer opens the Orchestrator's Primary chat: the ID a phone's
 //! `bots:list` names, while `chat:get-state` in `(app-advisor, home)` still
 //! holds that tab open. A break sends every Home message to a new chat.
+//!
+//! The same reply names how the phone draws the Orchestrator in its rows
+//! (CAN-10020), and a chat's `bot` how it draws that chat's Bot: an image
+//! avatar as the https URL the cloud stores it at, never one with user info
+//! or another scheme, and a reply from an older computer without it keeps
+//! the hello's. A break leaves an image avatar as the default mark, or has
+//! the phone fetch a URL it must not.
+use cc_domain::chat::bot::{BotGlyph, bot_identity, is_bot_project};
+use cc_domain::computers::{OrchestratorIdentity, orchestrator_identity};
 use cc_domain::overview::{
     Owner, RecentAttention, RecentChat, RecentKind, RecentOrderKey, interleave_recents,
     orchestrator_recents, recent_chats,
 };
 use cc_protocol::desktop::{self, Fallbacks};
+use cc_protocol::dto::desktop_value;
 use serde_json::{Value, json};
 
 const ORCHESTRATOR: &str = "app-advisor";
@@ -242,4 +252,94 @@ fn home_opens_the_orchestrator_primary() {
         desktop::open_tab(&home, "gone", &fallbacks()).unwrap(),
         None
     );
+}
+
+#[test]
+fn bots_list_names_the_orchestrators_picture() {
+    const URL: &str = "https://storage.example/bot-avatars/p/abc.png";
+    let read = |orchestrator: Value| {
+        let reply = json!({
+            "bots": [{"botId": "app_advisor", "primaryChatId": "p1"}],
+            "orchestrator": orchestrator,
+        });
+        assert_eq!(
+            desktop::orchestrator_primary_chat_id(&reply).unwrap(),
+            Some("p1".into())
+        );
+        orchestrator_identity(&desktop_value(&reply))
+    };
+    let picture = |url: &str| BotGlyph::ImageUrl { url: url.into() };
+
+    // The picture wins over the glyph beside it; the name is checked as
+    // the hello's.
+    assert_eq!(
+        read(
+            json!({"name": "Juniper", "imageUrl": URL, "glyph": {"kind": "emoji",
+            "emoji": "🌿", "color": {"kind": "theme", "key": "neutral"}}})
+        ),
+        Some(OrchestratorIdentity {
+            name: Some("Juniper".into()),
+            glyph: Some(picture(URL)),
+        })
+    );
+    // Reset, or a picture still uploading: the default label and mark.
+    assert_eq!(
+        read(json!({})),
+        Some(OrchestratorIdentity {
+            name: None,
+            glyph: None
+        })
+    );
+    // Never a URL that isn't https, carries user info, or has no host.
+    for bad in [
+        "http://storage.example/a.png",
+        "https://user:pw@storage.example/a.png",
+        "https:///a.png",
+        "https://[2001:db8::1/a.png",
+        "https://[]/a.png",
+        "https://storage.example:abc/a.png",
+        "https://storage.example:70000/a.png",
+        "https://ho^st/a.png",
+        "https://[::1]junk/a.png",
+        "https://storage.example/a b.png",
+        "data:image/png;base64,AAAA",
+    ] {
+        assert_eq!(read(json!({"imageUrl": bad})).unwrap().glyph, None, "{bad}");
+    }
+    // A bracketed IPv6 host is a host.
+    assert_eq!(
+        read(json!({"imageUrl": "https://[2001:db8::1]:443/a.png"}))
+            .unwrap()
+            .glyph,
+        Some(picture("https://[2001:db8::1]:443/a.png"))
+    );
+    let long = format!("https://storage.example/{}", "a".repeat(2048));
+    assert_eq!(read(json!({"imageUrl": long})).unwrap().glyph, None);
+    // An older computer sends no identity: the hello's fields stand.
+    let older = json!({"bots": [{"botId": "app_advisor", "primaryChatId": "p1"}]});
+    assert_eq!(orchestrator_identity(&desktop_value(&older)), None);
+
+    // A chat's Bot draws its picture the same way.
+    let bot = |image_url: Value| {
+        bot_identity(&desktop_value(&json!({
+            "botId": "app_advisor",
+            "name": "Juniper",
+            "glyph": {"kind": "default"},
+            "imageUrl": image_url,
+        })))
+        .unwrap()
+        .glyph
+    };
+    assert_eq!(bot(json!(URL)), picture(URL));
+    assert_eq!(
+        bot(json!("http://storage.example/a.png")),
+        BotGlyph::Default
+    );
+    assert_eq!(bot(Value::Null), BotGlyph::Default);
+
+    // The cue re-reads a Bot's chat even before its identity was read.
+    assert!(is_bot_project("app-advisor"));
+    assert!(is_bot_project("bot--01hzx3k8q7m2n4p6r8t0v2w4y6"));
+    assert!(!is_bot_project("bot--short"));
+    assert!(!is_bot_project("canopy"));
 }

@@ -94,6 +94,9 @@ pub struct ConnectionView {
     /// The name the person gave the computer's Orchestrator, from its
     /// hello (CAN-10102); none means "Orchestrator".
     pub orchestrator_name: Option<String>,
+    /// The avatar the person picked for the computer's Orchestrator, from
+    /// its hello (CAN-10020): an icon or emoji only; none means its own mark.
+    pub orchestrator_glyph: Option<super::chats::BotGlyphView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,6 +233,7 @@ impl From<cc_core::AccountView> for AccountView {
                     session: c.session,
                     voice_call: c.voice_call,
                     orchestrator_name: c.orchestrator_name,
+                    orchestrator_glyph: c.orchestrator_glyph.map(Into::into),
                 })
                 .collect(),
         }

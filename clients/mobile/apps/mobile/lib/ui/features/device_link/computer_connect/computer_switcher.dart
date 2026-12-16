@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/core/design-system/icon/canopy_icon.dart';
+import 'package:mobile/core/design-system/pressable/canopy_pressable.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/dimens.dart';
 import 'package:mobile/ui/core/status_colors.dart';
@@ -183,43 +184,49 @@ class ComputerSwitcher extends StatelessWidget {
     return Semantics(
       button: true,
       hint: 'Switch computer',
-      child: InkWell(
+      child: CanopyPressable(
         key: const ValueKey('computer-switcher'),
-        borderRadius: BorderRadius.circular(AppRadii.lg),
+        borderRadius: BorderRadius.circular(AppRadii.full),
         onTap: () => unawaited(_onTap(context)),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: AppDimens.padding8),
-          child: ComputerConnectionTitle(
-            title: title,
-            // Brief reconnects stay quiet. The explicit menu still shows each
-            // computer's current status and offers Manage computers.
-            label: account.offline
-                ? label.isEmpty
-                      ? 'Computer offline'
-                      : '$label · Computer offline'
-                : label,
-            statusColor: account.offline
-                ? StatusColors.of(context).destructive
-                : null,
-            titleKey: const ValueKey('computer-connect-device-name'),
-            labelKey: const ValueKey('computer-connect-device-status'),
-            titleLeading: ListenableBuilder(
-              listenable: Listenable.merge([
-                account,
-                ?account.sessions.selected?.chats.connection,
-              ]),
-              builder: (context, _) => ComputerStatusDot(
-                status: computerLinkStatus(
-                  phase: account.sessions.selected?.chats.connection.phase,
-                  offline: account.offline,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 44),
+          child: Center(
+            widthFactor: 1,
+            child: ComputerConnectionTitle(
+              title: title,
+              // Brief reconnects stay quiet. The explicit menu still shows
+              // each computer's current status and offers Manage computers.
+              label: account.offline
+                  ? label.isEmpty
+                        ? 'Computer offline'
+                        : '$label · Computer offline'
+                  : label,
+              statusColor: account.offline
+                  ? StatusColors.of(context).destructive
+                  : null,
+              titleKey: const ValueKey('computer-connect-device-name'),
+              labelKey: const ValueKey('computer-connect-device-status'),
+              titleLeading: ListenableBuilder(
+                listenable: Listenable.merge([
+                  account,
+                  ?account.sessions.selected?.chats.connection,
+                ]),
+                builder: (context, _) => ComputerStatusDot.ringed(
+                  status: computerLinkStatus(
+                    phase: account.sessions.selected?.chats.connection.phase,
+                    offline: account.offline,
+                  ),
                 ),
               ),
-            ),
-            titleTrailing: ExcludeSemantics(
-              child: CanopyIcon(
-                glyph: CanopyGlyph.chevronDownSmall,
-                size: _checkSize,
-                tint: colors.foregroundSecondary,
+              titleTrailing: ExcludeSemantics(
+                child: Padding(
+                  padding: const EdgeInsetsDirectional.only(start: 2),
+                  child: CanopyIcon(
+                    glyph: CanopyGlyph.chevronDownSmall,
+                    size: 16,
+                    tint: colors.foregroundSecondary,
+                  ),
+                ),
               ),
             ),
           ),

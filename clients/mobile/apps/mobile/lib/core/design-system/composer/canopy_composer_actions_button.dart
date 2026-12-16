@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:mobile/core/design-system/composer/canopy_composer_action.dart';
 import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
+import 'package:mobile/ui/core/motion.dart';
 
 /// The composer's `+` control: a circle the size of Send with the muted fill,
 /// so it reads as secondary to the solid Send action. Like
@@ -27,7 +30,13 @@ class CanopyComposerActionsButton extends StatelessWidget {
       type: MaterialType.transparency,
       child: IconButton(
         tooltip: tooltip,
-        onPressed: onPressed,
+        onPressed: switch (onPressed) {
+          final onPressed? => () {
+            unawaited(AppHaptic.selection.play());
+            onPressed();
+          },
+          null => null,
+        },
         style: IconButton.styleFrom(
           fixedSize: const Size.square(CanopyComposerAction.diameter),
           minimumSize: const Size.square(CanopyComposerAction.diameter),

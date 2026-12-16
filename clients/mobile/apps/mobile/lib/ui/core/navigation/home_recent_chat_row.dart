@@ -1,7 +1,10 @@
+import 'package:computer_connect_core/computer_connect_core.dart'
+    show BotGlyphView;
 import 'package:flutter/material.dart';
 import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:mobile/core/design-system/skeleton/canopy_skeleton.dart';
+import 'package:mobile/ui/core/orchestrator_glyph.dart';
 import 'package:mobile/ui/core/status_colors.dart';
 import 'home_recent_chats.dart';
 
@@ -12,6 +15,25 @@ CanopyGlyph recentChatGlyph(RecentChatKind? kind) => switch (kind) {
   RecentChatKind.orchestrator => CanopyGlyph.orbit,
   null => CanopyGlyph.macbook,
 };
+
+/// A chat's leading icon: its [avatar] when it has one, else its [kind]'s.
+class RecentChatIcon extends StatelessWidget {
+  const RecentChatIcon({required this.kind, this.avatar, super.key});
+
+  final RecentChatKind? kind;
+  final BotGlyphView? avatar;
+
+  @override
+  Widget build(BuildContext context) => OrchestratorGlyph(
+    avatar: avatar,
+    size: 20,
+    fallback: CanopyIcon(
+      glyph: recentChatGlyph(kind),
+      size: 20,
+      tint: Theme.of(context).colorScheme.onSurfaceVariant,
+    ),
+  );
+}
 
 /// One recent chat: an icon for its kind, its title and an attention dot,
 /// then its project or agent on a second line when the entry names one.
@@ -61,11 +83,7 @@ class HomeRecentChatRow extends StatelessWidget {
       leading: Semantics(
         label: '${_kindLabel(entry.kind)} on ${entry.computerName}',
         child: CanopySkeletonBlock(
-          child: CanopyIcon(
-            glyph: recentChatGlyph(entry.kind),
-            size: 20,
-            tint: colorScheme.onSurfaceVariant,
-          ),
+          child: RecentChatIcon(kind: entry.kind, avatar: entry.avatar),
         ),
       ),
       title: Text(

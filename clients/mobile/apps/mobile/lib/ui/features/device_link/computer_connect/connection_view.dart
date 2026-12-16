@@ -1,25 +1,153 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
-import 'package:mobile/brand/brand.g.dart';
-import 'package:mobile/core/design-system/app-bar/canopy_scaffold.dart';
 import 'package:mobile/core/design-system/button/canopy_button.dart';
+import 'package:mobile/core/design-system/entrance/canopy_entrance.dart';
 import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:mobile/ui/core/action_dialogs.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
-import 'package:mobile/ui/core/external_links.dart';
-import 'package:mobile/ui/core/status_colors.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/core/widgets/inline_notice.dart';
-import 'package:mobile/core/design-system/spinner/comet_spinner.dart';
 import 'account_model.dart';
+import 'setup_computer_card.dart';
+import 'setup_connected_screen.dart';
+import 'setup_help.dart';
+import 'setup_layout.dart';
+import 'setup_pairing.dart';
+import 'setup_policy.dart';
+import 'setup_progress.dart';
+import 'setup_radar.dart';
 
 /// Saved and available computers share one list in setup and the switcher.
 /// Relay access comes from the sign-in session through
 /// [ComputerAccountModel]; this view never asks for a credential.
-class ComputerConnectionView extends StatelessWidget {
+///
+/// Setup searches on arrival and again when the app returns to the
+/// foreground, then walks the person through the computers found, the
+/// pairing code and, on first setup, a connected screen before Home.
+class ComputerConnectionView extends StatefulWidget {
   const ComputerConnectionView({super.key, required this.account});
   final ComputerAccountModel account;
+
+  @override
+  State<ComputerConnectionView> createState() => _ComputerConnectionViewState();
+}
+
+class _ComputerConnectionViewState extends State<ComputerConnectionView>
+    with WidgetsBindingObserver {
+  final _completion = SetupCompletion();
+
+  /// Setup completed while another route covered this view; the connected
+  /// screen shows once the view is in front again.
+  bool _connectedPending = false;
+  bool _searchedOnArrival = false;
+  bool _shown = true;
+
+  ComputerAccountModel get _account => widget.account;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _account.addListener(_onAccountChanged);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _onAccountChanged());
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // Home and the Orchestrator tab may both hold setup (an IndexedStack on
+    // phones, Offstage panes with tickers off on tablets), and a pushed
+    // Computers page can sit above Home's. Only the one in front acts: it
+    // searches on arrival and shows the connected screen.
+    final shown =
+        Visibility.of(context) &&
+        TickerMode.valuesOf(context).enabled &&
+        (ModalRoute.of(context)?.isCurrent ?? true);
+    if (shown && !_shown) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _onAccountChanged());
+    }
+    _shown = shown;
+  }
+
+  @override
+  void didUpdateWidget(ComputerConnectionView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.account == widget.account) return;
+    oldWidget.account.removeListener(_onAccountChanged);
+    widget.account.addListener(_onAccountChanged);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _account.removeListener(_onAccountChanged);
+    super.dispose();
+  }
+
+  bool get _visible => mounted && _shown;
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // After every observer has heard the resume, so the account has queued
+    // its own resume ahead of this search.
+    if (state == AppLifecycleState.resumed) scheduleMicrotask(() => _search());
+  }
+
+  void _onAccountChanged() {
+    if (!mounted) return;
+    final account = _account;
+    if (_completion.observe(
+      ready: account.ready,
+      hasComputers: account.computers.isNotEmpty,
+      hasSelectedComputer: account.hasSelectedComputer,
+    )) {
+      _showConnected();
+    } else if (_connectedPending && _visible && _account.hasSelectedComputer) {
+      _showConnected();
+    }
+    if (!_searchedOnArrival) _searchedOnArrival = _search();
+  }
+
+  /// The same search the Find computers button runs, once nothing is in
+  /// flight and the saved computers have been read. True when it started.
+  bool _search() {
+    final account = _account;
+    if (!_visible ||
+        !shouldSearchForComputers(
+          ready: account.ready,
+          busy: account.busy,
+          rows: account.setupRows,
+        )) {
+      return false;
+    }
+    unawaited(account.findComputers());
+    return true;
+  }
+
+  /// Home replaces setup on the next frame, so the connected screen goes on
+  /// the root navigator above it.
+  void _showConnected() {
+    if (!_visible) {
+      _connectedPending = true;
+      return;
+    }
+    _connectedPending = false;
+    final account = _account;
+    final navigator = Navigator.of(context, rootNavigator: true);
+    final selectedId = account.sessions.selectedId;
+    final name =
+        account.computers
+            .where((computer) => computer.id == selectedId)
+            .firstOrNull
+            ?.name ??
+        account.selectedName ??
+        account.computers.first.name;
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) =>
+          showSetupConnected(navigator, account: account, computerName: name),
+    );
+  }
 
   Future<void> _forget(BuildContext context, SetupRow computer) async {
     if (await confirmDestructive(
@@ -29,420 +157,272 @@ class ComputerConnectionView extends StatelessWidget {
           'You will need to approve pairing on this computer to connect again.',
       confirmLabel: 'Forget computer',
     )) {
-      await account.forget(computer.computerId);
+      await _account.forget(computer.computerId);
     }
   }
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
-    listenable: account,
+    listenable: _account,
     builder: (context, _) {
+      final account = _account;
       // Local restore decides whether setup is needed. Do not flash setup
       // before a returning person's saved computer has been read.
       if (!account.ready && account.busy) return const SizedBox.shrink();
-      final theme = Theme.of(context);
-      final colors = AppColors.of(context);
       final rows = account.setupRows;
-      final error = account.notice;
-      final hasRows = rows.isNotEmpty;
-      final searched = account.ready && account.discovered && !account.busy;
-      return SingleChildScrollView(
-        padding:
-            CanopyScaffold.contentPaddingOf(context) +
-            const EdgeInsets.fromLTRB(20, 24, 20, 24),
-        child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 480),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Center(
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      color: colors.surfaceRaised,
-                      shape: BoxShape.circle,
-                      border: Border.all(color: colors.border),
-                    ),
-                    child: SizedBox.square(
-                      dimension: 56,
-                      child: Center(
-                        child: CanopyIcon(
-                          glyph: CanopyGlyph.macbook,
-                          tint: colors.foreground,
-                        ),
-                      ),
-                    ),
-                  ),
+      final notice = account.notice;
+      final stage = setupStage(
+        rows: rows,
+        notice: notice,
+        accessDenied: account.accessDenied,
+        ready: account.ready,
+        busy: account.busy,
+        finding: account.finding,
+        discovered: account.discovered,
+      );
+      final progress = account.computers.isEmpty
+          ? [
+              SetupProgress(step: setupStepOf(stage)),
+              const SizedBox(height: 32),
+            ]
+          : const <Widget>[];
+      return switch (stage) {
+        SetupStage.pairing => _pairing(progress, rows),
+        SetupStage.found => _found(context, progress, rows, notice),
+        SetupStage.none => _none(progress),
+        SetupStage.failed ||
+        SetupStage.searching ||
+        SetupStage.idle => _searching(context, progress, stage, notice),
+      };
+    },
+  );
+
+  /// The label of the button that searches, as it reads in each state.
+  String get _searchLabel => _account.notice != null || _account.accessDenied
+      ? 'Try again'
+      : 'Search again';
+
+  Widget _searching(
+    BuildContext context,
+    List<Widget> progress,
+    SetupStage stage,
+    String? notice,
+  ) {
+    final colors = AppColors.of(context);
+    final searching = stage == SetupStage.searching;
+    return SetupLayout(
+      header: [
+        ...progress,
+        _Title('Connect to your computer'),
+        const SizedBox(height: 12),
+        Text(
+          'Work with your projects and chats from your phone.',
+          style: AppTypography.bodyLarge.copyWith(
+            color: colors.foregroundSecondary,
+          ),
+        ),
+      ],
+      body: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Center(child: SetupRadar(active: searching)),
+          const SizedBox(height: 20),
+          if (searching)
+            Semantics(
+              liveRegion: true,
+              child: Text(
+                'Finding computers…',
+                textAlign: TextAlign.center,
+                style: AppTypography.strongTitle.copyWith(
+                  color: colors.foregroundSecondary,
                 ),
-                const SizedBox(height: 16),
-                Text(
-                  account.computers.isEmpty
-                      ? 'Connect to your computer'
-                      : 'Your computers',
-                  textAlign: TextAlign.center,
-                  style: theme.textTheme.headlineSmall?.copyWith(
-                    fontWeight: AppTypography.emphasisWeight,
-                    fontVariations: AppTypography.emphasisVariations,
+              ),
+            )
+          else if (notice != null)
+            InlineNotice(glyph: CanopyGlyph.circleInfo, state: notice),
+        ],
+      ),
+      footer: [
+        if (!searching) ...[
+          CanopyButton(
+            expand: true,
+            label: stage == SetupStage.failed ? 'Try again' : 'Find computers',
+            onPressed: _account.busy ? null : _account.findComputers,
+          ),
+          const SizedBox(height: 16),
+        ],
+        const SetupHelpCard(),
+      ],
+    );
+  }
+
+  Widget _found(
+    BuildContext context,
+    List<Widget> progress,
+    List<SetupRow> rows,
+    String? notice,
+  ) {
+    final colors = AppColors.of(context);
+    final account = _account;
+    final returning = account.computers.isNotEmpty;
+    return SetupLayout(
+      header: [
+        ...progress,
+        _Title(
+          returning
+              ? 'Your computers'
+              : rows.length == 1
+              ? 'Found 1 computer'
+              : 'Found ${rows.length} computers',
+        ),
+        const SizedBox(height: 12),
+        Text(
+          returning
+              ? 'Paired computers reconnect on their own while the desktop '
+                    'app is running.'
+              : 'Choose the one you want to use from this phone.',
+          style: AppTypography.bodyLarge.copyWith(
+            color: colors.foregroundSecondary,
+          ),
+        ),
+      ],
+      body: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (notice != null) ...[
+            InlineNotice(glyph: CanopyGlyph.circleInfo, state: notice),
+            const SizedBox(height: 16),
+          ],
+          for (final (index, row) in rows.indexed)
+            Padding(
+              padding: EdgeInsets.only(top: index == 0 ? 0 : 12),
+              child: CanopyEntrance(
+                index: index,
+                child: SetupComputerCard(
+                  key: ValueKey(
+                    row.saved
+                        ? 'computer-connect-saved-${row.computerId}'
+                        : 'computer-connect-peer-${row.computerId}',
                   ),
+                  row: row,
+                  onCancel: () => account.cancelConnect(row.computerId),
+                  onTap: account.busy
+                      ? null
+                      : () => account.connect(row.computerId),
+                  menu: row.saved ? _savedMenu(context, row) : null,
                 ),
-                const SizedBox(height: 6),
-                Text(
-                  account.computers.isEmpty
-                      ? 'Work with your projects and chats from your phone.'
-                      : 'Paired computers reconnect on their own while the desktop app is running.',
-                  textAlign: TextAlign.center,
-                  style: theme.textTheme.bodyMedium?.copyWith(
+              ),
+            ),
+          const SizedBox(height: 20),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(top: 1),
+                child: CanopyIcon(
+                  glyph: CanopyGlyph.lock,
+                  size: 16,
+                  tint: colors.foregroundSecondary,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Only computers signed in to your account show up. You’ll '
+                  'confirm with a code before anything connects.',
+                  style: AppTypography.bodySmall.copyWith(
                     color: colors.foregroundSecondary,
                   ),
                 ),
-                const SizedBox(height: 24),
-                if (error != null) ...[
-                  InlineNotice(glyph: CanopyGlyph.circleInfo, state: error),
-                  const SizedBox(height: 16),
-                ],
-                if (hasRows) ...[
-                  _ComputerList(
-                    children: [
-                      for (final row in rows)
-                        _ComputerRow(
-                          key: ValueKey(
-                            row.saved
-                                ? 'computer-connect-saved-${row.computerId}'
-                                : 'computer-connect-peer-${row.computerId}',
-                          ),
-                          row: row,
-                          onCancel: () => account.cancelConnect(row.computerId),
-                          onTap: account.busy
-                              ? null
-                              : () => account.connect(row.computerId),
-                          trailing: row.saved
-                              ? PopupMenuButton<String>(
-                                  tooltip: 'Options for ${row.name}',
-                                  icon: CanopyIcon(
-                                    glyph: CanopyGlyph.dotGrid1x3Horizontal,
-                                    tint: colors.foregroundSecondary,
-                                  ),
-                                  onSelected: (value) {
-                                    if (value == 'forget') {
-                                      unawaited(_forget(context, row));
-                                    }
-                                    if (value == 'disconnect') {
-                                      unawaited(
-                                        account.disconnect(row.computerId),
-                                      );
-                                    }
-                                  },
-                                  itemBuilder: (_) => [
-                                    if (row.reconnect)
-                                      const PopupMenuItem(
-                                        value: 'disconnect',
-                                        child: Text('Disconnect'),
-                                      ),
-                                    const PopupMenuItem(
-                                      value: 'forget',
-                                      child: Text('Forget computer'),
-                                    ),
-                                  ],
-                                )
-                              : CanopyIcon(
-                                  glyph: CanopyGlyph.chevronRightMedium,
-                                  tint: colors.foregroundSecondary,
-                                ),
-                        ),
-                    ],
-                  ),
-                  const SizedBox(height: 24),
-                ] else ...[
-                  if (searched && error == null) ...[
-                    const _NoComputersFound(),
-                    const SizedBox(height: 16),
-                  ],
-                  const _SetupSteps(),
-                  const SizedBox(height: 8),
-                  const _DesktopLinks(),
-                  const SizedBox(height: 16),
-                ],
-                CanopyButton(
-                  expand: true,
-                  label: account.finding
-                      ? 'Finding computers…'
-                      : error != null || account.accessDenied
-                      ? 'Try again'
-                      : !account.discovered
-                      ? 'Connect a computer'
-                      : 'Find computers',
-                  loading: account.finding,
-                  onPressed: account.busy ? null : account.findComputers,
-                ),
-              ],
-            ),
+              ),
+            ],
           ),
+        ],
+      ),
+      footer: [
+        CanopyButton(
+          expand: true,
+          label: account.finding ? 'Finding computers…' : _searchLabel,
+          variant: CanopyButtonVariant.inline,
+          loading: account.finding,
+          onPressed: account.busy ? null : account.findComputers,
         ),
-      );
-    },
-  );
-}
+        const SizedBox(height: 12),
+        const SetupHelpCard(),
+      ],
+    );
+  }
 
-/// A search came back empty: point at Remote Control for people who already
-/// run the desktop app, and at the download for people who don't.
-class _NoComputersFound extends StatelessWidget {
-  const _NoComputersFound();
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Column(
-      key: const ValueKey('computer-connect-none-found'),
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Text(
-          'No computers found',
-          textAlign: TextAlign.center,
-          style: theme.textTheme.titleSmall,
+  Widget _pairing(List<Widget> progress, List<SetupRow> rows) {
+    final row = rows.firstWhere((row) => row.pairingCode != null);
+    return SetupLayout(
+      header: [...progress, _Title('Check the code on your computer')],
+      body: SetupPairing(
+        key: ValueKey(
+          row.saved
+              ? 'computer-connect-saved-${row.computerId}'
+              : 'computer-connect-peer-${row.computerId}',
         ),
-        const SizedBox(height: 6),
-        Text(
-          'If you already have the desktop app, turn on Remote Control in its '
-          'Settings. Otherwise, download it or build it from source.',
-          textAlign: TextAlign.center,
-          style: theme.textTheme.bodyMedium?.copyWith(
-            color: AppColors.of(context).foregroundSecondary,
-          ),
+        row: row,
+      ),
+      footer: [
+        SetupPairingStatus(
+          row: row,
+          onCancel: () => _account.cancelConnect(row.computerId),
         ),
       ],
     );
   }
-}
 
-/// Where to get the desktop app: the download, or the source to build it.
-class _DesktopLinks extends StatelessWidget {
-  const _DesktopLinks();
-
-  @override
-  Widget build(BuildContext context) => Wrap(
-    alignment: WrapAlignment.center,
-    spacing: 8,
-    children: [
+  Widget _none(List<Widget> progress) => SetupLayout(
+    header: [...progress, _Title('No computers found yet')],
+    body: const SetupNoneFound(),
+    footer: [
       CanopyButton(
-        key: const ValueKey('computer-connect-download'),
-        label: 'Download the desktop app',
-        glyph: CanopyGlyph.squareArrowTopRight,
-        variant: CanopyButtonVariant.inline,
-        onPressed: () => unawaited(openExternalUrl(desktopDownloadUrl())),
+        expand: true,
+        label: 'Search again',
+        onPressed: _account.busy ? null : _account.findComputers,
       ),
-      CanopyButton(
-        key: const ValueKey('computer-connect-github'),
-        label: 'View on GitHub',
-        glyph: CanopyGlyph.github,
-        variant: CanopyButtonVariant.inline,
-        onPressed: () => unawaited(openExternalUrl(sourceRepositoryUrl)),
-      ),
+      const SizedBox(height: 4),
+      const Center(child: SetupSourceLink()),
     ],
   );
-}
 
-/// The three things a person does on the desktop before a computer appears.
-class _SetupSteps extends StatelessWidget {
-  const _SetupSteps();
-
-  static const _steps = [
-    'Open ${Brand.productDisplayName} on your computer',
-    // Names the desktop's Settings → Remote Control switch
-    // (ALLOW_INCOMING_LABEL in the desktop's remote-access-copy.ts).
-    'In the settings menu, open Remote Control and turn on '
-        '"Allow your other devices to control this computer"',
-    'Sign in with this account on both devices',
-  ];
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colors = AppColors.of(context);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        for (final (index, step) in _steps.indexed)
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 6),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: colors.surfaceRaised,
-                    shape: BoxShape.circle,
-                    border: Border.all(color: colors.border),
-                  ),
-                  child: SizedBox.square(
-                    dimension: 28,
-                    child: Center(
-                      child: Text(
-                        '${index + 1}',
-                        style: AppTypography.compactLabel.copyWith(
-                          color: colors.foreground,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Padding(
-                    padding: const EdgeInsets.only(top: 4),
-                    child: Text(step, style: theme.textTheme.bodyMedium),
-                  ),
-                ),
-              ],
-            ),
-          ),
-      ],
-    );
-  }
-}
-
-/// Approval stays attached to the computer whose identity is being checked.
-class _PairingCode extends StatelessWidget {
-  const _PairingCode(this.code);
-  final String code;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Text(
-            'Check the code on your computer',
-            style: theme.textTheme.titleSmall,
-          ),
-          const SizedBox(height: 12),
-          Text(
-            code,
-            key: const ValueKey('computer-connect-code'),
-            style: theme.textTheme.headlineLarge?.copyWith(
-              fontFamily: AppTypography.monoFamily,
-              fontFeatures: const [FontFeature.tabularFigures()],
-            ),
-          ),
-          const SizedBox(height: 12),
-          Text(
-            'Approve on your computer only if both codes match. You only need to do this once.',
-            style: theme.textTheme.bodySmall?.copyWith(
-              color: AppColors.of(context).foregroundSecondary,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-/// One bordered group so saved and available computers read as one list.
-class _ComputerList extends StatelessWidget {
-  const _ComputerList({required this.children});
-  final List<Widget> children;
-
-  @override
-  Widget build(BuildContext context) {
-    final colors = AppColors.of(context);
-    return Material(
-      color: colors.surfaceRaised,
-      clipBehavior: Clip.antiAlias,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(12),
-        side: BorderSide(color: colors.border),
-      ),
-      child: Column(
-        children: [
-          for (final (index, child) in children.indexed) ...[
-            if (index > 0) Divider(height: 1, color: colors.border),
-            child,
-          ],
-        ],
-      ),
-    );
-  }
-}
-
-class _ComputerRow extends StatelessWidget {
-  const _ComputerRow({
-    super.key,
-    required this.row,
-    required this.onTap,
-    required this.trailing,
-    required this.onCancel,
-  });
-  final SetupRow row;
-  final VoidCallback onCancel;
-  final VoidCallback? onTap;
-  final Widget trailing;
-
-  @override
-  Widget build(BuildContext context) {
-    final colors = AppColors.of(context);
-    final status = StatusColors.of(context);
-    final tone = switch (row.tone) {
-      StatusTone.success => status.success,
-      StatusTone.active => status.active,
-      StatusTone.warning => status.warning,
-      StatusTone.neutral => status.neutral,
-    };
-    final busy = row.busy;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        ListTile(
-          contentPadding: const EdgeInsetsDirectional.only(start: 16, end: 8),
-          leading: CanopyIcon(
-            glyph: CanopyGlyph.macbook,
-            tint: colors.foreground,
-          ),
-          title: Text(
-            row.name,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: AppTypography.title.copyWith(color: colors.foreground),
-          ),
-          subtitle: Semantics(
-            liveRegion: true,
-            child: Row(
-              children: [
-                if (busy)
-                  const LoadingSpinner(size: 12)
-                else
-                  DecoratedBox(
-                    decoration: BoxDecoration(
-                      color: tone,
-                      shape: BoxShape.circle,
-                    ),
-                    child: const SizedBox.square(dimension: 8),
-                  ),
-                const SizedBox(width: 6),
-                Flexible(
-                  child: Text(
-                    row.label,
-                    style: AppTypography.bodySmall.copyWith(
-                      color: colors.foregroundSecondary,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          trailing: busy
-              ? CanopyButton(
-                  label: 'Cancel',
-                  semanticsLabel: 'Cancel connection to ${row.name}',
-                  variant: CanopyButtonVariant.inline,
-                  onPressed: onCancel,
-                )
-              : trailing,
-          onTap: busy ? null : onTap,
+  Widget _savedMenu(BuildContext context, SetupRow row) =>
+      PopupMenuButton<String>(
+        tooltip: 'Options for ${row.name}',
+        icon: CanopyIcon(
+          glyph: CanopyGlyph.dotGrid1x3Horizontal,
+          tint: AppColors.of(context).foregroundSecondary,
         ),
-        if (row.pairingCode case final code?) _PairingCode(code),
-      ],
-    );
-  }
+        onSelected: (value) {
+          if (value == 'forget') unawaited(_forget(context, row));
+          if (value == 'disconnect') {
+            unawaited(_account.disconnect(row.computerId));
+          }
+        },
+        itemBuilder: (_) => [
+          if (row.reconnect)
+            const PopupMenuItem(value: 'disconnect', child: Text('Disconnect')),
+          const PopupMenuItem(value: 'forget', child: Text('Forget computer')),
+        ],
+      );
+}
+
+class _Title extends StatelessWidget {
+  const _Title(this.text);
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    header: true,
+    child: Text(
+      text,
+      style: AppTypography.largeTitle.copyWith(
+        color: AppColors.of(context).foreground,
+      ),
+    ),
+  );
 }

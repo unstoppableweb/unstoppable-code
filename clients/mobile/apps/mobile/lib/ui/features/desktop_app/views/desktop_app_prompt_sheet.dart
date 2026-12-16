@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:mobile/brand/brand.g.dart';
 import 'package:mobile/core/design-system/button/canopy_button.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
+import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/features/desktop_app/view_models/desktop_app_prompt_presentation.dart';
 
 const DesktopAppPromptChoice _dismissed = (
@@ -30,7 +31,6 @@ class DesktopAppPromptSheet extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
     final colors = AppColors.of(context);
     void choose(DesktopAppPromptAction action, {Rect? shareOrigin}) =>
         Navigator.of(context).pop((action: action, shareOrigin: shareOrigin));
@@ -52,7 +52,9 @@ class DesktopAppPromptSheet extends StatelessWidget {
             child: Text(
               'Get the desktop app',
               textAlign: TextAlign.center,
-              style: theme.textTheme.titleMedium,
+              style: AppTypography.sectionHeading.copyWith(
+                color: colors.foreground,
+              ),
             ),
           ),
           const SizedBox(height: 8),
@@ -61,7 +63,7 @@ class DesktopAppPromptSheet extends StatelessWidget {
             'your own projects, and your phone stays in sync with it. Send '
             'yourself the link to download it there.',
             textAlign: TextAlign.center,
-            style: theme.textTheme.bodyMedium?.copyWith(
+            style: AppTypography.body.copyWith(
               color: colors.foregroundSecondary,
             ),
           ),

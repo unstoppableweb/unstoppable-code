@@ -1,13 +1,18 @@
+import 'package:computer_connect_core/computer_connect_core.dart'
+    show BotGlyphView;
 import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
+import 'package:mobile/core/design-system/pressable/canopy_pressable.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
+import 'package:mobile/ui/core/motion.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/brand/brand.g.dart';
 import 'package:mobile/ui/features/home/home_tab.dart';
 import 'package:mobile/ui/core/navigation/home_computers.dart';
 import 'package:mobile/ui/core/widgets/computer_status_dot.dart';
+import 'package:mobile/ui/core/orchestrator_glyph.dart';
 import 'package:mobile/ui/core/orchestrator_name.dart';
 import 'package:mobile/ui/core/navigation/home_orchestrator_destination.dart';
 
@@ -269,6 +274,9 @@ class HomeNavigationDrawer extends StatelessWidget {
               child: HomeNavigationDrawerRow(
                 key: ValueKey('home-nav-${tab.name}'),
                 glyph: glyphFor(tab),
+                avatar: tab == HomeTab.advisor
+                    ? HomeOrchestratorDestination.maybeOf(context)?.glyph
+                    : null,
                 label: labelFor(
                   tab,
                   orchestratorName: HomeOrchestratorDestination.maybeOf(
@@ -289,7 +297,7 @@ class HomeNavigationDrawer extends StatelessWidget {
   static String labelFor(HomeTab tab, {String? orchestratorName}) =>
       switch (tab) {
         HomeTab.activity => 'Timeline',
-        HomeTab.usage => 'Usage',
+        HomeTab.usage => 'Statistics',
         HomeTab.members => 'Members',
         HomeTab.advisor => orchestratorDisplayName(orchestratorName),
         HomeTab.account => 'Settings',
@@ -308,62 +316,169 @@ class HomeNavigationDrawer extends StatelessWidget {
   };
 }
 
-/// One destination row in the drawer: a design-system glyph and an
-/// emphasized label.
+/// One destination row in the drawer: a design-system glyph on a tile and
+/// an emphasized label. The current destination sits on an accent wash with
+/// an accent tile.
 class HomeNavigationDrawerRow extends StatelessWidget {
   const HomeNavigationDrawerRow({
     required this.glyph,
     required this.label,
     required this.selected,
     required this.onTap,
+    this.avatar,
     super.key,
   });
 
   final CanopyGlyph glyph;
+
+  /// A Bot avatar drawn in place of [glyph]: the Orchestrator's picked
+  /// avatar (CAN-10020).
+  final BotGlyphView? avatar;
   final String label;
   final bool selected;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-    return ListTile(
-      // Tinted explicitly: an untinted glyph paints black, which vanishes
-      // on the dark drawer.
-      leading: CanopyIcon(
-        glyph: glyph,
-        tint: selected ? colorScheme.onSurface : colorScheme.onSurfaceVariant,
-      ),
+    final colors = AppColors.of(context);
+    final ink = selected ? colors['fg-accent'] : colors.foregroundSecondary;
+    return _DrawerRowSurface(
       selected: selected,
-      selectedTileColor: colorScheme.surfaceContainerHighest,
-      selectedColor: colorScheme.onSurface,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-      title: Text(
-        label,
-        style: const TextStyle(
-          fontWeight: AppTypography.emphasisWeight,
-          fontVariations: AppTypography.emphasisVariations,
+      onTap: onTap,
+      leading: _DrawerGlyphTile(
+        selected: selected,
+        child: OrchestratorGlyph(
+          avatar: avatar,
+          size: 20,
+          fallback: CanopyIcon(glyph: glyph, size: 20, tint: ink),
         ),
       ),
-      onTap: onTap,
+      title: label,
     );
   }
 }
 
-/// A section label above a group of menu rows.
+/// The drawer's row surface: a pressable rounded row with a 32px leading
+/// tile, a title and an optional subtitle. Selection paints the accent wash
+/// and is announced.
+class _DrawerRowSurface extends StatelessWidget {
+  const _DrawerRowSurface({
+    required this.selected,
+    required this.onTap,
+    required this.leading,
+    required this.title,
+    this.subtitle,
+  });
+
+  final bool selected;
+  final VoidCallback? onTap;
+  final Widget leading;
+  final String title;
+  final String? subtitle;
+
+  static const double _radius = 14;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = AppColors.of(context);
+    final subtitle = this.subtitle;
+    return Semantics(
+      selected: selected,
+      child: AnimatedContainer(
+        duration: AppMotion.reduced(context)
+            ? Duration.zero
+            : AppMotion.standard,
+        curve: AppMotion.ease,
+        decoration: BoxDecoration(
+          color: selected
+              ? colors['bg-accent-muted']
+              : colors['bg-accent-muted'].withValues(alpha: 0),
+          borderRadius: BorderRadius.circular(_radius),
+        ),
+        child: CanopyPressable(
+          onTap: onTap,
+          pressedScale: 0.99,
+          borderRadius: BorderRadius.circular(_radius),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 52),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              child: Row(
+                children: [
+                  leading,
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style:
+                              (selected
+                                      ? AppTypography.strongTitle
+                                      : AppTypography.title)
+                                  .copyWith(color: colors.foreground),
+                        ),
+                        if (subtitle != null)
+                          Text(
+                            subtitle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: AppTypography.bodySmall.copyWith(
+                              color: colors.foregroundSecondary,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// A row's 32px leading tile: neutral at rest, accent when selected.
+class _DrawerGlyphTile extends StatelessWidget {
+  const _DrawerGlyphTile({required this.selected, required this.child});
+
+  final bool selected;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = AppColors.of(context);
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: selected ? colors['bg-accent-muted'] : colors['bg-muted'],
+        borderRadius: BorderRadius.circular(AppRadii.md + 1),
+      ),
+      child: SizedBox.square(dimension: 32, child: Center(child: child)),
+    );
+  }
+}
+
+/// A section heading above a group of menu rows.
 class _SectionHeader extends StatelessWidget {
   const _SectionHeader({super.key, required this.label});
   final String label;
 
   @override
   Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
-    child: Text(
-      label,
-      style: Theme.of(context).textTheme.labelMedium?.copyWith(
-        color: AppColors.of(context).foregroundSecondary,
-        fontWeight: AppTypography.emphasisWeight,
-        fontVariations: AppTypography.emphasisVariations,
+    padding: const EdgeInsets.fromLTRB(12, 20, 12, 8),
+    child: Semantics(
+      header: true,
+      child: Text(
+        label,
+        style: AppTypography.sectionHeading.copyWith(
+          color: AppColors.of(context).foreground,
+        ),
       ),
     ),
   );
@@ -377,41 +492,20 @@ class _ComputerRow extends StatelessWidget {
   final VoidCallback? onTap;
 
   @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colorScheme = theme.colorScheme;
-    return ListTile(
+  Widget build(BuildContext context) => _DrawerRowSurface(
+    selected: computer.selected,
+    onTap: onTap,
+    leading: _DrawerGlyphTile(
       selected: computer.selected,
-      selectedTileColor: colorScheme.surfaceContainerHighest,
-      selectedColor: colorScheme.onSurface,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-      // The dot keeps its own trailing gap; the slot is a glyph's width so
-      // names line up with the rows below.
-      leading: SizedBox(
-        width: 24,
-        child: Center(child: ComputerStatusDot(status: computer.status)),
+      // The dot reserves a gap after itself; balance it to center the dot.
+      child: Padding(
+        padding: const EdgeInsetsDirectional.only(start: ComputerStatusDot.gap),
+        child: ComputerStatusDot.ringed(status: computer.status),
       ),
-      minLeadingWidth: 24,
-      title: Text(
-        computer.name,
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: const TextStyle(
-          fontWeight: AppTypography.emphasisWeight,
-          fontVariations: AppTypography.emphasisVariations,
-        ),
-      ),
-      subtitle: Text(
-        computer.detail,
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: theme.textTheme.bodySmall?.copyWith(
-          color: colorScheme.onSurfaceVariant,
-        ),
-      ),
-      onTap: onTap,
-    );
-  }
+    ),
+    title: computer.name,
+    subtitle: computer.detail,
+  );
 }
 
 /// The drawer's pinned new-chat action, using the shared primary-action colors.

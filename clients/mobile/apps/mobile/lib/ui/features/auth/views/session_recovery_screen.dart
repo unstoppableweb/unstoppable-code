@@ -1,5 +1,10 @@
 import 'package:flutter/material.dart';
+import 'package:mobile/core/design-system/button/canopy_button.dart';
+import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
+import 'package:mobile/ui/core/design_tokens.dart';
+import 'package:mobile/ui/core/workspaces/project_tint.dart';
 import 'package:mobile/ui/features/auth/view_models/auth_view_model.dart';
+import 'package:mobile/ui/features/auth/views/auth_header.dart';
 import 'package:provider/provider.dart';
 
 /// A failed validation does not grant access or discard the saved session.
@@ -32,41 +37,48 @@ class _SessionRecoveryScreenState extends State<SessionRecoveryScreen>
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
-    body: SafeArea(
-      child: Center(
-        child: Padding(
-          padding: const EdgeInsets.all(32),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                Icons.cloud_off_outlined,
-                size: 40,
-                color: Theme.of(context).colorScheme.onSurfaceVariant,
+  Widget build(BuildContext context) {
+    final colors = AppColors.of(context);
+    return Scaffold(
+      backgroundColor: colors.background,
+      body: SafeArea(
+        child: Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(24),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 440),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Align(
+                    alignment: AlignmentDirectional.centerStart,
+                    child: ProjectGlyphTile(
+                      glyph: CanopyGlyph.cloud,
+                      tint: ProjectTint.of(context, null),
+                      size: 48,
+                    ),
+                  ),
+                  const SizedBox(height: 20),
+                  const AuthHeader(
+                    title: "Couldn't verify your session",
+                    lead:
+                        'Your sign-in is saved. Check your connection and try '
+                        'again.',
+                  ),
+                  const SizedBox(height: 28),
+                  CanopyButton(
+                    key: const ValueKey('session-retry'),
+                    label: 'Retry',
+                    expand: true,
+                    onPressed: () => context.read<AuthViewModel>().restore(),
+                  ),
+                ],
               ),
-              const SizedBox(height: 24),
-              Text(
-                "Couldn't verify your session",
-                textAlign: TextAlign.center,
-                style: Theme.of(context).textTheme.titleLarge,
-              ),
-              const SizedBox(height: 12),
-              Text(
-                'Your sign-in is saved. Check your connection and try again.',
-                textAlign: TextAlign.center,
-                style: Theme.of(context).textTheme.bodyMedium,
-              ),
-              const SizedBox(height: 24),
-              FilledButton(
-                key: const ValueKey('session-retry'),
-                onPressed: () => context.read<AuthViewModel>().restore(),
-                child: const Text('Retry'),
-              ),
-            ],
+            ),
           ),
         ),
       ),
-    ),
-  );
+    );
+  }
 }

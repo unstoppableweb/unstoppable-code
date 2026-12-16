@@ -439,6 +439,11 @@ pub enum BotGlyphView {
         media_type: String,
         data: String,
     },
+    /// An image the cloud stores at this https URL (CAN-10020); while it
+    /// loads, or when it can't, the default mark shows.
+    ImageUrl {
+        url: String,
+    },
 }
 
 /// The Bot a chat belongs to, display only.
@@ -459,27 +464,34 @@ impl From<&cc_domain::chat::bot::BotColor> for BotColorView {
     }
 }
 
+impl From<&cc_domain::chat::bot::BotGlyph> for BotGlyphView {
+    fn from(glyph: &cc_domain::chat::bot::BotGlyph) -> Self {
+        use cc_domain::chat::bot::BotGlyph;
+        match glyph {
+            BotGlyph::Default => Self::Default,
+            BotGlyph::Icon { name, color } => Self::Icon {
+                name: name.clone(),
+                color: color.into(),
+            },
+            BotGlyph::Emoji { emoji, color } => Self::Emoji {
+                emoji: emoji.clone(),
+                color: color.into(),
+            },
+            BotGlyph::Image { media_type, data } => Self::Image {
+                media_type: media_type.clone(),
+                data: data.clone(),
+            },
+            BotGlyph::ImageUrl { url } => Self::ImageUrl { url: url.clone() },
+        }
+    }
+}
+
 impl From<&cc_domain::chat::bot::BotIdentity> for BotIdentityView {
     fn from(bot: &cc_domain::chat::bot::BotIdentity) -> Self {
-        use cc_domain::chat::bot::BotGlyph;
         Self {
             bot_id: bot.bot_id.clone(),
             name: bot.name.clone(),
-            glyph: match &bot.glyph {
-                BotGlyph::Default => BotGlyphView::Default,
-                BotGlyph::Icon { name, color } => BotGlyphView::Icon {
-                    name: name.clone(),
-                    color: color.into(),
-                },
-                BotGlyph::Emoji { emoji, color } => BotGlyphView::Emoji {
-                    emoji: emoji.clone(),
-                    color: color.into(),
-                },
-                BotGlyph::Image { media_type, data } => BotGlyphView::Image {
-                    media_type: media_type.clone(),
-                    data: data.clone(),
-                },
-            },
+            glyph: (&bot.glyph).into(),
         }
     }
 }

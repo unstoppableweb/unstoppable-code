@@ -6,7 +6,9 @@ import 'package:mobile/data/models/computer_activity/pr.dart';
 import 'package:flutter/material.dart';
 import 'package:mobile/core/design-system/button/canopy_button.dart';
 import 'package:mobile/core/design-system/button/canopy_mini_button.dart';
+import 'package:mobile/core/design-system/card/canopy_card.dart';
 import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
+import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/core/design-system/progress/canopy_progress_checklist.dart';
 import 'package:mobile/data/models/computer_activity/activity.dart';
@@ -110,7 +112,8 @@ class _WorktreeActivitySidebarState extends State<WorktreeActivitySidebar> {
       // its own shows the drawer's launch failures where they can be seen.
       child: ScaffoldMessenger(
         child: Scaffold(
-          backgroundColor: Colors.transparent,
+          // The page background, so each section's raised card stands out.
+          backgroundColor: AppColors.of(context).background,
           body: SafeArea(
             child: DefaultTabController(
               length: 2,
@@ -467,44 +470,66 @@ class _ActivityCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return Container(
-      margin: const EdgeInsets.only(bottom: 10),
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: theme.colorScheme.surfaceContainerHighest,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: theme.colorScheme.outlineVariant),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Icon(icon, size: 16, color: theme.colorScheme.onSurfaceVariant),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  title,
-                  style: theme.textTheme.titleSmall?.copyWith(
-                    fontWeight: AppTypography.emphasisWeight,
-                    fontVariations: AppTypography.emphasisVariations,
-                  ),
+    final colors = AppColors.of(context);
+    // A raised card per section on the drawer's page background, led by
+    // the section's glyph on a neutral tile and a strong title.
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: CanopyCard(
+        radius: AppRadii.xl,
+        // Rows inside paint their ink on this, within the card's clip.
+        child: Material(
+          type: MaterialType.transparency,
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: colors['bg-muted'],
+                        borderRadius: BorderRadius.circular(AppRadii.md),
+                      ),
+                      child: SizedBox.square(
+                        dimension: 28,
+                        child: Icon(
+                          icon,
+                          size: 16,
+                          color: colors.foregroundSecondary,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Semantics(
+                        header: true,
+                        child: Text(
+                          title,
+                          style: AppTypography.strongTitle.copyWith(
+                            color: colors.foreground,
+                          ),
+                        ),
+                      ),
+                    ),
+                    ?trailing,
+                  ],
                 ),
-              ),
-              ?trailing,
-            ],
+                const SizedBox(height: 10),
+                if (children.isEmpty)
+                  Text(
+                    emptyLabel,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  )
+                else
+                  ...children,
+              ],
+            ),
           ),
-          const SizedBox(height: 8),
-          if (children.isEmpty)
-            Text(
-              emptyLabel,
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: theme.colorScheme.onSurfaceVariant,
-              ),
-            )
-          else
-            ...children,
-        ],
+        ),
       ),
     );
   }

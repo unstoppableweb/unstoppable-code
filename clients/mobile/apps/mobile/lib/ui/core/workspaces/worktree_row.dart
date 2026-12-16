@@ -7,7 +7,9 @@ import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/status_colors.dart';
 import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/core/design-system/icon/canopy_icon.dart';
+import 'package:mobile/core/design-system/spinner/canopy_working_dots.dart';
 import 'package:mobile/core/design-system/spinner/comet_spinner.dart';
+import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/core/workspaces/workspace_navigation_row.dart';
 
 /// Desktop's classic two-line sidebar row (`WorktreeRow.tsx`, see
@@ -67,11 +69,28 @@ class WorktreeRow extends StatelessWidget {
         !done &&
         ((worktree.insertions ?? 0) > 0 || (worktree.deletions ?? 0) > 0);
 
+    final unread = worktree.hasUnread == true && worktree.hidden != true;
     return WorkspaceNavigationRow(
       onTap: onTap,
       title: title,
-      leading: (leading ?? promoted ?? doneGlyph)?.widget(size: 18),
-      titleSignals: _TitleSignals(worktree: worktree, needsAnswer: needsAnswer),
+      // Unread rows read strong at the same metrics, so nothing moves.
+      titleStyle: (unread ? AppTypography.strongTitle : _titleStyle).copyWith(
+        color: AppColors.of(context).foreground,
+      ),
+      // The status glyph trails the title with the activity and attention
+      // marks, so every row's title starts in the project name's column.
+      titleSignals: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if ((leading ?? promoted ?? doneGlyph) case final signal?)
+            SizedBox(
+              key: const ValueKey('worktree-leading'),
+              width: 24,
+              child: Center(child: signal.widget(size: 16)),
+            ),
+          _TitleSignals(worktree: worktree, needsAnswer: needsAnswer),
+        ],
+      ),
       metadata: DefaultTextStyle(
         style: metadataStyle ?? const TextStyle(),
         maxLines: 1,
@@ -107,7 +126,15 @@ class WorktreeRow extends StatelessWidget {
                       child: Text.rich(
                         TextSpan(
                           children: [
-                            if (lead != null) TextSpan(text: lead),
+                            if (lead != null)
+                              TextSpan(
+                                text: lead,
+                                style: metadataStyle?.copyWith(
+                                  fontFamily: AppTypography.monoFamily,
+                                  fontSize: 12,
+                                  fontVariations: const [],
+                                ),
+                              ),
                             ..._statusSpans(
                               worktree,
                               pr,
@@ -145,6 +172,11 @@ class WorktreeRow extends StatelessWidget {
     );
   }
 }
+
+final _titleStyle = AppTypography.emphasis.copyWith(
+  fontSize: 15,
+  height: 20 / 15,
+);
 
 /// The row's title: the worktree's label, else [chatTitle], else the
 /// branch.
@@ -359,12 +391,19 @@ class _TitleSignals extends StatelessWidget {
       children: [
         if (spinner != null)
           SizedBox(
-            width: 24,
+            width: 28,
             child: Center(
               child: Tooltip(
                 key: const ValueKey('worktree-working'),
                 message: spinner.$1,
-                child: ThinkingSpinner(size: 14, color: spinner.$2),
+                // The agent's work reads as the working dots Home's rows
+                // share; setup and background tasks keep the spinner.
+                child: setup == null && worktree.isWorking
+                    ? CanopyWorkingDots(
+                        semanticsLabel: spinner.$1,
+                        color: spinner.$2,
+                      )
+                    : ThinkingSpinner(size: 14, color: spinner.$2),
               ),
             ),
           ),

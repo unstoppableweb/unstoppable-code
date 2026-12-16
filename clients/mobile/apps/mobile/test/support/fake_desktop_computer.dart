@@ -221,6 +221,9 @@ final class FakeDesktopComputer implements DesktopIpc {
   final Map<String, List<Map<String, dynamic>>> transcripts;
   final Map<String, Object?> modelRegistry;
 
+  /// The scope's Bot as a phone's `chat:get-state` names it; null for none.
+  Map<String, Object?>? bot;
+
   /// When set, `chat:send-message` waits for it before the computer accepts
   /// the message and replies.
   final Completer<void>? heldSend;
@@ -236,6 +239,7 @@ final class FakeDesktopComputer implements DesktopIpc {
       if (pendingQuestions.isNotEmpty) 'pendingQuestions': pendingQuestions,
     },
     'runtimeByChatId': runtimeByChatId,
+    'bot': ?bot,
   };
 
   @override
@@ -250,6 +254,15 @@ final class FakeDesktopComputer implements DesktopIpc {
     calls.add((channel: channel, args: args));
     if (answers[channel] case final answer?) return answer(args);
     switch (channel) {
+      // Read after every hello for the Orchestrator's name and avatar
+      // (CAN-10020): Bots off, the default label and mark.
+      case 'bots:list':
+        return {
+          'bots': [
+            {'botId': 'app_advisor', 'primaryChatId': null},
+          ],
+          'orchestrator': <String, Object?>{},
+        };
       case 'chat-search:catalog':
         return {
           'entries': [
@@ -322,6 +335,15 @@ final class FakeDesktopComputer implements DesktopIpc {
   /// Pushes one `chat:state-changed` change for the fake worktree, such as
   /// `tab.upserted` or `tab.metadata_patched`.
   void push(Map<String, dynamic> change) => _change([change]);
+
+  /// Pushes [channel] with [args], as the desktop's main does toward its
+  /// windows.
+  void pushChannel(String channel, [List<Object?> args = const []]) =>
+      _pushes.add({
+        'kind': 'event',
+        'name': 'ipc.push',
+        'payload': {'channel': channel, 'args': args},
+      });
 
   void _change(List<Map<String, dynamic>> changes) => _pushes.add({
     'kind': 'event',

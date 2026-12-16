@@ -181,6 +181,8 @@ class _ComputerConnectScopeState extends State<ComputerConnectScope>
             name: orchestratorDisplayName(
               account.sessions.selected?.chats.connection.orchestratorName,
             ),
+            glyph:
+                account.sessions.selected?.chats.connection.orchestratorGlyph,
             child: child!,
           ),
         ),

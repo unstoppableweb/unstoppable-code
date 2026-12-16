@@ -11,12 +11,14 @@ import 'package:computer_connect_core/computer_connect_core.dart'
         BotGlyphView_Default,
         BotGlyphView_Emoji,
         BotGlyphView_Icon,
-        BotGlyphView_Image;
+        BotGlyphView_Image,
+        BotGlyphView_ImageUrl;
 import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 
 import '../icon/canopy_glyph.dart';
+import 'bot_picture.dart';
 
 /// The glyph for each icon a Bot can pick, by its manifest name, as
 /// `BOT_ICON_OPTIONS` in `packages/ui-shared/src/components/bots/bot-icons.ts`
@@ -207,8 +209,9 @@ Color _colorOfHex(String hex) =>
     Color(int.parse('ff${hex.substring(1)}', radix: 16));
 
 /// A Bot's glyph in a [size] square: its icon on a tile tinted with its
-/// color, its emoji, or its image in a circle. The default glyph, and an
-/// image whose bytes don't decode, draw [botDefaultGlyph] on a muted tile.
+/// color, its emoji, or its image in a circle, from its bytes or the cloud
+/// URL the computer sent ([BotPicture]). The default glyph, and an image
+/// that doesn't load or decode, draw [botDefaultGlyph] on a muted tile.
 /// Decorative: the Bot's name sits beside it or in the surrounding label.
 class BotGlyph extends StatefulWidget {
   const BotGlyph({super.key, required this.value, this.size = 32});
@@ -281,6 +284,8 @@ class _BotGlyphState extends State<BotGlyph> {
             style: TextStyle(fontSize: size * 0.55, height: 1),
           ),
         );
+      case BotGlyphView_ImageUrl(:final url):
+        return BotPicture(url: url, size: size, fallback: fallback);
       case BotGlyphView_Image(:final data):
         final bytes = _bytesOf(data);
         if (bytes == null) return fallback;

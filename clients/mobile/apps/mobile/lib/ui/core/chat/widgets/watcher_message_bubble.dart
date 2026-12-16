@@ -1,12 +1,13 @@
 import 'package:flutter/material.dart';
 import 'package:mobile/data/models/chat_message.dart';
-import 'package:mobile/ui/core/chat/widgets/message_bubble_surface.dart';
+import 'package:mobile/ui/core/chat/widgets/user_message_bubble.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/status_colors.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/core/widgets/chat_glyph.dart';
 
-/// A user message a fired watcher posted: the user bubble on the info tint,
+/// A user message a fired watcher posted: the [UserMessageBubble] on the
+/// info tint,
 /// with the watcher title above [child] (desktop `WatcherFiredTitle` and
 /// `BUBBLE_INFO_SURFACE_CLASS`). A merged message's title opens a sheet with
 /// each watcher it carries, where desktop shows a hover tooltip.
@@ -25,7 +26,7 @@ class WatcherMessageBubble extends StatelessWidget {
   final Widget? child;
 
   @override
-  Widget build(BuildContext context) => MessageBubbleSurface(
+  Widget build(BuildContext context) => UserMessageBubble(
     key: ValueKey('watcher-bubble-$messageId'),
     color: AppColors.of(context)['bg-info-subtle'],
     child: Column(

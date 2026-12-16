@@ -165,7 +165,7 @@ class _UsageSection extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return _Section(
-      title: 'Usage',
+      title: 'Statistics',
       testKey: const Key('member-detail-usage'),
       child: GridView.count(
         crossAxisCount: 2,

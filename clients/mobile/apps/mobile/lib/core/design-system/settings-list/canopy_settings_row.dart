@@ -1,6 +1,9 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/dimens.dart';
+import 'package:mobile/ui/core/motion.dart';
 
 import '../icon/canopy_glyph.dart';
 import '../icon/canopy_icon.dart';
@@ -83,6 +86,7 @@ class CanopySettingsRow extends StatelessWidget {
     final subtitle = this.subtitle;
     final value = this.value;
     final trailing = this.trailing;
+    final onTap = this.onTap;
 
     final details = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -115,32 +119,36 @@ class CanopySettingsRow extends StatelessWidget {
 
     final row = InkWell(
       focusNode: focusNode,
-      onTap: enabled ? onTap : null,
+      onTap: enabled && onTap != null
+          ? () {
+              unawaited(AppHaptic.selection.play());
+              onTap();
+            }
+          : null,
       child: ConstrainedBox(
         constraints: const BoxConstraints(
           minHeight: AppDimens.settingsRowMinHeight,
         ),
         child: Padding(
-          padding: const EdgeInsets.symmetric(
-            horizontal: AppDimens.navRowLeadingInset,
-            vertical: AppDimens.padding8,
+          padding: EdgeInsetsDirectional.only(
+            start: glyph == null
+                ? AppDimens.navRowLeadingInset
+                : CanopySettingsGlyphTile.leadingInset,
+            end: AppDimens.navRowLeadingInset,
+            top: AppDimens.padding8,
+            bottom: AppDimens.padding8,
           ),
           child: Row(
             children: [
               if (glyph != null) ...[
-                ExcludeSemantics(
-                  child: SizedBox.square(
-                    dimension: AppDimens.navRowLeadingSize,
-                    child: Center(
-                      child: CanopyIcon(
-                        glyph: glyph,
-                        size: AppDimens.navRowLeadingSize,
-                        tint: foreground,
-                      ),
-                    ),
-                  ),
+                CanopySettingsGlyphTile(
+                  glyph: glyph,
+                  ink: foreground,
+                  fill: _destructive && enabled
+                      ? colors['bg-destructive-muted']
+                      : null,
                 ),
-                const SizedBox(width: AppDimens.navRowLeadingGap),
+                const SizedBox(width: CanopySettingsGlyphTile.gap),
               ],
               Expanded(
                 // A read-only row merges only its text, so a trailing
@@ -166,6 +174,51 @@ class CanopySettingsRow extends StatelessWidget {
     if (!interactive) return row;
     return MergeSemantics(
       child: Semantics(button: announcesButton, enabled: enabled, child: row),
+    );
+  }
+}
+
+/// A settings row's glyph on a small tile: a neutral wash of [ink] unless
+/// the row carries a meaning, such as a destructive action's [fill]. The
+/// tile is wider than the bare glyph slot, so it starts closer to the card
+/// edge and keeps row titles on the navigation grid's title column
+/// ([AppDimens.navRowTitleInset]).
+class CanopySettingsGlyphTile extends StatelessWidget {
+  const CanopySettingsGlyphTile({
+    super.key,
+    required this.glyph,
+    required this.ink,
+    this.fill,
+  });
+
+  final CanopyGlyph glyph;
+  final Color ink;
+  final Color? fill;
+
+  static const double size = 32;
+  static const double gap = 8;
+  static const double leadingInset = AppDimens.navRowTitleInset - size - gap;
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    return ExcludeSemantics(
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: fill ?? ink.withValues(alpha: dark ? 0.12 : 0.07),
+          borderRadius: BorderRadius.circular(AppRadii.md + 1),
+        ),
+        child: SizedBox.square(
+          dimension: size,
+          child: Center(
+            child: CanopyIcon(
+              glyph: glyph,
+              size: AppDimens.navRowLeadingSize,
+              tint: ink,
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

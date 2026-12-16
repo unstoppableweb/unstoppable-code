@@ -37,6 +37,55 @@ abstract final class AppTypography {
     fontVariations: const [FontVariation('wght', 700)],
   );
   static final body = regular.copyWith(fontSize: 14, height: 20 / 14);
+
+  // Expressive mobile roles (apps/mobile/DESIGN.md). Screens lead with one
+  // large title and section headings that outrank their rows; the desktop's
+  // 450-weight ceiling flattened every phone screen into one level.
+  static const strongVariations = [FontVariation('wght', 650)];
+  static const heavyVariations = [FontVariation('wght', 720)];
+  static const strong = TextStyle(
+    fontFamily: sansFamily,
+    fontWeight: FontWeight.w600,
+    fontVariations: strongVariations,
+    fontFeatures: features,
+  );
+  static const heavy = TextStyle(
+    fontFamily: sansFamily,
+    fontWeight: FontWeight.w700,
+    fontVariations: heavyVariations,
+    fontFeatures: features,
+  );
+
+  /// A screen's one large title: Home, setup steps, empty states.
+  static final largeTitle = heavy.copyWith(
+    fontSize: 30,
+    height: 36 / 30,
+    letterSpacing: -0.6,
+  );
+
+  /// A section inside a screen: Recent, Projects, a settings group.
+  static final sectionHeading = heavy.copyWith(
+    fontSize: 17,
+    height: 22 / 17,
+    letterSpacing: -0.17,
+  );
+
+  /// A card's or an unread row's title.
+  static final strongTitle = strong.copyWith(fontSize: 15, height: 20 / 15);
+
+  /// A small uppercase label over a card's content, such as Needs you.
+  static final overline = heavy.copyWith(
+    fontSize: 12,
+    height: 16 / 12,
+    letterSpacing: 0.4,
+  );
+
+  /// Live voice captions: the line being spoken.
+  static final captionDisplay = strong.copyWith(
+    fontSize: 22,
+    height: 29 / 22,
+    letterSpacing: -0.2,
+  );
   static final bodySmall = regular.copyWith(fontSize: 13, height: 18 / 13);
   static final code = bodySmall.copyWith(
     fontFamily: monoFamily,

@@ -12,15 +12,19 @@ class WorkspaceNavigationRow extends StatelessWidget {
     this.titleSignals = const SizedBox.shrink(),
     this.onTap,
     this.centerLeading = false,
+    this.titleStyle,
   });
   final String title;
+
+  /// Defaults to `bodyLarge`; the leading slot centers on its first line.
+  final TextStyle? titleStyle;
   final Widget metadata, titleSignals;
   final Widget? leading;
   final VoidCallback? onTap;
   final bool centerLeading;
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
+    final style = titleStyle ?? Theme.of(context).textTheme.bodyLarge;
     return MergeSemantics(
       child: Semantics(
         button: onTap != null,
@@ -40,17 +44,21 @@ class WorkspaceNavigationRow extends StatelessWidget {
                     ? CrossAxisAlignment.center
                     : CrossAxisAlignment.start,
                 children: [
-                  SizedBox(
-                    key: const ValueKey('worktree-leading'),
-                    width: AppDimens.navRowLeadingSize,
-                    height:
-                        MediaQuery.textScalerOf(
-                          context,
-                        ).scale(theme.textTheme.bodyLarge?.fontSize ?? 16) *
-                        (theme.textTheme.bodyLarge?.height ?? 1.5),
-                    child: Center(child: leading),
-                  ),
-                  const SizedBox(width: AppDimens.navRowLeadingGap),
+                  // Without a leading widget the title starts at the inset,
+                  // so a host can align it with a column of its own.
+                  if (leading != null) ...[
+                    SizedBox(
+                      key: const ValueKey('worktree-leading'),
+                      width: AppDimens.navRowLeadingSize,
+                      height:
+                          MediaQuery.textScalerOf(
+                            context,
+                          ).scale(style?.fontSize ?? 16) *
+                          (style?.height ?? 1.5),
+                      child: Center(child: leading),
+                    ),
+                    const SizedBox(width: AppDimens.navRowLeadingGap),
+                  ],
                   Expanded(
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
@@ -64,7 +72,7 @@ class WorkspaceNavigationRow extends StatelessWidget {
                                 key: const ValueKey('worktree-title'),
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: theme.textTheme.bodyLarge,
+                                style: style,
                               ),
                             ),
                             titleSignals,

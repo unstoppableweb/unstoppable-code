@@ -2,6 +2,8 @@
 //! (`lib/device_link/desktop/saved_connection.dart`), and the status and
 //! timing rules of the account and its connections
 //! (`lib/ui/features/device_link/computer_connect/`).
+use crate::chat::bot::{BotGlyph, bot_glyph, bot_image_url};
+use crate::dart::Dv;
 
 /// A desktop device id: `^[A-Za-z0-9_-]{22}$` (base64url of 16 bytes).
 pub fn valid_computer_id(id: &str) -> bool {
@@ -168,6 +170,46 @@ pub fn orchestrator_name(name: Option<&str>) -> Option<String> {
         return None;
     }
     Some(name.to_owned())
+}
+
+/// The avatar the person picked for a computer's Orchestrator, from its
+/// hello's `orchestratorGlyph` (CAN-10020), checked as a chat's Bot glyph
+/// is ([`bot_glyph`]). Only an icon or emoji counts: the default mark, an
+/// image's bytes (which hellos never carry) or anything invalid is none, and
+/// the phone draws the Orchestrator's own mark.
+pub fn orchestrator_glyph(value: &Dv) -> Option<BotGlyph> {
+    match bot_glyph(value) {
+        glyph @ (BotGlyph::Icon { .. } | BotGlyph::Emoji { .. }) => Some(glyph),
+        BotGlyph::Default | BotGlyph::Image { .. } | BotGlyph::ImageUrl { .. } => None,
+    }
+}
+
+/// The Orchestrator's name and avatar as a phone's `bots:list` reply names
+/// them (`PhoneOrchestratorIdentity`, CAN-10020).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrchestratorIdentity {
+    pub name: Option<String>,
+    /// Its picture's URL when there is one, else its icon or emoji.
+    pub glyph: Option<BotGlyph>,
+}
+
+/// The reply's `orchestrator`, checked as the hello's fields are
+/// ([`orchestrator_name`], [`orchestrator_glyph`], [`bot_image_url`]).
+/// `None` when the reply has none (a computer that predates it), so the
+/// hello's fields stand; an invalid field inside it is the default.
+pub fn orchestrator_identity(reply: &Dv) -> Option<OrchestratorIdentity> {
+    let Dv::Map(reply) = reply else {
+        return None;
+    };
+    let Dv::Map(identity) = reply.get("orchestrator") else {
+        return None;
+    };
+    Some(OrchestratorIdentity {
+        name: orchestrator_name(identity.get("name").as_str()),
+        glyph: bot_image_url(identity.get("imageUrl"))
+            .map(|url| BotGlyph::ImageUrl { url })
+            .or_else(|| orchestrator_glyph(identity.get("glyph"))),
+    })
 }
 
 /// Timing policies of the account and its connections. Each cites the Dart

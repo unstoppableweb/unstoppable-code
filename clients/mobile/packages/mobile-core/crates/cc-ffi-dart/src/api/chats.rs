@@ -406,6 +406,11 @@ pub enum BotGlyphView {
         media_type: String,
         data: String,
     },
+    /// An image the cloud stores at this https URL (CAN-10020); while it
+    /// loads, or when it can't, the default mark shows.
+    ImageUrl {
+        url: String,
+    },
 }
 
 /// The Bot a chat belongs to, display only.
@@ -425,25 +430,30 @@ impl From<cc_core::BotColorView> for BotColorView {
     }
 }
 
+impl From<cc_core::BotGlyphView> for BotGlyphView {
+    fn from(v: cc_core::BotGlyphView) -> Self {
+        match v {
+            cc_core::BotGlyphView::Default => Self::Default,
+            cc_core::BotGlyphView::Icon { name, color } => Self::Icon {
+                name,
+                color: color.into(),
+            },
+            cc_core::BotGlyphView::Emoji { emoji, color } => Self::Emoji {
+                emoji,
+                color: color.into(),
+            },
+            cc_core::BotGlyphView::Image { media_type, data } => Self::Image { media_type, data },
+            cc_core::BotGlyphView::ImageUrl { url } => Self::ImageUrl { url },
+        }
+    }
+}
+
 impl From<cc_core::BotIdentityView> for BotIdentityView {
     fn from(v: cc_core::BotIdentityView) -> Self {
         Self {
             bot_id: v.bot_id,
             name: v.name,
-            glyph: match v.glyph {
-                cc_core::BotGlyphView::Default => BotGlyphView::Default,
-                cc_core::BotGlyphView::Icon { name, color } => BotGlyphView::Icon {
-                    name,
-                    color: color.into(),
-                },
-                cc_core::BotGlyphView::Emoji { emoji, color } => BotGlyphView::Emoji {
-                    emoji,
-                    color: color.into(),
-                },
-                cc_core::BotGlyphView::Image { media_type, data } => {
-                    BotGlyphView::Image { media_type, data }
-                }
-            },
+            glyph: v.glyph.into(),
         }
     }
 }

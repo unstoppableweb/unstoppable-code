@@ -686,6 +686,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   BotColorView dco_decode_box_autoadd_bot_color_view(dynamic raw);
 
   @protected
+  BotGlyphView dco_decode_box_autoadd_bot_glyph_view(dynamic raw);
+
+  @protected
   BotIdentityView dco_decode_box_autoadd_bot_identity_view(dynamic raw);
 
   @protected
@@ -1664,6 +1667,9 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   bool? dco_decode_opt_box_autoadd_bool(dynamic raw);
+
+  @protected
+  BotGlyphView? dco_decode_opt_box_autoadd_bot_glyph_view(dynamic raw);
 
   @protected
   BotIdentityView? dco_decode_opt_box_autoadd_bot_identity_view(dynamic raw);
@@ -2960,6 +2966,11 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   );
 
   @protected
+  BotGlyphView sse_decode_box_autoadd_bot_glyph_view(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   BotIdentityView sse_decode_box_autoadd_bot_identity_view(
     SseDeserializer deserializer,
   );
@@ -4220,6 +4231,11 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   bool? sse_decode_opt_box_autoadd_bool(SseDeserializer deserializer);
+
+  @protected
+  BotGlyphView? sse_decode_opt_box_autoadd_bot_glyph_view(
+    SseDeserializer deserializer,
+  );
 
   @protected
   BotIdentityView? sse_decode_opt_box_autoadd_bot_identity_view(
@@ -5811,6 +5827,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
   @protected
   void sse_encode_box_autoadd_bot_color_view(
     BotColorView self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_bot_glyph_view(
+    BotGlyphView self,
     SseSerializer serializer,
   );
 
@@ -7466,6 +7488,12 @@ abstract class CoreBridgeApiImplPlatform extends BaseApiImpl<CoreBridgeWire> {
 
   @protected
   void sse_encode_opt_box_autoadd_bool(bool? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_opt_box_autoadd_bot_glyph_view(
+    BotGlyphView? self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_opt_box_autoadd_bot_identity_view(

@@ -163,6 +163,7 @@ class _DeviceChatSearchScreenState extends State<DeviceChatSearchScreen> {
             title: row.title,
             subtitle: row.subtitle ?? '',
             kind: row.kind ?? RecentChatKind.cowork,
+            avatar: row.avatar,
             terms: [
               ?_branch(widget.controller, scope, chat.ref),
               // Its subtitle is the Orchestrator's custom name, and

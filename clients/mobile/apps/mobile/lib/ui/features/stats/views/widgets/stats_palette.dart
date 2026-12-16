@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:mobile/brand/brand.g.dart';
+import 'package:mobile/ui/features/stats/stats_aggregation.dart';
 
 /// Brand categorical series palette (`categorical-1..6` plus two primitive
 /// extensions), matching the desktop/web chart tokens instead of the old
@@ -31,4 +32,19 @@ List<Color> _buildPalette(Brightness brightness) {
 Color statsSeriesColor(int index, Brightness brightness) {
   final palette = statsPalette(brightness);
   return palette[index % palette.length];
+}
+
+/// The color [key] has in [series], so a breakdown row matches its chart
+/// segment. A key folded into `Others` takes the `Others` color; a key the
+/// chart doesn't show takes [fallback].
+Color statsKeyColor(
+  PivotedSeries series,
+  String key,
+  Brightness brightness, {
+  required Color fallback,
+  String othersKey = 'Others',
+}) {
+  var index = series.keys.indexOf(key);
+  if (index < 0) index = series.keys.indexOf(othersKey);
+  return index < 0 ? fallback : statsSeriesColor(index, brightness);
 }

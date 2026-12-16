@@ -7,14 +7,32 @@ import 'package:mobile/ui/core/dispose_safe_notifier.dart';
 /// Selectable usage-window presets, each with a sensible default granularity
 /// (mirrors the web statistics dashboard's range picker).
 enum StatsRange {
-  last24h('24h', Duration(hours: 24), TelemetryTimeGranularity.hour),
-  last7d('7d', Duration(days: 7), TelemetryTimeGranularity.day),
-  last30d('30d', Duration(days: 30), TelemetryTimeGranularity.day),
-  last90d('90d', Duration(days: 90), TelemetryTimeGranularity.week);
+  last24h(
+    '24h',
+    'Last 24 hours',
+    Duration(hours: 24),
+    TelemetryTimeGranularity.hour,
+  ),
+  last7d('7d', 'Last 7 days', Duration(days: 7), TelemetryTimeGranularity.day),
+  last30d(
+    '30d',
+    'Last 30 days',
+    Duration(days: 30),
+    TelemetryTimeGranularity.day,
+  ),
+  last90d(
+    '90d',
+    'Last 90 days',
+    Duration(days: 90),
+    TelemetryTimeGranularity.week,
+  );
 
-  const StatsRange(this.label, this.window, this.granularity);
+  const StatsRange(this.label, this.spokenLabel, this.window, this.granularity);
 
   final String label;
+
+  /// [label] spelled out for screen readers.
+  final String spokenLabel;
   final Duration window;
   final TelemetryTimeGranularity granularity;
 }
@@ -55,7 +73,7 @@ final class StatsScope {
   int get hashCode => Object.hash(kind, teamId, teamName);
 }
 
-/// Manages state for the Overview (usage-statistics) screen.
+/// Manages state for the Statistics screen.
 final class StatsViewModel extends ChangeNotifier with DisposeSafeNotifier {
   StatsViewModel({required this.repository});
 

@@ -1,9 +1,13 @@
 import 'package:flutter/material.dart';
-import 'package:mobile/core/design-system/spinner/comet_spinner.dart';
+import 'package:mobile/core/design-system/pressable/canopy_pressable.dart';
+import 'package:mobile/core/design-system/spinner/canopy_working_dots.dart';
+import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/dimens.dart';
-import 'package:mobile/ui/core/status_colors.dart';
+import 'package:mobile/ui/core/typography.dart';
 
-/// Chat title and desktop-owned activity shared by both computer connections.
+/// Chat title and desktop-owned activity shared by both computer connections:
+/// working dots while its agent works, and a strong title with the unread
+/// dot until it is read.
 class ChatOverviewRow extends StatelessWidget {
   const ChatOverviewRow({
     super.key,
@@ -18,65 +22,71 @@ class ChatOverviewRow extends StatelessWidget {
   final bool unread, working, archived;
   final VoidCallback? onTap, onLongPress;
 
+  /// A read row's title; unread rows use [AppTypography.strongTitle], which
+  /// has the same metrics, so a row never moves when it is read.
+  static final titleStyle = AppTypography.emphasis.copyWith(
+    fontSize: 15,
+    height: 20 / 15,
+  );
+
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final statusColors = StatusColors.of(context);
-    return ListTile(
-      contentPadding: const EdgeInsets.only(
-        left: AppDimens.navRowTitleInset,
-        right: 16,
-      ),
-      visualDensity: VisualDensity.compact,
-      minTileHeight: 48,
-      title: Text(
-        title,
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: theme.textTheme.bodyMedium?.copyWith(
-          color: theme.colorScheme.onSurfaceVariant,
-        ),
-      ),
-      trailing: !working && !unread && !archived
-          ? null
-          : Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (working) ...[
-                  const Tooltip(
-                    message: 'Working',
-                    child: ThinkingSpinner(
-                      key: ValueKey('standalone-chat-working'),
-                      size: 12,
-                    ),
-                  ),
-                  if (unread || archived) const SizedBox(width: 8),
-                ],
-                if (unread)
-                  Tooltip(
-                    message: 'Unread',
-                    child: Container(
-                      width: 8,
-                      height: 8,
-                      decoration: BoxDecoration(
-                        color: statusColors.unread,
-                        shape: BoxShape.circle,
-                      ),
-                    ),
-                  ),
-                if (archived) ...[
-                  if (unread) const SizedBox(width: 8),
-                  Text(
-                    'Archived',
-                    style: theme.textTheme.labelSmall?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                ],
-              ],
-            ),
+    final colors = AppColors.of(context);
+    return CanopyPressable(
       onTap: onTap,
       onLongPress: onLongPress,
+      pressedScale: 0.99,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 48),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(
+            AppDimens.navRowLeadingInset,
+            12,
+            16,
+            12,
+          ),
+          child: Row(
+            spacing: 8,
+            children: [
+              Expanded(
+                child: Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: (unread ? AppTypography.strongTitle : titleStyle)
+                      .copyWith(color: colors.foreground),
+                ),
+              ),
+              if (working)
+                const Tooltip(
+                  message: 'Working',
+                  child: CanopyWorkingDots(
+                    key: ValueKey('standalone-chat-working'),
+                  ),
+                ),
+              if (unread)
+                Tooltip(
+                  message: 'Unread',
+                  child: Container(
+                    width: 8,
+                    height: 8,
+                    decoration: BoxDecoration(
+                      color: colors['fg-accent'],
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                ),
+              if (archived)
+                Text(
+                  'Archived',
+                  style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                    color: colors.foregroundSecondary,
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

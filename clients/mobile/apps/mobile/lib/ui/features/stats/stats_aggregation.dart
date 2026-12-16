@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:mobile/data/protocol/generated/usage.dart';
 
 /// A time-series pivoted for a stacked bar chart.
@@ -303,4 +305,101 @@ PivotedSeries foldTopKeys(
     keys: nextKeys,
     valuesByBucket: nextValues,
   );
+}
+
+/// The stacked total of each bucket in [series], in bucket order.
+List<double> seriesBucketTotals(PivotedSeries series) => [
+  for (final bucket in series.buckets)
+    (series.valuesByBucket[bucket] ?? const <String, double>{}).values.fold(
+      0.0,
+      (sum, value) => sum + value,
+    ),
+];
+
+/// The per-bucket totals behind a headline card, for its sparkline; null
+/// when no time series backs that card.
+List<double>? headlineSeries(
+  TeamUsageResponse usage,
+  TelemetryHeadlineCard card,
+) {
+  final series = switch (card.key) {
+    'totalCostUsd' => pivotBuckets<TelemetryCostBucket>(
+      usage.costByProvider,
+      (b) => b.bucketStartIso,
+      (b) => b.key,
+      (b) => b.totalCostUsd.toDouble(),
+      usage.range,
+    ),
+    'totalTokens' => pivotBuckets<TelemetryTokenBucket>(
+      usage.tokensByProvider,
+      (b) => b.bucketStartIso,
+      (b) => b.key,
+      tokenBucketTotal,
+      usage.range,
+    ),
+    _ => null,
+  };
+  if (series == null || series.buckets.length < 2) return null;
+  return seriesBucketTotals(series);
+}
+
+/// How a turn status reads: the operational status vocabulary.
+enum StatusTone { positive, negative, active, neutral }
+
+/// The tone of a raw turn status (`SUCCESS`, `FAILURE`, `RUNNING`...).
+StatusTone turnStatusTone(String status) => switch (status.toUpperCase()) {
+  'SUCCESS' || 'COMPLETED' => StatusTone.positive,
+  'FAILURE' || 'ERROR' || 'FAILED' => StatusTone.negative,
+  'RUNNING' || 'IN_PROGRESS' => StatusTone.active,
+  _ => StatusTone.neutral,
+};
+
+/// One event type's turns by status, for the Activity section.
+class EventTypeActivity {
+  EventTypeActivity(this.eventType);
+
+  final String eventType;
+
+  /// Status rows, largest first.
+  final List<TelemetryEventStatusCount> statuses = [];
+  double total = 0;
+}
+
+/// Groups [counts] by event type, each group's statuses largest first and
+/// the groups by total, largest first.
+List<EventTypeActivity> groupEventTypeActivity(
+  List<TelemetryEventStatusCount> counts,
+) {
+  final byType = <String, EventTypeActivity>{};
+  for (final row in counts) {
+    final group = byType.putIfAbsent(
+      row.eventType,
+      () => EventTypeActivity(row.eventType),
+    );
+    group.statuses.add(row);
+    group.total += row.count;
+  }
+  for (final group in byType.values) {
+    group.statuses.sort((a, b) => b.count.compareTo(a.count));
+  }
+  return byType.values.toList()..sort((a, b) => b.total.compareTo(a.total));
+}
+
+/// A round grid step (1, 2, 2.5 or 5 times a power of ten) that splits
+/// [max] into about [ticks] lines, so axis labels read as round numbers.
+double niceAxisStep(double max, {int ticks = 3}) {
+  if (!max.isFinite || max <= 0) return 1;
+  final rough = max / ticks;
+  final magnitude = math.pow(10, (math.log(rough) / math.ln10).floor());
+  final normalized = rough / magnitude;
+  final nice = normalized <= 1
+      ? 1
+      : normalized <= 2
+      ? 2
+      : normalized <= 2.5
+      ? 2.5
+      : normalized <= 5
+      ? 5
+      : 10;
+  return (nice * magnitude).toDouble();
 }

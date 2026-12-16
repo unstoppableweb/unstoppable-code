@@ -3,6 +3,11 @@ import 'dart:async';
 import 'package:mobile/core/design-system/app-bar/canopy_app_bar.dart';
 import 'package:mobile/core/design-system/app-bar/canopy_scaffold.dart';
 import 'package:flutter/material.dart';
+import 'package:mobile/core/design-system/button/canopy_button.dart';
+import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
+import 'package:mobile/ui/core/design_tokens.dart';
+import 'package:mobile/ui/core/typography.dart';
+import 'package:mobile/ui/core/workspaces/project_tint.dart';
 import 'package:provider/provider.dart';
 import 'package:mobile/ui/features/auth/view_models/auth_view_model.dart';
 import 'package:mobile/ui/core/navigation/home_navigation_scope.dart';
@@ -111,26 +116,27 @@ class _InvitationsView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
+    final colors = AppColors.of(context);
     return ListView(
       physics: const AlwaysScrollableScrollPhysics(),
       padding:
           CanopyScaffold.contentPaddingOf(context) +
-          const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
+          const EdgeInsets.fromLTRB(20, 16, 20, 24),
       children: [
-        Text(
-          'Join an organization',
-          style: theme.textTheme.titleLarge,
-          textAlign: TextAlign.center,
+        Semantics(
+          header: true,
+          child: Text(
+            'Join an organization',
+            style: AppTypography.largeTitle.copyWith(color: colors.foreground),
+          ),
         ),
         const SizedBox(height: 8),
         Text(
           'You have a pending invitation. Accept it to join and start using '
           'your organization.',
-          style: theme.textTheme.bodyMedium?.copyWith(
-            color: theme.colorScheme.onSurfaceVariant,
+          style: AppTypography.bodyLarge.copyWith(
+            color: colors.foregroundSecondary,
           ),
-          textAlign: TextAlign.center,
         ),
         const SizedBox(height: 16),
         for (final invite in viewModel.invitations)
@@ -144,10 +150,11 @@ class _InvitationsView extends StatelessWidget {
             },
             onDecline: () => viewModel.decline(invite.id),
           ),
-        const SizedBox(height: 24),
-        TextButton(
+        const SizedBox(height: 16),
+        CanopyButton(
+          label: 'Create an organization instead',
+          variant: CanopyButtonVariant.inline,
           onPressed: () => unawaited(_createOrganization(context)),
-          child: const Text('Create an organization instead'),
         ),
       ],
     );
@@ -168,7 +175,7 @@ class _NoOrganizationExplainer extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
+    final colors = AppColors.of(context);
     // Scrollable and full-height even though the content is short, so the
     // RefreshIndicator above has something to pull.
     return LayoutBuilder(
@@ -182,54 +189,62 @@ class _NoOrganizationExplainer extends StatelessWidget {
                         CanopyScaffold.contentPaddingOf(context).vertical)
                     .clamp(0, double.infinity),
           ),
-          child: IntrinsicHeight(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 24),
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Icon(
-                    Icons.business_outlined,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: ProjectGlyphTile(
+                    glyph: CanopyGlyph.buildings,
+                    tint: ProjectTint.of(context, colors.accent),
                     size: 48,
-                    color: theme.colorScheme.onSurfaceVariant,
                   ),
-                  const SizedBox(height: 16),
-                  Text(
+                ),
+                const SizedBox(height: 20),
+                Semantics(
+                  header: true,
+                  child: Text(
                     'No organization',
-                    style: theme.textTheme.titleLarge,
-                    textAlign: TextAlign.center,
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    'Organizations let you share activity, usage and members '
-                    'with a team. Create one, or ask an owner to invite you — '
-                    'the rest of the app works without one.',
-                    style: theme.textTheme.bodyMedium?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
+                    style: AppTypography.largeTitle.copyWith(
+                      color: colors.foreground,
                     ),
-                    textAlign: TextAlign.center,
                   ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  'Organizations let you share activity, usage and members '
+                  'with a team. Create one, or ask an owner to invite you. '
+                  'The rest of the app works without one.',
+                  style: AppTypography.bodyLarge.copyWith(
+                    color: colors.foregroundSecondary,
+                  ),
+                ),
+                const SizedBox(height: 28),
+                CanopyButton(
+                  label: 'Create an organization',
+                  expand: true,
+                  onPressed: () => unawaited(_createOrganization(context)),
+                ),
+                if (invitationsUnavailable) ...[
                   const SizedBox(height: 24),
-                  FilledButton(
-                    onPressed: () => unawaited(_createOrganization(context)),
-                    child: const Text('Create an organization'),
+                  Text(
+                    "We couldn't check for pending invitations.",
+                    style: AppTypography.body.copyWith(
+                      color: colors['fg-destructive'],
+                    ),
                   ),
-                  if (invitationsUnavailable) ...[
-                    const SizedBox(height: 24),
-                    Text(
-                      "We couldn't check for pending invitations.",
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: theme.colorScheme.error,
-                      ),
-                      textAlign: TextAlign.center,
-                    ),
-                    TextButton(
+                  Align(
+                    alignment: AlignmentDirectional.centerStart,
+                    child: CanopyButton(
+                      label: 'Retry',
+                      variant: CanopyButtonVariant.inline,
                       onPressed: () => unawaited(onRetryInvitations()),
-                      child: const Text('Retry'),
                     ),
-                  ],
+                  ),
                 ],
-              ),
+              ],
             ),
           ),
         ),

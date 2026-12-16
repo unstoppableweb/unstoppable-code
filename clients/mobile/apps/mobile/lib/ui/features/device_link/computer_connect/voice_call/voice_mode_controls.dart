@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:mobile/core/design-system/button/canopy_button.dart';
+import 'package:mobile/core/design-system/card/canopy_card.dart';
 import 'package:mobile/core/design-system/composer/canopy_composer_action_sheet.dart';
 import 'package:mobile/core/design-system/composer/canopy_composer_primary_slot.dart';
 import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
@@ -219,52 +220,71 @@ class VoiceProposalCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = AppColors.of(context);
-    return Container(
+    return Padding(
       key: ValueKey('voice-handoff-${proposal.id}'),
-      margin: const EdgeInsets.all(4),
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: colors['bg-secondary'],
-        border: Border.all(color: colors.border),
-        borderRadius: BorderRadius.circular(AppRadii.lg),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        spacing: 8,
-        children: [
-          Text(
-            'Send this to the agent?',
-            style: AppTypography.bodySmall.copyWith(
-              color: colors.foregroundSecondary,
-            ),
-          ),
-          ConstrainedBox(
-            constraints: const BoxConstraints(maxHeight: 120),
-            child: SingleChildScrollView(
-              child: Text(
-                proposal.request ?? proposal.title,
-                style: AppTypography.body.copyWith(color: colors.foreground),
-              ),
-            ),
-          ),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
+      padding: const EdgeInsets.all(4),
+      child: CanopyCard(
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            spacing: 12,
             children: [
-              CanopyButton(
-                key: ValueKey('voice-handoff-send-${proposal.id}'),
-                label: 'Send',
-                onPressed: answering ? null : () => onAnswer(true),
+              Row(
+                spacing: 8,
+                children: [
+                  CanopyIcon(
+                    glyph: CanopyGlyph.agent,
+                    size: 16,
+                    tint: colors['fg-special'],
+                  ),
+                  Expanded(
+                    child: Text(
+                      'Send this to the agent?',
+                      style: AppTypography.sectionLabel.copyWith(
+                        color: colors.foregroundSecondary,
+                      ),
+                    ),
+                  ),
+                ],
               ),
-              CanopyButton(
-                key: ValueKey('voice-handoff-decline-${proposal.id}'),
-                label: "Don't send",
-                variant: CanopyButtonVariant.inline,
-                onPressed: answering ? null : () => onAnswer(false),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 120),
+                child: SingleChildScrollView(
+                  child: Text(
+                    proposal.request ?? proposal.title,
+                    style: AppTypography.bodyLarge.copyWith(
+                      color: colors.foreground,
+                    ),
+                  ),
+                ),
+              ),
+              Row(
+                spacing: 8,
+                children: [
+                  Expanded(
+                    child: CanopyButton(
+                      key: ValueKey('voice-handoff-send-${proposal.id}'),
+                      label: 'Send',
+                      expand: true,
+                      onPressed: answering ? null : () => onAnswer(true),
+                    ),
+                  ),
+                  Expanded(
+                    child: CanopyButton(
+                      key: ValueKey('voice-handoff-decline-${proposal.id}'),
+                      label: "Don't send",
+                      variant: CanopyButtonVariant.inline,
+                      foregroundColor: colors.foreground,
+                      expand: true,
+                      onPressed: answering ? null : () => onAnswer(false),
+                    ),
+                  ),
+                ],
               ),
             ],
           ),
-        ],
+        ),
       ),
     );
   }

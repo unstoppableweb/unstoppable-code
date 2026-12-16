@@ -23,10 +23,11 @@ import 'home_composer.dart';
 import 'home_openers.dart';
 import 'home_recent.dart';
 import 'home_delivery_notice.dart';
+import 'home_dock.dart';
+import 'home_entrance.dart';
 import 'recent_chats.dart';
 import 'package:mobile/ui/core/navigation/home_recent_chats.dart';
 import 'package:mobile/ui/core/workspace_context_label.dart';
-import 'package:mobile/ui/core/chat/widgets/chat_body.dart';
 import 'package:mobile/ui/core/navigation/home_orchestrator_destination.dart';
 import 'package:mobile/ui/core/widgets/top_loading_bar.dart';
 import '../chats_screen.dart';
@@ -34,8 +35,9 @@ import 'package:mobile/device_link/chats/models.dart';
 import 'package:mobile/data/models/workspace_context.dart';
 import 'package:provider/provider.dart';
 
-/// Home: the selected computer's Recent chats, then its projects and
-/// worktrees, with the composer pinned below them. Switching computers in
+/// Home: what needs the person and the selected computer's Recent chats,
+/// then its projects and worktrees, with the composer floating in a dock
+/// over them. Switching computers in
 /// the header swaps it in place.
 class ComputerHomeScreen extends StatefulWidget {
   const ComputerHomeScreen({
@@ -59,6 +61,7 @@ class _ComputerHomeScreenState extends State<ComputerHomeScreen> {
       _opening != null || _openQueue.openingChat || _openQueue.readingWorktree;
   String? _openError;
   final _openQueue = ProjectOpenQueue();
+  final _recentEntrance = HomeEntranceGate();
   WorkspaceContext? _workspace;
   Completer<void>? _switcherDismissed;
   int _switcherGeneration = 0;
@@ -335,6 +338,7 @@ class _ComputerHomeScreenState extends State<ComputerHomeScreen> {
       onSeeAll: recents.connected
           ? () => unawaited(_searchChats(autofocus: false))
           : null,
+      entrance: _recentEntrance,
     );
   }
 
@@ -508,7 +512,9 @@ class _ComputerHomeScreenState extends State<ComputerHomeScreen> {
                   onManage: () => _manageComputers(account),
                   onMenuVisibilityChanged: _switcherVisibilityChanged,
                 )
-              : const Text('Computer connect'),
+              // Setup's own large title names the step; a bar title would
+              // repeat it.
+              : const SizedBox.shrink(),
           trailing: retainingComputer
               ? MenuAnchor(
                   builder: (context, menu, _) => CanopyIconButton(
@@ -539,38 +545,47 @@ class _ComputerHomeScreenState extends State<ComputerHomeScreen> {
                 )
               : null,
         ),
-        // The scaffold's insets are only visible below it.
+        // The scaffold's insets are only visible below it. The lists run
+        // to the bottom edge, under the dock, which keeps clear of the
+        // system's bottom inset itself.
         body: Builder(
-          builder: (context) => retainingComputer
-              ? Padding(
-                  padding: CanopyScaffold.contentPaddingOf(context),
-                  child: ChatBody(
-                    // Loading shows over the top edge, so nothing moves. It
-                    // marks the initial load, invalidated ownership and a
-                    // reconnect; the refreshes that follow the computer's
-                    // changes run under the list they update.
-                    transcript: TopLoadingBar(
-                      loading:
-                          controller.error == null &&
-                          ((controller.loading &&
-                                  !controller.overview.hasInventory) ||
-                              controller.scopePending ||
-                              (!online && !account.offline)),
-                      child: DeviceProjectsOverview(
-                        controller: controller,
-                        header: _recent(),
-                        opening: _busy,
-                        openError: _openError,
-                        onOpenWorktree: (worktree) =>
-                            unawaited(_openWorktree(worktree.key)),
-                        onCreateTask: (project) => unawaited(_newTask(project)),
-                        onOpenChat: _openChat,
+          builder: (context) {
+            final insets = CanopyScaffold.contentPaddingOf(context);
+            return retainingComputer
+                ? Padding(
+                    padding: insets.copyWith(bottom: 0),
+                    child: HomeDockLayout(
+                      // Loading shows over the top edge, so nothing moves. It
+                      // marks the initial load, invalidated ownership and a
+                      // reconnect; the refreshes that follow the computer's
+                      // changes run under the list they update.
+                      content: TopLoadingBar(
+                        loading:
+                            controller.error == null &&
+                            ((controller.loading &&
+                                    !controller.overview.hasInventory) ||
+                                controller.scopePending ||
+                                (!online && !account.offline)),
+                        child: DeviceProjectsOverview(
+                          controller: controller,
+                          header: _recent(),
+                          opening: _busy,
+                          openError: _openError,
+                          onOpenWorktree: (worktree) =>
+                              unawaited(_openWorktree(worktree.key)),
+                          onCreateTask: (project) =>
+                              unawaited(_newTask(project)),
+                          onOpenChat: _openChat,
+                        ),
+                      ),
+                      dock: Padding(
+                        padding: EdgeInsets.fromLTRB(8, 0, 8, insets.bottom),
+                        child: _composer(context, account, controller),
                       ),
                     ),
-                    composer: _composer(context, account, controller),
-                  ),
-                )
-              : ComputerConnectionView(account: account),
+                  )
+                : ComputerConnectionView(account: account);
+          },
         ),
       );
     },

@@ -5,7 +5,7 @@ import 'package:mobile/data/models/chat_message.dart';
 import 'package:mobile/ui/core/chat/view_models/step_runs.dart';
 import 'package:mobile/ui/core/chat/view_models/tool_call_display.dart';
 import 'package:mobile/ui/core/chat/widgets/agent_card.dart';
-import 'package:mobile/ui/core/chat/widgets/message_bubble_surface.dart';
+import 'package:mobile/ui/core/chat/widgets/transcript_inset.dart';
 import 'package:mobile/ui/core/chat/widgets/step_chevron.dart';
 import 'package:mobile/ui/core/chat/widgets/thinking_row.dart';
 import 'package:mobile/ui/core/chat/widgets/tool_call_row.dart';
@@ -86,7 +86,7 @@ class StepRunRow extends StatelessWidget {
         stepPartRow(step.message, step.index, toolResults);
     return Padding(
       padding: const EdgeInsets.symmetric(
-        horizontal: MessageBubbleSurface.textInset,
+        horizontal: TranscriptInset.text,
         vertical: 4,
       ),
       child: Column(

@@ -62,6 +62,8 @@ final class RustComputerLink extends ChangeNotifier
   @override
   String? get orchestratorName => _view?.orchestratorName;
   @override
+  BotGlyphView? get orchestratorGlyph => _view?.orchestratorGlyph;
+  @override
   bool get voiceCall =>
       phase == LinkPhase.connected && _view?.voiceCall == true;
   @override

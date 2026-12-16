@@ -1,8 +1,10 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:mobile/ui/core/typography.dart';
+import 'package:mobile/core/design-system/spinner/comet_spinner.dart';
+import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/features/auth/view_models/auth_view_model.dart';
+import 'package:mobile/ui/features/auth/views/auth_header.dart';
 import 'package:mobile/ui/features/auth/views/sign_in_methods.dart';
 import 'package:provider/provider.dart';
 
@@ -57,49 +59,29 @@ class _GuestSignInScreenState extends State<GuestSignInScreen> {
   @override
   Widget build(BuildContext context) {
     final auth = context.watch<AuthViewModel>();
-    final theme = Theme.of(context);
+    final colors = AppColors.of(context);
     final busy = auth.isSigningIn;
     final errorMessage = auth.errorMessage;
     return Scaffold(
-      appBar: AppBar(),
+      backgroundColor: colors.background,
+      appBar: AppBar(backgroundColor: colors.background),
       body: SafeArea(
         child: Center(
           child: SingleChildScrollView(
-            padding: const EdgeInsets.all(24),
+            padding: const EdgeInsets.fromLTRB(24, 8, 24, 24),
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 400),
+              constraints: const BoxConstraints(maxWidth: 440),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Text(
-                    'Sign in to keep your chats',
-                    style: theme.textTheme.headlineSmall?.copyWith(
-                      fontWeight: AppTypography.emphasisWeight,
-                      fontVariations: AppTypography.emphasisVariations,
-                    ),
-                    textAlign: TextAlign.center,
+                  const AuthHeader(
+                    title: 'Sign in to keep your chats',
+                    lead: 'Your guest chats come with you.',
                   ),
-                  const SizedBox(height: 8),
-                  Text(
-                    'Your guest chats come with you.',
-                    style: theme.textTheme.bodyMedium?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
-                    ),
-                    textAlign: TextAlign.center,
-                  ),
-                  const SizedBox(height: 32),
-                  if (errorMessage != null) ...[
-                    Text(
-                      errorMessage,
-                      key: const Key('guestSignInError'),
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: theme.colorScheme.error,
-                      ),
-                      textAlign: TextAlign.center,
-                    ),
-                    const SizedBox(height: 16),
-                  ],
+                  const SizedBox(height: 20),
+                  if (errorMessage != null)
+                    AuthError(errorMessage, key: const Key('guestSignInError')),
                   SignInMethods(
                     enabled: !busy,
                     onSocial: (provider) =>
@@ -107,14 +89,8 @@ class _GuestSignInScreenState extends State<GuestSignInScreen> {
                     onApple: () => unawaited(auth.signInWithApple()),
                   ),
                   if (busy) ...[
-                    const SizedBox(height: 24),
-                    const Center(
-                      child: SizedBox(
-                        width: 20,
-                        height: 20,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      ),
-                    ),
+                    const SizedBox(height: 16),
+                    const Center(child: LoadingSpinner(size: 20)),
                   ],
                 ],
               ),

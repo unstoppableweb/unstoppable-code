@@ -1,9 +1,18 @@
+import 'package:computer_connect_core/computer_connect_core.dart'
+    show BotGlyphView;
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:mobile/core/design-system/app-bar/canopy_app_bar.dart';
 import 'package:mobile/core/design-system/app-bar/canopy_scaffold.dart';
-import 'package:mobile/core/design-system/icon-button/canopy_icon_button.dart';
+import 'package:mobile/core/design-system/card/canopy_card.dart';
+import 'package:mobile/core/design-system/entrance/canopy_entrance.dart';
 import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/core/design-system/icon/canopy_icon.dart';
+import 'package:mobile/core/design-system/search-field/canopy_search_field.dart';
+import 'package:mobile/ui/core/design_tokens.dart';
+import 'package:mobile/ui/core/motion.dart';
+import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/core/navigation/home_recent_chat_row.dart';
 import 'package:mobile/ui/core/navigation/home_recent_chats.dart';
 import 'package:mobile/ui/core/widgets/chat_list_notice.dart';
@@ -15,10 +24,15 @@ class ChatSearchItem {
     required this.subtitle,
     required this.kind,
     required this.onOpen,
+    this.avatar,
     this.terms = const [],
   });
   final String id, title, subtitle;
   final RecentChatKind kind;
+
+  /// An Orchestrator chat's picked avatar, drawn in place of its kind's
+  /// icon (CAN-10020).
+  final BotGlyphView? avatar;
   final VoidCallback onOpen;
 
   /// Other text the search matches besides the title and subtitle, such as
@@ -56,8 +70,24 @@ class ChatSearchView extends StatefulWidget {
 
 class _ChatSearchViewState extends State<ChatSearchView> {
   final _query = TextEditingController();
+
+  /// Rows lift in only while the list first appears; rows built later, as
+  /// the person scrolls or searches, draw in place.
+  bool _entering = true;
+  Timer? _entranceEnd;
+
+  @override
+  void initState() {
+    super.initState();
+    _entranceEnd = Timer(
+      AppMotion.emphasized + AppMotion.stagger * 8,
+      () => _entering = false,
+    );
+  }
+
   @override
   void dispose() {
+    _entranceEnd?.cancel();
     _query.dispose();
     super.dispose();
   }
@@ -74,27 +104,12 @@ class _ChatSearchViewState extends State<ChatSearchView> {
     return CanopyScaffold(
       appBar: CanopyAppBar(
         automaticallyImplyLeading: true,
-        content: TextField(
+        content: CanopySearchField(
           key: const ValueKey('chat-search-field'),
           controller: _query,
           autofocus: widget.autofocus,
-          textInputAction: TextInputAction.search,
-          decoration: const InputDecoration(
-            hintText: 'Search chats',
-            border: InputBorder.none,
-          ),
+          hintText: 'Search chats',
           onChanged: (_) => setState(() {}),
-        ),
-        trailing: Row(
-          mainAxisAlignment: MainAxisAlignment.end,
-          children: [
-            if (query.isNotEmpty)
-              CanopyIconButton(
-                glyph: CanopyGlyph.crossMedium,
-                tooltip: 'Clear',
-                onPressed: () => setState(_query.clear),
-              ),
-          ],
         ),
       ),
       body: Builder(
@@ -104,43 +119,30 @@ class _ChatSearchViewState extends State<ChatSearchView> {
           if (results.isEmpty && (widget.error != null || widget.loading)) {
             body = const SizedBox.shrink();
           } else if (results.isEmpty) {
-            body = Center(
-              child: Padding(
-                padding: insets + const EdgeInsets.all(24),
-                child: Text(
-                  query.isEmpty
-                      ? 'No chats in ${widget.contextLabel}.'
-                      : 'No chats match your search in ${widget.contextLabel}.',
-                  textAlign: TextAlign.center,
-                  style: Theme.of(context).textTheme.bodyMedium,
-                ),
-              ),
+            body = _EmptyResults(
+              padding: insets + const EdgeInsets.all(24),
+              message: query.isEmpty
+                  ? 'No chats in ${widget.contextLabel}.'
+                  : 'No chats match your search in ${widget.contextLabel}.',
             );
           } else {
             body = ListView.builder(
-              padding: insets.copyWith(top: notice == null ? insets.top : 0),
+              padding:
+                  insets.copyWith(top: notice == null ? insets.top : 0) +
+                  const EdgeInsets.fromLTRB(16, 8, 16, 16),
               itemCount: results.length,
               itemBuilder: (context, index) {
                 final result = results[index];
-                return ListTile(
-                  key: ValueKey('chat-search-result-${result.id}'),
-                  leading: CanopyIcon(
-                    glyph: recentChatGlyph(result.kind),
-                    size: 20,
-                    tint: Theme.of(context).colorScheme.onSurfaceVariant,
+                final row = Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: _ChatSearchResultRow(
+                    key: ValueKey('chat-search-result-${result.id}'),
+                    result: result,
                   ),
-                  title: Text(
-                    result.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  subtitle: Text(
-                    result.subtitle,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  onTap: result.onOpen,
                 );
+                return _entering
+                    ? CanopyEntrance(index: index, child: row)
+                    : row;
               },
             );
           }
@@ -156,6 +158,121 @@ class _ChatSearchViewState extends State<ChatSearchView> {
             ],
           );
         },
+      ),
+    );
+  }
+}
+
+/// One chat as a raised card: its kind's glyph on a neutral tile, then its
+/// title over its project or agent.
+class _ChatSearchResultRow extends StatelessWidget {
+  const _ChatSearchResultRow({super.key, required this.result});
+
+  final ChatSearchItem result;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = AppColors.of(context);
+    return CanopyCard(
+      radius: AppRadii.xl,
+      onTap: result.onOpen,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 64),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          child: Row(
+            children: [
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  color: colors['bg-muted'],
+                  borderRadius: BorderRadius.circular(AppRadii.md + 2),
+                ),
+                child: SizedBox.square(
+                  dimension: 36,
+                  child: Center(
+                    child: RecentChatIcon(
+                      kind: result.kind,
+                      avatar: result.avatar,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      result.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: AppTypography.title.copyWith(
+                        color: colors.foreground,
+                      ),
+                    ),
+                    if (result.subtitle.isNotEmpty)
+                      Text(
+                        result.subtitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: AppTypography.bodySmall.copyWith(
+                          color: colors.foregroundSecondary,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Nothing to list: a quiet magnifier over the reason.
+class _EmptyResults extends StatelessWidget {
+  const _EmptyResults({required this.padding, required this.message});
+
+  final EdgeInsets padding;
+  final String message;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = AppColors.of(context);
+    return Center(
+      child: SingleChildScrollView(
+        padding: padding,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            DecoratedBox(
+              decoration: BoxDecoration(
+                color: colors['bg-muted'],
+                shape: BoxShape.circle,
+              ),
+              child: SizedBox.square(
+                dimension: 56,
+                child: Center(
+                  child: CanopyIcon(
+                    glyph: CanopyGlyph.magnifyingGlass,
+                    size: 24,
+                    tint: colors.foregroundSecondary,
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 16),
+            Text(
+              message,
+              textAlign: TextAlign.center,
+              style: AppTypography.bodyLarge.copyWith(
+                color: colors.foregroundSecondary,
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

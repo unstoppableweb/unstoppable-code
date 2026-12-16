@@ -64,7 +64,10 @@ use tokio::{
 
 const STATE_CHANGED: &str = "chat:state-changed";
 const INVENTORY_CHANGED: &str = "invocable-inventory:changed";
-const OBSERVED: [&str; 2] = [STATE_CHANGED, INVENTORY_CHANGED];
+/// The computer's cue that a Bot's name or avatar may have changed
+/// (CAN-10020), such as a picture whose upload just finished.
+const BOTS_CHANGED: &str = "bots:changed";
+const OBSERVED: [&str; 3] = [STATE_CHANGED, INVENTORY_CHANGED, BOTS_CHANGED];
 /// `_scheduleRecovery`'s delay.
 const RECOVERY: Duration = Duration::from_millis(150);
 /// Events buffered while a snapshot is read; past it, recover.
@@ -369,6 +372,12 @@ enum Msg {
     /// The transcript tails' save timer fired.
     TailsFlush(u64),
     Composer(composer::Event),
+    /// The open Bot chat's identity, read again on `bots:changed`; `None`
+    /// when the read failed.
+    BotRead {
+        key: String,
+        bot: Option<Option<chat::bot::BotIdentity>>,
+    },
 }
 
 impl Msg {
@@ -834,6 +843,8 @@ struct Actor {
     peer: Peer,
     text: FeedText,
     pushes: Option<push::Subscription>,
+    /// A `bots:changed` identity read runs; `.1`: another cue came meanwhile.
+    bot_read: (bool, bool),
     shared: Arc<Shared>,
     uids: Uids,
     revision: u64,
@@ -896,6 +907,7 @@ impl Actor {
             peer,
             text: copy::feed_text(),
             pushes: None,
+            bot_read: (false, false),
             shared: Arc::default(),
             uids: Uids::default(),
             revision: 0,
@@ -1201,6 +1213,7 @@ impl Actor {
                 }
             }
             Msg::Composer(event) => self.composer_event(event, done),
+            Msg::BotRead { key, bot } => self.bot_read(&key, bot),
             Msg::DraftsWritten(written) => {
                 // Kept in memory; retried with the next change.
                 if !written {
@@ -1537,6 +1550,56 @@ impl Actor {
         });
     }
 
+    // ---- Bot identity (CAN-10020) ----
+
+    /// Reads the open chat's Bot identity again, when it is a Bot's chat: a new
+    /// avatar, a Reset or a picture whose upload finished shows in its header
+    /// and voice mode without reopening the chat. Only the `bot` is taken
+    /// from the reply; the chat's state stays the pushes'. One read at a time.
+    fn read_bot(&mut self) {
+        if !self.connected || self.disposed {
+            return;
+        }
+        if self.bot_read.0 {
+            self.bot_read.1 = true;
+            return;
+        }
+        let (Some(key), Some(state)) = (self.selected.clone(), self.state()) else {
+            return;
+        };
+        // A Bot's chat, even one opened before its identity could be read.
+        if state.scope.bot.is_none() && !chat::bot::is_bot_project(&state.chat.project_id) {
+            return;
+        }
+        let chat = state.chat.clone();
+        self.bot_read = (true, false);
+        self.spawn(move |inner, peer| async move {
+            let reply = call(&inner, &peer, "chat:get-state", vec![scope_of(&chat)]).await;
+            Msg::BotRead {
+                key,
+                bot: reply
+                    .ok()
+                    .map(|reply| chat::bot::bot_identity(dto::desktop_value(&reply).get("bot"))),
+            }
+        });
+    }
+
+    fn bot_read(&mut self, key: &str, bot: Option<Option<chat::bot::BotIdentity>>) {
+        let again = std::mem::take(&mut self.bot_read.1);
+        self.bot_read.0 = false;
+        if let Some(bot) = bot
+            && let Some(state) = self.cache.get_mut(key)
+            && state.scope.bot != bot
+        {
+            state.scope.bot = bot;
+            let selected = self.selected.clone();
+            self.cache.put(key, None, selected.as_deref());
+        }
+        if again {
+            self.read_bot();
+        }
+    }
+
     // ---- Pushes (`_receive`) ----
 
     fn push(&mut self, message: &Value) {
@@ -1550,6 +1613,10 @@ impl Actor {
         // `DeviceComposerSources`: any inventory change, connected or not.
         if message.get("payload").get("channel").as_str() == Some(INVENTORY_CHANGED) {
             self.inventory_changed();
+            return;
+        }
+        if message.get("payload").get("channel").as_str() == Some(BOTS_CHANGED) {
+            self.read_bot();
             return;
         }
         if !self.connected {

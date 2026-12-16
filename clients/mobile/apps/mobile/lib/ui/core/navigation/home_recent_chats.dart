@@ -1,3 +1,5 @@
+import 'package:computer_connect_core/computer_connect_core.dart'
+    show BotGlyphView;
 import 'package:flutter/widgets.dart';
 import 'package:mobile/data/models/workspace_context.dart';
 
@@ -33,6 +35,8 @@ final class HomeRecentChat {
     required this.open,
     required this.isCurrent,
     this.kind,
+    this.avatar,
+    this.projectColor,
     this.subtitle,
     this.locationLabel,
     this.cachedTranscript,
@@ -40,6 +44,14 @@ final class HomeRecentChat {
 
   /// Null when the source does not say.
   final RecentChatKind? kind;
+
+  /// An Orchestrator chat's picked avatar (CAN-10020), drawn in place of
+  /// its kind's icon; null for the icon.
+  final BotGlyphView? avatar;
+
+  /// Its project's color, which Home tints its row with; null for a chat
+  /// outside a colored project, such as an Orchestrator chat.
+  final Color? projectColor;
 
   /// Its project or agent, and its worktree's name for a worktree chat.
   final String? subtitle;

@@ -1,6 +1,12 @@
 import 'package:flutter/material.dart';
+import 'package:mobile/core/design-system/card/canopy_card.dart';
+import 'package:mobile/core/design-system/entrance/canopy_entrance.dart';
+import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
+import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:mobile/core/design-system/search-field/canopy_search_field.dart';
 import 'package:mobile/data/models/computer_activity/pipeline_dispatch.dart';
+import 'package:mobile/ui/core/design_tokens.dart';
+import 'package:mobile/ui/core/typography.dart';
 
 const int _searchThreshold = 8;
 
@@ -85,24 +91,92 @@ class _PipelinePickerBodyState extends State<PipelinePickerBody> {
                 onChanged: (value) => setState(() => _query = value),
               ),
             ),
-          for (final pipeline in pipelines)
-            ListTile(
-              key: ValueKey(
-                'pipeline-picker-row:${pipeline.origin.name}:${pipeline.pipelineId}',
-              ),
-              title: Text(pipeline.name),
-              subtitle: switch (pipeline.description) {
-                final description? => Text(
-                  description,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
+          for (final (index, pipeline) in pipelines.indexed)
+            CanopyEntrance(
+              index: index,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                child: _PipelineRow(
+                  key: ValueKey(
+                    'pipeline-picker-row:${pipeline.origin.name}:${pipeline.pipelineId}',
+                  ),
+                  pipeline: pipeline,
+                  onTap: () => widget.onOpen(pipeline),
                 ),
-                null => null,
-              },
-              trailing: _OriginBadge(origin: pipeline.origin),
-              onTap: () => widget.onOpen(pipeline),
+              ),
             ),
         ],
+      ),
+    );
+  }
+}
+
+/// One startable pipeline as a raised, pressable card: its name over its
+/// description, with where it comes from in a pill.
+class _PipelineRow extends StatelessWidget {
+  const _PipelineRow({super.key, required this.pipeline, required this.onTap});
+
+  final RemotePipelineDescriptor pipeline;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = AppColors.of(context);
+    final description = pipeline.description;
+    return CanopyCard(
+      radius: AppRadii.xl,
+      onTap: onTap,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 64),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          child: Row(
+            children: [
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  color: colors['bg-muted'],
+                  borderRadius: BorderRadius.circular(AppRadii.md + 2),
+                ),
+                child: SizedBox.square(
+                  dimension: 36,
+                  child: Center(
+                    child: CanopyIcon(
+                      glyph: CanopyGlyph.play,
+                      size: 20,
+                      tint: colors.foregroundSecondary,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      pipeline.name,
+                      style: AppTypography.title.copyWith(
+                        color: colors.foreground,
+                      ),
+                    ),
+                    if (description != null)
+                      Text(
+                        description,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: AppTypography.bodySmall.copyWith(
+                          color: colors.foregroundSecondary,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              _OriginBadge(origin: pipeline.origin),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -115,7 +189,7 @@ class _OriginBadge extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
+    final colors = AppColors.of(context);
     final label = switch (origin) {
       RemotePipelineOrigin.bundled => 'Bundled',
       RemotePipelineOrigin.user => 'Custom',
@@ -123,16 +197,18 @@ class _OriginBadge extends StatelessWidget {
       RemotePipelineOrigin.shared => 'Shared',
       RemotePipelineOrigin.curated => 'Curated',
     };
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+    return DecoratedBox(
       decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(6),
-        border: Border.all(color: theme.colorScheme.outlineVariant),
+        color: colors['bg-muted'],
+        borderRadius: BorderRadius.circular(AppRadii.full),
       ),
-      child: Text(
-        label,
-        style: theme.textTheme.labelSmall?.copyWith(
-          color: theme.colorScheme.onSurfaceVariant,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+        child: Text(
+          label,
+          style: AppTypography.compactLabel.copyWith(
+            color: colors.foregroundSecondary,
+          ),
         ),
       ),
     );

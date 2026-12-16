@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:mobile/core/design-system/spinner/comet_spinner.dart';
 import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/core/design-system/icon/canopy_icon.dart';
+import 'package:mobile/ui/core/design_tokens.dart';
+import 'package:mobile/ui/core/typography.dart';
 
 class ChatTranscriptLoading extends StatelessWidget {
   const ChatTranscriptLoading({super.key, required this.label, this.labelKey});
@@ -84,20 +86,43 @@ class ChatEmptyTranscript extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
+    final colors = AppColors.of(context);
+    // A quiet glyph over one line saying what to do next.
     return Center(
-      child: Padding(
+      child: SingleChildScrollView(
         padding: const EdgeInsets.all(24),
-        child: Text(
-          composingNew
-              ? 'New conversation — send a message to start it.'
-              : isNewChat
-              ? 'No chats yet — send a message to start one.'
-              : 'No messages yet.',
-          textAlign: TextAlign.center,
-          style: theme.textTheme.bodyMedium?.copyWith(
-            color: theme.colorScheme.onSurfaceVariant,
-          ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            DecoratedBox(
+              decoration: BoxDecoration(
+                color: colors['bg-muted'],
+                shape: BoxShape.circle,
+              ),
+              child: SizedBox.square(
+                dimension: 56,
+                child: Center(
+                  child: CanopyIcon(
+                    glyph: CanopyGlyph.editBig,
+                    size: 24,
+                    tint: colors.foregroundSecondary,
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 16),
+            Text(
+              composingNew
+                  ? 'New conversation. Send a message to start it.'
+                  : isNewChat
+                  ? 'No chats yet. Send a message to start one.'
+                  : 'No messages yet.',
+              textAlign: TextAlign.center,
+              style: AppTypography.bodyLarge.copyWith(
+                color: colors.foregroundSecondary,
+              ),
+            ),
+          ],
         ),
       ),
     );

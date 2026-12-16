@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:mobile/core/design-system/icon-button/canopy_icon_button.dart';
@@ -12,7 +13,11 @@ import 'package:mobile/data/protocol/generated/feed.dart';
 import 'package:provider/provider.dart';
 import 'package:mobile/ui/features/feed/view_models/feed_sharing_guidance.dart';
 import 'package:mobile/ui/features/feed/view_models/feed_view_model.dart';
-import 'package:mobile/ui/features/feed/views/feed_card.dart';
+import 'package:mobile/core/design-system/button/canopy_button.dart';
+import 'package:mobile/core/design-system/skeleton/canopy_skeleton.dart';
+import 'package:mobile/ui/features/feed/view_models/feed_timeline_layout.dart';
+import 'package:mobile/ui/features/feed/views/feed_timeline_row.dart';
+import 'package:mobile/ui/features/feed/views/widgets/timeline_header.dart';
 import 'package:mobile/ui/features/feed/views/feed_reader_anchor_policy.dart';
 import 'package:mobile/ui/features/feed/views/widgets/feed_filter_sheet.dart';
 import 'package:mobile/ui/features/feed/views/widgets/feed_sharing_notice.dart';
@@ -79,7 +84,8 @@ class _FeedScreenState extends State<FeedScreen> {
           child: HomeMenuButton.maybeOf(context, designSystem: true),
         ),
         actionExtent: 96,
-        content: const Text('Timeline'),
+        // The large title in the list names the screen.
+        content: const SizedBox.shrink(),
         trailing: Row(
           mainAxisAlignment: MainAxisAlignment.end,
           children: [
@@ -111,11 +117,6 @@ class _FeedScreenState extends State<FeedScreen> {
         listenable: viewModel,
         builder: (context, _) {
           final items = viewModel.items;
-          // A reload of a known empty feed keeps the list (and its pull
-          // gesture); only a first load for these filters shows a spinner.
-          if (items.isEmpty && viewModel.isLoading && !viewModel.hasLoaded) {
-            return const Center(child: CircularProgressIndicator());
-          }
           if (items.isEmpty && viewModel.error != null) {
             return StateMessageView(
               glyph: CanopyGlyph.warningSign,
@@ -131,6 +132,12 @@ class _FeedScreenState extends State<FeedScreen> {
           // scroll view keeps pull-to-refresh on short and empty lists.
           final header = <Widget>[
             ?widget.notice,
+            TimelineHeader(
+              viewModel: viewModel,
+              subtitle: widget.organizationName,
+              onEditFilters: () =>
+                  showFeedFilterSheet(context, viewModel, membersViewModel),
+            ),
             if (viewModel.error != null)
               _gap(
                 InlineNotice(
@@ -203,6 +210,30 @@ class _FeedListState extends State<_FeedList> {
   final _rowKeys = <String, GlobalKey>{};
   List<FeedItem> _shown = const [];
 
+  /// Rebuilds at each midnight, so Today and Yesterday move on with the
+  /// clock while the screen stays open.
+  Timer? _nextDay;
+
+  @override
+  void initState() {
+    super.initState();
+    _scheduleNextDay();
+  }
+
+  void _scheduleNextDay() {
+    _nextDay = Timer(untilNextDay(DateTime.now()), () {
+      if (!mounted) return;
+      setState(() {});
+      _scheduleNextDay();
+    });
+  }
+
+  @override
+  void dispose() {
+    _nextDay?.cancel();
+    super.dispose();
+  }
+
   /// The ID of the row that scroll offsets start at; null for the header.
   String? _start;
 
@@ -239,10 +270,17 @@ class _FeedListState extends State<_FeedList> {
     return RenderAbstractViewport.of(box).getOffsetToReveal(box, 0).offset;
   }
 
-  Widget _row(FeedItem item) => KeyedSubtree(
-    key: _rowKeys.putIfAbsent(item.id, GlobalKey.new),
-    child: _gap(FeedCard(item: item)),
-  );
+  Widget _row(FeedItem item, Map<String, FeedRowPlacement> placements) {
+    final placement = placements[item.id];
+    return KeyedSubtree(
+      key: _rowKeys.putIfAbsent(item.id, GlobalKey.new),
+      child: FeedTimelineRow(
+        item: item,
+        continues: placement?.continues ?? false,
+        headingAfter: placement?.headingAfter,
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -250,6 +288,9 @@ class _FeedListState extends State<_FeedList> {
     final viewModel = widget.viewModel;
     final items = _shown = viewModel.items;
     final ids = {for (final item in items) item.id};
+    final layout = layoutFeedTimeline(items, now: DateTime.now());
+    final placements = layout.rows;
+    final leadingHeading = layout.leadingHeading;
     _rowKeys.removeWhere((id, _) => !ids.contains(id));
     final start = items.indexWhere((item) => item.id == _start);
     final above = start < 0 ? const <FeedItem>[] : items.sublist(0, start);
@@ -279,7 +320,11 @@ class _FeedListState extends State<_FeedList> {
               sliver: SliverToBoxAdapter(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: widget.header,
+                  children: [
+                    ...widget.header,
+                    if (leadingHeading != null)
+                      FeedDayHeading(label: leadingHeading),
+                  ],
                 ),
               ),
             ),
@@ -288,7 +333,8 @@ class _FeedListState extends State<_FeedList> {
               padding: sides,
               sliver: SliverList.builder(
                 itemCount: above.length,
-                itemBuilder: (context, i) => _row(above[above.length - 1 - i]),
+                itemBuilder: (context, i) =>
+                    _row(above[above.length - 1 - i], placements),
               ),
             ),
             SliverPadding(
@@ -296,7 +342,7 @@ class _FeedListState extends State<_FeedList> {
               padding: sides,
               sliver: SliverList.builder(
                 itemCount: rows.length,
-                itemBuilder: (context, i) => _row(rows[i]),
+                itemBuilder: (context, i) => _row(rows[i], placements),
               ),
             ),
             SliverPadding(
@@ -304,10 +350,16 @@ class _FeedListState extends State<_FeedList> {
               padding: sides.copyWith(bottom: inset.bottom + 8),
               sliver: SliverList.list(
                 children: [
-                  if (items.isEmpty)
-                    const StateMessageView(
+                  // A reload of a known empty feed keeps its empty state; only
+                  // a first load for these filters holds the rows' shape.
+                  if (items.isEmpty && !viewModel.hasLoaded)
+                    const _TimelineSkeleton()
+                  else if (items.isEmpty)
+                    StateMessageView(
                       glyph: CanopyGlyph.arrowInbox,
-                      title: 'No activity yet',
+                      title: viewModel.hasActiveFilters
+                          ? 'Nothing matches these filters'
+                          : 'No activity yet',
                       scrollable: false,
                     ),
                   if (viewModel.hasMore) _LoadMoreFooter(viewModel: viewModel),
@@ -567,6 +619,69 @@ final class _StartRowScrollActivity extends DrivenScrollActivity {
   }
 }
 
+/// Timeline rows' shape while the first page loads: sample rows drawn as
+/// still bars on their day's rail.
+class _TimelineSkeleton extends StatelessWidget {
+  const _TimelineSkeleton();
+
+  static final _actor = FeedActor(displayName: 'Alex Rivera', userId: '');
+
+  @override
+  Widget build(BuildContext context) {
+    final now = DateTime.now().toIso8601String();
+    final samples = <FeedItem>[
+      PrMergedFeedItem(
+        actor: _actor,
+        id: 'sample-1',
+        occurredAt: now,
+        branchName: 'feat/sample',
+        prNumber: 128,
+        prUrl: '',
+        repoName: 'example/repo',
+        title: 'Add the activity feed screen',
+        additions: 134,
+        deletions: 23,
+        models: const [],
+      ),
+      PipelineRunFeedItem(
+        actor: _actor,
+        id: 'sample-2',
+        occurredAt: now,
+        pipelineId: '',
+        pipelineName: 'CI and tests',
+        startedAt: now,
+        status: 'success',
+        stepCount: 8,
+      ),
+      WorktreeStartedFeedItem(
+        actor: _actor,
+        id: 'sample-3',
+        occurredAt: now,
+        branchName: 'fix/sign-in-gate',
+        workspaceName: 'canopy',
+      ),
+    ];
+    return Semantics(
+      label: 'Loading activity',
+      child: ExcludeSemantics(
+        child: CanopySkeleton(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const FeedDayHeading(label: 'Today'),
+              for (final (index, item) in samples.indexed)
+                FeedTimelineRow(
+                  item: item,
+                  continues: index < samples.length - 1,
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// The end of a page with more behind it: an explicit Load more, its progress,
 /// or an append-specific retry. Earlier rows stay in place throughout.
 class _LoadMoreFooter extends StatelessWidget {
@@ -602,10 +717,12 @@ class _LoadMoreFooter extends StatelessWidget {
         ],
       );
     } else {
-      child = OutlinedButton(
+      child = CanopyButton(
         key: const ValueKey('feed-load-more'),
+        label: 'Load more',
+        glyph: CanopyGlyph.chevronDownMedium,
+        variant: CanopyButtonVariant.inline,
         onPressed: viewModel.loadMore,
-        child: const Text('Load more'),
       );
     }
     return Center(child: child);

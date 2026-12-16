@@ -16,6 +16,7 @@ import 'voice_mode_bar.dart';
 import 'voice_mode_controller.dart';
 import 'voice_mode_controls.dart';
 import 'voice_mode_focal.dart';
+import 'voice_mode_presentation.dart';
 import 'voice_mode_view.dart';
 
 /// What voice mode puts on a chat screen; each null where it doesn't show.
@@ -326,10 +327,11 @@ class _VoiceModeBindingState extends State<VoiceModeBinding>
                 child: VoiceModeView(
                   controller: controller,
                   title: widget.title ?? widget.chat?.title ?? '',
+                  agentName: voiceAgentName(widget.bot, projectId),
                   identity: VoiceModeIdentity(
                     bot: widget.bot,
                     projectId: projectId,
-                    size: 88,
+                    size: 132,
                   ),
                   onMinimize: _minimize,
                 ),

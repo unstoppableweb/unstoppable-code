@@ -593,7 +593,7 @@ class _HomeShellState extends State<HomeShell>
   Widget _screenFor(HomeTab tab) => switch (tab) {
     HomeTab.activity => _activityScreen,
     HomeTab.usage => const OrganizationContextGate(
-      title: 'Usage',
+      title: 'Statistics',
       child: StatsScreen(),
     ),
     HomeTab.members => OrganizationContextGate(
@@ -628,7 +628,7 @@ typedef ActivityAccount = ({
 /// tab navigation and account switching, so the feed imports neither.
 ///
 /// Personal shows the Personal organization's feed. Without a Personal
-/// organization, Personal asks for an organization (CAN-4429), like Usage and
+/// organization, Personal asks for an organization (CAN-4429), like Statistics and
 /// Members.
 class _ActivityScreen extends StatelessWidget {
   const _ActivityScreen({required this.account, required this.refresh});

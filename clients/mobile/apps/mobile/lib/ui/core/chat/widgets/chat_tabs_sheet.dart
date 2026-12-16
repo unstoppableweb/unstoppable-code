@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:mobile/core/design-system/button/canopy_button.dart';
 import 'package:mobile/core/design-system/icon-button/canopy_icon_button.dart';
@@ -7,6 +9,7 @@ import 'package:mobile/core/design-system/overlay-action/canopy_overlay_action.d
 import 'package:mobile/core/design-system/spinner/comet_spinner.dart';
 import 'package:mobile/data/models/chat_tab_item.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
+import 'package:mobile/ui/core/motion.dart';
 import 'package:mobile/ui/core/status_colors.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/core/chat/widgets/pending_question_indicator.dart';
@@ -220,12 +223,13 @@ class _ChatTabsSheetBody extends StatelessWidget {
   Widget _filesHeading(BuildContext context) => Padding(
     key: const ValueKey('chat-tabs-files-heading'),
     padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
-    child: Text(
-      'Files',
-      style: Theme.of(context).textTheme.labelSmall?.copyWith(
-        color: AppColors.of(context).foregroundSecondary,
-        fontWeight: AppTypography.emphasisWeight,
-        fontVariations: AppTypography.emphasisVariations,
+    child: Semantics(
+      header: true,
+      child: Text(
+        'Files',
+        style: AppTypography.sectionHeading.copyWith(
+          color: AppColors.of(context).foreground,
+        ),
       ),
     ),
   );
@@ -284,7 +288,15 @@ class _ChatTabsSheetBody extends StatelessWidget {
           padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
           child: Align(
             alignment: Alignment.centerLeft,
-            child: Text('Chats', style: theme.textTheme.titleMedium),
+            child: Semantics(
+              header: true,
+              child: Text(
+                'Chats',
+                style: AppTypography.sectionHeading.copyWith(
+                  color: colors.foreground,
+                ),
+              ),
+            ),
           ),
         ),
         Flexible(
@@ -331,50 +343,58 @@ class _ChatTabsSheetBody extends StatelessWidget {
                             onClose(chatId);
                           },
                         );
-                  return ListTile(
-                    key: ValueKey('chat-tab-$chatId'),
-                    selected: chatId == selectedChatId,
-                    selectedTileColor: colors.surfaceRaised,
-                    // Accent title, not just a tinted row: on a sheet whose own
-                    // background is already a raised surface, the fill alone is
-                    // too weak to say "this is the chat you are in".
-                    selectedColor: colors.accent,
-                    // One step below body: the sheet is a dense list to scan
-                    // against a header, not prose.
-                    titleTextStyle: theme.textTheme.bodyMedium,
-                    contentPadding: const EdgeInsets.fromLTRB(16, 8, 0, 8),
-                    minVerticalPadding: 8,
-                    title: Row(
-                      children: [
-                        // Two lines before truncating: one line turned most real
-                        // titles into a prefix, and the sheet is where you tell
-                        // similarly-named chats apart.
-                        Flexible(
-                          child: Text(
-                            summary.displayTitle,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
+                  // The row insets by 8 inside the sheet so the selected
+                  // wash reads as a rounded pill; titles keep the 16 inset.
+                  return Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    child: ListTile(
+                      key: ValueKey('chat-tab-$chatId'),
+                      selected: chatId == selectedChatId,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(AppRadii.lg + 2),
+                      ),
+                      // An accent wash and an accent title together say "this
+                      // is the chat you are in" on the sheet's raised surface.
+                      selectedTileColor: colors['bg-accent-muted'],
+                      selectedColor: colors['fg-accent'],
+                      // One step below body: the sheet is a dense list to scan
+                      // against a header, not prose.
+                      titleTextStyle: theme.textTheme.bodyMedium,
+                      contentPadding: const EdgeInsets.fromLTRB(8, 8, 0, 8),
+                      minVerticalPadding: 8,
+                      title: Row(
+                        children: [
+                          // Two lines before truncating: one line turned most real
+                          // titles into a prefix, and the sheet is where you tell
+                          // similarly-named chats apart.
+                          Flexible(
+                            child: Text(
+                              summary.displayTitle,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                            ),
                           ),
-                        ),
-                        // Beside the name rather than out in the trailing cluster:
-                        // the status belongs to the chat you are reading, and next
-                        // to the close control it read as part of that control.
-                        if (_status(context, live, chatId)
-                            case final status?) ...[
-                          const SizedBox(width: 8),
-                          status,
+                          // Beside the name rather than out in the trailing cluster:
+                          // the status belongs to the chat you are reading, and next
+                          // to the close control it read as part of that control.
+                          if (_status(context, live, chatId)
+                              case final status?) ...[
+                            const SizedBox(width: 8),
+                            status,
+                          ],
                         ],
-                      ],
-                    ),
-                    onTap: () {
-                      Navigator.of(context).pop();
-                      onSelect(chatId);
-                    },
-                    trailing: SizedBox(
-                      width: _trailingSlotWidth,
-                      child: trailingControl == null
-                          ? null
-                          : Center(child: trailingControl),
+                      ),
+                      onTap: () {
+                        unawaited(AppHaptic.selection.play());
+                        Navigator.of(context).pop();
+                        onSelect(chatId);
+                      },
+                      trailing: SizedBox(
+                        width: _trailingSlotWidth,
+                        child: trailingControl == null
+                            ? null
+                            : Center(child: trailingControl),
+                      ),
                     ),
                   );
                 },

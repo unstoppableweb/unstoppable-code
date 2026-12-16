@@ -8174,6 +8174,8 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           mediaType: dco_decode_String(raw[1]),
           data: dco_decode_String(raw[2]),
         );
+      case 4:
+        return BotGlyphView_ImageUrl(url: dco_decode_String(raw[1]));
       default:
         throw Exception("unreachable");
     }
@@ -8244,6 +8246,12 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   BotColorView dco_decode_box_autoadd_bot_color_view(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return dco_decode_bot_color_view(raw);
+  }
+
+  @protected
+  BotGlyphView dco_decode_box_autoadd_bot_glyph_view(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_bot_glyph_view(raw);
   }
 
   @protected
@@ -9366,8 +9374,8 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   ConnectionView dco_decode_connection_view(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 11)
-      throw Exception('unexpected arr length: expect 11 but see ${arr.length}');
+    if (arr.length != 12)
+      throw Exception('unexpected arr length: expect 12 but see ${arr.length}');
     return ConnectionView(
       computerId: dco_decode_String(arr[0]),
       phase: dco_decode_link_phase(arr[1]),
@@ -9380,6 +9388,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
       session: dco_decode_CastedPrimitive_u_64(arr[8]),
       voiceCall: dco_decode_bool(arr[9]),
       orchestratorName: dco_decode_opt_String(arr[10]),
+      orchestratorGlyph: dco_decode_opt_box_autoadd_bot_glyph_view(arr[11]),
     );
   }
 
@@ -11451,6 +11460,12 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   bool? dco_decode_opt_box_autoadd_bool(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_box_autoadd_bool(raw);
+  }
+
+  @protected
+  BotGlyphView? dco_decode_opt_box_autoadd_bot_glyph_view(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_box_autoadd_bot_glyph_view(raw);
   }
 
   @protected
@@ -15561,6 +15576,9 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
         var var_mediaType = sse_decode_String(deserializer);
         var var_data = sse_decode_String(deserializer);
         return BotGlyphView_Image(mediaType: var_mediaType, data: var_data);
+      case 4:
+        var var_url = sse_decode_String(deserializer);
+        return BotGlyphView_ImageUrl(url: var_url);
       default:
         throw UnimplementedError('');
     }
@@ -15643,6 +15661,14 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return (sse_decode_bot_color_view(deserializer));
+  }
+
+  @protected
+  BotGlyphView sse_decode_box_autoadd_bot_glyph_view(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_bot_glyph_view(deserializer));
   }
 
   @protected
@@ -17024,6 +17050,9 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
     var var_session = sse_decode_CastedPrimitive_u_64(deserializer);
     var var_voiceCall = sse_decode_bool(deserializer);
     var var_orchestratorName = sse_decode_opt_String(deserializer);
+    var var_orchestratorGlyph = sse_decode_opt_box_autoadd_bot_glyph_view(
+      deserializer,
+    );
     return ConnectionView(
       computerId: var_computerId,
       phase: var_phase,
@@ -17036,6 +17065,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
       session: var_session,
       voiceCall: var_voiceCall,
       orchestratorName: var_orchestratorName,
+      orchestratorGlyph: var_orchestratorGlyph,
     );
   }
 
@@ -20096,6 +20126,19 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
 
     if (sse_decode_bool(deserializer)) {
       return (sse_decode_box_autoadd_bool(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
+  BotGlyphView? sse_decode_opt_box_autoadd_bot_glyph_view(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_bot_glyph_view(deserializer));
     } else {
       return null;
     }
@@ -25015,6 +25058,9 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
         sse_encode_i_32(3, serializer);
         sse_encode_String(mediaType, serializer);
         sse_encode_String(data, serializer);
+      case BotGlyphView_ImageUrl(url: final url):
+        sse_encode_i_32(4, serializer);
+        sse_encode_String(url, serializer);
     }
   }
 
@@ -25105,6 +25151,15 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_bot_color_view(self, serializer);
+  }
+
+  @protected
+  void sse_encode_box_autoadd_bot_glyph_view(
+    BotGlyphView self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_bot_glyph_view(self, serializer);
   }
 
   @protected
@@ -26462,6 +26517,10 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
     sse_encode_CastedPrimitive_u_64(self.session, serializer);
     sse_encode_bool(self.voiceCall, serializer);
     sse_encode_opt_String(self.orchestratorName, serializer);
+    sse_encode_opt_box_autoadd_bot_glyph_view(
+      self.orchestratorGlyph,
+      serializer,
+    );
   }
 
   @protected
@@ -29013,6 +29072,19 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
     sse_encode_bool(self != null, serializer);
     if (self != null) {
       sse_encode_box_autoadd_bool(self, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_opt_box_autoadd_bot_glyph_view(
+    BotGlyphView? self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_bot_glyph_view(self, serializer);
     }
   }
 

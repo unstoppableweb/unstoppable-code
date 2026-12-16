@@ -347,14 +347,15 @@ extension BotGlyphViewPatterns on BotGlyphView {
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( BotGlyphView_Default value)?  default_,TResult Function( BotGlyphView_Icon value)?  icon,TResult Function( BotGlyphView_Emoji value)?  emoji,TResult Function( BotGlyphView_Image value)?  image,required TResult orElse(),}){
+@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( BotGlyphView_Default value)?  default_,TResult Function( BotGlyphView_Icon value)?  icon,TResult Function( BotGlyphView_Emoji value)?  emoji,TResult Function( BotGlyphView_Image value)?  image,TResult Function( BotGlyphView_ImageUrl value)?  imageUrl,required TResult orElse(),}){
 final _that = this;
 switch (_that) {
 case BotGlyphView_Default() when default_ != null:
 return default_(_that);case BotGlyphView_Icon() when icon != null:
 return icon(_that);case BotGlyphView_Emoji() when emoji != null:
 return emoji(_that);case BotGlyphView_Image() when image != null:
-return image(_that);case _:
+return image(_that);case BotGlyphView_ImageUrl() when imageUrl != null:
+return imageUrl(_that);case _:
   return orElse();
 
 }
@@ -372,14 +373,15 @@ return image(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( BotGlyphView_Default value)  default_,required TResult Function( BotGlyphView_Icon value)  icon,required TResult Function( BotGlyphView_Emoji value)  emoji,required TResult Function( BotGlyphView_Image value)  image,}){
+@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( BotGlyphView_Default value)  default_,required TResult Function( BotGlyphView_Icon value)  icon,required TResult Function( BotGlyphView_Emoji value)  emoji,required TResult Function( BotGlyphView_Image value)  image,required TResult Function( BotGlyphView_ImageUrl value)  imageUrl,}){
 final _that = this;
 switch (_that) {
 case BotGlyphView_Default():
 return default_(_that);case BotGlyphView_Icon():
 return icon(_that);case BotGlyphView_Emoji():
 return emoji(_that);case BotGlyphView_Image():
-return image(_that);}
+return image(_that);case BotGlyphView_ImageUrl():
+return imageUrl(_that);}
 }
 /// A variant of `map` that fallback to returning `null`.
 ///
@@ -393,14 +395,15 @@ return image(_that);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( BotGlyphView_Default value)?  default_,TResult? Function( BotGlyphView_Icon value)?  icon,TResult? Function( BotGlyphView_Emoji value)?  emoji,TResult? Function( BotGlyphView_Image value)?  image,}){
+@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( BotGlyphView_Default value)?  default_,TResult? Function( BotGlyphView_Icon value)?  icon,TResult? Function( BotGlyphView_Emoji value)?  emoji,TResult? Function( BotGlyphView_Image value)?  image,TResult? Function( BotGlyphView_ImageUrl value)?  imageUrl,}){
 final _that = this;
 switch (_that) {
 case BotGlyphView_Default() when default_ != null:
 return default_(_that);case BotGlyphView_Icon() when icon != null:
 return icon(_that);case BotGlyphView_Emoji() when emoji != null:
 return emoji(_that);case BotGlyphView_Image() when image != null:
-return image(_that);case _:
+return image(_that);case BotGlyphView_ImageUrl() when imageUrl != null:
+return imageUrl(_that);case _:
   return null;
 
 }
@@ -417,13 +420,14 @@ return image(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function()?  default_,TResult Function( String name,  BotColorView color)?  icon,TResult Function( String emoji,  BotColorView color)?  emoji,TResult Function( String mediaType,  String data)?  image,required TResult orElse(),}) {final _that = this;
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function()?  default_,TResult Function( String name,  BotColorView color)?  icon,TResult Function( String emoji,  BotColorView color)?  emoji,TResult Function( String mediaType,  String data)?  image,TResult Function( String url)?  imageUrl,required TResult orElse(),}) {final _that = this;
 switch (_that) {
 case BotGlyphView_Default() when default_ != null:
 return default_();case BotGlyphView_Icon() when icon != null:
 return icon(_that.name,_that.color);case BotGlyphView_Emoji() when emoji != null:
 return emoji(_that.emoji,_that.color);case BotGlyphView_Image() when image != null:
-return image(_that.mediaType,_that.data);case _:
+return image(_that.mediaType,_that.data);case BotGlyphView_ImageUrl() when imageUrl != null:
+return imageUrl(_that.url);case _:
   return orElse();
 
 }
@@ -441,13 +445,14 @@ return image(_that.mediaType,_that.data);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function()  default_,required TResult Function( String name,  BotColorView color)  icon,required TResult Function( String emoji,  BotColorView color)  emoji,required TResult Function( String mediaType,  String data)  image,}) {final _that = this;
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function()  default_,required TResult Function( String name,  BotColorView color)  icon,required TResult Function( String emoji,  BotColorView color)  emoji,required TResult Function( String mediaType,  String data)  image,required TResult Function( String url)  imageUrl,}) {final _that = this;
 switch (_that) {
 case BotGlyphView_Default():
 return default_();case BotGlyphView_Icon():
 return icon(_that.name,_that.color);case BotGlyphView_Emoji():
 return emoji(_that.emoji,_that.color);case BotGlyphView_Image():
-return image(_that.mediaType,_that.data);}
+return image(_that.mediaType,_that.data);case BotGlyphView_ImageUrl():
+return imageUrl(_that.url);}
 }
 /// A variant of `when` that fallback to returning `null`
 ///
@@ -461,13 +466,14 @@ return image(_that.mediaType,_that.data);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function()?  default_,TResult? Function( String name,  BotColorView color)?  icon,TResult? Function( String emoji,  BotColorView color)?  emoji,TResult? Function( String mediaType,  String data)?  image,}) {final _that = this;
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function()?  default_,TResult? Function( String name,  BotColorView color)?  icon,TResult? Function( String emoji,  BotColorView color)?  emoji,TResult? Function( String mediaType,  String data)?  image,TResult? Function( String url)?  imageUrl,}) {final _that = this;
 switch (_that) {
 case BotGlyphView_Default() when default_ != null:
 return default_();case BotGlyphView_Icon() when icon != null:
 return icon(_that.name,_that.color);case BotGlyphView_Emoji() when emoji != null:
 return emoji(_that.emoji,_that.color);case BotGlyphView_Image() when image != null:
-return image(_that.mediaType,_that.data);case _:
+return image(_that.mediaType,_that.data);case BotGlyphView_ImageUrl() when imageUrl != null:
+return imageUrl(_that.url);case _:
   return null;
 
 }
@@ -722,6 +728,72 @@ class _$BotGlyphView_ImageCopyWithImpl<$Res>
   return _then(BotGlyphView_Image(
 mediaType: null == mediaType ? _self.mediaType : mediaType // ignore: cast_nullable_to_non_nullable
 as String,data: null == data ? _self.data : data // ignore: cast_nullable_to_non_nullable
+as String,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class BotGlyphView_ImageUrl extends BotGlyphView {
+  const BotGlyphView_ImageUrl({required this.url}): super._();
+  
+
+ final  String url;
+
+/// Create a copy of BotGlyphView
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$BotGlyphView_ImageUrlCopyWith<BotGlyphView_ImageUrl> get copyWith => _$BotGlyphView_ImageUrlCopyWithImpl<BotGlyphView_ImageUrl>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is BotGlyphView_ImageUrl&&(identical(other.url, url) || other.url == url));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,url);
+
+@override
+String toString() {
+  return 'BotGlyphView.imageUrl(url: $url)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $BotGlyphView_ImageUrlCopyWith<$Res> implements $BotGlyphViewCopyWith<$Res> {
+  factory $BotGlyphView_ImageUrlCopyWith(BotGlyphView_ImageUrl value, $Res Function(BotGlyphView_ImageUrl) _then) = _$BotGlyphView_ImageUrlCopyWithImpl;
+@useResult
+$Res call({
+ String url
+});
+
+
+
+
+}
+/// @nodoc
+class _$BotGlyphView_ImageUrlCopyWithImpl<$Res>
+    implements $BotGlyphView_ImageUrlCopyWith<$Res> {
+  _$BotGlyphView_ImageUrlCopyWithImpl(this._self, this._then);
+
+  final BotGlyphView_ImageUrl _self;
+  final $Res Function(BotGlyphView_ImageUrl) _then;
+
+/// Create a copy of BotGlyphView
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? url = null,}) {
+  return _then(BotGlyphView_ImageUrl(
+url: null == url ? _self.url : url // ignore: cast_nullable_to_non_nullable
 as String,
   ));
 }
@@ -1668,7 +1740,7 @@ as String,
 
 class ChatIntent_Refresh extends ChatIntent {
   const ChatIntent_Refresh({required this.chat, required this.generation}): super._();
-
+  
 
  final  ChatRefView chat;
  final  int generation;
@@ -1736,7 +1808,7 @@ as int,
 
 class ChatIntent_RestoreConnection extends ChatIntent {
   const ChatIntent_RestoreConnection({required this.catalogLoaded}): super._();
-
+  
 
  final  bool catalogLoaded;
 
@@ -1802,7 +1874,7 @@ as bool,
 
 class ChatIntent_TrackTurns extends ChatIntent {
   const ChatIntent_TrackTurns({required this.enabled}): super._();
-
+  
 
  final  bool enabled;
 
@@ -3532,7 +3604,7 @@ return selections(_that.json);case _:
 
 class ChatOutcome_Opened extends ChatOutcome {
   const ChatOutcome_Opened({required this.selected, required this.generation}): super._();
-
+  
 
  final  bool selected;
  final  int generation;

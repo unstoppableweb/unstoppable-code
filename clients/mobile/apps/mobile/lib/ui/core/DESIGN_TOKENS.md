@@ -84,7 +84,7 @@ view. These insets reserve the status bar + toolbar, horizontal cutouts and
 bottom system controls while allowing content to scroll through them. The
 14px decorative fade is also reserved initially; centered forms may opt out
 with `includeFade: false` when their own internal spacing clears the fade. Non-scrolling content can use a
-`Padding` with the same insets. All root screens except Usage, plus Settings and its drill-downs, organization/member drill-downs,
+`Padding` with the same insets. All root screens, plus Settings and its drill-downs, organization/member drill-downs,
 Chat search, remote chat, and developer previews use this chrome.
 Pushed routes opt into `automaticallyImplyLeading` for the design-system back
 button; it uses `Navigator.maybePop` so route pop guards remain effective.
@@ -124,17 +124,23 @@ system → Search field shows the empty, with-text and focused states.
 its Login methods, Two-factor authentication and API keys screens, and the
 Usage limits card use them.
 
-- `CanopySettingsSection` places an optional `AppTypography.settingsHeading` in `foregroundSecondary`
-  above a `surfaceRaised` card with `AppRadii.xxl` corners on the page
-  `background`. The card clips row ink to its corners, with no dividers
-  between rows. The heading uses the row title's 16px size and 24px line height
-  with bold 700 weight. It starts 2px beyond the leading row inset
-  (`AppDimens.navRowLeadingInset + 2`).
-- `CanopySettingsRow` has an optional 24px `CanopyGlyph`, a wrapping title, an
-  optional subtitle and value, and a trailing slot. Rows share the navigation
-  row grid and have a minimum height of `AppDimens.settingsRowMinHeight` (56).
-  The title never truncates. A value that does not fit beside it moves below
-  it and ellipsizes on one line. A null `onTap` makes a read-only row.
+- `CanopySettingsSection` places an optional `AppTypography.sectionHeading`
+  in `foreground`, announced as a header, above a `CanopyCard` (the raised
+  `surfaceRaised` surface at `AppRadii.xxl`, a soft shadow in light mode and
+  a `border` hairline in dark) on the page `background`. The card clips row
+  ink to its corners, with no dividers between rows. The heading starts
+  `CanopySettingsSection.headingInset` (4px) inside the card's leading edge,
+  10px above it.
+- `CanopySettingsRow` has an optional `CanopyGlyph`, a wrapping title, an
+  optional subtitle and value, and a trailing slot. The glyph sits on a
+  32px `CanopySettingsGlyphTile`: a neutral wash of the row's ink (7% light,
+  12% dark) at `AppRadii.md + 1`, or `bg-destructive-muted` under a
+  destructive row's `fg-destructive` glyph. The tile starts 12px from the card
+  edge with an 8px gap, so titles stay on the navigation grid's title column
+  (`AppDimens.navRowTitleInset`). Rows have a minimum height of
+  `AppDimens.settingsRowMinHeight` (56). The title never truncates. A value
+  that does not fit beside it moves below it and ellipsizes on one line. A
+  null `onTap` makes a read-only row; a tap plays the selection haptic.
   Screen readers announce a row with an `onTap` as one button.
   `enabled: false` dims the row with `disabledTint` and ignores taps.
   `CanopySettingsRow.destructive` uses `fg-destructive` for the glyph and
@@ -155,9 +161,43 @@ Usage limits card use them.
   returns to the row. Do not use `MenuAnchor` here: on the pinned Flutter
   version, iOS VoiceOver misplaces its options (flutter/flutter#182604).
 
+Settings opens with `AccountProfileHeader`, an identity `CanopyCard`: the
+initials avatar on `bg-accent-muted` (its pencil badge edits the name)
+beside the name in a 22px heavy title and the email in `foregroundSecondary`.
+
 The page owns spacing between sections (`AppDimens.padding32`). Developer
 options → Design system → Settings list shows every variant in the current
 appearance.
 
 `CanopyButton.semanticsLabel` overrides the spoken name when a short visible
 label needs context; its leading glyph is excluded from semantics.
+
+## Expressive roles, cards and motion
+
+The phone's hierarchy, color and motion rules are in
+[phone design](../../../DESIGN.md). These are the pieces they use:
+
+- `AppTypography.largeTitle`, `sectionHeading`, `strongTitle`, `overline` and
+  `captionDisplay` (`typography.dart`) sit above the desktop-matched roles. A
+  root screen has one large title; uppercase an `overline` at the call site.
+- `CanopyCard` (`core/design-system/card/`) is the raised group surface:
+  `surfaceRaised` at `AppRadii.xxl`, a soft two-layer shadow in light mode and
+  a `border` hairline in dark mode. `edge` swaps in a role color, `onTap` makes
+  the whole card one `CanopyPressable`, and `CanopyCard.shadow(context,
+raised: true)` is the floating dock's elevation.
+- `CanopyPressable` (`core/design-system/pressable/`) is an `InkWell` that
+  scales to 0.97 while held (use 0.99 for full-width rows) and plays an
+  `AppHaptic` on tap. It keeps the ripple, focus and button semantics.
+- `CanopyEntrance` (`core/design-system/entrance/`) fades and lifts a child in
+  once when it first mounts, staggered by `index`.
+- `AppMotion` (`motion.dart`) holds the durations and curves, and
+  `AppMotion.reduced(context)` reports Reduce Motion; every animation above
+  holds still under it.
+- `ProjectTint` and `ProjectGlyphTile` (`workspaces/project_tint.dart`) draw a
+  project's color as a glyph on a wash of it, so a project looks the same in
+  every list.
+- Statistics and Timeline lead with a large title in the scroll content and
+  leave the app bar's content empty. Statistics picks its range with a
+  segmented control and its section with a row of pills, and draws each
+  breakdown row in its chart series' color. Timeline groups rows by day
+  under `sectionHeading`s, on a rail through glyph nodes tinted by status.

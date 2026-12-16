@@ -10,9 +10,9 @@ import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 /// stats, members, sub-teams, org settings, member detail, and the feed. Keep
 /// per-screen wording in the caller (glyph + title); the layout lives here.
 ///
-/// The body is scroll-wrapped the way [StatsEmptyState] is, so an enclosing
-/// [RefreshIndicator] can still be triggered by an over-drag while this view
-/// fills the viewport.
+/// The body is scroll-wrapped so an enclosing [RefreshIndicator] can still
+/// be triggered by an over-drag while this view fills the viewport. Pass
+/// `scrollable: false` when it sits inside a scroll view already.
 class StateMessageView extends StatelessWidget {
   const StateMessageView({
     required this.glyph,

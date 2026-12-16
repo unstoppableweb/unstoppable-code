@@ -1,8 +1,11 @@
+import 'package:computer_connect_core/computer_connect_core.dart'
+    show BotGlyphView;
 import 'package:flutter/material.dart';
 import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:mobile/ui/core/chat/widgets/pending_question_indicator.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
+import 'package:mobile/ui/core/orchestrator_glyph.dart';
 import 'package:mobile/ui/core/typography.dart';
 
 /// The Orchestrator's Primary chat, pinned above its Tasks: the one chat
@@ -13,10 +16,15 @@ class OrchestratorPrimaryChatRow extends StatelessWidget {
     required this.name,
     required this.waitingOnYou,
     required this.onTap,
+    this.avatar,
   });
 
   /// The Orchestrator's name on this computer.
   final String name;
+
+  /// The avatar picked for it on this computer (CAN-10020), drawn in place
+  /// of its mark; null for the mark.
+  final BotGlyphView? avatar;
 
   /// The chat has a question waiting for an answer.
   final bool waitingOnYou;
@@ -42,18 +50,22 @@ class OrchestratorPrimaryChatRow extends StatelessWidget {
             child: Row(
               spacing: 10,
               children: [
-                Container(
-                  width: 36,
-                  height: 36,
-                  decoration: BoxDecoration(
-                    color: accent.withValues(alpha: 0.18),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: Center(
-                    child: CanopyIcon(
-                      glyph: CanopyGlyph.orbit,
-                      size: 20,
-                      tint: accent,
+                OrchestratorGlyph(
+                  avatar: avatar,
+                  size: 36,
+                  fallback: Container(
+                    width: 36,
+                    height: 36,
+                    decoration: BoxDecoration(
+                      color: accent.withValues(alpha: 0.18),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Center(
+                      child: CanopyIcon(
+                        glyph: CanopyGlyph.orbit,
+                        size: 20,
+                        tint: accent,
+                      ),
                     ),
                   ),
                 ),

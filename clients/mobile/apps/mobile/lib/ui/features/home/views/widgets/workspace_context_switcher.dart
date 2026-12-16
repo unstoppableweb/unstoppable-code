@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:mobile/core/design-system/card/canopy_card.dart';
 import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:mobile/data/models/workspace_context.dart';
@@ -13,7 +14,7 @@ import 'package:provider/provider.dart';
 
 /// The drawer's workspace context row (CAN-4429): Personal or the selected
 /// organization, which opens the context picker. It sits below the wordmark
-/// with no surface at rest, like the web sidebar's top `SidebarContextRow`.
+/// on a raised card, like the web sidebar's top `SidebarContextRow` control.
 ///
 /// Hidden for an account with no organizations, which is always Personal.
 class WorkspaceContextRow extends StatelessWidget {
@@ -25,40 +26,66 @@ class WorkspaceContextRow extends StatelessWidget {
     if (auth.organizations.isEmpty) return const SizedBox.shrink();
     final organization = auth.activeOrganization;
     final label = organization?.name ?? _personalLabel;
-    final colorScheme = Theme.of(context).colorScheme;
+    final colors = AppColors.of(context);
     void open() => unawaited(showWorkspaceContextPicker(context));
+    // A raised card, so the context reads as the switch it is, above the
+    // rows it scopes.
     final row = Semantics(
       button: true,
       label: 'Workspace context: $label',
       onTap: open,
       excludeSemantics: true,
-      child: ListTile(
+      child: CanopyCard(
         key: const ValueKey('home-workspace-context-row'),
+        radius: AppRadii.xl,
         onTap: open,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-        leading: _ContextGlyph(
-          glyph: organization == null
-              ? CanopyGlyph.user
-              : CanopyGlyph.buildings,
-          logoUrl: organization?.logoUrl,
-        ),
-        title: Text(
-          label,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: const TextStyle(
-            fontWeight: AppTypography.emphasisWeight,
-            fontVariations: AppTypography.emphasisVariations,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 56),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+            child: Row(
+              children: [
+                DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: colors['bg-muted'],
+                    borderRadius: BorderRadius.circular(AppRadii.md + 1),
+                  ),
+                  child: SizedBox.square(
+                    dimension: 32,
+                    child: Center(
+                      child: _ContextGlyph(
+                        glyph: organization == null
+                            ? CanopyGlyph.user
+                            : CanopyGlyph.buildings,
+                        logoUrl: organization?.logoUrl,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: AppTypography.strongTitle.copyWith(
+                      color: colors.foreground,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                CanopyIcon(
+                  glyph: CanopyGlyph.chevronDownSmall,
+                  size: 20,
+                  tint: colors.foregroundSecondary,
+                ),
+              ],
+            ),
           ),
-        ),
-        trailing: CanopyIcon(
-          glyph: CanopyGlyph.chevronDownSmall,
-          size: 20,
-          tint: colorScheme.onSurfaceVariant,
         ),
       ),
     );
-    return Padding(padding: const EdgeInsets.only(bottom: 4), child: row);
+    return Padding(padding: const EdgeInsets.fromLTRB(4, 0, 4, 8), child: row);
   }
 }
 

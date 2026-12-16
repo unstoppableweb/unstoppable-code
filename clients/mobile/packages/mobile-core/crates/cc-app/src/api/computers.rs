@@ -99,6 +99,9 @@ pub struct ConnectionView {
     /// The name the person gave the computer's Orchestrator, from its
     /// hello (CAN-10102); none means "Orchestrator".
     pub orchestrator_name: Option<String>,
+    /// The avatar the person picked for the computer's Orchestrator, from
+    /// its hello (CAN-10020): an icon or emoji only; none means its own mark.
+    pub orchestrator_glyph: Option<super::BotGlyphView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

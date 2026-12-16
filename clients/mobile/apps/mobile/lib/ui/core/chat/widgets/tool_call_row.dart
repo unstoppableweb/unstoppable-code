@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/core/design-system/icon/canopy_icon.dart';
@@ -8,17 +10,18 @@ import 'package:mobile/core/design-system/shimmer/shimmer_text.dart';
 import 'package:mobile/ui/core/chat/widgets/step_chevron.dart';
 import 'package:mobile/ui/core/chat/widgets/step_words.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
+import 'package:mobile/ui/core/motion.dart';
 import 'package:mobile/ui/core/chat/view_models/tool_call_display.dart';
 
 export 'package:mobile/ui/core/chat/view_models/tool_call_display.dart'
     show ToolCallResult, embeddedToolResult;
 
-/// A single tool call rendered as a flat transcript row, mirroring the shared
-/// desktop/web `ToolCallCard`: a fixed icon slot, a friendly `verb + target`
-/// label with an optional monospace detail in a lighter ink, words that
-/// shimmer while the call runs (desktop `StepRow`), "Failed" said in words
-/// rather than color, and a chevron that opens an indented panel showing the
-/// tool input and its Result/Error output. Expansion state is local and
+/// A single tool call as a compact card, after the shared desktop/web
+/// `ToolCallCard`: the tool's glyph on a status-tinted tile, a friendly
+/// `verb + target` label with an optional monospace detail in a lighter ink,
+/// words that shimmer while the call runs (desktop `StepRow`), "Failed" said
+/// in words as well as color, and a chevron that opens a panel inside the
+/// card showing the tool input and its Result/Error output. Expansion state is local and
 /// collapsed by default.
 class ToolCallRow extends StatefulWidget {
   const ToolCallRow({
@@ -55,25 +58,31 @@ class _ToolCallRowState extends State<ToolCallRow> {
     final result = widget.result;
     final colors = AppColors.of(context);
     final isError = result?.isError ?? false;
-    final iconColor = colors.foregroundSecondary;
-    final mutedText = theme.textTheme.labelMedium?.copyWith(
-      color: colors.foregroundSecondary,
-    );
     final running = widget.pending && result == null;
+    // Color says only what needs saying: a running call in the accent, a
+    // failed one in the destructive role, and everything else neutral.
+    final (ink, fill) = running
+        ? (colors['fg-accent'], colors['bg-accent-muted'])
+        : isError
+        ? (colors['fg-destructive'], colors['bg-destructive-muted'])
+        : (colors.foregroundSecondary, colors['bg-muted']);
+    final titleStyle = AppTypography.compactLabel.copyWith(
+      color: colors.foreground,
+    );
 
     final words = StepWords(
       words: Text(
         label.title,
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
-        style: mutedText,
+        style: titleStyle,
       ),
       detail: switch (label.detail) {
         final detail? => Text(
           detail,
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
-          style: mutedText?.copyWith(
+          style: AppTypography.bodySmall.copyWith(
             color: colors.foregroundMuted,
             fontFamily: AppTypography.monoFamily,
           ),
@@ -81,110 +90,159 @@ class _ToolCallRowState extends State<ToolCallRow> {
         null => null,
       },
     );
+    final borderRadius = BorderRadius.circular(AppRadii.lg);
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Semantics(
-          button: _hasDetailPanel,
-          expanded: _hasDetailPanel ? _expanded : null,
-          child: InkWell(
-            onTap: _hasDetailPanel
-                ? () => setState(() => _expanded = !_expanded)
-                : null,
-            borderRadius: BorderRadius.circular(6),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 3),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  SizedBox(
-                    width: 16,
-                    height: 16,
-                    child: isComputerUseTool(widget.part)
-                        ? CanopyIcon(
-                            glyph: CanopyGlyph.cursorClick,
-                            size: 14,
-                            tint: iconColor,
-                          )
-                        : Icon(
-                            toolFamilyIcon(widget.part.toolFamily),
-                            size: 14,
-                            color: iconColor,
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: colors.surfaceRaised,
+          border: Border.all(color: colors.border),
+          borderRadius: borderRadius,
+        ),
+        child: Material(
+          type: MaterialType.transparency,
+          borderRadius: borderRadius,
+          clipBehavior: Clip.antiAlias,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Semantics(
+                button: _hasDetailPanel,
+                expanded: _hasDetailPanel ? _expanded : null,
+                child: InkWell(
+                  onTap: _hasDetailPanel
+                      ? () {
+                          unawaited(AppHaptic.selection.play());
+                          setState(() => _expanded = !_expanded);
+                        }
+                      : null,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(8, 8, 10, 8),
+                    child: Row(
+                      children: [
+                        _StatusTile(
+                          ink: ink,
+                          fill: fill,
+                          child: isComputerUseTool(widget.part)
+                              ? CanopyIcon(
+                                  glyph: CanopyGlyph.cursorClick,
+                                  size: 14,
+                                  tint: ink,
+                                )
+                              : Icon(
+                                  toolFamilyIcon(widget.part.toolFamily),
+                                  size: 14,
+                                  color: ink,
+                                ),
+                        ),
+                        const SizedBox(width: 10),
+                        // The words stay whole and the detail ends in "…"
+                        // first, as on desktop; both stay inside the row on
+                        // phone widths.
+                        Expanded(
+                          child: Align(
+                            alignment: AlignmentDirectional.centerStart,
+                            child: running ? Shimmer(child: words) : words,
                           ),
-                  ),
-                  const SizedBox(width: 6),
-                  // The words stay whole and the detail ends in "…" first,
-                  // as on desktop; both stay inside the row on phone widths.
-                  Flexible(child: running ? Shimmer(child: words) : words),
-                  if (isError) ...[
-                    const SizedBox(width: 6),
-                    Text(
-                      'Failed',
-                      key: const ValueKey('tool-call-failed'),
-                      style: mutedText?.copyWith(color: colors.foregroundMuted),
+                        ),
+                        if (isError) ...[
+                          const SizedBox(width: 6),
+                          Text(
+                            'Failed',
+                            key: const ValueKey('tool-call-failed'),
+                            style: AppTypography.compactLabel.copyWith(
+                              color: colors['fg-destructive'],
+                            ),
+                          ),
+                        ],
+                        if (!running && _hasDetailPanel) ...[
+                          const SizedBox(width: 6),
+                          StepChevron(open: _expanded),
+                        ],
+                      ],
                     ),
-                  ],
-                  if (!running && _hasDetailPanel) ...[
-                    const SizedBox(width: 4),
-                    StepChevron(open: _expanded),
-                  ],
-                ],
+                  ),
+                ),
               ),
-            ),
+              if (_expanded && _hasDetailPanel)
+                DecoratedBox(
+                  key: const ValueKey('tool-call-detail'),
+                  decoration: BoxDecoration(
+                    border: Border(top: BorderSide(color: colors.border)),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (widget.part.toolInput case final input?
+                          when input.isNotEmpty)
+                        _DetailText(text: input),
+                      if (result != null) ...[
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 3,
+                          ),
+                          decoration: BoxDecoration(
+                            border: Border(
+                              top: BorderSide(color: colors.border),
+                            ),
+                          ),
+                          child: Text(
+                            result.isError ? 'Error' : 'Result',
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: colors.foregroundSecondary,
+                              fontWeight: AppTypography.emphasisWeight,
+                              fontVariations: AppTypography.emphasisVariations,
+                            ),
+                          ),
+                        ),
+                        _DetailText(
+                          text: result.content,
+                          color: result.isError ? status.destructive : null,
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+            ],
           ),
         ),
-        if (_expanded && _hasDetailPanel)
-          Container(
-            key: const ValueKey('tool-call-detail'),
-            margin: const EdgeInsets.only(left: 22, top: 2, bottom: 4),
-            decoration: BoxDecoration(
-              border: Border.all(color: theme.colorScheme.outlineVariant),
-              borderRadius: BorderRadius.circular(6),
-            ),
-            clipBehavior: Clip.antiAlias,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (widget.part.toolInput case final input?
-                    when input.isNotEmpty)
-                  _DetailText(text: input),
-                if (result != null) ...[
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 3,
-                    ),
-                    decoration: BoxDecoration(
-                      border: Border(
-                        top: BorderSide(
-                          color: theme.colorScheme.outlineVariant,
-                        ),
-                      ),
-                    ),
-                    child: Text(
-                      result.isError ? 'Error' : 'Result',
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: theme.colorScheme.onSurfaceVariant,
-                        fontWeight: AppTypography.emphasisWeight,
-                        fontVariations: AppTypography.emphasisVariations,
-                      ),
-                    ),
-                  ),
-                  _DetailText(
-                    text: result.content,
-                    color: result.isError ? status.destructive : null,
-                  ),
-                ],
-              ],
-            ),
-          ),
-      ],
+      ),
     );
   }
+}
+
+/// The tool's glyph on a small wash of its status color.
+class _StatusTile extends StatelessWidget {
+  const _StatusTile({
+    required this.ink,
+    required this.fill,
+    required this.child,
+  });
+
+  final Color ink;
+  final Color fill;
+  final Widget child;
+
+  static const double size = 24;
+
+  @override
+  Widget build(BuildContext context) => AnimatedContainer(
+    duration: AppMotion.reduced(context) ? Duration.zero : AppMotion.standard,
+    curve: AppMotion.ease,
+    width: size,
+    height: size,
+    alignment: Alignment.center,
+    decoration: BoxDecoration(
+      color: fill,
+      borderRadius: BorderRadius.circular(AppRadii.md),
+    ),
+    child: child,
+  );
 }
 
 class _DetailText extends StatefulWidget {

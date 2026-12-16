@@ -5,7 +5,8 @@ import 'package:mobile/data/models/chat_message.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/typography.dart';
 
-import 'message_bubble_surface.dart';
+import 'transcript_inset.dart';
+import 'user_message_bubble.dart';
 
 /// One side of a voice mode turn the computer saved in the chat, from
 /// desktop voice mode or a phone's call.
@@ -26,9 +27,9 @@ VoiceTurn? voiceTurnOf(ChatMessage message) {
   return null;
 }
 
-/// A saved voice turn, drawn as desktop and web draw it (`ChatVoiceTurn`):
-/// the person's words in a user bubble, the voice agent's after the voice
-/// mode glyph.
+/// A saved voice turn, as desktop and web draw it (`ChatVoiceTurn`): the
+/// person's words in the same [UserMessageBubble] as a typed message, the
+/// voice agent's as open text after the voice mode glyph.
 class ChatVoiceTurn extends StatelessWidget {
   const ChatVoiceTurn({super.key, required this.messageId, required this.turn});
 
@@ -40,32 +41,29 @@ class ChatVoiceTurn extends StatelessWidget {
     final colors = AppColors.of(context);
     final words = SelectableText(
       turn.text,
-      style: AppTypography.body.copyWith(color: colors.foreground),
+      style: AppTypography.bodyLarge.copyWith(color: colors.foreground),
     );
     if (!turn.agent) {
-      return MessageBubbleSurface(
+      return UserMessageBubble(
         key: ValueKey('voice-turn-user-$messageId'),
-        color: colors['bg-quaternary'],
         child: words,
       );
     }
     return Padding(
       key: ValueKey('voice-turn-agent-$messageId'),
-      padding: const EdgeInsets.symmetric(
-        horizontal: MessageBubbleSurface.textInset,
-      ),
+      padding: const EdgeInsets.symmetric(horizontal: TranscriptInset.text),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         spacing: 12,
         children: [
           Padding(
-            padding: const EdgeInsets.only(top: 3),
+            padding: const EdgeInsets.only(top: 4),
             child: Semantics(
               label: 'Voice agent',
               child: CanopyIcon(
                 glyph: CanopyGlyph.voiceMode,
                 size: 16,
-                tint: colors.foregroundMuted,
+                tint: colors.foregroundSecondary,
               ),
             ),
           ),

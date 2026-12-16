@@ -226,13 +226,25 @@ final class RustComputerAccount extends ChangeNotifier
     }, adopt: true);
   }
 
+  /// A search follows any lifecycle change already reported, so one started
+  /// on resume reaches the core after the resume itself. Taps while it waits
+  /// join the same search instead of queueing more.
   @override
-  Future<void> findComputers() => _failure != null
-      ? restore()
-      : _bound(
-          (service, binding) => service.findComputers(binding: binding),
-          adopt: true,
-        );
+  Future<void> findComputers() =>
+      _finding ??= _findAfterLifecycle().whenComplete(() => _finding = null);
+
+  Future<void>? _finding;
+
+  Future<void> _findAfterLifecycle() async {
+    await _lifecycleSends;
+    return _failure != null
+        ? restore()
+        : _bound(
+            (service, binding) => service.findComputers(binding: binding),
+            adopt: true,
+          );
+  }
+
   @override
   Future<void> connect(String id) => _bound(
     (service, binding) => service.connect(computerId: id, binding: binding),

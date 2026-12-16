@@ -2,7 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/typography.dart';
 
-/// The connected-computer title and status used by both mobile transports.
+/// The connected computer as a chip in the top bar, with its status after
+/// its name while there is one to show. Used by both mobile transports.
 class ComputerConnectionTitle extends StatelessWidget {
   const ComputerConnectionTitle({
     super.key,
@@ -32,40 +33,50 @@ class ComputerConnectionTitle extends StatelessWidget {
     // line heights.
     return MediaQuery.withClampedTextScaling(
       maxScaleFactor: 1.34,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Row(
+      // The computer as a compact chip: what the screen shows, and that a
+      // tap switches it. A status (opening a chat, offline) follows the
+      // name inside the chip, so the bar keeps one line at any text size.
+      child: DecoratedBox(
+        decoration: ShapeDecoration(
+          color: colors.surfaceRaised,
+          shape: StadiumBorder(side: BorderSide(color: colors.border)),
+        ),
+        child: Padding(
+          padding: const EdgeInsetsDirectional.fromSTEB(10, 6, 8, 6),
+          child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
               ?titleLeading,
               Flexible(
+                flex: 3,
                 child: Text(
                   title,
                   key: titleKey,
-                  style: theme.textTheme.titleMedium?.copyWith(
+                  style: AppTypography.strongTitle.copyWith(
                     color: colors.foreground,
-                    fontWeight: AppTypography.emphasisWeight,
-                    fontVariations: AppTypography.emphasisVariations,
                   ),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
+              if (label.isNotEmpty)
+                Flexible(
+                  flex: 2,
+                  child: Text(
+                    ' · $label',
+                    key: labelKey,
+                    semanticsLabel: label,
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: statusColor ?? colors.foregroundSecondary,
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
               ?titleTrailing,
             ],
           ),
-          Text(
-            label,
-            key: labelKey,
-            style: theme.textTheme.labelSmall?.copyWith(
-              color: statusColor ?? colors.foregroundSecondary,
-            ),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-          ),
-        ],
+        ),
       ),
     );
   }

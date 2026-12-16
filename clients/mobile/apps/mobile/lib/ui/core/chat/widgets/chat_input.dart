@@ -6,6 +6,7 @@ import 'package:flutter/rendering.dart';
 import 'package:mobile/core/design-system/composer/canopy_composer_action.dart';
 import 'package:mobile/core/design-system/composer/canopy_composer_action_sheet.dart';
 import 'package:mobile/core/design-system/composer/canopy_composer_actions_button.dart';
+import 'package:mobile/core/design-system/card/canopy_card.dart';
 import 'package:mobile/core/design-system/composer/canopy_composer_primary_slot.dart';
 import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
@@ -346,10 +347,19 @@ class ChatInput extends StatelessWidget {
         child: Container(
           key: const ValueKey('chat-composer'),
           padding: const EdgeInsets.all(_inset),
+          // The raised dock, like Home's: a lifted surface in light mode and
+          // a hairline in dark. The light border stays transparent so both
+          // appearances keep the same geometry.
           decoration: BoxDecoration(
-            color: colors.surface,
-            border: Border.all(color: colors.border, width: _borderWidth),
+            color: colors.surfaceRaised,
+            border: Border.all(
+              color: Theme.of(context).brightness == Brightness.dark
+                  ? colors.border
+                  : colors.border.withValues(alpha: 0),
+              width: _borderWidth,
+            ),
             borderRadius: BorderRadius.circular(_cornerRadius),
+            boxShadow: CanopyCard.shadow(context, raised: true),
           ),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -392,7 +402,7 @@ class ChatInput extends StatelessWidget {
                           style: AppTypography.bodyLarge.copyWith(
                             color: colors.foreground,
                           ),
-                          minLines: 2,
+                          minLines: 1,
                           maxLines: 7,
                           textInputAction: TextInputAction.newline,
                           decoration: InputDecoration(
@@ -601,7 +611,7 @@ class PillChatInput extends StatelessWidget {
         key: const ValueKey('chat-composer'),
         padding: const EdgeInsets.all(_inset),
         decoration: ShapeDecoration(
-          color: colors.surface,
+          color: colors.surfaceRaised,
           shape: _DraftPillBorder(
             side: BorderSide(color: colors.border, width: _borderWidth),
             oneLineHeight: oneLine,

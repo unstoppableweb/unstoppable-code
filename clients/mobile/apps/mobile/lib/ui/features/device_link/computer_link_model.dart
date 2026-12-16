@@ -1,5 +1,5 @@
 import 'package:computer_connect_core/computer_connect_core.dart'
-    show LinkPhase;
+    show BotGlyphView, LinkPhase;
 import 'package:flutter/foundation.dart';
 
 typedef DesktopLinkPhase = LinkPhase;
@@ -18,6 +18,10 @@ abstract interface class ComputerLinkModel implements Listenable {
   /// The name the person gave the computer's Orchestrator, from its hello
   /// (CAN-10102); null means "Orchestrator".
   String? get orchestratorName;
+
+  /// The avatar the person picked for the computer's Orchestrator, from its
+  /// hello (CAN-10020); null means its own mark.
+  BotGlyphView? get orchestratorGlyph;
   bool get reconnecting;
   Future<void> reconnect();
 

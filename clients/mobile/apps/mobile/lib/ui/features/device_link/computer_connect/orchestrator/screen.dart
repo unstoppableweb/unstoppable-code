@@ -224,6 +224,7 @@ class _ComputerOrchestratorScreenState extends State<ComputerOrchestratorScreen>
                               name: orchestratorDisplayName(
                                 model?.connection.orchestratorName,
                               ),
+                              avatar: model?.connection.orchestratorGlyph,
                               waitingOnYou: controller
                                   .pendingFor(primary.chatId)
                                   .isNotEmpty,

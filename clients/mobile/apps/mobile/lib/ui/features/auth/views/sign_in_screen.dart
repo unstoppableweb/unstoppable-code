@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:mobile/core/design-system/spinner/comet_spinner.dart';
+import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'package:provider/provider.dart';
 import 'package:mobile/config/api_environment.dart';
@@ -10,6 +12,7 @@ import 'package:mobile/config/demo_mode.dart';
 import 'package:mobile/data/models/social_provider.dart';
 import 'package:mobile/ui/features/auth/view_models/auth_view_model.dart';
 import 'package:mobile/ui/features/auth/views/sign_in_methods.dart';
+import 'package:mobile/ui/features/auth/views/welcome_preview.dart';
 
 /// Social sign-in and server-gated native email authentication.
 ///
@@ -54,8 +57,12 @@ class SignInScreen extends StatefulWidget {
   /// Padding added around the logo purely to enlarge the touch target.
   static const double logoTouchPadding = 16;
 
+  /// The least height that shows the feature preview above the sign-in
+  /// actions; below it the actions would start off screen.
+  static const double previewMinHeight = 700;
+
   /// Rendered size of the brand logo.
-  static const double logoSize = 72;
+  static const double logoSize = 48;
 
   @override
   State<SignInScreen> createState() => _SignInScreenState();
@@ -240,21 +247,114 @@ class _SignInScreenState extends State<SignInScreen> {
   @override
   Widget build(BuildContext context) {
     final viewModel = context.watch<AuthViewModel>();
+    final colors = AppColors.of(context);
     return ValueListenableBuilder<ApiEnvironment>(
       valueListenable: AppConfig.environmentListenable,
       builder: (context, _, _) => ValueListenableBuilder<bool>(
         valueListenable: DemoMode.enabled,
         builder: (context, reviewerLogin, _) => Scaffold(
+          backgroundColor: colors.background,
           body: SafeArea(
-            child: Center(
-              child: SingleChildScrollView(
-                padding: const EdgeInsets.all(24),
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 400),
-                  child: reviewerLogin
-                      ? _buildReviewerLogin(context, viewModel)
-                      : _buildOAuth(context, viewModel),
+            child: reviewerLogin
+                ? Center(
+                    child: SingleChildScrollView(
+                      padding: const EdgeInsets.all(24),
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 400),
+                        child: _buildReviewerLogin(context, viewModel),
+                      ),
+                    ),
+                  )
+                : LayoutBuilder(
+                    builder: (context, viewport) => Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 488),
+                        child: CustomScrollView(
+                          slivers: [
+                            SliverPadding(
+                              padding: const EdgeInsets.fromLTRB(24, 0, 24, 16),
+                              // Fills the screen so the sign-in actions sit at
+                              // the bottom, within reach, and scroll when text
+                              // is large.
+                              sliver: SliverFillRemaining(
+                                hasScrollBody: false,
+                                child: _buildOAuth(
+                                  context,
+                                  viewModel,
+                                  // A short screen keeps its room for the
+                                  // sign-in actions.
+                                  showPreview:
+                                      viewport.maxHeight >=
+                                      SignInScreen.previewMinHeight,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildLogo(BuildContext context, {required bool isBusy}) {
+    final theme = Theme.of(context);
+    return Semantics(
+      key: const Key('signInLogo'),
+      button: true,
+      enabled: !isBusy,
+      label: 'Sign-in logo',
+      excludeSemantics: true,
+      onTap: isBusy ? null : _handleLogoSemanticTap,
+      child: Listener(
+        // Observes press duration only; see [_handleLogoPointerDown].
+        onPointerDown: _handleLogoPointerDown,
+        onPointerUp: _handleLogoPointerUp,
+        onPointerCancel: _handleLogoPointerCancel,
+        child: RawGestureDetector(
+          behavior: HitTestBehavior.opaque,
+          excludeFromSemantics: true,
+          // Both recognizers share one arena, so the long press that opens
+          // the environment picker rejects the tap instead of also counting
+          // toward the reviewer tap gesture, and a scroll drag beats both.
+          gestures: <Type, GestureRecognizerFactory>{
+            TapGestureRecognizer:
+                GestureRecognizerFactoryWithHandlers<TapGestureRecognizer>(
+                  TapGestureRecognizer.new,
+                  (TapGestureRecognizer instance) {
+                    instance.onTap = isBusy ? null : _handleLogoTap;
+                  },
                 ),
+            LongPressGestureRecognizer:
+                GestureRecognizerFactoryWithHandlers<
+                  LongPressGestureRecognizer
+                >(
+                  () => LongPressGestureRecognizer(
+                    duration: SignInScreen.environmentPickerHoldDuration,
+                  ),
+                  (LongPressGestureRecognizer instance) {
+                    instance.onLongPress = isBusy ? null : _handleLogoLongPress;
+                  },
+                ),
+          },
+          child: Padding(
+            // Enlarges the touch target past the artwork: a hold needs more
+            // forgiveness than a tap, and the bare logo box left none.
+            padding: const EdgeInsets.all(SignInScreen.logoTouchPadding),
+            child: Image.asset(
+              'assets/splash/splash_logo.png',
+              // Both dimensions are explicit on purpose. With only a height,
+              // the render box is zero-width until the PNG decodes, and a
+              // zero-width box fails hit-testing outright.
+              width: SignInScreen.logoSize,
+              height: SignInScreen.logoSize,
+              errorBuilder: (context, error, stackTrace) => Icon(
+                Icons.hexagon_outlined,
+                size: SignInScreen.logoSize,
+                color: theme.colorScheme.primary,
               ),
             ),
           ),
@@ -263,101 +363,67 @@ class _SignInScreenState extends State<SignInScreen> {
     );
   }
 
-  Widget _buildOAuth(BuildContext context, AuthViewModel viewModel) {
-    final theme = Theme.of(context);
+  Widget _buildOAuth(
+    BuildContext context,
+    AuthViewModel viewModel, {
+    required bool showPreview,
+  }) {
+    final colors = AppColors.of(context);
     final isBusy = viewModel.status == AuthStatus.authenticating;
     final errorMessage = viewModel.errorMessage;
     return Column(
-      mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Center(
-          child: Semantics(
-            key: const Key('signInLogo'),
-            button: true,
-            enabled: !isBusy,
-            label: 'Sign-in logo',
-            excludeSemantics: true,
-            onTap: isBusy ? null : _handleLogoSemanticTap,
-            child: Listener(
-              // Observes press duration only; see [_handleLogoPointerDown].
-              onPointerDown: _handleLogoPointerDown,
-              onPointerUp: _handleLogoPointerUp,
-              onPointerCancel: _handleLogoPointerCancel,
-              child: RawGestureDetector(
-                behavior: HitTestBehavior.opaque,
-                excludeFromSemantics: true,
-                // Both recognizers share one arena, so the long press that opens
-                // the environment picker rejects the tap instead of also
-                // counting toward the reviewer tap gesture, and a scroll drag
-                // beats both.
-                gestures: <Type, GestureRecognizerFactory>{
-                  TapGestureRecognizer:
-                      GestureRecognizerFactoryWithHandlers<
-                        TapGestureRecognizer
-                      >(TapGestureRecognizer.new, (
-                        TapGestureRecognizer instance,
-                      ) {
-                        instance.onTap = isBusy ? null : _handleLogoTap;
-                      }),
-                  LongPressGestureRecognizer:
-                      GestureRecognizerFactoryWithHandlers<
-                        LongPressGestureRecognizer
-                      >(
-                        () => LongPressGestureRecognizer(
-                          duration: SignInScreen.environmentPickerHoldDuration,
-                        ),
-                        (LongPressGestureRecognizer instance) {
-                          instance.onLongPress = isBusy
-                              ? null
-                              : _handleLogoLongPress;
-                        },
-                      ),
-                },
-                child: Padding(
-                  // Enlarges the touch target past the artwork: a hold needs more
-                  // forgiveness than a tap, and the bare logo box left none.
-                  padding: const EdgeInsets.all(SignInScreen.logoTouchPadding),
-                  child: Image.asset(
-                    'assets/splash/splash_logo.png',
-                    // Both dimensions are explicit on purpose. With only a
-                    // height, the render box is zero-width until the PNG
-                    // decodes, and a zero-width box fails hit-testing outright.
-                    width: SignInScreen.logoSize,
-                    height: SignInScreen.logoSize,
-                    errorBuilder: (context, error, stackTrace) => Icon(
-                      Icons.hexagon_outlined,
-                      size: 56,
-                      color: theme.colorScheme.primary,
-                    ),
+        Row(
+          children: [
+            // The touch padding sits outside the artwork's edge, so the
+            // mark lines up with the title below.
+            Transform.translate(
+              offset: const Offset(-SignInScreen.logoTouchPadding, 0),
+              child: _buildLogo(context, isBusy: isBusy),
+            ),
+            if (AppConfig.isStaging)
+              Container(
+                key: const Key('stagingEnvironmentBadge'),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 4,
+                ),
+                decoration: BoxDecoration(
+                  color: colors['bg-attention-muted'],
+                  borderRadius: BorderRadius.circular(AppRadii.full),
+                ),
+                child: Text(
+                  'STAGING SERVER',
+                  style: AppTypography.overline.copyWith(
+                    color: colors['fg-attention'],
                   ),
                 ),
               ),
-            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Semantics(
+          header: true,
+          child: Text(
+            'Your agents, wherever you are.',
+            style: AppTypography.largeTitle.copyWith(color: colors.foreground),
           ),
         ),
-        if (AppConfig.isStaging) ...[
-          const SizedBox(height: 12),
-          Center(
-            child: Container(
-              key: const Key('stagingEnvironmentBadge'),
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-              decoration: BoxDecoration(
-                color: theme.colorScheme.tertiaryContainer,
-                borderRadius: BorderRadius.circular(999),
-              ),
-              child: Text(
-                'STAGING SERVER',
-                style: theme.textTheme.labelSmall?.copyWith(
-                  color: theme.colorScheme.onTertiaryContainer,
-                  fontWeight: AppTypography.emphasisWeight,
-                  fontVariations: AppTypography.emphasisVariations,
-                ),
-              ),
-            ),
+        const SizedBox(height: 10),
+        Text(
+          'Answer questions, check progress and start new work on your '
+          'computer, from your phone.',
+          style: AppTypography.bodyLarge.copyWith(
+            color: colors.foregroundSecondary,
           ),
+        ),
+        if (showPreview) ...[
+          const SizedBox(height: 24),
+          const WelcomePreview(),
         ],
-        const SizedBox(height: 24),
+        const Spacer(),
+        const SizedBox(height: 20),
         // One screen for new and returning users: the first OAuth sign-in
         // with any provider creates the account (CAN-4424). Under closed
         // sign-up only an invite creates one, in a browser (CAN-8123).
@@ -365,22 +431,23 @@ class _SignInScreenState extends State<SignInScreen> {
           viewModel.signInOptions.signUpClosed
               ? 'Sign in'
               : 'Sign in or create an account',
-          style: theme.textTheme.headlineSmall?.copyWith(
-            fontWeight: AppTypography.emphasisWeight,
-            fontVariations: AppTypography.emphasisVariations,
+          style: AppTypography.sectionLabel.copyWith(
+            color: colors.foregroundSecondary,
           ),
           textAlign: TextAlign.center,
         ),
-        const SizedBox(height: 32),
         if (errorMessage != null) ...[
-          Text(
-            errorMessage,
-            style: theme.textTheme.bodySmall?.copyWith(
-              color: theme.colorScheme.error,
+          const SizedBox(height: 12),
+          Semantics(
+            liveRegion: true,
+            child: Text(
+              errorMessage,
+              style: AppTypography.bodySmall.copyWith(
+                color: colors['fg-destructive'],
+              ),
+              textAlign: TextAlign.center,
             ),
-            textAlign: TextAlign.center,
           ),
-          const SizedBox(height: 16),
         ],
         SignInMethods(
           enabled: !isBusy,
@@ -388,14 +455,8 @@ class _SignInScreenState extends State<SignInScreen> {
           onApple: _signInWithApple,
         ),
         if (isBusy) ...[
-          const SizedBox(height: 24),
-          const Center(
-            child: SizedBox(
-              width: 20,
-              height: 20,
-              child: CircularProgressIndicator(strokeWidth: 2),
-            ),
-          ),
+          const SizedBox(height: 16),
+          const Center(child: LoadingSpinner(size: 20)),
         ],
       ],
     );

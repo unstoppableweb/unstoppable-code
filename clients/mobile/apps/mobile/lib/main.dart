@@ -12,6 +12,7 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:provider/single_child_widget.dart';
 import 'package:mobile/app/desktop_app_prompt_binding.dart';
+import 'package:mobile/ui/core/desktop_app_link.dart';
 import 'package:mobile/ui/features/desktop_app/views/desktop_app_prompt_sheet.dart';
 import 'package:mobile/brand/brand.g.dart';
 import 'package:mobile/config/api_environment.dart';
@@ -604,6 +605,11 @@ List<SingleChildWidget> buildRootProviders() => [
       sharer: SharePlusLinkSharer(),
       showPrompt: showDesktopAppPromptSheet,
     ),
+  ),
+  // Setup sends the download link without depending on the prompt feature.
+  Provider<DesktopAppLink>(
+    create: (context) =>
+        DesktopAppPromptLink(context.read<DesktopAppPromptController>()),
   ),
 ];
 

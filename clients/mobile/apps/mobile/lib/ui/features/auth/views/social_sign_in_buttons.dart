@@ -1,150 +1,122 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
+import 'package:mobile/core/design-system/card/canopy_card.dart';
+import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
+import 'package:mobile/core/design-system/icon/canopy_icon.dart';
 import 'package:mobile/data/models/social_provider.dart';
+import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/typography.dart';
+import 'package:mobile/ui/features/auth/view_models/sign_in_method_order.dart';
 import 'package:sign_in_with_apple/sign_in_with_apple.dart';
 
-/// The provider buttons: Unstoppable, Google, GitHub, and Sign in with Apple
-/// on iOS. Shared by the sign-in screen and the screen a guest signs in from
-/// (CAN-2872), so both offer the same providers in the same order. Only the
-/// [providers] the server offers are shown (CAN-8123).
-class SocialSignInButtons extends StatelessWidget {
-  const SocialSignInButtons({
+/// One sign-in button: a provider (Unstoppable, Google, GitHub, Sign in with
+/// Apple) or email. Shared by the sign-in screen and the screen a guest signs
+/// in from (CAN-2872), so both offer the same methods the same way.
+///
+/// The [prominent] method is the screen's one filled action, drawn in the
+/// inverse of the page (foreground on background) like the system's own
+/// Sign in with Apple button; the others are raised outlines.
+class SignInMethodButton extends StatelessWidget {
+  const SignInMethodButton({
     super.key,
-    required this.providers,
-    required this.enabled,
-    required this.onSocial,
-    required this.onApple,
+    required this.method,
+    required this.prominent,
+    required this.onPressed,
   });
 
-  /// The buttons to show, in display order, already filtered for platform.
-  final List<SocialProvider> providers;
+  final SignInMethod method;
+  final bool prominent;
 
-  /// False while a sign-in is in flight.
-  final bool enabled;
+  /// Null while a sign-in is in flight.
+  final VoidCallback? onPressed;
 
-  /// Starts the browser OAuth flow for a provider.
-  final ValueChanged<SocialProvider> onSocial;
-
-  /// Starts native Sign in with Apple.
-  final VoidCallback onApple;
+  static const double height = 52;
+  static const double _radius = AppRadii.xl;
+  static const double _logoSize = 20;
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final isDark = theme.brightness == Brightness.dark;
-
-    // The Apple button's appearance is fixed by Apple, so it anchors the set and
-    // the Google/GitHub buttons conform to it: a solid button that is black on
-    // light backgrounds and white on dark. Using literal black/white (not theme
-    // tokens) so the fill matches the Apple button's fixed colors exactly, and a
-    // shared radius so all three are the same shape.
-    const double authRadius = 12; // matches the app card corner (Brand.radius)
-    const double authHeight = 48;
-    const double authIconSize = 20; // shared logo height across all three
-    const double authIconGap = 12; // shared logo-to-label gap
-    final Color authFill = isDark ? Colors.white : Colors.black;
-    final Color authLabel = isDark ? Colors.black : Colors.white;
-    // Use a normal button label (the app's own font at a medium weight) rather
-    // than copying the Apple button's oversized SF Pro text — the unified black
-    // container and the provider logos carry the cohesion. Apple's built-in
-    // label stays a bit larger by design, which reads as a system button.
-    final authTextStyle = AppTypography.title;
-    final ButtonStyle solidAuthStyle = FilledButton.styleFrom(
-      minimumSize: const Size.fromHeight(authHeight),
-      backgroundColor: authFill,
-      foregroundColor: authLabel,
-      disabledBackgroundColor: authFill.withValues(alpha: 0.5),
-      disabledForegroundColor: authLabel,
-      textStyle: authTextStyle,
+    final colors = AppColors.of(context);
+    final fill = prominent ? colors.foreground : colors.surfaceRaised;
+    final label = prominent ? colors.background : colors.foreground;
+    final style = FilledButton.styleFrom(
+      minimumSize: const Size.fromHeight(height),
+      backgroundColor: fill,
+      foregroundColor: label,
+      disabledBackgroundColor: fill.withValues(alpha: 0.5),
+      disabledForegroundColor: label.withValues(alpha: 0.7),
+      textStyle: AppTypography.strong.copyWith(fontSize: 16, height: 24 / 16),
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(authRadius),
+        borderRadius: BorderRadius.circular(_radius),
+        side: prominent ? BorderSide.none : BorderSide(color: colors.border),
       ),
+      elevation: 0,
+      padding: const EdgeInsets.symmetric(horizontal: 16),
     );
 
-    // All three buttons share one layout — provider logo, a fixed gap, then the
-    // label — so logo height, gap, and text position are identical. The Apple
-    // button draws the SDK's own AppleLogoPainter at the same height (below)
-    // instead of the package widget, whose fixed geometry couldn't match.
-    Widget providerButton({
-      Key? key,
-      required String label,
-      required Widget logo,
-      required VoidCallback? onPressed,
-    }) {
-      return FilledButton(
-        key: key,
-        onPressed: onPressed,
-        style: solidAuthStyle,
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            logo,
-            const SizedBox(width: authIconGap),
-            Flexible(child: Text(label, textAlign: TextAlign.center)),
-          ],
-        ),
-      );
-    }
-
-    Widget buttonFor(SocialProvider provider) => switch (provider) {
-      SocialProvider.unstoppable => providerButton(
-        key: const Key('signInUnstoppable'),
-        label: 'Continue with Unstoppable',
-        logo: SvgPicture.asset(
+    // Provider marks follow each provider's rules: Google's "G" stays full
+    // color, GitHub's and Apple's monochrome marks take the label color.
+    final (Key? key, String text, Widget logo) = switch (method.provider) {
+      SocialProvider.unstoppable => (
+        const Key('signInUnstoppable'),
+        'Continue with Unstoppable',
+        SvgPicture.asset(
           'assets/logos/unstoppable-domains.svg',
-          height: authIconSize,
+          height: _logoSize,
         ),
-        onPressed: !enabled ? null : () => onSocial(SocialProvider.unstoppable),
       ),
-      // Google's 4-color "G" stays full-color per Google's sign-in branding
-      // guidelines (a recolored monochrome mark is not permitted).
-      SocialProvider.google => providerButton(
-        label: 'Continue with Google',
-        logo: SvgPicture.asset('assets/logos/google.svg', height: authIconSize),
-        onPressed: !enabled ? null : () => onSocial(SocialProvider.google),
+      SocialProvider.google => (
+        null,
+        'Continue with Google',
+        SvgPicture.asset('assets/logos/google.svg', height: _logoSize),
       ),
-      // GitHub's mark is monochrome; tint it to the button's label color so it
-      // reads white on light backgrounds and dark on dark ones.
-      SocialProvider.github => providerButton(
-        label: 'Continue with GitHub',
-        logo: SvgPicture.asset(
+      SocialProvider.github => (
+        null,
+        'Continue with GitHub',
+        SvgPicture.asset(
           'assets/logos/github.svg',
-          height: authIconSize,
-          colorFilter: ColorFilter.mode(authLabel, BlendMode.srcIn),
+          height: _logoSize,
+          colorFilter: ColorFilter.mode(label, BlendMode.srcIn),
         ),
-        onPressed: !enabled ? null : () => onSocial(SocialProvider.github),
       ),
-      // Sign in with Apple is iOS-only (native authorization sheet); the
-      // caller filters it out elsewhere. It goes through the same
-      // providerButton as Google/GitHub, drawing Apple's own logo
-      // (AppleLogoPainter) tinted to the label color. A custom Sign in with
-      // Apple button is permitted by Apple's HIG as long as it uses the Apple
-      // logo, approved wording, and adequate size/prominence — all met here
-      // (official mark, "Sign in with Apple", 48pt, equal weight).
-      SocialProvider.apple => providerButton(
-        key: const Key('signInApple'),
-        label: 'Sign in with Apple',
-        logo: SizedBox(
-          width: authIconSize * (25 / 31), // Apple logo aspect ratio
-          height: authIconSize,
-          child: CustomPaint(painter: AppleLogoPainter(color: authLabel)),
+      // A custom Sign in with Apple button is permitted by Apple's HIG with
+      // the Apple logo, approved wording and adequate size, all met here.
+      SocialProvider.apple => (
+        const Key('signInApple'),
+        'Sign in with Apple',
+        SizedBox(
+          width: _logoSize * (25 / 31), // Apple logo aspect ratio
+          height: _logoSize,
+          child: CustomPaint(painter: AppleLogoPainter(color: label)),
         ),
-        onPressed: enabled ? onApple : null,
+      ),
+      null => (
+        const Key('signInEmail'),
+        'Continue with email',
+        CanopyIcon(glyph: CanopyGlyph.email1, size: _logoSize, tint: label),
       ),
     };
 
-    // 12px between the offered buttons only, so a missing provider leaves no
-    // stray gap.
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        for (final (index, provider) in providers.indexed) ...[
-          if (index > 0) const SizedBox(height: 12),
-          buttonFor(provider),
+    final button = FilledButton(
+      key: key,
+      onPressed: onPressed,
+      style: style,
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          ExcludeSemantics(child: logo),
+          const SizedBox(width: 12),
+          Flexible(child: Text(text, textAlign: TextAlign.center)),
         ],
-      ],
+      ),
+    );
+    if (prominent) return button;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(_radius),
+        boxShadow: CanopyCard.shadow(context),
+      ),
+      child: button,
     );
   }
 }

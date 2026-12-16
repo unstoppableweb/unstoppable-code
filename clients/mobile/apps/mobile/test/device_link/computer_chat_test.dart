@@ -1,9 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:computer_connect_core/computer_connect_core.dart'
+    show BotGlyphView, BotGlyphView_ImageUrl;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:mobile/core/design-system/bot/bot_picture.dart';
 import 'package:mobile/device_link/desktop/ipc.dart';
+import 'package:mobile/ui/core/orchestrator_glyph.dart';
+import 'package:mobile/ui/core/theme.dart';
 import 'package:mobile/ui/features/device_link/chats_view_model.dart';
 
 import '../support/device_chat_harness.dart';
@@ -26,7 +31,104 @@ import '../support/rust_test_computer.dart';
 // Projects roster that cannot be read asks for a phone update only from a
 // desktop newer than the core was checked against; a refusal keeps its own
 // message.
+//
+// CAN-10020: the Orchestrator's image avatar the computer's `bots:list`
+// names after the hello reaches the phone's connection as its cloud URL, and
+// a `bots:changed` push (a picture stored, Reset) reads it again without a
+// reconnect, as it does the open Bot chat's identity. Drawn where the
+// picture can't load, the Orchestrator's own mark shows.
 void main() {
+  group('Computer connect Orchestrator picture', () {
+    const url = 'https://storage.example/bot-avatars/p/abc.png';
+
+    Future<void> until(bool Function() done) async {
+      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      while (!done()) {
+        if (DateTime.now().isAfter(deadline)) {
+          throw StateError('Timed out.');
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+    }
+
+    test('follows the picture the computer stores, and its Reset', () async {
+      Object? identity = {'name': 'Juniper', 'imageUrl': url};
+      final computer = FakeDesktopComputer(
+        answers: {
+          ...fakeInventoryAnswers(),
+          'bots:list': (_) => {
+            'bots': [
+              {'botId': 'app_advisor', 'primaryChatId': null},
+            ],
+            'orchestrator': ?identity,
+          },
+        },
+      );
+      final rust = await RustTestComputer.connect(
+        computer,
+        protocolVersion: 34,
+      );
+      try {
+        final link = rust.account.sessions.selected!.chats;
+        BotGlyphView? glyph() => link.connection.orchestratorGlyph;
+        await until(() => glyph() != null);
+        expect(glyph(), const BotGlyphView.imageUrl(url: url));
+        expect(link.connection.orchestratorName, 'Juniper');
+        // Reset: the computer's next read names no picture.
+        identity = <String, Object?>{};
+        computer.pushChannel('bots:changed');
+        await until(() => glyph() == null);
+        expect(link.connection.orchestratorName, isNull);
+        // An older computer names none: what the phone shows stands.
+        identity = {'imageUrl': url};
+        computer.pushChannel('bots:changed');
+        await until(() => glyph() is BotGlyphView_ImageUrl);
+        identity = null;
+        computer.pushChannel('bots:changed');
+        await until(() => rust.inFlight == 0);
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        expect(glyph(), const BotGlyphView.imageUrl(url: url));
+      } finally {
+        await rust.dispose();
+      }
+    });
+
+    for (final mode in [ThemeMode.light, ThemeMode.dark]) {
+      testWidgets('shows the mark where the picture cannot load ($mode)', (
+        tester,
+      ) async {
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: AppTheme.light,
+            darkTheme: AppTheme.dark,
+            themeMode: mode,
+            home: const Center(
+              child: OrchestratorGlyph(
+                avatar: BotGlyphView.imageUrl(url: url),
+                size: 40,
+                fallback: Text('mark'),
+              ),
+            ),
+          ),
+        );
+        expect(find.byType(BotPicture), findsOneWidget);
+        // Loading, then refused (the test HTTP client answers 400): the
+        // surface's own mark both times, never a broken image.
+        expect(find.text('mark'), findsOneWidget);
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 200)),
+        );
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+        expect(find.text('mark'), findsOneWidget);
+        expect(find.byType(ClipOval), findsNothing);
+      });
+    }
+  });
+
   group('Computer connect overview against a newer desktop', () {
     const update =
         "Couldn't read this computer. Its desktop app is newer than this "
@@ -64,18 +166,18 @@ void main() {
     test(
       'an unreadable roster from a newer desktop asks for an update',
       () async {
-        expect(await rosterError(34, broken), update);
+        expect(await rosterError(35, broken), update);
       },
     );
 
     test('an unreadable roster from a checked desktop says so', () async {
-      expect(await rosterError(33, broken), unreadable);
+      expect(await rosterError(34, broken), unreadable);
       expect(await rosterError(7, broken), unreadable);
     });
 
     test('a refusal from a newer desktop keeps its own message', () async {
       final error = await rosterError(
-        34,
+        35,
         (_) => throw const DesktopIpcRefusal(
           'Projects are unavailable.',
           code: 'projects_unavailable',
@@ -138,6 +240,28 @@ void main() {
           ),
           findsOneWidget,
         );
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox());
+      });
+
+      testWidgets('reads the open Bot chat\'s picture again on bots:changed', (
+        tester,
+      ) async {
+        const url = 'https://storage.example/bot-avatars/p/abc.png';
+        const juniper = {
+          'botId': 'app_advisor',
+          'name': 'Juniper',
+          'glyph': {'kind': 'default'},
+        };
+        computer.bot = {...juniper, 'imageUrl': url};
+        await openChat(tester, 'chat-pkce');
+        expect(model.state?.bot?.glyph, const BotGlyphView.imageUrl(url: url));
+        // Reset on the computer: the chat shows the default mark without
+        // being opened again.
+        computer.bot = juniper;
+        computer.pushChannel('bots:changed');
+        await harness.settle(tester);
+        expect(model.state?.bot?.glyph, const BotGlyphView.default_());
         expect(tester.takeException(), isNull);
         await tester.pumpWidget(const SizedBox());
       });

@@ -12,6 +12,8 @@ import 'package:mobile/ui/core/chat/widgets/saved_chat_transcript.dart';
 import 'package:mobile/ui/core/navigation/home_recent_chat_loading.dart';
 import 'package:mobile/ui/core/navigation/home_recent_chats.dart';
 import 'package:mobile/ui/core/orchestrator_name.dart';
+import 'package:mobile/ui/core/workspaces/workspace_section_header.dart'
+    show workspaceColor;
 
 import '../chats_screen.dart';
 import 'account_model.dart';
@@ -52,6 +54,15 @@ final class ComputerChatRows {
         DeviceRecentKind.cowork => RecentChatKind.cowork,
         DeviceRecentKind.orchestrator => RecentChatKind.orchestrator,
       },
+      avatar: chat.kind == DeviceRecentKind.orchestrator
+          ? account
+                .sessions
+                .sessions[computerId]
+                ?.chats
+                .connection
+                .orchestratorGlyph
+          : null,
+      projectColor: _projectColor(computerId, chat),
       subtitle: _subtitle(computerId, chat),
       locationLabel: switch (chat.kind) {
         DeviceRecentKind.orchestrator => _orchestratorName(computerId),
@@ -93,6 +104,17 @@ final class ComputerChatRows {
   String _orchestratorName(String computerId) => orchestratorDisplayName(
     account.sessions.sessions[computerId]?.chats.connection.orchestratorName,
   );
+
+  /// The color of the chat's project, as its project card draws it; none
+  /// for the Orchestrator or a temporary project.
+  Color? _projectColor(String computerId, DeviceRecentChat chat) {
+    if (chat.kind == DeviceRecentKind.orchestrator) return null;
+    final project = account.sessions.sessions[computerId]?.overview.projects
+        .where((p) => p.id == chat.ref.projectId)
+        .firstOrNull;
+    if (project == null || project.temporary) return null;
+    return workspaceColor(project.color);
+  }
 
   /// The chat's project, with its worktree's name for a worktree chat, or
   /// the Orchestrator.

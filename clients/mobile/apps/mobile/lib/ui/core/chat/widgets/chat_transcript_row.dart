@@ -3,7 +3,6 @@ import 'package:mobile/data/models/chat_message.dart';
 import 'package:mobile/data/models/turn_timer.dart';
 import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/core/design-system/icon/canopy_icon.dart';
-import 'package:mobile/core/design-system/shimmer/shimmer_text.dart';
 import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/status_colors.dart';
 import 'package:mobile/ui/core/typography.dart';
@@ -16,12 +15,14 @@ import 'package:mobile/ui/core/chat/widgets/response_actions.dart';
 import 'package:mobile/ui/core/chat/widgets/attachment_thumbnail_scope.dart';
 import 'package:mobile/ui/core/chat/widgets/chat_voice_turn.dart';
 import 'package:mobile/ui/core/chat/widgets/delivery_footer.dart';
-import 'package:mobile/ui/core/chat/widgets/message_bubble_surface.dart';
+import 'package:mobile/ui/core/chat/widgets/transcript_inset.dart';
 import 'package:mobile/ui/core/chat/widgets/retained_message_attribution.dart';
 import 'package:mobile/ui/core/chat/widgets/step_chevron.dart';
 import 'package:mobile/ui/core/chat/widgets/step_run_row.dart';
 import 'package:mobile/ui/core/chat/widgets/tool_call_row.dart';
+import 'package:mobile/ui/core/chat/widgets/user_message_bubble.dart';
 import 'package:mobile/ui/core/chat/widgets/watcher_message_bubble.dart';
+import 'package:mobile/ui/core/chat/widgets/working_indicator.dart';
 
 /// Renders a projected row. The viewport owns list identity and scroll anchors.
 class ChatTranscriptRow extends StatelessWidget {
@@ -45,9 +46,7 @@ class ChatTranscriptRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) => switch (row) {
     TranscriptResponseActionsRow(:final message, :final target) => Padding(
-      padding: const EdgeInsets.symmetric(
-        horizontal: MessageBubbleSurface.textInset,
-      ),
+      padding: const EdgeInsets.symmetric(horizontal: TranscriptInset.text),
       child: ResponseActions(
         text: message.text,
         target: target,
@@ -131,9 +130,9 @@ class _TurnWorkHeader extends StatelessWidget {
     // The hairline sits on the reply's text inset, as desktop's `px-3`.
     return Padding(
       padding: const EdgeInsets.fromLTRB(
-        MessageBubbleSurface.textInset,
+        TranscriptInset.text,
         8,
-        MessageBubbleSurface.textInset,
+        TranscriptInset.text,
         4,
       ),
       child: Semantics(
@@ -180,9 +179,8 @@ class _TurnWorkHeader extends StatelessWidget {
   }
 }
 
-/// Bottom-of-turn status while a turn runs, as desktop's clean look: the
-/// shimmering "Thinking" while the agent works, or "Waiting for you" while
-/// it waits on input. No elapsed count; a finished turn's duration reads in
+/// Bottom-of-turn status while a turn runs: the [WorkingIndicator] while the
+/// agent works, or "Waiting for you" in amber while it waits on input. No elapsed count; a finished turn's duration reads in
 /// its "Worked for" header instead.
 class _TurnStatusRow extends StatelessWidget {
   const _TurnStatusRow({required this.timer});
@@ -196,30 +194,36 @@ class _TurnStatusRow extends StatelessWidget {
     return Padding(
       key: const ValueKey('remote-chat-working-indicator'),
       padding: const EdgeInsets.symmetric(
-        horizontal: MessageBubbleSurface.textInset,
+        horizontal: TranscriptInset.text,
         vertical: 4,
       ),
       child: Align(
         alignment: Alignment.centerLeft,
         child: waiting
-            ? Text(
-                'Waiting for you',
-                style: style.copyWith(
-                  color: AppColors.of(context).foregroundSecondary,
+            // Same height as the working line, in the needs-you amber.
+            ? SizedBox(
+                height: WorkingIndicator.height,
+                child: Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: Text(
+                    'Waiting for you',
+                    style: style.copyWith(
+                      color: AppColors.of(context)['fg-attention'],
+                    ),
+                  ),
                 ),
               )
-            : ShimmerText('Thinking', style: style),
+            : const WorkingIndicator(),
       ),
     );
   }
 }
 
-/// One transcript message. Desktop parity (`ChatMessageItem` + the shared
-/// `UserBubble`): only the USER prompt lives in a bubble — a full-width
-/// `bg-quaternary` surface with the house border and rounded-xl corners,
-/// matching the composer directly below it. Everything the agent
-/// produces is flat, full-width content at the bubble's text inset; tool
-/// calls and thinking render as flat rows, never as chips inside a bubble.
+/// One transcript message. Only the person's prompt lives in a bubble: a
+/// filled, accent-tinted [UserMessageBubble] on the trailing side.
+/// Everything the agent produces is open, full-width text at the shared text
+/// inset; tool calls and thinking render as their own rows, never inside a
+/// bubble.
 class _MessageBubble extends StatelessWidget {
   const _MessageBubble({
     super.key,
@@ -231,7 +235,7 @@ class _MessageBubble extends StatelessWidget {
     this.onDiscard,
   });
 
-  static const double _textInset = MessageBubbleSurface.textInset;
+  static const double _textInset = TranscriptInset.text;
 
   final ChatMessage message;
 
@@ -255,7 +259,8 @@ class _MessageBubble extends StatelessWidget {
   Widget build(BuildContext context) {
     if (voiceTurnOf(message) case final turn?) {
       return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 4),
+        // The person's spoken turn opens an exchange, like a typed message.
+        padding: EdgeInsets.only(top: turn.agent ? 4 : 12, bottom: 4),
         child: ChatVoiceTurn(messageId: message.messageId, turn: turn),
       );
     }
@@ -286,7 +291,9 @@ class _MessageBubble extends StatelessWidget {
               if (text.isNotEmpty)
                 MessageMarkdown(
                   text: text,
-                  style: AppTypography.body.copyWith(color: colors.foreground),
+                  style: AppTypography.bodyLarge.copyWith(
+                    color: colors.foreground,
+                  ),
                   selectable: true,
                 ),
               if (message.attachments.isNotEmpty) ...[
@@ -307,7 +314,7 @@ class _MessageBubble extends StatelessWidget {
               ],
               if (spinner) ...[
                 if (text.isNotEmpty) const SizedBox(height: 6),
-                ShimmerText('Thinking', style: AppTypography.bodySmall),
+                const WorkingIndicator(),
               ],
               if (message.delivery case final delivery?) ...[
                 const SizedBox(height: 4),
@@ -342,9 +349,8 @@ class _MessageBubble extends StatelessWidget {
     } else if (content == null) {
       body = null;
     } else if (isUser) {
-      body = MessageBubbleSurface(
+      body = UserMessageBubble(
         key: ValueKey('user-bubble-${message.messageId}'),
-        color: colors['bg-quaternary'],
         child: content,
       );
     } else {
@@ -357,7 +363,8 @@ class _MessageBubble extends StatelessWidget {
     if (body == null && partRows.isEmpty) return const SizedBox.shrink();
 
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 4),
+      // A person's message opens a new exchange, so it takes more room above.
+      padding: EdgeInsets.only(top: isUser ? 12 : 4, bottom: 4),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,

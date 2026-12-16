@@ -1,13 +1,13 @@
 import 'package:flutter/material.dart';
+import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/data/protocol/generated/usage.dart';
 import 'package:mobile/ui/core/format.dart';
 import 'package:mobile/ui/features/stats/stats_aggregation.dart';
-import 'package:mobile/ui/features/stats/views/widgets/horizontal_bar_chart.dart';
-import 'package:mobile/ui/features/stats/views/widgets/stats_empty_state.dart';
+import 'package:mobile/ui/features/stats/views/widgets/stats_palette.dart';
 import 'package:mobile/ui/features/stats/views/widgets/stats_section.dart';
-import 'package:mobile/ui/features/stats/views/widgets/stats_tab_list.dart';
+import 'package:mobile/ui/features/stats/views/widgets/stats_share_list.dart';
 
-/// Tool usage by category as a horizontal bar chart, sorted by count desc.
+/// Tool calls by category, largest first, each with its share of the calls.
 class ToolsTab extends StatelessWidget {
   const ToolsTab({super.key, required this.usage});
 
@@ -17,24 +17,37 @@ class ToolsTab extends StatelessWidget {
   Widget build(BuildContext context) {
     final sorted = [...usage.toolCategoryTotals]
       ..sort((a, b) => b.total.compareTo(a.total));
-
     if (sorted.isEmpty) {
-      return const StatsEmptyState(message: 'No tool usage for this range.');
+      return const StatsEmptyCard(
+        glyph: CanopyGlyph.hammer2,
+        message: 'No tool usage for this range.',
+      );
     }
-
-    final data = [
-      for (final total in sorted)
-        HorizontalBarDatum(
-          label: toolCategoryLabel(total.toolCategory),
-          value: total.total.toDouble(),
-        ),
-    ];
-
-    return StatsTabList(
+    final total = sorted.fold<num>(0, (sum, row) => sum + row.total);
+    final brightness = Theme.of(context).brightness;
+    return StatsSectionBody(
       children: [
-        const SectionTitle('Tool usage by category'),
-        const SizedBox(height: 12),
-        HorizontalBarChart(data: data, valueFormatter: formatCount),
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            StatsHeading(
+              'Tool calls by category',
+              trailing: '${formatCount(total)} calls',
+            ),
+            StatsShareList(
+              rows: [
+                for (final (index, row) in sorted.indexed)
+                  (
+                    label: toolCategoryLabel(row.toolCategory),
+                    value: row.total.toDouble(),
+                    valueLabel: formatCount(row.total),
+                    detail: '${formatPercent(row.total, total)} of calls',
+                    color: statsSeriesColor(index, brightness),
+                  ),
+              ],
+            ),
+          ],
+        ),
       ],
     );
   }

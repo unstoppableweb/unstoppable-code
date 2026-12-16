@@ -2,10 +2,14 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:mobile/core/design-system/button/canopy_button.dart';
 import 'package:mobile/data/models/sign_in_options.dart';
 import 'package:mobile/data/repositories/email_auth_repository.dart';
+import 'package:mobile/ui/core/design_tokens.dart';
+import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/features/auth/view_models/auth_view_model.dart';
 import 'package:mobile/ui/features/auth/view_models/email_auth_view_model.dart';
+import 'package:mobile/ui/features/auth/views/auth_header.dart';
 import 'package:provider/provider.dart';
 
 class EmailAuthScreen extends StatefulWidget {
@@ -186,14 +190,16 @@ class _EmailAuthScreenState extends State<EmailAuthScreen>
       EmailAuthStep.reset => 'Reset password',
       _ => 'Sign in',
     };
+    final colors = AppColors.of(context);
     return Scaffold(
-      appBar: AppBar(title: Text(title)),
+      backgroundColor: colors.background,
+      appBar: AppBar(backgroundColor: colors.background),
       body: SafeArea(
         child: Center(
           child: SingleChildScrollView(
-            padding: const EdgeInsets.all(24),
+            padding: const EdgeInsets.fromLTRB(24, 8, 24, 24),
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 400),
+              constraints: const BoxConstraints(maxWidth: 440),
               child: AutofillGroup(
                 child: Form(
                   key: _form,
@@ -201,6 +207,11 @@ class _EmailAuthScreenState extends State<EmailAuthScreen>
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     mainAxisSize: MainAxisSize.min,
                     children: [
+                      AuthHeader(
+                        title: title,
+                        lead: pending ? _model.email : null,
+                      ),
+                      const SizedBox(height: 24),
                       if (_model.notice case final notice?) ...[
                         Semantics(liveRegion: true, child: Text(notice)),
                         const SizedBox(height: 16),
@@ -221,9 +232,7 @@ class _EmailAuthScreenState extends State<EmailAuthScreen>
                           child: const Text('Back to sign in'),
                         ),
                       ] else ...[
-                        if (pending)
-                          Text(_model.email)
-                        else
+                        if (!pending)
                           TextFormField(
                             key: const Key('emailAddress'),
                             controller: _email,
@@ -248,7 +257,7 @@ class _EmailAuthScreenState extends State<EmailAuthScreen>
                               border: OutlineInputBorder(),
                             ),
                           ),
-                        const SizedBox(height: 16),
+                        if (!pending) const SizedBox(height: 16),
                         if (pending) ...[
                           TextFormField(
                             key: const Key('emailCode'),
@@ -303,29 +312,15 @@ class _EmailAuthScreenState extends State<EmailAuthScreen>
                         ],
                         if (_model.error case final error?) ...[
                           const SizedBox(height: 16),
-                          Semantics(
-                            liveRegion: true,
-                            child: Text(
-                              error,
-                              style: TextStyle(
-                                color: Theme.of(context).colorScheme.error,
-                              ),
-                            ),
-                          ),
+                          AuthError(error),
                         ],
                         const SizedBox(height: 24),
-                        FilledButton(
+                        CanopyButton(
                           key: const Key('emailSubmit'),
-                          onPressed: _model.busy ? null : _submit,
-                          child: _model.busy
-                              ? const SizedBox(
-                                  width: 20,
-                                  height: 20,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                  ),
-                                )
-                              : Text(action),
+                          label: action,
+                          expand: true,
+                          loading: _model.busy,
+                          onPressed: _submit,
                         ),
                         if (pending)
                           TextButton(
@@ -352,10 +347,8 @@ class _EmailAuthScreenState extends State<EmailAuthScreen>
                                 signUpClosedMessage,
                                 key: const Key('emailSignUpClosed'),
                                 textAlign: TextAlign.center,
-                                style: TextStyle(
-                                  color: Theme.of(
-                                    context,
-                                  ).colorScheme.onSurfaceVariant,
+                                style: AppTypography.body.copyWith(
+                                  color: colors.foregroundSecondary,
                                 ),
                               ),
                             )

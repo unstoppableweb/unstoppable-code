@@ -158,7 +158,7 @@ class _DeviceWorktreeArchiveRowState extends State<DeviceWorktreeArchiveRow> {
             if (pending)
               const Padding(
                 padding: EdgeInsets.only(
-                  left: AppDimens.navRowTitleInset,
+                  left: AppDimens.navRowLeadingInset,
                   bottom: 8,
                 ),
                 child: Text('Archiving…'),
