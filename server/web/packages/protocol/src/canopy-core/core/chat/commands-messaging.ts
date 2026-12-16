@@ -11,6 +11,7 @@ import {
   CoreChatCapabilityStateSchema,
   CoreChatModelConfigSchema,
 } from './commands-lifecycle';
+import { CoreChatTurnLaunchIntentSchema } from './turn-launch';
 import {
   CanopyQueryRequestMetadataSchema,
   CanopyRequestMetadataSchema,
@@ -132,6 +133,14 @@ export const CoreChatMessageSendParamsSchema = ChatCommandBaseSchema.extend({
    * before any write. Only the desktop's own core-daemon reads it.
    */
   admittedSince: CoreChatMessageSendAdmittedSinceSchema.optional(),
+  /**
+   * CAN-9199 L2-1': the launch settings stored on the send's attempt, so a
+   * queue drain (or a resume) launches it without another press. Only the
+   * desktop's own core-daemon reads it, from its proven peer, and a stored
+   * intent is admitted again at drain or resume (approval policy revision,
+   * root realpath), never trusted as stored.
+   */
+  launchIntent: CoreChatTurnLaunchIntentSchema.optional(),
   /** Revision 2, 3 or 4, sent only when the runtime advertises it. */
   revision: z
     .union([

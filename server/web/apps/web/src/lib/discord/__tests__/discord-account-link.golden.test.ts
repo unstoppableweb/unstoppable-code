@@ -16,7 +16,32 @@
  */
 
 import { createHash, generateKeyPairSync } from 'node:crypto';
-import { linearLinkRedirectUri } from '@/lib/linear-app/link/http';
+import { z } from 'zod';
+import {
+  installAfterLink,
+  linearLinkRedirectUri,
+} from '@/lib/linear-app/link/http';
+import type { LinearInstallStep } from '@/lib/linear-app/install-flow';
+import {
+  createLinearLabelCreateCap,
+  createLinearLabelRateLimit,
+  ensureLinearTriggerLabel,
+  LINEAR_LABEL_CREATES_PER_DAY,
+  listLinearTriggerLabels,
+  type LinearLabelDeps,
+} from '@/lib/linear-app/labels';
+import {
+  accountLinearLabelEnsureInputSchema,
+  accountLinearLinksSchema,
+} from '@canopy/protocol/settings/account-linear-link';
+import { BotTriggerReplyRequestSchema } from '@canopy/protocol/bots/bot-trigger-reply';
+import {
+  linearReplyCommentId,
+  postLinearReply,
+  type LinearReplyDeps,
+  type LinearReplyRow,
+} from '@/lib/linear-app/reply';
+import { createLinearReplyRateLimit } from '@/lib/linear-app/reply-http';
 import type {
   NewChannelLinkAttempt,
   ChannelLinkAttempt,
@@ -720,6 +745,7 @@ describe('Connect Linear (CAN-10227)', () => {
     scope: unknown = 'read',
     app: unknown = false,
     revokeStatus = 200,
+    admin: unknown = false,
   ): {
     readonly calls: LinearCall[];
     readonly fetch: LinearLinkCallbackDeps['fetch'];
@@ -745,6 +771,7 @@ describe('Connect Linear (CAN-10227)', () => {
               viewer: {
                 id: LINEAR_USER,
                 app,
+                admin,
                 organization: { id: ORG, name: 'Acme' },
               },
             },
@@ -1007,5 +1034,734 @@ describe('Connect Linear (CAN-10227)', () => {
         linearDeps(held, linear().fetch),
       ),
     ).toBe('linked_elsewhere');
+  });
+
+  it('reports the workspace and whether Linear called the person its admin once a link commits, and never on a refusal (CAN-10221)', async () => {
+    const reported: unknown[] = [];
+    const onLinked = (linked: unknown): void => {
+      reported.push(linked);
+    };
+    const store = linearStore();
+    const started = await startedLinear(store);
+    const api = linear('read', false, 200, true);
+    expect(
+      await completeLinearLink(
+        { params: callback(started.state), session: SESSION },
+        { ...linearDeps(store, api.fetch), onLinked },
+      ),
+    ).toBe('linked');
+    expect(api.calls[1]?.body).toContain('admin');
+    // Only `true` is an admin.
+    const member = linearStore();
+    const memberStart = await startedLinear(member);
+    await completeLinearLink(
+      { params: callback(memberStart.state), session: SESSION },
+      {
+        ...linearDeps(member, linear('read', false, 200, 'yes').fetch),
+        onLinked,
+      },
+    );
+    const held = linearStore({ commit: 'linked_elsewhere' });
+    const heldStart = await startedLinear(held);
+    await completeLinearLink(
+      { params: callback(heldStart.state), session: SESSION },
+      { ...linearDeps(held, linear('read', false, 200, true).fetch), onLinked },
+    );
+    expect(reported).toEqual([
+      { organizationId: ORG, viewerAdmin: true },
+      { organizationId: ORG, viewerAdmin: false },
+    ]);
+  });
+
+  it('sends an admin of a workspace without the app on to Linear’s install screen, and everyone else, or a failed start, to Connections (CAN-10221)', async () => {
+    const asked: unknown[] = [];
+    const start =
+      (step: LinearInstallStep | Error) =>
+      async (input: unknown): Promise<LinearInstallStep> => {
+        asked.push(input);
+        if (step instanceof Error) throw step;
+        return step;
+      };
+    const install: LinearInstallStep = {
+      kind: 'install',
+      authorizeUrl: 'https://linear.app/oauth/authorize?actor=app',
+    };
+    const admin = { organizationId: ORG, viewerAdmin: true };
+    expect(await installAfterLink(7, admin, start(install))).toBe(
+      'https://linear.app/oauth/authorize?actor=app',
+    );
+    expect(asked).toEqual([{ userId: 7, ...admin }]);
+    for (const step of [
+      { kind: 'installed' },
+      { kind: 'ask_admin' },
+      { kind: 'too_many_attempts' },
+      { kind: 'unavailable' },
+    ] as const)
+      expect(await installAfterLink(7, admin, start(step))).toBeNull();
+    expect(
+      await installAfterLink(7, admin, start(new Error('database down'))),
+    ).toBeNull();
+    // A member who isn't an admin, or no link: no install is started.
+    asked.length = 0;
+    expect(
+      await installAfterLink(
+        7,
+        { organizationId: ORG, viewerAdmin: false },
+        start(install),
+      ),
+    ).toBeNull();
+    expect(await installAfterLink(7, null, start(install))).toBeNull();
+    expect(asked).toEqual([]);
+  });
+});
+
+describe('Bot trigger labels in linked Linear workspaces (CAN-10221)', () => {
+  const ORG_A = 'org-a';
+  const ORG_B = 'org-b';
+
+  interface Label {
+    readonly name: string;
+    readonly team: boolean;
+  }
+
+  type LabelMode =
+    | 'ok'
+    | 'refuse'
+    | 'lose-reply'
+    | 'down'
+    | 'rate-limited'
+    | 'no-success';
+
+  const GraphqlRequestSchema = z.object({
+    query: z.string(),
+    variables: z
+      .object({
+        first: z.number().optional(),
+        name: z.string().optional(),
+        input: z.object({ name: z.string() }).optional(),
+      })
+      .optional(),
+  });
+
+  interface FakeLinearLabels {
+    readonly labels: Map<string, Label[]>;
+    readonly creates: string[];
+    /** Creates refused because the name was taken. */
+    duplicates: number;
+    /** Holds this many lookups until they have all arrived, once. */
+    barrier: number;
+    mode: LabelMode;
+    readonly fetch: LinearLabelDeps['fetch'];
+  }
+
+  /**
+   * Linear's labels per workspace, by the app token that reaches it: names
+   * unique case-insensitively across team and workspace labels, as Linear
+   * keeps them; the reads production sends ask for workspace labels only. A
+   * create can be refused, applied and then lost, answer no success, or be
+   * rate-limited the way Linear does (a 400 with `RATELIMITED`).
+   */
+  function linearLabels(): FakeLinearLabels {
+    const labels = new Map<string, Label[]>([
+      [ORG_A, []],
+      [ORG_B, []],
+    ]);
+    const creates: string[] = [];
+    const waiting: Array<() => void> = [];
+    const state: FakeLinearLabels = {
+      labels,
+      creates,
+      duplicates: 0,
+      barrier: 0,
+      mode: 'ok',
+      fetch: async (_url, init) => {
+        if (state.mode === 'down') return new Response('', { status: 503 });
+        if (state.mode === 'rate-limited')
+          return Response.json(
+            { errors: [{ extensions: { code: 'RATELIMITED' } }] },
+            { status: 400 },
+          );
+        const org = new Headers(init.headers)
+          .get('authorization')
+          ?.replace('Bearer token-', '');
+        const list = labels.get(org ?? '');
+        if (list === undefined) return new Response('', { status: 401 });
+        const request = GraphqlRequestSchema.parse(
+          JSON.parse(typeof init.body === 'string' ? init.body : '{}'),
+        );
+        const created = request.variables?.input?.name;
+        if (created !== undefined) {
+          if (state.mode === 'refuse')
+            return Response.json(
+              { errors: [{ message: 'Forbidden' }] },
+              { status: 400 },
+            );
+          if (state.mode === 'no-success')
+            return Response.json({
+              data: { issueLabelCreate: { success: false } },
+            });
+          if (
+            list.some((one) => one.name.toLowerCase() === created.toLowerCase())
+          ) {
+            state.duplicates += 1;
+            return Response.json(
+              { errors: [{ message: 'Duplicate' }] },
+              { status: 400 },
+            );
+          }
+          list.push({ name: created, team: false });
+          creates.push(`${org}:${created}`);
+          if (state.mode === 'lose-reply')
+            return new Response('', { status: 502 });
+          return Response.json({
+            data: { issueLabelCreate: { success: true } },
+          });
+        }
+        const lookup = request.variables?.name?.toLowerCase();
+        if (lookup !== undefined && state.barrier > 0) {
+          const arrived = new Promise<void>((resolve) => waiting.push(resolve));
+          if (waiting.length >= state.barrier) {
+            state.barrier = 0;
+            for (const release of waiting.splice(0)) release();
+          }
+          await arrived;
+        }
+        if (lookup !== undefined)
+          return Response.json({
+            data: {
+              issueLabels: {
+                nodes: list
+                  .filter(
+                    (one) => !one.team && one.name.toLowerCase() === lookup,
+                  )
+                  .map((_, id) => ({ id })),
+              },
+            },
+          });
+        return Response.json({
+          data: {
+            issueLabels: {
+              nodes: list
+                .filter((one) => !one.team)
+                .map(({ name }) => ({ name })),
+            },
+          },
+        });
+      },
+    };
+    return state;
+  }
+
+  function labelDeps(
+    linear: FakeLinearLabels,
+    options: {
+      workspaces?: readonly string[];
+      tokenThrows?: boolean;
+      creates?: LinearLabelDeps['creates'];
+    } = {},
+  ): LinearLabelDeps {
+    return {
+      linkedWorkspaces: async () => options.workspaces ?? [ORG_A],
+      token: async (organizationId) => {
+        if (options.tokenThrows === true) throw new Error('refresh failed');
+        return organizationId === 'org-uninstalled'
+          ? null
+          : {
+              accessToken: `token-${organizationId}`,
+              appUserId: 'app-user',
+              scopes: ['read', 'write'],
+            };
+      },
+      fetch: linear.fetch,
+      creates: options.creates ?? {
+        canCreate: () => true,
+        recordCreate: () => undefined,
+      },
+    };
+  }
+
+  it('creates a missing default label once, as the app, and converges when two ensures race or a reply is lost', async () => {
+    const linear = linearLabels();
+    const deps = labelDeps(linear, {
+      workspaces: [ORG_A, ORG_B, 'org-uninstalled'],
+    });
+    // Two at once, both seeing it missing in the first workspace: Linear's
+    // name uniqueness refuses the second create, and the lookup after it
+    // finds the first one's label.
+    linear.barrier = 2;
+    expect(
+      await Promise.all([
+        ensureLinearTriggerLabel(7, 'bot:design-review', deps),
+        ensureLinearTriggerLabel(7, 'bot:design-review', deps),
+      ]),
+    ).toEqual([{ ok: true }, { ok: true }]);
+    expect(linear.creates).toEqual([
+      'org-a:bot:design-review',
+      'org-b:bot:design-review',
+    ]);
+    expect(linear.duplicates).toBeGreaterThanOrEqual(1);
+    // A workspace label of that name in any case is enough.
+    linear.labels.get(ORG_A)?.push({ name: 'BOT:QA', team: false });
+    expect(
+      await ensureLinearTriggerLabel(7, 'bot:qa', labelDeps(linear)),
+    ).toEqual({ ok: true });
+    expect(linear.creates).toHaveLength(2);
+    // A team's label is never looked at (the app sees private teams the
+    // member can't); Linear refusing the clashing create answers refused.
+    linear.labels.get(ORG_A)?.push({ name: 'bot:team-only', team: true });
+    expect(
+      await ensureLinearTriggerLabel(7, 'bot:team-only', labelDeps(linear)),
+    ).toEqual({ ok: false, reason: 'refused' });
+    // A create applied with its reply lost: the label being there decides.
+    linear.mode = 'lose-reply';
+    expect(
+      await ensureLinearTriggerLabel(7, 'bot:lost', labelDeps(linear)),
+    ).toEqual({
+      ok: true,
+    });
+  });
+
+  it('answers refused, unreachable, not connected and too many as closed reasons, and creates no more than the cap', async () => {
+    const linear = linearLabels();
+    linear.mode = 'refuse';
+    expect(
+      await ensureLinearTriggerLabel(7, 'bot:x', labelDeps(linear)),
+    ).toEqual({
+      ok: false,
+      reason: 'refused',
+    });
+    linear.mode = 'down';
+    expect(
+      await ensureLinearTriggerLabel(7, 'bot:x', labelDeps(linear)),
+    ).toEqual({
+      ok: false,
+      reason: 'unreachable',
+    });
+    // Linear's rate limit is a 400 with RATELIMITED: try later, not refused.
+    linear.mode = 'rate-limited';
+    expect(
+      await ensureLinearTriggerLabel(7, 'bot:x', labelDeps(linear)),
+    ).toEqual({ ok: false, reason: 'unreachable' });
+    // A create Linear answers without success made no label.
+    linear.mode = 'no-success';
+    expect(
+      await ensureLinearTriggerLabel(7, 'bot:x', labelDeps(linear)),
+    ).toEqual({ ok: false, reason: 'refused' });
+    linear.mode = 'ok';
+    expect(
+      await ensureLinearTriggerLabel(
+        7,
+        'bot:x',
+        labelDeps(linear, { tokenThrows: true }),
+      ),
+    ).toEqual({ ok: false, reason: 'unreachable' });
+    expect(
+      await ensureLinearTriggerLabel(
+        7,
+        'bot:x',
+        labelDeps(linear, { workspaces: ['org-uninstalled'] }),
+      ),
+    ).toEqual({ ok: false, reason: 'not_connected' });
+    expect(
+      await ensureLinearTriggerLabel(
+        7,
+        'bot:x',
+        labelDeps(linear, {
+          workspaces: [],
+        }),
+      ),
+    ).toEqual({ ok: false, reason: 'not_connected' });
+    // The daily cap counts labels created per account and workspace; a
+    // lookup that finds the label, or a create Linear refused, never counts.
+    let now = 0;
+    const creates = createLinearLabelCreateCap(() => now);
+    const capped = labelDeps(linear, { creates });
+    linear.mode = 'refuse';
+    for (let index = 0; index < LINEAR_LABEL_CREATES_PER_DAY + 5; index += 1)
+      await ensureLinearTriggerLabel(7, 'bot:refused', capped);
+    linear.mode = 'ok';
+    for (let index = 0; index < LINEAR_LABEL_CREATES_PER_DAY; index += 1)
+      expect(
+        await ensureLinearTriggerLabel(7, `bot:n${index}`, capped),
+      ).toEqual({
+        ok: true,
+      });
+    expect(await ensureLinearTriggerLabel(7, 'bot:n0', capped)).toEqual({
+      ok: true,
+    });
+    expect(await ensureLinearTriggerLabel(7, 'bot:over', capped)).toEqual({
+      ok: false,
+      reason: 'too_many_requests',
+    });
+    expect(
+      await ensureLinearTriggerLabel(8, 'bot:other-account', capped),
+    ).toEqual({
+      ok: true,
+    });
+    now += 24 * 60 * 60_000;
+    expect(await ensureLinearTriggerLabel(7, 'bot:over', capped)).toEqual({
+      ok: true,
+    });
+    // The per-minute backstop on every label call.
+    const allowed = createLinearLabelRateLimit(() => 0);
+    const answers = Array.from({ length: 31 }, () => allowed(7));
+    expect(answers.filter(Boolean)).toHaveLength(30);
+    expect(allowed(8)).toBe(true);
+  });
+
+  it('lists workspace label names a Bot label can have, from every installed linked workspace, once each and sorted; never a team label', async () => {
+    const linear = linearLabels();
+    linear.labels
+      .get(ORG_A)
+      ?.push(
+        { name: 'needs-design-review', team: true },
+        { name: 'bot:design-review', team: false },
+        { name: 'x'.repeat(81), team: false },
+      );
+    linear.labels
+      .get(ORG_B)
+      ?.push(
+        { name: 'bot:design-review', team: false },
+        { name: 'Bug', team: false },
+      );
+    expect(
+      await listLinearTriggerLabels(
+        7,
+        labelDeps(linear, { workspaces: [ORG_B, ORG_A, 'org-uninstalled'] }),
+      ),
+    ).toEqual({ labels: ['bot:design-review', 'Bug'] });
+    linear.mode = 'down';
+    expect(await listLinearTriggerLabels(7, labelDeps(linear))).toEqual({
+      labels: [],
+    });
+  });
+
+  it('holds ensure to a Bot default label and the link read to additive fields', () => {
+    for (const name of ['bot:design-review', 'bot:a', 'bot:qa-2'])
+      expect(
+        accountLinearLabelEnsureInputSchema.safeParse({ name }).success,
+      ).toBe(true);
+    for (const name of [
+      'design',
+      'bot:',
+      'bot:-x',
+      'bot:Design',
+      'bot:a b',
+      'bot:x-',
+    ])
+      expect(
+        accountLinearLabelEnsureInputSchema.safeParse({ name }).success,
+      ).toBe(false);
+    // An older web's read, without the new fields, still parses.
+    expect(
+      accountLinearLinksSchema.safeParse({
+        available: true,
+        unavailableReason: null,
+        links: [
+          {
+            linkId: 'link-1',
+            workspaceName: 'Acme',
+            computer: { remoteId: 'remote-1', name: 'Mac' },
+            status: 'active',
+            attentionReason: null,
+            linkedAt: '2026-12-15T12:00:00.000Z',
+          },
+        ],
+      }).success,
+    ).toBe(true);
+  });
+});
+
+describe('A Bot’s answer posted back to Linear by the app (CAN-10221)', () => {
+  const ISSUE = 'b1c2d3e4-1111-4222-8333-444455556666';
+  const ORG = 'org-a';
+  const MEMBER = 'member-1';
+  const KEY = 'linear:comment:c1';
+
+  const ReplyGraphqlSchema = z.object({
+    query: z.string(),
+    variables: z.object({
+      id: z.string().optional(),
+      issueId: z.string().optional(),
+      input: z
+        .object({ id: z.string(), issueId: z.string(), body: z.string() })
+        .optional(),
+    }),
+  });
+
+  type ReplyMode =
+    | 'ok'
+    | 'refuse'
+    | 'lose-reply'
+    | 'down'
+    | 'rate-limited'
+    | 'refuse-all';
+
+  interface FakeComment {
+    readonly issueId: string;
+    readonly body: string;
+    readonly userId: string;
+  }
+
+  interface FakeLinearComments {
+    readonly comments: Map<string, FakeComment>;
+    /** Creates Linear refused because the id was taken. */
+    duplicates: number;
+    mode: ReplyMode;
+    readonly fetch: LinearReplyDeps['fetch'];
+  }
+
+  /**
+   * Linear's comments by id: a second create with a taken id is refused, as
+   * Linear refuses it; an issue's comment list filtered by an unknown id is
+   * empty. A create can be refused (the app can't see the issue), applied
+   * with its answer lost, not answered at all, or rate-limited as Linear does
+   * (a 400 with RATELIMITED); `refuse-all` also refuses the read.
+   */
+  function linearComments(): FakeLinearComments {
+    const comments = new Map<string, FakeComment>();
+    const state: FakeLinearComments = {
+      comments,
+      duplicates: 0,
+      mode: 'ok',
+      fetch: async (_url, init) => {
+        if (state.mode === 'down') return new Response('', { status: 503 });
+        if (state.mode === 'rate-limited')
+          return Response.json(
+            { errors: [{ extensions: { code: 'RATELIMITED' } }] },
+            { status: 400 },
+          );
+        const request = ReplyGraphqlSchema.parse(
+          JSON.parse(typeof init.body === 'string' ? init.body : '{}'),
+        );
+        const input = request.variables.input;
+        if (input !== undefined) {
+          if (state.mode === 'refuse' || state.mode === 'refuse-all')
+            return Response.json(
+              { errors: [{ message: 'Entity not found' }] },
+              { status: 400 },
+            );
+          if (comments.has(input.id)) {
+            state.duplicates += 1;
+            return Response.json(
+              { errors: [{ message: 'Comment already exists' }] },
+              { status: 400 },
+            );
+          }
+          comments.set(input.id, {
+            issueId: input.issueId,
+            body: input.body,
+            userId: 'app-user',
+          });
+          if (state.mode === 'lose-reply')
+            return new Response('', { status: 502 });
+          return Response.json({ data: { commentCreate: { success: true } } });
+        }
+        if (state.mode === 'refuse-all')
+          return Response.json(
+            { errors: [{ message: 'Entity not found' }] },
+            { status: 400 },
+          );
+        // An issue the app can't see (a private team's) or a deleted one:
+        // Linear refuses `issue(id:)` itself, and the workspace's comment
+        // list holds nothing of it.
+        if (state.mode === 'refuse' && request.query.includes('issue(id:'))
+          return Response.json(
+            { errors: [{ message: 'Entity not found' }] },
+            { status: 400 },
+          );
+        const id = request.variables.id ?? '';
+        const found = comments.get(id);
+        return Response.json({
+          data: {
+            comments: {
+              nodes:
+                found === undefined ||
+                found.issueId !== request.variables.issueId
+                  ? []
+                  : [{ id, user: { id: found.userId } }],
+            },
+          },
+        });
+      },
+    };
+    return state;
+  }
+
+  const DELIVERED: LinearReplyRow = {
+    source: 'linear',
+    state: 'delivered',
+    realm: ORG,
+    externalUserId: MEMBER,
+    itemKey: `linear:issue:${ISSUE}`,
+  };
+
+  function replyDeps(
+    linear: FakeLinearComments,
+    options: {
+      rows?: Map<string, LinearReplyRow>;
+      linked?: boolean;
+      installed?: boolean | 'throws';
+    } = {},
+  ): LinearReplyDeps {
+    const rows = options.rows ?? new Map([[`7/${KEY}`, DELIVERED]]);
+    return {
+      findRow: async (userId, dedupeKey) =>
+        rows.get(`${userId}/${dedupeKey}`) ?? null,
+      hasActiveLink: async (_userId, realm, externalUserId) =>
+        (options.linked ?? true) && realm === ORG && externalUserId === MEMBER,
+      token: async () => {
+        if (options.installed === 'throws') throw new Error('refresh failed');
+        return options.installed === false
+          ? null
+          : {
+              accessToken: 'app-token',
+              appUserId: 'app-user',
+              scopes: ['read', 'write'],
+            };
+      },
+      fetch: linear.fetch,
+    };
+  }
+
+  const TEXT =
+    'Design Review replied:\n\n> Looks good. cc @design-review, see https://linear.app/acme/profiles/sam';
+
+  it('posts one comment by the app on the event’s issue, ever, with handles broken', async () => {
+    const linear = linearComments();
+    const deps = replyDeps(linear);
+    expect(await postLinearReply(7, { dedupeKey: KEY, text: TEXT }, deps)).toBe(
+      'posted',
+    );
+    const id = linearReplyCommentId(7, KEY);
+    expect(id).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
+    expect([...linear.comments.keys()]).toEqual([id]);
+    expect(linear.comments.get(id)).toEqual({
+      issueId: ISSUE,
+      body: 'Design Review replied:\n\n> Looks good. cc @\u2060design-review, see `https://linear.app/acme/profiles/sam`',
+      userId: 'app-user',
+    });
+    // A resend after a lost answer, or another window: Linear refuses the
+    // taken id, and reading it back finds the comment.
+    expect(
+      await postLinearReply(7, { dedupeKey: KEY, text: 'Another text' }, deps),
+    ).toBe('posted');
+    expect(linear.duplicates).toBe(1);
+    expect(linear.comments.size).toBe(1);
+    // Another account's comment for the same key has its own id.
+    expect(linearReplyCommentId(8, KEY)).not.toBe(id);
+  });
+
+  it('settles a lost create by reading it back, and tells a refusal from no answer', async () => {
+    const lost = linearComments();
+    lost.mode = 'lose-reply';
+    expect(
+      await postLinearReply(7, { dedupeKey: KEY, text: TEXT }, replyDeps(lost)),
+    ).toBe('posted');
+    expect(lost.comments.size).toBe(1);
+    // The app can't see the issue (a private team's), or it was deleted:
+    // final, never resent.
+    const refused = linearComments();
+    refused.mode = 'refuse';
+    expect(
+      await postLinearReply(
+        7,
+        { dedupeKey: KEY, text: TEXT },
+        replyDeps(refused),
+      ),
+    ).toBe('not_postable');
+    const down = linearComments();
+    down.mode = 'down';
+    expect(
+      await postLinearReply(7, { dedupeKey: KEY, text: TEXT }, replyDeps(down)),
+    ).toBe('unreachable');
+    expect(
+      await postLinearReply(
+        7,
+        { dedupeKey: KEY, text: TEXT },
+        replyDeps(linearComments(), { installed: 'throws' }),
+      ),
+    ).toBe('unreachable');
+    // Linear's rate limit is a 400 with RATELIMITED: send again later.
+    const limited = linearComments();
+    limited.mode = 'rate-limited';
+    expect(
+      await postLinearReply(
+        7,
+        { dedupeKey: KEY, text: TEXT },
+        replyDeps(limited),
+      ),
+    ).toBe('unreachable');
+    // A refused create whose issue can't be read either (a token gone
+    // meanwhile) is no proof the comment can't be posted: send again.
+    const unreadable = linearComments();
+    unreadable.mode = 'refuse-all';
+    expect(
+      await postLinearReply(
+        7,
+        { dedupeKey: KEY, text: TEXT },
+        replyDeps(unreadable),
+      ),
+    ).toBe('unreachable');
+    // Someone else's comment holding the id is never taken for the app's.
+    const squatted = linearComments();
+    squatted.comments.set(linearReplyCommentId(7, KEY), {
+      issueId: ISSUE,
+      body: 'Not the Bot',
+      userId: 'someone',
+    });
+    expect(
+      await postLinearReply(
+        7,
+        { dedupeKey: KEY, text: TEXT },
+        replyDeps(squatted),
+      ),
+    ).toBe('not_postable');
+  });
+
+  it('answers only for this account’s delivered Linear event, while its link and the app hold', async () => {
+    const linear = linearComments();
+    const send = (deps: LinearReplyDeps, userId = 7): Promise<string> =>
+      postLinearReply(userId, { dedupeKey: KEY, text: TEXT }, deps);
+    const only = (row: Partial<LinearReplyRow>): Map<string, LinearReplyRow> =>
+      new Map([[`7/${KEY}`, { ...DELIVERED, ...row }]]);
+    // Another account's key, a queued or dropped row, a GitHub row and a
+    // row that names no issue post nothing.
+    expect(await send(replyDeps(linear), 8)).toBe('not_found');
+    expect(
+      await send(replyDeps(linear, { rows: only({ state: 'queued' }) })),
+    ).toBe('not_found');
+    expect(
+      await send(replyDeps(linear, { rows: only({ state: 'dropped' }) })),
+    ).toBe('not_found');
+    expect(
+      await send(replyDeps(linear, { rows: only({ source: 'github' }) })),
+    ).toBe('not_found');
+    expect(
+      await send(
+        replyDeps(linear, { rows: only({ itemKey: 'linear:issue:' }) }),
+      ),
+    ).toBe('not_found');
+    expect(await send(replyDeps(linear, { linked: false }))).toBe('not_linked');
+    expect(await send(replyDeps(linear, { installed: false }))).toBe(
+      'not_installed',
+    );
+    expect(linear.comments.size).toBe(0);
+    // The request is held to its shape: no issue, workspace or Bot in it.
+    for (const body of [
+      { schemaVersion: 1, dedupeKey: KEY, text: TEXT, issueId: ISSUE },
+      { schemaVersion: 1, dedupeKey: KEY, text: '' },
+      { schemaVersion: 1, dedupeKey: KEY, text: 'x'.repeat(10_001) },
+      { dedupeKey: KEY, text: TEXT },
+    ])
+      expect(BotTriggerReplyRequestSchema.safeParse(body).success).toBe(false);
+    // The per-minute backstop.
+    const allowed = createLinearReplyRateLimit(() => 0);
+    expect(
+      Array.from({ length: 31 }, () => allowed(7)).filter(Boolean),
+    ).toHaveLength(30);
+    expect(allowed(8)).toBe(true);
   });
 });

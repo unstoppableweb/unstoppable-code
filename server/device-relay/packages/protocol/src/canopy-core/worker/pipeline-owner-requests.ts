@@ -193,6 +193,10 @@ export const WORKER_PIPELINE_OWNER_ACTIONS = [
   'owner.memory.consolidation.restageImport',
   'owner.catalog.mainFacts',
   'owner.automation.run.execute',
+  'owner.w5.liveState.fence',
+  'owner.w5.liveState.drain',
+  'owner.w5.liveState.release',
+  'owner.w5.liveState.commit',
 ] as const;
 export type WorkerPipelineOwnerAction =
   (typeof WORKER_PIPELINE_OWNER_ACTIONS)[number];
@@ -233,6 +237,7 @@ export const WORKER_PIPELINE_OWNER_SCOPES = [
   'core:memory-consolidation',
   'core:catalog',
   'core:automation',
+  'core:w5',
 ] as const;
 export type WorkerPipelineOwnerScope =
   (typeof WORKER_PIPELINE_OWNER_SCOPES)[number];
@@ -315,7 +320,11 @@ export const WORKER_PIPELINE_OWNER_SERVED_REVISIONS = Object.freeze({
   'owner.memory.consolidation.restageImport': 1,
   'owner.catalog.mainFacts': 1,
   'owner.pipeline.botModeStep': 1,
-  'owner.automation.run.execute': 1,
+  'owner.automation.run.execute': 2,
+  'owner.w5.liveState.fence': 1,
+  'owner.w5.liveState.drain': 1,
+  'owner.w5.liveState.release': 1,
+  'owner.w5.liveState.commit': 1,
 } as const satisfies Partial<Record<WorkerPipelineOwnerAction, number>>);
 
 const OWNER_SERVED_REVISION_BY_ACTION = new Map<string, number>(
@@ -837,6 +846,12 @@ const CatalogAccountConnectionSchema = z.strictObject({
   configId: id,
   kind: z.enum(['CURATED', 'CUSTOM']),
   isDefault: z.boolean().optional(),
+});
+
+const W5_LIVE_STATE_HOLDER_ID = z.string().regex(/^[A-Za-z0-9-]{1,64}$/);
+const W5_LIVE_STATE_WORKTREE = z.strictObject({
+  workspaceId: id,
+  worktreeId: id,
 });
 
 export const WORKER_PIPELINE_OWNER_REQUEST_MEMBERS = [
@@ -1637,14 +1652,44 @@ export const WORKER_PIPELINE_OWNER_REQUEST_MEMBERS = [
    * CAN-9910 A1: core-daemon's automation scheduler found these schedules
    * due at `revision` of the automation store. Electron main runs its due
    * pass over them (target gates, the run's start and the store save).
+   * Revision 2: none may be due; the daemon asks only for `live` (A2-core).
    */
   z.strictObject({
     action: z.literal('owner.automation.run.execute'),
-    activityIds: z.array(text(256).min(1)).min(1).max(1_000),
+    activityIds: z.array(text(256).min(1)).max(1_000),
     revision: z
       .string()
       .regex(/^[a-f0-9]{64}$/)
       .nullable(),
+  }),
+  /**
+   * CAN-9912 D3-2 (CAN-10006): core-daemon asks Electron main to fence,
+   * drain, release or commit a worktree's live state (browser tasks, agent
+   * sessions, terminals, pipelines and app-advisor watchers live in main).
+   * `holderId` is the cross-process form of one fence holder (CAN-4989): main
+   * runs every request with the same id as one holder, and a release with
+   * `worktree: null` ends the holder. Served at revision 1 only by an app
+   * that answers them; any other owner never receives one.
+   */
+  z.strictObject({
+    action: z.literal('owner.w5.liveState.fence'),
+    holderId: W5_LIVE_STATE_HOLDER_ID,
+    worktree: W5_LIVE_STATE_WORKTREE,
+  }),
+  z.strictObject({
+    action: z.literal('owner.w5.liveState.drain'),
+    holderId: W5_LIVE_STATE_HOLDER_ID,
+    worktree: W5_LIVE_STATE_WORKTREE,
+  }),
+  z.strictObject({
+    action: z.literal('owner.w5.liveState.release'),
+    holderId: W5_LIVE_STATE_HOLDER_ID,
+    worktree: W5_LIVE_STATE_WORKTREE.nullable(),
+  }),
+  z.strictObject({
+    action: z.literal('owner.w5.liveState.commit'),
+    holderId: W5_LIVE_STATE_HOLDER_ID,
+    worktree: W5_LIVE_STATE_WORKTREE,
   }),
 ] as const;
 
@@ -2328,6 +2373,8 @@ export const WorkerPipelineOwnerResultSchema = z.discriminatedUnion('kind', [
    * `busy`: a pass was already running and takes these next; `not_ready`:
    * the scheduler has not started. `unconfirmed` names the runs a pass
    * admitted whose save could not be confirmed and that it never started.
+   * `live` (revision 2, CAN-9910 A2-core) names every run main still holds
+   * in flight: the daemon ends any other run that is still running.
    */
   z.strictObject({
     kind: z.literal('automation.run.execute'),
@@ -2340,6 +2387,31 @@ export const WorkerPipelineOwnerResultSchema = z.discriminatedUnion('kind', [
         }),
       )
       .max(1_000),
+    live: z.array(text(256).min(1)).max(10_100).optional(),
+  }),
+  /**
+   * Main confirms the live-state step for the holder the request named: a
+   * reply that names another holder is not a confirmation (CAN-10006 I2).
+   */
+  z.strictObject({
+    kind: z.literal('w5.liveState.fence'),
+    holderId: W5_LIVE_STATE_HOLDER_ID,
+    done: z.literal(true),
+  }),
+  z.strictObject({
+    kind: z.literal('w5.liveState.drain'),
+    holderId: W5_LIVE_STATE_HOLDER_ID,
+    done: z.literal(true),
+  }),
+  z.strictObject({
+    kind: z.literal('w5.liveState.release'),
+    holderId: W5_LIVE_STATE_HOLDER_ID,
+    done: z.literal(true),
+  }),
+  z.strictObject({
+    kind: z.literal('w5.liveState.commit'),
+    holderId: W5_LIVE_STATE_HOLDER_ID,
+    done: z.literal(true),
   }),
 ]);
 export type WorkerPipelineOwnerResult = z.output<
@@ -2439,6 +2511,10 @@ export const WORKER_PIPELINE_OWNER_RESULT_KIND: Readonly<
     'memory.consolidation.restageImport',
   'owner.catalog.mainFacts': 'catalog.mainFacts',
   'owner.automation.run.execute': 'automation.run.execute',
+  'owner.w5.liveState.fence': 'w5.liveState.fence',
+  'owner.w5.liveState.drain': 'w5.liveState.drain',
+  'owner.w5.liveState.release': 'w5.liveState.release',
+  'owner.w5.liveState.commit': 'w5.liveState.commit',
 });
 
 const OWNER_ACTIONS: ReadonlySet<string> = new Set(

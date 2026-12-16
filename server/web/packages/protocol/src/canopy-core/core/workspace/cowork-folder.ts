@@ -27,7 +27,7 @@ export const CoworkFolderStatusSchema = z.union([
 ]);
 export type CoworkFolderStatus = z.output<typeof CoworkFolderStatusSchema>;
 
-/** Served by the desktop core until the daemon has the Cowork root binding. */
+/** Core-daemon checks the saved Cowork workspace and its folder binding. */
 export const CORE_COWORK_FOLDER_QUERIES = {
   'core.workspace.cowork.folder.check': defineCanopyQuery({
     plane: 'core',

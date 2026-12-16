@@ -1863,7 +1863,9 @@ export const WORKER_PIPELINE_STREAM_DEFINITIONS = defineCanopyStreamRegistry(
       // 15: `owner.automation.run.execute` due-run hand-off (CAN-9910 A1).
       // 16: `owner.pipeline.botModeStep` Bot mode step checks (CAN-10162).
       // 17: the owner's definition sources and visibility (CAN-9910).
-      version: 17,
+      // 18: `owner.automation.run.execute` revision 2, live runs (CAN-9910).
+      // 19: `owner.w5.liveState.*` live-state drain in `core:w5` (CAN-9912).
+      version: 19,
       placement: 'target-selectable',
       idempotency: 'inherent',
       requiredGrants: [WORKER_PIPELINE_GRANTS.host],

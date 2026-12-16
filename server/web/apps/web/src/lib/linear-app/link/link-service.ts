@@ -20,7 +20,7 @@
 //     the person's Linear user to that someone's computer;
 //  4. Linear's `access_denied` → `cancelled`; no code → `failed`;
 //  5. exchange the code with the pinned `redirect_uri` and the verifier,
-//     read `viewer { id app organization { id name } }`, and revoke the token at
+//     read `viewer { id app admin organization { id name } }`, and revoke the token at
 //     once: we keep no member token, only the two ids and the name;
 //  6. the computer is still paired, Bot triggers are on, and the brand has
 //     an OAuth identity for the connection;
@@ -176,6 +176,15 @@ export interface LinearLinkCallbackDeps extends LinearLinkStartDeps {
   readonly gateEnabled: () => Promise<boolean>;
   readonly identity: () => OAuthServerIdentity | null;
   readonly catalog: PolicyToolCatalog;
+  /**
+   * Told once a link commits (CAN-10221): the workspace and whether Linear
+   * reported the person as its admin, so the callback can continue to the
+   * app install (a hint only; Linear's consent screen decides).
+   */
+  readonly onLinked?: (linked: {
+    readonly organizationId: string;
+    readonly viewerAdmin: boolean;
+  }) => void;
 }
 
 function refuse(outcome: LinearLinkOutcome, reason: string): LinearLinkOutcome {
@@ -263,9 +272,11 @@ interface LinearViewer {
   readonly userId: string;
   readonly organizationId: string;
   readonly organizationName: string;
+  readonly admin: boolean;
 }
 
-const VIEWER_QUERY = 'query { viewer { id app organization { id name } } }';
+const VIEWER_QUERY =
+  'query { viewer { id app admin organization { id name } } }';
 
 /** Who signed in, read with their own token. */
 async function readViewer(
@@ -305,6 +316,7 @@ async function readViewer(
       organizationId,
       organizationName:
         typeof name === 'string' ? name.trim().slice(0, REALM_NAME_MAX) : '',
+      admin: Reflect.get(viewer, 'admin') === true,
     };
   } catch {
     return null;
@@ -402,6 +414,10 @@ export async function completeLinearLink(
         : refuse('linked_elsewhere', 'linked_elsewhere');
     log.info('linear.link.linked', {
       superseded: String(committed.superseded),
+    });
+    deps.onLinked?.({
+      organizationId: viewer.organizationId,
+      viewerAdmin: viewer.admin,
     });
     return 'linked';
   } catch (error) {

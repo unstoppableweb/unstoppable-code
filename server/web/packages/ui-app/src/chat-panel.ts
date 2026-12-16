@@ -4,6 +4,7 @@ export {
   type ChatComposerSendOptions,
   type ChatComposerHostControls,
   type ChatTranscriptHostControls,
+  type ChatTranscriptView,
 } from './code/ChatPanel';
 export { ChatTranscriptSkeleton } from './code/ChatTranscriptSkeleton';
 export { QueuedEditComposerSlot } from './code/composer/QueuedEditComposerSlot';

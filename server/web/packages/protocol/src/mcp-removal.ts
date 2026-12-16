@@ -44,6 +44,41 @@ export const McpRemovalRecoverySchema = z.discriminatedUnion('version', [
     .strict(),
 ]);
 export type McpRemovalRecovery = z.infer<typeof McpRemovalRecoverySchema>;
+
+/** At most 128 KiB: the bounded reader refuses a larger receipt. */
+export const MCP_REMOVAL_RECEIPT_MAX_BYTES = 128 * 1024;
+
+/**
+ * The durable removal receipt, the only receipt schema (CAN-10223). Version
+ * 1 forbids credentials before custody and an index stage before
+ * credentials, so an older build reads the stage order it writes itself.
+ */
+export const McpRemovalReceiptSchema = z
+  .object({
+    version: z.literal(1),
+    serverId: deviceServerId,
+    recoveryId: z.string().uuid(),
+    source: McpRemovalSourceIdentitySchema.nullable(),
+    configIds: z.array(deviceServerId).max(1024).nullable(),
+    custody: z.boolean(),
+    credentials: z.boolean(),
+    index: z.enum(['pending', 'unresolved', 'complete']),
+  })
+  .strict()
+  .superRefine((receipt, context) => {
+    if (
+      (!receipt.custody && receipt.credentials) ||
+      (!receipt.credentials && receipt.index !== 'pending') ||
+      (receipt.configIds &&
+        new Set(receipt.configIds).size !== receipt.configIds.length)
+    ) {
+      context.addIssue({
+        code: 'custom',
+        message: 'Invalid removal stage order.',
+      });
+    }
+  });
+export type McpRemovalReceipt = z.infer<typeof McpRemovalReceiptSchema>;
 export type McpRemovalSourceIdentity = z.infer<
   typeof McpRemovalSourceIdentitySchema
 >;
@@ -135,6 +170,22 @@ export const ForceMcpRemovalResultSchema = z
       .optional(),
   })
   .strict();
+
+/**
+ * The confirm step of a forced removal (CAN-10223): the credential owner
+ * cleared the server's sign-ins after `removal.force` took custody. Exact
+ * recovery only; it never prepares or takes custody.
+ */
+export const ConfirmMcpRemovalCredentialsRequestSchema = z
+  .object({
+    serverId: deviceServerId,
+    recoveryId: z.string().uuid(),
+  })
+  .strict();
+
+export type ConfirmMcpRemovalCredentialsRequest = z.infer<
+  typeof ConfirmMcpRemovalCredentialsRequestSchema
+>;
 
 export type InspectMcpRemovalRequest = z.infer<
   typeof InspectMcpRemovalRequestSchema

@@ -15,12 +15,15 @@ import 'server-only';
 import type {
   AccountLinearLinks,
   LinearAccountLink,
+  LinearLinkComputer,
   LinearLinkAttentionReason,
   LinearLinkUnavailableReason,
 } from '@canopy/protocol/settings/account-linear-link';
 import { LINEAR_LINK_ATTENTION_REASONS } from '@canopy/protocol/settings/account-linear-link';
 import { checkHostedRemoteControlAdmission } from '@/lib/device-relay/hosted-token';
+import { listHostedComputers } from '@/lib/external-agents/computers';
 import { loadHostedAdmissionUser } from '@/lib/mcp-server/remotes/direct/admission-user';
+import { getHostedRemoteRuntime } from '@/lib/mcp-server/remotes/direct/runtime';
 import {
   CHANNEL_LINK_TRANSACTION,
   commitChannelLinkInTx,
@@ -38,6 +41,11 @@ import {
   ensureChannelLinkFirstPartyClient,
 } from '@/lib/messaging-channels/first-party-clients';
 import { PRISMA_CHANNEL_LINK_ATTEMPT_STORE } from '@/lib/messaging-channels/stores/prisma-channel-stores';
+import { readLinearAppConfig } from '../config';
+import {
+  hasEnabledLinearInstall,
+  PRISMA_LINEAR_APP_INSTALL_STORE,
+} from '../installs';
 import type { LinearLinkStore } from './link-service';
 
 const CLIENT_ID = CHANNEL_LINK_FIRST_PARTY_CLIENTS.linear.clientId;
@@ -93,19 +101,78 @@ async function unavailableReasonFor(
   return checkHostedRemoteControlAdmission(admissionUser);
 }
 
+/** The person's computers paired for agents, which Connect may use. */
+async function pairedComputers(
+  userId: number,
+): Promise<readonly LinearLinkComputer[]> {
+  const admissionUser = await loadHostedAdmissionUser(userId);
+  if (admissionUser === null) return [];
+  const list = await listHostedComputers(
+    admissionUser,
+    getHostedRemoteRuntime(),
+  );
+  return list.computers.flatMap((computer) =>
+    computer.agents === 'connected' && computer.remoteId !== null
+      ? [
+          {
+            remoteId: computer.remoteId,
+            name: computer.name,
+            online: computer.online,
+            deviceId: computer.deviceId,
+          },
+        ]
+      : [],
+  );
+}
+
+/** Whether the workspace has the Unstoppable app installed and enabled. */
+async function appInstalledIn(organizationId: string): Promise<boolean> {
+  const config = readLinearAppConfig();
+  return (
+    config !== null &&
+    hasEnabledLinearInstall(
+      PRISMA_LINEAR_APP_INSTALL_STORE,
+      organizationId,
+      config.clientId,
+    )
+  );
+}
+
+/**
+ * The Linear organizations the person has an active link to with the app
+ * installed and enabled: where Bot trigger labels are read and created
+ * (CAN-10221).
+ */
+export async function linkedLinearWorkspaces(
+  userId: number,
+): Promise<readonly string[]> {
+  const prisma = await loadPrisma();
+  const rows = await prisma.channelAccountLink.findMany({
+    where: { userId, channel: 'linear', unlinkedAt: null },
+    select: { realm: true },
+  });
+  const realms = [...new Set(rows.map((row) => row.realm))];
+  const installed = await Promise.all(realms.map(appInstalledIn));
+  return realms.filter((_, index) => installed[index] === true);
+}
+
 /**
  * `account.linear.link.read`. Where linking isn't offered the person's links
- * are still listed, so they can always be disconnected.
+ * are still listed, so they can always be disconnected. Computers are listed
+ * only where it is offered.
  */
 export async function readAccountLinearLinks(
   userId: number,
   offered: boolean,
 ): Promise<AccountLinearLinks> {
   const prisma = await loadPrisma();
-  const [unavailableReason, rows] = await Promise.all([
+  const [unavailableReason, computers, rows] = await Promise.all([
     offered
       ? unavailableReasonFor(userId)
       : Promise.resolve('not_offered' as const),
+    // Left out when they can't be read, so a tab never reads "not paired"
+    // from a failed read.
+    offered ? pairedComputers(userId).catch(() => null) : Promise.resolve([]),
     prisma.channelAccountLink.findMany({
       where: { userId, channel: 'linear', unlinkedAt: null },
       select: {
@@ -115,6 +182,19 @@ export async function readAccountLinearLinks(
       orderBy: { linkedAt: 'desc' },
     }),
   ]);
+  // One install read per workspace; one that fails leaves `appInstalled`
+  // out, which reads as installed, so the read still answers.
+  const realms = [...new Set(rows.map((row) => row.realm))];
+  const installed = new Map(
+    await Promise.all(
+      realms.map(
+        async (realm): Promise<[string, boolean | null]> => [
+          realm,
+          await appInstalledIn(realm).catch(() => null),
+        ],
+      ),
+    ),
+  );
   const viewed = await Promise.all(
     rows.map(async (row): Promise<LinearAccountLink | null> => {
       const evaluation = await evaluateChannelLink(row, {
@@ -147,6 +227,9 @@ export async function readAccountLinearLinks(
         status: attentionReason === null ? 'active' : 'needs_attention',
         attentionReason,
         linkedAt: row.linkedAt.toISOString(),
+        ...(typeof installed.get(row.realm) === 'boolean'
+          ? { appInstalled: installed.get(row.realm) === true }
+          : {}),
       };
     }),
   );
@@ -154,6 +237,7 @@ export async function readAccountLinearLinks(
     available: unavailableReason === null,
     unavailableReason,
     links: viewed.filter((link) => link !== null),
+    ...(computers === null ? {} : { computers: [...computers] }),
   };
 }
 

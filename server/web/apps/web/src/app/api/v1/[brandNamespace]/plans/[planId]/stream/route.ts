@@ -3,6 +3,7 @@ import { getCurrentCanopyApiUser } from '@/lib/canopy-api-auth';
 import { requireBrandForRoute } from '@/lib/brand';
 import { jsonError } from '@/lib/session-user';
 import { loadReadableSharedPlanRecord } from '@/lib/plans/plan-service';
+import { createPlanStreamAccessRevalidator } from '@/lib/plans/plan-stream-access';
 import { serializePlanError } from '@/lib/plans/plan-errors';
 import { feedScopeFromOwner } from '@/lib/feed/feed-publish';
 import { parseCursor, streamRealtime } from '@/lib/realtime/sse-core';
@@ -45,8 +46,9 @@ export const GET = v1Route(
 
     try {
       const plan = await loadReadableSharedPlanRecord(authResult.user, planId);
+      const scope = feedScopeFromOwner(plan);
       return streamRealtime({
-        scope: feedScopeFromOwner(plan),
+        scope,
         cursor: parseCursor(request),
         signal: request.signal,
         eventFilter: {
@@ -54,6 +56,20 @@ export const GET = v1Route(
           payloadKey: 'planId',
           payloadValue: plan.externalId,
         },
+        // Access is otherwise checked only at connect (CAN-9502).
+        revalidate: createPlanStreamAccessRevalidator(
+          planId,
+          { userId: authResult.user.id, scope },
+          async () => {
+            const refreshed = await getCurrentCanopyApiUser(request, {
+              fresh: true,
+            });
+            if (refreshed.ok) return refreshed.user;
+            // Throttled, not refused: withhold this delivery and keep the stream.
+            if (refreshed.status === 429) throw new Error(refreshed.error);
+            return null;
+          },
+        ),
       });
     } catch (error) {
       if (error instanceof RealtimeSubscriberLimitError) {

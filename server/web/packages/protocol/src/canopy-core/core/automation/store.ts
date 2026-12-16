@@ -137,6 +137,41 @@ export const AutomationSettlementSchema = z.strictObject({
   newer: z.boolean(),
   failures: z.int().nonnegative(),
 });
+/**
+ * CAN-9910 A2-core: Electron main's decisions for one run's end. The daemon
+ * ends the run, appends it to history and applies its result to the routine
+ * in one commit. `review` is main's shared workflow review hold: the review
+ * to record and whether a one-time schedule turns back on.
+ */
+export const AutomationRunSettleSchema = z.strictObject({
+  run: CoreAutomationRunRecordSchema.extend({ activityId }).refine(
+    (run) => run.status !== 'running' && run.status !== 'missed',
+  ),
+  review: z
+    .strictObject({
+      review: z.strictObject({
+        detectedAt: z.string().max(64),
+        remoteId: z.string().min(1).max(256),
+        pipelineName: z.string().max(1024).optional(),
+      }),
+      enable: z.boolean(),
+    })
+    .optional(),
+  _meta: meta,
+});
+/**
+ * `settled: false`: the run had already ended, so nothing changed and `run`
+ * is its first end. `previousRevision` is the state this commit replaced.
+ */
+export const AutomationRunSettledSchema = z.strictObject({
+  settled: z.boolean(),
+  run: CoreAutomationRunRecordSchema,
+  activity: activity.nullable(),
+  previousRevision: revision,
+  revision,
+});
+export type AutomationRunSettle = z.output<typeof AutomationRunSettleSchema>;
+export type AutomationRunSettled = z.output<typeof AutomationRunSettledSchema>;
 export const CORE_AUTOMATION_STORE_QUERY_DEFINITIONS =
   defineCanopyQueryRegistry('core', {
     'core.automation.state.get': defineCanopyQuery({
@@ -229,6 +264,16 @@ export const CORE_AUTOMATION_STORE_INSTRUCTION_DEFINITIONS =
         _meta: meta,
       }),
       result: empty,
+    }),
+    'core.automation.run.settle': defineCanopyInstruction({
+      ...mutation,
+      plane: 'core',
+      domain: 'automation',
+      version: 1,
+      placement: 'core-only',
+      requiredGrants: [AUTOMATION_STORE_GRANT],
+      params: AutomationRunSettleSchema,
+      result: AutomationRunSettledSchema,
     }),
     'core.automation.run.delete': defineCanopyInstruction({
       ...mutation,

@@ -10,6 +10,7 @@ import {
   CanopyKeyedRetryDirectiveSchema,
 } from '../../errors';
 import { boundedRecord } from '../../bounded-record';
+import { CORE_WORKSPACE_UPDATE_REQUIRE_KIND_REVISION } from './commands';
 import {
   CORE_WORKSPACE_DEV_SERVER_PATTERNS_MAX_ITEMS,
   CORE_WORKSPACE_REPOSITORY_LIST_MAX_ITEMS,
@@ -172,10 +173,14 @@ export type CoreWorkspaceReorderRequest = z.output<
   typeof CoreWorkspaceReorderRequestSchema
 >;
 
-/** The revisions a host serving these commands advertises on its manifest. */
+/**
+ * The revisions a host serving these commands, and the desktop core's
+ * `core.workspace.update`, advertises on its manifest.
+ */
 export const CORE_WORKSPACE_METADATA_SCHEMA_REVISIONS: Readonly<
   Record<string, number>
 > = {
+  'core.workspace.update': CORE_WORKSPACE_UPDATE_REQUIRE_KIND_REVISION,
   'core.workspace.reorder': CORE_WORKSPACE_REORDER_ORDER_REVISION,
 };
 

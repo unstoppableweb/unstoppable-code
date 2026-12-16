@@ -12,6 +12,7 @@ import {
 } from '../../pipeline-values';
 import { boundedRecord } from '../../bounded-record';
 import type { ShareRemoteMetadata } from '../../../sharing';
+import { WORKFLOW_PROVENANCE_VIAS } from '../../../pipelines/workflow-provenance';
 
 export { PIPELINE_DEFINITION_SOURCES, PipelineRunOwnerSchema };
 
@@ -451,6 +452,119 @@ export const PipelineDefinitionReceiptRecordRecoveredParamsSchema =
 export const PipelineDefinitionReceiptRecordRecoveredResultSchema =
   z.looseObject({});
 
+/** The most user definitions one metadata read names (CAN-9910). */
+export const PIPELINE_DEFINITION_METADATA_READ_MAX_IDS = 5_000;
+const metadataJson = canopyJsonValueSchemaWithin(64 * 1024);
+const metadataHash = z.string().min(1).max(256);
+const metadataApproval = z.strictObject({
+  contentHash: metadataHash,
+  revision: z.number().int().min(0),
+  packageDigest: metadataHash.optional(),
+});
+
+/**
+ * Owner only (CAN-9910 O3a): the local metadata entries of user definitions,
+ * all of them or those named. Unreadable means the file exists but can't be
+ * read: callers treat it as they treat an unreadable file.
+ */
+export const PipelineDefinitionMetadataReadParamsSchema = z.strictObject({
+  definitionIds: z
+    .array(id)
+    .max(PIPELINE_DEFINITION_METADATA_READ_MAX_IDS)
+    .optional(),
+  _meta: CanopyQueryRequestMetadataSchema.optional(),
+});
+
+export const PipelineDefinitionMetadataReadResultSchema = z.looseObject({
+  readable: z.boolean(),
+  /** Each entry as the daemon's codec reads it, by definition id. */
+  entries: z.record(z.string(), metadataJson),
+});
+
+/** One change to a user definition's local metadata entry. */
+export const PipelineDefinitionMetadataPatchSchema = z.discriminatedUnion(
+  'kind',
+  [
+    z.strictObject({ kind: z.literal('owner'), owner: z.string().min(1) }),
+    z.strictObject({
+      kind: z.literal('ownerAutomation'),
+      automationId: z.string().min(1).nullable(),
+    }),
+    z.strictObject({
+      kind: z.literal('releaseOwnerAutomation'),
+      agentHidden: z.boolean(),
+      lastScheduleValues: metadataJson.optional(),
+    }),
+    z.strictObject({ kind: z.literal('workflowPage') }),
+    z.strictObject({ kind: z.literal('agentHidden') }),
+    z.strictObject({
+      kind: z.literal('nativeGrant'),
+      grant: metadataJson.nullable(),
+    }),
+    z.strictObject({
+      kind: z.literal('chatPluginDefaults'),
+      defaults: z.array(metadataJson).max(256).nullable(),
+    }),
+    z.strictObject({
+      kind: z.literal('personApproval'),
+      approval: metadataApproval.nullable(),
+    }),
+    z.strictObject({
+      kind: z.literal('personAuthored'),
+      at: timestamp,
+      contentHash: metadataHash,
+    }),
+    z.strictObject({ kind: z.literal('clearPersonAuthored') }),
+    /** Kept only while no stamp or agent author was written since. */
+    z.strictObject({
+      kind: z.literal('restorePersonAuthored'),
+      at: timestamp,
+      contentHash: metadataHash,
+    }),
+    /**
+     * A person's Approve for schedules: records the approval and the
+     * takeover, and drops the agent author, in one write. `migratedAuthor`
+     * names a legacy agent author's provenance, which only main resolves.
+     */
+    z.strictObject({
+      kind: z.literal('approvalTakeover'),
+      at: timestamp,
+      approval: metadataApproval,
+      via: z.enum(WORKFLOW_PROVENANCE_VIAS),
+      migratedAuthor: metadataJson.optional(),
+    }),
+    z.strictObject({
+      kind: z.literal('bindOwnerIfAbsent'),
+      owner: PipelineDefinitionOwnerSchema,
+    }),
+  ],
+);
+
+/**
+ * Owner only (CAN-9910 O3a): applies `patches` to one user definition's
+ * entry in one write under the definitions writer lock. With
+ * `expectedRevision`, nothing is written unless the definition is stored at
+ * exactly that revision.
+ */
+export const PipelineDefinitionMetadataUpdateParamsSchema = z.strictObject({
+  definitionId: id,
+  expectedRevision: z.number().int().min(1).optional(),
+  patches: z.array(PipelineDefinitionMetadataPatchSchema).min(1).max(16),
+  _meta: PipelineDefinitionKeyedRequestMetadataSchema,
+});
+
+export const PipelineDefinitionMetadataUpdateResultSchema = z.looseObject({
+  outcome: z.enum([
+    'written',
+    'unchanged',
+    'newer_revision',
+    'unreadable',
+    'write_failed',
+  ]),
+  /** The entry as read back after the write; absent when unreadable. */
+  entry: metadataJson.optional(),
+});
+
 /** Records whether a definition of any source, read-only ones included, is enabled. */
 export const PipelineDefinitionSetEnabledParamsSchema = z.strictObject({
   definitionId: id,
@@ -588,6 +702,21 @@ export type PipelineDefinitionReceiptRecordRecoveredParams = z.output<
 >;
 export type PipelineDefinitionReceiptRecordRecoveredResult = z.output<
   typeof PipelineDefinitionReceiptRecordRecoveredResultSchema
+>;
+export type PipelineDefinitionMetadataReadParams = z.output<
+  typeof PipelineDefinitionMetadataReadParamsSchema
+>;
+export type PipelineDefinitionMetadataReadResult = z.output<
+  typeof PipelineDefinitionMetadataReadResultSchema
+>;
+export type PipelineDefinitionMetadataPatch = z.output<
+  typeof PipelineDefinitionMetadataPatchSchema
+>;
+export type PipelineDefinitionMetadataUpdateParams = z.output<
+  typeof PipelineDefinitionMetadataUpdateParamsSchema
+>;
+export type PipelineDefinitionMetadataUpdateResult = z.output<
+  typeof PipelineDefinitionMetadataUpdateResultSchema
 >;
 export type PipelineDefinitionSetEnabledParams = z.output<
   typeof PipelineDefinitionSetEnabledParamsSchema

@@ -75,6 +75,11 @@ export interface CanopyApiAuthOptions {
    * with `requiredScope` reaches the route.
    */
   requireExplicitScope?: boolean;
+  /**
+   * Resolve again instead of reusing this request's result, so a long-lived
+   * stream's recheck sees a revoked key or a changed membership.
+   */
+  fresh?: boolean;
 }
 
 /**
@@ -238,6 +243,13 @@ export function getCurrentCanopyApiUser(
   request: Request,
   options: CanopyApiAuthOptions = {},
 ): Promise<CanopyApiUserResult> {
+  // The bearer limiter's attempt and the shared key lookup are kept per
+  // request too, so a fresh resolution uses a copy; rate limits still apply.
+  if (options.fresh === true)
+    return resolveCurrentCanopyApiUser(
+      new Request(request.url, { headers: request.headers }),
+      options,
+    );
   if (
     options.requiredScope !== undefined ||
     options.requireExplicitScope !== undefined

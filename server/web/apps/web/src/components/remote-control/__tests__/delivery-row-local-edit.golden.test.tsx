@@ -34,6 +34,7 @@ import { WebWorkflowAgentTranscript } from '../chat/workflow-agent-transcript';
 import { RemoteControlDeliveryList } from '../remote-control-delivery-list';
 import { dispatchReceiptlessRemoteCommand } from '@/lib/canopy-client/remote-shell-commands';
 import { RemoteTransportDisconnectedError } from '@canopy/protocol/remote-control';
+import { botTriggerMessageText } from '@canopy/protocol/bots/bot-triggers';
 import { DirectControlError } from '@/lib/remote-control-direct/client';
 import { ChatTranscript as RemoteControlTranscript } from '../remote-control-chat-view';
 import type { RemoteControlChatMessageView } from '../remote-control-types';
@@ -326,10 +327,23 @@ it.each([false, true])(
       ].find((element) => element.textContent?.includes('I will search'));
     for (let i = 0; i < 50 && !content(); i += 1) await wait(20);
     const text = content();
+    const group = container.querySelector(
+      '[data-testid="chat-tool-step-group"]',
+    );
+    const toggle = group?.querySelector('button[aria-expanded]');
+    if (!text || !group || !(toggle instanceof HTMLButtonElement)) {
+      throw new Error('The reply and its tool group did not render');
+    }
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(
+      text.compareDocumentPosition(group) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    act(() => toggle.click());
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
     const tool = [
-      ...container.querySelectorAll('[data-testid="chat-message-parts"]'),
+      ...group.querySelectorAll('[data-testid="chat-message-parts"]'),
     ].find((element) => element.textContent?.includes('readRun'));
-    if (!text || !tool) throw new Error('The reply did not render');
+    if (!tool) throw new Error('The search did not render in the open group');
     // Text first, then the tool call, in the order the agent wrote them.
     expect(
       text.compareDocumentPosition(tool) & Node.DOCUMENT_POSITION_FOLLOWING,
@@ -389,6 +403,92 @@ it("shows a workflow agent's text before the tool call it wrote after it, as the
   expect(
     content.compareDocumentPosition(tool) & Node.DOCUMENT_POSITION_FOLLOWING,
   ).toBeTruthy();
+});
+
+it('shows each Bot trigger event as one row in the shared chat panel: its source, its title, an Open link and its body behind the row, also from trimmed text; other watcher messages keep their row (CAN-10217)', async () => {
+  const user = (
+    messageId: string,
+    kind: string,
+    text: string,
+  ): RemoteControlChatMessage => ({
+    messageId,
+    chatId: CHAT_ID,
+    role: 'user',
+    status: 'complete',
+    text,
+    watcherFired: { kind },
+    createdAtMs: 1_700_000_000_000,
+  });
+  act(() =>
+    root.render(
+      <CanopyClientProvider client={fakeClient()}>
+        <Seed
+          rows={[]}
+          messages={[
+            user(
+              'e-1',
+              'bot-trigger:v1:github:caught-up',
+              botTriggerMessageText({
+                title: 'CI failed on #13842',
+                url: 'https://github.com/example/app/pull/13842',
+                body: 'Two checks failed.\nSee the run.',
+              }),
+            ),
+            // As a reader that trimmed the text passes it on.
+            user('e-2', 'bot-trigger:v1:webhook:live', 'Webhook call'),
+            user(
+              'e-3',
+              'bot-trigger:v1:linear:live',
+              botTriggerMessageText({
+                title: '',
+                url: 'https://linear.app/example/issue/ENG-1',
+                body: '',
+              }).trim(),
+            ),
+            user('w-1', 'Pipeline completion (Deploy)', 'Deploy finished.'),
+          ]}
+        />
+        <ChatPanel chatId={CHAT_ID} />
+      </CanopyClientProvider>,
+    ),
+  );
+  const rows = (): HTMLElement[] => [
+    ...container.querySelectorAll<HTMLElement>(
+      '[data-testid="bot-trigger-event"]',
+    ),
+  ];
+  for (let i = 0; i < 50 && rows().length < 3; i += 1) await wait(20);
+  const [github, webhook, linear] = rows();
+  if (!github || !webhook || !linear)
+    throw new Error('The event rows did not render');
+  expect(github.textContent).toMatch(
+    /^GitHub: CI failed on #13842 \(caught up\)/,
+  );
+  expect(webhook.textContent).toContain('Webhook: Webhook call');
+  expect(webhook.textContent).not.toContain('(caught up)');
+  // An event with no title keeps its title line through a trim.
+  expect(linear.textContent).toContain('Linear: Untitled event');
+  const links = [
+    ...container.querySelectorAll<HTMLAnchorElement>(
+      '[data-testid="bot-trigger-event-open"]',
+    ),
+  ];
+  expect(
+    links.map((link) => [link.textContent, link.href, link.target]),
+  ).toEqual([
+    ['Open', 'https://github.com/example/app/pull/13842', '_blank'],
+    ['Open', 'https://linear.app/example/issue/ENG-1', '_blank'],
+  ]);
+  // The body stays behind the row until it is opened; an empty one has none.
+  expect(container.textContent).not.toContain('Two checks failed.');
+  expect(webhook.getAttribute('aria-expanded')).toBeNull();
+  expect(linear.getAttribute('aria-expanded')).toBeNull();
+  act(() => github.click());
+  expect(container.textContent).toContain('Two checks failed.\nSee the run.');
+  // Any other watcher message keeps its own row.
+  expect(
+    container.querySelector('[data-testid="wake-turn-boundary"]')?.textContent,
+  ).toContain('Woke up: Pipeline completion (Deploy)');
 });
 
 it('gives a row the desktop opened for editing neither focus nor a draft in a worktree chat until Edit is pressed in the browser (CAN-8779)', async () => {

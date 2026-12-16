@@ -15,8 +15,8 @@ import {
   CORE_WORKSPACE_DESTRUCTIVE_APPROVALS_MAX_ITEMS,
   CORE_WORKSPACE_REPOSITORY_LIST_MAX_ITEMS,
   CORE_WORKSPACE_SCRIPT_MAP_MAX_ENTRIES,
-  CoreWorkspaceCoworkUpdateParamsSchema,
   CoreWorkspaceHooksUpdateParamsSchema,
+  CoreWorkspaceSourceStartPageSchema,
 } from './guarded-commands';
 
 /*
@@ -158,8 +158,7 @@ const scriptMap = boundedRecord(
 export const CORE_WORKSPACE_PLUGIN_REF_MAX_ENTRIES = 256;
 const hookMap =
   CoreWorkspaceHooksUpdateParamsSchema.shape.change.options[0].shape.hooks.unwrap();
-const startPage =
-  CoreWorkspaceCoworkUpdateParamsSchema.shape.settings.shape.startPage.unwrap();
+const startPage = CoreWorkspaceSourceStartPageSchema;
 
 // A5: the host derives the variant (a multi-repo root or a single-repo
 // checkout) from the workspace, so the wire has no kind. `clientRequestId`

@@ -4,6 +4,10 @@ import type { ChatWatcherFiredInfo } from '@canopy/protocol/remote-control/shell
 import { Button } from '../primitives/Button';
 import { REPLAY_BLOCK_CLASS, REPLAY_MASK_CLASS } from '../lib/replay-privacy';
 import { TranscriptEventRow } from './chat/TranscriptEventRow';
+import {
+  BotTriggerEventRow,
+  botTriggerEventView,
+} from './chat/BotTriggerEventRow';
 
 export interface WakeTurnBoundaryProps {
   /** The task's description, command or prompt. Blocked in session replay. */
@@ -75,6 +79,21 @@ export function WakeTurnBoundary({
           minute: '2-digit',
         })
       : undefined;
+
+  // CAN-10217: a Bot trigger event has its own row in the Events tab.
+  const triggerEvent = botTriggerEventView(watcher, followUp);
+  if (triggerEvent !== null)
+    return (
+      <BotTriggerEventRow
+        event={triggerEvent}
+        detail={time}
+        forceOpen={forceOpen}
+        queued={queued}
+        status={status}
+        actions={actions}
+        extraDetails={extraDetails}
+      />
+    );
 
   return (
     <TranscriptEventRow

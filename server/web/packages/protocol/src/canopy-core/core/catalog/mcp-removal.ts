@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import {
+  ConfirmMcpRemovalCredentialsRequestSchema,
   McpRemovalCandidatesRequestSchema,
   McpRemovalCandidatesResultSchema,
   ForceMcpRemovalRequestSchema,
@@ -35,7 +36,7 @@ export const CORE_CATALOG_MCP_REMOVAL_SCHEMA_REVISIONS: Readonly<
     CORE_CATALOG_MCP_REMOVAL_INSPECT_PIN_REVISION,
 };
 
-/** Only queries run on the daemon. Force still requires the desktop OAuth owner. */
+/** Removal discovery and inspection, served by core-daemon (CAN-9911 T15a). */
 export const CORE_CATALOG_MCP_REMOVAL_QUERY_DEFINITIONS =
   defineCanopyQueryRegistry('core', {
     'core.catalog.mcpServer.removal.candidates': defineCanopyQuery({
@@ -66,8 +67,9 @@ export const CORE_CATALOG_MCP_REMOVAL_QUERY_DEFINITIONS =
           .optional(),
         _meta: CanopyQueryRequestMetadataSchema.optional(),
       }),
-      // Revision 2 only: the daemon's per-inspection commitment. Main retains
-      // it for one-use revalidation and strips it before projecting the result.
+      // Revision 2 only: the daemon's per-inspection commitment. The daemon
+      // keeps it for one-use revalidation by force (CAN-10223); main strips it
+      // before projecting the result.
       result: InspectMcpRemovalResultSchema.extend({
         statePin: z
           .string()
@@ -79,6 +81,12 @@ export const CORE_CATALOG_MCP_REMOVAL_QUERY_DEFINITIONS =
       ]),
     }),
   });
+
+/** One error contract for force and its confirm step: never replayed. */
+const forcedRemovalErrorSchema = CanopyErrorPayloadSchema.extend({
+  code: z.literal('core.catalog.mcpServer.removalUnavailable').optional(),
+  retry: z.strictObject({ kind: z.literal('never') }),
+});
 
 export const CORE_CATALOG_MCP_REMOVAL_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
@@ -95,9 +103,32 @@ export const CORE_CATALOG_MCP_REMOVAL_INSTRUCTION_DEFINITIONS =
         _meta: CanopyQueryRequestMetadataSchema.optional(),
       }),
       result: ForceMcpRemovalResultSchema,
-      error: CanopyErrorPayloadSchema.extend({
-        code: z.literal('core.catalog.mcpServer.removalUnavailable').optional(),
-        retry: z.strictObject({ kind: z.literal('never') }),
-      }),
+      error: forcedRemovalErrorSchema,
     }),
+  });
+
+/**
+ * Served only by core-daemon, never by a desktop dispatcher or an interface
+ * principal (CAN-10223): the confirm step of `removal.force` after the
+ * credential owner cleared the server's sign-ins. It folds back into force
+ * once the daemon holds the MCP OAuth tokens (CAN-10239).
+ */
+export const CORE_CATALOG_MCP_REMOVAL_DAEMON_INSTRUCTION_DEFINITIONS =
+  defineCanopyInstructionRegistry('core', {
+    'core.catalog.mcpServer.removal.confirmCredentials':
+      defineCanopyInstruction({
+        plane: 'core',
+        domain: 'catalog',
+        version: 1,
+        placement: 'core-only',
+        // Idempotent on the durable receipt, but a lost reply is resumed by
+        // the caller with the same recovery id, never by transport replay.
+        idempotency: 'none',
+        requiredGrants: [MCP_REMOVAL_GRANT],
+        params: ConfirmMcpRemovalCredentialsRequestSchema.safeExtend({
+          _meta: CanopyQueryRequestMetadataSchema.optional(),
+        }),
+        result: ForceMcpRemovalResultSchema,
+        error: forcedRemovalErrorSchema,
+      }),
   });

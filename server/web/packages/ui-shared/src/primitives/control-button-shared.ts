@@ -382,7 +382,8 @@ const DEFERRED_ACTION_PADDING: readonly string[] = [
   'pointer-fine:group-hover/sidebar-item:pr-36 pointer-fine:group-focus-within/sidebar-item:pr-36 pointer-fine:workspace-header-actions-focused:pr-36',
 ];
 
-export const STEP_ROW_TEXT_CLASS = 'text-s fg-secondary';
+export const STEP_ROW_TYPOGRAPHY_CLASS = 'text-s leading-6';
+export const STEP_ROW_TEXT_CLASS = `${STEP_ROW_TYPOGRAPHY_CLASS} fg-secondary`;
 
 const STRETCHED_TOGGLE_CLASS =
   "focus-ring-stretched focus-ring-inset before:absolute before:inset-0 before:rounded-sm before:content-['']";
@@ -707,7 +708,7 @@ export const SHARED_CONTROL_RECIPES = {
   'turn-outcome-step':
     'focus-ring text-left transition-colors hover:bg-subtle flex w-full items-start rounded-sm px-1.5 py-1',
   'collapsed-turn-outcomes':
-    'focus-ring rounded-sm whitespace-nowrap transition-colors hover:fg-primary',
+    'focus-ring rounded-sm whitespace-normal text-left text-pretty transition-colors hover:fg-primary',
   'ask-user-choice': `group/option flex min-h-9 w-full items-start gap-2.5 rounded-lg px-2 py-2 pointer-coarse:py-3 text-left text-s fg-primary outline-none hover:bg-subtle focus-visible:bg-subtle has-[:focus-visible]:bg-subtle disabled:cursor-not-allowed disabled:fg-disabled has-[:disabled]:cursor-not-allowed has-[:disabled]:fg-disabled pointer-coarse:min-h-11`,
   'diff-file-choice': ({ selected }: { selected: boolean }) =>
     `focus-ring focus-ring-inset flex w-full items-center gap-1.5 rounded-md px-2 py-1 pointer-coarse:min-h-11 text-xs transition-colors ${selected ? 'border-l-2 border-line-accent bg-accent-subtle fg-primary pl-1.5' : 'fg-primary/80 hover:bg-fg-primary/[0.06]'}`,

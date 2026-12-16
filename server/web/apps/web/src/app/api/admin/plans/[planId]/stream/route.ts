@@ -1,6 +1,7 @@
 import { adminRoute } from '@/lib/observability/api-route';
 import { feedScopeFromOwner } from '@/lib/feed/feed-publish';
 import { loadReadableSharedPlanRecord } from '@/lib/plans/plan-service';
+import { createPlanStreamAccessRevalidator } from '@/lib/plans/plan-stream-access';
 import { serializePlanError } from '@/lib/plans/plan-errors';
 import { parseCursor, streamRealtime } from '@/lib/realtime/sse-core';
 import { isRealtimeStreamEnabled } from '@/lib/realtime/route-support';
@@ -26,8 +27,9 @@ export const GET = adminRoute(
 
     try {
       const plan = await loadReadableSharedPlanRecord(user, planId, 'admin');
+      const scope = feedScopeFromOwner(plan);
       return streamRealtime({
-        scope: feedScopeFromOwner(plan),
+        scope,
         cursor: parseCursor(request),
         signal: request.signal,
         eventFilter: {
@@ -35,6 +37,18 @@ export const GET = adminRoute(
           payloadKey: 'planId',
           payloadValue: plan.externalId,
         },
+        // Access is otherwise checked only at connect (CAN-9502).
+        revalidate: createPlanStreamAccessRevalidator(
+          planId,
+          { userId: user.id, scope },
+          async () => {
+            const refreshed = await requireAdminResourceApiUser(request, {
+              fresh: true,
+            });
+            return refreshed instanceof Response ? null : refreshed;
+          },
+          'admin',
+        ),
       });
     } catch (error) {
       if (error instanceof RealtimeSubscriberLimitError) {

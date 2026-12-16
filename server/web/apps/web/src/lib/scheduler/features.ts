@@ -45,6 +45,8 @@ export interface ScheduleFeatureProbes {
  * - `digests`: publishing is enabled with a project and a topic.
  * - `slack`: the Slack signing secret is set, so the events endpoint can
  *   record the rows the sweep drains.
+ * - `linear-app`: the Linear app's client id and webhook secret are set, so
+ *   the webhook can record the Bot trigger events the sweep delivers.
  * - `transcript-storage`: the transcript archive bucket is set, the gate both
  *   transcript workers apply.
  */
@@ -61,6 +63,9 @@ export function resolveScheduleFeatures(
       digests.projectId.trim() !== '' &&
       digests.topicName.trim() !== '',
     slack: (env.SLACK_APP_SIGNING_SECRET?.trim() ?? '') !== '',
+    'linear-app':
+      (env.LINEAR_APP_CLIENT_ID?.trim() ?? '') !== '' &&
+      (env.LINEAR_APP_WEBHOOK_SECRET?.trim() ?? '') !== '',
     'transcript-storage': probes.isTranscriptExportStorageConfigured(),
   };
 }

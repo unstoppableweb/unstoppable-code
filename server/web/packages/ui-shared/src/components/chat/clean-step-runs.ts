@@ -22,6 +22,44 @@ import {
  */
 export type CleanUnitRole = 'step' | 'silent' | 'break';
 
+type StepMessagePart =
+  | { readonly type: string; readonly toolName?: string }
+  | { readonly kind: string; readonly data?: unknown };
+
+function stepToolName(part: StepMessagePart): string | undefined {
+  if ('type' in part) return part.toolName;
+  const { data } = part;
+  if (typeof data !== 'object' || data === null) return undefined;
+  if ('toolName' in data && typeof data.toolName === 'string')
+    return data.toolName;
+  return 'name' in data && typeof data.name === 'string'
+    ? data.name
+    : undefined;
+}
+
+/**
+ * Codex also stores tool calls in system messages. Once results are paired,
+ * a Claude model-change notice also looks like a call. Keep that notice
+ * visible between runs. Each host still checks for interactive rows.
+ */
+export function canGroupStepMessage(
+  role: 'assistant' | 'system' | 'user',
+  parts: readonly StepMessagePart[],
+  text = '',
+): boolean {
+  if (role === 'assistant') return true;
+  return (
+    role === 'system' &&
+    text.trim() === '' &&
+    parts.length > 0 &&
+    parts.every(
+      (part) =>
+        ('type' in part ? part.type : part.kind) === 'tool_use' &&
+        stepToolName(part) !== 'ClaudeModelChange',
+    )
+  );
+}
+
 export type CleanRunSegment<T> =
   | { readonly kind: 'item'; readonly item: T }
   | {
@@ -89,6 +127,8 @@ export function describeCleanRun(steps: readonly CleanRunStep[]): {
   failed: number;
   blocked: number;
   interrupted: number;
+  /** A finished run of thoughts has no calls to group. */
+  thoughtsOnly: boolean;
   /** The kind the line leads with: the first one its words name. */
   kind: StepKind | undefined;
 } {
@@ -96,7 +136,9 @@ export function describeCleanRun(steps: readonly CleanRunStep[]): {
   let failed = 0;
   let blocked = 0;
   let interrupted = 0;
+  let thoughtsOnly = true;
   for (const step of steps) {
+    if (step.kind !== 'thinking') thoughtsOnly = false;
     if (step.blocked === true) {
       blocked += 1;
       continue;
@@ -132,6 +174,7 @@ export function describeCleanRun(steps: readonly CleanRunStep[]): {
     failed,
     blocked,
     interrupted,
+    thoughtsOnly,
     kind:
       (first === 'pending' || first === 'failed' || first === 'interrupted'
         ? 'plan'

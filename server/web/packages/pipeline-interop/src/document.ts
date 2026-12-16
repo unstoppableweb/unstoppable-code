@@ -248,7 +248,15 @@ export interface NormalizedPipeline {
   assets?: NormalizedPipelineAssetDeclaration[];
   /** `Pipeline.local_state` carried through unchanged. */
   local_state?: string[];
+  /** Present only as `supersede`; absent means `keep`. */
+  interrupted_runs?: 'supersede';
 }
+
+/**
+ * What a new run does with earlier runs of its pipeline that only an app stop
+ * or crash paused (`Pipeline.interrupted_runs`).
+ */
+export type PipelineInterruptedRunsPolicy = 'keep' | 'supersede';
 
 /**
  * A concrete step affected by a dependency. `steps` in the manifest are bare
@@ -555,6 +563,15 @@ export interface Pipeline {
    * the run's default size. Desktop runs ignore it.
    */
   sandbox?: PipelineSandboxHint;
+  /**
+   * `supersede`: when a new top-level run starts, earlier runs of this
+   * pipeline with the same owner and place that only an interruption paused
+   * (an app stop or crash, or a lost desktop core) are cancelled as
+   * superseded, with their child runs. Runs that are
+   * running or wait on a person, sign-in or a usage limit are kept. `keep`,
+   * the default, leaves every interrupted run for a person to resume.
+   */
+  interrupted_runs?: PipelineInterruptedRunsPolicy;
 }
 
 /** How an installed asset treats files that already exist on the recipient. */

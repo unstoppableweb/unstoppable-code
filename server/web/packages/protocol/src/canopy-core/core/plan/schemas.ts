@@ -339,6 +339,19 @@ export const DetectedPlanUpdateResultSchema = z.strictObject({
   detected: z.array(DetectedPlanSchema),
 });
 
+export const DetectedPlanClearParamsSchema = z.strictObject({
+  scope: PlanScopeSchema,
+  /**
+   * The worktree's storage key, captured while its row existed: the file's
+   * name, used as nothing else. The row may be gone by the time of the clear.
+   */
+  storageKey: scopeId,
+});
+export const DetectedPlanClearResultSchema = z.strictObject({
+  /** False when there was no file, or the scope keeps none. */
+  removed: z.boolean(),
+});
+
 // --- Events ------------------------------------------------------------------
 
 export const PlanEventsParamsSchema = z.strictObject({

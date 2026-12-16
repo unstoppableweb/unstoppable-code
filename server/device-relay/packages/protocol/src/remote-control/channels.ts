@@ -24,8 +24,12 @@ export const MOBILE_CONTROLLER_CHANNELS = [
   'app-advisor:watchers-list',
   'app-advisor:window-command',
   'app-advisor:window-renderer-ready',
-  // The Orchestrator's Primary chat ID, which Home opens (BOTS-20). The
-  // phone reads no other Bot field and sends no custom Bot.
+  // A cue, without a payload, to read the Orchestrator's name and avatar
+  // again from `bots:list` (CAN-10020).
+  'bots:changed',
+  // The Orchestrator's Primary chat ID, which Home opens (BOTS-20), and its
+  // name and avatar (`PhoneOrchestratorIdentity`). The phone reads no other
+  // Bot field and sends no custom Bot.
   'bots:list',
   'chat-project:list',
   'chat-search:catalog',
@@ -682,6 +686,9 @@ export const BROWSER_CONTROLLER_CHANNELS: readonly string[] = [
  *
  * - A Slack session's relevance check (CAN-9803), `app-advisor:slack-relevance`:
  *   one post's text in, a score out; served by the computer, Slack only.
+ * - The cloud's Bot trigger events (CAN-10221), `bot-triggers:deliver`:
+ *   served by the computer to a `bot-triggers` session only, which picks
+ *   the Bots they start.
  *
  * No terminals, approval answers or other destructive actions: no delete,
  * discard, branch deletion or unlocked archive.
@@ -692,6 +699,7 @@ export const HOSTED_CONTROLLER_CHANNELS: readonly string[] = [
   'app-advisor:messaging-turn-status',
   'app-advisor:slack-relevance',
   'app-advisor:slack-turn-status',
+  'bot-triggers:deliver',
   'chat:cancel',
   'chat:command',
   'chat:event',

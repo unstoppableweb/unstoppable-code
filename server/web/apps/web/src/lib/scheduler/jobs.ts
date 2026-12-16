@@ -336,6 +336,11 @@ export const SCHEDULED_JOBS: Readonly<
       await import('@/lib/slack/event-sweep');
     return async () => done(summaryOf(await runSlackEventSweepPasses()));
   },
+  'bot-trigger-sweep': async () => {
+    const { runBotTriggerOutboxSweep } =
+      await import('@/lib/linear-app/delivery');
+    return async () => done(summaryOf(await runBotTriggerOutboxSweep()));
+  },
   // The transcript runners call `run*`, never `main`, so a run neither
   // disconnects the shared Prisma client nor sets the process exit code.
   'transcript-archive': async () => {

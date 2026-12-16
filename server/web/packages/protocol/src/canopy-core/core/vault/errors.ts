@@ -75,6 +75,9 @@ export const VAULT_ERROR_CODES = [
   'core.vault.protection.locked',
   'core.vault.protection.denied',
   'core.vault.protection.unavailable',
+  'core.vault.executionSecret.notGranted',
+  'core.vault.executionSecret.unavailable',
+  'core.vault.executionSecret.custodyLegacy',
 ] as const;
 export type VaultErrorCode = (typeof VAULT_ERROR_CODES)[number];
 
@@ -191,6 +194,33 @@ export const VAULT_ERROR_SPECS = {
     required: ['protection'],
     optional: [],
     protection: 'unavailable',
+  },
+  'core.vault.executionSecret.notGranted': {
+    kind: 'permission_denied',
+    retry: NEVER,
+    message: 'This execution read is not granted.',
+    meaning:
+      "The daemon's compiled family and purpose table (CAN-10238) has no row for a requested source and this purpose. Refresh tokens, OAuth client secrets, workflow data keys, agent secrets, the Cloud account, Copilot and the Remote Control key are never readable.",
+    required: [],
+    optional: [],
+  },
+  'core.vault.executionSecret.unavailable': {
+    kind: 'unavailable',
+    retry: REFRESH_STATUS,
+    message: 'The vault cannot serve this execution read.',
+    meaning:
+      'The daemon or its vault is unavailable. Refresh `core.vault.status.get` and repair protection before retrying; the caller never falls back to a legacy store.',
+    required: [],
+    optional: [],
+  },
+  'core.vault.executionSecret.custodyLegacy': {
+    kind: 'failed_precondition',
+    retry: NEVER,
+    message: 'This credential family is still held by its legacy store.',
+    meaning:
+      "The family's custody has not switched to the vault, so the caller's build must read its legacy store. Until a family's custody switch, every source answers this code.",
+    required: [],
+    optional: [],
   },
 } as const satisfies Readonly<Record<VaultErrorCode, VaultErrorSpec>>;
 

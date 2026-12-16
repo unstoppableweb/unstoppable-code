@@ -99,26 +99,50 @@ export async function latestPullRequestStatus(
   return formatPullRequestStatus(pr);
 }
 
+const ENTRY_ID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 /**
- * `<workspace> — <heading>` / task / details. The task is the worktree summary
- * title, else the branch. With no details the task moves into the body, so
- * neither platform renders an empty body line.
+ * The task, for a push title: the worktree summary title, else the project and
+ * branch. A Cowork entry with no title syncs its id as the branch, which names
+ * nothing, so it shows the project alone.
  */
-export function runPushCopy(input: {
-  workspaceName: string;
-  heading: string;
+function taskTitle(input: {
+  projectName: string;
   worktreeSummary: string | null;
   branchName: string;
-  details: readonly (string | null | undefined)[];
+}): string {
+  const summary = taskTitleFromSummary(input.worktreeSummary);
+  if (summary !== null) return summary;
+  const branch = input.branchName.trim();
+  return branch.length === 0 || ENTRY_ID_PATTERN.test(branch)
+    ? input.projectName
+    : `${input.projectName} · ${branch}`;
+}
+
+/**
+ * Task / status / what happened. The title is the task (see `taskTitle`), so
+ * every push in a stack names its own work. The
+ * status line is the heading plus short facts such as the PR status. The body
+ * is what happened: the agent's reply or question. With nothing to say there,
+ * the status line becomes the body, so neither platform shows an empty line.
+ */
+export function runPushCopy(input: {
+  heading: string;
+  projectName: string;
+  worktreeSummary: string | null;
+  branchName: string;
+  facts?: readonly (string | null | undefined)[];
+  detail?: string | null;
 }): PushCopy {
-  const title = `${input.workspaceName} — ${input.heading}`;
-  const task = taskTitleFromSummary(input.worktreeSummary) ?? input.branchName;
-  const body = input.details
-    .filter((detail): detail is string => Boolean(detail))
+  const title = taskTitle(input);
+  const status = [input.heading, ...(input.facts ?? [])]
+    .filter((part): part is string => Boolean(part))
     .join(DETAIL_SEPARATOR);
-  return body.length > 0
-    ? { title, subtitle: task, body }
-    : { title, body: task };
+  const detail = input.detail?.trim();
+  return detail
+    ? { title, subtitle: status, body: detail }
+    : { title, body: status };
 }
 
 function shortHash(value: string): string {
@@ -126,17 +150,24 @@ function shortHash(value: string): string {
 }
 
 /**
- * Opaque, bounded grouping keys. Pushes from one worktree share an iOS thread;
- * a newer push for the same chat replaces the older one (APNs collapse id,
- * Android tag). APNs caps the collapse id at 64 bytes, and client ids can be
- * up to 128 characters, so both keys are hashed.
+ * Opaque, bounded grouping keys. Pushes from one worktree share an iOS thread,
+ * and finished work shows one notification per task: a newer completion for
+ * the worktree replaces the older one (APNs collapse id, Android tag),
+ * whichever chat sent it. Pushes that need a person (`perChat`: failures and
+ * attention) collapse per chat instead, so a sibling chat finishing never
+ * hides a failure or a question still waiting. APNs caps the collapse id at
+ * 64 bytes, and client ids can be up to 128 characters, so both keys are
+ * hashed.
  */
 export function pushGrouping(
   clientWorktreeId: string,
   clientChatId: string,
+  perChat: boolean,
 ): { threadId: string; collapseKey: string } {
   return {
     threadId: `worktree-${shortHash(clientWorktreeId)}`,
-    collapseKey: `chat-${shortHash(`${clientWorktreeId}\u0000${clientChatId}`)}`,
+    collapseKey: perChat
+      ? `chat-${shortHash(`${clientWorktreeId}\u0000${clientChatId}`)}`
+      : `task-${shortHash(clientWorktreeId)}`,
   };
 }

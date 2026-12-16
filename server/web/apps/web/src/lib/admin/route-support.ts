@@ -10,8 +10,9 @@ export type RequireAdminApiResult =
 /** Universal transport-level guard for every `/api/admin/**` route. */
 export async function requireAdminApi(
   request: Request,
+  options?: Parameters<typeof requireAdmin>[1],
 ): Promise<RequireAdminApiResult> {
-  const auth = await requireAdmin(request);
+  const auth = await requireAdmin(request, options);
   if (!auth.ok) {
     return {
       ok: false,

@@ -24,6 +24,7 @@ export type ScheduleFeature =
   | 'push'
   | 'digests'
   | 'slack'
+  | 'linear-app'
   | 'transcript-storage';
 
 export const SCHEDULE_FEATURES: readonly ScheduleFeature[] = [
@@ -31,6 +32,7 @@ export const SCHEDULE_FEATURES: readonly ScheduleFeature[] = [
   'push',
   'digests',
   'slack',
+  'linear-app',
   'transcript-storage',
 ];
 
@@ -186,6 +188,15 @@ export const PUBLIC_SCHEDULES = [
     timeoutSeconds: 55,
     availability: 'optional',
     requires: 'slack',
+  },
+  {
+    id: 'bot-trigger-sweep',
+    schedule: '* * * * *',
+    timeZone: 'Etc/UTC',
+    target: { kind: 'route', path: 'bot-triggers/sweep' },
+    timeoutSeconds: 55,
+    availability: 'optional',
+    requires: 'linear-app',
   },
   {
     id: 'transcript-archive',

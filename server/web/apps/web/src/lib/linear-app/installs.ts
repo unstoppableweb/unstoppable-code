@@ -6,7 +6,9 @@
 // so a row's ciphertext cannot be replayed under another workspace, another
 // app or as the other token. `app-token.ts` refreshes the pair under the row
 // lock. A reinstall replaces the tokens and re-enables the row; a disable
-// (`app_revoked`, a rejected refresh token) clears them and keeps the row.
+// (`app_revoked`, a rejected refresh token) clears them and keeps the row,
+// and drops the workspace's queued trigger events in the same transaction
+// (CAN-10229).
 // Nothing here logs, and no error or return value carries a token.
 // ---------------------------------------------------------------------------
 
@@ -16,6 +18,7 @@ import {
   decryptSecret,
   encryptSecret,
 } from '@/lib/crypto/envelope-encryption';
+import { dropQueuedBotTriggerEventsInTx } from '@/lib/bot-triggers/outbox';
 import { isLinearId } from './config';
 
 export type LinearInstallDisabledReason =
@@ -63,7 +66,10 @@ export interface LinearAppInstallStore {
     readonly scopes: readonly string[];
     readonly installedAt: Date;
   }): Promise<void>;
-  /** Clears an enabled row's tokens; keeps the first reason on a repeat. */
+  /**
+   * Clears an enabled row's tokens, keeping the first reason on a repeat,
+   * and drops the workspace's queued trigger events, atomically.
+   */
   disable(
     organizationId: string,
     clientId: string,
@@ -180,9 +186,9 @@ export async function saveLinearAppInstall(
 }
 
 /**
- * Disables the workspace's install. Idempotent; a no-op when none exists.
- * For Linear's `OAuthApp` `revoked` webhook: CAN-10229 adds that caller and
- * the drop of the workspace's queued trigger events, in the same transaction.
+ * Disables the workspace's install and drops its queued trigger events, in
+ * one transaction (CAN-10220 R7). Idempotent; with no install it only drops.
+ * Linear's `OAuthApp` `revoked` webhook calls it (CAN-10229).
  */
 export async function disableLinearInstall(
   store: LinearAppInstallStore,
@@ -282,9 +288,16 @@ export const PRISMA_LINEAR_APP_INSTALL_STORE: LinearAppInstallStore = {
   },
   disable: async (organizationId, clientId, reason, at) => {
     const { prisma } = await import('@/lib/prisma');
-    await prisma.linearAppInstall.updateMany({
-      where: { organizationId, clientId, disabledAt: null },
-      data: disabledData(reason, at),
+    await prisma.$transaction(async (tx) => {
+      await tx.linearAppInstall.updateMany({
+        where: { organizationId, clientId, disabledAt: null },
+        data: disabledData(reason, at),
+      });
+      await dropQueuedBotTriggerEventsInTx(tx, {
+        source: 'linear',
+        realm: organizationId,
+        reason: 'uninstalled',
+      });
     });
   },
   withRefreshLock: async (organizationId, clientId, fn) => {
@@ -309,6 +322,11 @@ export const PRISMA_LINEAR_APP_INSTALL_STORE: LinearAppInstallStore = {
           await tx.linearAppInstall.updateMany({
             where: { organizationId, clientId, disabledAt: null },
             data: disabledData(reason, at),
+          });
+          await dropQueuedBotTriggerEventsInTx(tx, {
+            source: 'linear',
+            realm: organizationId,
+            reason: 'uninstalled',
           });
         },
       });

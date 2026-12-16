@@ -1,17 +1,20 @@
 function unwrapShellWrappedCommand(command: string): string {
   const trimmed = command.trim();
   const singleQuotedShellWrapMatch = trimmed.match(
-    /^\/bin\/\S+\s+-\S+\s+'((?:[^'\\]|\\.)*)'$/,
+    /^\/bin\/\S+\s+-\S+\s+'([^']*)'$/,
   );
   if (singleQuotedShellWrapMatch) {
-    return singleQuotedShellWrapMatch[1].replace(/\\(['"\\])/g, '$1');
+    return singleQuotedShellWrapMatch[1];
   }
 
   const doubleQuotedShellWrapMatch = trimmed.match(
     /^\/bin\/\S+\s+-\S+\s+"((?:[^"\\]|\\.)*)"$/,
   );
   if (doubleQuotedShellWrapMatch) {
-    return doubleQuotedShellWrapMatch[1].replace(/\\(['"\\])/g, '$1');
+    // The outer shell expands the payload even inside the inner command's
+    // single quotes. Only claim a file read when the path is literal.
+    if (/[$`]/.test(doubleQuotedShellWrapMatch[1])) return trimmed;
+    return decodeDoubleQuotedLiteral(doubleQuotedShellWrapMatch[1]);
   }
 
   const windowsCommandPrefixMatch = trimmed.match(
@@ -57,8 +60,6 @@ function unwrapWholeQuotedPayload(payload: string): string | null {
   return null;
 }
 
-const POWERSHELL_FILE_ARGUMENT_PATTERN = String.raw`(?:"([^"]+)"|'([^']+)'|([^\s;]+))`;
-const POWERSHELL_GET_CONTENT_COMMAND_PATTERN = String.raw`(?:Get-Content|gc|cat|type)`;
 const POWERSHELL_GET_CONTENT_NAMES = new Set([
   'get-content',
   'gc',
@@ -68,11 +69,7 @@ const POWERSHELL_GET_CONTENT_NAMES = new Set([
 const POWERSHELL_GET_CONTENT_ALIASES = new Set(['gc', 'cat', 'type']);
 const POWERSHELL_SELECT_OBJECT_NAMES = new Set(['select-object', 'select']);
 const POWERSHELL_IGNORED_SWITCHES = new Set(['force']);
-const POWERSHELL_IGNORED_VALUE_OPTIONS = new Set([
-  'encoding',
-  'erroraction',
-  'readcount',
-]);
+const POWERSHELL_IGNORED_VALUE_OPTIONS = new Set(['encoding', 'erroraction']);
 
 type ParsedPowerShellGetContent = {
   filePath: string;
@@ -85,13 +82,38 @@ type ParsedCodexReadLinesCommand =
   | { filePath: string; start: string; end: string }
   | { filePath: string; last: string };
 
-function getMatchedFileArgument(
+// The three captures are double quoted, single quoted and unquoted.
+const SHELL_PATH_PATTERN = String.raw`(?:"((?:[^"\\]|\\.)+)"|'([^']+)'|(\S+))`;
+const SED_RANGE = String.raw`(\d+),(\d+)p`;
+const SED_COMMAND = String.raw`sed\s+-n\s+(?:"${SED_RANGE}"|'${SED_RANGE}'|${SED_RANGE})`;
+const CAT_COMMAND = String.raw`cat\s+(?:--\s+)?${SHELL_PATH_PATTERN}`;
+const CAT_READ = new RegExp(String.raw`^${CAT_COMMAND}\s*$`);
+const SED_READ = new RegExp(
+  String.raw`^${SED_COMMAND}\s+${SHELL_PATH_PATTERN}\s*$`,
+);
+const CAT_SED_READ = new RegExp(
+  String.raw`^${CAT_COMMAND}\s+\|\s+${SED_COMMAND}\s*$`,
+);
+
+// After excluding substitutions and line continuations, only double quotes
+// and backslashes lose their escape inside a double-quoted shell word.
+function decodeDoubleQuotedLiteral(value: string): string {
+  return value.replace(/\\(["\\])/g, '$1');
+}
+
+function literalShellPath(
   match: RegExpMatchArray,
-  startIndex: number,
-): string {
-  return (
-    match[startIndex] ?? match[startIndex + 1] ?? match[startIndex + 2] ?? ''
-  );
+  index: number,
+): string | null {
+  const doubleQuoted = match[index];
+  const singleQuoted = match[index + 1];
+  const bare = match[index + 2];
+  if (doubleQuoted && /[$`]/.test(doubleQuoted)) return null;
+  if (bare && /[$`;&|<>*?\[\]{}'"\\]/.test(bare)) return null;
+  const path = doubleQuoted
+    ? decodeDoubleQuotedLiteral(doubleQuoted)
+    : (singleQuoted ?? bare);
+  return path && !path.startsWith('-') ? path : null;
 }
 
 function tokenizePowerShellCommand(command: string): string[] | null {
@@ -114,8 +136,15 @@ function tokenizePowerShellCommand(command: string): string[] | null {
       continue;
     }
 
+    // A variable in the path is dynamic even with -LiteralPath. Parse the
+    // assignment around Get-Content separately from its arguments.
+    if (char === '$' && quote !== "'") return null;
+    if (!quote && /[`;&<>,(){}\r\n]/.test(char)) return null;
+
     if (quote) {
       if (char === quote) {
+        // A doubled quote is a literal character in the path.
+        if (command[index + 1] === quote) return null;
         quote = null;
       } else {
         current += char;
@@ -200,6 +229,7 @@ function parsePowerShellGetContentTokens(
   }
 
   let filePath = '';
+  let literalPath = false;
   let first: string | undefined;
   let last: string | undefined;
   let raw = false;
@@ -224,6 +254,7 @@ function parsePowerShellGetContentTokens(
       if (!value || filePath.length > 0) {
         return null;
       }
+      literalPath = option === 'literalpath';
       filePath = value;
       index += 1;
       continue;
@@ -270,9 +301,8 @@ function parsePowerShellGetContentTokens(
     return null;
   }
 
-  if (filePath.length === 0) {
-    return null;
-  }
+  // PowerShell applies wildcards to -Path even when the path is quoted.
+  if (!filePath || (!literalPath && /[*?\[\]]/.test(filePath))) return null;
 
   return {
     filePath,
@@ -388,13 +418,8 @@ function parsePowerShellGetContentPipeline(
 function parseCodexCatCommand(command: string): string | null {
   const innerCommand = unwrapShellWrappedCommand(command).trim();
   const allowPowerShellAliases = isWindowsPowerShellWrappedCommand(command);
-  const catMatch = innerCommand.match(
-    /^cat\s+(?:--\s+)?(?:"([^"]+)"|'([^']+)'|(\S+))\s*$/,
-  );
-  const filePath = catMatch?.[1] ?? catMatch?.[2] ?? catMatch?.[3] ?? '';
-  if (filePath.length > 0) {
-    return filePath;
-  }
+  const catMatch = innerCommand.match(CAT_READ);
+  if (catMatch && !allowPowerShellAliases) return literalShellPath(catMatch, 1);
 
   const getContent = parsePowerShellGetContentCommand(innerCommand, {
     allowAliases: allowPowerShellAliases,
@@ -411,36 +436,20 @@ function parseCodexReadLinesCommand(
 ): ParsedCodexReadLinesCommand | null {
   const innerCommand = unwrapShellWrappedCommand(command).trim();
   const allowPowerShellAliases = isWindowsPowerShellWrappedCommand(command);
-  const rangePattern = String.raw`(\d+),(\d+)p`;
-  const filePattern = String.raw`(?:"([^"]+)"|'([^']+)'|(\S+))`;
-  const directSedMatch = innerCommand.match(
-    new RegExp(
-      String.raw`^sed\s+-n\s+(?:"${rangePattern}"|'${rangePattern}'|${rangePattern})\s+${filePattern}\s*$`,
-    ),
-  );
+  const directSedMatch = innerCommand.match(SED_READ);
   if (directSedMatch) {
     const start = directSedMatch[1] ?? directSedMatch[3] ?? directSedMatch[5];
     const end = directSedMatch[2] ?? directSedMatch[4] ?? directSedMatch[6];
-    const filePath =
-      directSedMatch[7] ?? directSedMatch[8] ?? directSedMatch[9] ?? '';
-    return filePath.length > 0 && start && end
-      ? { filePath, start, end }
-      : null;
+    const filePath = literalShellPath(directSedMatch, 7);
+    return filePath && start && end ? { filePath, start, end } : null;
   }
 
-  const pipedSedMatch = innerCommand.match(
-    new RegExp(
-      String.raw`^cat\s+(?:--\s+)?${filePattern}\s+\|\s+sed\s+-n\s+(?:"${rangePattern}"|'${rangePattern}'|${rangePattern})\s*$`,
-    ),
-  );
+  const pipedSedMatch = innerCommand.match(CAT_SED_READ);
   if (pipedSedMatch) {
-    const filePath =
-      pipedSedMatch[1] ?? pipedSedMatch[2] ?? pipedSedMatch[3] ?? '';
+    const filePath = literalShellPath(pipedSedMatch, 1);
     const start = pipedSedMatch[4] ?? pipedSedMatch[6] ?? pipedSedMatch[8];
     const end = pipedSedMatch[5] ?? pipedSedMatch[7] ?? pipedSedMatch[9];
-    return filePath.length > 0 && start && end
-      ? { filePath, start, end }
-      : null;
+    return filePath && start && end ? { filePath, start, end } : null;
   }
 
   const getContentPipeline = parsePowerShellGetContentPipeline(innerCommand, {
@@ -460,48 +469,25 @@ function parseCodexReadLinesCommand(
     return { filePath: getContent.filePath, last: getContent.last };
   }
 
-  const getContentCommandPattern = allowPowerShellAliases
-    ? POWERSHELL_GET_CONTENT_COMMAND_PATTERN
-    : 'Get-Content';
-  const getContentAssignmentMatch = innerCommand.match(
-    new RegExp(
-      String.raw`^\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*${getContentCommandPattern}(?:\s+-(?:Path|LiteralPath))?\s+${POWERSHELL_FILE_ARGUMENT_PATTERN}\s*;\s*\$\1\s*\[(\d+)\.\.(\d+)\]\s*$`,
-      'i',
-    ),
+  // Both $lines = Get-Content ...; $lines[a..b] and
+  // (Get-Content ...)[a..b] use the same path rules as a direct read.
+  const assignment = innerCommand.match(
+    /^\$([A-Za-z_]\w*)\s*=(.+?);\s*\$\1\s*\[(\d+)\.\.(\d+)\]$/i,
   );
-  if (getContentAssignmentMatch) {
-    const filePath = getMatchedFileArgument(getContentAssignmentMatch, 2);
-    const start = getContentAssignmentMatch[5]
-      ? incrementDecimalString(getContentAssignmentMatch[5])
-      : undefined;
-    const end = getContentAssignmentMatch[6]
-      ? incrementDecimalString(getContentAssignmentMatch[6])
-      : undefined;
-    return filePath.length > 0 && start && end
-      ? { filePath, start, end }
-      : null;
-  }
-
-  const getContentIndexMatch = innerCommand.match(
-    new RegExp(
-      String.raw`^\(\s*${getContentCommandPattern}(?:\s+-(?:Path|LiteralPath))?\s+${POWERSHELL_FILE_ARGUMENT_PATTERN}\s*\)\s*\[(\d+)\.\.(\d+)\]\s*$`,
-      'i',
-    ),
-  );
-  if (getContentIndexMatch) {
-    const filePath = getMatchedFileArgument(getContentIndexMatch, 1);
-    const start = getContentIndexMatch[4]
-      ? incrementDecimalString(getContentIndexMatch[4])
-      : undefined;
-    const end = getContentIndexMatch[5]
-      ? incrementDecimalString(getContentIndexMatch[5])
-      : undefined;
-    return filePath.length > 0 && start && end
-      ? { filePath, start, end }
-      : null;
-  }
-
-  return null;
+  const indexed =
+    assignment?.slice(2) ??
+    innerCommand.match(/^\((.+?)\)\s*\[(\d+)\.\.(\d+)\]$/)?.slice(1);
+  if (!indexed) return null;
+  const [reader, start, end] = indexed;
+  const source = parsePowerShellGetContentCommand(reader, {
+    allowAliases: allowPowerShellAliases,
+  });
+  if (!source || source.raw || source.first || source.last) return null;
+  return {
+    filePath: source.filePath,
+    start: incrementDecimalString(start),
+    end: incrementDecimalString(end),
+  };
 }
 
 function getSkillNameFromSkillPath(skillPath: string): string | null {
@@ -525,22 +511,14 @@ export function normalizeCommandReadToolBlock<
     input: string;
     display?: { toolName: string; input: string };
   },
->(block: T, options?: { literalPathsOnly?: boolean }): T {
+>(block: T): T {
   if (block.display) block = { ...block, ...block.display };
   if (block.toolName !== 'command') {
     return block;
   }
 
-  if (options?.literalPathsOnly && /[$`;&<>]/.test(block.input)) return block;
-
   const readLines = parseCodexReadLinesCommand(block.input);
   if (readLines) {
-    if (
-      options?.literalPathsOnly &&
-      (/[$`;&|<>*?\[\]{}]/.test(readLines.filePath) ||
-        readLines.filePath.startsWith('-'))
-    )
-      return block;
     const skillName = getSkillNameFromSkillPath(readLines.filePath);
     const lineRangeInput =
       'last' in readLines
@@ -571,13 +549,7 @@ export function normalizeCommandReadToolBlock<
   }
 
   const filePath = parseCodexCatCommand(block.input);
-  if (
-    !filePath ||
-    (options?.literalPathsOnly &&
-      (/[$`;&|<>*?\[\]{}]/.test(filePath) || filePath.startsWith('-')))
-  ) {
-    return block;
-  }
+  if (!filePath) return block;
 
   const skillName = getSkillNameFromSkillPath(filePath);
   if (skillName) {

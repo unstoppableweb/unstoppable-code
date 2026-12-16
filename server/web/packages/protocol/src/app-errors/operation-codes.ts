@@ -15,7 +15,11 @@ export interface OperationCodePresentation {
   /** `none` only when the code proves nothing changed; the failure must claim it too. */
   readonly effects: 'none' | 'unknown';
   /** The directive the code is emitted with; a failure carrying another one misses. */
-  readonly retry: 'never' | 'same_request' | 'same_idempotency_key';
+  readonly retry:
+    | 'never'
+    | 'same_request'
+    | 'same_idempotency_key'
+    | 'after_refresh';
   readonly appErrorCode: AppErrorCode;
 }
 
@@ -96,10 +100,12 @@ const daemonOutage = (
 // a terminal instead of opening it in process (PR 7.11f), a Files read on
 // its legacy IPC rejection only (PR 7.11i), pull request writes on their
 // IPC marker only (PR 7.11bg), and a script run or definition read on its IPC
-// marker only.
+// marker only. A project's metadata save (`core.workspace.update` or
+// `.reorder`) before the send, keyed by main (CAN-10226).
 const DAEMON_OUTAGE_PRESENTATIONS: Readonly<
   Record<
     | 'core.worktree.branchRename.daemonUnavailable'
+    | 'core.workspace.metadata.daemonUnavailable'
     | 'core.panelLayout.daemonUnavailable'
     | 'core.worktree.settings.daemonUnavailable'
     | 'worker.terminal.daemonUnavailable'
@@ -114,6 +120,9 @@ const DAEMON_OUTAGE_PRESENTATIONS: Readonly<
   >
 > = Object.freeze({
   'core.worktree.branchRename.daemonUnavailable': daemonOutage(
+    'same_idempotency_key',
+  ),
+  'core.workspace.metadata.daemonUnavailable': daemonOutage(
     'same_idempotency_key',
   ),
   'core.panelLayout.daemonUnavailable': daemonOutage('same_request', 'unknown'),
@@ -149,6 +158,30 @@ export const OPERATION_CODE_PRESENTATIONS: ReadonlyMap<
   ...Object.entries(MCP_REF_REWRITE_PRESENTATIONS),
   ...Object.entries(ANNOTATION_PRESENTATIONS),
   ...Object.entries(DAEMON_OUTAGE_PRESENTATIONS),
+  // A window's or bridge's project metadata save main sent without a definite
+  // answer, or a save whose later part failed after an earlier one committed
+  // (CAN-10226): refresh before deciding again.
+  [
+    'core.workspace.metadata.outcomeUnknown',
+    {
+      status: 'unavailable',
+      effects: 'unknown',
+      retry: 'after_refresh',
+      appErrorCode: 'external.project_change_maybe_saved',
+    },
+  ],
+  // The same save refused before the send because the attached daemon
+  // doesn't serve it, or not at the revision it needs, such as an older
+  // daemon after an update (CAN-10226): nothing sent, never retried.
+  [
+    'core.workspace.metadata.daemonUnserved',
+    {
+      status: 'capability_unavailable',
+      effects: 'none',
+      retry: 'never',
+      appErrorCode: 'external.background_service_unavailable',
+    },
+  ],
   [
     'core.config.conditionalSaveUnsent',
     {

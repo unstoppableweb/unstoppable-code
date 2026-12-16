@@ -630,6 +630,8 @@ export async function updateWebCoreWorkspace(
   } = params.patch;
   const unserved = Object.keys(rest);
   if (unserved.length > 0) throw unsupported(unserved);
+  // The cloud has no separate Cowork kind to check it against.
+  if (params.requireKind !== undefined) throw notServed(['requireKind']);
   // The REST route's own validation, so both surfaces accept the same values.
   const parsed = parseWorkspaceSettingsPatch(
     sent({ name, color, hostModeEnabled, hostPorts, egressAllowedHosts }),

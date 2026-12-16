@@ -12,6 +12,10 @@ import { requireNonPersonalOrganization } from '@/lib/teams/personal-organizatio
 // zod) and explicit enum maps (no `as` casting).
 // ---------------------------------------------------------------------------
 
+import {
+  AGENT_TURN_SOURCES,
+  type AgentTurnSource,
+} from '@canopy/protocol/observability';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   RUN_SHARE_ID_SUFFIX,
@@ -128,6 +132,7 @@ import {
   ProductActivitySurfaceSource,
   TelemetryAgentProvider,
   TelemetryChatMode as PrismaChatMode,
+  TelemetryTurnSource as PrismaTurnSource,
   TelemetryEventType as PrismaEventType,
   TelemetryTurnStatus as PrismaTurnStatus,
   ToolCategory,
@@ -419,6 +424,12 @@ const STATUS_MAP: Record<TelemetryTurnStatus, PrismaTurnStatus> = {
 const CHAT_MODE_MAP: Record<TelemetryChatMode, PrismaChatMode> = {
   canopy: PrismaChatMode.CANOPY,
   terminal: PrismaChatMode.TERMINAL,
+};
+
+const TURN_SOURCE_MAP: Record<AgentTurnSource, PrismaTurnSource> = {
+  person: PrismaTurnSource.PERSON,
+  agent: PrismaTurnSource.AGENT,
+  continuation: PrismaTurnSource.CONTINUATION,
 };
 
 const WORKSPACE_TYPE_MAP: Record<TelemetryWorkspaceType, WorkspaceType> = {
@@ -1130,6 +1141,8 @@ function parseTurn(value: unknown, bodyMaxBytes: number): TelemetryTurnPayload {
       'clientPipelineExecutionId',
       MAX_TELEMETRY_CLIENT_ID_LENGTH,
     ),
+    turnSource: optEnum(value, 'turnSource', AGENT_TURN_SOURCES),
+    awaitingWake: optBool(value, 'awaitingWake') === true ? true : undefined,
     summary: optByteLimitedString(
       value,
       'summary',
@@ -1808,6 +1821,8 @@ interface TurnMetadataColumns {
   clientRepoId: string | null;
   clientPipelineId: string | null;
   clientPipelineExecutionId: string | null;
+  turnSource: PrismaTurnSource | null;
+  awaitingWake: boolean;
   aiCreditsRouted: boolean | null;
   providerAccountKey: string | null;
   providerAccountEmail: string | null;
@@ -1856,6 +1871,8 @@ function buildTurnMetadata(turn: TelemetryTurnPayload): TurnMetadataColumns {
     clientRepoId: turn.clientRepoId ?? null,
     clientPipelineId: turn.clientPipelineId ?? null,
     clientPipelineExecutionId: turn.clientPipelineExecutionId ?? null,
+    turnSource: turn.turnSource ? TURN_SOURCE_MAP[turn.turnSource] : null,
+    awaitingWake: turn.awaitingWake === true,
     aiCreditsRouted: turn.aiCreditsRouted ?? null,
     providerAccountKey: turn.providerAccountKey ?? null,
     providerAccountEmail: turn.providerAccountEmail ?? null,
@@ -2133,6 +2150,7 @@ async function upsertTurn(
       contentHash: true,
       modelRoutingJson: true,
       memoryExcluded: true,
+      awaitingWake: true,
       ...OWNER_SELECT,
     },
   });
@@ -2166,6 +2184,9 @@ async function upsertTurn(
       data: {
         memoryExcluded: existing.memoryExcluded || memoryExcluded,
         ...metadata,
+        // Sticky: a re-upload after the armed watcher fired must not make the
+        // turn look finished while its continuation is still running.
+        awaitingWake: existing.awaitingWake || metadata.awaitingWake,
         ...(turn.summary !== undefined ? { summary: turn.summary } : {}),
         ...bodyWrite,
         // CAN-2622: a body lives in exactly one place. When an amend writes a

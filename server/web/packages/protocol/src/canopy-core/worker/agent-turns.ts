@@ -68,6 +68,11 @@ export const WORKER_AGENT_TURN_WAIT_RESOLUTIONS = [
 ] as const;
 export type WorkerAgentTurnWaitResolution =
   (typeof WORKER_AGENT_TURN_WAIT_RESOLUTIONS)[number];
+/** The bounds of a question wait's body and of its answers (CAN-9909 S2). */
+export const WORKER_AGENT_TURN_QUESTION_LIMITS = Object.freeze({
+  questions: 20,
+  bytes: 65_536,
+});
 
 const id = z.string().min(1).max(512);
 const count = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
@@ -375,6 +380,30 @@ const transcriptPayload = WorkerCodeGraphJsonValueSchema.refine(
   { message: 'The transcript payload is too large.' },
 );
 
+function fitsQuestion(value: unknown): boolean {
+  try {
+    return (
+      utf8.encode(JSON.stringify(value)).byteLength <=
+      WORKER_AGENT_TURN_QUESTION_LIMITS.bytes
+    );
+  } catch {
+    return false;
+  }
+}
+/** What a `question` wait asks, so a core in another process can show it. */
+export const WorkerAgentTurnQuestionSchema = z
+  .strictObject({
+    questions: z
+      .array(WorkerCodeGraphJsonValueSchema)
+      .min(1)
+      .max(WORKER_AGENT_TURN_QUESTION_LIMITS.questions),
+    toolUseId: id.optional(),
+  })
+  .refine(fitsQuestion, { message: 'The question is too large.' });
+export type WorkerAgentTurnQuestion = z.output<
+  typeof WorkerAgentTurnQuestionSchema
+>;
+
 const eventBase = { turnRunId: id, sequence: count };
 export const WorkerAgentTurnEventSchema = z.discriminatedUnion('kind', [
   z.strictObject({ ...eventBase, kind: z.literal('accepted') }),
@@ -391,6 +420,8 @@ export const WorkerAgentTurnEventSchema = z.discriminatedUnion('kind', [
     kind: z.literal('wait_opened'),
     waitId: id,
     waitKind: z.enum(WORKER_AGENT_TURN_WAIT_KINDS),
+    /** Only on a `question` wait, and optional there (CAN-9909 S2). */
+    question: WorkerAgentTurnQuestionSchema.optional(),
   }),
   z.strictObject({
     ...eventBase,
@@ -763,7 +794,7 @@ export const WORKER_AGENT_RUN_STREAM_DEFINITIONS = defineCanopyStreamRegistry(
     'worker.agent.turn.events': defineCanopyStream({
       plane: 'worker',
       domain: 'agent',
-      version: 1,
+      version: 2,
       placement: 'target-selectable',
       idempotency: 'inherent',
       requiredGrants: [WORKER_AGENT_GRANTS.execute],

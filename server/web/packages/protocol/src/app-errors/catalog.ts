@@ -309,6 +309,18 @@ export const APP_ERROR_CATALOG = {
     summary: 'State changed',
     status: 409,
   },
+  // A project save main sent without a definite answer, or one whose later
+  // part failed after an earlier part committed (CAN-10226). Refresh first:
+  // the same change made again could apply twice.
+  'external.project_change_maybe_saved': {
+    kind: 'external',
+    recovery: 'fix_first',
+    copy: {
+      title: 'This project change may have been saved.',
+      description: 'Check the project before trying again.',
+    },
+    summary: 'Project change may have been saved',
+  },
   'external.worktree_branch_name_taken': {
     kind: 'external',
     recovery: 'fix_first',

@@ -1,12 +1,11 @@
 import type { RemoteControlChatMessage } from '@canopy/protocol/remote-control/shell';
 import {
   NO_TOOL_APPROVAL_WAIT,
-  isAskUserQuestionToolName,
   isTurnTimerPaused,
-  readToolCallResult,
   type ToolApprovalWait,
 } from '@canopy/ui-shared/components';
 import { normalizeChatMessageParts } from './ChatMessageView';
+import { isPendingQuestion } from './clean-turn-steps';
 
 /** Every pending call of a paused turn waits. */
 const PAUSED_TURN_WAIT: ToolApprovalWait = {
@@ -26,19 +25,7 @@ function readNumber(value: unknown): number | undefined {
 /** A question still waiting on its answer holds the turn for its own form. */
 function awaitsAnswer(messages: readonly RemoteControlChatMessage[]): boolean {
   return messages.some((message) =>
-    normalizeChatMessageParts(message.parts ?? []).some((part) => {
-      if (part.kind !== 'tool_use' || !isRecord(part.data)) return false;
-      const toolName =
-        typeof part.data.toolName === 'string'
-          ? part.data.toolName
-          : typeof part.data.name === 'string'
-            ? part.data.name
-            : '';
-      return (
-        isAskUserQuestionToolName(toolName) &&
-        readToolCallResult(part.data.result) === null
-      );
-    }),
+    normalizeChatMessageParts(message.parts ?? []).some(isPendingQuestion),
   );
 }
 

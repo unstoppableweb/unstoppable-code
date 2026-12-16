@@ -1,5 +1,6 @@
 import type { NotificationSpaceProvenance } from '../space-notifications';
 import type { ModelRoutingAttributionV1 } from '../model-routing';
+import type { AgentTurnSource } from '../observability';
 
 /** The caller no longer has USE access to the bound source project. */
 export const TELEMETRY_TRACKED_SOURCE_ACCESS_DENIED_CODE =
@@ -560,6 +561,18 @@ export interface TelemetryTurnPayload {
   clientRepoId?: string;
   clientPipelineId?: string;
   clientPipelineExecutionId?: string;
+  /**
+   * Who started the turn (`AgentTurnSource`). Only a `person` turn, or a
+   * `continuation` of one, may send a completion push. Absent from older
+   * desktops, which keep the previous behavior.
+   */
+  turnSource?: AgentTurnSource;
+  /**
+   * The turn armed a watcher or wakeup for its own chat, so the agent will pick
+   * the work up again and this completion is not the end of it. Emitted only
+   * when true.
+   */
+  awaitingWake?: true;
   /** Plaintext search abstract; scrubbed client-side per CAN-374. */
   summary?: string;
   /** Sensitive free-text; encrypted at rest server-side. */

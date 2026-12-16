@@ -17,6 +17,8 @@ import {
   keyedOperationErrorSchema,
 } from '../shared';
 import { CATALOG_GRANTS } from './operations';
+import { McpServerStatusEntrySchema } from './mcp-server-schemas';
+import { PipelinePackageReadinessRequirementSchema } from '../pipeline/packages';
 
 const IdSchema = z.string().min(1).max(512);
 const Keyed = CanopyRequestMetadataSchema.extend({ idempotencyKey: IdSchema });
@@ -431,5 +433,85 @@ export const CORE_CATALOG_SKILL_INSTRUCTION_DEFINITIONS =
       params: CatalogSkillUpdatesCheckParamsSchema,
       result: CatalogSkillUpdatesCheckResultSchema,
       error: keyedOperationErrorSchema(CORE_CATALOG_SKILL_CODES.updatesCheck),
+    }),
+  });
+
+/** The most rows the public publisher skill catalog may hold on the wire (CAN-9911). */
+export const CATALOG_SKILL_PUBLISHER_MAX_ROWS = 5000;
+
+export const CatalogSkillPublisherListParamsSchema = z.strictObject({
+  _meta: CanopyQueryRequestMetadataSchema.optional(),
+});
+/** The public publisher catalog as the cloud lists it; no install state. */
+export const CatalogSkillPublisherListResultSchema = z.strictObject({
+  skills: z
+    .array(
+      z.strictObject({
+        externalId: z.string().uuid(),
+        name: z.string().min(1).max(512),
+        description: z.string().max(65_536),
+        publisher: z.string().min(1).max(512),
+      }),
+    )
+    .max(CATALOG_SKILL_PUBLISHER_MAX_ROWS),
+});
+
+/** As many dependencies, and as long a name, as main's request admits. */
+export const CATALOG_SKILL_DEPENDENCIES_MAX = 50;
+export const CatalogSkillDependencyReadinessParamsSchema = z.strictObject({
+  dependencies: z
+    .array(
+      z.strictObject({
+        kind: z.enum(['mcp', 'plugin']),
+        name: z.string().min(1).max(200),
+      }),
+    )
+    .max(CATALOG_SKILL_DEPENDENCIES_MAX),
+  _meta: CanopyQueryRequestMetadataSchema.optional(),
+});
+export const CatalogSkillDependencyReadinessResultSchema = z.strictObject({
+  readiness: z.strictObject({
+    status: z.enum(['ready', 'setup_required']),
+    requirements: z
+      .array(PipelinePackageReadinessRequirementSchema)
+      .max(CATALOG_SKILL_DEPENDENCIES_MAX),
+  }),
+  /**
+   * The local MCP server statuses the answer read, one per named server
+   * found, so the desktop can tell when its own health or sign-in state
+   * would read them differently.
+   */
+  mcpStatuses: z
+    .array(McpServerStatusEntrySchema)
+    .max(CATALOG_SKILL_DEPENDENCIES_MAX),
+});
+
+/**
+ * Served by core-daemon only, to the launching desktop's peer (CAN-9911);
+ * kept out of the composed registries and the desktop dispatcher.
+ */
+export const CORE_CATALOG_SKILL_PEER_QUERY_DEFINITIONS =
+  defineCanopyQueryRegistry('core', {
+    'core.catalog.skill.publisher.list': defineCanopyQuery({
+      plane: 'core',
+      domain: 'catalog',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: [CATALOG_GRANTS.read],
+      params: CatalogSkillPublisherListParamsSchema,
+      result: CatalogSkillPublisherListResultSchema,
+      error: inherentOperationErrorSchema(CORE_CATALOG_SKILL_CODES.list),
+    }),
+    'core.catalog.skill.dependencyReadiness.get': defineCanopyQuery({
+      plane: 'core',
+      domain: 'catalog',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: [CATALOG_GRANTS.read],
+      params: CatalogSkillDependencyReadinessParamsSchema,
+      result: CatalogSkillDependencyReadinessResultSchema,
+      error: inherentOperationErrorSchema(CORE_CATALOG_SKILL_CODES.list),
     }),
   });

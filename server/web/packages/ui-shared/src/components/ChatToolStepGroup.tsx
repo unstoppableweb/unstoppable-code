@@ -1,11 +1,10 @@
 'use client';
 
 import {
-  createContext,
   memo,
-  useContext,
   useEffect,
   useLayoutEffect,
+  useRef,
   useState,
   type JSX,
   type ReactNode,
@@ -22,32 +21,15 @@ import type { ChatToolStepLive } from './chat/live-tool-activity';
 import { TOOL_APPROVAL_WAITING_LABEL } from './chat/tool-approval-wait';
 import { TurnOutcomeWords } from './chat/TurnOutcomeWords';
 
-/**
- * How long new words carry their wipe mark: the wipe's 360ms
- * (`canopy-step-words-in` in the tokens CSS) and a frame to spare.
- */
+/** Clear each mark after its last frame, even when offscreen CSS is paused. */
 const WORDS_ARRIVING_MS = 400;
-
-/**
- * Set by a turn's timer footer row (`TurnFooterRow`) around its status line
- * ("Thinking", "Running pnpm test"), host-supplied or default: the line there
- * is a minor info line, so its own row takes the chat meta text style. Only
- * the group's head line reads it; the steps it opens to keep their tool-step
- * style.
- */
-export const TurnFooterStatusLineContext = createContext(false);
+const LIVE_REVEAL_MS = 900;
 
 /**
  * One transcript row standing in for a run of agent steps (tool calls, and
  * thinking when the host counts it). Closed, it reads like "Searched 3 times,
- * read 4 files"; while a call still runs, its label and a spinner follow the
- * summary. Opening it shows every step (`children`), as the host renders
- * them, and they keep updating while the turn runs.
- *
- * `liveSteps` (CAN-4274) are the newest steps of a run the turn is still
- * adding to; they show under the closed row instead of the running label,
- * since their own row already spins. Hosts own segmentation and the summary
- * text; this component is display only.
+ * read 4 files". A live call takes the summary's place. Opening the row
+ * shows every step (`children`), which keeps updating while the turn runs.
  *
  * Under the clean chat look a run is every step between two replies, drawn
  * as one closed line (see `groupCleanSteps`).
@@ -57,10 +39,7 @@ export const ChatToolStepGroup = memo(function ChatToolStepGroup({
   forceExpanded = false,
   forceExpandedFor,
   openRequest,
-  liveSteps,
-  hiddenSteps,
-  collapsedStepCount,
-  trailingActivity,
+  thoughtsOnly = false,
   children,
   icon,
   failedCount = 0,
@@ -87,14 +66,8 @@ export const ChatToolStepGroup = memo(function ChatToolStepGroup({
    * a step and the person can still close the group.
    */
   openRequest?: object;
-  /** The newest steps, shown under the closed row while the run is live. */
-  liveSteps?: ReactNode;
-  /** Only the hidden prefix, so expanding leaves the recent rows mounted. */
-  hiddenSteps?: ReactNode;
-  /** A summary must stand for at least two calls, never one. */
-  collapsedStepCount?: number;
-  /** Current activity after the visible recent calls. */
-  trailingActivity?: ReactNode;
+  /** Keep completed thoughts directly expandable when no other steps ran. */
+  thoughtsOnly?: boolean;
   /** Every step in the run, rendered when the group is open. */
   children?: ReactNode;
   /**
@@ -115,11 +88,9 @@ export const ChatToolStepGroup = memo(function ChatToolStepGroup({
    */
   interruptedCount?: number;
   /**
-   * Clean chat look: the run is the running turn's tail. Its line shimmers
-   * what the turn is doing now ("Running pnpm test", "Thinking") instead of
-   * the summary, in the same place, so nothing moves as steps arrive. A
-   * call waiting for approval says so ("Waiting to run pnpm test") and holds
-   * still.
+   * The last run shimmers what the turn is doing now in place of its
+   * summary. A call waiting for approval holds its own run still and
+   * visible, even when a reply or visual follows it.
    */
   live?: ChatToolStepLive;
   /**
@@ -134,16 +105,6 @@ export const ChatToolStepGroup = memo(function ChatToolStepGroup({
   bareChildren?: boolean;
 }): JSX.Element {
   const [open, setOpen] = useState<boolean | null>(null);
-  const footerLine = useContext(TurnFooterStatusLineContext);
-  // The steps under a footer line are ordinary steps again.
-  const asSteps = (node: ReactNode): ReactNode =>
-    footerLine ? (
-      <TurnFooterStatusLineContext.Provider value={false}>
-        {node}
-      </TurnFooterStatusLineContext.Provider>
-    ) : (
-      node
-    );
   // A host reveal opens the group as saved state, so it can be closed again.
   useLayoutEffect(() => {
     if (openRequest) setOpen(true);
@@ -157,58 +118,46 @@ export const ChatToolStepGroup = memo(function ChatToolStepGroup({
 
   // What the line shows: `live`, held long enough to read (see the hook).
   const shown = useHeldLiveActivity(live);
-  // The words are one element per thing said, so new words wipe in from the
-  // left: a call after "Thinking", the next call, the run's summary. Only a
-  // change wipes. A line is drawn as it is when it mounts, live or settled:
-  // an entrance would replay on every return to a running chat. The mark
-  // comes off once the wipe is over, or a row that left the view (where
-  // animations are dropped) would play it again on its way back.
+  // Keep the last committed words, including edits under the same id. Only
+  // switching activities reveals a new line. Mounts and approvals are instant.
   const wordsKey = shown === undefined ? 'summary' : `live:${shown.id ?? ''}`;
-  const [seenKey, setSeenKey] = useState(wordsKey);
-  const [arrivingKey, setArrivingKey] = useState<string | null>(null);
-  if (seenKey !== wordsKey) {
-    setSeenKey(wordsKey);
-    setArrivingKey(wordsKey);
-  }
+  const previous = useRef({ key: wordsKey, shown });
+  const [arrival, setArrival] = useState<{
+    key: string;
+    from?: ReactNode;
+  }>();
+  useLayoutEffect(() => {
+    const last = previous.current;
+    previous.current = { key: wordsKey, shown };
+    if (shown?.waiting || last.shown?.waiting) {
+      setArrival(undefined);
+    } else if (last.key !== wordsKey) {
+      setArrival({
+        key: wordsKey,
+        from: shown && last.shown && (
+          <StepTenseProvider value="running">
+            {last.shown.label}
+          </StepTenseProvider>
+        ),
+      });
+    }
+  }, [wordsKey, shown]);
   useEffect(() => {
-    if (arrivingKey === null) return undefined;
+    if (!arrival) return undefined;
     const timer = window.setTimeout(
-      () => setArrivingKey(null),
-      WORDS_ARRIVING_MS,
+      () => setArrival(undefined),
+      arrival.from ? LIVE_REVEAL_MS : WORDS_ARRIVING_MS,
     );
     return (): void => window.clearTimeout(timer);
-  }, [arrivingKey]);
-  const arriving = arrivingKey === wordsKey ? '' : undefined;
+  }, [arrival]);
+  const reveal =
+    arrival?.key === wordsKey && arrival.from ? arrival : undefined;
+  const arriving = arrival?.key === wordsKey && !reveal ? '' : undefined;
 
-  if (collapsedStepCount !== undefined && collapsedStepCount < 2) {
+  if (thoughtsOnly && !live) {
     return (
       <div className={STEP_GROUP_BODY_CLASS} data-testid="chat-tool-step-live">
-        {asSteps(
-          <>
-            {children}
-            {trailingActivity}
-          </>,
-        )}
-        {trailingActivity == null && shown?.showWhenUngrouped && (
-          <div className={`flex min-w-0 max-w-full${inset ? ' px-3' : ''}`}>
-            <StepRow
-              prioritizeDetail
-              step
-              label={
-                <span
-                  key={wordsKey}
-                  className="canopy-step-words"
-                  data-arriving={arriving}
-                >
-                  {shown.label}
-                </span>
-              }
-              icon={shown.icon}
-              running
-              meta={footerLine}
-            />
-          </div>
-        )}
+        {children}
       </div>
     );
   }
@@ -225,15 +174,12 @@ export const ChatToolStepGroup = memo(function ChatToolStepGroup({
       data-tool-approval={waiting ? 'waiting' : undefined}
     >
       {/* A live line keeps a step row's 32px with or without an icon, so
-          nothing under it moves when "Thinking" gives way to a call. The
-          turn footer's own row already holds its height. */}
+          nothing under it moves when "Thinking" gives way to a call. */}
       <div
-        className={`flex min-w-0 max-w-full${inset ? ' px-3' : ''}${shown !== undefined && !footerLine ? ' min-h-8 items-center' : ''}`}
+        className={`flex min-w-0 max-w-full${inset ? ' px-3' : ''}${shown !== undefined ? ' min-h-8 items-center' : ''}`}
       >
         <StepRow
-          prioritizeDetail
           step={shown !== undefined}
-          meta={footerLine}
           icon={shown === undefined ? icon : shown.icon}
           label={
             <span
@@ -251,7 +197,7 @@ export const ChatToolStepGroup = memo(function ChatToolStepGroup({
               )}
             </span>
           }
-          detail={
+          status={
             waiting ? (
               <span data-testid="chat-tool-step-waiting">
                 {TOOL_APPROVAL_WAITING_LABEL}
@@ -269,6 +215,7 @@ export const ChatToolStepGroup = memo(function ChatToolStepGroup({
             ) : undefined
           }
           running={shown !== undefined && !waiting}
+          reveal={reveal}
           expandable={expandable}
           isOpen={isOpen}
           onToggle={(): void => setOpen(!isOpen)}
@@ -283,26 +230,7 @@ export const ChatToolStepGroup = memo(function ChatToolStepGroup({
           }
           data-chat-reveal-body=""
         >
-          {asSteps(hiddenSteps ?? children)}
-        </div>
-      ) : null}
-      {liveSteps !== undefined ? (
-        // "Show only recent steps": the newest steps stay in view under
-        // the closed line while the run is live.
-        <div
-          className={
-            inset && bareChildren
-              ? STEP_GROUP_INSET_NESTED_BODY_CLASS
-              : STEP_GROUP_NESTED_BODY_CLASS
-          }
-          data-testid="chat-tool-step-live"
-        >
-          {asSteps(
-            <>
-              {liveSteps}
-              {trailingActivity}
-            </>,
-          )}
+          {children}
         </div>
       ) : null}
     </div>

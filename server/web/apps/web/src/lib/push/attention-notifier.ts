@@ -55,7 +55,7 @@ const REASON_TO_DB = {
 } as const;
 
 function attentionCopy(transition: AttentionTransition): PushCopy {
-  const suffix = (() => {
+  const heading = (() => {
     switch (transition.reason) {
       case 'tool_approval':
         return 'Needs your approval';
@@ -78,11 +78,11 @@ function attentionCopy(transition: AttentionTransition): PushCopy {
     transition.reason !== 'plan_review' &&
     transition.reason !== 'auth_required';
   return runPushCopy({
-    workspaceName: transition.workspaceName,
-    heading: suffix,
+    heading,
+    projectName: transition.workspaceName,
     worktreeSummary: transition.worktreeSummary,
     branchName: transition.branchName,
-    details: [showDetail ? transition.detail : null],
+    detail: showDetail ? transition.detail : null,
   });
 }
 

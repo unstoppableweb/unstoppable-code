@@ -169,5 +169,28 @@ export {
 export {
   BotTriggersPanel,
   type BotTriggersPanelProps,
+  type BotWebhookHost,
 } from './triggers/BotTriggersPanel';
-export { BOT_TRIGGERS_COPY } from './bots-copy';
+export {
+  linearConnectionPort,
+  linearConnectionState,
+  SIGNED_OUT_LINEAR_CONNECTION,
+  useLinearTriggerConnection,
+  type LinearConnectionPort,
+  type LinearConnectionState,
+  type LinearConnectRefusal,
+  type LinearTriggerConnection,
+} from './triggers/linear-connection';
+export { BOT_CONVERSATIONS_COPY, BOT_TRIGGERS_COPY } from './bots-copy';
+export {
+  BOT_PRIMARY_CONVERSATION_KEY,
+  BotConversationsButton,
+  BotConversationsPanel,
+  BotNewChatButton,
+  botConversationsCount,
+  type BotConversation,
+  type BotConversationSource,
+  type BotConversationsButtonProps,
+  type BotConversationsPanelProps,
+  type BotNewChatButtonProps,
+} from './BotConversationsPanel';

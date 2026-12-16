@@ -13,6 +13,11 @@ import {
   type HoverCardTriggerProps,
 } from '../../primitives/HoverCard';
 import { CHAT_META_TEXT_CLASS } from '../../primitives/control-button-shared';
+import { parseBotTriggerWatcherKind } from '@canopy/protocol/bots/bot-triggers';
+import {
+  BOT_TRIGGER_SOURCE_ICONS,
+  BOT_TRIGGER_SOURCE_NAMES,
+} from './BotTriggerEventRow';
 
 interface WatcherFiredTitleProps {
   watcherFired: ChatWatcherFiredInfo;
@@ -36,9 +41,19 @@ export const WatcherFiredTitle = memo(function WatcherFiredTitle({
 }: WatcherFiredTitleProps): JSX.Element {
   const inline = layout === 'inline';
   const combinedWatchers = watcherFired.combinedWatchers;
+  // CAN-10217: a Bot trigger event names its source, not a watcher.
+  const trigger = combinedWatchers?.length
+    ? null
+    : parseBotTriggerWatcherKind(watcherFired.kind);
   const title = combinedWatchers?.length
     ? watcherFired.kind
-    : `${watcherFired.kind} watcher has fired`;
+    : trigger !== null
+      ? `${BOT_TRIGGER_SOURCE_NAMES[trigger.source]} event${trigger.caughtUp ? ' (caught up)' : ''}`
+      : `${watcherFired.kind} watcher has fired`;
+  const Glyph =
+    trigger === null
+      ? AppAdvisorWatcherIcon
+      : BOT_TRIGGER_SOURCE_ICONS[trigger.source];
   const titleRow = (
     <span
       data-testid="watcher-fired-title"
@@ -50,7 +65,7 @@ export const WatcherFiredTitle = memo(function WatcherFiredTitle({
           : `pb-1 flex items-center gap-1.5 ${CHAT_META_TEXT_CLASS}`
       }${combinedWatchers?.length ? ' cursor-help' : ''}`}
     >
-      <AppAdvisorWatcherIcon size="sm" className="shrink-0" />
+      <Glyph size="sm" className="shrink-0" />
       {/* The kind names the watched chat and project: mask it, as titles are. */}
       <span
         className={inline ? `truncate ${REPLAY_MASK_CLASS}` : REPLAY_MASK_CLASS}

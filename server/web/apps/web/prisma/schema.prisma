@@ -381,6 +381,7 @@ model User {
   mcpOAuthPendingFlows              McpOAuthPendingFlow[]
   agentConnections                  AgentConnection[]
   channelAccountLinks               ChannelAccountLink[]
+  botTriggerOutboxEvents            BotTriggerOutboxEvent[]
   channelInterestProfiles           ChannelInterestProfile[]
   channelLinkAttempts               ChannelLinkAttempt[]
   channelDispatches                 ChannelDispatch[]
@@ -582,9 +583,8 @@ model User {
   /// with a team or organization the user is in. On by default, including the
   /// users that existed before the column (the migration default backfills).
   artifactShareEmailsEnabled    Boolean                        @default(true) @map("artifact_share_emails_enabled")
-  /// Account → Appearance → "Chat detail" (`detailed`, `recent` or
-  /// `compact`, from `@canopy/protocol/chat-detail`). Null until the user
-  /// chooses, which reads as the default level.
+  /// Account → Appearance → Chat detail. Null or unrecognized values use
+  /// the default from @canopy/protocol/chat-detail.
   chatDetail                    String?                        @map("chat_detail") @db.VarChar(16)
   /// Account → Appearance → "When a turn is running" (`steer` or `queue`,
   /// from `@canopy/protocol/remote-control/shell`, CAN-7352). Null until the
@@ -3979,6 +3979,12 @@ enum TelemetryChatMode {
   TERMINAL
 }
 
+enum TelemetryTurnSource {
+  PERSON
+  AGENT
+  CONTINUATION
+}
+
 enum ToolCategory {
   THINKING
   BASH
@@ -4344,6 +4350,12 @@ model TranscriptTurn {
   clientRepoId              String? @map("client_repo_id") @db.VarChar(128)
   clientPipelineId          String? @map("client_pipeline_id") @db.VarChar(128)
   clientPipelineExecutionId String? @map("client_pipeline_execution_id") @db.VarChar(128)
+  /// Who started the turn. Only a PERSON turn, or a CONTINUATION of one, may
+  /// send a completion push. Null for older desktops.
+  turnSource                TelemetryTurnSource? @map("turn_source")
+  /// The turn armed a watcher or wakeup for its own chat, so its completion
+  /// is not the end of the work and sends no push.
+  awaitingWake              Boolean              @default(false) @map("awaiting_wake")
 
   // Subscription attribution: which native provider subscription account drove
   // this turn, and whether it was routed through the UD AI Credits proxy
@@ -13569,6 +13581,52 @@ model LinearAppInstall {
   @@map("linear_app_installs")
 }
 
+/// A Bot trigger event waiting for one account's computer (CAN-10229), from
+/// a source's webhook: today Linear's, recorded by `/api/v1/linear/webhook`
+/// for the linked member who acted. Keyed by the source identity (realm and
+/// external user id), not a link, so a relink to another computer keeps the
+/// queue; delivery (CAN-10230) resolves the current link. Recorded once per
+/// account and `dedupeKey`. The title, URL and text are one `encryptSecret`
+/// envelope, AAD bound to the row's `externalId` and `dedupeKey`; delivery
+/// clears it. An install disable drops its realm's queued rows in the same
+/// transaction. No API addresses a row by `externalId`: it is the AAD's
+/// stable id, minted before the insert.
+model BotTriggerOutboxEvent {
+  id             Int       @id @default(autoincrement())
+  externalId     String    @unique @map("external_id") @db.Uuid
+  userId         Int       @map("user_id")
+  /// `linear`, `github` or `webhook`.
+  source         String    @db.VarChar(16)
+  /// The source's workspace: a Linear organization id.
+  realm          String    @db.VarChar(128)
+  /// The person who acted, on the source, within the realm.
+  externalUserId String    @map("external_user_id") @db.VarChar(128)
+  kind           String    @db.VarChar(32)
+  dedupeKey      String    @map("dedupe_key") @db.VarChar(512)
+  itemKey        String    @map("item_key") @db.VarChar(512)
+  occurredAt     DateTime  @map("occurred_at") @db.Timestamptz(3)
+  envelopeEnc    String?   @map("envelope_enc") @db.Text
+  keyVersion     String?   @map("key_version") @db.VarChar(16)
+  /// `queued`, `delivered` or `dropped`.
+  state          String    @default("queued") @db.VarChar(16)
+  leaseUntil     DateTime? @map("lease_until") @db.Timestamptz(3)
+  sendCount      Int       @default(0) @map("send_count")
+  /// `uninstalled`, `unlinked`, `inactive`, `invalid`, `expired` or
+  /// `overflow`.
+  dropReason     String?   @map("drop_reason") @db.VarChar(32)
+  user           User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([userId, dedupeKey])
+  @@index([userId, state, createdAt], map: "bot_trigger_outbox_events_user_state_idx")
+  @@index([source, realm, state], map: "bot_trigger_outbox_events_realm_state_idx")
+  // The sweep's accounts with queued events, and its retention by age.
+  @@index([state, userId], map: "bot_trigger_outbox_events_state_user_idx")
+  @@index([state, createdAt], map: "bot_trigger_outbox_events_state_created_idx")
+  @@map("bot_trigger_outbox_events")
+}
+
 /// Fixed-window counter for provider-key saves (10 per hour per person,
 /// failed probes included). One row per person; no identifier beyond it.
 model CloudProviderKeySaveRateLimit {
@@ -14700,12 +14758,19 @@ model ChannelWebhookToken {
   callbackKeyVersion    String                   @map("callback_key_version") @db.VarChar(16)
   lastUsedAt            DateTime?                @map("last_used_at") @db.Timestamptz(3)
   revokedAt             DateTime?                @map("revoked_at") @db.Timestamptz(3)
-  /// `message` (every token created before workflow webhooks) or
-  /// `workflow`. A message token is refused at the workflow endpoints and a
-  /// workflow token at the message endpoints.
+  /// `message` (every token created before workflow webhooks), `workflow`
+  /// or `bot` (a Bot's webhook URL, CAN-10218). Each is refused at the
+  /// others' endpoints.
   purpose               String                   @default("message") @db.VarChar(16)
   /// The one binding a `workflow` token starts and reads; null for `message`.
   workflowBindingId     Int?                     @map("workflow_binding_id")
+  /// The Bot a `bot` token starts (CAN-10218); null for other purposes. At
+  /// most one active `bot` token per account and Bot.
+  botId                 String?                  @map("bot_id") @db.VarChar(128)
+  /// A `bot` token itself, as an envelope bound to the row's `external_id`,
+  /// so its owner can read the Bot's webhook URL again; null otherwise.
+  secretEnc             String?                  @map("secret_enc") @db.Text
+  secretKeyVersion      String?                  @map("secret_key_version") @db.VarChar(16)
   workflowBinding       WorkflowWebhookBinding?  @relation(fields: [workflowBindingId], references: [id], onDelete: Cascade)
   user                  User                     @relation(fields: [userId], references: [id], onDelete: Cascade)
   agentRemoteIdentity   AgentRemoteIdentity      @relation(fields: [agentRemoteIdentityId], references: [id], onDelete: Cascade)
@@ -14717,6 +14782,7 @@ model ChannelWebhookToken {
   @@index([userId, revokedAt], map: "channel_webhook_tokens_user_active_idx")
   @@index([agentRemoteIdentityId], map: "channel_webhook_tokens_identity_idx")
   @@index([workflowBindingId, revokedAt], map: "channel_webhook_tokens_binding_active_idx")
+  @@index([userId, botId, revokedAt], map: "channel_webhook_tokens_bot_active_idx")
   @@map("channel_webhook_tokens")
 }
 

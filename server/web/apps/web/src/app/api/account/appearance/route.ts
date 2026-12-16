@@ -51,7 +51,7 @@ export const PUT = accountRoute(
     if (!input.success) {
       return jsonError(
         400,
-        'Send chatDetail as detailed, recent or compact, with account',
+        'Send chatDetail as compact or detailed, with account',
       );
     }
     const refused = refuseOtherAccount(authResult.user, input.data.account);

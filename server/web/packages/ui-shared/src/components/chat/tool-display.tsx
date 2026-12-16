@@ -3543,10 +3543,10 @@ function normalizeCloudToolDisplay(
   ) {
     const command =
       toolName === 'command' ? input : readShellCommandInput(input);
-    const normalized = normalizeCommandReadToolBlock(
-      { toolName: 'command', input: command },
-      { literalPathsOnly: true },
-    );
+    const normalized = normalizeCommandReadToolBlock({
+      toolName: 'command',
+      input: command,
+    });
     if (normalized.toolName !== 'command') return normalized;
   }
   return { toolName: canonicalName, input };

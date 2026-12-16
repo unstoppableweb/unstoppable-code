@@ -259,10 +259,13 @@ Under `selfhost` the boot check also fails when `BETTER_AUTH_URL` is not an abso
 
 ### Linear app
 
-| Setting                    | Self-host | Default | Secret file | Description                                                         |
-| -------------------------- | --------- | ------- | ----------- | ------------------------------------------------------------------- |
-| `LINEAR_APP_CLIENT_ID`     | Optional  |         |             | Linear OAuth app client ID.                                         |
-| `LINEAR_APP_CLIENT_SECRET` | Optional  |         | Yes         | Linear OAuth app client secret, for linking and installing the app. |
+| Setting                                    | Self-host | Default | Secret file | Description                                                                           |
+| ------------------------------------------ | --------- | ------- | ----------- | ------------------------------------------------------------------------------------- |
+| `LINEAR_APP_CLIENT_ID`                     | Optional  |         |             | Linear OAuth app client ID.                                                           |
+| `LINEAR_APP_CLIENT_SECRET`                 | Optional  |         | Yes         | Linear OAuth app client secret, for linking and installing the app.                   |
+| `LINEAR_APP_WEBHOOK_SECRET`                | Optional  |         | Yes         | Linear OAuth app webhook signing secret.                                              |
+| `LINEAR_APP_WEBHOOK_SECRET_PREVIOUS`       | Optional  |         | Yes         | Previous Linear webhook signing secret, accepted during a rotation.                   |
+| `LINEAR_APP_WEBHOOK_SECRET_PREVIOUS_UNTIL` | Optional  |         |             | ISO time the previous Linear webhook secret stops verifying (at most 24 hours ahead). |
 
 ### GitHub App
 

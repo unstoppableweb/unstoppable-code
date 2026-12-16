@@ -1339,14 +1339,7 @@ export interface PreferencesData extends TerminalDrawerPreferences {
    * § Renderer code cache.
    */
   rendererCodeCacheSchemeEnabled?: boolean;
-  /**
-   * Appearance → "Chat detail": how much of an agent's work a chat shows
-   * (`detailed`, `recent` or `compact`). Preferences saved before the
-   * setting existed move over once from the retired switches: "Show only
-   * recent steps" (`chatLiveStepWindowEnabled`, CAN-4274) on reads as
-   * `recent`, "Group tool calls" (`chatGroupToolCallsEnabled`) on as
-   * `compact`, anything else as the default `recent`.
-   */
+  /** Appearance → Chat detail. Missing or unknown values use grouped steps. */
   chatDetail?: ChatDetail;
   /**
    * Settings → Chat → "When a turn is running" (CAN-7351): whether a message

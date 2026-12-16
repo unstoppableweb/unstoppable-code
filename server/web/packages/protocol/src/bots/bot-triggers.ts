@@ -120,6 +120,9 @@ const SourceSchema = z.enum(BOT_TRIGGER_SOURCES);
  * - `setEvent`: turns one event on or off; nothing for a source not set up.
  * - `setLinearLabel`: the label that hands issues over; nothing until
  *   Linear is set up.
+ * - `setWebhookId`: the Bot's webhook URL once the web created it (Create
+ *   URL, Regenerate; CAN-10218). Sets the webhook up, every event on, when
+ *   it isn't yet.
  */
 export const BotTriggerChangeSchema = z.union([
   z.strictObject({
@@ -153,6 +156,10 @@ export const BotTriggerChangeSchema = z.union([
   z.strictObject({
     op: z.literal('setLinearLabel'),
     label: BotTriggerLabelSchema,
+  }),
+  z.strictObject({
+    op: z.literal('setWebhookId'),
+    webhookId: z.string().regex(WEBHOOK_ID_PATTERN),
   }),
 ]);
 
@@ -318,6 +325,14 @@ export function applyBotTriggerChange(
       return current.linear === null
         ? current
         : { ...current, linear: { ...current.linear, label: change.label } };
+    case 'setWebhookId':
+      return {
+        ...current,
+        webhook: {
+          events: current.webhook?.events ?? ALL_ON.webhook,
+          webhookId: change.webhookId,
+        },
+      };
   }
 }
 
@@ -377,6 +392,13 @@ export function botTriggerSlug(botName: string): string {
   return slug === '' ? 'bot' : slug;
 }
 
+/**
+ * The shape of a default label, {@link defaultBotTriggerLabel}'s output:
+ * `bot:` and a slug (lowercase letters, digits and inner dashes, at most 60).
+ */
+export const DEFAULT_BOT_TRIGGER_LABEL_PATTERN =
+  /^bot:[a-z0-9](?:[a-z0-9-]{0,58}[a-z0-9])?$/;
+
 /** The label Linear setup saves for a Bot: `bot:<slug>`. */
 export function defaultBotTriggerLabel(botName: string): string {
   return `bot:${botTriggerSlug(botName)}`;
@@ -413,4 +435,80 @@ export interface BotTriggerEvent {
   readonly title: string;
   readonly url: string | null;
   readonly body: string;
+}
+
+/** An event as a source produced it, read; null when it is off the contract. */
+export function parseBotTriggerEvent(value: unknown): BotTriggerEvent | null {
+  const parsed = BotTriggerEventSchema.safeParse(value);
+  if (!parsed.success) return null;
+  const event = parsed.data;
+  const kind = BOT_TRIGGER_EVENT_KINDS[event.source].find(
+    (known) => known === event.kind,
+  );
+  return kind === undefined ? null : { ...event, kind };
+}
+
+/**
+ * CAN-10217: a delivered event's message names itself by its watcher kind,
+ * `bot-trigger:v1:<source>:<live|caught-up>`. The chat queue never steers or
+ * merges a message whose kind starts `bot-trigger:`, so each event is its
+ * own turn and row.
+ */
+const TRIGGER_KIND_PREFIX = 'bot-trigger:';
+
+export function botTriggerWatcherKind(
+  source: BotTriggerSource,
+  caughtUp: boolean,
+): string {
+  return `${TRIGGER_KIND_PREFIX}v1:${source}:${caughtUp ? 'caught-up' : 'live'}`;
+}
+
+/** Any version's trigger kind, so a later version never steers or merges. */
+export function isBotTriggerWatcherKind(kind: string): boolean {
+  return kind.startsWith(TRIGGER_KIND_PREFIX);
+}
+
+const TRIGGER_KIND_V1 = /^bot-trigger:v1:([a-z]+):(live|caught-up)$/;
+
+/** {@link botTriggerWatcherKind} read back; null for any other kind. */
+export function parseBotTriggerWatcherKind(
+  kind: string,
+): { readonly source: BotTriggerSource; readonly caughtUp: boolean } | null {
+  const match = TRIGGER_KIND_V1.exec(kind);
+  const source = BOT_TRIGGER_SOURCES.find((known) => known === match?.[1]);
+  return match === null || source === undefined
+    ? null
+    : { source, caughtUp: match[2] === 'caught-up' };
+}
+
+/** What a delivered event's message shows. */
+export interface BotTriggerMessage {
+  readonly title: string;
+  readonly url: string | null;
+  readonly body: string;
+}
+
+/**
+ * A delivered event's visible text: the title on one line ("Untitled event"
+ * when it has none), the link (or an empty line), a blank line, then the
+ * body.
+ */
+export function botTriggerMessageText(message: BotTriggerMessage): string {
+  // Never empty: a reader that trims the text would otherwise drop the line.
+  const title = message.title.replace(/\s+/g, ' ').trim() || 'Untitled event';
+  return `${title}\n${message.url ?? ''}\n\n${message.body}`;
+}
+
+/**
+ * {@link botTriggerMessageText} read back. Lenient, since only main sets a
+ * trigger's watcher kind and a reader may have trimmed the text: a missing
+ * link or body reads as none.
+ */
+export function parseBotTriggerMessageText(text: string): BotTriggerMessage {
+  const [title = '', url = '', ...rest] = text.split('\n');
+  return {
+    title,
+    url: /^https?:\/\/\S+$/.test(url) ? url : null,
+    body: (rest[0] === '' ? rest.slice(1) : rest).join('\n'),
+  };
 }

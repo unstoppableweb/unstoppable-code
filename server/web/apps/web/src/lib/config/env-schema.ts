@@ -884,6 +884,23 @@ export const ENV_SETTINGS = {
     'Linear OAuth app client secret, for linking and installing the app.',
     { secretFile: true },
   ),
+  // The app's webhook (CAN-10229): unset → `/api/v1/linear/webhook` answers
+  // 503. During a rotation the previous secret also verifies until
+  // `LINEAR_APP_WEBHOOK_SECRET_PREVIOUS_UNTIL`, at most 24 hours ahead.
+  LINEAR_APP_WEBHOOK_SECRET: secret(
+    'linear',
+    'Linear OAuth app webhook signing secret.',
+    { secretFile: true },
+  ),
+  LINEAR_APP_WEBHOOK_SECRET_PREVIOUS: secret(
+    'linear',
+    'Previous Linear webhook signing secret, accepted during a rotation.',
+    { secretFile: true },
+  ),
+  LINEAR_APP_WEBHOOK_SECRET_PREVIOUS_UNTIL: setting(
+    'linear',
+    'ISO time the previous Linear webhook secret stops verifying (at most 24 hours ahead).',
+  ),
   // Telegram (CAN-9005) ----------------------------------------------------
   // The hosted Telegram bot. Telegram is offered only where the token, the
   // webhook secret and the username are all set (a self-host leaves them

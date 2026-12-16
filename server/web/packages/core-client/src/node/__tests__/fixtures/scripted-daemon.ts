@@ -45,6 +45,8 @@ export class ScriptedDaemon {
   /** Released tokens: releasing one again, or any but the latest, has no effect. */
   readonly freed = new Set<CanopyStartupClaimHandle>();
   readonly live = new Map<number, string>();
+  /** Pids for the next spawns, in order; 900 once these run out. */
+  readonly pids: number[] = [];
   /** Answered in order; the last one repeats. */
   acquisitions: Array<'acquired' | 'held' | 'ambiguous'> = ['acquired'];
   releaseResult: 'released' | 'not_owner' | 'ambiguous' = 'released';
@@ -120,7 +122,7 @@ export class ScriptedDaemon {
       }),
     spawnDaemon: (command) =>
       this.step('spawn', 'spawn', () => {
-        const pid = 900;
+        const pid = this.pids.shift() ?? 900;
         this.spawns.push(command);
         this.live.set(pid, `start-${pid}`);
         const exited = new Promise<{

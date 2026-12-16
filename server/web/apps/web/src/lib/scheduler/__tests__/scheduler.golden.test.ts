@@ -86,6 +86,7 @@ const NO_FEATURES: Record<ScheduleFeature, boolean> = {
   push: false,
   digests: false,
   slack: false,
+  'linear-app': false,
   'transcript-storage': false,
 };
 
@@ -236,6 +237,17 @@ describe('the features', () => {
       true,
     );
     expect(resolve({}, { SLACK_APP_SIGNING_SECRET: '   ' }).slack).toBe(false);
+  });
+
+  it('turn the Linear app on with its client id and webhook secret (CAN-10230)', () => {
+    const both = { LINEAR_APP_CLIENT_ID: 'id', LINEAR_APP_WEBHOOK_SECRET: 's' };
+    expect(resolve({}, both)['linear-app']).toBe(true);
+    expect(
+      resolve({}, { ...both, LINEAR_APP_WEBHOOK_SECRET: '  ' })['linear-app'],
+    ).toBe(false);
+    expect(resolve({}, { LINEAR_APP_WEBHOOK_SECRET: 's' })['linear-app']).toBe(
+      false,
+    );
   });
 
   it('turn transcript storage on with the archive bucket', () => {

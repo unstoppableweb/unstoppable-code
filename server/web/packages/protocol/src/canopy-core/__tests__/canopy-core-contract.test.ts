@@ -321,6 +321,7 @@ type _QueryNamesAreExact = Expect<
     | 'core.pipeline.definition.get'
     | 'core.pipeline.definition.validate'
     | 'core.pipeline.definition.receipt.get'
+    | 'core.pipeline.definition.metadata.read'
     | 'core.operation.get'
     | 'core.operation.list'
     | 'core.execution.status.get'
@@ -435,6 +436,7 @@ type _CoreNamesAreExact = Expect<
     | 'core.pipeline.definition.get'
     | 'core.pipeline.definition.validate'
     | 'core.pipeline.definition.receipt.get'
+    | 'core.pipeline.definition.metadata.read'
     | 'core.operation.get'
     | 'core.operation.list'
     | 'core.execution.status.get'
@@ -1981,6 +1983,7 @@ describe('universal Canopy query registry', () => {
       'core.pipeline.definition.get',
       'core.pipeline.definition.validate',
       'core.pipeline.definition.receipt.get',
+      'core.pipeline.definition.metadata.read',
       'core.operation.get',
       'core.operation.list',
       'core.execution.status.get',
@@ -3357,6 +3360,7 @@ describe('common request and error contracts', () => {
       'core.operation.list',
       'core.pipeline.definition.get',
       'core.pipeline.definition.list',
+      'core.pipeline.definition.metadata.read',
       'core.pipeline.definition.receipt.get',
       'core.pipeline.definition.validate',
       'core.pullRequest.get',
@@ -3418,6 +3422,7 @@ describe('common request and error contracts', () => {
       'core.bots.unarchive',
       'core.bots.update',
       'core.chat.archive',
+      'core.chat.botDecision.override',
       'core.chat.create',
       'core.chat.delete',
       'core.chat.fork',
@@ -3448,6 +3453,7 @@ describe('common request and error contracts', () => {
       'core.pipeline.definition.duplicate',
       // CAN-5076: curated imports and share installs.
       'core.pipeline.definition.import',
+      'core.pipeline.definition.metadata.update',
       'core.pipeline.definition.receipt.recordRecovered',
       'core.pipeline.definition.receipt.unpin',
       // CAN-7524: a user definition's share link.
@@ -5047,6 +5053,10 @@ describe('read-only chat scopes (CAN-6995 S6c-1)', () => {
     [
       'core.chat.resetToPoint',
       CANOPY_INSTRUCTION_DEFINITIONS['core.chat.resetToPoint'].error,
+    ],
+    [
+      'core.chat.botDecision.override',
+      CANOPY_INSTRUCTION_DEFINITIONS['core.chat.botDecision.override'].error,
     ],
     [
       'core.chat.visual.stage',

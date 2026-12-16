@@ -28,7 +28,6 @@ export * from '../primitives/CodeBlock';
 export * from '../primitives/InlineCode';
 export * from './AttachedNotice';
 export * from './ImageThumbnail';
-export * from './AttachmentPreviewCard';
 export * from './PlanExcerpt';
 export * from '../primitives/Badge';
 export * from './PendingTurnSettingsHint';

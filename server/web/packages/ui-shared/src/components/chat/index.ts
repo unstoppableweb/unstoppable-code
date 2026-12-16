@@ -63,7 +63,10 @@ export {
 } from './AgentVisualFrame';
 
 export { DeferredTextOutput } from './DeferredTextOutput';
-export { TranscriptPagingControls } from './TranscriptPagingControls';
+export {
+  TRANSCRIPT_PAGE_LOAD_ERROR,
+  TranscriptPagingControls,
+} from './TranscriptPagingControls';
 export * from './FileDeliverableCard';
 export * from './FileAttachmentChip';
 export * from './TurnFileChipView';

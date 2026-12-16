@@ -261,6 +261,11 @@ export function createWebProjectWrites(
     host: WebAgentActionHost,
     action: ProjectsCreateTaskAction | ProjectsCreateTaskChatAction,
   ): Promise<WebAgentCreateChatInput['model']> {
+    if (action.thinkingLevel === 'persistent')
+      throw new AgentPortError(
+        'validation_failed',
+        'Persistent requires a native Codex chat on desktop.',
+      );
     if (action.thinkingLevel === undefined)
       return action.model === undefined ? undefined : { id: action.model };
     const list = await backend.listModels(host);

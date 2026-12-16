@@ -107,10 +107,13 @@ export interface BotsSidebarSectionProps {
   /** Live status for a Bot row (working, unread, question). */
   readonly statusFor?: (botId: string) => BotRowStatus | undefined;
   /**
-   * Rows the host lists under one Bot's row while the section is expanded:
-   * the default Bot's existing chats.
+   * A notice the host shows under one Bot's row while the section is
+   * expanded, such as a migration into it that still waits to finish. A
+   * Bot's conversations are never listed here (CAN-10248): its row is the one
+   * way into the Bot, which opens its Primary chat, and the Bot page lists
+   * the rest under Conversations.
    */
-  readonly renderBotChildren?: (botId: string) => ReactNode;
+  readonly renderBotNotices?: (botId: string) => ReactNode;
   /**
    * The person's placement writes (BOTS-08). Omitted or not writable, every
    * row and the header render read-only, without menus.
@@ -296,7 +299,7 @@ export function BotsSidebarSection({
   canOpenBotSettings,
   onShareBot,
   statusFor,
-  renderBotChildren,
+  renderBotNotices,
   actions,
   projects = NO_PROJECTS,
   writeFailure = null,
@@ -413,7 +416,7 @@ export function BotsSidebarSection({
                       : { canOpenBotSettings })}
                     {...(onShareBot === undefined ? {} : { onShareBot })}
                   />
-                  {renderBotChildren?.(bot.botId)}
+                  {renderBotNotices?.(bot.botId)}
                 </div>
               ))}
               {suggestions?.bots.map((bot) => {

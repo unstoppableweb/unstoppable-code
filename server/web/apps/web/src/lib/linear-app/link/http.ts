@@ -10,12 +10,16 @@
 //   otherwise it finishes the link and returns to Connections with
 //   `?linear=<outcome>`. Showing that outcome is CAN-10234's (the Triggers
 //   tab's Linear wiring); the tab reads the link state itself.
+// - `/api/v1/settings/linear-links/labels` (CAN-10221): Bot trigger labels in
+//   the linked workspaces, read and ensured with the app (labels.ts), under
+//   the same offer rule and a per-account rate limit.
 // An agent never calls these: an agent never grants its own access
 // (agent-actions allowlist).
 // ---------------------------------------------------------------------------
 
 import 'server-only';
 import {
+  accountLinearLabelEnsureInputSchema,
   accountLinearLinkStartInputSchema,
   LINEAR_LINK_CALLBACK_PATH,
 } from '@canopy/protocol/settings/account-linear-link';
@@ -24,15 +28,28 @@ import type { BrowserFeatureFlagUser } from '@/lib/feature-flags/context';
 import { isBotTriggersEnabledFor } from '@/lib/feature-flags/bot-triggers';
 import { MCP_POLICY_CATALOG } from '@/lib/mcp-server/catalog';
 import { oauthServerIdentityFor } from '@/lib/oauth-server/issuer';
+import { loggerFor } from '@/lib/logger';
 import { getCurrentSessionUser, jsonError } from '@/lib/session-user';
 import { parseJsonBody } from '@/lib/teams/route-support';
+import { getLinearAppToken } from '../app-token';
 import { linearAppWebOrigin, readLinearAppConfig } from '../config';
+import { continueToLinearInstallAfterLink } from '../http';
+import {
+  createLinearLabelCreateCap,
+  createLinearLabelRateLimit,
+  ensureLinearTriggerLabel,
+  listLinearTriggerLabels,
+  type LinearLabelDeps,
+} from '../labels';
 import { completeLinearLink, startLinearLink } from './link-service';
 import {
+  linkedLinearWorkspaces,
   PRISMA_LINEAR_LINK_STORE,
   readAccountLinearLinks,
   removeAccountLinearLink,
 } from './settings';
+
+const log = loggerFor('linear-app/link');
 
 const NO_STORE = { 'cache-control': 'private, no-store' } as const;
 const UUID_PATTERN =
@@ -100,6 +117,54 @@ export async function handleLinearLinkStart(
   return Response.json(started, { headers: NO_STORE });
 }
 
+const LABEL_DEPS: LinearLabelDeps = {
+  linkedWorkspaces: linkedLinearWorkspaces,
+  token: (organizationId) => getLinearAppToken(organizationId),
+  fetch: (input, init) => fetch(input, init),
+  creates: createLinearLabelCreateCap(),
+};
+
+const labelCallAllowed = createLinearLabelRateLimit();
+
+/** `account.linear.labels.read`: label names for Change label. */
+export async function handleLinearLabelsRead(
+  request: Request,
+): Promise<Response> {
+  const auth = await getCurrentSessionUser(request);
+  if (!auth.ok) return auth.response;
+  if (!(await linearLinkOffered(auth.user))) return jsonError(404, 'Not found');
+  if (!labelCallAllowed(auth.user.id))
+    return jsonError(429, 'Too many requests. Try again in a minute.');
+  return Response.json(
+    await listLinearTriggerLabels(auth.user.id, LABEL_DEPS),
+    {
+      headers: NO_STORE,
+    },
+  );
+}
+
+/** `account.linear.labels.ensure`: a refusal is a 200 result the tab ignores. */
+export async function handleLinearLabelEnsure(
+  request: Request,
+): Promise<Response> {
+  const auth = await getCurrentSessionUser(request);
+  if (!auth.ok) return auth.response;
+  if (!(await linearLinkOffered(auth.user))) return jsonError(404, 'Not found');
+  const body = await parseJsonBody(request, { maxBytes: 1024 });
+  if (!body.ok) return body.response;
+  const input = accountLinearLabelEnsureInputSchema.safeParse(body.body);
+  if (!input.success) return jsonError(400, 'Send a Bot’s default label.');
+  if (!labelCallAllowed(auth.user.id))
+    return Response.json(
+      { ok: false, reason: 'too_many_requests' },
+      { headers: NO_STORE },
+    );
+  return Response.json(
+    await ensureLinearTriggerLabel(auth.user.id, input.data.name, LABEL_DEPS),
+    { headers: NO_STORE },
+  );
+}
+
 /** `account.linear.link.remove`: Disconnect. */
 export async function handleLinearLinkRemove(
   request: Request,
@@ -111,6 +176,39 @@ export async function handleLinearLinkRemove(
   return (await removeAccountLinearLink(auth.user.id, linkId))
     ? Response.json({ ok: true }, { headers: NO_STORE })
     : jsonError(404, 'Not found');
+}
+
+/**
+ * Linear's install screen after a link, when the person is an admin of a
+ * workspace without the app; null to finish on Connections. A failure to
+ * start the install leaves the link as it is.
+ */
+export async function installAfterLink(
+  userId: number,
+  linked: { organizationId: string; viewerAdmin: boolean } | null,
+  start: typeof continueToLinearInstallAfterLink = continueToLinearInstallAfterLink,
+): Promise<string | null> {
+  if (linked === null || !linked.viewerAdmin) return null;
+  try {
+    const step = await start({ userId, ...linked });
+    return step.kind === 'install' ? step.authorizeUrl : null;
+  } catch (error) {
+    log.warn('linear.link.install_continue_failed', {
+      error: error instanceof Error ? error.name : 'unknown',
+    });
+    return null;
+  }
+}
+
+function seeOtherTo(location: string): Response {
+  return new Response(null, {
+    status: 303,
+    headers: {
+      Location: location,
+      'Cache-Control': 'no-store',
+      'Referrer-Policy': 'no-referrer',
+    },
+  });
 }
 
 /** `GET /api/v1/linear/link/callback`. */
@@ -132,6 +230,7 @@ export async function handleLinearLinkCallback(
     });
   }
   const user = auth.user;
+  let linked: { organizationId: string; viewerAdmin: boolean } | null = null;
   const outcome = await completeLinearLink(
     {
       params: url.searchParams,
@@ -145,8 +244,16 @@ export async function handleLinearLinkCallback(
       gateEnabled: () => linearLinkOffered(user),
       identity: () => oauthServerIdentityFor(LINEAR_LINK_BRAND_ID),
       catalog: MCP_POLICY_CATALOG,
+      onLinked: (link) => {
+        linked = link;
+      },
     },
   );
+  // CAN-10221: an admin of a workspace without the app goes on to Linear's
+  // install screen; anyone else lands on Connections, and the Triggers tab
+  // reads the workspace has no app ("Ask a Linear admin").
+  const install = await installAfterLink(user.id, linked);
+  if (install !== null) return seeOtherTo(install);
   const query = new URLSearchParams({ linear: outcome }).toString();
   return new Response(null, {
     status: 303,

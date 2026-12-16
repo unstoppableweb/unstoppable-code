@@ -1453,6 +1453,41 @@ export async function loadReadableSharedPlanRecord(
   return plan;
 }
 
+const SHARED_PLAN_OWNER_SELECT = {
+  ownerType: true,
+  ownerUserId: true,
+  ownerOrganizationTeamId: true,
+  ownerOrganizationId: true,
+  createdByUserId: true,
+} satisfies Prisma.SharedPlanSelect;
+
+type SharedPlanOwner = Prisma.SharedPlanGetPayload<{
+  select: typeof SHARED_PLAN_OWNER_SELECT;
+}>;
+
+/**
+ * The owner columns of a plan the viewer can still read, for a plan stream's
+ * recheck (CAN-9502): the access check without the plan content or comments.
+ * Unknown and forbidden plans throw `PlanServiceError(404)`, as
+ * {@link loadReadableSharedPlanRecord} does.
+ */
+export async function loadReadableSharedPlanOwner(
+  user: CurrentCanopyApiUser,
+  planId: string,
+  accessMode: ResourceAccessMode = 'standard',
+): Promise<SharedPlanOwner> {
+  const plan = isUuid(planId)
+    ? await prisma.sharedPlan.findUnique({
+        where: { externalId: planId },
+        select: SHARED_PLAN_OWNER_SELECT,
+      })
+    : null;
+  if (!plan || !canReadSharedResource(user, plan, accessMode)) {
+    throw new PlanServiceError(404, 'Plan not found');
+  }
+  return plan;
+}
+
 export async function updateSharedPlan(
   user: CurrentCanopyApiUser,
   planId: string,

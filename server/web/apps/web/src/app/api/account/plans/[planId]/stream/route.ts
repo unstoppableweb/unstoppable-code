@@ -2,6 +2,7 @@ import { accountRoute } from '@/lib/observability/api-route';
 import { getCurrentSessionUser, jsonError } from '@/lib/session-user';
 import { getCanopyApiUserForWebSession } from '@/lib/plans/plan-web-session';
 import { loadReadableSharedPlanRecord } from '@/lib/plans/plan-service';
+import { createPlanStreamAccessRevalidator } from '@/lib/plans/plan-stream-access';
 import { serializePlanError } from '@/lib/plans/plan-errors';
 import { feedScopeFromOwner } from '@/lib/feed/feed-publish';
 import { parseCursor, streamRealtime } from '@/lib/realtime/sse-core';
@@ -43,8 +44,9 @@ export const GET = accountRoute(
 
     try {
       const plan = await loadReadableSharedPlanRecord(user, planId);
+      const scope = feedScopeFromOwner(plan);
       return streamRealtime({
-        scope: feedScopeFromOwner(plan),
+        scope,
         cursor: parseCursor(request),
         signal: request.signal,
         eventFilter: {
@@ -52,6 +54,24 @@ export const GET = accountRoute(
           payloadKey: 'planId',
           payloadValue: plan.externalId,
         },
+        // Access is otherwise checked only at connect (CAN-9502).
+        revalidate: createPlanStreamAccessRevalidator(
+          planId,
+          { userId: user.id, scope },
+          async () => {
+            // The connect's gate again (2FA included), read fresh and
+            // without extending the session.
+            const session = await getCurrentSessionUser(request, {
+              disableCookieCache: true,
+              disableRefresh: true,
+            });
+            return session.ok
+              ? getCanopyApiUserForWebSession(request, {
+                  sessionUser: session.user,
+                })
+              : null;
+          },
+        ),
       });
     } catch (error) {
       if (error instanceof RealtimeSubscriberLimitError) {

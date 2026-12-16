@@ -112,22 +112,30 @@ export function ComposerAttachmentSurface({
 }
 
 /**
- * An image in the composer's attachment strip: the 120px square of the
- * picture. With `onOpen` the tile is a button that opens the picture in the
- * media viewer, the way a sent message's picture does, and with `lightbox`
- * the viewer grows out of the tile and shrinks back into it. No tooltip or
- * hover card: the picture is the preview. The host draws the remove button
- * beside the tile, outside it, so removing never opens the viewer.
+ * An image or a video in the composer's attachment strip: the 120px square
+ * of the picture, a video as its first frame under a play mark. With
+ * `onOpen` the tile is a button that opens it in the media viewer, the way a
+ * sent message's picture does, and with `lightbox` the viewer grows out of
+ * the tile and shrinks back into it. No tooltip or hover card: the picture
+ * is the preview. The host draws the remove button beside the tile, outside
+ * it, so removing never opens the viewer.
  */
 export function ComposerImageTile({
   src,
+  kind = 'image',
   alt,
   onOpen,
   lightbox,
   edgeTestId,
 }: {
-  /** The picture; `null` while it loads. */
+  /**
+   * The picture (a video's first frame); `null` while it loads, or for a
+   * video the OS draws no frame for, which keeps its play mark and shows
+   * its name.
+   */
   readonly src: string | null;
+  /** A video draws a play mark over its frame. Defaults to `image`. */
+  readonly kind?: 'image' | 'video';
   /** The file's name: the picture's alt text and the button's description. */
   readonly alt: string;
   /** Opens the picture in the viewer. Without it the tile is display only. */
@@ -139,6 +147,16 @@ export function ComposerImageTile({
   const face = (
     <ComposerAttachmentSurface kind="image">
       {src !== null ? <TilePicture src={src} alt={alt} /> : null}
+      {kind === 'video' ? <MediaPlayMark size="md" /> : null}
+      {kind === 'video' && src === null ? (
+        // No frame to tell videos apart: their names do.
+        <span
+          aria-hidden
+          className={`${REPLAY_BLOCK_CLASS} absolute inset-x-0 bottom-0 truncate px-2.5 pb-2 text-xs fg-primary`}
+        >
+          {alt}
+        </span>
+      ) : null}
       <span
         aria-hidden
         data-testid={edgeTestId}
@@ -157,7 +175,7 @@ export function ComposerImageTile({
   const buttonProps = {
     type: 'button',
     onClick: onOpen,
-    'aria-label': 'Open image',
+    'aria-label': kind === 'video' ? 'Open video' : 'Open image',
     'aria-describedby': nameId,
     'data-testid': 'composer-image-attachment',
     presentation: 'attachment-preview',

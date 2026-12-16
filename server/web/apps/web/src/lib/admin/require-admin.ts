@@ -68,8 +68,13 @@ function sessionUserToResourceUser(
 
 export async function requireAdmin(
   request: Request,
+  // A stream's recheck: no per-request memo, cookie cache or session refresh.
+  options: { readonly fresh?: boolean } = {},
 ): Promise<RequireAdminResult> {
-  const apiUser = await getCurrentCanopyApiUser(request);
+  const apiUser = await getCurrentCanopyApiUser(
+    request,
+    options.fresh === true ? { fresh: true } : {},
+  );
   if (apiUser.ok) {
     if (!isAdmin(apiUser.user)) {
       return { ok: false, status: 403, error: ADMIN_REQUIRED };
@@ -88,7 +93,12 @@ export async function requireAdmin(
     };
   }
 
-  const sessionUser = await getFreshSessionUser(request);
+  const sessionUser = await getFreshSessionUser(
+    request,
+    options.fresh === true
+      ? { disableCookieCache: true, disableRefresh: true }
+      : undefined,
+  );
   if (!sessionUser) {
     return { ok: false, status: 401, error: 'Authentication required' };
   }

@@ -6,6 +6,7 @@
  * reviewed, miss a task completion, duplicate a task, or fall back to Portal.
  */
 import { createWorkflowWebhookComputer } from '@/lib/workflow-webhooks/computer';
+import { createBotTriggerConnector } from '@/lib/bot-triggers/computer';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   HOSTED_ARCHIVE_CHANNELS,
@@ -23,6 +24,7 @@ import {
   hostedInvocationAllowed,
   type HostedInvocationProfile,
 } from '@canopy/protocol/remote-control/channels';
+import { BOT_TRIGGERS_DELIVER_CHANNEL } from '@canopy/protocol/bots/bot-trigger-delivery';
 import {
   HOSTED_FIRST_PARTY_CLIENTS,
   isHostedMessagingFirstPartyClient,
@@ -2444,6 +2446,36 @@ describe('direct tool paths', () => {
       }),
       workflowComputer.status({ bindingId: webhookBindingId, runId }),
     ]);
+    // The Bot trigger worker's delivery (CAN-10221), in a `bot-triggers`
+    // session only, over its real connector. The fake's answer isn't a
+    // delivery result, so the call rejects after reaching the computer.
+    computer.profile = { firstPartyClient: 'bot-triggers' };
+    await Promise.allSettled([
+      createBotTriggerConnector({
+        loadUser: () => Promise.resolve(USER),
+        pool: () => ({
+          checkout: () =>
+            Promise.resolve({
+              ok: true,
+              transport: computer,
+              release: () => undefined,
+              onClosed: () => () => undefined,
+            }),
+        }),
+      }).deliver({ userId: USER.id, relayDeviceId: 'device-1' }, [
+        {
+          source: 'linear',
+          kind: 'labelled',
+          dedupeKey: 'linear:labelled:issue-1:2026-12-15T12:00:00.000Z',
+          itemKey: 'linear:issue:issue-1',
+          occurredAt: '2026-12-15T12:00:00.000Z',
+          title: 'ENG-1 Fix the header',
+          url: 'https://linear.app/acme/issue/ENG-1/fix-the-header',
+          body: '',
+          labels: ['bot:design-review'],
+        },
+      ]),
+    ]);
     computer.profile = {};
 
     // The archive channels (CAN-7446), last because they remove the task:
@@ -3348,6 +3380,63 @@ describe('Slack Orchestrator session (CAN-7604)', () => {
     for (const channel of HOSTED_DIRECT_CHANNELS) {
       expect(hostedInvocationAllowed(channel, [{}], linear)).toBe(false);
     }
+  });
+
+  it('holds a Bot trigger delivery session to one call of exactly the reviewed shape (CAN-10230)', () => {
+    expect(isHostedMessagingFirstPartyClient('bot-triggers')).toBe(false);
+    const profile = { firstPartyClient: 'bot-triggers' as const };
+    const event = {
+      source: 'linear',
+      kind: 'mentioned',
+      dedupeKey: 'linear:comment:1',
+      itemKey: 'linear:issue:1',
+      occurredAt: '2026-12-15T12:00:00.000Z',
+      title: 'ENG-1 Title',
+      url: 'https://linear.app/acme/issue/ENG-1',
+      body: '@design-review please',
+    };
+    const deliver = (request: unknown, ...more: unknown[]): boolean =>
+      hostedInvocationAllowed(
+        BOT_TRIGGERS_DELIVER_CHANNEL,
+        [request, ...more],
+        profile,
+      );
+    expect(deliver({ schemaVersion: 1, events: [event] })).toBe(true);
+    const twenty = Array.from({ length: 20 }, (_, i) => ({
+      ...event,
+      dedupeKey: `k${i}`,
+    }));
+    expect(deliver({ schemaVersion: 1, events: twenty })).toBe(true);
+    for (const refused of [
+      { schemaVersion: 1, events: [] },
+      { schemaVersion: 1, events: [...twenty, { ...event, dedupeKey: 'k20' }] },
+      { schemaVersion: 1, events: [event, event] },
+      { schemaVersion: 2, events: [event] },
+      { schemaVersion: 1, events: [event], projectId: 'app-advisor' },
+      { schemaVersion: 1, events: [{ ...event, botId: 'bot-1' }] },
+      { schemaVersion: 1, events: [{ ...event, kind: 'ci_failed' }] },
+      { schemaVersion: 1, events: [{ ...event, url: 'javascript:alert(1)' }] },
+    ])
+      expect(deliver(refused)).toBe(false);
+    expect(deliver({ schemaVersion: 1, events: [event] }, {})).toBe(false);
+    // Nothing else, and no other session reaches the call.
+    expect(
+      hostedInvocationAllowed('chat:command', [{ schemaVersion: 1 }], profile),
+    ).toBe(false);
+    for (const channel of HOSTED_DIRECT_CHANNELS)
+      expect(hostedInvocationAllowed(channel, [{}], profile)).toBe(false);
+    const request = { schemaVersion: 1, events: [event] };
+    expect(
+      hostedInvocationAllowed(BOT_TRIGGERS_DELIVER_CHANNEL, [request]),
+    ).toBe(false);
+    for (const other of HOSTED_FIRST_PARTY_CLIENTS.filter(
+      (client) => client !== 'bot-triggers',
+    ))
+      expect(
+        hostedInvocationAllowed(BOT_TRIGGERS_DELIVER_CHANNEL, [request], {
+          firstPartyClient: other,
+        }),
+      ).toBe(false);
   });
 
   it('pools Slack sessions apart from agents sessions, each opened with its own claim', async () => {

@@ -241,6 +241,8 @@ export interface ChatPanelProps {
    * shell and hands the canonical state to the host renderer.
    */
   readonly onLoadOlder?: () => Promise<void>;
+  /** Which transcript the older pages belong to (see `ChatTranscript`). */
+  readonly olderPagesKey?: ChatTranscriptProps['olderPagesKey'];
   /**
    * Dedupe keys of the live runs the host lists in its background drawer;
    * the built-in transcript's turns leave them out until they finish.
@@ -249,6 +251,15 @@ export interface ChatPanelProps {
   readonly renderTranscript?: (
     controls: ChatTranscriptHostControls,
   ) => ReactNode;
+  /**
+   * Rewrites what the built-in transcript shows (a host's notice filtering or
+   * turn regrouping) while keeping that one transcript mounted, so its scroll,
+   * expansions and paging state survive (CAN-10260). Pass a stable function;
+   * one that changes nothing should return the same arrays.
+   */
+  readonly transformTranscript?: (
+    view: ChatTranscriptView,
+  ) => ChatTranscriptView;
   /**
    * Registers this panel's transcript with the shared find bar (CAN-3048) as
    * the chat scope `chatId`, titled for the bar's scope menu. The search runs
@@ -320,6 +331,12 @@ export interface ChatComposerHostControls {
   ) => void;
 }
 
+/** The messages and turns the built-in transcript renders. */
+export interface ChatTranscriptView {
+  readonly messages: ChatTranscriptProps['messages'];
+  readonly turnGroups: ChatTranscriptProps['turnGroups'];
+}
+
 export interface ChatTranscriptHostControls {
   readonly messages: ChatTranscriptProps['messages'];
   readonly turnGroups: ChatTranscriptProps['turnGroups'];
@@ -362,11 +379,13 @@ export function ChatPanel({
   renderLatestTurnAction,
   liveRunKeys,
   renderTranscript,
+  transformTranscript,
   renderComposer,
   queuedCreditNoticeHandled = false,
   composerWorkDrawer = false,
   hostQueuedMessageEditor = null,
   onLoadOlder,
+  olderPagesKey,
   findScope,
 }: ChatPanelProps): JSX.Element {
   useRetainChatThread(chatId);
@@ -400,6 +419,13 @@ export function ChatPanel({
 
   const messages = thread?.messages ?? [];
   const turnGroups = thread?.turnGroups ?? [];
+  const transcriptView = useMemo(
+    (): ChatTranscriptView =>
+      transformTranscript
+        ? transformTranscript({ messages, turnGroups })
+        : { messages, turnGroups },
+    [messages, turnGroups, transformTranscript],
+  );
   const status = thread?.status ?? 'idle';
   const error = thread?.error ?? null;
   const hintStore = usePlanModeHintStore();
@@ -1280,8 +1306,8 @@ export function ChatPanel({
                 >
                   <LazyChatTranscript
                     chatId={chatId}
-                    messages={messages}
-                    turnGroups={turnGroups}
+                    messages={transcriptView.messages}
+                    turnGroups={transcriptView.turnGroups}
                     liveRunKeys={liveRunKeys}
                     status={status}
                     error={error}
@@ -1309,6 +1335,7 @@ export function ChatPanel({
                     queuedPromptMessageIds={queuedPromptMessageIds}
                     initialized={initialized}
                     onLoadOlder={onLoadOlder}
+                    olderPagesKey={olderPagesKey}
                   />
                 </Suspense>
               )}

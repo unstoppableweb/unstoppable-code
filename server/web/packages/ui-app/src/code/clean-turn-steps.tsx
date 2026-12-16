@@ -1,5 +1,4 @@
 import type { ReactNode } from 'react';
-import { RECENT_STEP_COUNT } from '@canopy/protocol/chat-detail';
 import { isAgentDelegationCardData } from '@canopy/protocol/delegation';
 import {
   classifyTurnStepOutcome,
@@ -8,12 +7,14 @@ import {
   type TurnOutcomeEvidence,
 } from '@canopy/protocol/remote-control/shell';
 import {
+  canGroupStepMessage,
   describeCleanRun,
   getToolDisplayFamily,
   groupCleanSteps,
   isAskUserQuestionToolName,
   liveThinkingActivity,
   liveToolCallActivity,
+  waitingToolCallActivity,
   NO_TOOL_APPROVAL_WAIT,
   readToolCallResult,
   toolCallResultFrom,
@@ -22,11 +23,13 @@ import {
   type ChatToolStepLive,
   type CleanRunStep,
   type CleanUnitRole,
+  type PendingToolCall,
   type ToolApprovalWait,
 } from '@canopy/ui-shared/components';
 import { AgentIcon } from '@canopy/ui-shared/icons';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { normalizeChatMessageParts } from './ChatMessageView';
+import { readAgentSubParts } from './ChatPartView';
 
 /**
  * The clean chat look on the web transcript: every step between two
@@ -103,11 +106,11 @@ const unitCache = new WeakMap<RemoteControlChatMessage, readonly CleanUnit[]>();
 function unitsOf(message: RemoteControlChatMessage): readonly CleanUnit[] {
   const cached = unitCache.get(message);
   if (cached) return cached;
+  const parts = normalizeChatMessageParts(message.parts ?? []);
   let units: CleanUnit[];
-  if (message.role !== 'assistant') {
+  if (!canGroupStepMessage(message.role, parts, message.text)) {
     units = [{ message, key: message.messageId, role: 'break' }];
   } else {
-    const parts = normalizeChatMessageParts(message.parts ?? []);
     const roles = parts.map(partRole);
     const hasText = message.text.trim() !== '';
     if (roles.includes('break')) {
@@ -231,6 +234,7 @@ export function describeCleanTurnSteps(
   failed: number;
   blocked: number;
   interrupted: number;
+  thoughtsOnly: boolean;
   icon: ReactNode;
 } {
   const steps: CleanRunStep[] = stepParts(segment).map((part) => {
@@ -266,47 +270,77 @@ export function describeCleanTurnSteps(
             'interrupted'),
     };
   });
-  const { label, failed, blocked, interrupted, kind } = describeCleanRun(steps);
+  const { kind, ...summary } = describeCleanRun(steps);
   return {
-    label,
-    failed,
-    blocked,
-    interrupted,
+    ...summary,
     icon: kind ? stepKindIcon(kind) : undefined,
   };
 }
 
-const THINKING = { ...liveThinkingActivity(), showWhenUngrouped: true };
+const THINKING = liveThinkingActivity();
 
-/**
- * What the running turn does now, from the last step of its live run. A call
- * the turn's `approvalWait` holds says it waits instead of shimmering.
- */
+function pendingToolCall(
+  part: RemoteControlChatPart,
+): PendingToolCall | undefined {
+  if (part.kind !== 'tool_use') return undefined;
+  const data = isRecord(part.data) ? part.data : {};
+  if (readToolCallResult(data.result) !== null) return undefined;
+  return {
+    toolName: readToolName(data),
+    input: readInput(data),
+    ...(typeof data.toolUseId === 'string'
+      ? { toolUseId: data.toolUseId }
+      : {}),
+  };
+}
+
+function pendingHelperParts(
+  part: RemoteControlChatPart,
+): RemoteControlChatPart[] | undefined {
+  if (
+    part.kind !== 'agent' ||
+    !isRecord(part.data) ||
+    part.data.result !== undefined ||
+    managedHelperSettled(part.data)
+  )
+    return undefined;
+  return normalizeChatMessageParts(readAgentSubParts(part.data));
+}
+
+/** A question still waiting on its answer holds the turn for its own form. */
+export function isPendingQuestion(part: RemoteControlChatPart): boolean {
+  if (part.kind === 'agent')
+    return pendingHelperParts(part)?.some(isPendingQuestion) ?? false;
+  return (
+    part.kind === 'tool_use' &&
+    isRecord(part.data) &&
+    isAskUserQuestionToolName(readToolName(part.data)) &&
+    readToolCallResult(part.data.result) === null
+  );
+}
+
+/** Any run may hold an approval. Only the tail shows ordinary activity. */
 export function cleanLiveActivity(
   segment: Extract<CleanTurnSegment, { kind: 'steps' }> | undefined,
   workingLabel?: string | null,
   approvalWait: ToolApprovalWait = NO_TOOL_APPROVAL_WAIT,
-): ChatToolStepLive {
-  const thinking = workingLabel
-    ? { ...liveThinkingActivity(workingLabel), showWhenUngrouped: true }
-    : THINKING;
-  if (!segment) return thinking;
-  const parts = stepParts(segment);
+  isTail = true,
+): ChatToolStepLive | undefined {
+  if (!isTail && approvalWait === NO_TOOL_APPROVAL_WAIT) return undefined;
+  const parts = segment ? stepParts(segment) : [];
+  const waiting = waitingToolCallActivity(
+    parts,
+    approvalWait,
+    pendingToolCall,
+    pendingHelperParts,
+  );
+  if (waiting || !isTail) return waiting;
+  const thinking = workingLabel ? liveThinkingActivity(workingLabel) : THINKING;
   const last = parts[parts.length - 1];
   if (!last) return thinking;
+  const call = pendingToolCall(last);
+  if (call) return liveToolCallActivity(call, approvalWait);
   const data = isRecord(last.data) ? last.data : {};
-  if (last.kind === 'tool_use' && readToolCallResult(data.result) === null) {
-    const toolUseId =
-      typeof data.toolUseId === 'string' ? data.toolUseId : undefined;
-    return liveToolCallActivity(
-      {
-        toolName: readToolName(data),
-        input: readInput(data),
-        ...(toolUseId !== undefined ? { toolUseId } : {}),
-      },
-      approvalWait,
-    );
-  }
   if (
     last.kind === 'agent' &&
     data.result === undefined &&
@@ -324,9 +358,8 @@ export function cleanLiveActivity(
       icon: <AgentIcon />,
     };
   }
-  return last.kind === 'thinking'
-    ? { ...thinking, showWhenUngrouped: false }
-    : thinking;
+  // A finished sibling must not suggest work while another run waits.
+  return approvalWait === NO_TOOL_APPROVAL_WAIT ? thinking : undefined;
 }
 
 /**
@@ -353,62 +386,4 @@ function managedHelperSettled(data: Record<string, unknown>): boolean {
     data.delegation.status !== 'pending' &&
     data.delegation.status !== 'running'
   );
-}
-
-type CleanStepsSegment = Extract<CleanTurnSegment, { kind: 'steps' }>;
-
-/**
- * Chat detail `recent`: the newest `size` steps of the run a turn is still
- * adding to (`shown`), and the steps before them (`hidden`), which the run's
- * closed line counts so the shown steps are not said twice. A message that
- * straddles the cut is split there. `hidden` is undefined when the window
- * holds every step.
- */
-export function recentStepWindow(
-  segment: CleanStepsSegment,
-  size: number = RECENT_STEP_COUNT,
-): {
-  readonly hidden: CleanStepsSegment | undefined;
-  readonly shown: CleanStepsSegment['messages'];
-} {
-  let remaining = size;
-  for (let index = segment.messages.length - 1; index >= 0; index -= 1) {
-    const { key, message } = segment.messages[index];
-    const parts = normalizeChatMessageParts(message.parts ?? []);
-    for (let at = parts.length - 1; at >= 0; at -= 1) {
-      if (partRole(parts[at]) !== 'step') continue;
-      remaining -= 1;
-      if (remaining > 0) continue;
-      const before = segment.messages.slice(0, index);
-      const after = segment.messages.slice(index + 1);
-      const shown =
-        at === 0
-          ? [{ key, message }, ...after]
-          : [
-              { key, message: { ...message, parts: parts.slice(at) } },
-              ...after,
-            ];
-      const hidden =
-        at === 0
-          ? before
-          : [
-              ...before,
-              {
-                key: `${key}#before`,
-                message: { ...message, parts: parts.slice(0, at) },
-              },
-            ];
-      return {
-        hidden: hidden.some(({ message: held }) =>
-          normalizeChatMessageParts(held.parts ?? []).some(
-            (part) => partRole(part) === 'step',
-          ),
-        )
-          ? { ...segment, messages: hidden }
-          : undefined,
-        shown,
-      };
-    }
-  }
-  return { hidden: undefined, shown: segment.messages };
 }

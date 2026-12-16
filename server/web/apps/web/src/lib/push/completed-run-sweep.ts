@@ -12,14 +12,13 @@ import {
   PUSH_LOG_RETENTION_MS,
   SETTLE_MS,
   USER_HOURLY_WINDOW_MS,
+  WAKE_GRACE_MS,
   type PushSuppressionReason,
 } from '@/lib/push/push-policy';
 import { latestPullRequestStatus, runPushCopy } from '@/lib/push/push-copy';
 import { chatPushData } from '@/lib/push/chat-push-data';
-import {
-  formatRunDuration,
-  sendRunLifecyclePush,
-} from '@/lib/push/run-lifecycle-notifier';
+import { turnReplyExcerpt } from '@/lib/push/reply-excerpt';
+import { sendRunLifecyclePush } from '@/lib/push/run-lifecycle-notifier';
 
 export { FRESHNESS_MS, SETTLE_MS };
 
@@ -40,7 +39,6 @@ interface CompletedRunRow {
   id: number;
   externalId: string;
   clientTurnId: string;
-  durationMs: number | null;
   startedAt: Date | null;
   completedAt: Date | null;
   clientChatId: string | null;
@@ -51,9 +49,9 @@ interface CompletedRunRow {
   sourceClientWorktreeId: string;
   branchName: string;
   userActiveAt: Date | null;
-  workspaceName: string;
   worktreeSummary: string | null;
   sourceRelayDeviceId: string | null;
+  workspaceName: string;
 }
 
 const logger = loggerFor('run-attention-sweep');
@@ -69,6 +67,41 @@ const CHAT_EVENT_TYPES = ['WORKTREE_CHAT', 'STANDALONE_CHAT'] as const;
 const CHAT_EVENT_TYPE_LITERALS = Prisma.join(
   CHAT_EVENT_TYPES.map((eventType) => Prisma.raw(`'${eventType}'`)),
 );
+
+/**
+ * True when the turn under `alias` belongs to work a person started: a person's
+ * turn, a turn with no source (an older desktop, or a send path that doesn't
+ * record one yet), or a continuation whose chain began with a person. A
+ * continuation's chain is the chat's latest earlier chat turn that isn't
+ * itself a continuation; a source-less root counts as a person's, as does a
+ * chat with no such turn. This fails toward notifying, as older desktops do.
+ * `alias` is a compile-time table alias, never a dynamic value.
+ */
+function personChainSql(alias: 't' | 'newer'): Prisma.Sql {
+  const turn = Prisma.raw(alias);
+  return Prisma.sql`(
+    ${turn}.turn_source IS NULL
+    OR ${turn}.turn_source = 'PERSON'
+    OR (
+      ${turn}.turn_source = 'CONTINUATION'
+      AND (
+        SELECT root.turn_source
+        FROM transcript_turns root
+        WHERE root.worktree_id = ${turn}.worktree_id
+          AND root.client_chat_id = ${turn}.client_chat_id
+          AND root.event_type IN (${CHAT_EVENT_TYPE_LITERALS})
+          AND root.client_pipeline_execution_id IS NULL
+          AND root.turn_source IS DISTINCT FROM 'CONTINUATION'
+          AND (
+            root.started_at < ${turn}.started_at
+            OR (root.started_at = ${turn}.started_at AND root.id < ${turn}.id)
+          )
+        ORDER BY root.started_at DESC, root.id DESC
+        LIMIT 1
+      ) IS DISTINCT FROM 'AGENT'
+    )
+  )`;
+}
 
 function completedRunDedupeKey(row: CompletedRunRow): string {
   return `run_completed:${row.sourceClientWorktreeId}:${row.clientTurnId}`;
@@ -144,6 +177,7 @@ export async function runCompletedRunSweep(
   const freshnessCutoff = new Date(now.getTime() - FRESHNESS_MS);
   const settleCutoff = new Date(now.getTime() - SETTLE_MS);
   const attentionCutoff = new Date(now.getTime() - ATTENTION_STALE_MS);
+  const wakeGraceCutoff = new Date(now.getTime() - WAKE_GRACE_MS);
   const hourlyCutoff = new Date(now.getTime() - USER_HOURLY_WINDOW_MS);
   const pruned = await pruneExpiredPushLogs(now, startedAt);
 
@@ -170,7 +204,6 @@ export async function runCompletedRunSweep(
         t.id,
         t.external_id AS "externalId",
         t.client_turn_id AS "clientTurnId",
-        t.duration_ms AS "durationMs",
         t.started_at AS "startedAt",
         t.completed_at AS "completedAt",
         t.client_chat_id AS "clientChatId",
@@ -197,6 +230,13 @@ export async function runCompletedRunSweep(
         -- They are not independent completions and use a frozen namespace.
         AND w.source_client_local_id NOT LIKE ${`%-${RUN_SHARE_ID_SUFFIX}`}
         AND t.event_type IN (${CHAT_EVENT_TYPE_LITERALS})
+        -- Only work a person is waiting on (see personChainSql). A turn
+        -- another agent, an automation or a fork started never pushes on
+        -- completion, and a turn that armed a watcher or wakeup for its own
+        -- chat is not the end of its work, unless no continuation has come
+        -- within the grace period (the watcher was cancelled or never fired).
+        AND (NOT t.awaiting_wake OR t.completed_at <= ${wakeGraceCutoff})
+        AND ${personChainSql('t')}
         AND (
           w.user_active_at IS NULL
           OR w.user_active_at <= t.completed_at - (${PRESENCE_WINDOW_MS}::bigint * INTERVAL '1 millisecond')
@@ -273,6 +313,9 @@ export async function runCompletedRunSweep(
             AND newer.client_chat_id IS NOT DISTINCT FROM t.client_chat_id
             AND newer.client_pipeline_execution_id IS NULL
             AND newer.event_type IN (${CHAT_EVENT_TYPE_LITERALS})
+            -- An agent's message after a person's turn does not replace it:
+            -- that later turn never pushes, so the person's would be lost.
+            AND ${personChainSql('newer')}
             AND (
               newer.started_at > t.started_at
               OR (newer.started_at = t.started_at AND newer.id > t.id)
@@ -360,14 +403,12 @@ export async function runCompletedRunSweep(
 
       try {
         const copy = runPushCopy({
-          workspaceName: row.workspaceName,
-          heading: 'Run completed',
+          heading: 'Finished',
+          projectName: row.workspaceName,
           worktreeSummary: row.worktreeSummary,
           branchName: row.branchName,
-          details: [
-            row.durationMs === null ? null : formatRunDuration(row.durationMs),
-            await latestPullRequestStatus(row.worktreeId),
-          ],
+          facts: [await latestPullRequestStatus(row.worktreeId)],
+          detail: await turnReplyExcerpt(row.id),
         });
         const outcome = await sendRunLifecyclePush(
           {

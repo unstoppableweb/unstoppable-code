@@ -17,6 +17,7 @@ import {
   TeamServiceError,
 } from '@/lib/teams/team-service';
 import type { TelemetryRollupScope } from '@/lib/telemetry/telemetry-rollup';
+import { memoizeStreamAccess } from '@/lib/realtime/revalidate-memo';
 
 /**
  * Whether an ALREADY-CONNECTED subscriber may still receive this scope, for the
@@ -33,27 +34,14 @@ import type { TelemetryRollupScope } from '@/lib/telemetry/telemetry-rollup';
  * disconnect every subscriber at once.
  */
 /**
- * How long a successful authorization is reused before the keepalive re-checks.
- *
- * The full `resolveFeedScope` is a membership query and, on team scope, a
- * sub-team query. Running that per subscriber per 25s tick is real load on the
- * same resolver that also runs on every telemetry ingest.
- *
- * 20s is deliberately just UNDER the 25s tick, so the steady state is one
- * re-resolve per tick per connection rather than zero: the memo collapses the
- * duplicate work a burst of ticks would cause without ever letting a lost
- * membership go unnoticed for more than one interval. Nothing is cached across a refusal —
- * only affirmative results are memoized, so a refusal always closes the stream
- * on the tick that observes it.
- */
-const FEED_SCOPE_AUTH_TTL_MS = 20_000;
-
-/**
  * A per-connection memo of {@link isFeedScopeStillAuthorized}.
  *
  * Bound to ONE stream (the caller holds it for the connection's lifetime), never
  * module-level: a shared cache would let one member's authorization answer a
- * different member's tick.
+ * different member's tick. The full `resolveFeedScope` is a membership query
+ * and, on team scope, a sub-team query, on the same resolver every telemetry
+ * ingest runs, so a yes is reused at the stream cadence of
+ * {@link memoizeStreamAccess}.
  */
 export function createFeedScopeRevalidator(
   userId: number,
@@ -62,22 +50,16 @@ export function createFeedScopeRevalidator(
   nowMs: () => number = () => Date.now(),
   expectedScope?: TelemetryRollupScope,
 ): () => Promise<boolean> {
-  let authorizedUntil = 0;
-  return async (): Promise<boolean> => {
-    if (nowMs() < authorizedUntil) {
-      return true;
-    }
-    const ok = await isFeedScopeStillAuthorized(
-      userId,
-      orgExternalId,
-      teamExternalId,
-      expectedScope,
-    );
-    if (ok) {
-      authorizedUntil = nowMs() + FEED_SCOPE_AUTH_TTL_MS;
-    }
-    return ok;
-  };
+  return memoizeStreamAccess(
+    () =>
+      isFeedScopeStillAuthorized(
+        userId,
+        orgExternalId,
+        teamExternalId,
+        expectedScope,
+      ),
+    nowMs,
+  );
 }
 
 export async function isFeedScopeStillAuthorized(

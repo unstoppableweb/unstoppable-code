@@ -16,6 +16,7 @@ import {
 } from '@canopy/app-state/bots';
 import {
   BotSidebarRow,
+  BotsSidebarSection,
   botRowMenuItems,
   type BotRowStatus,
   type BotsSidebarSuggestions,
@@ -610,4 +611,49 @@ it("offers a web Bot row only what Remote Control serves, and keeps a pinned row
   expect(
     container.querySelector('button[aria-label="More actions"]'),
   ).toBeNull();
+});
+
+it('lists each Bot once in the Bots section and opens it from its row, with no conversation rows beneath it (CAN-10248)', () => {
+  const orchestrator = BotRecordSchema.parse({
+    ...bot,
+    botId: 'app_advisor',
+    kind: 'default',
+    name: 'Orchestrator',
+    primaryChatId: 'chat-orchestrator',
+  });
+  const opened: string[] = [];
+  act(() => {
+    root.render(
+      <BotsSidebarSection
+        snapshot={{
+          status: 'ready',
+          bots: [orchestrator, bot],
+          writable: true,
+        }}
+        collapsed={false}
+        onCollapsedChange={() => undefined}
+        selectedBotId={null}
+        onOpenBot={(botId) => opened.push(botId)}
+      />,
+    );
+  });
+  const rows = container.querySelector('[data-testid="sidebar-bots-rows"]');
+  if (rows === null) throw new Error('No Bots rows');
+  // One row per Bot, each its own destination, and nothing listed under it.
+  expect(
+    [...rows.querySelectorAll('[data-testid^="sidebar-bot-"]')]
+      .map((row) => row.getAttribute('data-testid'))
+      .filter(
+        (id) =>
+          id === 'sidebar-bot-app_advisor' || id === `sidebar-bot-${BOT_ID}`,
+      ),
+  ).toEqual(['sidebar-bot-app_advisor', `sidebar-bot-${BOT_ID}`]);
+  expect(rows.children).toHaveLength(2);
+  for (const wrapper of rows.children) expect(wrapper.children).toHaveLength(1);
+  const row = container.querySelector(`[data-testid="sidebar-bot-${BOT_ID}"]`);
+  const target =
+    row?.querySelector('button, [role="button"], a') ?? row ?? null;
+  if (!(target instanceof HTMLElement)) throw new Error('No Bot row');
+  act(() => target.click());
+  expect(opened).toEqual([BOT_ID]);
 });

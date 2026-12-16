@@ -155,7 +155,8 @@ export function signedInChannelGate(user: {
   return Promise.resolve(!user.isAnonymous);
 }
 
-function flagUserOf(
+/** The flag user of a link's account, as the channel gate reads it. */
+export function flagUserOf(
   user: ChannelLinkEvaluationInput['user'],
 ): BrowserFeatureFlagUser & { readonly isAnonymous: boolean } {
   return {

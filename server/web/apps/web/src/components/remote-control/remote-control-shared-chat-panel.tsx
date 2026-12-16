@@ -1,5 +1,6 @@
 'use client';
 import { useQueuedHeldOn } from '@/components/chat/direct-remote-control-provider';
+import { useCloudChatLive } from './use-cloud-chat-live';
 import {
   canRestoreComposerDraft,
   createComposerRecoveryStore,
@@ -92,7 +93,6 @@ import {
   remoteControlBackgroundTrayWatchers,
   isFinishedTrayRun,
   ChatPanel,
-  ChatTranscript,
   isFirstTurnHeldForSetup,
   AskUserQuestionInteractionProvider,
   DeliverableInteractionProvider,
@@ -108,9 +108,9 @@ import {
   type ChatPanelSendContext,
   type ChatTranscriptWorktreeSetup,
   type ChatTranscriptProps,
+  type ChatTranscriptView,
 } from '@canopy/ui-app';
 import { composerQuestionStates } from '@/components/chat/use-cloud-composer-question';
-import { useWebCoreCloudChatThread } from '@/components/chat/web-core-cloud-chat-thread';
 import { CLOUD_CHAT_HISTORY_FIRST_CURSOR } from '@/lib/web-core-client/cloud-chat-threads';
 import {
   type ThinkingLevel,
@@ -306,6 +306,13 @@ function omitWarningHistoryUnavailable(
   };
 }
 
+function sameIds(next: readonly string[], current: readonly string[]): boolean {
+  return (
+    next.length === current.length &&
+    next.every((id, index) => id === current[index])
+  );
+}
+
 /**
  * Harness notices (warnings, compactions) are not the agent's answer. Keep
  * them in the always-visible final suffix without letting them move the real
@@ -327,7 +334,7 @@ export function keepHarnessWarningsWithFinalAnswer(
   const isCompactionNotice = (id: string): boolean =>
     isNotice(id) && id.includes(':compaction:');
 
-  return turnGroups.map((group) => {
+  const regrouped = turnGroups.map((group) => {
     const messageIds = [
       ...group.intermediateMessageIds,
       ...group.finalMessageIds,
@@ -352,15 +359,47 @@ export function keepHarnessWarningsWithFinalAnswer(
     const liftedCompactions = before.filter(isCompactionNotice);
     if (!trailingNotice && liftedCompactions.length === 0) return group;
 
-    return {
-      ...group,
-      intermediateMessageIds: before.filter((id) => !isCompactionNotice(id)),
-      finalMessageIds: [
-        ...liftedCompactions,
-        ...messageIds.slice(finalAnswerIndex),
-      ],
-    };
+    const intermediateMessageIds = before.filter(
+      (id) => !isCompactionNotice(id),
+    );
+    const finalMessageIds = [
+      ...liftedCompactions,
+      ...messageIds.slice(finalAnswerIndex),
+    ];
+    // Already grouped this way: keep the turn itself.
+    return sameIds(intermediateMessageIds, group.intermediateMessageIds) &&
+      sameIds(finalMessageIds, group.finalMessageIds)
+      ? group
+      : { ...group, intermediateMessageIds, finalMessageIds };
   });
+  // Unchanged turns keep their array, so the transcript's memo holds.
+  return regrouped.every((group, index) => group === turnGroups[index])
+    ? turnGroups
+    : regrouped;
+}
+
+/**
+ * The built-in transcript's view with harness notices kept beside the answer,
+ * applied in place so a warning never swaps the transcript out (CAN-10260).
+ */
+function withHarnessWarnings(view: ChatTranscriptView): ChatTranscriptView {
+  const turnGroups = keepHarnessWarningsWithFinalAnswer(
+    view.messages,
+    view.turnGroups,
+  );
+  return turnGroups === view.turnGroups
+    ? view
+    : { messages: view.messages, turnGroups };
+}
+
+/** As {@link withHarnessWarnings}, hiding the warning-history fallback notice. */
+function withHarnessWarningsNoFallback(
+  view: ChatTranscriptView,
+): ChatTranscriptView {
+  const visible = omitWarningHistoryUnavailable(view.messages, view.turnGroups);
+  return withHarnessWarnings(
+    visible.messages === view.messages ? view : visible,
+  );
 }
 
 /** Preserve canonical model levels, including Low, for the shared effort panel. */
@@ -1763,25 +1802,20 @@ export function RemoteControlSharedChatPanel({
   );
   const setPlanMode = useChatStore((state) => state.setPlanMode);
   const pendingPlanMutations = useRef(new Map<string, symbol>());
-  const hasHarnessWarning = useChatStore(
-    (state) => state.threads[chatId]?.messages.some(isHarnessWarning) === true,
-  );
   // A pane kept mounted behind another tab releases its thread, so showing it
   // again re-runs both hydrates below.
   const paneVisible = useContext(ChatThreadVisibleContext);
   // With the web core flag on, the web core writes this cloud chat's
   // transcript and live reply (CAN-6092); the host keeps its status and queue.
-  const cloudThread = useWebCoreCloudChatThread(chatId, paneVisible);
+  const cloudThread = useCloudChatLive(chatId, paneVisible, {
+    workspaceLocalId,
+    worktreeLocalId,
+  });
   // The host's last turnActive for this chat: its turn ending settles a reply
   // the thread already finished, since the thread leaves status to the host.
   const hostTurnActive = useRef<{ chatId: string; active: boolean } | null>(
     null,
   );
-  useEffect(() => {
-    if (cloudThread === null || !paneVisible) return;
-    cloudThread.setLive(true);
-    return (): void => cloudThread.setLive(false);
-  }, [cloudThread, paneVisible]);
 
   const historyPage = useRef<{
     chatId: string;
@@ -2175,6 +2209,7 @@ export function RemoteControlSharedChatPanel({
                       onLoadOlder={
                         chatId.startsWith('cloud:') ? loadOlder : undefined
                       }
+                      olderPagesKey={transcriptEpoch}
                       chatId={chatId}
                       forkContext={forkContext}
                       transcriptTail={
@@ -2234,75 +2269,10 @@ export function RemoteControlSharedChatPanel({
                       }
                       renderLatestTurnAction={renderLatestTurnAction}
                       liveRunKeys={liveRunKeys}
-                      renderTranscript={
-                        hasHarnessWarning
-                          ? ({
-                              messages,
-                              turnGroups,
-                              status,
-                              error,
-                              renderLatestTurnAction: renderTurnAction,
-                              footerStatus,
-                              firstSendStartingEnabled,
-                              worktreeSetup: hostWorktreeSetup,
-                              chatId: transcriptChatId,
-                              queuedPromptCount,
-                              queuedPromptIds,
-                              queuedPromptMessageIds,
-                              initialized,
-                              deliveringMessages,
-                            }): JSX.Element => {
-                              const visibleTranscript = warningFallbackVisible
-                                ? { messages, turnGroups }
-                                : omitWarningHistoryUnavailable(
-                                    messages,
-                                    turnGroups,
-                                  );
-                              return (
-                                <ChatTranscript
-                                  forkContext={forkContext}
-                                  onLoadOlder={
-                                    chatId.startsWith('cloud:')
-                                      ? loadOlder
-                                      : undefined
-                                  }
-                                  messages={visibleTranscript.messages}
-                                  turnGroups={keepHarnessWarningsWithFinalAnswer(
-                                    visibleTranscript.messages,
-                                    visibleTranscript.turnGroups,
-                                  )}
-                                  liveRunKeys={liveRunKeys}
-                                  status={status}
-                                  error={error}
-                                  renderLatestTurnAction={renderTurnAction}
-                                  footerStatus={footerStatus}
-                                  firstSendStartingEnabled={
-                                    firstSendStartingEnabled
-                                  }
-                                  worktreeSetup={hostWorktreeSetup}
-                                  foldSilentRuns={foldSilentRuns}
-                                  chatId={transcriptChatId}
-                                  queuedPromptCount={queuedPromptCount}
-                                  queuedPromptIds={queuedPromptIds}
-                                  queuedPromptMessageIds={
-                                    queuedPromptMessageIds
-                                  }
-                                  initialized={initialized}
-                                  deliveringMessages={deliveringMessages}
-                                  appIcon={
-                                    brand ? (
-                                      <BrandLogo
-                                        brand={brand}
-                                        size={14}
-                                        aria-hidden={true}
-                                      />
-                                    ) : undefined
-                                  }
-                                  emptyState={transcriptEmptyState}
-                                />
-                              );
-                            }
-                          : undefined
+                      transformTranscript={
+                        warningFallbackVisible
+                          ? withHarnessWarnings
+                          : withHarnessWarningsNoFallback
                       }
                       renderComposer={(
                         controls: ChatComposerHostControls,

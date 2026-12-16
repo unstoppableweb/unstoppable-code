@@ -39,6 +39,7 @@ import type {
 } from '@canopy/protocol/remote-control/shell';
 import { renderRemoteControlFilesStatus } from '../remote-control-files-status';
 import { useRemoteControlFileTree } from '../use-remote-control-file-tree';
+import { useShowWorktreeFiles } from './worktree-files-shown';
 import type { RemoteControlPanelProps } from '../remote-control-panel-stub';
 import type { RemoteControlSidebarTarget } from '../remote-control-target-types';
 import type { RemoteControlSessionShellState } from '../remote-control-types';
@@ -99,6 +100,11 @@ export function RemoteControlFileExplorerPanel({
     const moved = fileViewerStore.getState().renamePath(from, toRelativePath);
     if (moved.size > 0) onFilesRenamed?.(from, toRelativePath, moved);
   };
+  useShowWorktreeFiles(
+    target.workspaceLocalId,
+    target.worktreeLocalId,
+    isVisible,
+  );
   const fileTree = useRemoteControlFileTree({
     client,
     enabled: isVisible,

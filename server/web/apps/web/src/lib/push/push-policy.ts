@@ -1,5 +1,11 @@
 export const SETTLE_MS = 60 * 1000;
 export const FRESHNESS_MS = 2 * 60 * 60 * 1000;
+/**
+ * A turn that armed a watcher or wakeup normally waits for its continuation.
+ * If none has arrived by then (the watcher was cancelled, or never fires), it
+ * pushes anyway. Shorter than FRESHNESS_MS, so the sweep still sees it.
+ */
+export const WAKE_GRACE_MS = 60 * 60 * 1000;
 export const CHAT_COOLDOWN_MS = 2 * 60 * 60 * 1000;
 export const USER_HOURLY_CEILING = 20;
 export const LIFECYCLE_HOURLY_CEILING = USER_HOURLY_CEILING - 1;

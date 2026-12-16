@@ -333,6 +333,8 @@ export const CORE_CATALOG_MCP_HARNESS_INSTALL_QUERY_DEFINITIONS =
       idempotency: 'inherent',
       requiredGrants: [MCP_HARNESS_INSTALL_GRANT],
       params: z.strictObject({
+        /** Read after this single-use lease can no longer publish. */
+        afterLease: McpHarnessStageLeaseSchema.optional(),
         _meta: CanopyQueryRequestMetadataSchema.optional(),
       }),
       result: CatalogMcpHarnessInstallListResultSchema,

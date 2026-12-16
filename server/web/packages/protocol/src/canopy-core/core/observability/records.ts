@@ -536,6 +536,7 @@ const results = memoized(() => {
     providerAccountEmail: z.string().optional(),
     providerPlanType: z.string().optional(),
     autonomous: z.literal(true).optional(),
+    turnSource: z.enum(['person', 'agent', 'continuation']).optional(),
     billingBasis: z
       .enum([
         'subscription',

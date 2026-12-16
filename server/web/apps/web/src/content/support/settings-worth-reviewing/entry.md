@@ -42,7 +42,7 @@ Under **Privacy**, **Activity sharing** decides whether the app uploads your age
 
 ## Display
 
-**Display** sets how the app looks. Under **Appearance**, choose the **Color mode**, **Theme**, and **Interface scale**. **Chat detail** sets how much of an agent's work a chat shows: **Detailed**, **Standard**, or **Compact**. Under **Layout**, select **Customize…** next to **Sidebar items** to choose what the sidebar shows, and set the **Project layout**, **Scrollbars**, and **Worktree diff stats**.
+**Display** sets how the app looks. Under **Appearance**, choose the **Color mode**, **Theme**, and **Interface scale**. Under **Chat detail**, **Default** groups steps in one row you can expand. **Detailed** shows each step in its own row. Under **Layout**, select **Customize…** next to **Sidebar items** to choose what the sidebar shows, and set the **Project layout**, **Scrollbars**, and **Worktree diff stats**.
 
 ## Mode
 

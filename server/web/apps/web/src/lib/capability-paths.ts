@@ -26,6 +26,8 @@ const CAPABILITY_ROUTES: readonly (readonly string[])[] = [
   `share/artifacts/${SECRET}`,
   `api/v1/shared-artifacts/${SECRET}/content`,
   `api/v1/shared-artifacts/${SECRET}/poster`,
+  // A Bot's webhook URL carries its token (CAN-10218).
+  `api/v1/webhook/bots/${SECRET}`,
 ].map((route) => route.split('/'));
 
 /** Fixed route names that sit where a secret does: `/api/v1/bots/keyed`. */

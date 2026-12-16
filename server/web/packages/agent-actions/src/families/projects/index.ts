@@ -1,4 +1,4 @@
-import { THINKING_LEVELS } from '@canopy/protocol/thinking';
+import { CHAT_THINKING_LEVELS } from '@canopy/protocol/thinking';
 import {
   agentActionIdempotencyKey,
   agentActionToolResult,
@@ -145,9 +145,9 @@ export const projectDispatchJsonSchema: AgentActionFamilyJsonSchema = {
     },
     thinkingLevel: {
       type: 'string',
-      enum: [...THINKING_LEVELS],
+      enum: [...CHAT_THINKING_LEVELS],
       description:
-        'projects.create_task and create_task_chat: a thinking level the chosen or default model lists in models.list.',
+        'For projects.create_task and projects.create_task_chat, choose a thinkingLevel from models.list. Use persistent only on an eligible native Codex route.',
     },
     branchName: {
       type: 'string',

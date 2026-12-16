@@ -185,6 +185,7 @@ async function sendAdmittedRunLifecyclePush(
       ...pushGrouping(
         legacyCooldownWorktreeId ?? push.clientWorktreeId,
         push.clientChatId,
+        push.category !== 'run_completed',
       ),
       data: push.data,
     });
@@ -295,7 +296,6 @@ export async function notifyRunFailedItems(
               clientTurnId: true,
               completedAt: true,
               startedAt: true,
-              durationMs: true,
             },
           })
         : null;
@@ -326,17 +326,15 @@ export async function notifyRunFailedItems(
         });
         continue;
       }
-      const durationMs = turn?.durationMs ?? null;
       const copy = context
         ? runPushCopy({
-            workspaceName: context.workspace.name,
-            heading: 'Run failed',
+            heading: 'Failed',
+            projectName: context.workspace.name,
             worktreeSummary: context.summary,
             branchName: context.branchName,
-            details: [
-              durationMs === null ? null : formatRunDuration(durationMs),
-              await latestPullRequestStatus(context.id),
-            ],
+            // No reply excerpt: a failed turn's last line is usually a step
+            // from before the failure, which would read like a final answer.
+            facts: [await latestPullRequestStatus(context.id)],
           })
         : { title: 'Agent run failed', body: item.label };
       const canonicalDedupeKey =

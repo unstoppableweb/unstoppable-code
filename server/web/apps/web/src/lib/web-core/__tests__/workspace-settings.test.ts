@@ -181,6 +181,20 @@ describe('core.workspace.update takes the REST save host fields (CAN-6114)', () 
           deps,
         ),
       ).rejects.toMatchObject({ payload: { kind: 'capability_unavailable' } });
+    // The desktop's Cowork precondition (CAN-10226): the cloud has no
+    // separate Cowork kind to check, and no web caller sends it.
+    await expect(
+      updateWebCoreWorkspace(
+        SESSION,
+        {
+          workspaceId: PROJECT,
+          requireKind: 'cowork',
+          patch: { name: 'Renamed' },
+          _meta: meta('kind'),
+        },
+        deps,
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'capability_unavailable' } });
     expect(writes()).toEqual([]);
     expect(withIdempotency).not.toHaveBeenCalled();
   });
