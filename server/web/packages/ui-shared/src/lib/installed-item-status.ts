@@ -46,14 +46,17 @@ export const INSTALLED_ITEM_STATUS_COPY: Record<
   // default, or by one or more projects (CAN-7860). It never promises every
   // new chat, since a project can select an item the default leaves out.
   active: {
-    label: 'Active',
-    description: 'Used in new chats by default or in specific projects',
+    label: 'Always on',
+    description: 'Added to new chats by default',
   },
   available: {
-    label: 'Available',
-    description: 'Type / and the plugin name to use its skills',
+    label: 'On demand',
+    description: 'Left out of new chats until you or an agent call it',
   },
-  disabled: { label: 'Disabled', description: 'Installed, but turned off' },
+  disabled: {
+    label: 'Disabled',
+    description: 'Off everywhere until you turn it back on',
+  },
 };
 
 /** The plugins a default-plugin picker adds to new chats (CAN-4858). */
@@ -340,7 +343,7 @@ export function alwaysAvailableReason(
 }
 
 export const PROVIDER_CONNECTED_STATUS_REASON =
-  'Active in chats through your connected provider account.';
+  'Active in chats through your connected provider account. Disconnect it there to turn it off.';
 
 /**
  * Whether every connection of a curated MCP card is an established provider
@@ -457,7 +460,7 @@ export function installedEntryStatusState(
         return {
           kind: 'fixed',
           status,
-          reason: 'Change status on each account.',
+          reason: 'It has several accounts. Open it to change each one.',
         };
     }
   }

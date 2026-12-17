@@ -24,6 +24,11 @@ export interface CustomizeSectionProps {
    * Lets the person fold the section: a small chevron leads the title and
    * the rows and footnote hide while `collapsed`. The host owns the state.
    */
+  /**
+   * The page's tab already names the list: the heading stays for screen
+   * readers, and only its actions show.
+   */
+  readonly bare?: boolean;
   readonly collapsible?: {
     readonly collapsed: boolean;
     readonly onToggle: () => void;
@@ -40,6 +45,7 @@ export function CustomizeSection({
   children,
   footnote,
   collapsible,
+  bare = false,
 }: CustomizeSectionProps): JSX.Element {
   const headingId = `${domId}-heading`;
   const collapsed = collapsible?.collapsed === true;
@@ -69,8 +75,16 @@ export function CustomizeSection({
       aria-labelledby={headingId}
       className="scroll-mt-6"
     >
-      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 pb-2">
-        <div className="flex h-7 min-w-0 items-center">
+      <div
+        className={
+          !bare
+            ? 'flex flex-wrap items-center justify-between gap-x-4 gap-y-2 pb-2'
+            : actions
+              ? 'flex flex-wrap items-center justify-end gap-x-4 gap-y-2 pb-2'
+              : 'sr-only'
+        }
+      >
+        <div className={bare ? 'sr-only' : 'flex h-7 min-w-0 items-center'}>
           <Heading
             level={2}
             variant="section"
@@ -118,7 +132,7 @@ export function CustomizeSection({
           </p>
         )}
       </div>
-      <Divider />
+      {!bare && <Divider />}
       <div id={`${domId}-body`} hidden={collapsed}>
         {collapsed ? null : children}
       </div>

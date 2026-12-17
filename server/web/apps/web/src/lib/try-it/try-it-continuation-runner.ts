@@ -19,10 +19,8 @@ import {
 } from '@/lib/guest-draft-store';
 import { CHAT_SHELL_SESSION_ID } from '@/components/chat/chat-session-key';
 import {
-  consumeTryItAuthIntent,
   markTryItSendFailed,
   ownsStagedTryItDraft,
-  peekTryItAuthIntent,
   readTryItContinuation,
   settleTryItContinuationReceipt,
   updateTryItContinuation,
@@ -459,18 +457,10 @@ async function run(
     !owner.signedIn ||
     record.status === 'completed' ||
     record.status === 'setup-required' ||
-    record.failure === 'authentication-cancelled' ||
-    record.failure === 'authentication-failed' ||
-    (record.destinationAccountKey !== undefined &&
-      record.destinationAccountKey !== accountKey)
+    // Only a signed-in launch's own record, bound to its account, runs.
+    record.destinationAccountKey !== accountKey
   )
     return;
-  const intent = peekTryItAuthIntent();
-  const armed =
-    intent?.requestId === record.requestId &&
-    intent.chatExternalId === sourceChatId &&
-    intent.sourceAccountKey === record.sourceAccountKey;
-  if (!record.destinationAccountKey && !armed) return;
   const requestId = record.requestId;
   const current = (): boolean => {
     const now = ports.current();
@@ -638,7 +628,6 @@ async function run(
       status: 'completed',
       selectionResolution: { accountKey, chatId: destination, requestId },
     }));
-    consumeTryItAuthIntent(requestId);
   } catch {
     await fail(
       readTryItContinuation(sourceChatId)?.status === 'sending'

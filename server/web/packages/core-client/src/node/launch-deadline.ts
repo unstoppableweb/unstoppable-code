@@ -119,6 +119,11 @@ export class Deadline {
     }
   }
 
+  /** Starts a fresh `ms` budget from now, unless the deadline already failed. */
+  restart(ms: number): void {
+    if (!this.failure) this.arm(ms, TIMED_OUT);
+  }
+
   async sleep(ms: number): Promise<void> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const wait = (): Promise<void> =>

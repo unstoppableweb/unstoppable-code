@@ -47,6 +47,9 @@ export function blockFingerprint(block: PersistedChatBlock): string {
       // Two Overrides share their wording but not their decision.
       if (block.botDecisionOverride !== undefined)
         return `bot_decision_override:${JSON.stringify([block.botDecisionOverride.toolUseId, block.botDecisionOverride.kind])}`;
+      // Two mode changes can share their wording, never their sequence.
+      if (block.botModeChange !== undefined)
+        return `bot_mode_change:${JSON.stringify([block.botModeChange.sequence, block.botModeChange.mode])}`;
       return `${block.type}:${normalizeFingerprintText(block.text)}`;
     case 'thinking':
       return `${block.type}:${normalizeFingerprintText(block.text)}`;

@@ -91,6 +91,16 @@ export interface SettingsSelectProps<Value extends string = string> {
   /** Shown while no option is chosen; defaults to the first option. */
   readonly placeholder?: string;
   readonly disabled?: boolean;
+  /**
+   * Shows a value that cannot change here: it keeps keyboard focus, so a
+   * tooltip can say why, and never opens.
+   */
+  readonly readOnly?: boolean;
+  /**
+   * Report a pick of the value already shown. For a select whose shown
+   * value can come from somewhere the pick would not save to.
+   */
+  readonly reportSameValue?: boolean;
   /** Set while the value has not been read or is saving. */
   readonly busy?: boolean;
   readonly id?: string;
@@ -172,6 +182,8 @@ export function SettingsSelect<Value extends string>({
   prefix,
   placeholder,
   disabled = false,
+  readOnly = false,
+  reportSameValue = false,
   busy = false,
   id,
   'aria-label': ariaLabel,
@@ -185,7 +197,7 @@ export function SettingsSelect<Value extends string>({
   const [open, setOpen] = useState(false);
   // Disabling the dropdown closes its menu for good: enabling it again does
   // not pop the menu back open and take focus.
-  if (disabled && open) setOpen(false);
+  if ((disabled || readOnly) && open) setOpen(false);
   const anchorRef = useRef<HTMLButtonElement>(null);
   const setTrigger = useCallback(
     (node: HTMLButtonElement | null): void => {
@@ -202,7 +214,7 @@ export function SettingsSelect<Value extends string>({
   // Like a native select, no placeholder falls back to the first option.
   const showsPlaceholder = !chosen && placeholder !== undefined;
   const shownLabel = chosen?.label ?? placeholder ?? flat[0]?.label ?? '';
-  const menuOpen = open && !disabled;
+  const menuOpen = open && !disabled && !readOnly;
   const rowDescriptionId = useSettingsRowDescriptionId();
   const describedBy = useFormFieldDescribedBy(
     id,
@@ -261,9 +273,11 @@ export function SettingsSelect<Value extends string>({
         data-value={dataValue(option)}
         data-testid={option.testId}
         style={{ columnGap: option.preview ? 10 : undefined }}
-        // Like a native select, choosing the current value changes nothing.
+        // Like a native select, choosing the current value changes nothing,
+        // unless the caller asks to hear it.
         onClick={() => {
-          if (option.value !== value) onValueChange(option.value);
+          if (reportSameValue || option.value !== value)
+            onValueChange(option.value);
         }}
       >
         {option.preview}
@@ -308,9 +322,12 @@ export function SettingsSelect<Value extends string>({
           aria-controls={menuOpen ? listId : undefined}
           aria-busy={busy || undefined}
           disabled={disabled}
+          aria-disabled={readOnly || undefined}
           data-testid={dataTestId}
           data-value={chosen === undefined ? undefined : dataValue(chosen)}
-          onClick={() => setOpen((current) => !current)}
+          onClick={() => {
+            if (!readOnly) setOpen((current) => !current);
+          }}
         >
           {chosen?.preview}
           {quiet && prefix ? (

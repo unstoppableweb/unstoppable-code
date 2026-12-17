@@ -188,7 +188,7 @@ export function RemoteControlMarketplaceSourcesPage({
           </p>
         ) : (
           // New Customize (CAN-6814): Marketplaces is its own page, opened
-          // from Manage marketplaces… and from the old tab's links.
+          // from the Filter menu and from the old tab's links.
           <MarketplacesManagePage
             state={state}
             headerInset="none"

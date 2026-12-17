@@ -1,8 +1,56 @@
 import {
   isSteerTurnId,
+  isTypedSteerProvider,
+  resolveSendWhileRunningPreference,
   type ChatSteeringCapabilities,
   type SendWhileRunning,
 } from '@canopy/protocol/remote-control/shell';
+
+/** The person's "When a turn is running" choice and the Labs gate over it. */
+export interface RunningTurnSendChoice {
+  readonly steerByDefaultEnabled: boolean;
+  readonly preference: SendWhileRunning;
+  /**
+   * A read of the host's store confirmed the choice and nothing is saving:
+   * only then is `preference` the person's.
+   */
+  readonly known: boolean;
+}
+
+/** Where a host keeps the choice, as a send while a turn runs reads it. */
+export interface SendWhileRunningReadState {
+  /** A read answered (including one showing nothing is saved). */
+  readonly loaded: boolean;
+  /** The last value a read or save confirmed; never an optimistic pick. */
+  readonly confirmed: SendWhileRunning | undefined;
+  /** A pick is being saved, so what the store holds is unknown. */
+  readonly saving: boolean;
+}
+
+/**
+ * The choice a send while a turn runs follows: Queue until a read has
+ * confirmed a value, then the confirmed choice, else Steer while Labs "Steer
+ * by default" is on. A pending or failed read, or a choice still being saved,
+ * is an unknown, and every unknown queues (CAN-7353): a Send pressed while a
+ * switch to Queue saves must not steer (CAN-7355). The placeholder and the
+ * send both resolve through here.
+ */
+export function runningTurnSendChoice(
+  store: SendWhileRunningReadState,
+  steerByDefaultEnabled: boolean,
+): RunningTurnSendChoice {
+  const known = store.loaded && !store.saving;
+  return {
+    steerByDefaultEnabled,
+    known,
+    preference: known
+      ? resolveSendWhileRunningPreference(
+          store.confirmed,
+          steerByDefaultEnabled,
+        )
+      : 'queue',
+  };
+}
 
 /** What a composer knows when a person sends while a turn runs. */
 export interface RunningTurnSendInput {
@@ -16,8 +64,8 @@ export interface RunningTurnSendInput {
   /** The running turn's root user message id. */
   readonly runningTurnId: string | undefined;
   /**
-   * The chat is one the host steers typed sends in: a local Cowork chat, not
-   * a Bot, App Advisor, cloud or paired-computer chat.
+   * The chat is one the host steers typed sends in: a local Cowork or Bot
+   * chat, not a cloud or paired-computer chat.
    */
   readonly typedSteerChat: boolean;
   /** Another message already waits for this turn to end. */
@@ -38,9 +86,10 @@ const QUEUE: RunningTurnSendDecision = { mode: 'queue' };
 
 /**
  * Whether a message a person sends while a turn runs should ask to steer
- * that turn, or wait in the queue. This predicts the host's first-release
- * steering scope (CAN-8967): Codex turns in local Cowork chats with nothing
- * else waiting. The host still decides and may queue a steer request; every
+ * that turn, or wait in the queue. This predicts the host's steering scope
+ * (CAN-8967, CAN-10286, CAN-10287, CAN-8542, CAN-10288): Claude and Codex
+ * turns in local Cowork, Code worktree and Bot chats with nothing else
+ * waiting. The host still decides and may queue a steer request; every
  * input the composer cannot confirm decides queue.
  */
 export function decideRunningTurnSend(
@@ -54,7 +103,7 @@ export function decideRunningTurnSend(
     !input.typedSteerChat ||
     input.otherRowsWaiting ||
     caps?.steer !== true ||
-    caps.provider !== 'codex' ||
+    !isTypedSteerProvider(caps.provider) ||
     !isSteerTurnId(input.runningTurnId)
   ) {
     return QUEUE;

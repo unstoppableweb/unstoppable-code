@@ -47,6 +47,14 @@ export interface PlanSubscriptionOptions extends RealtimeStreamTransport {
    * replay.
    */
   onReconnect?: () => void;
+  /**
+   * Invoked when the gateway refuses a reconnect after the stream had opened:
+   * the plan was deleted or unshared, or the viewer lost access (CAN-10270).
+   * It gets the refusal's status: on 401 the viewer is signed out, so the
+   * consumer reloads to sign in; otherwise it refetches, so its own not-found
+   * handling shows the plan as unavailable.
+   */
+  onRefused?: (status: number) => void;
   /** Invoked whenever the connection lifecycle state changes. */
   onStateChange?: (state: PlanSubscriptionState) => void;
   /** Base path for the plans API; overridable for tests. */
@@ -96,6 +104,7 @@ export function createPlanSubscription(
 ): PlanSubscription {
   const basePath = options.basePath ?? backendApiUrl('/account/plans');
   const url = buildStreamUrl(basePath, options.planId);
+  let opened = false;
   return subscribeRealtimeEnvelopes({
     url,
     eventType: 'plan.detail',
@@ -103,7 +112,15 @@ export function createPlanSubscription(
       isRealtimePlanEnvelope(envelope) ? envelope.payload : null,
     onPayload: (payload) => options.onSignal(payload),
     onReconnect: () => options.onReconnect?.(),
-    onStateChange: (state) => options.onStateChange?.(state),
+    onRefused: (status) => {
+      if (!opened) return;
+      opened = false;
+      options.onRefused?.(status);
+    },
+    onStateChange: (state) => {
+      if (state === 'open') opened = true;
+      options.onStateChange?.(state);
+    },
     eventSourceFactory: options.eventSourceFactory,
     probe: options.probe,
     random: options.random,
@@ -116,6 +133,8 @@ export interface UsePlanSubscriptionParams {
   enabled?: boolean;
   onSignal: (signal: PlanRealtimeSignal) => void;
   onReconnect?: () => void;
+  /** See {@link PlanSubscriptionOptions.onRefused}. */
+  onRefused?: (status: number) => void;
 }
 
 /**
@@ -127,15 +146,17 @@ export interface UsePlanSubscriptionParams {
 export function usePlanSubscription(
   params: UsePlanSubscriptionParams,
 ): PlanSubscriptionState {
-  const { planId, enabled = true, onSignal, onReconnect } = params;
+  const { planId, enabled = true, onSignal, onReconnect, onRefused } = params;
   const [state, setState] = useState<PlanSubscriptionState>('connecting');
 
   const onSignalRef = useRef(onSignal);
   const onReconnectRef = useRef(onReconnect);
+  const onRefusedRef = useRef(onRefused);
   useEffect(() => {
     onSignalRef.current = onSignal;
     onReconnectRef.current = onReconnect;
-  }, [onSignal, onReconnect]);
+    onRefusedRef.current = onRefused;
+  }, [onSignal, onReconnect, onRefused]);
 
   useEffect(() => {
     if (!enabled || typeof EventSource === 'undefined') {
@@ -149,6 +170,7 @@ export function usePlanSubscription(
       planId,
       onSignal: (signal) => onSignalRef.current(signal),
       onReconnect: () => onReconnectRef.current?.(),
+      onRefused: (status) => onRefusedRef.current?.(status),
       onStateChange: setState,
     });
     return () => subscription.close();

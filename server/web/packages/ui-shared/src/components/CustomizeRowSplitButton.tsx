@@ -1,44 +1,22 @@
-import {
-  Fragment,
-  useId,
-  useRef,
-  useState,
-  type JSX,
-  type PointerEvent,
-} from 'react';
+import { useRef, useState, type JSX } from 'react';
 import type {
   InstalledItemStatus,
   InstalledItemTarget,
 } from '@canopy/protocol/installed-items';
-import { CheckIcon, ChevronDownIcon } from '../icons/AppIcons';
-import {
-  INSTALLED_ITEM_STATUS_COPY,
-  INSTALLED_ITEM_STATUS_ORDER,
-  installedItemStatusDescription,
-} from '../lib/installed-item-status';
-import { menuDismissalSwallowsClick } from '../lib/menu-open-body-flag';
-import { SECONDARY_SURFACE_SHELL_CLASS } from '../lib/row-chips';
-import { ControlButton } from '../primitives/Button';
+import { Button } from '../primitives/Button';
+import { ChevronDownMediumIcon } from '../icons/AppIcons';
 import type { CustomizeRowMenuItem } from './CustomizeRowMenu';
-import {
-  MenuDivider,
-  MenuItem,
-  MenuItemIcon,
-  MenuLabel,
-} from '../primitives/MenuItem';
+import { MenuItem } from '../primitives/MenuItem';
 import { Menu } from '../primitives/Menu';
 import {
-  useInstalledItemStatusFeedback,
+  InstalledItemStatusPicker,
+  InstalledItemStatusUnavailable,
   type InstalledItemStatusChoice,
   type InstalledItemStatusGlyph,
 } from './InstalledItemStatusPicker';
-import {
-  ITEM_STATE_LABEL_CLASS,
-  ItemStateMark,
-  type ItemStateTone,
-} from './ItemStateMark';
+import type { ItemStateTone } from './ItemStateMark';
 import { LoadingSpinner } from '../primitives/LoadingSpinner';
-import { Divider } from '../primitives/Surface';
+import { SplitButton } from '../primitives/SplitButton';
 import { Tooltip } from '../primitives/Tooltip';
 
 /** One status a row's caret menu can switch, as the status picker offers it. */
@@ -146,6 +124,9 @@ function MenuRow({
   );
 }
 
+/** The last resort for a disabled control whose caller gave no reason. */
+const NO_REASON = 'This can’t be changed here.';
+
 export function CustomizeRowSplitButton({
   entryName,
   idPrefix,
@@ -154,206 +135,136 @@ export function CustomizeRowSplitButton({
   testId,
 }: CustomizeRowSplitButtonProps): JSX.Element {
   const [open, setOpen] = useState(false);
-  const clusterRef = useRef<HTMLDivElement>(null);
   const caretRef = useRef<HTMLButtonElement>(null);
-  const reasonId = useId();
-  const menuId = `${idPrefix}-menu`;
   const statuses = action.statuses ?? [];
-  const feedback = useInstalledItemStatusFeedback(
-    (key) => statuses.find((status) => status.targetKey === key)?.current,
+  const menuItems = [...(action.leadingItems ?? []), ...items];
+  // A status is the standard dropdown: it runs nothing. A row whose status
+  // cannot change keeps the control, off, and says why on hover and focus.
+  // An action with choices and no default (Add from one of two marketplaces,
+  // a workflow's Turn on) is not a status: its button opens the menu.
+  const menuOnly =
+    action.onPrimary === undefined &&
+    statuses.length === 0 &&
+    action.reason === undefined &&
+    menuItems.length > 0;
+  if (action.onPrimary === undefined && !menuOnly)
+    return (
+      <div className="flex shrink-0 flex-col items-end gap-1">
+        {statuses.length === 0 ? (
+          <InstalledItemStatusUnavailable
+            itemName={entryName}
+            label={action.label}
+            // A disabled control always says why.
+            reason={action.reason ?? NO_REASON}
+            testId={action.primaryTestId}
+          />
+        ) : (
+          statuses.map((status, index) => (
+            <InstalledItemStatusPicker
+              key={status.heading ?? index}
+              itemName={status.heading ?? entryName}
+              status={status.current}
+              onChange={status.onChange}
+              busy={status.busy === true || action.busy === true}
+              disabledReason={
+                action.disabled ? (action.reason ?? NO_REASON) : undefined
+              }
+              targetKind={status.targetKind}
+              prefix={statuses.length > 1 ? status.heading : undefined}
+              testId={
+                statuses.length > 1
+                  ? `${action.primaryTestId ?? idPrefix}-status-${String(index)}`
+                  : action.primaryTestId
+              }
+            />
+          ))
+        )}
+      </div>
+    );
+  // An action is a button; with a menu of related actions, a split button.
+  const onPrimary = action.onPrimary;
+  const label = action.busy ? (
+    <LoadingSpinner sizePx={14} decorative />
+  ) : (
+    action.label
   );
-  const actions = [
-    ...(action.leadingItems ?? []),
-    ...items.filter((item) => item.destructive !== true),
-  ];
-  const destructive = items.filter((item) => item.destructive === true);
-  const hasMenu =
-    statuses.length > 0 || actions.length > 0 || destructive.length > 0;
-  const close = (): void => setOpen(false);
-  const toggle = (): void => setOpen((value) => !value);
-  // A menu open elsewhere on the page swallows the click that dismisses it,
-  // so a press opens this one at once (as the ⋯ menu does).
-  const openOnPress = (event: PointerEvent<HTMLButtonElement>): void => {
-    if (
-      !open &&
-      menuDismissalSwallowsClick(
-        event.currentTarget.ownerDocument,
-        event.target,
-      )
-    )
-      setOpen(true);
-  };
-  const primaryOpensMenu = action.onPrimary === undefined && hasMenu;
-  const tone = action.tone ?? action.glyph;
-  const main = (
-    <ControlButton
-      type="button"
-      presentation="customize-row-action"
-      data-testid={action.primaryTestId}
-      aria-label={action.accessibleName}
-      aria-describedby={action.reason ? reasonId : undefined}
-      aria-busy={action.busy || undefined}
-      aria-haspopup={primaryOpensMenu ? 'menu' : undefined}
-      aria-expanded={primaryOpensMenu ? open : undefined}
-      aria-disabled={
-        action.onPrimary === undefined && !hasMenu ? true : undefined
-      }
-      disabled={action.busy === true || action.disabled === true}
-      onPointerDown={primaryOpensMenu ? openOnPress : undefined}
-      onClick={() => {
-        if (action.onPrimary) {
-          close();
-          action.onPrimary();
-        } else if (hasMenu) toggle();
-      }}
+  const disabled = action.busy === true || action.disabled === true;
+  const menu = (
+    <Menu
+      id={`${idPrefix}-menu`}
+      open={open}
+      onOpenChange={setOpen}
+      anchorRef={caretRef}
+      placement="bottom-right"
+      aria-label={`Actions for ${entryName}`}
+      data-testid={testId ? `${testId}-surface` : undefined}
+      className="min-w-40"
     >
-      {action.busy ? (
-        <LoadingSpinner sizePx={14} decorative />
-      ) : (
-        tone !== undefined && <ItemStateMark tone={tone} />
-      )}
-      <span
-        className={`min-w-0 truncate${tone !== undefined ? ` ${ITEM_STATE_LABEL_CLASS[tone]}` : ''}`}
-      >
-        {action.label}
-      </span>
-      {action.reason && (
-        <span id={reasonId} className="sr-only">
-          {action.reason}
-        </span>
-      )}
-    </ControlButton>
+      {menuItems.map((item) => (
+        <MenuRow
+          key={item.id}
+          item={item}
+          testId={testId}
+          onClose={(): void => setOpen(false)}
+        />
+      ))}
+    </Menu>
   );
-  const control = (
-    <div
-      ref={clusterRef}
-      data-testid={testId ? `${testId}-split` : undefined}
-      className={`inline-flex h-7 w-full items-stretch overflow-hidden rounded-md pointer-coarse:h-11 ${SECONDARY_SURFACE_SHELL_CLASS}`}
-    >
-      {action.reason ? (
-        <Tooltip
-          label={action.reason}
-          clamp={false}
-          className="min-w-0 flex-1 items-stretch"
+  const control =
+    onPrimary === undefined ? (
+      <>
+        <Button
+          ref={caretRef}
+          type="button"
+          variant="secondary"
+          size="compact"
+          data-testid={action.primaryTestId}
+          aria-label={action.accessibleName}
+          aria-busy={action.busy || undefined}
+          aria-haspopup="menu"
+          aria-expanded={open}
+          disabled={disabled}
+          onClick={(): void => setOpen((value) => !value)}
         >
-          {main}
-        </Tooltip>
-      ) : (
-        main
-      )}
-      {hasMenu && (
-        <>
-          <span className="flex h-4 self-center">
-            <Divider orientation="vertical" aria-hidden />
-          </span>
-          <ControlButton
-            ref={caretRef}
-            type="button"
-            presentation="customize-row-action-menu"
-            id={`${idPrefix}-menu-trigger`}
-            data-testid={testId}
-            aria-haspopup="menu"
-            aria-expanded={open}
-            aria-controls={open ? menuId : undefined}
-            aria-label={`More actions for ${entryName}`}
-            disabled={action.busy === true}
-            onPointerDown={openOnPress}
-            onClick={toggle}
-          >
-            <ChevronDownIcon size="sm" aria-hidden />
-          </ControlButton>
-          <Menu
-            id={menuId}
-            open={open}
-            onOpenChange={setOpen}
-            anchorRef={clusterRef}
-            returnFocusRef={caretRef}
-            outsidePressBoundaryRef={clusterRef}
-            placement="bottom-right"
-            aria-label={`Actions for ${entryName}`}
-            data-testid={testId ? `${testId}-surface` : undefined}
-            className={statuses.length > 0 ? 'w-64' : 'min-w-40'}
-          >
-            {statuses.map((status, index) => (
-              <Fragment key={status.heading ?? index}>
-                {index > 0 && <MenuDivider />}
-                {status.heading && <MenuLabel>{status.heading}</MenuLabel>}
-                {INSTALLED_ITEM_STATUS_ORDER.map((option) => {
-                  const selected = option === status.current;
-                  return (
-                    <MenuItem
-                      key={option}
-                      role="menuitemradio"
-                      aria-checked={selected}
-                      multiline
-                      disabled={status.busy}
-                      data-testid={
-                        testId
-                          ? `${testId}-status-${statuses.length > 1 ? `${index}-` : ''}${option}`
-                          : undefined
-                      }
-                      onClick={(): void => {
-                        close();
-                        // Display is scope-effective; the same choice can
-                        // still save a different global intent.
-                        feedback.choose(
-                          status.targetKey ?? '',
-                          status.targetKind,
-                          option,
-                          status.onChange,
-                        );
-                      }}
-                    >
-                      <MenuItemIcon>
-                        <ItemStateMark tone={option} />
-                      </MenuItemIcon>
-                      <span className="min-w-0 flex-1">
-                        <span className="block font-medium fg-primary">
-                          {INSTALLED_ITEM_STATUS_COPY[option].label}
-                        </span>
-                        <span className="block text-xs fg-tertiary">
-                          {installedItemStatusDescription(
-                            option,
-                            status.targetKind,
-                          )}
-                        </span>
-                      </span>
-                      <MenuItemIcon>
-                        {selected && <CheckIcon size="sm" aria-hidden />}
-                      </MenuItemIcon>
-                    </MenuItem>
-                  );
-                })}
-              </Fragment>
-            ))}
-            {[actions, destructive]
-              .filter((group) => group.length > 0)
-              .map((group, index) => (
-                <Fragment key={index}>
-                  {(index > 0 || statuses.length > 0) && <MenuDivider />}
-                  {group.map((item) => (
-                    <MenuRow
-                      key={item.id}
-                      item={item}
-                      testId={testId}
-                      onClose={close}
-                    />
-                  ))}
-                </Fragment>
-              ))}
-          </Menu>
-        </>
-      )}
-    </div>
-  );
+          {label}
+          <ChevronDownMediumIcon size="xs" aria-hidden="true" />
+        </Button>
+        {menu}
+      </>
+    ) : menuItems.length === 0 ? (
+      <Button
+        type="button"
+        variant="secondary"
+        size="compact"
+        data-testid={action.primaryTestId}
+        aria-label={action.accessibleName}
+        aria-busy={action.busy || undefined}
+        disabled={disabled}
+        onClick={onPrimary}
+      >
+        {label}
+      </Button>
+    ) : (
+      <>
+        <SplitButton
+          ref={caretRef}
+          variant="secondary"
+          size="sm"
+          data-testid={action.primaryTestId}
+          disabled={disabled}
+          onClick={onPrimary}
+          menuLabel={`More actions for ${entryName}`}
+          menuOpen={open}
+          onMenuToggle={(): void => setOpen((value) => !value)}
+        >
+          {label}
+        </SplitButton>
+        {menu}
+      </>
+    );
   return (
-    <div className="flex w-36 shrink-0 flex-col items-stretch gap-1">
-      {control}
-      {feedback.message !== null && (
-        <span role="status" className="w-full text-pretty text-xs fg-secondary">
-          {feedback.message}
-        </span>
-      )}
-    </div>
+    <Tooltip label={action.reason} clamp={false} disabled={!action.reason}>
+      <span className="flex shrink-0 items-center">{control}</span>
+    </Tooltip>
   );
 }

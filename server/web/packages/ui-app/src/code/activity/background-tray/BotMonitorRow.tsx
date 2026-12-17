@@ -16,8 +16,12 @@ import {
   WarningIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
-import { BOT_MONITOR_LIST_COPY } from '../../../bots/bots-copy';
+import {
+  BOT_HELD_TASK_COPY,
+  BOT_MONITOR_LIST_COPY,
+} from '../../../bots/bots-copy';
 import { useStopBotMonitor } from '../../../bots/bot-monitors-context';
+import { useBotHeldTask } from '../../../bots/bot-held-tasks-context';
 import { DrawerRow } from './DrawerRow';
 import { DrawerRowPresentationContext } from './drawer-presentation';
 
@@ -71,6 +75,7 @@ export function BotMonitorRow({
     taskId: monitor.taskId,
   };
   const stop = useStopBotMonitor(onStop, target);
+  const held = useBotHeldTask(target, monitor.botId);
   // The legacy layout shows no status: the failure trails the row there.
   const legacy = useContext(DrawerRowPresentationContext) === 'legacy';
   const failure = stop.failed ? BOT_MONITOR_LIST_COPY.stopFailed : undefined;
@@ -94,6 +99,7 @@ export function BotMonitorRow({
           <span className={REPLAY_MASK_CLASS}>
             {identity?.name ?? BOT_MONITOR_LIST_COPY.unnamedBot}
           </span>
+          {held !== null && ` · ${BOT_HELD_TASK_COPY.status}`}
         </span>
       }
       status={legacy ? undefined : failure}

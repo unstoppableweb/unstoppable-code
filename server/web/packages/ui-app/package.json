@@ -92,6 +92,7 @@
     "./settings/messaging/MessagingChannelMark": "./src/settings/messaging/MessagingChannelMark.tsx",
     "./settings/billing": "./src/settings/billing/index.ts",
     "./settings/errors": "./src/settings/errors/index.ts",
+    "./settings/appearance": "./src/settings/appearance/index.ts",
     "./voice": "./src/voice/index.ts",
     "./voice/voice-mode-cues": "./src/voice/voice-mode-cues.ts",
     "./remote-control": "./src/remote-control/index.ts",

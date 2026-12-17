@@ -8,6 +8,7 @@ export * from './agent-providers';
 export * from './antigravity-runtime';
 export * from './agent-usage-limits';
 export * from './agent-session-events';
+export * from './agent-claude-worker';
 export * from './catalog';
 export * from './catalog-cache';
 export * from './code-graph';

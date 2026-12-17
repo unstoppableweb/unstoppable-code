@@ -276,6 +276,7 @@ export type {
   AcceptedInputReceipt,
   BotReceiptAddress,
   CreatedTaskChatReceipt,
+  HeldInputReceipt,
   ProjectReceiptAddress,
   SteeredInputReceipt,
   WatcherReceipt,

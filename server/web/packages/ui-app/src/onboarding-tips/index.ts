@@ -9,13 +9,14 @@ export {
   type OnboardingTipCopy,
 } from './tip-copy';
 export {
-  SteerByDefaultTip,
-  SteerByDefaultTipView,
-  steerByDefaultTipQualifies,
-  steerByDefaultTipVisible,
-  useSteerByDefaultTipLatch,
-  type SteerByDefaultTipInputs,
-  type SteerByDefaultTipLatch,
-  type SteerByDefaultTipProps,
-  type SteerByDefaultTipViewProps,
-} from './SteerByDefaultTip';
+  FirstSteerNoteOr,
+  FirstSteerNoteToggleProvider,
+  FirstSteerNoteView,
+  useFirstSteerNoteArming,
+  nextFirstSteerNoteAnchor,
+  type FirstSteerNoteAnchor,
+  type FirstSteerNoteEvent,
+  type FirstSteerNoteOrProps,
+  type FirstSteerNotePlacement,
+  type FirstSteerNoteViewProps,
+} from './FirstSteerNote';

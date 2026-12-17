@@ -2,6 +2,7 @@ import 'server-only';
 import { CORE_MEMORY_INSTRUCTION_DEFINITIONS as I } from '@canopy/protocol/canopy-core';
 import { saveCloudMemory } from '@/lib/memory-sync/cloud-save-service';
 import { cloudMemoryOperationAvailable } from '@/lib/memory-sync/cloud-memory-gate';
+import { refuseReplicaAccount } from './memory-reads';
 import {
   defineWebCoreOperation,
   refuse,
@@ -14,6 +15,7 @@ export const WEB_CORE_MEMORY_WRITE_OPERATIONS = {
     'core.memory.entry.append',
     I['core.memory.entry.append'],
     async ({ session, params }) => {
+      refuseReplicaAccount(params.replicaAccountId);
       try {
         return await saveCloudMemory(session, params);
       } catch (error) {

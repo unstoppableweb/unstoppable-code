@@ -50,6 +50,11 @@ export {
   type BotMonitorsStore,
 } from './bot-monitors-store';
 export {
+  UNAVAILABLE_BOT_HELD_TASKS,
+  createBotHeldTasksStore,
+  type BotHeldTasksStore,
+} from './bot-held-tasks-store';
+export {
   NEW_BOT_MAX_INSTRUCTIONS_LENGTH,
   applyNewBotTemplate,
   freeNewBotName,

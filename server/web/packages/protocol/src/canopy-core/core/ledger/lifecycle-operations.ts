@@ -156,6 +156,32 @@ export const LedgerSyncControlSchema = z.discriminatedUnion('action', [
 ]);
 export type LedgerSyncControl = z.output<typeof LedgerSyncControlSchema>;
 
+/**
+ * Where a control stands in main's own send order (CAN-9905, Ruling 07:35
+ * UK Dec 16): `epoch` names one run of main, `seq` counts up within it and
+ * names one control. The daemon refuses an `enable` or `stop` older than the
+ * last of them it admitted in the same epoch, so a late On cannot undo a
+ * newer Off; another epoch (main restarted) is never refused. Other actions,
+ * and a control without it, are applied as before.
+ */
+export const LedgerSyncControlOrderSchema = z.strictObject({
+  epoch: HostIdSchema,
+  seq: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+});
+export type LedgerSyncControlOrder = z.output<
+  typeof LedgerSyncControlOrderSchema
+>;
+
+/** The revision of `core.ledger.sync.control` that takes `order`. */
+export const LEDGER_SYNC_CONTROL_ORDER_SCHEMA_REVISION = 2;
+
+/** The revisions the daemon's Ledger lifecycle module serves above 1. */
+export const LEDGER_LIFECYCLE_SCHEMA_REVISIONS: Readonly<
+  Record<string, number>
+> = {
+  'core.ledger.sync.control': LEDGER_SYNC_CONTROL_ORDER_SCHEMA_REVISION,
+};
+
 const KeyedMetaSchema = CanopyRequestMetadataSchema.required({
   idempotencyKey: true,
 });
@@ -256,6 +282,7 @@ export const LEDGER_LIFECYCLE_INSTRUCTION_DEFINITIONS =
       idempotency: 'keyed',
       params: z.strictObject({
         control: LedgerSyncControlSchema,
+        order: LedgerSyncControlOrderSchema.optional(),
         _meta: KeyedMetaSchema,
       }),
       result: AcceptedSchema,

@@ -1708,6 +1708,44 @@ describe('protocol-backed cloud memory reads', () => {
     });
     expect((await entryRead(key)).content).toContain('cobalt');
   });
+  it('refuses a named desktop memory account on every memory tool (CAN-9910)', async () => {
+    const replicaAccountId = '12345678-1234-4234-8234-123456789099';
+    const refused = {
+      payload: { kind: 'capability_unavailable', retry: { kind: 'never' } },
+    };
+    await expect(
+      reads['core.memory.search'].handle({
+        session: agentSession,
+        params: { scope: callerScope, query: 'cobalt', replicaAccountId },
+      }),
+    ).rejects.toMatchObject(refused);
+    for (const pinned of [{}, { projectId: 'pinned-project' }])
+      await expect(
+        reads['core.memory.entry.get'].handle({
+          session: agentSession,
+          params: {
+            scope: callerScope,
+            memory: 'user',
+            fileKey: 'MEMORY.md',
+            replicaAccountId,
+            ...pinned,
+          },
+        }),
+      ).rejects.toMatchObject(refused);
+    await expect(
+      writes['core.memory.entry.append'].handle({
+        session: agentSession,
+        params: {
+          scope: callerScope,
+          memory: 'user',
+          content: 'Never saved.',
+          source: { provider: 'claude', chatId: 'chat' },
+          replicaAccountId,
+          _meta: { idempotencyKey: 'named' },
+        },
+      }),
+    ).rejects.toMatchObject(refused);
+  });
   it('refuses withheld, tombstoned, unavailable-key and currently blocked-origin reads', async () => {
     const key = (await searchRead()).hits[0]?.fileKey ?? '';
     rows[0] = retained(1, 'cobalt', 'WITHHELD');

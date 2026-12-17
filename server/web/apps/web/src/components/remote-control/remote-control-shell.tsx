@@ -5532,6 +5532,9 @@ function RemoteControlShellContent({
   // The App Advisor overlay, the Bots list or a Bot's page covers the center.
   const centerCovered =
     appAdvisorOverlayVisible || botsListVisible || shownBotVisible;
+  // Whether the worktree panel grid is on screen. It stays mounted under these
+  // covers, so its panels follow this as the host's visibility (CAN-10273).
+  const centerShown = !archivedOpen && !centerCovered && !showNewTaskView;
 
   // The URL follows the selection (REG-3030). A cloud chat on screen is
   // `/chat/<chatId>`; New Task, and any selection without a URL of its own (a
@@ -5742,7 +5745,7 @@ function RemoteControlShellContent({
     state,
     target: effectiveTarget,
     chatId: activeChatId,
-    visible: !archivedOpen && !centerCovered && !showNewTaskView,
+    visible: centerShown,
   });
   // Adjusted during render, as state derived from a changed projection: the
   // update returns the same map when nothing changed, so this settles at once.
@@ -7523,6 +7526,7 @@ function RemoteControlShellContent({
               setCodeSelection(null);
             },
           }}
+          hostVisible={centerShown}
         />
       </div>
     );

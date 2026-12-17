@@ -30,7 +30,7 @@ Many plugins bring their own MCP servers. Search **MCP servers** for the server 
 
 ## Add your own server
 
-1. In **Customize**, select **Add custom**, then **Add custom MCP server…**.
+1. In **Customize**, select **Add**, then **Add custom MCP server**.
 2. In **Add custom MCP server**, enter a **Name** and a **Server URL**.
 3. Open **Advanced** if you need anything else:
    - **Server type** switches to **Command**, which starts a server on your computer, such as a local tool. Enter the **Command** and its **Arguments** in place of the URL.

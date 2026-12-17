@@ -65,6 +65,14 @@ const CallerScopeSchema = CanopyWorkspaceScopeSchema;
 /** A live memory file or an archived note/import key returned by search. */
 const FileKeySchema = z.string().min(1).max(512);
 
+/** Revision 2 (CAN-9910, core-daemon only): the account whose replica serves. */
+const ReplicaAccountIdSchema = z
+  .stringFormat(
+    'uuid', // lower case only, as MemoryAccountIdSchema, JSON-visible
+    /^([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/,
+  )
+  .optional();
+
 export const MemoryEntryAppendParamsSchema = z.strictObject({
   scope: CallerScopeSchema,
   memory: MemoryScopeKindSchema,
@@ -75,6 +83,7 @@ export const MemoryEntryAppendParamsSchema = z.strictObject({
     chatId: ID,
     sessionId: ID.optional(),
   }),
+  replicaAccountId: ReplicaAccountIdSchema,
   _meta: CanopyRequestMetadataSchema.extend({ idempotencyKey: ID }),
 });
 export type MemoryEntryAppendParams = z.output<
@@ -85,6 +94,9 @@ export const MemoryEntryAppendResultSchema = z.strictObject({
   memory: MemoryScopeKindSchema,
   fileKey: FileKeySchema,
 });
+
+/** Revision 2 (CAN-9910): the memory tools take `replicaAccountId`. */
+export const CORE_MEMORY_TOOLS_REPLICA_SCHEMA_REVISION = 2;
 
 // Revision 2 adds bounded cloud continuation; v1 desktop calls are unchanged.
 export const MEMORY_READ_SCHEMA_REVISION = 2;
@@ -98,6 +110,7 @@ export const MemorySearchParamsSchema = z.strictObject({
   scope: CallerScopeSchema,
   query: z.string().min(1).max(100_000),
   cursor: z.string().min(1).max(4096).optional(),
+  replicaAccountId: ReplicaAccountIdSchema,
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
 
@@ -131,6 +144,7 @@ export const MemoryEntryGetParamsSchema = z.strictObject({
   projectId: ID.optional(),
   fileKey: FileKeySchema,
   cursor: z.string().min(1).max(4096).optional(),
+  replicaAccountId: ReplicaAccountIdSchema,
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
 

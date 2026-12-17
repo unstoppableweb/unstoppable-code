@@ -562,10 +562,16 @@ function makeRenderAddTabMenuService(
 export function RemoteControlPanelGrid({
   context,
   tabStripAccessory,
+  hostVisible,
 }: {
   readonly context: RemoteControlPanelRegistryContext;
   /** Host-owned control rendered at the right edge of each chat group strip. */
   readonly tabStripAccessory?: ReactNode;
+  /**
+   * Whether the page shows the grid: false while a center overlay or another
+   * view covers it, as desktop's host reports under its page-like overlays.
+   */
+  readonly hostVisible: boolean;
 }): JSX.Element {
   // Classification of the grid's workspace, so persisted layouts and the add
   // menu expose exactly the activity cards the rail renders (CAN-2337).
@@ -1176,7 +1182,7 @@ export function RemoteControlPanelGrid({
           worktreeLocalId: context.target.worktreeLocalId,
         })}
         worktreeId={context.target.worktreeLocalId}
-        hostState={{ viewModeReady: true }}
+        hostState={{ viewModeReady: true, visible: hostVisible }}
         includeAuxWindowContent={false}
         addMenuExcludeKinds={addMenuExcludeKinds}
         auxLayoutKeys={[]}

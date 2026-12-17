@@ -32,18 +32,25 @@ function refuseOtherProject(projectId: string | undefined): void {
     });
 }
 
+/** `replicaAccountId` names a desktop account's replica (CAN-9910): none here. */
+export function refuseReplicaAccount(accountId: string | undefined): void {
+  if (accountId !== undefined)
+    throw refuse('capability_unavailable', 'No named memory account here.');
+}
+
 export const WEB_CORE_MEMORY_READ_OPERATIONS = {
   'core.memory.search': defineWebCoreOperation(
     'core.memory.search',
     Q['core.memory.search'],
     ({ session, params }) =>
-      guarded(() =>
-        searchCloudMemory(
+      guarded(() => {
+        refuseReplicaAccount(params.replicaAccountId);
+        return searchCloudMemory(
           { session, scope: params.scope },
           params.query,
           params.cursor,
-        ),
-      ),
+        );
+      }),
     (session) => cloudMemoryOperationAvailable(session, 'reads'),
   ),
   'core.memory.entry.get': defineWebCoreOperation(
@@ -51,6 +58,7 @@ export const WEB_CORE_MEMORY_READ_OPERATIONS = {
     Q['core.memory.entry.get'],
     ({ session, params }) =>
       guarded(() => {
+        refuseReplicaAccount(params.replicaAccountId);
         refuseOtherProject(params.projectId);
         return readCloudMemory(
           { session, scope: params.scope },

@@ -53,6 +53,44 @@ export const RUNS_API_VERSION = 3;
 export const RUN_SHARE_SCOPES = ['private', 'team', 'organization'] as const;
 export type RunShareScope = (typeof RUN_SHARE_SCOPES)[number];
 
+/**
+ * Locally-persisted record that a finished chat session has been shared as a
+ * private-, team-, or organization-scoped run. Its presence drives the persistent "Shared"
+ * indicator and the manage (re-share / unshare) affordance without a cloud
+ * round-trip on load; unshare recomputes the deterministic idempotency key from
+ * the session identity rather than depending on `externalId` (which may be
+ * stale). Cleared when the run is unshared.
+ */
+export interface SharedRunMetadata {
+  /** The server-minted `SharedRun.externalId` returned at share time. */
+  externalId: string;
+  /** Target team external id, when shared at team scope. */
+  teamId?: string;
+  /** Display name of the target team, for the "Shared to …" header. */
+  teamName?: string;
+  /** Target organization external id, when shared at organization scope. */
+  organizationId?: string;
+  /** Display name of the target organization, for the "Shared to …" header. */
+  organizationName?: string;
+  /** Scope the shared-run grant was published at. */
+  shareScope: RunShareScope;
+  /** ISO instant the run was (re-)shared. */
+  sharedAt: string;
+  /**
+   * Server `SharedRun.commentRevision` last observed by the main-process
+   * comment poller (CAN-397). Absent until the run has been polled at least
+   * once. Comments themselves are never stored locally — this is only the
+   * cheap "has anything changed" scalar behind the unread badge.
+   */
+  commentRevision?: number;
+  /**
+   * Comments added since the user last opened this run's comments. Absent or
+   * `0` when there is nothing unread. Cleared through
+   * `IPC_CHANNELS.runsCommentsMarkSeen`.
+   */
+  unreadCommentCount?: number;
+}
+
 // ===========================================================================
 // Byte / count limits enforced at the route boundary.
 // ===========================================================================

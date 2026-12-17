@@ -258,13 +258,16 @@ export function webCoreCloudChatThreadsVersion(): number {
   return version;
 }
 
-/** Ends every thread: the connection changed, reconnected or went offline. */
+/**
+ * Ends every thread: the connection changed, reconnected or went offline. A
+ * reset, so a running turn stays marked until the next thread reads it.
+ */
 export function closeAllWebCoreCloudChatThreads(): void {
   const open = [...threads.values()];
   threads.clear();
   boundTo?.unsubscribe();
   boundTo = null;
-  for (const { thread } of open) thread.close();
+  for (const { thread } of open) thread.close('reset');
   if (open.length > 0) changed();
 }
 

@@ -33,6 +33,7 @@ import {
   cloudSandboxWorkspacePath,
 } from '@canopy/protocol/cloud-session';
 import { FilesTab } from '@canopy/ui-app';
+import { usePanelHostState } from '@canopy/ui-app/panel-contexts';
 import type {
   RemoteControlCodeViewerSelection,
   RemoteControlFileReadPayload,
@@ -84,10 +85,15 @@ export function RemoteControlFileExplorerPanel({
   onSendCommand,
   onOpenCode,
   onFilesRenamed,
-  isVisible,
+  isVisible: panelVisible,
   hydrating = false,
   selectedChatId,
 }: RemoteControlFileExplorerPanelProps): JSX.Element {
+  // Covered by a center overlay counts as hidden, as on desktop: the tree
+  // stops reading and the worktree's Explorer stops counting as shown
+  // (CAN-10273).
+  const hostVisible = usePanelHostState().visible !== false;
+  const isVisible = panelVisible && hostVisible;
   const client = useCanopyClient();
   const brand = useBrandOptional();
   const fileViewerStore = useFileViewerStoreApi();

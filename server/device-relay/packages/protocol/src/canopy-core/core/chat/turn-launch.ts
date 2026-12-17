@@ -88,6 +88,10 @@ export const CORE_CHAT_TURN_LAUNCH_REFUSALS = [
   'approval_clients_without_ambient_fact',
   /** D4-cred: no owner-backed source proof. */
   'native_auth',
+  /** S4-MP: blocked by the stored organization model policy. */
+  'model_policy_blocked',
+  /** S4-MP: organization model policy check refused, timed out or uncomposed. */
+  'model_policy_unavailable',
   /** The worker refused (`hosted_session_unsupported` and the like). */
   'harness_unavailable',
   'stopped_before_handoff',
@@ -194,7 +198,7 @@ export const CORE_CHAT_TURN_LAUNCH_INSTRUCTION_DEFINITIONS =
     'core.chat.turn.launch': defineCanopyInstruction({
       plane: 'core',
       domain: 'chat',
-      version: 1,
+      version: 2,
       placement: 'core-only',
       idempotency: 'keyed',
       requiredGrants: ['core.chat.write'],

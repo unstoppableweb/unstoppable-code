@@ -27,6 +27,14 @@ import { VoiceChatTargetSchema } from '../canopy-core/core/voice/conversation';
  * `speech_models_unavailable` with `speechModels`, and `speech-models`
  * events report progress to the phone that asked. A phone that predates
  * them shows its generic unavailable text and drops the event.
+ *
+ * Still version 2, additively: a host that announces
+ * `capabilities.answerOnReady` takes an optional `greeting` in `start`.
+ * It renders that line's audio and holds it, sends `greeting-ready` once its
+ * media is connected and the audio is held, and plays it when the phone
+ * sends the `begin` control, so the phone can ring until the call can
+ * speak. A phone sends `greeting` only to such a host (`start` is strict);
+ * a start without one greets on connect as before.
  */
 
 /** Phone or browser → desktop: every call operation (`ipc.invoke`). */
@@ -59,6 +67,19 @@ const CallIdSchema = z
 const HandoffIdSchema = z
   .string()
   .regex(/^[A-Za-z0-9_-]{16,64}$/u, 'handoffId must be 16-64 URL-safe chars');
+
+/** A phone's opening line for its call: one short sentence or two. */
+export const VOICE_CALL_GREETING_CHARS = 200;
+
+const GreetingSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(VOICE_CALL_GREETING_CHARS)
+  .refine(
+    (text) => !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(text),
+    'greeting must be one line of text',
+  );
 
 const SdpSchema = z
   .string()
@@ -168,6 +189,12 @@ export const VoiceCallSignalRequestSchema = z.discriminatedUnion('op', [
        * `voice_call_chat_unavailable`.
        */
       target: VoiceChatTargetSchema,
+      /**
+       * Only to a host that announced `answerOnReady`: the line the call
+       * opens with, chosen by the phone. The host holds its audio until
+       * `begin` instead of greeting on connect.
+       */
+      greeting: GreetingSchema.optional(),
     })
     .strict(),
   z
@@ -187,8 +214,11 @@ export const VoiceCallSignalRequestSchema = z.discriminatedUnion('op', [
       /**
        * `mute` stops listening, `unmute` resumes it, `stop-speaking` cancels
        * the reply being spoken. None of them cancels a handed-off task.
+       * `begin` answers a call whose start carried a greeting, once the
+       * host sent `greeting-ready`: the greeting plays and listening
+       * starts. Ignored before that, and after it once.
        */
-      action: z.enum(['mute', 'unmute', 'stop-speaking']),
+      action: z.enum(['mute', 'unmute', 'stop-speaking', 'begin']),
     })
     .strict(),
   z
@@ -224,6 +254,11 @@ export const VoiceCallCapabilitiesSchema = z
     iceServers: z.array(VoiceIceServerSchema).max(VOICE_CALL_LIMITS.iceServers),
     /** Use TURN relays only (a forced-relay test setting on the host). */
     relayOnly: z.boolean(),
+    /**
+     * The host takes `start.greeting`, sends `greeting-ready` and waits for
+     * `begin`. Absent from a host that predates it.
+     */
+    answerOnReady: z.literal(true).optional(),
   })
   .strict();
 export type VoiceCallCapabilities = z.infer<typeof VoiceCallCapabilitiesSchema>;
@@ -317,6 +352,17 @@ export const VoiceCallEventSchema = z.discriminatedUnion('kind', [
       title: z.string().max(200),
       /** The request as the chat's agent receives it, to show the person. */
       request: z.string().max(VOICE_CALL_LIMITS.transcriptChars).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      /**
+       * A call whose start carried a greeting can speak: its media is
+       * connected and the greeting's audio is rendered and held. The phone
+       * stops ringing and sends `begin`. Sent once per call.
+       */
+      kind: z.literal('greeting-ready'),
+      callId: CallIdSchema,
     })
     .strict(),
   z

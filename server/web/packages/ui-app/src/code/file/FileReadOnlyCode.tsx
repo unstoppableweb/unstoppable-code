@@ -55,11 +55,11 @@ export function FileReadOnlyCode({
   }, [content, line, lineEnd]);
 
   const appliedReveal = useRef<string | null>(null);
-  const scrollerRef = useRef<HTMLPreElement | null>(null);
+  const scrollerRef = useRef<HTMLElement | null>(null);
   const targetRef = useRef<HTMLSpanElement | null>(null);
   const bindScroller = scrollBinding?.ref;
   const setScroller = useCallback(
-    (node: HTMLPreElement | null): void => {
+    (node: HTMLElement | null): void => {
       scrollerRef.current = node;
       bindScroller?.(node);
     },

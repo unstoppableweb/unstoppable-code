@@ -136,6 +136,18 @@ export function isChatSteerBlockedReason(
   );
 }
 
+/**
+ * The providers a typed send may steer (CAN-10286). An allow-list, so a
+ * provider added to the steering union later keeps queueing typed sends.
+ */
+const TYPED_STEER_PROVIDERS: ReadonlySet<string> = new Set(['claude', 'codex']);
+
+export function isTypedSteerProvider(
+  provider: ChatSteeringCapabilities['provider'] | undefined,
+): boolean {
+  return provider !== undefined && TYPED_STEER_PROVIDERS.has(provider);
+}
+
 /** Serializable delivery facts. Admission is not model receipt or execution. */
 export interface ChatSteeringCapabilities {
   provider: 'claude' | 'codex';

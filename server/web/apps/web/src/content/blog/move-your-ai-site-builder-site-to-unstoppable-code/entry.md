@@ -89,7 +89,7 @@ Your folder stays where it is. Since it isn't a git repository, it becomes a **C
 An MCP server lets an agent use an outside service. The Unstoppable Domains MCP server is how an agent publishes your site and checks on it, using the account you sign in with.
 
 1. Select **Customize** in the sidebar and go to **MCP servers**.
-2. Select **Add custom**, then **Add custom MCP server…**.
+2. Select **Add**, then **Add custom MCP server**.
 3. In the dialog (**New MCP server**, or **Add custom MCP server** in newer versions), leave **Server type** on **HTTP**.
 4. For **Name**, enter `Unstoppable Domains`.
 5. For **URL**, enter `https://api.unstoppabledomains.com/mcp/v1/`.

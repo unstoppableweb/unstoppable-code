@@ -115,6 +115,22 @@ export function isBotId(value: string): value is BotId {
   return value === APP_ADVISOR_BOT_ID || hasBotSuffix(value, BOT_ID_PREFIX);
 }
 
+/**
+ * A stored task creator (BOTS-21), or undefined when the stored value is
+ * absent or malformed. Readers project only this shape, so a hand-edited row
+ * never reaches agents or the sidebar as a creator.
+ */
+export function readTaskCreator(
+  value: unknown,
+): { kind: 'bot'; botId: BotId } | undefined {
+  if (typeof value !== 'object' || value === null) return undefined;
+  const kind: unknown = Reflect.get(value, 'kind');
+  const botId: unknown = Reflect.get(value, 'botId');
+  return kind === 'bot' && typeof botId === 'string' && isBotId(botId)
+    ? { kind: 'bot', botId }
+    : undefined;
+}
+
 /** The Bot ID behind a Bot project ID, or `null` for any other project ID. */
 export function botIdForProjectId(projectId: string): BotId | null {
   if (projectId === APP_ADVISOR_PROJECT_ID) return APP_ADVISOR_BOT_ID;

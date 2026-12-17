@@ -220,8 +220,54 @@ const BLUEPRINT_ERROR_SCHEMA = inherentOperationErrorSchema([
   'core.catalog.blueprint.unavailable',
 ]);
 
+// Private summaries never enter the curated catalog or its public cache.
+export const SHARED_BLUEPRINT_READ_GRANT =
+  'core.catalog.blueprint.shared.read' as const;
+const identity = { id: z.string().min(1), name: z.string().nullable() };
+const ownerFields = { ...identity, slug: z.string().nullable().optional() };
+// Project the independently deployed Cloud response onto the desktop DTO.
+const sharedBlueprint = z.object({
+  externalId: z.string().min(1),
+  sharePath: z.string().min(1),
+  pinnedContentHash: z.string().regex(CONTENT_HASH_PATTERN),
+  name: z.string(),
+  description: z.string(),
+  audience: z.enum(['PUBLIC', 'TEAM', 'ORGANIZATION']),
+  owner: z.discriminatedUnion('type', [
+    z.object({ type: z.literal('system') }),
+    z.object({ type: z.literal('user'), ...ownerFields }),
+    z.object({ type: z.literal('organization'), ...ownerFields }),
+    z.object({
+      type: z.literal('team'),
+      ...ownerFields,
+      organization: z.object(identity),
+    }),
+  ]),
+  createdBy: z.object(identity),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
 export const CORE_CATALOG_BLUEPRINT_QUERY_DEFINITIONS =
   defineCanopyQueryRegistry('core', {
+    'core.catalog.blueprint.shared.list': defineCanopyQuery({
+      plane: 'core',
+      domain: 'catalog',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: [SHARED_BLUEPRINT_READ_GRANT],
+      params: z.strictObject({
+        createdBy: z.enum(['me', 'anyone']).optional(),
+        query: z.string().optional(),
+        // Answer from account custody only, never calling Cloud: fails
+        // unauthenticated on a confirmed expiry or sign-out, else unavailable.
+        custodyOnly: z.literal(true).optional(),
+        _meta: CanopyQueryRequestMetadataSchema.optional(),
+      }),
+      result: z.object({ shares: z.array(sharedBlueprint) }),
+      error: BLUEPRINT_ERROR_SCHEMA,
+    }),
     'core.catalog.blueprint.list': defineCanopyQuery({
       plane: 'core',
       domain: 'catalog',

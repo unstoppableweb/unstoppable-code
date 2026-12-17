@@ -1,11 +1,12 @@
 import type { JSX } from 'react';
 import {
-  MarketplaceSearchField,
   PageSearchRow,
   type MarketplaceSearchFieldProps,
 } from '@canopy/ui-shared/components';
+import { SearchField } from '@canopy/ui-shared/primitives/SearchField';
 import type {
   InstalledStatusFilterValue,
+  MarketplaceTypeTab,
   MarketplaceTypeTabId,
 } from '@canopy/ui-shared/lib';
 import {
@@ -13,7 +14,7 @@ import {
   type CustomizeDiscoveryFilterMenuProps,
   type CustomizeWorkflowFilters,
 } from './CustomizeDiscoveryFilterMenu';
-import { CustomizeFilterPills } from './CustomizeFilterPills';
+import { useCustomizeMode } from './CustomizeDiscoveryProvider';
 
 export interface CustomizeSearchRowProps {
   readonly tab: MarketplaceTypeTabId;
@@ -21,7 +22,10 @@ export interface CustomizeSearchRowProps {
   readonly search: Omit<MarketplaceSearchFieldProps, 'className'>;
   /** `null` or omitted is Any status. */
   readonly installedStatusFilter?: InstalledStatusFilterValue | null;
-  /** Omit to render the search alone. */
+  /** The item types the Filter menu's Type offers; omit to hide Type. */
+  readonly tabs?: readonly MarketplaceTypeTab[];
+  readonly onTabChange?: (tab: MarketplaceTypeTabId) => void;
+  /** Omit where the host cannot filter by item status. */
   readonly onInstalledStatusFilterChange?: (
     value: InstalledStatusFilterValue | null,
   ) => void;
@@ -35,13 +39,11 @@ export interface CustomizeSearchRowProps {
   readonly className?: string;
 }
 
-/**
- * The Customize search with its Installed status filter beside it, shared by
- * desktop and web (CAN-4838). The filter shows only on tabs whose Installed
- * rows carry a status.
- */
+/** The Customize search and its one Filter menu, shared by desktop and web. */
 export function CustomizeSearchRow({
   tab,
+  tabs,
+  onTabChange,
   search,
   installedStatusFilter,
   onInstalledStatusFilterChange,
@@ -49,18 +51,37 @@ export function CustomizeSearchRow({
   workflowFilters,
   className,
 }: CustomizeSearchRowProps): JSX.Element {
+  const { mode } = useCustomizeMode();
+  // Recommended is a short list that neither the search nor a filter
+  // narrows. Hidden, not unmounted: the menu still takes a host's filters.
+  const unused = mode === 'recommended' && tab !== 'workflow';
   return (
-    <PageSearchRow testId="customize-search-row" className={className}>
-      {/* The search takes the row; the status filter follows it. */}
-      <MarketplaceSearchField {...search} />
-      <CustomizeFilterPills
-        tab={tab}
-        installedStatusFilter={installedStatusFilter ?? null}
-        onInstalledStatusFilterChange={onInstalledStatusFilterChange}
-      />
+    <PageSearchRow
+      testId="customize-search-row"
+      className={unused ? `hidden ${className ?? ''}` : className}
+    >
+      {/* The plain field, as every other list page's search. */}
+      <div className="min-w-48 flex-1">
+        <SearchField
+          ref={search.inputRef}
+          value={search.value}
+          onValueChange={search.onChange}
+          onEscapeEmpty={search.onEscapeEmpty}
+          aria-label={search.ariaLabel}
+          // "Search {things}" (docs/design/search.md), not the page's name.
+          placeholder="Search skills, plugins and MCP servers"
+          clearLabel={search.clearAriaLabel}
+          data-testid={search.testId}
+          clearTestId={search.clearTestId}
+        />
+      </div>
       <CustomizeDiscoveryFilterMenu
         {...discovery}
         tab={tab}
+        tabs={tabs}
+        onTabChange={onTabChange}
+        installedStatusFilter={installedStatusFilter ?? null}
+        onInstalledStatusFilterChange={onInstalledStatusFilterChange}
         {...(tab === 'workflow' && workflowFilters ? { workflowFilters } : {})}
       />
     </PageSearchRow>

@@ -302,6 +302,7 @@ type _QueryNamesAreExact = Expect<
     | 'core.bots.proposals.get'
     | 'core.bots.archive.progress'
     | 'core.bots.monitors.list'
+    | 'core.bots.heldTasks.list'
     | 'core.bots.sharedUpdates.check'
     | 'core.bots.sharedUpdates.review'
     | 'core.update.status.get'
@@ -417,6 +418,7 @@ type _CoreNamesAreExact = Expect<
     | 'core.bots.proposals.get'
     | 'core.bots.archive.progress'
     | 'core.bots.monitors.list'
+    | 'core.bots.heldTasks.list'
     | 'core.bots.sharedUpdates.check'
     | 'core.bots.sharedUpdates.review'
     | 'core.update.status.get'
@@ -1959,6 +1961,8 @@ describe('universal Canopy query registry', () => {
       'core.bots.get',
       'core.bots.archive.progress',
       'core.bots.monitors.list',
+      // CAN-10290.
+      'core.bots.heldTasks.list',
       // CAN-9529.
       'core.bots.sharedUpdates.check',
       'core.bots.sharedUpdates.review',
@@ -3308,6 +3312,7 @@ describe('common request and error contracts', () => {
       'core.annotation.thread.list',
       'core.bots.archive.progress',
       'core.bots.get',
+      'core.bots.heldTasks.list',
       'core.bots.list',
       'core.bots.monitors.list',
       'core.bots.proposals.get',

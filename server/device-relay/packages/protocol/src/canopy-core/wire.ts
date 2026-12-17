@@ -442,12 +442,61 @@ function withHostExecution(name: string, params: ZodType): ZodType {
   });
 }
 
+/** One error kind's payload variants and every message they may carry. */
+export interface CanopyClosedErrorGroup {
+  readonly kind: CanopyErrorKind;
+  readonly messages: readonly string[];
+  readonly data: readonly ZodType<CanopyErrorPayload>[];
+}
+const CLOSED_ERROR_GROUPS = new WeakMap<
+  ZodType,
+  readonly CanopyClosedErrorGroup[]
+>();
+function closedUnion<T>(options: readonly ZodType<T>[]): ZodType<T> {
+  const [only, ...rest] = options;
+  return only && rest.length === 0 ? only : z.union(options);
+}
+
+/**
+ * An operation error schema whose every message is fixed (CAN-9909): the
+ * response envelope then pins the JSON-RPC `error.message` to the fixed set
+ * for its code, so no free text crosses outside `data` either.
+ */
+export function canopyClosedErrorSchema(
+  groups: readonly CanopyClosedErrorGroup[],
+): ZodType<CanopyErrorPayload> {
+  const schema = closedUnion(groups.flatMap((group) => group.data));
+  CLOSED_ERROR_GROUPS.set(schema, groups);
+  return schema;
+}
+
+function closedErrorObjectSchema(
+  groups: readonly CanopyClosedErrorGroup[],
+): ZodType<CanopyJsonRpcOperationErrorObject> {
+  return closedUnion(
+    groups.map(({ kind, messages: [first, ...rest], data }) => {
+      if (first === undefined) throw new Error(`${kind} has no message`);
+      return z
+        .strictObject({
+          code: z.literal(CANOPY_JSON_RPC_ERROR_CODES[kind]),
+          message: z.enum([first, ...rest]),
+          data: closedUnion<CanopyErrorPayload>(data),
+        })
+        .refine(
+          (error) => error.message === error.data.message,
+          'error.message must equal error.data.message',
+        );
+    }),
+  );
+}
+
 function requestResponseEnvelopes(
   name: string,
   params: ZodType,
   result: ZodType,
   error: ZodType<CanopyErrorPayload>,
 ): CanopyOperationEnvelopes {
+  const closed = CLOSED_ERROR_GROUPS.get(error);
   return {
     request: z.strictObject({
       jsonrpc: JsonRpcVersionSchema,
@@ -464,7 +513,9 @@ function requestResponseEnvelopes(
       z.strictObject({
         jsonrpc: JsonRpcVersionSchema,
         id: ErrorResponseIdSchema,
-        error: operationErrorObjectSchema(error),
+        error: closed
+          ? closedErrorObjectSchema(closed)
+          : operationErrorObjectSchema(error),
       }),
     ]),
   };

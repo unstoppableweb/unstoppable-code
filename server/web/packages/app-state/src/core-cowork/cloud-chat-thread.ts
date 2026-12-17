@@ -267,8 +267,12 @@ export interface CloudChatThread {
    * screen; a hidden thread catches up from the transcript instead.
    */
   setLive(on: boolean): void;
-  /** Ends the stream and drops the thread from the shared store. */
-  close(): void;
+  /**
+   * Ends the stream and drops the thread from the shared store. `reset`: the
+   * connection dropped, so a turn this thread saw run is marked interrupted
+   * (`turnInterrupted`) until the next thread for the chat reports on it.
+   */
+  close(reason?: 'reset'): void;
 }
 
 export interface BindCloudChatThreadOptions {
@@ -1177,7 +1181,16 @@ export function bindCloudChatThread(
     // After the messages, so a send they reconciled no longer holds the turn.
     if (claim !== undefined) {
       const turn = hostRuntime();
-      const runtime = { ...turn, ...clearNotice(turn) };
+      const runtime = {
+        ...turn,
+        ...clearNotice(turn),
+        // With its first turn report this thread settles a turn a reset
+        // interrupted, in the same update that raises or lowers it.
+        ...(runtimeReports > 0 &&
+        chatStore.getState().threads[target.key]?.turnInterrupted === true
+          ? { turnInterrupted: false }
+          : {}),
+      };
       if (Object.keys(runtime).length > 0)
         chatStore.getState().hydrate(target.key, [], runtime);
     }
@@ -1665,11 +1678,19 @@ export function bindCloudChatThread(
     noticeShown = options.hostOwnsRuntime === true;
     const message =
       error instanceof Error ? error.message : 'Cloud chat unavailable.';
+    const terminal =
+      error instanceof CoreCoworkRequestError &&
+      TERMINAL_KINDS.has(error.payload.kind);
     chatStore.getState().hydrate(target.key, [], {
       status: 'error',
       error: message,
       // A host that owns the turn keeps saying whether it runs.
       ...(options.hostOwnsRuntime === true ? {} : { turnActive: false }),
+      // Refused for good, no first report will settle a reset's mark.
+      ...(terminal &&
+      chatStore.getState().threads[target.key]?.turnInterrupted === true
+        ? { turnInterrupted: false }
+        : {}),
     });
   }
 
@@ -2206,7 +2227,7 @@ export function bindCloudChatThread(
     if (publishedLive.size > 0) publishLive();
   }
 
-  function close(): void {
+  function close(reason?: 'reset'): void {
     if (closed) return;
     closed = true;
     epoch += 1;
@@ -2256,6 +2277,11 @@ export function bindCloudChatThread(
       ...(claimed ? { replaceMessages: true, transcriptOwner: claim } : {}),
       ...clearNotice(),
       ...unraise,
+      // A reset is no turn end: the turn may still run, so the next thread
+      // for the chat settles it (CAN-10266).
+      ...(reason === 'reset' && reportedRunning
+        ? { turnInterrupted: true }
+        : {}),
     };
     // Released first, so host echoes the store held go with the thread's rows.
     store.releaseTranscript(target.key, claim);

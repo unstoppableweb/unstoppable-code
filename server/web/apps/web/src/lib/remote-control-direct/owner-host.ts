@@ -613,6 +613,18 @@ export function createDirectOwnerHost(
     );
   }
 
+  /** The connected session's hello, the one its controller strips by. */
+  function steerIntentSupport(
+    account: AccountContext,
+    deviceId: string,
+  ): boolean {
+    const connection = account.computers.get(deviceId)?.connection;
+    return (
+      connection?.status === 'connected' &&
+      connection.hostInfo?.features?.chatSendSteerIntent === true
+    );
+  }
+
   function computersOf(account: AccountContext): DirectComputer[] {
     const listed = new Map<string, DirectComputer>();
     const ownId = account.identity?.deviceId;
@@ -661,6 +673,7 @@ export function createDirectOwnerHost(
         account.computers.get(deviceId)?.connection?.hostInfo?.features
           ?.voiceCall === true,
       deliveryEditTokens: deliveryEditTokenSupport(account, deviceId),
+      chatSendSteerIntent: steerIntentSupport(account, deviceId),
     });
     for (const peer of peers) {
       if (peer.deviceId === ownId) continue;

@@ -2282,7 +2282,7 @@ export function UnifiedMarketplace({
     },
     [shares.skills, shares.collections, shares.agents, shares.plugins],
   );
-  // An item created from Add custom opens its detail, as its row would.
+  // An item created from the Add menu opens its detail, as its row would.
   const openCreatedCustomItem = useOpenCreatedCustomItem(entries, openEntry);
 
   const inventoryStatus =

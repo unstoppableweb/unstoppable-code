@@ -441,7 +441,6 @@ export function InstalledItemStatusRow({
         status={itemStatus}
         busy={pendingKeys.has(installedItemTargetKey(item.target))}
         testId={`${testId}-picker`}
-        menuPlacement="bottom-left"
         targetKind={item.target.kind}
         onChange={
           onSetStatus

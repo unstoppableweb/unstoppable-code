@@ -51,6 +51,25 @@ it('validates the first set contract and requires well-formed keyed metadata bef
   }
 });
 
+// CAN-10293: the vault family seed (and CF-0r's execution read) is daemon-only,
+// for the launching desktop's proven peer; the web core never serves a vault
+// operation, even to a caller holding the vault grants.
+it('serves no vault operation', async () => {
+  const { WEB_CORE_HANDLERS, isWebCoreOperation, webCoreManifestOperations } =
+    await import('../manifest');
+  expect(isWebCoreOperation('core.vault.family.seed')).toBe(false);
+  const names = [
+    ...Object.keys(WEB_CORE_HANDLERS),
+    ...webCoreManifestOperations(
+      new Set(['core.vault.seed', 'core.vault.executionRead']),
+      new Set(),
+      true,
+    ).map(({ name }) => name),
+  ];
+  expect(names).toContain('core.integration.credential.set');
+  expect(names.filter((name) => name.startsWith('core.vault.'))).toEqual([]);
+});
+
 it.each(Object.entries(operations))(
   'marks %s unavailable while retaining its registration',
   async (name, operation) => {

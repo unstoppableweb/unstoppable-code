@@ -106,6 +106,12 @@ export const DirectComputerSchema = z.object({
    * token (protocol 31, CAN-8815); false or absent keeps today's editor.
    */
   deliveryEditTokens: z.boolean().optional(),
+  /**
+   * The open session's host takes a typed send's request to steer the
+   * running turn (`features.chatSendSteerIntent`, CAN-10289); the controller
+   * leaves it out toward any other host, so the send queues there.
+   */
+  chatSendSteerIntent: z.boolean().optional(),
 });
 export type DirectComputer = z.infer<typeof DirectComputerSchema>;
 

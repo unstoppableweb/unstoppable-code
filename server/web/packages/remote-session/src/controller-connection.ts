@@ -24,6 +24,7 @@ import {
   inheritedPersistentPromptTarget,
   requestsCodexPersistentEffort,
   unknownMethodMessage,
+  withoutSendSteerIntent,
   type BrowserRemoteIpcTransport,
   type ControllerKind,
   type CoreCallResult,
@@ -605,7 +606,8 @@ export class RemoteControllerConnection {
         REMOTE_METHODS.invoke,
         {
           channel,
-          args,
+          // Read on the hello of the session this call goes out on.
+          args: this.withAnnouncedSteerIntent(channel, args),
           ...(surface === 'main' ? {} : { surface }),
           ...(installRefreshToken === undefined ? {} : { installRefreshToken }),
         },
@@ -862,7 +864,25 @@ export class RemoteControllerConnection {
     }
   }
 
-  private send(channel: string, args: unknown[], surface: RemoteSurface): void {
+  /**
+   * A send's steer request goes only to a host that announced it; without it
+   * the message goes as a plain send and queues there (CAN-10289).
+   */
+  private withAnnouncedSteerIntent(
+    channel: string,
+    args: readonly unknown[],
+  ): readonly unknown[] {
+    return this.helloValue?.features?.chatSendSteerIntent === true
+      ? args
+      : withoutSendSteerIntent(channel, args);
+  }
+
+  private send(
+    channel: string,
+    requested: unknown[],
+    surface: RemoteSurface,
+  ): void {
+    const args = this.withAnnouncedSteerIntent(channel, requested);
     if (
       this.helloValue?.features?.codexPersistentEffort !== true &&
       requestsCodexPersistentEffort(channel, args[0], {

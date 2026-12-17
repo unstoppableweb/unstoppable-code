@@ -2,6 +2,10 @@ import {
   CANOPY_ERROR_KINDS,
   type CanopyErrorKind,
 } from '@canopy/protocol/canopy-core';
+import {
+  CANOPY_DATA_FOLDER_EVIDENCE,
+  type CanopyDataFolderEvidence,
+} from '@canopy/core-transport';
 import { CanopyClientError, toCanopyClientError } from '../errors';
 import { canopyConnectError } from './endpoint';
 
@@ -21,6 +25,11 @@ export const CANOPY_DAEMON_REFUSALS = [
   'exited_before_ready',
   /** The owned daemon or the host's pre-spawn check refused connection files that need offline repair. */
   'endpoint_repair_required',
+  /**
+   * The daemon this launch spawned refused its data folder's service history,
+   * as after a copy or move from another install; a restart refuses again.
+   */
+  'data_folder_mismatch',
 ] as const;
 
 export type CanopyDaemonRefusal = (typeof CANOPY_DAEMON_REFUSALS)[number];
@@ -161,6 +170,8 @@ export type CanopyLaunchDetails = {
   readonly privacy?: CanopyPrivacyCause;
   /** The typed kind a port failure carried before discovery replaced it. */
   readonly portKind?: CanopyErrorKind;
+  /** Set only with `data_folder_mismatch`: why the daemon refused the folder. */
+  readonly dataFolderEvidence?: CanopyDataFolderEvidence;
 };
 
 const own = (value: unknown, key: string): unknown =>
@@ -195,6 +206,10 @@ export function canopyLaunchDetails(value: unknown): CanopyLaunchDetails {
   const privacy = allowed(PRIVACY_CAUSES, own(source, 'privacy'));
   const recovery = allowed(RECOVERY_REFUSALS, own(source, 'recovery'));
   const portKind = allowed(CANOPY_ERROR_KINDS, own(source, 'portKind'));
+  const dataFolderEvidence = allowed(
+    CANOPY_DATA_FOLDER_EVIDENCE,
+    own(source, 'dataFolderEvidence'),
+  );
   return {
     ...(errno ? { errno } : {}),
     ...(typeof exitCode === 'number' &&
@@ -212,6 +227,7 @@ export function canopyLaunchDetails(value: unknown): CanopyLaunchDetails {
     ...(privacy ? { privacy } : {}),
     ...(recovery ? { recovery } : {}),
     ...(portKind ? { portKind } : {}),
+    ...(dataFolderEvidence ? { dataFolderEvidence } : {}),
   };
 }
 

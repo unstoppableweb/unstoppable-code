@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { canopyDaemonDataFolderExitCode } from '@canopy/core-transport';
 import type { CanopyErrorPayload } from '@canopy/protocol/canopy-core';
 
 import {
@@ -1464,6 +1465,11 @@ describe.each(['darwin', 'win32'] as const)(
       [null, 'SIGKILL', 'exited_before_ready'],
       [null, null, 'exited_before_ready'],
       [69, 'SIGTERM', 'exited_before_ready'],
+      [
+        canopyDaemonDataFolderExitCode('scope_mismatch'),
+        'SIGTERM',
+        'exited_before_ready',
+      ],
     ] as const)(
       'maps immediate exit %s / %s to %s',
       async (code, signal, refusal) => {
@@ -1471,6 +1477,26 @@ describe.each(['darwin', 'win32'] as const)(
         world.child = (pid): void => world.exit(pid, code, signal);
         expect(await run(launch(world, { platform }))).toMatchObject({
           error: { kind: 'unavailable', details: { refusal } },
+        });
+      },
+    );
+    // CAN-10339: a refused data folder service history is final, not a crash.
+    it.each(['scope_mismatch', 'invalid_evidence'] as const)(
+      'maps the data folder exit for %s to data_folder_mismatch',
+      async (dataFolderEvidence) => {
+        const exitCode = canopyDaemonDataFolderExitCode(dataFolderEvidence);
+        const world = new ScriptedDaemon();
+        world.child = (pid): void => world.exit(pid, exitCode, null);
+        const result = await run(launch(world, { platform }));
+        expect(result).toMatchObject({
+          error: {
+            kind: 'failed_precondition',
+            details: {
+              refusal: 'data_folder_mismatch',
+              exitCode,
+              dataFolderEvidence,
+            },
+          },
         });
       },
     );
@@ -1835,5 +1861,410 @@ describe('a lease reconnecting through a slow graceful stop', () => {
       await owner.release('normal_shutdown');
       await Promise.all(clients.map((client) => client.close()));
     }
+  });
+});
+
+describe('a child still starting when its launch runs out of time (CAN-9855)', () => {
+  /** A host that keeps such a child, as Electron main's does. */
+  /** A claim held until its holder releases it, as runtime/startup-claim is. */
+  const heldClaim = (world: ScriptedDaemon): CanopyStartupClaimPort => {
+    let holder: object | undefined;
+    return {
+      tryAcquire: () => {
+        world.events.push('acquire');
+        if (holder) return Promise.resolve({ kind: 'held' as const });
+        holder = { opaque: true };
+        return Promise.resolve({ kind: 'acquired' as const, handle: holder });
+      },
+      release: (handle) => {
+        world.events.push('release');
+        if (handle !== holder) return Promise.resolve('not_owner' as const);
+        holder = undefined;
+        return Promise.resolve('released' as const);
+      },
+    };
+  };
+  /** A host that keeps such a child, as Electron main's does. */
+  const retaining = (
+    world: ScriptedDaemon,
+    {
+      claim = world.claim,
+      claimed = true,
+      maxAgeMs = Infinity,
+    }: {
+      claim?: CanopyStartupClaimPort;
+      claimed?: boolean;
+      maxAgeMs?: number;
+    } = {},
+  ): CanopyDaemonLaunchOptions<string>['ports'] => {
+    let kept:
+      | {
+          daemon: CanopySpawnedDaemon;
+          releaseClaim: (() => Promise<void>) | undefined;
+          at: number;
+        }
+      | undefined;
+    const committed = new Set<CanopySpawnedDaemon>();
+    const forget = (daemon: CanopySpawnedDaemon, stopped: boolean): void => {
+      if (kept?.daemon !== daemon) return;
+      const { releaseClaim } = kept;
+      kept = undefined;
+      if (stopped) void releaseClaim?.();
+    };
+    const supervisor: CanopyDaemonSupervisor = {
+      ...world.supervisor,
+      commitDaemon: (daemon) => {
+        world.events.push(`commit:${daemon.pid}`);
+        committed.add(daemon);
+        forget(daemon, false);
+      },
+      terminateDaemon: async (daemon, signal) => {
+        await world.supervisor.terminateDaemon(daemon, signal);
+        forget(daemon, true);
+      },
+      retainDaemon: (daemon, releaseClaim) => {
+        world.events.push(`retain:${daemon.pid}`);
+        if (kept?.daemon === daemon) return;
+        if (committed.has(daemon)) throw new Error('Already committed.');
+        if (kept) throw new Error('Another starting core is already kept.');
+        kept = { daemon, releaseClaim, at: performance.now() };
+        void daemon.exited.then(() => forget(daemon, true));
+      },
+      retainedDaemon: () =>
+        kept && {
+          daemon: kept.daemon,
+          expired: performance.now() - kept.at > maxAgeMs,
+        },
+    };
+    return {
+      descriptor: world.descriptor,
+      supervisor,
+      ...(claimed && { claim }),
+    };
+  };
+  const settle = (
+    launching: Promise<CanopyDaemonLaunchResult<string>>,
+  ): Promise<Outcome> =>
+    launching.catch(
+      (error: unknown): Outcome => ({
+        error: toCanopyClientError(error).payload,
+      }),
+    );
+
+  it.each([
+    ['with a startup claim', 'darwin', true],
+    ['on Windows without one', 'win32', false],
+  ] as const)(
+    'keeps a slow child running past each deadline until a later launch attaches and commits it, %s',
+    async (_label, platform, claimed) => {
+      const world = new ScriptedDaemon();
+      // About 1.8 budgets to publish, then a handshake that stalls until 2.6.
+      world.child = (pid): void =>
+        void setTimeout(() => world.live.has(pid) && world.publish(pid), 1_800);
+      const handshake = new Promise<void>((done) => setTimeout(done, 2_600));
+      world.gates.set('attach', () => handshake);
+      const ports = retaining(world, { claimed });
+      const outcomes: Outcome[] = [];
+      // The first launch spawns; each later one is a retry after a timeout.
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const settled = settle(launch(world, { ports, platform }));
+        await jest.advanceTimersByTimeAsync(1_000);
+        outcomes.push(await settled);
+      }
+      for (const timedOut of outcomes.slice(0, 2))
+        expect(timedOut).toMatchObject({
+          error: { kind: 'deadline_exceeded' },
+        });
+      expect(outcomes[2]).toMatchObject({
+        started: true,
+        descriptor: descriptorFor(900),
+      });
+      expect(world.count('spawn')).toBe(1);
+      expect(world.count('terminate')).toBe(0);
+      expect(world.count('commit:900')).toBe(1);
+      expect(world.count('retain:900')).toBe(2);
+      // The child adopted the claim; the launcher never releases it.
+      expect(world.count('release')).toBe(0);
+      // Its exit frees the Windows spawn lease for the cases after this one.
+      world.exit(900);
+      await jest.advanceTimersByTimeAsync(0);
+    },
+  );
+
+  it('measures the budget from the spawn, not from the claim', async () => {
+    const world = new ScriptedDaemon();
+    // About 0.8 of the budget passes before this launch may spawn.
+    world.acquisitions = [...Array<'held'>(7).fill('held'), 'acquired'];
+    world.child = (pid): void =>
+      void setTimeout(() => world.live.has(pid) && world.publish(pid), 900);
+    const onSpawn = jest.fn();
+    const settled = settle(launch(world, { onSpawn }));
+    await jest.advanceTimersByTimeAsync(2_000);
+    expect(await settled).toMatchObject({ started: true });
+    expect(onSpawn).toHaveBeenCalledTimes(1);
+    const spawnedAt = world.events.indexOf('spawn');
+    expect(
+      world.events.slice(0, spawnedAt).filter((e) => e === 'acquire'),
+    ).toHaveLength(8);
+  });
+
+  it('still bounds a launch whose child never serves to one budget from its spawn', async () => {
+    const world = new ScriptedDaemon();
+    world.acquisitions = [...Array<'held'>(7).fill('held'), 'acquired'];
+    world.child = (): void => {};
+    const settled = settle(launch(world));
+    let done = false;
+    void settled.then(() => (done = true));
+    // Past one budget from the launch, still inside one from the spawn.
+    await jest.advanceTimersByTimeAsync(1_500);
+    expect(done).toBe(false);
+    // One budget after the spawn, which came about 0.7 of a budget in.
+    await jest.advanceTimersByTimeAsync(300);
+    expect(done).toBe(true);
+    expect(await settled).toMatchObject({
+      error: { kind: 'deadline_exceeded' },
+    });
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('keeps the child when the caller aborts because its own setup timed out', async () => {
+    const world = new ScriptedDaemon();
+    world.child = (): void => {};
+    const abort = new AbortController();
+    setTimeout(
+      () =>
+        abort.abort(
+          canopyConnectError('deadline_exceeded', 'Setup timed out.'),
+        ),
+      500,
+    );
+    const outcome = await run(
+      launch(world, { ports: retaining(world), signal: abort.signal }),
+    );
+    expect(outcome).toMatchObject({ error: { kind: 'cancelled' } });
+    expect(world.count('retain:900')).toBe(1);
+    expect(world.count('terminate')).toBe(0);
+  });
+
+  it('stops the child on any other cancellation, as before', async () => {
+    const world = new ScriptedDaemon();
+    world.child = (): void => {};
+    const abort = new AbortController();
+    setTimeout(() => abort.abort(), 500);
+    const outcome = await run(
+      launch(world, { ports: retaining(world), signal: abort.signal }),
+    );
+    expect(outcome).toMatchObject({ error: { kind: 'cancelled' } });
+    expect(world.count('retain')).toBe(0);
+    expect(world.events).toContain('terminate:900');
+  });
+
+  it('stops a child that exited instead of keeping it', async () => {
+    const world = new ScriptedDaemon();
+    world.child = (pid): void => void setTimeout(() => world.exit(pid), 200);
+    const outcome = await run(launch(world, { ports: retaining(world) }));
+    expect(outcome).toMatchObject({
+      error: {
+        kind: 'unavailable',
+        message: 'Core exited before it was ready.',
+      },
+    });
+    expect(world.count('retain')).toBe(0);
+    expect(world.events).toContain('terminate:900');
+  });
+
+  it('spawns afresh once a kept child has exited', async () => {
+    const world = new ScriptedDaemon();
+    world.child = (): void => {};
+    const ports = retaining(world);
+    expect(await run(launch(world, { ports }))).toMatchObject({
+      error: { kind: 'deadline_exceeded' },
+    });
+    world.exit(900);
+    await jest.advanceTimersByTimeAsync(0);
+    world.child = (pid): void => world.publish(pid);
+    expect(await run(launch(world, { ports }))).toMatchObject({
+      started: true,
+    });
+    expect(world.count('spawn')).toBe(2);
+  });
+
+  it('frees the claim a kept child was spawned with when it exits before adopting it', async () => {
+    const world = new ScriptedDaemon();
+    world.child = (): void => {};
+    const ports = retaining(world, { claim: heldClaim(world) });
+    expect(await run(launch(world, { ports }))).toMatchObject({
+      error: { kind: 'deadline_exceeded' },
+    });
+    expect(world.count('release')).toBe(0);
+    // It exits before taking over the claim, as on a denied keychain prompt.
+    world.exit(900);
+    await jest.advanceTimersByTimeAsync(0);
+    expect(world.count('release')).toBe(1);
+    world.child = (pid): void => world.publish(pid);
+    expect(await run(launch(world, { ports }))).toMatchObject({
+      started: true,
+    });
+    expect(world.count('spawn')).toBe(2);
+  });
+
+  it('never frees the claim of a kept child that a later launch commits', async () => {
+    const world = new ScriptedDaemon();
+    world.child = (pid): void =>
+      void setTimeout(() => world.live.has(pid) && world.publish(pid), 1_500);
+    const ports = retaining(world, { claim: heldClaim(world) });
+    expect(await run(launch(world, { ports }))).toMatchObject({
+      error: { kind: 'deadline_exceeded' },
+    });
+    expect(await run(launch(world, { ports }))).toMatchObject({
+      started: true,
+    });
+    expect(world.count('commit:900')).toBe(1);
+    expect(world.count('release')).toBe(0);
+  });
+
+  it('keeps an adopted child that other launches wait on when one adopter is cancelled', async () => {
+    const world = new ScriptedDaemon();
+    world.child = (): void => {};
+    const ports = retaining(world, { claim: heldClaim(world) });
+    expect(await run(launch(world, { ports }))).toMatchObject({
+      error: { kind: 'deadline_exceeded' },
+    });
+    const abort = new AbortController();
+    setTimeout(() => abort.abort(), 300);
+    expect(
+      await run(launch(world, { ports, signal: abort.signal })),
+    ).toMatchObject({ error: { kind: 'cancelled' } });
+    expect(world.count('terminate')).toBe(0);
+    expect(ports.supervisor.retainedDaemon?.()?.daemon.pid).toBe(900);
+    expect(world.count('release')).toBe(0);
+  });
+
+  it('stops an adopted child whose attach is refused, freeing its claim', async () => {
+    const world = new ScriptedDaemon();
+    world.child = (): void => {};
+    const ports = retaining(world, { claim: heldClaim(world) });
+    expect(await run(launch(world, { ports }))).toMatchObject({
+      error: { kind: 'deadline_exceeded' },
+    });
+    world.publish(900);
+    world.gates.set('attach', () =>
+      Promise.reject(canopyConnectError('unauthenticated', 'Refused.')),
+    );
+    expect(await run(launch(world, { ports }))).toMatchObject({
+      error: { kind: 'unauthenticated' },
+    });
+    expect(world.events).toContain('terminate:900');
+    expect(ports.supervisor.retainedDaemon?.()).toBeUndefined();
+    expect(world.count('release')).toBe(1);
+  });
+
+  it('adopts and commits an expired kept child that already serves, never stopping it', async () => {
+    const world = new ScriptedDaemon();
+    world.child = (): void => {};
+    const ports = retaining(world, { maxAgeMs: 500 });
+    expect(await run(launch(world, { ports }))).toMatchObject({
+      error: { kind: 'deadline_exceeded' },
+    });
+    await jest.advanceTimersByTimeAsync(600);
+    // It finished starting after the bound; a probe may already use it.
+    world.publish(900);
+    expect(await run(launch(world, { ports }))).toMatchObject({
+      started: true,
+      descriptor: descriptorFor(900),
+    });
+    expect(world.count('terminate')).toBe(0);
+    expect(world.count('spawn')).toBe(1);
+    expect(world.count('commit:900')).toBe(1);
+  });
+
+  it('commits a kept child that a launch which never adopted it reaches', async () => {
+    const world = new ScriptedDaemon();
+    world.child = (pid): void =>
+      void setTimeout(() => world.live.has(pid) && world.publish(pid), 1_500);
+    world.acquisitions = ['acquired', 'held'];
+    const ports = retaining(world);
+    const first = settle(launch(world, { ports }));
+    // Started before the first launch kept its child, so it adopts nothing.
+    const second = settle(launch(world, { ports, timeoutMs: 3_000 }));
+    await jest.advanceTimersByTimeAsync(2_000);
+    expect(await first).toMatchObject({ error: { kind: 'deadline_exceeded' } });
+    expect(await second).toMatchObject({
+      started: true,
+      descriptor: descriptorFor(900),
+    });
+    expect(world.count('spawn')).toBe(1);
+    expect(world.count('commit:900')).toBe(1);
+    expect(ports.supervisor.retainedDaemon?.()).toBeUndefined();
+  });
+
+  it('never keeps again a child one adopter committed when another adopter times out', async () => {
+    const world = new ScriptedDaemon();
+    world.child = (pid): void =>
+      void setTimeout(() => world.live.has(pid) && world.publish(pid), 1_500);
+    const ports = retaining(world);
+    expect(await run(launch(world, { ports }))).toMatchObject({
+      error: { kind: 'deadline_exceeded' },
+    });
+    // The first adopter's handshake stalls; the second one's answers.
+    let attaches = 0;
+    world.gates.set('attach', () =>
+      attaches++ === 0 ? new Promise<never>(() => {}) : Promise.resolve(),
+    );
+    const stalled = settle(launch(world, { ports }));
+    const serving = settle(launch(world, { ports, timeoutMs: 3_000 }));
+    await jest.advanceTimersByTimeAsync(2_000);
+    expect(await serving).toMatchObject({ started: true });
+    expect(await stalled).toMatchObject({
+      error: { kind: 'deadline_exceeded' },
+    });
+    expect(world.count('commit:900')).toBe(1);
+    expect(world.count('terminate')).toBe(0);
+    expect(ports.supervisor.retainedDaemon?.()).toBeUndefined();
+  });
+
+  it('replaces a kept child past the host bound with a fresh spawn', async () => {
+    const world = new ScriptedDaemon();
+    world.child = (): void => {};
+    const ports = retaining(world, { maxAgeMs: 500 });
+    expect(await run(launch(world, { ports }))).toMatchObject({
+      error: { kind: 'deadline_exceeded' },
+    });
+    // Kept longer than the bound allows.
+    await jest.advanceTimersByTimeAsync(600);
+    world.child = (pid): void => world.publish(pid);
+    expect(await run(launch(world, { ports }))).toMatchObject({
+      started: true,
+    });
+    const stopped = world.events.indexOf('terminate:900');
+    expect(stopped).toBeGreaterThan(-1);
+    expect(world.events.lastIndexOf('spawn')).toBeGreaterThan(stopped);
+    expect(world.count('spawn')).toBe(2);
+  });
+
+  it('stops a second child when the host already keeps one', async () => {
+    const world = new ScriptedDaemon();
+    world.child = (): void => {};
+    const ports = retaining(world, { claimed: false });
+    // A concurrent launch keeps its own child while this one starts.
+    setTimeout(
+      () =>
+        ports.supervisor.retainDaemon?.({
+          pid: 1,
+          exited: new Promise(() => {}),
+        }),
+      100,
+    );
+    // Its own data root: the Windows spawn lease is per root (CAN-10258).
+    const outcome = await run(
+      launch(world, {
+        ports,
+        platform: 'win32',
+        dataRootHash: '9855'.repeat(16),
+      }),
+    );
+    expect(outcome).toMatchObject({ error: { kind: 'deadline_exceeded' } });
+    expect(world.events).toContain('terminate:900');
+    expect(ports.supervisor.retainedDaemon?.()?.daemon.pid).toBe(1);
   });
 });

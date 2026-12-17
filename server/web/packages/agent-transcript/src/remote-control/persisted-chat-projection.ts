@@ -1047,6 +1047,9 @@ export function persistedParts(
               ...(block.steering.rootUserMessageId
                 ? { rootUserMessageId: block.steering.rootUserMessageId }
                 : {}),
+              // An answer to the agent's question, not the person's own
+              // steer: turns fold it as desktop does (CAN-10308).
+              ...(block.asyncQuestionAnswer ? { answersQuestion: true } : {}),
             },
           },
         ];

@@ -25,6 +25,9 @@ export const BACKGROUND_SERVICE_UNREACHABLE_REASONS = [
   // an exec denial, a kill before it was ready, or a Windows policy launch
   // error. Only IT can lift it.
   'security_policy_blocked',
+  // The daemon refused the data folder's service history, as after a copy or
+  // move from another install (CAN-10339). A restart refuses again.
+  'data_folder_mismatch',
 ] as const;
 export type BackgroundServiceUnreachableReason =
   (typeof BACKGROUND_SERVICE_UNREACHABLE_REASONS)[number];
@@ -47,6 +50,8 @@ export const BACKGROUND_SERVICE_HANDOFF_FAILURES = [
   'data_folder_shared',
   // The handoff's daemon was refused or killed by a security policy.
   'security_policy_blocked',
+  // The handoff's daemon refused the data folder (CAN-10339).
+  'data_folder_mismatch',
 ] as const;
 export type BackgroundServiceHandoffFailure =
   (typeof BACKGROUND_SERVICE_HANDOFF_FAILURES)[number];
@@ -152,6 +157,12 @@ export const BACKGROUND_SERVICE_LAUNCH_REFUSALS = [
   'version_skew',
   'exited_before_ready',
   'endpoint_repair_required',
+  'data_folder_mismatch',
+] as const;
+/** Why the daemon refused the data folder, mirrored from core-transport. */
+export const BACKGROUND_SERVICE_LAUNCH_DATA_FOLDER_EVIDENCE = [
+  'scope_mismatch',
+  'invalid_evidence',
 ] as const;
 export const BACKGROUND_SERVICE_LAUNCH_ERRNOS = [
   'ENOENT',
@@ -246,6 +257,10 @@ const BACKGROUND_SERVICE_LAUNCH_SHAPE = {
   privacy: z.enum(BACKGROUND_SERVICE_LAUNCH_PRIVACY_CAUSES).optional(),
   /** The typed kind a port failure carried before discovery replaced it. */
   portKind: z.enum(CANOPY_ERROR_KINDS).optional(),
+  /** With refusal `data_folder_mismatch`: why the daemon refused the folder. */
+  dataFolderEvidence: z
+    .enum(BACKGROUND_SERVICE_LAUNCH_DATA_FOLDER_EVIDENCE)
+    .optional(),
 };
 const BackgroundServiceLaunchFactsSchema = z.strictObject(
   BACKGROUND_SERVICE_LAUNCH_SHAPE,
@@ -265,9 +280,15 @@ const BACKGROUND_SERVICE_STATUS_SHAPE = {
   reason: z.enum(BACKGROUND_SERVICE_UNREACHABLE_REASONS).optional(),
   /** The latest Try again: `failed` until the service is reached again. */
   retry: z.enum(['idle', 'running', 'failed']),
-  /** A degraded startup handoff cannot be retried until the next launch. */
+  /**
+   * A degraded startup handoff cannot be retried until the next launch.
+   * Absent for `data_folder_mismatch`, which a restart can't fix.
+   */
   recovery: z.literal('restart_app').optional(),
-  /** With `recovery`: the degraded handoff's failure code, for diagnostics. */
+  /**
+   * With `recovery`, or with `reason` `data_folder_mismatch` after a degraded
+   * handoff: its failure code, for diagnostics.
+   */
   handoff: z.enum(BACKGROUND_SERVICE_HANDOFF_FAILURES).optional(),
   /**
    * With `recovery`: the reachability reason shown before the restart hold
@@ -351,6 +372,8 @@ const RemoteLaunchFactsSchema = z.object({
   operation: BACKGROUND_SERVICE_LAUNCH_SHAPE.operation.catch(undefined),
   privacy: BACKGROUND_SERVICE_LAUNCH_SHAPE.privacy.catch(undefined),
   portKind: BACKGROUND_SERVICE_LAUNCH_SHAPE.portKind.catch(undefined),
+  dataFolderEvidence:
+    BACKGROUND_SERVICE_LAUNCH_SHAPE.dataFolderEvidence.catch(undefined),
 });
 
 function readRemoteLaunchFacts(

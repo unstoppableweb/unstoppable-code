@@ -33,16 +33,16 @@ To test a plugin, skill, or MCP server you've installed, select **Try it** on it
 
 ## Add your own
 
-Select **Add custom** at the top of **Customize** and choose:
+Select **Add** at the top of **Customize** and choose:
 
-- **Add custom MCP server…** connects a server that isn't listed. See [Connect an MCP server](/support/agents-and-models/connect-an-mcp-server).
-- **Add marketplace…** adds a Claude or Codex plugin marketplace from its repository. Open it from the **Marketplaces** tab to browse and install its plugins.
-- **Install skills from GitHub…** imports skills from a GitHub repository.
-- **Create custom skill…** writes a new skill. To change it later, open it and select **Edit**, or **Edit with AI** to have an agent help in a new chat.
-- **Add collection…** groups items you want to install together.
-- **New agent…** saves a model with your own instructions and plugins. See [Create and share custom agents](/support/agents-and-models/create-custom-agents).
+- **Add custom MCP server** connects a server that isn't listed. See [Connect an MCP server](/support/agents-and-models/connect-an-mcp-server).
+- **Add marketplace** adds a Claude or Codex plugin marketplace from its repository. Open it from the **Marketplaces** tab to browse and install its plugins.
+- **Install skills from GitHub** imports skills from a GitHub repository.
+- **Create custom skill** writes a new skill. To change it later, open it and select **Edit**, or **Edit with AI** to have an agent help in a new chat.
+- **Add collection** groups items you want to install together.
+- **New agent** saves a model with your own instructions and plugins. See [Create and share custom agents](/support/agents-and-models/create-custom-agents).
 
-![Customize on the Plugins tab, with the type tabs across the top and the Add custom menu open, listing Add custom MCP server, Add marketplace, Install skills from GitHub, Create custom skill, Add collection, and New agent](/support/agents-and-models/add-skills-and-plugins/marketplace-add-custom.png)
+![Customize on the Plugins tab, with the type tabs across the top and the Add menu open, listing Add custom MCP server, Add marketplace, Install skills from GitHub, Create custom skill, Add collection, and New agent](/support/agents-and-models/add-skills-and-plugins/marketplace-add-custom.png)
 
 ## Choose what loads in every chat
 

@@ -21,7 +21,7 @@ This glossary defines the words Unstoppable Code uses in the app and in these he
 
 - **Account connection**: An MCP server connection saved to your Unstoppable Code account, so each signed-in device can use it.
 - **[Agent](/support/agents-and-models/connect-claude-codex-or-a-local-model)**: The AI that does the work in a chat.
-- **Agents**: Agents you save yourself: a base model plus your instructions and plugins. Pick one from the **Agents** group in a model picker, or use it in a workflow. To create one, open **Customize**, select **Add custom**, then **New agent…**.
+- **Agents**: Agents you save yourself: a base model plus your instructions and plugins. Pick one from the **Agents** group in a model picker, or use it in a workflow. To create one, open **Customize**, select **Add**, then **New agent**.
 - **[AI credits](/support/accounts-and-billing/ai-credits-and-usage-limits)**: Credits on your Unstoppable Code account. They run hosted models and can keep a chat going when a Claude or Codex usage limit runs out.
 - **Chat**: A conversation with an agent. In a Code project, each chat runs in a worktree.
 - **Code and Work mode**: Two ways to show the app. Code shows repositories, branches, and worktrees everywhere, while Work uses plain language and keeps developer controls one step away.

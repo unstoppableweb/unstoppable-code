@@ -436,6 +436,7 @@ export const PROJECT_ACTION_CATALOG: readonly AgentActionCatalogEntry<
       'executionHarness needs model and must be the model’s own harness or one of its harnessChoices in models.list (validation_failed otherwise); the harness runtime must be connected (invalid_target). A harnessChoices entry pins the new chat to it before any first message; the model’s own harness chooses nothing. Cloud projects refuse it.',
       'Initial messages use the trusted agent sender. No sender overrides, navigation or managed-delegate access.',
       'Always creates a new task and founding chat; taskCreated and chatCreated are true. Repeated calls are new creations, not retries.',
+      "A Bot at its Work at once limit gets held (reason bot_work_limit) instead of input for a cowork task: the task and chat exist, and the initial message starts by itself when one of the Bot's tasks finishes. Do not resend it.",
       'A code project gets a new worktree whose Git setup finishes in the background; the initial message waits for setup, so its receipt can be queued. branchName, baseBranch and baseTaskId apply only to code projects.',
       'After an error, discover any created task or chat before retrying: creation and initial-message acceptance are separate commits.',
       "When a Bot creates the task, the task records that Bot and the receipt adds monitoring: started (the Bot gets the task's finished turns and its archive in its Primary chat, batched for up to a minute) or not_started with a message, such as the 100-monitor limit. The task is created either way.",
@@ -663,6 +664,7 @@ export const PROJECT_ACTION_CATALOG: readonly AgentActionCatalogEntry<
     notes: [
       'Sending starts or queues an input under shared tool approval and the target session policy; discovery is not permission to mutate.',
       'Returns AcceptedInputReceipt: canonical address, started with messageId or queued with queuedMessageId, acceptedAt, optional turnId, and watcherReceipts (created or deduplicated). Acceptance is not completion.',
+      "A Bot's first message, without watchers, into its own task that waits for a free slot returns disposition held with held.message instead: nothing was sent, and it starts by itself.",
       'No navigation or UI revision is required. Self-send is rejected. Sender context is captured by the host; do not supply sender or target settings.',
       'Watchers are optional; sending alone creates none. Root chats and Orchestrator only; managed delegates cannot discover or dispatch sends.',
       'Project roots may send only within their saved owner boundary.',

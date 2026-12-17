@@ -5968,7 +5968,16 @@ export async function getOwnedChat(
       cloudWorktree: { select: CHAT_WORKTREE_SELECT },
     },
   });
-  if (!chat || chat.workspace.account.userId !== userId) return null;
+  if (!chat) return null;
+  // Prisma reads each included relation in its own query, outside a
+  // transaction, so a cascade delete between them can leave a required
+  // relation null: such a chat is gone (CAN-10279).
+  const workspace: typeof chat.workspace | null = chat.workspace;
+  const account: typeof chat.workspace.account | null =
+    workspace?.account ?? null;
+  const owner: typeof chat.workspace.account.user | null =
+    account?.user ?? null;
+  if (owner === null || account?.userId !== userId) return null;
   if (
     chat.archivedAt !== null ||
     chat.purgedAt != null ||
@@ -6035,7 +6044,6 @@ export async function getOwnedChat(
     thinkingLevel: chat.thinkingLevel,
     ...(chat.fastMode === null ? {} : { fastMode: chat.fastMode }),
     ...cloudOwnerIdentity(chat.workspace.account),
-    // `CloudAccount.user` is a required relation, so no null handling.
     ownerIsGuest: chat.workspace.account.user.isAnonymous,
     resolveModelLibraryAccess: (() => {
       const resolve = createModelLibraryAccessResolver(

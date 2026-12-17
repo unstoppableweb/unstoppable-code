@@ -7,6 +7,7 @@ import { Stack } from '@canopy/ui-shared/components';
 import type { AgentExecutionHarness } from '@canopy/protocol/models';
 
 import { CHAT_LABEL } from '@canopy/protocol';
+import type { RunningTurnSteerIntent } from '@canopy/app-state';
 import type {
   RemoteControlAgentModelConfig,
   RemoteControlChatThinkingLevel,
@@ -79,6 +80,8 @@ export interface StandaloneChatSendOptions {
   userMessageId?: string;
   cloudAttachments?: RemoteControlChatCloudAttachmentRef[];
   fileReferences?: SerializedFileReference[];
+  /** Steer the turn it names instead of queueing (CAN-10289). */
+  steerIntent?: RunningTurnSteerIntent;
 }
 
 export function buildStandaloneChatSendRequest(
@@ -121,6 +124,12 @@ export function buildStandaloneChatSendRequest(
         ? { thinkingLevel: options.thinkingLevel }
         : {}),
       ...(hasModelConfig ? { modelConfig } : {}),
+      ...(options.steerIntent === undefined
+        ? {}
+        : {
+            sendWhileRunning: options.steerIntent.sendWhileRunning,
+            steerTurnId: options.steerIntent.steerTurnId,
+          }),
     },
   };
 }

@@ -18,7 +18,9 @@ export const SEND_WHILE_RUNNING_COPY: Readonly<
 > = {
   steer: {
     label: 'Steer',
-    description: 'A message you send reaches the agent while it works.',
+    // Only Claude and Codex turns take a steer; other agents queue (CAN-10286).
+    description:
+      'Claude and Codex can get your message while they work, and other agents get it when they finish.',
   },
   queue: {
     label: 'Queue',

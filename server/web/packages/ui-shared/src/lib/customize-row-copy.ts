@@ -56,7 +56,7 @@ export function mcpEntryPluginLink(
 
 /** Why a bundled skill's inherited status cannot be changed on its row. */
 export function bundledSkillStatusReason(pluginName: string): string {
-  return `Set by the ${pluginName} plugin. Change it on the plugin.`;
+  return `Change the ${pluginName} plugin's status instead`;
 }
 
 /** Whether the viewer made this item, so it reads `Created by you`. */

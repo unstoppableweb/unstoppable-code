@@ -133,8 +133,6 @@ export const COMPOSER_NOTICE_ORDER = [
   waits('turn', 'chat-refreshing'),
   waits('turn', 'transcript-pending'),
   waits('turn', 'files-not-attached'),
-  // What the next send does to the running turn (CAN-7355).
-  waits('turn', 'steer-by-default'),
   // status
   waits('status', 'paired-connection-info'),
   // A missing connector doesn't stop the chat; in `blocking` it would

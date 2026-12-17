@@ -16,7 +16,8 @@ import { WarningIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { FieldError } from '@canopy/ui-shared/primitives/Field';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import type { BackgroundTrayBotMonitors } from '../code/activity/background-tray/BotMonitorRow';
-import { BOT_MONITOR_LIST_COPY } from './bots-copy';
+import { BOT_HELD_TASK_COPY, BOT_MONITOR_LIST_COPY } from './bots-copy';
+import { useBotHeldTask } from './bot-held-tasks-context';
 import {
   useBotMonitorListing,
   useStopBotMonitor,
@@ -76,6 +77,7 @@ export function BotMonitorListRow({
     taskId: monitor.taskId,
   });
   const errorId = useId();
+  const held = useBotHeldTask(monitor, monitor.botId);
   const title = monitor.title ?? BOT_MONITOR_LIST_COPY.untitledTask;
   const testId = `automations-panel-overview-monitor-${monitor.botId}-${monitor.taskId}`;
   const content = {
@@ -86,6 +88,7 @@ export function BotMonitorListRow({
         <span className={REPLAY_MASK_CLASS}>
           {identity?.name ?? BOT_MONITOR_LIST_COPY.unnamedBot}
         </span>
+        {held !== null && ` · ${BOT_HELD_TASK_COPY.status}`}
       </span>
     ),
     actionsReveal: !stop.failed,

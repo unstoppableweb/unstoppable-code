@@ -2,18 +2,12 @@ import { useState, type ComponentType, type JSX, type ReactNode } from 'react';
 import type { RecommendedConnectorScopeEntry } from '@canopy/protocol/canopy-core';
 import {
   CustomizeInstalledList,
-  CustomizeRowFrame,
-  customizeRowDomId,
-  CustomizeRowName,
+  CustomizeInstalledRow,
   type CustomizeRowMenuItem,
   type CustomizeRowSplitAction,
-  CustomizeRowSplitButton,
-  CustomizeRowStatusLine,
-  CustomizeRowSubtitle,
   CustomizeSection,
   Disclosure,
   Dot,
-  EntrySurfaceIcon,
   type McpServerLogoProps,
   Tooltip,
 } from '@canopy/ui-shared/components';
@@ -38,50 +32,31 @@ export type RecommendedConnectorEntryFor = (
   serverKey: string,
 ) => RecommendedConnectorEntry | undefined;
 
-/** Who one scope recommends a connector for. */
-export function ScopeMetadata({
-  scope,
-}: {
-  readonly scope: RecommendedConnectorScopeEntry;
-}): JSX.Element {
-  return scope.kind === 'project' ? (
-    <>
-      Recommended for{' '}
-      <span className={REPLAY_MASK_CLASS}>{scope.projectName}</span>
-    </>
-  ) : (
-    <>
-      Recommended for all{' '}
-      <span className={REPLAY_MASK_CLASS}>{scope.organizationName}</span>{' '}
-      projects
-    </>
-  );
-}
-
-/** Who a connector is recommended for, on one line; a tooltip names several. */
+/**
+ * Who recommends a connector, as every row names its source: the name alone,
+ * with the sentence, and which projects it is for, on hover.
+ */
 function ScopeLine({
   scopes,
 }: {
   readonly scopes: readonly RecommendedConnectorScopeEntry[];
 }): JSX.Element {
-  const [only] = scopes;
-  if (scopes.length === 1 && only !== undefined)
-    return (
-      <span className="min-w-0 truncate">
-        <ScopeMetadata scope={only} />
-      </span>
-    );
-  const organizations = new Set(scopes.map((scope) => scope.organizationId));
-  const whole = scopes.find((scope) => scope.kind === 'organization');
+  // The wire type is any JSON value; only a string is a name.
+  const nameOf = (scope: RecommendedConnectorScopeEntry): string =>
+    typeof scope.organizationName === 'string'
+      ? scope.organizationName
+      : 'your organization';
+  const names = [...new Set(scopes.map(nameOf))];
+  const [only] = names;
   return (
     <Tooltip
       label={
         <span className={`flex flex-col ${REPLAY_BLOCK_CLASS}`}>
           {scopes.map((scope) => (
             <span key={recommendedScopeKey(scope)}>
-              {scope.kind === 'project'
-                ? scope.projectName
-                : `All ${scope.organizationName} projects`}
+              {`Recommended by ${nameOf(scope)} for ${
+                scope.kind === 'project' ? scope.projectName : 'all projects'
+              }`}
             </span>
           ))}
         </span>
@@ -90,15 +65,11 @@ function ScopeLine({
       allowShrink
       className="pointer-events-auto"
     >
-      <span className="min-w-0 truncate">
-        {whole === undefined ? (
-          `Recommended for ${scopes.length} projects`
-        ) : organizations.size === 1 ? (
-          <ScopeMetadata scope={whole} />
-        ) : (
-          `Recommended for projects in ${organizations.size} organizations`
-        )}
-      </span>
+      {names.length === 1 && only !== undefined ? (
+        <span className={`min-w-0 truncate ${REPLAY_MASK_CLASS}`}>{only}</span>
+      ) : (
+        <span className="min-w-0 truncate">{`${names.length} organizations`}</span>
+      )}
     </Tooltip>
   );
 }
@@ -118,14 +89,13 @@ export interface RecommendedConnectorTileProps {
   readonly menuItems: readonly CustomizeRowMenuItem[];
   readonly entry?: RecommendedConnectorEntry;
   readonly McpServerLogoComponent?: ComponentType<McpServerLogoProps>;
-  readonly testId: string;
   readonly menuTestId: string;
 }
 
 /**
- * One recommended connector as a Customize grid card (CAN-10195): the same
- * card on All's "Recommended by" and on MCP servers, in the same grid, so a
- * card never stretches across the row on one tab and not the other.
+ * One recommended connector, as the row every Customize tab draws: the
+ * connector's own catalog entry when the catalog has it, with who recommends
+ * it as the source on line two.
  */
 export function RecommendedConnectorTile({
   sectionId,
@@ -139,72 +109,41 @@ export function RecommendedConnectorTile({
   menuItems,
   entry,
   McpServerLogoComponent,
-  testId,
   menuTestId,
 }: RecommendedConnectorTileProps): JSX.Element {
-  // Apart from the same connector's own card further down.
+  // Apart from the same connector's own row further down.
   const rowId = `${sectionId}:${serverKey}`;
-  const domId = customizeRowDomId(sectionId, serverKey);
-  const surface = entry?.value.surface ?? (desktopOnly ? 'desktop' : null);
+  const surface = entry?.value.surface ?? (desktopOnly ? 'desktop' : undefined);
+  const value: UnifiedPluginEntry = {
+    // Until the catalog lists it, the recommendation names the connector.
+    kind: 'app',
+    origin: 'curated',
+    description: '',
+    categories: [],
+    components: { skills: 0, mcpServers: 1, commands: 0, agents: 0 },
+    providerSupport: { claude: true, codex: true },
+    state: 'available',
+    recommended: false,
+    ref: { type: 'curated-mcp', key: serverKey },
+    ...(logoUrl ? { logoUrl } : {}),
+    ...entry?.value,
+    ...(surface ? { surface } : {}),
+    id: rowId,
+    name,
+  };
   return (
-    <CustomizeRowFrame
-      entryId={rowId}
-      domId={domId}
-      testId={testId}
-      primaryTestId={`customize-row-${rowId}`}
-      logo={
-        McpServerLogoComponent ? (
-          <McpServerLogoComponent
-            curatedKey={serverKey}
-            logoUrl={logoUrl ?? undefined}
-            name={name}
-            size={28}
-            fallback="monogram"
-            shape="tile"
-            plate
-            fit="contain"
-          />
-        ) : undefined
-      }
-      title={
-        <CustomizeRowName
-          entryId={rowId}
-          name={name}
-          description={entry?.value.description}
-          type={{ kind: 'app', label: 'MCP' }}
-        >
-          {surface !== null && (
-            <EntrySurfaceIcon
-              surface={surface}
-              testId={`plugins-surface-${rowId}`}
-            />
-          )}
-        </CustomizeRowName>
-      }
-      lines={
-        <span className="flex min-w-0 flex-col gap-0.5">
-          <CustomizeRowSubtitle entryId={rowId}>
-            <ScopeLine scopes={scopes} />
-          </CustomizeRowSubtitle>
-          {status !== undefined && status !== null && (
-            <CustomizeRowStatusLine entryId={rowId}>
-              {status}
-            </CustomizeRowStatusLine>
-          )}
-        </span>
-      }
-      onSelect={entry?.open}
+    <CustomizeInstalledRow
+      entry={value}
+      sectionId={sectionId}
+      discovery
+      onSelect={entry ? entry.open : undefined}
       href={entry?.href}
-      description={entry?.value.description}
-      controls={
-        <CustomizeRowSplitButton
-          entryName={name}
-          idPrefix={domId}
-          action={action}
-          items={menuItems}
-          testId={menuTestId}
-        />
-      }
+      lineTwo={<ScopeLine scopes={scopes} />}
+      lineThree={status}
+      splitAction={action}
+      menuItems={menuItems}
+      menuTestId={menuTestId}
+      McpServerLogoComponent={McpServerLogoComponent}
     />
   );
 }

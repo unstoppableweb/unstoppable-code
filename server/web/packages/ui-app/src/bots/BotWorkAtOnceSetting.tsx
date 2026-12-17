@@ -1,6 +1,6 @@
 'use client';
 
-import { useId, type JSX } from 'react';
+import { useEffect, useId, useRef, type JSX } from 'react';
 import type { BotsWriteFailureReason } from '@canopy/app-core';
 import {
   DelayedLoadingPlaceholder,
@@ -37,6 +37,12 @@ export interface BotWorkAtOnceSettingProps {
   readonly loadFailed: boolean;
   readonly onRetry: () => void;
   readonly onChange: (value: BotWorkAtOnceValue) => void;
+  /**
+   * Scroll to the field and focus it once its value has loaded, again each
+   * time this number changes: settings opened from a held task's Change
+   * (CAN-10290).
+   */
+  readonly focusRequest?: number;
 }
 
 function failureCopy(reason: BotsWriteFailureReason): string {
@@ -56,8 +62,23 @@ export function BotWorkAtOnceSetting({
   loadFailed,
   onRetry,
   onChange,
+  focusRequest,
 }: BotWorkAtOnceSettingProps): JSX.Element {
   const id = useId();
+  const ready = value !== null;
+  const focused = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    if (
+      focusRequest === undefined ||
+      !ready ||
+      focused.current === focusRequest
+    )
+      return;
+    focused.current = focusRequest;
+    const field = document.getElementById(id);
+    field?.scrollIntoView({ block: 'center' });
+    field?.focus({ preventScroll: true });
+  }, [focusRequest, ready, id]);
   if (value === null && !loadFailed) {
     // The read is on its way: the field itself, measured with a sample value.
     return (

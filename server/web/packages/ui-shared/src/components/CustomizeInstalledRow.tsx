@@ -1,4 +1,4 @@
-import { ControlButton } from '../primitives/Button';
+import { Button, ControlButton } from '../primitives/Button';
 import { ListRowFrame } from '../primitives/ListRow';
 import type { UnifiedEntryKind } from '@canopy/protocol/unified-entry';
 import type { ComponentType, JSX, MouseEvent, ReactNode } from 'react';
@@ -22,13 +22,19 @@ import {
   customizeHarnessInstallWarning,
   customizeHarnessRetryLabel,
   customizeIntegrationInstalledLabel,
-  customizeWorksWithHarnesses,
-  CUSTOMIZE_DISCOVERY_HARNESS_OPTIONS,
+  type CustomizeDiscoveryHarness,
   type CustomizeHarnessInstallWarning,
   type CustomizeSkillMatch,
 } from '../lib/customize-discovery';
 import { MCP_BRAND_LOGOS } from '../lib/mcp-brand-logos';
 import { createdByViewer, pendingSignInLabel } from '../lib/customize-row-copy';
+import {
+  customizeEntrySource,
+  customizeHarnessNote,
+  customizeSourceDetail,
+  customizeSourceText,
+  type CustomizeSource,
+} from '../lib/customize-source';
 import { displayVersion } from '../lib/display-version';
 import { INSTALLED_SHARE_UPDATE_AVAILABLE_LABEL } from '../lib/installed-share-copy';
 import { REPLAY_MASK_CLASS, REPLAY_BLOCK_CLASS } from '../lib/replay-privacy';
@@ -52,7 +58,6 @@ import {
   CustomizeRowSplitButton,
   type CustomizeRowSplitAction,
 } from './CustomizeRowSplitButton';
-import { CustomizeWorksWithChips } from './CustomizeWorksWithChips';
 
 export interface CustomizeRowNameProps {
   readonly entryId: string;
@@ -87,8 +92,16 @@ export function CustomizeRowName({
               placement icons it would otherwise leave the name no width
               (CAN-7856). */}
       <Tooltip
-        label={description ? `${name} · ${description}` : name}
+        // The row already shows the name, and a harness's own plugins open
+        // with a "… plugin Aliases: @a, @b." preamble written for the model.
+        label={
+          description
+            ? description.replace(/^[^.]*\bAliases:[^.]*\.\s*/, '')
+            : name
+        }
         clamp={Boolean(description)}
+        // With no description the tip would only repeat a name that fits.
+        whenClipped={!description}
         delay="long"
         allowShrink
         replayBlock
@@ -414,7 +427,9 @@ function customizePublisherReplay(
     entry.sharedSource ||
     entry.collectionProvenanceUnknown
     ? 'block'
-    : entry.workflow?.sourceIsPerson
+    : entry.workflow?.sourceIsPerson ||
+        // Line two names the projects an organization provides it for.
+        (entry.providedBy?.projects.length ?? 0) > 0
       ? 'mask'
       : 'record';
 }
@@ -583,45 +598,13 @@ export function CustomizeRowSignInStatus({
   );
 }
 
-/**
- * New Customize's update callout, on the status line: "↻ Update" with the
- * icon colored and the text plain, like every other callout.
- */
-function UpdateCallout({
-  entry,
-  update,
-}: {
-  readonly entry: UnifiedPluginEntry;
-  readonly update: CustomizeRowUpdate;
-}): JSX.Element {
-  return (
-    <span
-      data-testid={`customize-row-update-line-${entry.id}`}
-      className="pointer-events-none relative z-10 inline-flex min-w-0 shrink-0 items-center gap-1 whitespace-nowrap"
-    >
-      <ItemStateMark tone="update" />
-      {update.run === undefined ? (
-        <span className="fg-primary">Update available</span>
-      ) : (
-        <ControlButton
-          presentation="customize-row-sign-in"
-          className="pointer-events-auto"
-          data-testid={`customize-update-${entry.id}`}
-          aria-label={`Update ${entry.name}`}
-          aria-busy={update.busy || undefined}
-          // Stays focusable while busy, so keyboard focus is not dropped.
-          aria-disabled={update.busy || undefined}
-          onClick={update.busy ? undefined : update.run}
-        >
-          {update.busy ? 'Updating…' : 'Update'}
-        </ControlButton>
-      )}
-    </span>
-  );
-}
-
-function compactMetadata(entry: UnifiedPluginEntry): {
+function compactMetadata(
+  entry: UnifiedPluginEntry,
+  appName?: string,
+): {
   source: string | undefined;
+  /** Who the item comes from, when the entry says. */
+  named: CustomizeSource | undefined;
   version: string | null;
   tooltip: string;
   visibleCounts: readonly (readonly [
@@ -640,23 +623,16 @@ function compactMetadata(entry: UnifiedPluginEntry): {
       entry.installedFrom?.ownerName?.trim() ||
       entry.authorName?.trim();
   const catalog = entry.sourceLabel?.trim();
-  const source = entry.installedVia
-    ? `Installed via ${entry.installedVia.name}`
-    : entry.builtIn === true || entry.origin === 'built-in'
-      ? 'Built-in'
-      : own
-        ? 'You'
-        : entry.sharedSource?.sharedBy?.trim() ||
-          entry.installedFrom?.sharedByName?.trim() ||
-          entry.installedFrom?.ownerName?.trim() ||
-          owner ||
-          entry.workflow?.sourceText?.replace(/^Shared by /, '') ||
-          entry.ownershipLabel?.trim() ||
-          (!entry.marketplaceProviders &&
-          catalog &&
-          !['Curated', 'Local', 'Shared', 'Project'].includes(catalog)
-            ? catalog
-            : undefined);
+  const named = customizeEntrySource(entry, appName);
+  const source = named
+    ? customizeSourceText(named)
+    : entry.workflow?.sourceText?.replace(/^Shared by /, '') ||
+      entry.ownershipLabel?.trim() ||
+      (!entry.marketplaceProviders &&
+      catalog &&
+      !INTERNAL_SOURCE_LABELS.has(catalog)
+        ? catalog
+        : undefined);
   const workflow = entry.workflow;
   const triggers = workflow?.triggers ?? [];
   const triggerSummary =
@@ -717,7 +693,7 @@ function compactMetadata(entry: UnifiedPluginEntry): {
             count !== undefined && Number.isSafeInteger(count) && count > 0,
         )
       : [];
-  return { source, version, tooltip, visibleCounts, triggerSummary };
+  return { source, named, version, tooltip, visibleCounts, triggerSummary };
 }
 
 function CompactMetadata({
@@ -733,7 +709,11 @@ function CompactMetadata({
   failure,
   part = 'all',
   statusExtra,
+  metaExtra,
+  sourceTooltip,
+  harnessesInUse,
 }: {
+  harnessesInUse?: readonly CustomizeDiscoveryHarness[];
   entry: UnifiedPluginEntry;
   metadata: ReturnType<typeof compactMetadata>;
   health?: ReactNode;
@@ -757,6 +737,10 @@ function CompactMetadata({
   part?: 'all' | 'meta' | 'status';
   /** Callouts that join the status line, such as the update. */
   statusExtra?: ReactNode;
+  /** A marker that ends line 2, after the source: the item's own state. */
+  metaExtra?: ReactNode;
+  /** Replaces the source's tooltip; an empty string shows none. */
+  sourceTooltip?: string;
 }): JSX.Element | null {
   const { tooltip, visibleCounts, triggerSummary } = metadata;
   // New Customize's line 2 (Sergii's QA): status or publisher, then the
@@ -765,10 +749,20 @@ function CompactMetadata({
   const failureShown = worksWith && failure !== undefined;
   const signInShown = !failureShown && worksWith && signIn !== undefined;
   // An integration row's installed line names the harness instead (CAN-6811).
-  const hasWorksWith =
-    worksWith &&
-    ((entry.harnessRows?.length ?? 0) > 0 ||
-      customizeWorksWithHarnesses(entry).length > 0);
+  const harnessNote = worksWith
+    ? customizeHarnessNote(entry, harnessesInUse)
+    : undefined;
+  const hasWorksWith = harnessNote !== undefined;
+  // The sentence the line has no room for; an empty string shows no tip.
+  const sourceTip =
+    sourceTooltip ??
+    (worksWith
+      ? // A fallback name ("Unknown publisher") has no sentence behind it.
+        metadata.named
+        ? (customizeSourceDetail(metadata.named, entry.state === 'available') ??
+          '')
+        : ''
+      : undefined);
   const hasHarnessIcons =
     !worksWith &&
     entry.integrationCopies?.installed === undefined &&
@@ -816,9 +810,9 @@ function CompactMetadata({
     (hasIndependentSignIn || (!health && !fallbackHealth))
       ? attentionLabel
       : undefined;
+  // A sign-in is a button beside the status control, never a line of its own.
   const statusShown =
     failureShown ||
-    signInShown ||
     Boolean(health) ||
     fallbackHealth !== undefined ||
     warning !== undefined ||
@@ -849,7 +843,6 @@ function CompactMetadata({
     version ||
     visibleCounts.length > 0 ||
     triggerSummary ||
-    entry.bundledBy ||
     hasSourceMark ||
     providerBadges?.length ||
     (entry.shareUpdateAvailable && !updateBadge && !worksWith),
@@ -866,9 +859,6 @@ function CompactMetadata({
           name={entry.name}
           failure={failure}
         />
-      )}
-      {signInShown && signIn !== undefined && (
-        <CustomizeRowSignInStatus entryId={entry.id} signIn={signIn} />
       )}
       {!signInShown && !failureShown && health}
       {fallbackHealth && (
@@ -961,11 +951,13 @@ function CompactMetadata({
         <Tooltip
           label={
             <span className={REPLAY_BLOCK_CLASS}>
-              {tooltip.includes(source)
-                ? tooltip
-                : [source, tooltip].filter(Boolean).join(' · ')}
+              {sourceTip ??
+                (tooltip.includes(source)
+                  ? tooltip
+                  : [source, tooltip].filter(Boolean).join(' · '))}
             </span>
           }
+          disabled={sourceTip === ''}
           allowShrink
           className="pointer-events-auto"
         >
@@ -989,16 +981,7 @@ function CompactMetadata({
           {version}
         </span>
       )}
-      {(source || version) && entry.bundledBy && <span aria-hidden>·</span>}
-      {entry.bundledBy && (
-        <span
-          data-testid={`customize-row-from-plugin-${entry.id}`}
-          className="truncate"
-        >
-          From {entry.bundledBy.name}
-        </span>
-      )}
-      {(source || version || entry.bundledBy) && visibleCounts.length > 0 && (
+      {(source || version) && visibleCounts.length > 0 && (
         <span aria-hidden>·</span>
       )}
       {visibleCounts.length > 0 && (
@@ -1019,8 +1002,9 @@ function CompactMetadata({
           ))}
         </span>
       )}
-      {(source || version || entry.bundledBy || visibleCounts.length > 0) &&
-        triggerSummary && <span aria-hidden>·</span>}
+      {(source || version || visibleCounts.length > 0) && triggerSummary && (
+        <span aria-hidden>·</span>
+      )}
       {triggerSummary && (
         <Tooltip
           label={
@@ -1040,12 +1024,29 @@ function CompactMetadata({
         </Tooltip>
       )}
       {hasWorksWith &&
-        (source ||
-          version ||
-          entry.bundledBy ||
-          visibleCounts.length > 0 ||
-          triggerSummary) && <span aria-hidden>·</span>}
-      {hasWorksWith && <CustomizeWorksWithChips entry={entry} />}
+        (source || version || visibleCounts.length > 0 || triggerSummary) && (
+          <span aria-hidden>·</span>
+        )}
+      {harnessNote && (
+        <Tooltip
+          label={harnessNote.detail}
+          disabled={harnessNote.detail === undefined}
+          className="pointer-events-auto"
+        >
+          <span
+            data-testid={`customize-row-harnesses-${entry.id}`}
+            className="shrink-0"
+          >
+            {harnessNote.label}
+          </span>
+        </Tooltip>
+      )}
+      {metaExtra && (
+        <>
+          <span aria-hidden>·</span>
+          {metaExtra}
+        </>
+      )}
     </CustomizeRowSubtitle>
   );
 }
@@ -1131,7 +1132,7 @@ function CustomizeRecommendedMark({
 
 export interface CustomizeInstalledRowProps {
   readonly entry: UnifiedPluginEntry;
-  /** Active product name supplied by the desktop or web host. */
+  /** The app's name, which line two gives as the source of its own items. */
   readonly brandName?: string;
   /** Owning section; qualifies DOM ids and scopes test ids. */
   readonly sectionId: string;
@@ -1139,7 +1140,12 @@ export interface CustomizeInstalledRowProps {
   readonly menuTestId?: string;
   readonly selected?: boolean;
   readonly showEntryType?: boolean;
-  readonly onSelect: (entry: UnifiedPluginEntry) => void;
+  /** Omit for a row with no page to open. */
+  readonly onSelect?: (entry: UnifiedPluginEntry) => void;
+  /** Replaces line two, for a row whose source the entry does not carry. */
+  readonly lineTwo?: ReactNode;
+  /** Line three beside a replaced line two: what needs the person. */
+  readonly lineThree?: ReactNode;
   /** Semantic link target; plain clicks still route through `onSelect`. */
   readonly href?: string;
   readonly menuItems?: readonly CustomizeRowMenuItem[];
@@ -1152,6 +1158,12 @@ export interface CustomizeInstalledRowProps {
   readonly health?: ReactNode;
   /** An attention action kept outside the primary row control. */
   readonly inlineAction?: ReactNode;
+  /** A marker that ends line 2, after the source: the item's own state. */
+  readonly metaExtra?: ReactNode;
+  /** Replaces the source's tooltip on line 2; an empty string shows none. */
+  readonly sourceTooltip?: string;
+  /** Harness coverage is said against these; every harness when omitted. */
+  readonly harnessesInUse?: readonly CustomizeDiscoveryHarness[];
   /** Where an MCP row is saved; replaces the surface icon. */
   readonly placement?: UnifiedEntryPlacement;
   /**
@@ -1190,7 +1202,8 @@ export interface CustomizeInstalledRowProps {
    * New Customize (CAN-6813): one split control replaces the status,
    * actions and ⋯ menu. Its caret lists the row's menu items.
    */
-  readonly splitAction?: CustomizeRowSplitAction;
+  /** `null` draws no control; left out, the row draws its older ones. */
+  readonly splitAction?: CustomizeRowSplitAction | null;
   /**
    * New Customize (CAN-6815): stages one harness that refused the server
    * again. Omit where the host cannot, and the row only says why.
@@ -1314,7 +1327,6 @@ function HarnessIcons({
  */
 export function CustomizeInstalledRow({
   entry,
-  brandName = 'this app',
   sectionId,
   primaryTestId,
   menuTestId,
@@ -1322,12 +1334,17 @@ export function CustomizeInstalledRow({
   showEntryType = false,
   onSelect,
   href,
+  lineTwo,
+  lineThree,
   menuItems = [],
   status,
   values,
   actions,
   health,
   inlineAction,
+  metaExtra,
+  sourceTooltip,
+  harnessesInUse,
   placement,
   onConnect,
   connectName,
@@ -1342,9 +1359,10 @@ export function CustomizeInstalledRow({
   update,
   failure,
   McpServerLogoComponent = McpServerLogo,
+  brandName,
 }: CustomizeInstalledRowProps): JSX.Element {
   const domId = customizeRowDomId(sectionId, entry.id);
-  const metadata = compactMetadata(entry);
+  const metadata = compactMetadata(entry, brandName);
   const compactMcp = health !== undefined || entry.installedVia !== undefined;
   // Only real pending sign-ins are counted (`pendingSignIns`, set by the
   // entry projection); any other problem keeps `Needs attention`. A plugin
@@ -1418,21 +1436,21 @@ export function CustomizeInstalledRow({
       }
     >
       {recommended && <CustomizeRecommendedMark entryId={entry.id} />}
-      {placement !== undefined && placement !== 'account' && (
+      {!discovery && placement !== undefined && placement !== 'account' && (
         <EntrySurfaceIcon
           surface="desktop"
           label={mcpPlacementLabel('desktop')}
           testId={`customize-row-placement-${entry.id}`}
         />
       )}
-      {placement !== undefined && placement !== 'desktop' && (
+      {!discovery && placement !== undefined && placement !== 'desktop' && (
         <EntrySurfaceIcon
           surface="cloud"
           label={mcpPlacementLabel('account')}
           testId={`customize-row-placement-cloud-${entry.id}`}
         />
       )}
-      {placement === undefined && entry.surface && (
+      {!discovery && placement === undefined && entry.surface && (
         <EntrySurfaceIcon
           surface={entry.surface}
           testId={`plugins-surface-${entry.id}`}
@@ -1451,22 +1469,43 @@ export function CustomizeInstalledRow({
     dimmed,
     signIn: discovery ? signIn : undefined,
     failure: discovery ? failure : undefined,
+    // What needs the person is named on line two; its button sits beside
+    // the status control.
+    metaExtra:
+      metaExtra ??
+      (!discovery ? undefined : signIn !== undefined ? (
+        <Badge tone="warning" className="shrink-0">
+          Signed out
+        </Badge>
+      ) : update !== undefined ? (
+        <span
+          data-testid={`customize-row-update-line-${entry.id}`}
+          className="shrink-0"
+        >
+          {entry.latestVersion
+            ? `${displayVersion(entry.latestVersion) ?? entry.latestVersion} available`
+            : 'Update available'}
+        </span>
+      ) : entry.surface === 'desktop' ? (
+        // In words, as harness coverage is: only the exception is said.
+        <span className="shrink-0">Desktop only</span>
+      ) : entry.state === 'available' &&
+        entry.kind === 'plugin' &&
+        entry.components.skills > 0 ? (
+        // What Add brings, now that rows carry no kind label.
+        <span className="shrink-0">
+          {`Includes ${entry.components.skills} ${entry.components.skills === 1 ? 'skill' : 'skills'}`}
+        </span>
+      ) : undefined),
+    sourceTooltip,
+    harnessesInUse,
   };
   const metadataLine = (
     <CompactMetadata {...metadataProps} part={discovery ? 'meta' : 'all'} />
   );
-  // New Customize's line 3 holds what needs action: a failure, a pending
-  // sign-in, an update. Icons carry the color; the text is plain.
+  // Line 3 is for a failure or a failing connection alone.
   const statusLine = discovery ? (
-    <CompactMetadata
-      {...metadataProps}
-      part="status"
-      statusExtra={
-        update !== undefined ? (
-          <UpdateCallout entry={entry} update={update} />
-        ) : undefined
-      }
-    />
+    <CompactMetadata {...metadataProps} part="status" />
   ) : undefined;
   // New Customize replaces the "Installed for" line (item 7).
   const installedLine = discovery ? undefined : (
@@ -1474,12 +1513,6 @@ export function CustomizeInstalledRow({
   );
   // New Customize: the logo chain a detail page reads too.
   const discoveryLogo = discovery ? customizeEntryLogo(entry) : undefined;
-  const curatedHarnesses = customizeWorksWithHarnesses(entry);
-  const curatedHarnessNames = CUSTOMIZE_DISCOVERY_HARNESS_OPTIONS.filter(
-    ({ value }) => curatedHarnesses.includes(value),
-  )
-    .map(({ label }) => label)
-    .join(', ');
   const logoKey = discoveryLogo
     ? discoveryLogo.curatedKey
     : curatedLogoKey(entry);
@@ -1498,42 +1531,27 @@ export function CustomizeInstalledRow({
         plate={discovery}
         fit="contain"
       />
-      {createdByViewer(entry) && !entry.installedFrom && (
+      {/* The tabbed page says "You" on line two instead. */}
+      {!discovery && createdByViewer(entry) && !entry.installedFrom && (
         <CustomItemBadge entry={entry} selected={selected} />
       )}
-      {discovery &&
-        entry.ref.type === 'curated-mcp' &&
-        entry.curatedManagedConnection === true && (
-          <span className="pointer-events-auto absolute -bottom-1 -right-1 z-20 inline-flex rounded-full bg-base">
-            <Tooltip
-              label={`We recommend ${brandName}'s curated connectors because ${brandName} manages the connection and makes it available across supported harnesses. Connect ${entry.name} once and use it with ${curatedHarnessNames || 'its supported agents'}. Plugins from other catalogs may require separate setup or have compatibility limitations.`}
-              showOnPress
-            >
-              <span
-                tabIndex={0}
-                role="img"
-                aria-label={`${brandName}-curated connector`}
-                data-testid={`customize-row-curated-connector-${entry.id}`}
-                className="inline-flex size-5 items-center justify-center rounded-full bg-base"
-              >
-                <McpServerLogoComponent
-                  brandMark
-                  name={brandName}
-                  size={20}
-                  shape="circle"
-                  chrome="transparent"
-                  fallback="icon"
-                />
-              </span>
-            </Tooltip>
-          </span>
-        )}
     </>
   );
   const lines =
-    skillMatch ||
-    statusLine != null ||
-    (installedLine !== undefined && entry.integrationCopies?.installed) ? (
+    lineTwo !== undefined ? (
+      <span className="flex min-w-0 flex-col gap-0.5">
+        <CustomizeRowSubtitle entryId={entry.id}>
+          {lineTwo}
+        </CustomizeRowSubtitle>
+        {lineThree !== undefined && lineThree !== null && (
+          <CustomizeRowStatusLine entryId={entry.id}>
+            {lineThree}
+          </CustomizeRowStatusLine>
+        )}
+      </span>
+    ) : skillMatch ||
+      statusLine != null ||
+      (installedLine !== undefined && entry.integrationCopies?.installed) ? (
       <span
         className={`flex min-w-0 flex-col ${discovery ? 'gap-0.5' : 'gap-1'}`}
       >
@@ -1557,7 +1575,7 @@ export function CustomizeInstalledRow({
       logo={logo}
       title={title}
       lines={lines}
-      onSelect={() => onSelect(entry)}
+      onSelect={onSelect ? (): void => onSelect(entry) : undefined}
       href={href}
       selected={selected}
       dimmed={dimmed}
@@ -1575,9 +1593,38 @@ export function CustomizeInstalledRow({
           never checked shows nothing rather than a "Not checked" chip. An
           attention marker already says a sign-in is missing, so Auth
           required is not repeated beside it. */}
+          {discovery && signIn !== undefined && (
+            <Button
+              type="button"
+              size="compact"
+              variant="secondary"
+              data-testid={`customize-row-sign-in-${entry.id}-action`}
+              aria-label={signIn.accessibleName}
+              aria-busy={signIn.busy || undefined}
+              // Stays focusable while busy, so keyboard focus is not dropped.
+              aria-disabled={signIn.busy || undefined}
+              onClick={signIn.busy ? undefined : signIn.run}
+            >
+              {signIn.busy ? 'Logging in…' : 'Log in'}
+            </Button>
+          )}
+          {discovery && update?.run !== undefined && (
+            <Button
+              type="button"
+              size="compact"
+              variant="secondary"
+              data-testid={`customize-update-${entry.id}`}
+              aria-label={`Update ${entry.name}`}
+              aria-busy={update.busy || undefined}
+              aria-disabled={update.busy || undefined}
+              onClick={update.busy ? undefined : update.run}
+            >
+              {update.busy ? 'Updating…' : 'Update'}
+            </Button>
+          )}
           {inlineAction}
           {values}
-          {splitAction !== undefined && (
+          {splitAction != null && (
             <CustomizeRowSplitButton
               entryName={entry.name}
               idPrefix={domId}

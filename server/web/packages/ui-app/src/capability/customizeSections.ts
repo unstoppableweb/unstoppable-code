@@ -1,3 +1,4 @@
+import type { InstalledItemStatus } from '@canopy/protocol/installed-items';
 import {
   customizeDiscoveryIdentity,
   withCopiesIdentity,
@@ -35,6 +36,7 @@ import {
   type InstalledEntryStatusState,
   type InstalledEntryStatusStates,
   type InstalledStatusFilterValue,
+  organizationLocksStatus,
 } from '@canopy/ui-shared/lib';
 import { MODEL_PRESET_LABEL_PLURAL } from '@canopy/ui-shared/lib/model-preset-labels';
 import {
@@ -608,6 +610,18 @@ export function customizeFoldsSingleKeyPlugins(input: {
   if (!input.discovery) return true;
   if (input.tab === 'app') return false;
   return !(input.tab === 'all' && (input.query?.trim() ?? '') !== '');
+}
+
+/** Whether the row's status is one of `statuses`; an item its organization locks is always on. */
+export function customizeEntryHasAnyStatus(
+  entry: UnifiedPluginEntry,
+  statuses: readonly InstalledItemStatus[],
+  states: InstalledEntryStatusStates | undefined,
+): boolean {
+  if (organizationLocksStatus(entry)) return statuses.includes('active');
+  return statuses.some((status) =>
+    installedStatusMember(entry, status, states, undefined, undefined),
+  );
 }
 
 /** Pure section policy. Hosts own reads, expansion resets, mutations and retries. */

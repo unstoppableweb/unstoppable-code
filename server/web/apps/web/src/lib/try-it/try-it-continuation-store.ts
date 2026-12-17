@@ -1,20 +1,19 @@
 import {
   isTryItContinuation,
-  TRY_IT_AUTH_INTENT_TTL_MS,
   type TryItContinuation,
   type TryItContinuationReceipt,
 } from '@canopy/protocol/try-it/continuation';
 import type { GuestDraftSnapshot } from '@/lib/guest-draft-store';
 
 /**
- * Guest Try it continuations on the web (CAN-4396): one record per source
- * cloud chat, keyed by its Core external id, written before the guest leaves
- * for sign-in and retired only after an authoritative receipt.
+ * Signed-in Try it continuations on the web (CAN-4451): one record per source
+ * cloud chat, keyed by its Core external id, written when a signed-in launch
+ * needs account setup and retired only after an authoritative receipt.
  *
- * The record is recovery metadata, never an authorization grant. Only the tab
- * holding a fresh auth intent for the same request may bind a destination
- * account, and every update matches the stable continuation request id, so a
- * replaced record is never overwritten by an older runner.
+ * The record is recovery metadata, never an authorization grant. It runs only
+ * for the account it is bound to, and every update matches the stable
+ * continuation request id, so a replaced record is never overwritten by an
+ * older runner. Web has no guest continuations since CAN-6924 (CAN-10280).
  */
 
 export interface WebTryItContinuationHost {
@@ -27,7 +26,6 @@ export interface WebTryItContinuationHost {
 export type WebTryItContinuation = TryItContinuation<WebTryItContinuationHost>;
 
 const STORAGE_PREFIX = 'portal:try-it-continuation:';
-const AUTH_INTENT_KEY = 'portal:try-it-auth-intent';
 const CHANGE_EVENT = 'canopy:try-it-continuation-change';
 
 export function tryItContinuationStorageKey(chatExternalId: string): string {
@@ -80,14 +78,6 @@ function parse(raw: string | null, nowMs: number): WebTryItContinuation | null {
 function local(): Storage | null {
   try {
     return typeof window === 'undefined' ? null : window.localStorage;
-  } catch {
-    return null;
-  }
-}
-
-function session(): Storage | null {
-  try {
-    return typeof window === 'undefined' ? null : window.sessionStorage;
   } catch {
     return null;
   }
@@ -424,76 +414,6 @@ export function subscribeTryItContinuations(
   };
 }
 
-/**
- * This tab's evidence that it sent a guest to sign in for one continuation.
- * Session-scoped, so another tab can neither bind nor recreate this record.
- */
-export interface TryItAuthIntent {
-  chatExternalId: string;
-  requestId: string;
-  sourceAccountKey: string;
-  armedAtMs: number;
-  newTab?: boolean;
-  departed?: boolean;
-}
-
-function parseIntent(
-  raw: string | null,
-  nowMs: number,
-): TryItAuthIntent | null {
-  if (!raw) return null;
-  let value: unknown;
-  try {
-    value = JSON.parse(raw);
-  } catch {
-    return null;
-  }
-  if (
-    !isRecord(value) ||
-    !validId(value.chatExternalId) ||
-    !validId(value.requestId) ||
-    !validId(value.sourceAccountKey) ||
-    (value.newTab !== undefined && typeof value.newTab !== 'boolean') ||
-    (value.departed !== undefined && typeof value.departed !== 'boolean') ||
-    typeof value.armedAtMs !== 'number' ||
-    !Number.isFinite(value.armedAtMs) ||
-    value.armedAtMs > nowMs ||
-    nowMs - value.armedAtMs >= TRY_IT_AUTH_INTENT_TTL_MS
-  )
-    return null;
-  return {
-    chatExternalId: value.chatExternalId,
-    requestId: value.requestId,
-    sourceAccountKey: value.sourceAccountKey,
-    armedAtMs: value.armedAtMs,
-    ...(value.newTab === undefined ? {} : { newTab: value.newTab }),
-    ...(value.departed === undefined ? {} : { departed: value.departed }),
-  };
-}
-
-/** Records this tab's sign-in attempt; `false` when storage refused it. */
-export function armTryItAuthIntent(
-  intent: Omit<TryItAuthIntent, 'armedAtMs'>,
-): boolean {
-  if (
-    !validId(intent.chatExternalId) ||
-    !validId(intent.requestId) ||
-    !validId(intent.sourceAccountKey)
-  )
-    return false;
-  const target = session();
-  if (!target) return false;
-  try {
-    target.setItem(
-      AUTH_INTENT_KEY,
-      JSON.stringify({ ...intent, armedAtMs: Date.now() }),
-    );
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function validId(value: unknown): value is string {
   return (
     typeof value === 'string' &&
@@ -501,48 +421,4 @@ function validId(value: unknown): value is string {
     value.length <= 256 &&
     !/[\u0000-\u001f\u007f]/.test(value)
   );
-}
-
-/** A page lifecycle signal, distinct from merely remaining a guest or reloading. */
-export function markTryItAuthDeparture(): void {
-  const intent = peekTryItAuthIntent();
-  if (!intent || intent.newTab) return;
-  try {
-    session()?.setItem(
-      AUTH_INTENT_KEY,
-      JSON.stringify({ ...intent, departed: true }),
-    );
-  } catch {
-    /* Failed lifecycle persistence never authorizes a continuation. */
-  }
-}
-
-/** Reads the intent without consuming it; checks must never spend it. */
-export function peekTryItAuthIntent(
-  nowMs = Date.now(),
-): TryItAuthIntent | null {
-  try {
-    return parseIntent(session()?.getItem(AUTH_INTENT_KEY) ?? null, nowMs);
-  } catch {
-    return null;
-  }
-}
-
-/** Spends the intent for `requestId` once its handoff is durable. */
-export function consumeTryItAuthIntent(requestId: string): void {
-  const target = session();
-  if (!target) return;
-  try {
-    const raw = target.getItem(AUTH_INTENT_KEY);
-    let value: unknown = null;
-    try {
-      value = raw ? JSON.parse(raw) : null;
-    } catch {
-      value = null;
-    }
-    if (isRecord(value) && value.requestId !== requestId) return;
-    target.removeItem(AUTH_INTENT_KEY);
-  } catch {
-    // An unremovable intent expires on its own.
-  }
 }

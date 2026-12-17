@@ -15,8 +15,8 @@ import {
 } from '../icons/AppIcons';
 
 /**
- * Custom-add actions supported by a Customize host, always behind one "Add
- * custom" menu so every host reads the same. The host owns each dialog and
+ * Custom-add actions supported by a Customize host, always behind one "Add"
+ * menu so every host reads the same. The host owns each dialog and
  * supplies callbacks for available actions.
  */
 export interface PluginsAddCustomMenuProps {
@@ -61,7 +61,7 @@ export function PluginsAddCustomMenu({
   )
     return null;
 
-  // One "Add custom" menu on every host (CAN-4261), even when custom MCP
+  // One "Add" menu on every host (CAN-4261), even when custom MCP
   // servers are its only item, so desktop and web read the same.
   return (
     // The desktop Plugins page seats this in the title bar's drag region;
@@ -69,7 +69,9 @@ export function PluginsAddCustomMenu({
     <div className="electron-no-drag relative inline-block">
       <Button
         ref={anchorRef}
-        variant="primary"
+        // Secondary: bringing your own item is the side path; the rows on
+        // Recommended and Available carry the page's main actions.
+        variant="secondary"
         size="compact"
         data-testid="plugins-add-custom-menu"
         aria-haspopup="menu"
@@ -90,9 +92,8 @@ export function PluginsAddCustomMenu({
         }}
         onClick={() => setOpen((value) => !value)}
       >
-        <span>Add custom</span>
-        {/* The chevron sits 2px past the label, inside the button's gap. */}
-        <ChevronDownMediumIcon size={16} aria-hidden="true" className="-ml-1" />
+        <span>Add</span>
+        <ChevronDownMediumIcon size="xs" aria-hidden="true" />
       </Button>
       <Menu
         open={open}
@@ -100,9 +101,6 @@ export function PluginsAddCustomMenu({
         anchorRef={anchorRef}
         outsidePressSwallowsClick={false}
         placement="bottom-right"
-        gap={12}
-        sizing="custom"
-        className="w-56"
       >
         <ActionMenuRowStyle>
           {onAddMcpServer && (
@@ -113,7 +111,7 @@ export function PluginsAddCustomMenu({
               <MenuItemIcon data-testid="plugins-add-custom-mcp-icon">
                 <McpServerIcon />
               </MenuItemIcon>
-              Add custom MCP server…
+              Add custom MCP server
             </MenuItem>
           )}
           {onAddMarketplace && (
@@ -124,7 +122,7 @@ export function PluginsAddCustomMenu({
               <MenuItemIcon data-testid="plugins-add-custom-marketplace-icon">
                 <StorefrontIcon />
               </MenuItemIcon>
-              Add marketplace…
+              Add marketplace
             </MenuItem>
           )}
           {onInstallSkillsFromGitHub && (
@@ -135,7 +133,7 @@ export function PluginsAddCustomMenu({
               <MenuItemIcon data-testid="plugins-add-custom-skills-github-icon">
                 <GitHubIcon />
               </MenuItemIcon>
-              Install skills from GitHub…
+              Install skills from GitHub
             </MenuItem>
           )}
           {onCreateCustomSkill && (
@@ -146,7 +144,7 @@ export function PluginsAddCustomMenu({
               <MenuItemIcon data-testid="plugins-add-custom-skill-custom-icon">
                 <SquarePlusIcon />
               </MenuItemIcon>
-              Create custom skill…
+              Create custom skill
             </MenuItem>
           )}
           {onCreateCollection && (
@@ -157,7 +155,7 @@ export function PluginsAddCustomMenu({
               <MenuItemIcon data-testid="plugins-add-custom-collection-icon">
                 <BundleIcon />
               </MenuItemIcon>
-              Add collection…
+              Add collection
             </MenuItem>
           )}
           {onCreateAgent && (
@@ -168,7 +166,7 @@ export function PluginsAddCustomMenu({
               <MenuItemIcon data-testid="plugins-add-custom-agent-icon">
                 <AgentIcon />
               </MenuItemIcon>
-              New model preset…
+              New model preset
             </MenuItem>
           )}
         </ActionMenuRowStyle>

@@ -93,6 +93,12 @@ export const WEB_CORE_BOT_OPERATIONS = {
     async () => unavailable(),
     permanentlyUnavailable,
   ),
+  'core.bots.heldTasks.list': defineWebCoreOperation(
+    'core.bots.heldTasks.list',
+    BOT_QUERY_DEFINITIONS['core.bots.heldTasks.list'],
+    async () => unavailable(),
+    permanentlyUnavailable,
+  ),
   'core.bots.monitors.stop': defineWebCoreOperation(
     'core.bots.monitors.stop',
     BOT_INSTRUCTION_DEFINITIONS['core.bots.monitors.stop'],

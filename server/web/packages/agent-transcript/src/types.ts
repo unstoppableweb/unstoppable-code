@@ -549,6 +549,16 @@ export type PersistedChatBlock =
         kind: 'undo' | 'dont-repeat';
       };
       /**
+       * CAN-10204: on a system message only, the person's change of a Bot's
+       * mode, written by main into the Bot's Primary chat. Read through
+       * `readBotModeChangeMarker` (`@canopy/desktop-shared/lib/bot-mode-change`);
+       * `text` is the plain fallback. `mode` is a Bot mode id or `null`.
+       */
+      botModeChange?: {
+        mode: string | null;
+        sequence: number;
+      };
+      /**
        * Structured authentication failure this text reports (CAN-1814).
        * Optional and additive: absent on every block persisted before the
        * feature shipped, and on all normal text. Never carries credentials.

@@ -17,6 +17,7 @@ import {
   type BotIdentityDirectory,
 } from '@canopy/ui-shared';
 import { BotMonitorsProvider } from './bots/bot-monitors-context';
+import { BotHeldTasksProvider } from './bots/bot-held-tasks-context';
 
 /** A Bot made since the last read shows on its next message within this. */
 const MISS_REREAD_INTERVAL_MS = 5_000;
@@ -132,7 +133,8 @@ export function useClientBotIdentityDirectory(): BotIdentityDirectory | null {
 
 /**
  * Mount once per window or app root, inside the `CanopyClientProvider`. It
- * also provides the window's Bot monitors (BOTS-21) for the creator marks.
+ * also provides the window's Bot monitors (BOTS-21) for the creator marks,
+ * and its held Bot tasks (CAN-10290) for the Waiting line and status.
  */
 export function ClientBotIdentityDirectoryProvider({
   children,
@@ -142,7 +144,9 @@ export function ClientBotIdentityDirectoryProvider({
   const directory = useClientBotIdentityDirectory();
   return (
     <BotIdentityDirectoryProvider directory={directory}>
-      <BotMonitorsProvider>{children}</BotMonitorsProvider>
+      <BotMonitorsProvider>
+        <BotHeldTasksProvider>{children}</BotHeldTasksProvider>
+      </BotMonitorsProvider>
     </BotIdentityDirectoryProvider>
   );
 }

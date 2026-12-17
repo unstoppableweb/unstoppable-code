@@ -471,6 +471,8 @@ export interface FilterMenuButtonProps {
   readonly testId: string;
   /** The trigger's accessible name: `Filter entries`. Defaults to `Filter`. */
   readonly name?: string;
+  /** Menu rows after the filters, such as a link to manage what one lists. */
+  readonly footer?: ReactNode;
 }
 
 /**
@@ -484,6 +486,7 @@ export function FilterMenuButton({
   onClearAll,
   testId,
   name,
+  footer,
 }: FilterMenuButtonProps): JSX.Element {
   const [open, setOpen] = useState(false);
   const anchorRef = useRef<HTMLButtonElement | null>(null);
@@ -529,6 +532,12 @@ export function FilterMenuButton({
               {group.rows}
             </NestedMenuFlyout>
           ))}
+          {footer ? (
+            <>
+              <MenuDivider />
+              {footer}
+            </>
+          ) : null}
           {activeCount > 0 ? (
             <>
               <MenuDivider />

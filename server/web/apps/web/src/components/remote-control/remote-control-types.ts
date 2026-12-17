@@ -420,6 +420,8 @@ export interface RemoteControlStandaloneChatEntity {
   settingApplication?: RemoteControlChatSettingApplication;
   /** See the wire `RemoteControlStandaloneChatSummary.turnSettings`. */
   turnSettings?: RemoteControlChatTurnSettings;
+  /** See the wire `RemoteControlStandaloneChatSummary.runningTurnId`. */
+  runningTurnId?: string;
   workEntryId?: string;
   /** Desktop-resolved title of the owning Work Entry. */
   workEntryTitle?: string;
@@ -3209,6 +3211,7 @@ export function applyRemoteControlEntity(
         executionHarness: pickExecutionHarness(payload),
         settingApplication: pickSettingApplication(payload),
         turnSettings: pickTurnSettings(payload),
+        runningTurnId: pickString(payload, 'runningTurnId'),
         modelHarnessLocked: pickBoolean(payload, 'modelHarnessLocked'),
         claudeConnectorAvailability: readClaudeConnectorAvailability(
           payload.claudeConnectorAvailability,
@@ -5153,6 +5156,7 @@ function projectStandaloneChatField(
     executionHarness: pickExecutionHarness(raw),
     settingApplication: pickSettingApplication(raw),
     turnSettings: pickTurnSettings(raw),
+    runningTurnId: pickString(raw, 'runningTurnId'),
     modelHarnessLocked: pickBoolean(raw, 'modelHarnessLocked'),
     claudeConnectorAvailability: readClaudeConnectorAvailability(
       raw.claudeConnectorAvailability,

@@ -146,12 +146,20 @@ export function SharedPlanView({
 
   // Live subscription: every `plan.detail` signal (and each post-error reopen)
   // refetches the authoritative detail. When the stream is gated off the hook
-  // reports `disabled` and the manual Refresh button is the fallback.
+  // reports `disabled` and the manual Refresh button is the fallback; a
+  // refusal after the stream had opened ends the view: a 401 (signed out, in
+  // this tab or another) reloads, so the protected route asks the viewer to
+  // sign in; otherwise one refetch shows a plan deleted, unshared or no longer
+  // readable as unavailable (CAN-10270).
   const subscriptionState = usePlanSubscription({
     planId,
     enabled: !noLongerShared,
     onSignal: () => void refetch(),
     onReconnect: () => void refetch(),
+    onRefused: (status) => {
+      if (status === 401) window.location.reload();
+      else void refetch();
+    },
   });
 
   const clearSelection = useCallback((): void => {

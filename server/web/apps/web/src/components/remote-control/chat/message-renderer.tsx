@@ -111,6 +111,7 @@ import { pluginDetailPath } from '../plugins/plugin-browse-paths';
 import type { RemoteControlChatMessageView } from '../remote-control-types';
 import type { ChatWorkflowRunScope } from '@canopy/app-core';
 import { ChatWorkflowStep } from '@canopy/ui-app/workflow-run';
+import { FirstSteerNoteOr } from '@canopy/ui-app/onboarding-tips';
 
 /** The chat a message's parts belong to, for reads by the chat's ids. */
 const RemoteControlChatScopeContext =
@@ -341,7 +342,10 @@ function UserBubble({
   const header = agentSent ? undefined : steeringRequest?.title ? (
     steeringRequest.title
   ) : isSteering ? (
-    <SteeringTitle />
+    // The first steered message wears the first-steer note (CAN-10306).
+    <FirstSteerNoteOr messageId={message.localMessageId} placement="title">
+      <SteeringTitle />
+    </FirstSteerNoteOr>
   ) : author ? (
     <SharedChatAuthorHeader author={author} />
   ) : undefined;

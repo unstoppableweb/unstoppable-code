@@ -363,6 +363,20 @@ export const BOT_CREATOR_COPY = {
 } as const;
 
 /**
+ * A Bot task held until its Bot has a free slot (CAN-10290, Sergii's design
+ * 2026-12-16): one quiet line in its chat and a quiet row status. Waiting is
+ * a state, not a failure, so nothing here reads as an error.
+ */
+export const BOT_HELD_TASK_COPY = {
+  title: 'Waiting for a free slot',
+  limit: (workAtOnce: number): string =>
+    `This Bot runs ${workAtOnce} ${workAtOnce === 1 ? 'task' : 'tasks'} at a time.`,
+  change: 'Change',
+  changeLabel: 'Change how many tasks this Bot runs at once',
+  status: 'Waiting',
+} as const;
+
+/**
  * A Bot's monitors listed in the background tray and the Workflows panel
  * (CAN-8332). A row names the task, then the Bot ("Monitored by" and the
  * Bot's masked name).

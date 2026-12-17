@@ -266,6 +266,11 @@ export const WorkerAgentTurnControlSchema = z.discriminatedUnion('kind', [
     response: z.discriminatedUnion('kind', [
       z.strictObject({ kind: z.literal('answer'), answers }),
       z.strictObject({ kind: z.literal('dismiss') }),
+      /** Settles an `approval` wait; only `allow` runs the tool (CAN-9909 S3-i). */
+      z.strictObject({
+        kind: z.literal('decide'),
+        decision: z.enum(['allow', 'deny']),
+      }),
     ]),
   }),
 ]);
@@ -325,7 +330,7 @@ export const WORKER_AGENT_TURN_CONTROL_INSTRUCTION_DEFINITIONS =
     'worker.agent.turn.control': defineCanopyInstruction({
       plane: 'worker',
       domain: 'agent',
-      version: 2,
+      version: 3,
       placement: 'target-selectable',
       idempotency: 'keyed',
       requiredGrants: [WORKER_AGENT_GRANTS.execute],

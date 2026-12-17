@@ -190,6 +190,7 @@ export {
   isChatSteerBlockedReason,
   isSendWhileRunning,
   isSteerTurnId,
+  isTypedSteerProvider,
   resolveSendWhileRunning,
   resolveSendWhileRunningPreference,
   parseInputDeliveryViews,
@@ -7993,6 +7994,13 @@ export interface RemoteControlStandaloneChatSummary extends RemoteControlStandal
   settingApplication?: RemoteControlChatSettingApplication;
   /** See {@link RemoteControlChatSummaryEntity.turnSettings}. */
   turnSettings?: RemoteControlChatTurnSettings;
+  /**
+   * The user message that started the running turn, while one runs in the
+   * foreground: the `steerTurnId` a typed send names to steer it
+   * (CAN-10289). Absent when idle, for a turn without one, and on older
+   * hosts; a controller then sends no steer request.
+   */
+  runningTurnId?: string;
   /** See {@link RemoteControlChatSummaryEntity.lastTurnEnd}. */
   lastTurnEnd?: RemoteControlChatTurnEnd;
   /**
@@ -10718,6 +10726,8 @@ export interface RemoteControlSessionShellState {
       deferredToolsAllowed?: boolean;
       /** See {@link RemoteControlStandaloneChatSummary.turnActive}. */
       turnActive?: boolean;
+      /** See {@link RemoteControlStandaloneChatSummary.runningTurnId}. */
+      runningTurnId?: string;
       /** See {@link RemoteControlChatSummaryEntity.lastTurnEnd}. */
       lastTurnEnd?: RemoteControlChatTurnEnd;
       /** See {@link RemoteControlStandaloneChatSummary.pendingQuestions}. */

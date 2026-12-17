@@ -8,7 +8,7 @@ import { CHAT_META_TEXT_CLASS } from '../../primitives/control-button-shared';
  *
  * A steer picked up after its turn already settled starts a brand new turn
  * (`data.startsTurn === true`), so it is an ordinary prompt and must not wear
- * the "Steering" title — it anchors its own turn group the same way a typed
+ * the "Steered" title — it anchors its own turn group the same way a typed
  * message does.
  */
 export function hasSteeringChatPart(parts: unknown): boolean {
@@ -35,7 +35,11 @@ export function hasSteeringChatPart(parts: unknown): boolean {
   );
 }
 
-/** Title row shown above a user message after a steering input is picked up. */
+/**
+ * Title row above a user message once the running turn picked its steer up.
+ * A steer still waiting reads "Steering…" in its delivery row instead
+ * (CAN-10306).
+ */
 export const SteeringTitle = memo(function SteeringTitle(): JSX.Element {
   return (
     <span
@@ -47,7 +51,7 @@ export const SteeringTitle = memo(function SteeringTitle(): JSX.Element {
         size="sm"
         className="shrink-0"
       />
-      <span>Steering</span>
+      <span>Steered</span>
     </span>
   );
 });

@@ -25,7 +25,7 @@ You manage Agents in **Customize**, on the **Agents** tab.
 ## Create an Agent
 
 1. Select **Customize** in the sidebar and go to **Agents**.
-2. Select **Add custom**, then **New agent…**. If you don't have any Agents yet, you can also select **New agent** on the empty tab.
+2. Select **Add**, then **New agent**. If you don't have any Agents yet, you can also select **New agent** on the empty tab.
 3. In **New agent**, enter a **Name**. It's what you see in model pickers.
 4. Check the **Model ID**. It fills in from the name, and workflows use it to find the Agent. You can change it now, but not after the Agent is created.
 5. Under **Base model**, choose one:

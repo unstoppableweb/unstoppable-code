@@ -15,10 +15,6 @@ import {
   useComposerVoiceMode,
 } from '@canopy/ui-app/voice';
 import { composerHasSendableContent } from '@canopy/ui-app/code/composer/composer-send-content';
-import {
-  SteerByDefaultTip,
-  useSteerByDefaultTipLatch,
-} from '@canopy/ui-app/onboarding-tips';
 
 import {
   AttachmentDropOverlay,
@@ -3712,23 +3708,9 @@ function ChatInputContent({
     turnActive: turnInFlight,
     focusComposer: composerTools.focusComposer,
   });
-  const steerByDefaultTipLatch = useSteerByDefaultTipLatch();
   const composerTips = (
     <>
       <PlanModeHint hint={hint} />
-      {/* The steer heads-up (CAN-7355) needs the paired desktop's "When a
-          turn is running" setting, which Remote Control does not carry yet
-          (CAN-7353's follow-up): no picker and no steering, so it stays
-          hidden here until that lands. */}
-      <SteerByDefaultTip
-        chatTargetKey={`${workspaceLocalId}/${worktreeLocalId}/${chatId}`}
-        latch={steerByDefaultTipLatch}
-        runningTurnSendMode={runningTurnSendMode}
-        steerByDefaultEnabled={false}
-        canSend={draftHasSendableContent}
-        active={hintActivity.active}
-        toggle={null}
-      />
       <GitHubStarPrompt
         prompt={starPrompt}
         appName={brand?.displayName ?? ''}

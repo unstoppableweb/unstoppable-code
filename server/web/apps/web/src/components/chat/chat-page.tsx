@@ -3767,7 +3767,6 @@ export function ChatPage({
                                         {tryItSignIn.handoffGate ? (
                                           <CloudTryItSignInNotice
                                             gate={tryItSignIn.handoffGate}
-                                            onPrepareSignIn={() => {}}
                                             onRetryContinuation={() =>
                                               tryItSignIn.retryHandoff()
                                             }
@@ -3913,19 +3912,11 @@ export function ChatPage({
                                           </ComposerNoticeRank>
                                         ) : null}
                                         {tryItGate ? (
-                                          // The web twin of desktop's guest
-                                          // Try it sign-in banner.
+                                          // A signed-in Try it launch's
+                                          // continuation and setup notice.
                                           <ComposerNoticeRank kind="try-it-sign-in">
                                             <CloudTryItSignInNotice
                                               gate={tryItGate}
-                                              onPrepareSignIn={(
-                                                activation,
-                                              ): void =>
-                                                tryItSignIn.prepareSignIn(
-                                                  chatId,
-                                                  activation,
-                                                )
-                                              }
                                               onRetryContinuation={(): void =>
                                                 tryItSignIn.retryContinuation(
                                                   chatId,

@@ -24,13 +24,13 @@ import {
   CanopyRetryDirectiveSchema,
   type CanopyErrorPayload,
 } from '../../errors';
+import { PipelineProjectShareLinkSetParamsSchema } from './projects';
 import { inherentOperationErrorSchema } from '../shared';
 
 /*
  * CAN-9910: shared workflow (pipeline) cloud CRUD on the core-daemon, the
- * same shape as the shared-plugin ops (CAN-9911). Every op is one signed cloud
- * request under the daemon's cloud account; the organization guard (resource
- * context) and the share-link bookkeeping stay in Electron main.
+ * same shape as the shared-plugin ops (CAN-9911). Desktop checks resource
+ * context. Link targets belong only to the local daemon and never go to Cloud.
  */
 
 /**
@@ -68,6 +68,8 @@ export const CORE_PIPELINE_SHARED_OPERATIONS = [
   'core.pipeline.shared.delete',
   'core.pipeline.shared.publishToPublic',
   'core.pipeline.shared.revokePublic',
+  // CAN-9910: reads the curated catalog under the same cloud account lease.
+  'core.pipeline.curated.list',
 ] as const;
 
 const IdSchema = z.string().min(1).max(512);
@@ -141,6 +143,62 @@ export type PipelineSharedListParams = z.output<
   typeof PipelineSharedListParamsSchema
 >;
 
+/**
+ * CAN-9910: one page of the curated workflow catalog, read with the daemon's
+ * cloud account under the same lease as the shared lists. Electron main keeps
+ * the page cache; the daemon keeps no pages.
+ */
+export const PipelineCuratedListParamsSchema = z.strictObject({
+  limit: z.number().int().min(1).max(100).optional(),
+  cursor: z.string().min(1).max(2_048).optional(),
+  q: z.string().max(256).optional(),
+  category: z.string().max(64).optional(),
+  triggerType: z.enum(API_PIPELINE_TRIGGER_TYPES).optional(),
+  scope: z.enum(PIPELINE_EXECUTION_SCOPES).optional(),
+  credentialGeneration: generation,
+  _meta: CanopyQueryRequestMetadataSchema.optional(),
+});
+export type PipelineCuratedListParams = z.output<
+  typeof PipelineCuratedListParamsSchema
+>;
+
+const NullableText = (max: number): z.ZodNullable<z.ZodString> =>
+  z.string().max(max).nullable();
+
+/** A catalog row's bounded metadata: no definition, inputs or scripts. */
+export const PipelineCuratedSummarySchema = z.strictObject({
+  key: z.string().min(1).max(64),
+  name: z.string().min(1).max(256),
+  shortDescription: z.string().max(256),
+  icon: z.string().max(128),
+  version: z.string().max(64),
+  triggerTypes: z.array(z.enum(API_PIPELINE_TRIGGER_TYPES)).min(1),
+  scopes: z.array(z.enum(PIPELINE_EXECUTION_SCOPES)).min(1).max(3),
+  jobCount: z.number().int().min(1).max(1_000),
+  stepCount: z.number().int().min(1).max(10_000),
+  contentHash: z.string().regex(/^[a-f0-9]{64}$/),
+  contentSizeBytes: z
+    .number()
+    .int()
+    .min(1)
+    .max(1024 * 1024),
+  categories: z.array(z.string().max(64)).max(20),
+  popular: z.boolean(),
+  sortOrder: z.number().int().min(-1_000_000).max(1_000_000),
+  revision: z.number().int().min(1),
+  authorName: NullableText(96),
+  authorUrl: NullableText(512),
+  docsUrl: NullableText(512),
+  createdAt: z.string().max(40),
+  updatedAt: z.string().max(40),
+});
+
+export const PipelineCuratedListResultSchema = z.strictObject({
+  version: z.literal(1),
+  data: z.array(PipelineCuratedSummarySchema).max(100),
+  nextCursor: z.string().max(2_048).nullable(),
+});
+
 export const PipelineSharedGetParamsSchema = z.strictObject({
   remoteId: RemoteIdSchema,
   credentialGeneration: generation,
@@ -161,8 +219,16 @@ const SharedWriteFields = {
   _meta: CanopyUnkeyedInstructionRequestMetadataSchema.optional(),
 };
 
-export const PipelineSharedCreateParamsSchema =
-  z.strictObject(SharedWriteFields);
+export const PipelineSharedCreateParamsSchema = z.strictObject({
+  ...SharedWriteFields,
+  // Desktop projects use the same host-local projection as project.shareLink.set.
+  link: z
+    .union([
+      z.strictObject({ definitionId: IdSchema }),
+      PipelineProjectShareLinkSetParamsSchema.pick({ filePath: true }),
+    ])
+    .optional(),
+});
 export type PipelineSharedCreateParams = z.output<
   typeof PipelineSharedCreateParamsSchema
 >;
@@ -188,7 +254,11 @@ const RemoteIdActionParamsSchema = z.strictObject({
   _meta: CanopyUnkeyedInstructionRequestMetadataSchema.optional(),
 });
 
-export const PipelineSharedDeleteParamsSchema = RemoteIdActionParamsSchema;
+export const PipelineSharedDeleteParamsSchema =
+  RemoteIdActionParamsSchema.extend({
+    // A missing preflight may only confirm absence, never delete an unseen share.
+    clearLinks: z.enum(['afterDelete', 'ifMissing']).optional(),
+  });
 export type PipelineSharedDeleteParams = z.output<
   typeof PipelineSharedDeleteParamsSchema
 >;
@@ -391,6 +461,8 @@ export const PipelineSharedPublishToPublicResultSchema = z.object({
 /** delete/revokePublic: the cloud answers 204 and the daemon reports null. */
 const NoContentResultSchema = z.null();
 
+// Revision 1 supports standalone Cloud mutations only.
+export const PIPELINE_SHARED_LINK_REVISION = 2;
 const SHARED_PIPELINE_OPERATION_VERSION = 1;
 
 function sharedQuery<Params extends z.ZodType, Result extends z.ZodType>(
@@ -449,6 +521,10 @@ export const CORE_PIPELINE_SHARED_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
     'core.pipeline.shared.get': sharedQuery(
       PipelineSharedGetParamsSchema,
       PipelineSharedDetailSchema,
+    ),
+    'core.pipeline.curated.list': sharedQuery(
+      PipelineCuratedListParamsSchema,
+      PipelineCuratedListResultSchema,
     ),
   },
 );

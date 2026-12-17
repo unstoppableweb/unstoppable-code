@@ -112,6 +112,35 @@ export function securityPolicyNoticeCopy(input: {
   };
 }
 
+/**
+ * The copy while the background service refuses this computer's data folder,
+ * as after a copy or move from another install (CAN-10339). Every start
+ * refuses the same way, so the copy says a restart won't fix it and offers no
+ * Try again; Copy diagnostics names the evidence.
+ */
+export function dataFolderMismatchNoticeCopy(input: {
+  readonly retry: 'idle' | 'running' | 'failed';
+  readonly elsewhere?: boolean;
+}): BackgroundServiceNoticeCopy {
+  return {
+    title:
+      input.retry === 'failed'
+        ? "Still couldn't start the background service"
+        : "Couldn't start the background service",
+    message: input.elsewhere
+      ? "The paired computer's data folder appears to have been copied or moved from another install, or its records can't be read. Restarting the app won't fix this."
+      : "The app's data folder appears to have been copied or moved from another install, or its records can't be read. Restarting won't fix this, so copy the diagnostics and contact support.",
+  };
+}
+
+/**
+ * Whether Try again can help. Every start refuses a copied or moved data
+ * folder, so no screen offers it then (CAN-10339).
+ */
+export const backgroundServiceRetryHelps = (
+  status: BackgroundServiceStatus,
+): boolean => status.reason !== 'data_folder_mismatch';
+
 /** The CLI command that moves an earlier run's endpoint files aside (CAN-5957). */
 export function backgroundServiceRepairCommand(cliName: string): string {
   return `${cliName} daemon repair-endpoint`;
@@ -205,7 +234,8 @@ export function backgroundServiceNoticeCopy(
 /**
  * The notice's copy for a status that can't reach the service, the one
  * choice the shared notice and the desktop startup screen both make: the
- * security policy copy for `security_policy_blocked`, else the outage copy.
+ * data folder copy for `data_folder_mismatch`, the security policy copy for
+ * `security_policy_blocked`, else the outage copy.
  */
 export function backgroundServiceUnavailableCopy(
   status: BackgroundServiceStatus,
@@ -217,6 +247,8 @@ export function backgroundServiceUnavailableCopy(
   } = {},
 ): BackgroundServiceNoticeCopy {
   const { restartUnavailable = false, elsewhere = false } = options;
+  if (status.reason === 'data_folder_mismatch')
+    return dataFolderMismatchNoticeCopy({ retry: status.retry, elsewhere });
   if (status.reason === 'security_policy_blocked')
     return securityPolicyNoticeCopy({
       retry: status.retry,
@@ -293,6 +325,7 @@ function launchLines(launch: BackgroundServiceStatus['launch']): string[] {
     ['Startup signal', launch.signal],
     ['Startup native stage', launch.nativeStage],
     ['Startup Windows error', launch.win32Error],
+    ['Startup data folder evidence', launch.dataFolderEvidence],
   ];
   return facts.flatMap(([label, value]) =>
     value === undefined ? [] : [`${label}: ${value}`],

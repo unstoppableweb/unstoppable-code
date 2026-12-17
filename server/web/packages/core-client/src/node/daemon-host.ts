@@ -99,6 +99,14 @@ export interface CanopyDaemonHostLaunchOptions {
   ) => Promise<void>;
   /** Waits between Windows file-lock retries; rejects on abort. Defaults to a timer. */
   readonly lockRetryDelay?: (ms: number, signal: AbortSignal) => Promise<void>;
+  /**
+   * Electron main only (CAN-9855): a child still starting when its launch ran
+   * out of time keeps running for a later launch to adopt. The host must stop
+   * it at quit; a CLI leaves this off, so a failed launch never outlives it.
+   */
+  readonly retainStartingDaemon?: boolean;
+  /** How long a kept child may be adopted, from its spawn; defaults to 5 minutes. */
+  readonly retainedDaemonMaxAgeMs?: number;
 }
 
 export type CanopyDaemonHostLaunch = Omit<
@@ -127,6 +135,11 @@ const LOCK_CODES: ReadonlySet<unknown> = new Set(['EPERM', 'EBUSY', 'EACCES']);
 const LOCK_ATTEMPTS = 5;
 const LOCK_DELAY_MS = 50;
 const FORCED_STOP_MS = 2_000;
+/**
+ * CAN-9855: a kept child older than this is stopped and replaced, so a hung
+ * one doesn't block every later launch until quit.
+ */
+const RETAINED_DAEMON_MAX_AGE_MS = 300_000;
 const TOKEN_NAME =
   /^core-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.token$/;
 
@@ -376,10 +389,71 @@ export function createCanopyDaemonHostLaunch(
     {
       child: CanopyOwnedDaemonChild;
       removeAbort: () => void;
+      spawnedAt: number;
+      committed: boolean;
     }
   >();
+  const retainedMaxAgeMs =
+    options.retainedDaemonMaxAgeMs ?? RETAINED_DAEMON_MAX_AGE_MS;
+  let retained:
+    | {
+        readonly daemon: CanopySpawnedDaemon;
+        releaseClaim: (() => Promise<void>) | undefined;
+        /** Its root exited: never adopted again, only stopped. */
+        exited: boolean;
+      }
+    | undefined;
+  /** Drops the kept child; `stopped` (exit confirmed) frees its claim. */
+  const forget = (daemon: CanopySpawnedDaemon, stopped: boolean): void => {
+    if (retained?.daemon !== daemon) return;
+    const { releaseClaim } = retained;
+    retained = undefined;
+    if (stopped) void releaseClaim?.().catch(() => undefined);
+  };
+  const retention: Pick<
+    CanopyDaemonSupervisor,
+    'retainDaemon' | 'retainedDaemon'
+  > = {
+    retainDaemon(daemon, releaseClaim) {
+      const state = owned.get(daemon);
+      if (!state) throw failure('Core process is not owned by this host.');
+      if (retained?.daemon === daemon) return;
+      // A committed child serves and outlives this host; never keep it again.
+      if (state.committed) throw failure('Core process is already committed.');
+      // One kept child at a time; the launcher stops a second one.
+      if (retained) throw failure('Another starting core is already kept.');
+      state.removeAbort();
+      const kept = { daemon, releaseClaim, exited: false };
+      retained = kept;
+      const onExit = async (): Promise<void> => {
+        if (retained !== kept) return;
+        kept.exited = true;
+        // Its group outlives the root until stopped (PlatformOwnedChild).
+        // Only a confirmed stop frees the claim; otherwise it stays kept,
+        // expired, so the next launch or quit retries the stop.
+        const stopped = await state.child
+          .terminate(AbortSignal.timeout(FORCED_STOP_MS))
+          .then(
+            () => true,
+            () => false,
+          );
+        if (stopped) forget(daemon, true);
+      };
+      void daemon.exited.then(onExit, onExit);
+    },
+    retainedDaemon: () => {
+      if (!retained) return undefined;
+      const { daemon, exited } = retained;
+      const spawnedAt = owned.get(daemon)?.spawnedAt ?? 0;
+      return {
+        daemon,
+        expired: exited || performance.now() - spawnedAt > retainedMaxAgeMs,
+      };
+    },
+  };
 
   const supervisor: CanopyDaemonSupervisor = {
+    ...(options.retainStartingDaemon && retention),
     async inspectProcess(pid, signal) {
       const observed = await supervision.inspectProcess({ pid, signal });
       if (observed.state === 'running')
@@ -603,7 +677,12 @@ export function createCanopyDaemonHostLaunch(
       };
       const removeAbort = (): void =>
         command.signal.removeEventListener('abort', abort);
-      owned.set(daemon, { child, removeAbort });
+      owned.set(daemon, {
+        child,
+        removeAbort,
+        spawnedAt: performance.now(),
+        committed: false,
+      });
       command.signal.addEventListener('abort', abort, { once: true });
       if (command.signal.aborted) abort();
       return daemon;
@@ -613,7 +692,10 @@ export function createCanopyDaemonHostLaunch(
       const state = owned.get(daemon);
       if (!state) throw failure('Core process is not owned by this host.');
       state.child.commit(signal);
+      state.committed = true;
       state.removeAbort();
+      // A committed child owns its claim.
+      forget(daemon, false);
     },
 
     async terminateDaemon(daemon, signal) {
@@ -622,6 +704,7 @@ export function createCanopyDaemonHostLaunch(
       try {
         await state.child.terminate(signal);
         state.removeAbort();
+        forget(daemon, true);
       } catch {
         throw canopyConnectError(
           'unavailable',

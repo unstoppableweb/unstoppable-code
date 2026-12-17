@@ -71,6 +71,8 @@ export function subscribeRealtimeEnvelopes<TPayload>(
     readonly onPayload: (payload: TPayload) => void;
     readonly onReconnect?: () => void;
     readonly onStateChange?: (state: RealtimeSubscriptionState) => void;
+    /** The refusal's status (401, 403 or 404), before the state turns `disabled`. */
+    readonly onRefused?: (status: number) => void;
   },
 ): RealtimeSubscription {
   const stream = openResilientEventStream({
@@ -92,6 +94,9 @@ export function subscribeRealtimeEnvelopes<TPayload>(
       if (reopened) options.onReconnect?.();
     },
     onStateChange: (state) => options.onStateChange?.(subscriptionState(state)),
+    ...(options.onRefused === undefined
+      ? {}
+      : { onRefused: options.onRefused }),
     ...(options.eventSourceFactory === undefined
       ? {}
       : { eventSourceFactory: options.eventSourceFactory }),

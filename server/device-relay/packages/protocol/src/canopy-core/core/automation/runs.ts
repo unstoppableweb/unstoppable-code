@@ -55,6 +55,7 @@ export const CORE_AUTOMATION_FAILURE_REASONS = [
   'workflow_limit',
   'memory_pressure',
   'access_removed',
+  'service_unavailable',
 ] as const;
 
 export const CORE_AUTOMATION_IDEMPOTENCY_SCOPES = ['global', 'self'] as const;
@@ -143,7 +144,8 @@ export const CORE_AUTOMATION_RUN_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
       plane: 'core',
       domain: 'automation',
       // 2: `host_unavailable` skip reason (CAN-9910 A1).
-      version: 2,
+      // 3: `service_unavailable` failure reason (CAN-10252).
+      version: 3,
       placement: 'core-only',
       params: CoreAutomationRunListParamsSchema,
       result: CoreAutomationRunListResultSchema,

@@ -66,7 +66,6 @@ export * from './SkillSuggestionsList';
 export { unifiedEntryIdForRef } from './unified-entry-id';
 export * from './useOpenCreatedCustomItem';
 export * from './customizeSections';
-export * from './customizeDiscoveryDescription';
 export * from './customizeTelemetry';
 export * from './collectionUpdateSummary';
 export * from './useCollectionUpdateSummaries';
@@ -99,7 +98,7 @@ export {
 export * from './McpRemovalRepair';
 export * from './useMcpSignInSession';
 
-export * from './McpNeedsYouSection';
+export * from './mcp-needs-you-host';
 export * from './mcp-needs-you-connect-finish';
 export * from './recommended-connector-cues';
 export { releaseRecommendedConnectorsCache } from './recommended-connectors-read-cache';

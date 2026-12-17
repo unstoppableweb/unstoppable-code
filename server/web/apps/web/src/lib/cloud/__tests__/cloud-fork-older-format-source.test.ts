@@ -60,12 +60,16 @@ const mockTx = {
     }),
   },
 };
+/** A read the case replaces the source row with, as a concurrent delete leaves it. */
+let mockReadRow: unknown = null;
 jest.mock('@/lib/prisma', () => ({
   prisma: new Proxy(
     {
       cloudChat: {
         findUnique: async (args: { where: { externalId?: string } }) =>
-          args.where.externalId === SOURCE ? mockSourceRow : null,
+          args.where.externalId === SOURCE
+            ? (mockReadRow ?? mockSourceRow)
+            : null,
       },
       $transaction: (...args: unknown[]) => mockTransaction(...args),
     },
@@ -108,7 +112,11 @@ jest.mock('@/lib/agentic-core/core-facade', () => ({
 import { CoreApiError } from '@/lib/agentic-core/core-facade';
 import { AgentPortError } from '@canopy/agent-actions';
 import { cloudAgentBackend } from '@/lib/agent-actions/cloud-agent-backend';
-import { continueCloudChat, forkCloudChat } from '../cloud-service';
+import {
+  continueCloudChat,
+  forkCloudChat,
+  getOwnedChat,
+} from '../cloud-service';
 
 const forks = [
   ['continue', () => continueCloudChat(7, SOURCE, SESSION)],
@@ -117,6 +125,7 @@ const forks = [
 
 beforeEach(() => {
   jest.clearAllMocks();
+  mockReadRow = null;
   mockSourceRow.protocolVersion = 1;
   mockSessionProtocol.version = undefined;
   mockTransaction.mockImplementation(
@@ -210,4 +219,34 @@ describe('the agent fork action on an older-format chat (CAN-6924)', () => {
       retryable: true,
     });
   });
+});
+
+// CAN-10279: Prisma reads each included relation in its own query, outside a
+// transaction, so a cascade delete between them leaves a required relation
+// null. Such a chat is gone: its owner check reads it as not found.
+describe('a source chat whose owner rows a concurrent delete removed (CAN-10279)', () => {
+  const { workspace } = mockSourceRow;
+  it.each([
+    ['project', { ...mockSourceRow, workspace: null }],
+    [
+      'account',
+      { ...mockSourceRow, workspace: { ...workspace, account: null } },
+    ],
+    [
+      'user',
+      {
+        ...mockSourceRow,
+        workspace: {
+          ...workspace,
+          account: { ...workspace.account, user: null },
+        },
+      },
+    ],
+  ])(
+    'reads as not found, never a TypeError, when its %s is gone',
+    async (_gone, row) => {
+      mockReadRow = row;
+      await expect(getOwnedChat(7, SOURCE)).resolves.toBeNull();
+    },
+  );
 });

@@ -3,7 +3,9 @@ import { useCanopyClient } from '@canopy/app-state';
 import {
   InputDeliveryList,
   rethrowInputDeliveryRefusal,
+  type InputDeliverySteeringStatusProps,
 } from '@canopy/ui-shared/components';
+import { FirstSteerNoteOr } from '@canopy/ui-app/onboarding-tips';
 import type { ChatInputDeliveryView } from '@canopy/protocol/remote-control/shell';
 import type { RemoteControlCommandRequest } from '@/lib/canopy-client/remote-shell-commands';
 
@@ -19,6 +21,23 @@ export interface RemoteControlDeliveryListProps {
   readonly onError: (message: string) => void;
   readonly onFocusedRowRemoved: () => void;
   readonly send: (request: RemoteControlCommandRequest) => Promise<void>;
+}
+
+/**
+ * A waiting steer's status line: the first-steer note on that one message
+ * (CAN-10306), with the picker the chat view provides, else the label.
+ */
+function FirstSteerStatus({
+  rowId,
+  label,
+}: InputDeliverySteeringStatusProps): JSX.Element {
+  return (
+    <FirstSteerNoteOr messageId={rowId} placement="pending-row">
+      <span role="status" aria-live="polite">
+        {label}
+      </span>
+    </FirstSteerNoteOr>
+  );
 }
 
 /**
@@ -47,6 +66,7 @@ export function RemoteControlDeliveryList({
           true
       }
       onFocusedRowRemoved={onFocusedRowRemoved}
+      steeringStatus={FirstSteerStatus}
       onAction={async (row, action, text): Promise<void> => {
         if (!target) return;
         await send({

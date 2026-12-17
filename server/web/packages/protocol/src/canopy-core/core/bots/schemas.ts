@@ -821,6 +821,24 @@ export function normalizeBotWorkAtOnce(value: unknown): BotWorkAtOnce {
 
 const BotWorkAtOnceSchema = z.union([z.literal(1), z.literal(2), z.literal(3)]);
 
+/**
+ * CAN-10290 S3: the Bot tasks the desktop holds until their Bot has a free
+ * slot, for the Waiting line and row status. Desktop main only.
+ */
+export const BotHeldTasksListParamsSchema = z.strictObject({});
+
+/** One held task and its Bot's Work at once now. */
+export const BotHeldTaskSchema = z.strictObject({
+  botId: BotIdSchema,
+  projectId: monitorTaskId,
+  taskId: monitorTaskId,
+  workAtOnce: BotWorkAtOnceSchema,
+});
+
+export const BotHeldTasksListResultSchema = z.strictObject({
+  tasks: z.array(BotHeldTaskSchema),
+});
+
 /** CAN-10151: a Bot's own mode, or `null` to use the default. */
 const BotModeOverrideSchema = BotModeSchema.nullable();
 
@@ -1039,6 +1057,13 @@ export type BotArchiveProgressResult = z.output<
   typeof BotArchiveProgressResultSchema
 >;
 export type BotMonitor = z.output<typeof BotMonitorSchema>;
+export type BotHeldTask = z.output<typeof BotHeldTaskSchema>;
+export type BotHeldTasksListParams = z.output<
+  typeof BotHeldTasksListParamsSchema
+>;
+export type BotHeldTasksListResult = z.output<
+  typeof BotHeldTasksListResultSchema
+>;
 export type BotMonitorsListParams = z.output<
   typeof BotMonitorsListParamsSchema
 >;

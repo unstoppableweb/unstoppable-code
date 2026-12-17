@@ -77,6 +77,11 @@ export interface ResilientEventStreamOptions {
   readonly onOpen?: (reopened: boolean) => void;
   readonly onStateChange?: (state: ResilientEventStreamState) => void;
   /**
+   * When the route refuses a reopen, with its status (401, 403 or 404), just
+   * before the state turns `refused`.
+   */
+  readonly onRefused?: (status: number) => void;
+  /**
    * Once a stream this module reopened with no position is open. It cannot
    * replay what was missed, so the consumer's owner should reload.
    */
@@ -233,6 +238,7 @@ export function openResilientEventStream(
     }
     if (closed) return;
     if (answer !== null && REFUSED_STATUSES.has(answer.status)) {
+      options.onRefused?.(answer.status);
       setState('refused');
       closed = true;
       return;

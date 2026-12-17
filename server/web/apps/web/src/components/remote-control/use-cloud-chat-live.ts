@@ -13,12 +13,11 @@ import { useWorktreeFilesShown } from './panels/worktree-files-shown';
  * A cloud chat's summary carries no `turnActive`: its running turn is the
  * chat store's thread, which the send raises and the turn's terminal timer
  * lowers.
+ * A connection drop closes every thread and hands its status back to the
+ * host's idle; the turn it saw run stays marked interrupted, so a hidden pane
+ * rebinds after the reconnect and the next thread settles it (CAN-10266).
  * shortcut: a turn started elsewhere while this pane is hidden isn't seen;
  * the Explorer catches up at turn end, as before.
- * shortcut: a connection drop closes every thread and hands its status back
- * to the host's idle, so a hidden pane doesn't rebind after the reconnect;
- * the Explorer likewise catches up at turn end. A thread signal that tells a
- * turn's end apart from that reset fixes both (CAN-10266).
  */
 export function useCloudChatLive(
   chatId: string,
@@ -33,10 +32,15 @@ export function useCloudChatLive(
     worktree.worktreeLocalId,
   );
   // A retryable read failure sets the status to 'error' but keeps the turn
-  // active, so the turn's own flag counts as running too.
+  // active, so the turn's own flag counts as running too, as does a turn a
+  // reconnect interrupted.
   const running = useChatStore((state) => {
     const thread = state.threads[chatId];
-    return thread?.turnActive === true || thread?.status === 'streaming';
+    return (
+      thread?.turnActive === true ||
+      thread?.status === 'streaming' ||
+      thread?.turnInterrupted === true
+    );
   });
   // A chat the web core refused as not found keeps its turn flag but never
   // progresses again: it no longer holds a hidden pane. The refusal is keyed

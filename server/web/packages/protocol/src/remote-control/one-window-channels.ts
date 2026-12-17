@@ -330,6 +330,15 @@ export const ONE_WINDOW_CAPABILITY_CHANNELS = {
    */
   planRevise: ['chat:command'],
   /**
+   * A typed send may ask to steer the turn the window saw running
+   * (CAN-10289): `sendWhileRunning: 'steer'` with that turn's
+   * `steerTurnId`, in that shape only. The host's queue decides as for a
+   * send typed on that computer, and otherwise queues it. It serves no new
+   * call; a controlling side sends it only with `send`, and main sends the
+   * fields only where this is announced.
+   */
+  steerIntent: ['chat:command'],
+  /**
    * The host's plan approval write takes an Antigravity plan (CAN-8904). It
    * serves no call of its own: the approval's calls stay `planReview`'s. A
    * paired Antigravity plan offers Approve, and sends its approval, only
@@ -643,6 +652,23 @@ function isPlanImplementationSend(command: Record<string, unknown>): boolean {
   });
 }
 
+function hasSteerIntentField(command: Record<string, unknown>): boolean {
+  return (
+    Object.prototype.hasOwnProperty.call(command, 'sendWhileRunning') ||
+    Object.prototype.hasOwnProperty.call(command, 'steerTurnId')
+  );
+}
+
+/**
+ * A send's steer request in its one shape (CAN-10289): Steer, naming the
+ * running turn by an ID-sized id. Queue is the default, so it is never sent.
+ */
+function isOneWindowSteerIntent(command: Record<string, unknown>): boolean {
+  return (
+    command.sendWhileRunning === 'steer' && isHostedId(command.steerTurnId)
+  );
+}
+
 /**
  * What a request field may hold: an ID-sized string, one that may be left
  * out, or exactly `true` or nothing (a confirmation, never `false`).
@@ -824,7 +850,8 @@ export const ONE_WINDOW_CHAT_COMMAND_FIELDS: ReadonlyMap<
     'chat.create_tab',
     new Set(['type', 'tabId', 'model', 'planMode', 'pluginSelections']),
   ],
-  // A send's implementation link is `planReview`'s (CAN-8569 part 3a-2).
+  // A send's implementation link is `planReview`'s (CAN-8569 part 3a-2),
+  // and its steer request `steerIntent`'s (CAN-10289).
   [
     'chat.send_message',
     new Set([
@@ -833,6 +860,8 @@ export const ONE_WINDOW_CHAT_COMMAND_FIELDS: ReadonlyMap<
       'userMessageId',
       'text',
       'trackedPlanImplementation',
+      'sendWhileRunning',
+      'steerTurnId',
     ]),
   ],
   [
@@ -1074,7 +1103,8 @@ function oneWindowCommandValuesAllowed(
       return (
         isHostedId(command.chatId) &&
         isHostedId(command.userMessageId) &&
-        isOneWindowText(command.text)
+        isOneWindowText(command.text) &&
+        (!hasSteerIntentField(command) || isOneWindowSteerIntent(command))
       );
     case 'chat.answer_question':
       return (
@@ -1206,6 +1236,9 @@ function oneWindowChatCommandCapability(
     command.trackedPlanImplementation !== undefined
   )
     return 'planReview';
+  // A send asking to steer the running turn (CAN-10289); it needs `send` too.
+  if (command.type === 'chat.send_message' && hasSteerIntentField(command))
+    return 'steerIntent';
   return typeof command.type === 'string'
     ? ONE_WINDOW_CHAT_COMMAND_CAPABILITY[command.type]
     : undefined;
@@ -1236,6 +1269,12 @@ function oneWindowChatCommandAllowed(
   ) {
     return false;
   }
+  if (
+    capabilities !== undefined &&
+    requiredCapability === 'steerIntent' &&
+    !capabilities.has('send')
+  )
+    return false;
   // A new chat's plugin selections are a setting: a host that serves new
   // chats but not settings has no reviewed handling for them.
   if (

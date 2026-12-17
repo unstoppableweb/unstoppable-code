@@ -10,7 +10,6 @@ import {
 
 interface CloudTryItSignInNoticeProps {
   gate: CloudTryItGate;
-  onPrepareSignIn: (activation?: { newTab: boolean }) => void;
   onRetryContinuation: () => void;
   /**
    * The existing chat's setup step (CAN-4451). The New Task handoff never
@@ -20,9 +19,9 @@ interface CloudTryItSignInNoticeProps {
 }
 
 /**
- * The guest Try it sign-in notice on a cloud chat's composer (CAN-4396),
- * loaded on demand: the chat page resolves the gate and mounts this only
- * when it shows. Both links save the continuation before the browser leaves.
+ * The signed-in Try it continuation notice on a cloud chat's composer and on
+ * New Task, loaded on demand: the chat page resolves the gate and mounts this
+ * only when it shows. Web has no guest sign-in mode (CAN-10280).
  */
 export function CloudTryItSignInNotice(
   props: CloudTryItSignInNoticeProps,
@@ -38,7 +37,6 @@ export function CloudTryItSignInNotice(
 
 function BaseNotice({
   gate,
-  onPrepareSignIn,
   onRetryContinuation,
 }: CloudTryItSignInNoticeProps): JSX.Element | null {
   return (
@@ -49,11 +47,6 @@ function BaseNotice({
       promptSaved={gate.promptSaved}
       retry={gate.retry}
       errorMessage={gate.errorMessage}
-      signIn={{ href: gate.signInHref, onActivate: onPrepareSignIn }}
-      createAccount={{
-        href: gate.createAccountHref,
-        onActivate: onPrepareSignIn,
-      }}
       onRetryContinuation={onRetryContinuation}
     />
   );

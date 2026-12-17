@@ -16,7 +16,10 @@ import {
   MAX_SHARED_COLLECTION_BYTES,
 } from '../../../collections';
 import { SelectionRefOwnerSchema } from '../../../plugins/selection-ref-owner';
-import { CatalogCollectionRevisionSchema } from './collection-entries';
+import {
+  CATALOG_COLLECTION_ERROR_CODES,
+  CatalogCollectionRevisionSchema,
+} from './collection-entries';
 
 // ---------------------------------------------------------------------------
 // The local Collection store on the core (CAN-9911 T02).
@@ -439,6 +442,41 @@ export const CORE_CATALOG_COLLECTION_STORE_INSTRUCTION_DEFINITIONS =
       params: CatalogCollectionStoreDeleteParamsSchema,
       result: CatalogCollectionStoreDeleteResultSchema,
       error: storeInstructionError,
+    }),
+  });
+
+export const CatalogCollectionDuplicateParamsSchema = z.strictObject({
+  ...meta,
+  id: CatalogCollectionStoreIdSchema,
+});
+
+export const CatalogCollectionDuplicateResultSchema = z.strictObject({
+  collection: CatalogCollectionStoreConfigSchema,
+  ...changed,
+});
+
+/** CAN-9911 L5: the whole duplicate, in its own registry (store contract unchanged). */
+export const CORE_CATALOG_COLLECTION_DUPLICATE_INSTRUCTION_DEFINITIONS =
+  defineCanopyInstructionRegistry('core', {
+    'core.catalog.collection.duplicate': defineCanopyInstruction({
+      plane: 'core',
+      domain: 'catalog',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'none',
+      requiredGrants: [CATALOG_COLLECTION_STORE_GRANT],
+      params: CatalogCollectionDuplicateParamsSchema,
+      result: CatalogCollectionDuplicateResultSchema,
+      // Also the resource context refusal the entry operations answer.
+      error: CanopyErrorPayloadSchema.extend({
+        code: z
+          .enum([
+            ...CATALOG_COLLECTION_STORE_ERROR_CODES,
+            CATALOG_COLLECTION_ERROR_CODES.entryUnreadable,
+          ])
+          .optional(),
+        retry: z.strictObject({ kind: z.literal('never') }),
+      }),
     }),
   });
 

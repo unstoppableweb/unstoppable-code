@@ -249,6 +249,10 @@ import {
   creditNoticeVisibility,
 } from '@canopy/ui-shared/lib';
 import { RemoteControlDeliveryList } from './remote-control-delivery-list';
+import {
+  FirstSteerNoteToggleProvider,
+  useFirstSteerNoteArming,
+} from '@canopy/ui-app/onboarding-tips';
 import type { RemoteControlPanelProps } from './remote-control-panel-stub';
 import type { RemoteControlSidebarTarget } from './remote-control-target-types';
 import type {
@@ -258,6 +262,7 @@ import type {
 } from './remote-control-types';
 import { useBrandOptional } from '@/components/brand-provider';
 import { isCloudLocalId } from '@/lib/canopy-client/workspaces-canopy-client';
+import { useCoworkRunningTurnSend } from './chat/use-cowork-running-turn-send';
 import { useDirectChatVisualHost } from '@/lib/canopy-client/direct-chat-visual-host';
 import { CloudChatSecrets } from '@/components/chat/cloud-chat-secrets';
 import { cloudCapabilityCatalogWorkspaceId } from '@/lib/cloud-client/cloud-capability-catalog';
@@ -3616,6 +3621,22 @@ function RemoteControlStandaloneChatView({
   const standaloneChat = state.standaloneChats.find(
     (c) => c.localId === targetChatId,
   );
+  // A typed send while the turn runs may steer it (CAN-10289). Sends decide
+  // from the chat they go to, as the latest shell state has it.
+  const coworkSteer = useCoworkRunningTurnSend(
+    state.standaloneChats.find((c) => c.localId === resolvedChatId),
+  );
+  // The first send that steers wears the first-steer note (CAN-10306).
+  const noteSteeredSend = useFirstSteerNoteArming(
+    coworkSteer.steerByDefaultEnabled,
+  );
+  const standaloneChatsRef = useRef(state.standaloneChats);
+  useLayoutEffect(() => {
+    standaloneChatsRef.current = state.standaloneChats;
+  }, [state.standaloneChats]);
+  // This view's sends still waiting for their receipt: another send meanwhile
+  // queues behind them rather than asking to steer.
+  const sendsInFlightRef = useRef(0);
   const transcriptReads = useRemoteControlTranscriptReads();
   const ownerProjectId = standaloneChat?.projectLocalId;
   const transcriptReadHost = useStandaloneTranscriptReadHost(
@@ -4161,12 +4182,18 @@ function RemoteControlStandaloneChatView({
       : undefined;
     const userMessageId =
       attachmentAttempt?.userMessageId ?? generateClientChatId();
+    const steerIntent = coworkSteer.intentForSend(
+      standaloneChatsRef.current.find((c) => c.localId === resolvedChatId),
+      sendsInFlightRef.current,
+    );
+    if (steerIntent !== undefined) noteSteeredSend(userMessageId);
     const request = buildStandaloneChatSendRequest(
       state,
       resolvedChatId,
       text,
       {
         userMessageId,
+        ...(steerIntent === undefined ? {} : { steerIntent }),
         cloudAttachments: input?.cloudAttachments,
         fileReferences: input?.fileReferences,
         // Only carry a chip the user actually touched, so an untouched composer
@@ -4205,6 +4232,7 @@ function RemoteControlStandaloneChatView({
     setSendFailure(null);
     setComposerText('');
     let result: Awaited<ReturnType<typeof onSendCommand>>;
+    sendsInFlightRef.current += 1;
     try {
       result = await onSendCommand(request);
       if (result.ok === false || result.error !== undefined) {
@@ -4222,6 +4250,8 @@ function RemoteControlStandaloneChatView({
         !input?.cloudAttachments?.length,
       );
       throw error;
+    } finally {
+      sendsInFlightRef.current -= 1;
     }
     if (attachmentAttempt)
       completeAttachmentSendIdentity(attachmentAttempt.key);
@@ -4251,30 +4281,33 @@ function RemoteControlStandaloneChatView({
   const voiceModeComputerName =
     useSelectedDirectComputerClient().selection?.name;
   return (
-    <RemoteControlTranscriptReadProviders
-      host={transcriptReadHost}
-      primaryContentReads={standaloneCapabilities.primaryContentReads === true}
-    >
-      {/* A Cowork chat's attachments and file links had only the Portal
+    <FirstSteerNoteToggleProvider toggle={coworkSteer.toggle}>
+      <RemoteControlTranscriptReadProviders
+        host={transcriptReadHost}
+        primaryContentReads={
+          standaloneCapabilities.primaryContentReads === true
+        }
+      >
+        {/* A Cowork chat's attachments and file links had only the Portal
           session's reads, so neither is offered here (CAN-5986). */}
-      <ChatMessageAttachmentInteractionProvider value={null}>
-        <TranscriptFileLinkInteractionProvider value={null}>
-          <Surface
-            ref={setVoiceModeHost}
-            as="section"
-            variant="workspace-panel"
-            className="relative flex min-w-0 flex-1 flex-col overflow-hidden"
-            data-testid="remote-control-panel-standalone-chat"
-            // Chat keeps plain line breaks (see canopy-tokens-core.css).
-            data-chat-window
-          >
-            <VoiceModeViewHost
-              element={voiceModeHost}
-              title={chatTitle}
-              computerName={voiceModeComputerName ?? null}
-              renderProductMark={renderVoiceModeProductMark}
+        <ChatMessageAttachmentInteractionProvider value={null}>
+          <TranscriptFileLinkInteractionProvider value={null}>
+            <Surface
+              ref={setVoiceModeHost}
+              as="section"
+              variant="workspace-panel"
+              className="relative flex min-w-0 flex-1 flex-col overflow-hidden"
+              data-testid="remote-control-panel-standalone-chat"
+              // Chat keeps plain line breaks (see canopy-tokens-core.css).
+              data-chat-window
             >
-              {/*
+              <VoiceModeViewHost
+                element={voiceModeHost}
+                title={chatTitle}
+                computerName={voiceModeComputerName ?? null}
+                renderProductMark={renderVoiceModeProductMark}
+              >
+                {/*
         Hidden on phone, for the same reason the worktree strip is (D10) and
         with even less to lose: this bar is ALWAYS exactly one read-only tab
         with a dead `+` and no close button, so at phone width it is a full row
@@ -4282,353 +4315,365 @@ function RemoteControlStandaloneChatView({
         tab to switch to. There is no action to relocate — `onCreateNew` is
         already a no-op here — so it simply goes. Tablet and desktop keep it.
       */}
-              {isPhoneStandalone ? null : (
-                <ChatTabBar
-                  summaries={singleSummary}
-                  selectedChatId={resolvedChatId}
-                  onSelect={() => {}}
-                  onCreateNew={() => {}}
-                  streamingChatIds={
-                    turnInFlight ? new Set([resolvedChatId]) : undefined
-                  }
-                />
-              )}
-              <ChatVisualHostProvider value={visualHost}>
-                <ClaudeModsSkippedHostProvider value={modsSkippedHost}>
-                  <ChatTranscript
-                    messages={visibleMessages}
-                    hydrating={hydrating}
-                    turnInFlight={turnInFlight}
-                    chatHistoryLoading={transcriptPending || chatHistoryLoading}
-                    chatId={resolvedChatId}
-                    waitingDelegationIds={standaloneChat?.waitingDelegationIds}
-                    interaction={askUserInteraction}
-                  />
-                </ClaudeModsSkippedHostProvider>
-              </ChatVisualHostProvider>
-              {((standaloneChat?.inputDelivery?.length ?? 0) > 0 ||
-                (standaloneChat?.queuedMessages?.length ?? 0) > 0 ||
-                queueError !== '' ||
-                unsavedQueueEdits.length > 0) && (
-                <fieldset
-                  disabled={commandsDisabled || !queueTarget}
-                  className="grid grid-cols-1 content-start max-h-[40vh] shrink-0 gap-3 overflow-y-auto px-4 py-2"
-                  aria-label="Pending and queued messages"
-                >
-                  {pairedStandalone &&
-                    creditNoticeVisibility({
-                      creditHeld:
-                        standaloneQueuedMessages?.some(
-                          (row) =>
-                            row.retryBlockedReason === 'insufficient_credits',
-                        ) === true,
-                      // No No billing source notice renders here (see above).
-                      noBillingSource: false,
-                      aiCreditsBannerVisible: false,
-                    }).queuedCreditNoticeVisible && (
-                      <CreditsNotice
-                        condition="queued_held"
-                        owner={REMOTE_CONTROL_QUEUED_CREDITS_OWNER}
-                        placement="composer"
-                        purchase={REMOTE_CONTROL_QUEUED_CREDITS_PURCHASE}
-                      />
-                    )}
-                  <RemoteControlDeliveryList
-                    onError={setQueueError}
-                    rows={standaloneChat?.inputDelivery ?? []}
-                    target={queueTarget}
-                    onFocusedRowRemoved={() => {
-                      composerContainer.current
-                        ?.querySelector<HTMLElement>(
-                          '[contenteditable="true"], textarea',
-                        )
-                        ?.focus();
-                    }}
-                    send={sendQueueCommand}
-                  />
-                  <UnsavedMessageEdits
-                    drafts={unsavedQueueEdits}
-                    onDismiss={(draft) =>
-                      setUnsavedQueueEdits((drafts) =>
-                        drafts.filter((candidate) => candidate !== draft),
-                      )
+                {isPhoneStandalone ? null : (
+                  <ChatTabBar
+                    summaries={singleSummary}
+                    selectedChatId={resolvedChatId}
+                    onSelect={() => {}}
+                    onCreateNew={() => {}}
+                    streamingChatIds={
+                      turnInFlight ? new Set([resolvedChatId]) : undefined
                     }
-                    onRestore={(draft) => {
-                      // Into the live editor, which this view's ChatInput takes
-                      // for this chat (insertChatId): the held text reaches an
-                      // editor only while it is empty. The edit stays until the
-                      // composer took it, and a cleared edit sends nothing
-                      // (CAN-6801).
-                      if (
-                        resolvedChatId !== undefined &&
-                        requestChatComposerText({
-                          chatId: resolvedChatId,
-                          text: draft.text,
-                        })
-                      )
+                  />
+                )}
+                <ChatVisualHostProvider value={visualHost}>
+                  <ClaudeModsSkippedHostProvider value={modsSkippedHost}>
+                    <ChatTranscript
+                      messages={visibleMessages}
+                      hydrating={hydrating}
+                      turnInFlight={turnInFlight}
+                      chatHistoryLoading={
+                        transcriptPending || chatHistoryLoading
+                      }
+                      chatId={resolvedChatId}
+                      waitingDelegationIds={
+                        standaloneChat?.waitingDelegationIds
+                      }
+                      interaction={askUserInteraction}
+                    />
+                  </ClaudeModsSkippedHostProvider>
+                </ChatVisualHostProvider>
+                {((standaloneChat?.inputDelivery?.length ?? 0) > 0 ||
+                  (standaloneChat?.queuedMessages?.length ?? 0) > 0 ||
+                  queueError !== '' ||
+                  unsavedQueueEdits.length > 0) && (
+                  <fieldset
+                    disabled={commandsDisabled || !queueTarget}
+                    className="grid grid-cols-1 content-start max-h-[40vh] shrink-0 gap-3 overflow-y-auto px-4 py-2"
+                    aria-label="Pending and queued messages"
+                  >
+                    {pairedStandalone &&
+                      creditNoticeVisibility({
+                        creditHeld:
+                          standaloneQueuedMessages?.some(
+                            (row) =>
+                              row.retryBlockedReason === 'insufficient_credits',
+                          ) === true,
+                        // No No billing source notice renders here (see above).
+                        noBillingSource: false,
+                        aiCreditsBannerVisible: false,
+                      }).queuedCreditNoticeVisible && (
+                        <CreditsNotice
+                          condition="queued_held"
+                          owner={REMOTE_CONTROL_QUEUED_CREDITS_OWNER}
+                          placement="composer"
+                          purchase={REMOTE_CONTROL_QUEUED_CREDITS_PURCHASE}
+                        />
+                      )}
+                    <RemoteControlDeliveryList
+                      onError={setQueueError}
+                      rows={standaloneChat?.inputDelivery ?? []}
+                      target={queueTarget}
+                      onFocusedRowRemoved={() => {
+                        composerContainer.current
+                          ?.querySelector<HTMLElement>(
+                            '[contenteditable="true"], textarea',
+                          )
+                          ?.focus();
+                      }}
+                      send={sendQueueCommand}
+                    />
+                    <UnsavedMessageEdits
+                      drafts={unsavedQueueEdits}
+                      onDismiss={(draft) =>
                         setUnsavedQueueEdits((drafts) =>
                           drafts.filter((candidate) => candidate !== draft),
-                        );
-                    }}
-                  />
-                  {standaloneChat?.queuedMessages?.map((queuedMessage) => {
-                    const message = pairedStandalone
-                      ? hideCreditHeldForceAction(queuedMessage)
-                      : queuedMessage;
-                    const forceKind = queuedMessageForceKind(message);
-                    const forceQueuedMessage =
-                      queueTarget &&
-                      !(message.forceLocked ?? message.editLocked)
-                        ? () =>
-                            runQueueAction(() =>
-                              sendQueueCommand({
-                                type: 'portal.chat.queue.force',
-                                payload: {
-                                  ...queueTarget,
-                                  entryId: message.id,
-                                },
-                              }),
-                            )
-                        : undefined;
-                    // The entry being edited steps out of the queue: its editor
-                    // takes the composer's place (CAN-3607).
-                    return queueEdit?.id === message.id ? null : (
-                      <QueuedMessageBubble
-                        key={message.id}
-                        onEdit={
-                          queueTarget &&
-                          !queueEditPending &&
-                          !queueEdit &&
-                          !message.editLocked &&
-                          (!message.hasAttachments ||
-                            message.attachmentEditsPreservePayload === true)
-                            ? () =>
-                                runQueueAction(() => beginQueueEdit(message))
-                            : undefined
-                        }
-                        message={message}
-                        steeringSupported={
-                          standaloneChat.steeringCapabilities?.steer === true
-                        }
-                        turnPhase={message.turnPhase}
-                        heldOn={queuedHeldOn}
-                        onCancel={() => {
-                          if (queueTarget)
-                            runQueueAction(() =>
-                              sendQueueCommand({
-                                type: 'portal.chat.queue.cancel',
-                                payload: {
-                                  ...queueTarget,
-                                  entryId: message.id,
-                                },
-                              }),
-                            );
-                        }}
-                        onSteer={
-                          queueTarget &&
-                          standaloneChat.steeringCapabilities?.steer &&
-                          message.canSteer === true &&
-                          !message.editLocked
-                            ? () =>
-                                runQueueAction(() =>
-                                  sendQueueCommand({
-                                    type: 'portal.chat.queue.steer',
-                                    payload: {
-                                      ...queueTarget,
-                                      entryId: message.id,
-                                    },
-                                  }),
-                                )
-                            : undefined
-                        }
-                        onRetry={
-                          forceKind === 'retry' ? forceQueuedMessage : undefined
-                        }
-                        onForce={
-                          forceKind === 'interrupt'
-                            ? forceQueuedMessage
-                            : undefined
-                        }
-                        onRunNow={
-                          forceKind === 'run-now'
-                            ? forceQueuedMessage
-                            : undefined
-                        }
-                      />
-                    );
-                  })}
-                  <ErrorBanner
-                    errorSource="portal-standalone-chat-queue"
-                    className=""
-                    error={queueError}
-                    onDismiss={(): void => setQueueError('')}
-                  />
-                </fieldset>
-              )}
-              {transcriptPending && visibleMessages.length > 0 ? (
-                <TranscriptPendingNotice />
-              ) : null}
-              {sendFailure &&
-              (sendFailure.chatId === resolvedChatId ||
-                sendFailure.chatId === targetChatId) ? (
-                <div className="shrink-0 px-4 pb-2">
-                  <SendFailureNotice
-                    message={sendFailure.message}
-                    authored={sendFailure.authored === true}
-                    onDismiss={(): void => setSendFailure(null)}
-                  />
-                </div>
-              ) : null}
-              {/* The surface's own composer gutter. `ChatInput` no longer carries a
+                        )
+                      }
+                      onRestore={(draft) => {
+                        // Into the live editor, which this view's ChatInput takes
+                        // for this chat (insertChatId): the held text reaches an
+                        // editor only while it is empty. The edit stays until the
+                        // composer took it, and a cleared edit sends nothing
+                        // (CAN-6801).
+                        if (
+                          resolvedChatId !== undefined &&
+                          requestChatComposerText({
+                            chatId: resolvedChatId,
+                            text: draft.text,
+                          })
+                        )
+                          setUnsavedQueueEdits((drafts) =>
+                            drafts.filter((candidate) => candidate !== draft),
+                          );
+                      }}
+                    />
+                    {standaloneChat?.queuedMessages?.map((queuedMessage) => {
+                      const message = pairedStandalone
+                        ? hideCreditHeldForceAction(queuedMessage)
+                        : queuedMessage;
+                      const forceKind = queuedMessageForceKind(message);
+                      const forceQueuedMessage =
+                        queueTarget &&
+                        !(message.forceLocked ?? message.editLocked)
+                          ? () =>
+                              runQueueAction(() =>
+                                sendQueueCommand({
+                                  type: 'portal.chat.queue.force',
+                                  payload: {
+                                    ...queueTarget,
+                                    entryId: message.id,
+                                  },
+                                }),
+                              )
+                          : undefined;
+                      // The entry being edited steps out of the queue: its editor
+                      // takes the composer's place (CAN-3607).
+                      return queueEdit?.id === message.id ? null : (
+                        <QueuedMessageBubble
+                          key={message.id}
+                          onEdit={
+                            queueTarget &&
+                            !queueEditPending &&
+                            !queueEdit &&
+                            !message.editLocked &&
+                            (!message.hasAttachments ||
+                              message.attachmentEditsPreservePayload === true)
+                              ? () =>
+                                  runQueueAction(() => beginQueueEdit(message))
+                              : undefined
+                          }
+                          message={message}
+                          steeringSupported={
+                            standaloneChat.steeringCapabilities?.steer === true
+                          }
+                          turnPhase={message.turnPhase}
+                          heldOn={queuedHeldOn}
+                          onCancel={() => {
+                            if (queueTarget)
+                              runQueueAction(() =>
+                                sendQueueCommand({
+                                  type: 'portal.chat.queue.cancel',
+                                  payload: {
+                                    ...queueTarget,
+                                    entryId: message.id,
+                                  },
+                                }),
+                              );
+                          }}
+                          onSteer={
+                            queueTarget &&
+                            standaloneChat.steeringCapabilities?.steer &&
+                            message.canSteer === true &&
+                            !message.editLocked
+                              ? () =>
+                                  runQueueAction(() =>
+                                    sendQueueCommand({
+                                      type: 'portal.chat.queue.steer',
+                                      payload: {
+                                        ...queueTarget,
+                                        entryId: message.id,
+                                      },
+                                    }),
+                                  )
+                              : undefined
+                          }
+                          onRetry={
+                            forceKind === 'retry'
+                              ? forceQueuedMessage
+                              : undefined
+                          }
+                          onForce={
+                            forceKind === 'interrupt'
+                              ? forceQueuedMessage
+                              : undefined
+                          }
+                          onRunNow={
+                            forceKind === 'run-now'
+                              ? forceQueuedMessage
+                              : undefined
+                          }
+                        />
+                      );
+                    })}
+                    <ErrorBanner
+                      errorSource="portal-standalone-chat-queue"
+                      className=""
+                      error={queueError}
+                      onDismiss={(): void => setQueueError('')}
+                    />
+                  </fieldset>
+                )}
+                {transcriptPending && visibleMessages.length > 0 ? (
+                  <TranscriptPendingNotice />
+                ) : null}
+                {sendFailure &&
+                (sendFailure.chatId === resolvedChatId ||
+                  sendFailure.chatId === targetChatId) ? (
+                  <div className="shrink-0 px-4 pb-2">
+                    <SendFailureNotice
+                      message={sendFailure.message}
+                      authored={sendFailure.authored === true}
+                      onDismiss={(): void => setSendFailure(null)}
+                    />
+                  </div>
+                ) : null}
+                {/* The surface's own composer gutter. `ChatInput` no longer carries a
           horizontal inset of its own, so the 16px that used to come from the
           control is stated here instead; `shrink-0` moves with it, because this
           wrapper is now the flex item the flex-1 transcript would otherwise
           squeeze. */}
-              <QueuedEditComposerSlot editor={queuedMessageEditor}>
-                <div ref={composerContainer} className="shrink-0 px-4">
-                  <ClaudeConnectorNotice
-                    chatKey={JSON.stringify([
-                      standaloneChat?.projectLocalId,
-                      standaloneChat?.workEntryId ?? COWORK_HOME_WORKTREE_ID,
-                      resolvedChatId,
-                    ])}
-                    availability={
-                      standaloneChat?.providerType === 'claude'
-                        ? standaloneChat.claudeConnectorAvailability
-                        : undefined
-                    }
-                    appName={brand?.displayName ?? 'the app'}
-                    onManageConnections={(): void =>
-                      router.push(customizeManagementPath('mcp'))
-                    }
-                  />
-                  <ChatInput
-                    question={standaloneQuestion}
-                    // A Cowork chat's attachments went through the Portal
-                    // session, retired with Portal (CAN-5986): none here.
-                    cloudAttachmentChatId={resolvedChatId}
-                    insertChatId={resolvedChatId}
-                    // Voice mode talks in the chat once the computer has it:
-                    // the same project, Work Entry and chat desktop uses.
-                    voiceModeChatId={
-                      standaloneChat ? resolvedChatId : undefined
-                    }
-                    composerText={composerText}
-                    setComposerText={setComposerText}
-                    commandsDisabled={commandsDisabled}
-                    turnInFlight={turnInFlight}
-                    settingApplication={standaloneChat?.settingApplication}
-                    turnSettings={standaloneChat?.turnSettings}
-                    visibleStatus={visibleStatus}
-                    onSend={handleSend}
-                    sendBlocked={modelOverride !== null}
-                    onStop={handleStop}
-                    sessionId={
-                      standaloneChat?.projectLocalId &&
-                      isCloudLocalId(standaloneChat.projectLocalId)
-                        ? sessionId
-                        : undefined
-                    }
-                    workspaceLocalId={standaloneChat?.projectLocalId}
-                    worktreeLocalId={
-                      standaloneChat?.workEntryId ?? COWORK_HOME_WORKTREE_ID
-                    }
-                    // The computer resolves a Cowork chat's `/` inventory only
-                    // once it has a Work Entry; until then the menu lists the
-                    // computer's discovery rows (CAN-7217). The computer reads
-                    // the tab by the chat's canonical id, as the queue does.
-                    standaloneInventoryChatId={
-                      standaloneChat?.workEntryId ? resolvedChatId : undefined
-                    }
-                    providerType={standaloneChat?.providerType}
-                    usage={
-                      state.standaloneChats.find(
-                        (chat) => chat.localId === resolvedChatId,
-                      )?.usage
-                    }
-                    modelLabel={standaloneChat?.modelLabel}
-                    // Standalone/cowork model picker (CAN-1219): mirrors desktop cowork's
-                    // persistent picker. The catalog + availability come projected on the
-                    // standalone summary; selecting fires `portal.standalone_chat.set_model`.
-                    model={effectiveModel}
-                    availableModels={standaloneChat?.availableModels}
-                    providerAvailability={standaloneChat?.providerAvailability}
-                    capturedHarness={effectiveHarness}
-                    modelHarnessLocked={standaloneChat?.modelHarnessLocked}
-                    pluginSelections={standaloneChat?.pluginSelectionsDetail}
-                    onChangePluginSelections={
-                      standaloneChat?.projectLocalId &&
-                      standaloneChat.pluginSelectionsDetail &&
-                      standaloneCapabilities.deferredPluginPolicy === true &&
-                      !commandsDisabled
-                        ? (selections): Promise<void> =>
-                            saveRemoteControlStandalonePluginSelections(
-                              onSendCommand,
-                              {
-                                projectLocalId: standaloneChat.projectLocalId,
-                                chatId: resolvedChatId,
-                                selections,
-                              },
-                            )
-                        : undefined
-                    }
-                    deferredPluginPolicy={
-                      standaloneCapabilities.deferredPluginPolicy === true &&
-                      typeof standaloneChat?.deferredToolsAllowed ===
-                        'boolean' &&
-                      standaloneProjectLocalId &&
-                      !commandsDisabled &&
-                      ['claude', 'codex', 'copilot'].includes(
-                        standaloneChat.executionHarness ??
-                          standaloneChat.providerType ??
-                          '',
-                      )
-                        ? {
-                            key: JSON.stringify([
-                              standaloneChat.projectLocalId,
-                              resolvedChatId,
-                            ]),
-                            allowed: standaloneChat.deferredToolsAllowed,
-                            save: (selections, allowed): Promise<void> =>
-                              saveRemoteControlDeferredPluginPolicy(
+                <QueuedEditComposerSlot editor={queuedMessageEditor}>
+                  <div ref={composerContainer} className="shrink-0 px-4">
+                    <ClaudeConnectorNotice
+                      chatKey={JSON.stringify([
+                        standaloneChat?.projectLocalId,
+                        standaloneChat?.workEntryId ?? COWORK_HOME_WORKTREE_ID,
+                        resolvedChatId,
+                      ])}
+                      availability={
+                        standaloneChat?.providerType === 'claude'
+                          ? standaloneChat.claudeConnectorAvailability
+                          : undefined
+                      }
+                      appName={brand?.displayName ?? 'the app'}
+                      onManageConnections={(): void =>
+                        router.push(customizeManagementPath('mcp'))
+                      }
+                    />
+                    <ChatInput
+                      question={standaloneQuestion}
+                      // A Cowork chat's attachments went through the Portal
+                      // session, retired with Portal (CAN-5986): none here.
+                      cloudAttachmentChatId={resolvedChatId}
+                      insertChatId={resolvedChatId}
+                      // Voice mode talks in the chat once the computer has it:
+                      // the same project, Work Entry and chat desktop uses.
+                      voiceModeChatId={
+                        standaloneChat ? resolvedChatId : undefined
+                      }
+                      composerText={composerText}
+                      setComposerText={setComposerText}
+                      commandsDisabled={commandsDisabled}
+                      turnInFlight={turnInFlight}
+                      runningTurnSendMode={coworkSteer.mode}
+                      settingApplication={standaloneChat?.settingApplication}
+                      turnSettings={standaloneChat?.turnSettings}
+                      visibleStatus={visibleStatus}
+                      onSend={handleSend}
+                      sendBlocked={modelOverride !== null}
+                      onStop={handleStop}
+                      sessionId={
+                        standaloneChat?.projectLocalId &&
+                        isCloudLocalId(standaloneChat.projectLocalId)
+                          ? sessionId
+                          : undefined
+                      }
+                      workspaceLocalId={standaloneChat?.projectLocalId}
+                      worktreeLocalId={
+                        standaloneChat?.workEntryId ?? COWORK_HOME_WORKTREE_ID
+                      }
+                      // The computer resolves a Cowork chat's `/` inventory only
+                      // once it has a Work Entry; until then the menu lists the
+                      // computer's discovery rows (CAN-7217). The computer reads
+                      // the tab by the chat's canonical id, as the queue does.
+                      standaloneInventoryChatId={
+                        standaloneChat?.workEntryId ? resolvedChatId : undefined
+                      }
+                      providerType={standaloneChat?.providerType}
+                      usage={
+                        state.standaloneChats.find(
+                          (chat) => chat.localId === resolvedChatId,
+                        )?.usage
+                      }
+                      modelLabel={standaloneChat?.modelLabel}
+                      // Standalone/cowork model picker (CAN-1219): mirrors desktop cowork's
+                      // persistent picker. The catalog + availability come projected on the
+                      // standalone summary; selecting fires `portal.standalone_chat.set_model`.
+                      model={effectiveModel}
+                      availableModels={standaloneChat?.availableModels}
+                      providerAvailability={
+                        standaloneChat?.providerAvailability
+                      }
+                      capturedHarness={effectiveHarness}
+                      modelHarnessLocked={standaloneChat?.modelHarnessLocked}
+                      pluginSelections={standaloneChat?.pluginSelectionsDetail}
+                      onChangePluginSelections={
+                        standaloneChat?.projectLocalId &&
+                        standaloneChat.pluginSelectionsDetail &&
+                        standaloneCapabilities.deferredPluginPolicy === true &&
+                        !commandsDisabled
+                          ? (selections): Promise<void> =>
+                              saveRemoteControlStandalonePluginSelections(
                                 onSendCommand,
                                 {
-                                  kind: 'standalone',
-                                  projectLocalId: standaloneProjectLocalId,
+                                  projectLocalId: standaloneChat.projectLocalId,
                                   chatId: resolvedChatId,
                                   selections,
-                                  deferredToolsAllowed: allowed,
                                 },
-                              ),
-                          }
-                        : undefined
-                    }
-                    onSelectModel={handleSelectModel}
-                    // Cowork/standalone chats have no plan mode on desktop (the composer
-                    // disables it for cowork targets and sends dispatch with
-                    // `planMode: false`), so hide the chip here for parity. Thinking-level
-                    // and fast-mode are controlled here and carried on the
-                    // `portal.standalone_chat.send` payload's additive `thinkingLevel` /
-                    // `modelConfig.fastMode` fields (CAN-1217).
-                    canUsePlanMode={false}
-                    thinkingLevel={standaloneThinking}
-                    onCycleThinking={(next): void => {
-                      setStandaloneThinkingTouched(true);
-                      setStandaloneThinking(next === 'default' ? 'off' : next);
-                    }}
-                    fastMode={standaloneFast}
-                    onFastModeChange={(next): void => {
-                      setStandaloneFastTouched(true);
-                      setStandaloneFast(next);
-                    }}
-                  />
-                </div>
-              </QueuedEditComposerSlot>
-            </VoiceModeViewHost>
-          </Surface>
-        </TranscriptFileLinkInteractionProvider>
-      </ChatMessageAttachmentInteractionProvider>
-    </RemoteControlTranscriptReadProviders>
+                              )
+                          : undefined
+                      }
+                      deferredPluginPolicy={
+                        standaloneCapabilities.deferredPluginPolicy === true &&
+                        typeof standaloneChat?.deferredToolsAllowed ===
+                          'boolean' &&
+                        standaloneProjectLocalId &&
+                        !commandsDisabled &&
+                        ['claude', 'codex', 'copilot'].includes(
+                          standaloneChat.executionHarness ??
+                            standaloneChat.providerType ??
+                            '',
+                        )
+                          ? {
+                              key: JSON.stringify([
+                                standaloneChat.projectLocalId,
+                                resolvedChatId,
+                              ]),
+                              allowed: standaloneChat.deferredToolsAllowed,
+                              save: (selections, allowed): Promise<void> =>
+                                saveRemoteControlDeferredPluginPolicy(
+                                  onSendCommand,
+                                  {
+                                    kind: 'standalone',
+                                    projectLocalId: standaloneProjectLocalId,
+                                    chatId: resolvedChatId,
+                                    selections,
+                                    deferredToolsAllowed: allowed,
+                                  },
+                                ),
+                            }
+                          : undefined
+                      }
+                      onSelectModel={handleSelectModel}
+                      // Cowork/standalone chats have no plan mode on desktop (the composer
+                      // disables it for cowork targets and sends dispatch with
+                      // `planMode: false`), so hide the chip here for parity. Thinking-level
+                      // and fast-mode are controlled here and carried on the
+                      // `portal.standalone_chat.send` payload's additive `thinkingLevel` /
+                      // `modelConfig.fastMode` fields (CAN-1217).
+                      canUsePlanMode={false}
+                      thinkingLevel={standaloneThinking}
+                      onCycleThinking={(next): void => {
+                        setStandaloneThinkingTouched(true);
+                        setStandaloneThinking(
+                          next === 'default' ? 'off' : next,
+                        );
+                      }}
+                      fastMode={standaloneFast}
+                      onFastModeChange={(next): void => {
+                        setStandaloneFastTouched(true);
+                        setStandaloneFast(next);
+                      }}
+                    />
+                  </div>
+                </QueuedEditComposerSlot>
+              </VoiceModeViewHost>
+            </Surface>
+          </TranscriptFileLinkInteractionProvider>
+        </ChatMessageAttachmentInteractionProvider>
+      </RemoteControlTranscriptReadProviders>
+    </FirstSteerNoteToggleProvider>
   );
 }
 

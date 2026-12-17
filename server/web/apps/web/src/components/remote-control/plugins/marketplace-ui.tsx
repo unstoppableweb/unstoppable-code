@@ -3,8 +3,7 @@
 import { useOptionalCanopyClient } from '@canopy/app-state';
 import {
   CustomizeSearchRow,
-  CustomizeTypeTabs,
-  customizeDiscoveryDescription,
+  CustomizeModeTabs,
   effectiveInstalledStatusFilter,
   type CustomizeUpdateKind,
   type InstalledStatusSnapshot,
@@ -53,6 +52,7 @@ import {
 } from './marketplace-tabs';
 import { useInstalledStatusSnapshotSlot } from './installed-status-snapshot';
 import { useMarketplaceUrlSearch } from './use-marketplace-url-search';
+import { useBrand } from '@/components/brand-provider';
 
 type Setter<T> = Dispatch<SetStateAction<T>>;
 
@@ -365,12 +365,13 @@ export function MarketplaceHeader({
   readonly canAddCustomServer: boolean;
   readonly onAddMarketplace?: () => void;
   readonly marketplaceSourceAddEnabled?: boolean;
-  /** New Customize's Manage marketplaces… opens the Marketplaces view. */
+  /** The Filter menu offers the Marketplaces view. */
   readonly marketplacesViewAvailable?: boolean;
   readonly status?: ReactNode;
   readonly notices?: ReactNode;
   readonly onFilterChange?: (filter: MarketplaceTypeTabId) => void;
 }): JSX.Element {
+  const brand = useBrand();
   const router = useRouter();
   const discoveryEnabled = useCustomizeDiscoveryEnabled();
   const client = useOptionalCanopyClient();
@@ -403,17 +404,28 @@ export function MarketplaceHeader({
   const openAdd =
     onAddMarketplace ?? (addClient ? () => setAddOpen(true) : undefined);
 
+  const selectTab = (tab: MarketplaceTypeTabId): void => {
+    ui.setFilter(tab);
+    // The source list is its own route, whatever the catalog mode, and
+    // has no catalog to filter locally when leaving it.
+    const routedTab =
+      ui.routed || tab === 'sources' || activeFilter === 'sources';
+    // Each type owns its filter, while the types share one history step.
+    if (routedTab) ui.resetInstalledStatusFilter();
+    else ui.setInstalledStatusFilter(null);
+    onFilterChange?.(tab);
+    setAddOpen(false);
+    if (routedTab) router.replace(marketplaceTabPath(tab, ui.query));
+  };
   return (
     <>
       <div className="pb-6">
         <PageHeader
           inset="none"
           title={CUSTOMIZE_LABEL}
-          wideDescription={discoveryEnabled}
+          // New Customize has no subheader; each status explains itself in its menu.
           description={
-            discoveryEnabled
-              ? customizeDiscoveryDescription(activeFilter)
-              : CUSTOMIZE_SECTION_SUBTITLE
+            discoveryEnabled ? undefined : CUSTOMIZE_SECTION_SUBTITLE
           }
           actions={
             openAdd ||
@@ -429,11 +441,6 @@ export function MarketplaceHeader({
                     : undefined
                 }
                 onAddMarketplace={openAdd}
-                onCreateCollection={
-                  activeFilter === 'all' || activeFilter === 'collection'
-                    ? ui.collectionCreateAction?.onCreate
-                    : undefined
-                }
               />
             ) : undefined
           }
@@ -442,23 +449,7 @@ export function MarketplaceHeader({
       </div>
       {notices}
       <div className="pt-6">
-        <CustomizeTypeTabs
-          tabs={tabs}
-          value={activeFilter}
-          onChange={(tab) => {
-            ui.setFilter(tab);
-            // The source list is its own route, whatever the catalog mode, and
-            // has no catalog to filter locally when leaving it.
-            const routedTab =
-              ui.routed || tab === 'sources' || activeFilter === 'sources';
-            // Each tab owns its filter, while the tabs share one history step.
-            if (routedTab) ui.resetInstalledStatusFilter();
-            else ui.setInstalledStatusFilter(null);
-            onFilterChange?.(tab);
-            setAddOpen(false);
-            if (routedTab) router.replace(marketplaceTabPath(tab, ui.query));
-          }}
-        />
+        <CustomizeModeTabs value={activeFilter} onChange={selectTab} />
       </div>
       {/* The search sits under the tabs it searches within, as the page's
       toolbar. */}
@@ -466,11 +457,13 @@ export function MarketplaceHeader({
         <div className={discoveryEnabled ? 'pb-3 pt-4' : 'pt-4'}>
           <CustomizeSearchRow
             tab={activeFilter}
+            tabs={tabs}
+            onTabChange={selectTab}
             search={{
               inputRef: ui.searchRef,
               value: ui.query,
               onChange: ui.setQuery,
-              ariaLabel: 'Search all capabilities',
+              ariaLabel: `Search ${CUSTOMIZE_LABEL}`,
               clearAriaLabel: `Clear ${CUSTOMIZE_LABEL} search`,
               testId: 'plugins-search',
               clearTestId: 'plugins-search-clear',
@@ -489,14 +482,15 @@ export function MarketplaceHeader({
             }}
             // New Customize (CAN-6809). Portal has no harness setup, so Works
             // with offers no Add harness link here.
-            discovery={
-              marketplacesViewAvailable
+            discovery={{
+              appName: brand.displayName,
+              ...(marketplacesViewAvailable
                 ? {
                     onManageMarketplaces: (): void =>
                       router.push(marketplaceSourcesPath(ui.query)),
                   }
-                : {}
-            }
+                : {}),
+            }}
           />
         </div>
       )}

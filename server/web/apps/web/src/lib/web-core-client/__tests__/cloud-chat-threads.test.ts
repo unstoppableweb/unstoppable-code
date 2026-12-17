@@ -270,10 +270,13 @@ describe('cloud chats read through the web core (CAN-6092)', () => {
     expect(
       retainWebCoreCloudChatThread(connection, 2, target, store, false),
     ).toBeNull();
-    // Only the transcript the thread wrote goes; the host's state stays.
+    // Only the transcript the thread wrote goes; the host's state stays. The
+    // turn it saw run is marked interrupted: going offline is a reset
+    // (CAN-10266).
     expect(hydrate).toHaveBeenCalledWith('cloud:chat-1', [], {
       replaceMessages: true,
       transcriptOwner: expect.any(Object),
+      turnInterrupted: true,
     });
     expect(reset).not.toHaveBeenCalled();
     expect(peekWebCoreCloudChatThread(target, store)).toBeNull();
@@ -1630,5 +1633,173 @@ describe("a chat's conversation page before its thread binds (CAN-6924)", () => 
           : [],
       );
     }
+  });
+});
+
+// CAN-10266: a reconnect closes every thread, and a closing thread hands a
+// turn it raised back to the host's idle. The chat store marks such a turn
+// interrupted, so a hidden pane still counts its chat as running and binds the
+// next thread, which settles the turn with its first report.
+describe("a running chat's turn across a web core reconnect (CAN-10266)", () => {
+  const liveStore = (): ReturnType<typeof createChatStore> =>
+    createChatStore({
+      subscribe: (): (() => void) => () => undefined,
+      command: () => Promise.resolve({}),
+    } as never);
+  const runningOrMarked = (
+    thread: ChatStoreState['threads'][string] | undefined,
+  ): boolean =>
+    thread?.turnActive === true ||
+    thread?.status === 'streaming' ||
+    thread?.turnInterrupted === true;
+  /** `connection` serving the chat's snapshot with its turn over. */
+  function turnEnded(
+    connection: ReturnType<typeof fakeConnection>,
+  ): ReturnType<typeof fakeConnection> {
+    const base = connection.invoker.request;
+    return Object.assign(connection, {
+      invoker: {
+        ...connection.invoker,
+        request: async (method: string, params: Record<string, unknown>) => {
+          const reply = await base(method, params);
+          if (
+            method !== 'core.chat.snapshot.get' ||
+            !reply.ok ||
+            typeof reply.value !== 'object' ||
+            reply.value === null
+          )
+            return reply;
+          return ok({
+            ...reply.value,
+            runtimeByChatId: {
+              'chat-1': { status: 'idle', queuedMessageIds: [] },
+            },
+          });
+        },
+      },
+    });
+  }
+
+  it('marks a turn the thread raised as interrupted, and the next thread raises it again and clears the mark at once', async () => {
+    const store = liveStore();
+    const connection = fakeConnection();
+    retainWebCoreCloudChatThread(connection, 1, target, store, false);
+    await flush();
+    expect(store.getState().threads[target.key]).toMatchObject({
+      status: 'streaming',
+      turnActive: true,
+    });
+
+    connection.set({ generation: 2 });
+    // Handed back to the host's idle, as before, but marked interrupted.
+    expect(store.getState().threads[target.key]).toMatchObject({
+      status: 'idle',
+      turnActive: false,
+      turnInterrupted: true,
+    });
+
+    const seen: ChatStoreState['threads'][string][] = [];
+    const unsubscribe = store.subscribe((state) => {
+      const thread = state.threads[target.key];
+      if (thread !== undefined) seen.push(thread);
+    });
+    retainWebCoreCloudChatThread(connection, 2, target, store, false);
+    await flush();
+    unsubscribe();
+    const thread = store.getState().threads[target.key];
+    expect(thread).toMatchObject({ status: 'streaming', turnActive: true });
+    expect(thread?.turnInterrupted).toBeUndefined();
+    // Never a state with neither the turn nor the mark in between.
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every(runningOrMarked)).toBe(true);
+  });
+
+  it('settles a turn that ended during the reconnect to idle once the next thread reads it', async () => {
+    const store = liveStore();
+    const connection = fakeConnection();
+    retainWebCoreCloudChatThread(connection, 1, target, store, false);
+    await flush();
+    connection.set({ generation: 2 });
+    expect(store.getState().threads[target.key]?.turnInterrupted).toBe(true);
+
+    retainWebCoreCloudChatThread(
+      turnEnded(fakeConnection()),
+      1,
+      target,
+      store,
+      false,
+    );
+    await flush();
+    const thread = store.getState().threads[target.key];
+    expect(thread).toMatchObject({ status: 'idle', turnActive: false });
+    expect(thread?.turnInterrupted).toBeUndefined();
+  });
+
+  /** `connection` refusing the chat's snapshot read with `kind`. */
+  function refusedSnapshot(
+    connection: ReturnType<typeof fakeConnection>,
+    kind: 'permission_denied' | 'unavailable',
+  ): ReturnType<typeof fakeConnection> {
+    const base = connection.invoker.request;
+    return Object.assign(connection, {
+      invoker: {
+        ...connection.invoker,
+        request: (method: string, params: Record<string, unknown>) =>
+          method === 'core.chat.snapshot.get'
+            ? Promise.resolve({
+                ok: false as const,
+                error: {
+                  kind,
+                  message: 'Refused.',
+                  retry:
+                    kind === 'unavailable'
+                      ? { kind: 'same_request' as const }
+                      : { kind: 'never' as const },
+                },
+              })
+            : base(method, params),
+      },
+    });
+  }
+
+  it('drops the mark when the next thread is refused for good, and keeps it while a read will be retried', async () => {
+    for (const [kind, kept] of [
+      ['permission_denied', false],
+      ['unavailable', true],
+    ] as const) {
+      const store = liveStore();
+      const connection = fakeConnection();
+      retainWebCoreCloudChatThread(connection, 1, target, store, false);
+      await flush();
+      connection.set({ generation: 2 });
+      expect(store.getState().threads[target.key]?.turnInterrupted).toBe(true);
+
+      retainWebCoreCloudChatThread(
+        refusedSnapshot(fakeConnection(), kind),
+        1,
+        target,
+        store,
+        false,
+      );
+      await flush();
+      const thread = store.getState().threads[target.key];
+      expect(thread?.status).toBe('error');
+      // Refused for good, no first report will come: the chat no longer
+      // counts as running. A retried read still brings it.
+      expect(runningOrMarked(thread)).toBe(kept);
+      closeAllWebCoreCloudChatThreads();
+    }
+  });
+
+  it('marks nothing when a thread closes for any other reason', async () => {
+    const store = liveStore();
+    const connection = fakeConnection();
+    retainWebCoreCloudChatThread(connection, 1, target, store, false);
+    await flush();
+    // A re-read closes the old thread and binds a new one, on the same connection.
+    retainWebCoreCloudChatThread(connection, 1, target, store, true);
+    expect(
+      store.getState().threads[target.key]?.turnInterrupted,
+    ).toBeUndefined();
   });
 });

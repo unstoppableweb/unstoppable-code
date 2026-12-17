@@ -18,7 +18,7 @@ draft: false
 
 **Unstoppable Code.** Choose where the connection is available.
 
-1. In **Customize**, select **Add custom → Add custom MCP server…** and enter the HTTP endpoint.
+1. In **Customize**, select **Add → Add custom MCP server** and enter the HTTP endpoint.
 2. Authorize the connection when prompted. Under **Advanced → Scope**, choose **This device** for a laptop pilot or **Cloud account** if you need it in cloud chats and signed-in desktops. Unstoppable documents **Make available in cloud** under **Settings → MCP servers** for eligible device connections.
 3. Check the server’s connection status. Open the intended worktree or cloud chat, make sure the server is enabled for that chat, and run the ticket lookup there. If you plan to use both desktop and cloud, repeat it from both. [Connect an MCP server](/support/agents-and-models/connect-an-mcp-server) · [Product documentation screenshot](/support/agents-and-models/connect-an-mcp-server/mcp-account-connections.png) · [Release notes on server health and cloud availability](/changelog)
 
