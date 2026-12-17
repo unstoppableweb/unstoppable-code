@@ -8341,6 +8341,7 @@ fn wire__crate__api__voice__VoiceService_start_impl(
             let api_call_id = <String>::sse_decode(&mut deserializer);
             let api_offer_sdp = <String>::sse_decode(&mut deserializer);
             let api_target = <crate::api::voice::VoiceChatTarget>::sse_decode(&mut deserializer);
+            let api_greeting = <Option<String>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, crate::api::core::CoreFailure>(
@@ -8367,6 +8368,7 @@ fn wire__crate__api__voice__VoiceService_start_impl(
                             api_call_id,
                             api_offer_sdp,
                             api_target,
+                            api_greeting,
                         )
                         .await?;
                         std::result::Result::Ok(output_ok)
@@ -17808,6 +17810,7 @@ impl SseDecode for crate::api::voice::VoiceCapabilitiesView {
         let mut var_modelOnComputer = <bool>::sse_decode(deserializer);
         let mut var_iceServers = <Vec<crate::api::voice::IceServerView>>::sse_decode(deserializer);
         let mut var_relayOnly = <bool>::sse_decode(deserializer);
+        let mut var_answerOnReady = <bool>::sse_decode(deserializer);
         return crate::api::voice::VoiceCapabilitiesView {
             available: var_available,
             reason: var_reason,
@@ -17816,6 +17819,7 @@ impl SseDecode for crate::api::voice::VoiceCapabilitiesView {
             model_on_computer: var_modelOnComputer,
             ice_servers: var_iceServers,
             relay_only: var_relayOnly,
+            answer_on_ready: var_answerOnReady,
         };
     }
 }
@@ -17842,6 +17846,7 @@ impl SseDecode for crate::api::voice::VoiceControl {
             0 => crate::api::voice::VoiceControl::Mute,
             1 => crate::api::voice::VoiceControl::Unmute,
             2 => crate::api::voice::VoiceControl::StopSpeaking,
+            3 => crate::api::voice::VoiceControl::Begin,
             _ => unreachable!("Invalid variant for VoiceControl: {}", inner),
         };
     }
@@ -17901,6 +17906,12 @@ impl SseDecode for crate::api::voice::VoiceEventView {
                 let mut var_field0 =
                     <crate::api::voice::SpeechModelsView>::sse_decode(deserializer);
                 return crate::api::voice::VoiceEventView::SpeechModels(var_field0);
+            }
+            5 => {
+                let mut var_callId = <String>::sse_decode(deserializer);
+                return crate::api::voice::VoiceEventView::GreetingReady {
+                    call_id: var_callId,
+                };
             }
             _ => {
                 unimplemented!("");
@@ -26350,6 +26361,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::voice::VoiceCapabilitiesView 
             self.model_on_computer.into_into_dart().into_dart(),
             self.ice_servers.into_into_dart().into_dart(),
             self.relay_only.into_into_dart().into_dart(),
+            self.answer_on_ready.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -26394,6 +26406,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::voice::VoiceControl {
             Self::Mute => 0.into_dart(),
             Self::Unmute => 1.into_dart(),
             Self::StopSpeaking => 2.into_dart(),
+            Self::Begin => 3.into_dart(),
             _ => unreachable!(),
         }
     }
@@ -26463,6 +26476,9 @@ impl flutter_rust_bridge::IntoDart for crate::api::voice::VoiceEventView {
             .into_dart(),
             crate::api::voice::VoiceEventView::SpeechModels(field0) => {
                 [4.into_dart(), field0.into_into_dart().into_dart()].into_dart()
+            }
+            crate::api::voice::VoiceEventView::GreetingReady { call_id } => {
+                [5.into_dart(), call_id.into_into_dart().into_dart()].into_dart()
             }
             _ => {
                 unimplemented!("");
@@ -33880,6 +33896,7 @@ impl SseEncode for crate::api::voice::VoiceCapabilitiesView {
         <bool>::sse_encode(self.model_on_computer, serializer);
         <Vec<crate::api::voice::IceServerView>>::sse_encode(self.ice_servers, serializer);
         <bool>::sse_encode(self.relay_only, serializer);
+        <bool>::sse_encode(self.answer_on_ready, serializer);
     }
 }
 
@@ -33900,6 +33917,7 @@ impl SseEncode for crate::api::voice::VoiceControl {
                 crate::api::voice::VoiceControl::Mute => 0,
                 crate::api::voice::VoiceControl::Unmute => 1,
                 crate::api::voice::VoiceControl::StopSpeaking => 2,
+                crate::api::voice::VoiceControl::Begin => 3,
                 _ => {
                     unimplemented!("");
                 }
@@ -33960,6 +33978,10 @@ impl SseEncode for crate::api::voice::VoiceEventView {
             crate::api::voice::VoiceEventView::SpeechModels(field0) => {
                 <i32>::sse_encode(4, serializer);
                 <crate::api::voice::SpeechModelsView>::sse_encode(field0, serializer);
+            }
+            crate::api::voice::VoiceEventView::GreetingReady { call_id } => {
+                <i32>::sse_encode(5, serializer);
+                <String>::sse_encode(call_id, serializer);
             }
             _ => {
                 unimplemented!("");

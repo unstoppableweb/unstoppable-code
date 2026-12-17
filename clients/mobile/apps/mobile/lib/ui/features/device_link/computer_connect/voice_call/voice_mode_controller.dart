@@ -10,6 +10,7 @@ import 'package:mobile/services/voice_level_meter.dart';
 import 'package:mobile/services/voice_peer.dart';
 
 import 'voice_cues.dart';
+import 'voice_greetings.dart';
 import 'voice_mode_state.dart';
 import 'voice_mode_thinking.dart';
 import 'voice_mode_turn_line.dart';
@@ -24,6 +25,12 @@ String newVoiceCallId([Random? random]) {
 /// Voice mode in one chat on a computer: the phone is the microphone and
 /// speaker, the computer's voice agent runs the conversation and saves its
 /// turns in [target]'s chat, and hands work to that chat's agent itself.
+///
+/// A call is placed like a phone call: it rings (with a ringback) while the
+/// computer connects media and makes the greeting's audio, and is answered
+/// only once both the phone's media and the greeting are ready, when the
+/// ring stops, the timer starts and the greeting plays. A computer that
+/// predates that answers on its first live state instead.
 ///
 /// The computer's [VoiceService] carries signaling and events; a
 /// [VoicePeer] from [VoiceCallPlatform] carries the audio, and the platform
@@ -41,13 +48,18 @@ final class VoiceModeController extends ChangeNotifier {
     int Function()? now,
     Timer Function(Duration, void Function())? timer,
     Future<void> Function()? connectedHaptic,
+    Uint8List Function()? ringbackSound,
+    VoiceGreetingMemory? greetings,
   }) : _newId = newId ?? newVoiceCallId,
        _cueSound = cueSound ?? voiceCueWav,
+       _ringbackSound = ringbackSound ?? voiceRingbackWav,
        _now = now ?? _epochMs,
+       _timer = timer ?? Timer.new,
+       _greetings = greetings ?? VoiceGreetingMemory(),
        _connectedHaptic = connectedHaptic ?? HapticFeedback.lightImpact {
     _thinkingPolicy = VoiceModeThinking(
       thinking: _followThinking,
-      timer: timer ?? Timer.new,
+      timer: _timer,
     );
     // Only the call that holds the platform answers the notification or
     // lock screen; another chat's idle controller ignores it, and so does
@@ -79,13 +91,19 @@ final class VoiceModeController extends ChangeNotifier {
   final VoiceChatTarget _target;
   final String Function() _newId;
   final Uint8List Function(VoiceCue) _cueSound;
+  final Uint8List Function() _ringbackSound;
   final int Function() _now;
+  final Timer Function(Duration, void Function()) _timer;
+  final VoiceGreetingMemory _greetings;
   final Future<void> Function() _connectedHaptic;
   late final VoiceModeThinking _thinkingPolicy;
 
-  /// The computer's name, for the turn line while connecting; null when
+  /// The computer's name, for the turn line while reconnecting; null when
   /// unknown. It never goes on the lock screen.
   final String? computerName;
+
+  /// How long a call may ring before it gives up.
+  static const answerTimeout = Duration(seconds: 45);
 
   final _platformRequests = <StreamSubscription<Object?>>[];
   final _shows = StreamController<void>.broadcast();
@@ -128,8 +146,30 @@ final class VoiceModeController extends ChangeNotifier {
   final _pendingRemoteCandidates = <IceCandidateView>[];
   bool _started = false;
   bool _cuePlayed = false;
-  bool _connectedCue = false;
   bool _disposed = false;
+
+  /// The ringback's sound, rendered once.
+  late final Uint8List _ringback = _ringbackSound();
+
+  /// This attempt's greeting, chosen once before it rings; null for a
+  /// computer that greets on its own.
+  String? _greeting;
+
+  /// The phone's half of the answer: its media is up and its route set.
+  bool _mediaReady = false;
+
+  /// The computer's half: it sent `greeting-ready` for this call.
+  bool _greetingReady = false;
+
+  /// The call was answered, so its end counts for the next greeting.
+  bool _answered = false;
+
+  /// Ends a call that rings for [answerTimeout].
+  Timer? _answerDeadline;
+
+  /// When this attempt was tapped and started ringing, for its timing.
+  int? _tappedAt;
+  int? _ringingAt;
 
   /// The next thinking pulse while the voice agent works on a reply.
   Timer? _thinkingPulse;
@@ -160,6 +200,10 @@ final class VoiceModeController extends ChangeNotifier {
     if (_state.active || _state.issue == null) return;
     _set(_state.copyWith(issue: () => null));
   }
+
+  /// When this call's ringback started (epoch milliseconds), while it
+  /// rings; null otherwise.
+  int? get ringingSince => _ringOwner == null ? null : _ringingAt;
 
   /// The microphone's level, from 0 to 1; 0 while not polled.
   double get inputLevel => _meter?.inputLevel ?? 0;
@@ -220,6 +264,7 @@ final class VoiceModeController extends ChangeNotifier {
   Future<void> start() async {
     if (_state.active || _disposed) return;
     final session = ++_session;
+    _tappedAt = _now();
     _settledModels = null;
     _set(const VoiceModeState(phase: VoiceModePhase.preparing));
     // Listen first: download progress goes to the session that asked.
@@ -283,11 +328,18 @@ final class VoiceModeController extends ChangeNotifier {
         );
   }
 
+  String get _chatKey =>
+      '${_target.projectId}/${_target.worktreeId}/${_target.chatId}';
+
   Future<void> _connect(int session, VoiceCapabilitiesView capabilities) async {
     final callId = _newId();
     _callId = callId;
-    _set(_state.copyWith(phase: VoiceModePhase.connecting));
-    _cue(VoiceCue.connecting);
+    // Chosen once for this attempt, before anything can answer it.
+    _greeting = capabilities.answerOnReady
+        ? _greetings.choose(chatKey: _chatKey, nowMs: _now())
+        : null;
+    // A fresh state: a finished download's progress goes with it.
+    _set(const VoiceModeState(phase: VoiceModePhase.calling));
     final peer = _platform.createPeer();
     _peer = peer;
     _meter = VoiceLevelMeter(read: peer.readLevels);
@@ -311,6 +363,8 @@ final class VoiceModeController extends ChangeNotifier {
         relayOnly: capabilities.relayOnly,
       );
       if (session != _session) return;
+      // Nothing the person says while it rings reaches the computer.
+      if (_state.outgoing) peer.setMicrophoneEnabled(false);
       // Only once the microphone is open: Android refuses a microphone
       // foreground service before the permission is granted.
       final hold = _hold = Object();
@@ -324,10 +378,22 @@ final class VoiceModeController extends ChangeNotifier {
       unawaited(_platform.begin(owner: hold, title: 'Voice mode', text: label));
       // Events can arrive before the hold: show where the call is now.
       _syncPlatform();
+      // It rings once the microphone is open (after any permission prompt)
+      // and the call's audio session and route are set, so the ring
+      // neither plays under the prompt nor jumps routes.
+      await peer.useDefaultRoute().catchError((Object _) {});
+      if (session != _session) return;
+      _startRinging(hold);
+      _answerDeadline = _timer(answerTimeout, () {
+        if (session == _session && _state.outgoing) {
+          unawaited(_teardown(const VoiceModeIssue('connect_timeout'), true));
+        }
+      });
       final started = await _service.start(
         callId: callId,
         offerSdp: offer,
         target: _target,
+        greeting: _greeting,
       );
       if (session != _session) return;
       await peer.accept(started.answerSdp);
@@ -338,6 +404,9 @@ final class VoiceModeController extends ChangeNotifier {
       // A route the platform won't set leaves the call on its current one.
       await peer.useDefaultRoute().catchError((Object _) {});
       _routeIds = await _routeIdsOf(peer);
+      if (session != _session) return;
+      _mediaReady = true;
+      _answerIfReady();
     } on CoreFailure catch (failure) {
       if (session == _session) await _teardown(_refusal(failure), false);
     } on VoiceMicrophoneUnavailable {
@@ -397,6 +466,13 @@ final class VoiceModeController extends ChangeNotifier {
     }
     final callId = _callId;
     if (callId == null) return;
+    if (event case VoiceEventView_GreetingReady(
+      callId: final id,
+    ) when id == callId) {
+      _greetingReady = true;
+      _answerIfReady();
+      return;
+    }
     if (event case VoiceEventView_Ice(
       callId: final id,
       :final candidates,
@@ -411,15 +487,17 @@ final class VoiceModeController extends ChangeNotifier {
     _followEvent(event, callId);
     switch (reduceVoiceEvent(_state, event, callId, nowMs: _now())) {
       case VoiceModeShow(:final state):
+        // A computer that predates answering on ready answers with its
+        // first live state, its greeting already on the way. A call that
+        // sent a greeting answers only on greeting-ready: until then a live
+        // state changes nothing.
+        if (_state.outgoing && state.live) {
+          if (_greeting != null) break;
+          _answer(callId, begin: false);
+        }
         _set(state);
         _syncMeter();
         _syncPlatform();
-        // Once per call: a reconnect plays nothing.
-        if (state.live && !_connectedCue) {
-          _connectedCue = true;
-          _cue(VoiceCue.connected);
-          unawaited(_connectedHaptic().catchError((Object _) {}));
-        }
       case final VoiceModeEnded ended:
         unawaited(_teardown(ended.issue, false));
       case VoiceModeUnchanged():
@@ -455,6 +533,82 @@ final class VoiceModeController extends ChangeNotifier {
   void _cue(VoiceCue cue) {
     _cuePlayed = true;
     unawaited(_platform.playCue(_cueSound(cue)));
+  }
+
+  /// The hold the ringback plays under, while it rings.
+  Object? _ringOwner;
+
+  void _startRinging(Object hold) {
+    if (_ringOwner != null || !_state.outgoing) return;
+    _ringOwner = hold;
+    _cuePlayed = true;
+    _ringingAt = _now();
+    unawaited(_platform.startRingback(owner: hold, wav: _ringback));
+    if (!_disposed) notifyListeners();
+  }
+
+  void _stopRinging() {
+    final owner = _ringOwner;
+    if (owner == null) return;
+    _ringOwner = null;
+    unawaited(_platform.stopRingback(owner: owner));
+  }
+
+  /// Answers once the phone's media is up and the computer sent
+  /// `greeting-ready` for this call, while it still rings.
+  void _answerIfReady() {
+    final callId = _callId;
+    if (callId == null ||
+        _state.phase != VoiceModePhase.calling ||
+        !_mediaReady ||
+        !_greetingReady ||
+        _greeting == null) {
+      return;
+    }
+    _answer(callId, begin: true);
+    _set(_state.copyWith(phase: VoiceModePhase.speaking, startedAt: _now()));
+    _syncMeter();
+    _syncPlatform();
+  }
+
+  /// The answer boundary: the ring stops first, so it never sounds under the
+  /// greeting; the microphone opens; and, with [begin], the computer is told
+  /// to play the greeting it holds. A refused `begin` ends the call rather
+  /// than leaving it silent.
+  void _answer(String callId, {required bool begin}) {
+    _stopRinging();
+    _answerDeadline?.cancel();
+    _answerDeadline = null;
+    _peer?.setMicrophoneEnabled(true);
+    unawaited(_connectedHaptic().catchError((Object _) {}));
+    final now = _now();
+    // Durations only: never the greeting or the person's name.
+    debugPrint(
+      'Voice call answered: tap ${now - (_tappedAt ?? now)} ms, '
+      'ringing ${now - (_ringingAt ?? now)} ms',
+    );
+    if (!begin) {
+      _answeredOnce();
+      return;
+    }
+    final session = _session;
+    unawaited(
+      _control(callId, VoiceControl.begin).then((applied) {
+        if (session != _session) return;
+        if (applied) {
+          _answeredOnce();
+        } else {
+          unawaited(_teardown(const VoiceModeIssue('media_failed'), true));
+        }
+      }),
+    );
+  }
+
+  /// The person heard this call: the next greeting moves on, and its end
+  /// counts as a call to pick up.
+  void _answeredOnce() {
+    _answered = true;
+    _greetings.answered();
   }
 
   /// A soft pulse repeats while [VoiceModeThinking] says the call is
@@ -609,8 +763,15 @@ final class VoiceModeController extends ChangeNotifier {
     _pendingRemoteCandidates.clear();
     _started = false;
     _cuePlayed = false;
-    _connectedCue = false;
     _answering = null;
+    _stopRinging();
+    _answerDeadline?.cancel();
+    _answerDeadline = null;
+    _greeting = null;
+    _mediaReady = false;
+    _greetingReady = false;
+    if (_answered) _greetings.ended(chatKey: _chatKey, nowMs: _now());
+    _answered = false;
     // Every end releases the same things: the pulse and its work timers,
     // the level polling, the screen and the lock screen.
     _thinkingPolicy.reset();

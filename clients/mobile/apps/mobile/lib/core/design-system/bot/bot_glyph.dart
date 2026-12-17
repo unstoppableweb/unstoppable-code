@@ -58,6 +58,11 @@ CanopyGlyph botIconGlyph(String name) =>
 /// The default Bot mark (the Orchestrator's), as desktop's `AppAdvisorIcon`.
 const CanopyGlyph botDefaultGlyph = CanopyGlyph.orbit;
 
+/// An icon's or emoji's side in a [BotGlyph] of [size]: about half the
+/// circle, which keeps a square glyph's corners well inside it, plus a
+/// little so it still reads at list sizes (12 of 20, 68 of 132).
+double _glyphSide(double size) => size / 2 + 2;
+
 /// Resolved semantic colors of the surface a glyph sits on, as
 /// `BotColorTheme` in `bot-colors.ts`.
 final class BotColorTheme {
@@ -208,10 +213,12 @@ BotColors deriveBotColors(BotColorView color, BotColorTheme theme) {
 Color _colorOfHex(String hex) =>
     Color(int.parse('ff${hex.substring(1)}', radix: 16));
 
-/// A Bot's glyph in a [size] square: its icon on a tile tinted with its
-/// color, its emoji, or its image in a circle, from its bytes or the cloud
-/// URL the computer sent ([BotPicture]). The default glyph, and an image
-/// that doesn't load or decode, draw [botDefaultGlyph] on a muted tile.
+/// A Bot's glyph in a [size] circle, like a contact's avatar, so every kind
+/// keeps one silhouette and sits evenly inside voice mode's round rings: its
+/// icon on a disc tinted with its color, its emoji on a muted disc, or its
+/// image cropped to fill the circle, from its bytes or the cloud URL the
+/// computer sent ([BotPicture]). The default glyph, and an image that
+/// doesn't load or decode, draw [botDefaultGlyph] on a muted disc.
 /// Decorative: the Bot's name sits beside it or in the surrounding label.
 class BotGlyph extends StatefulWidget {
   const BotGlyph({super.key, required this.value, this.size = 32});
@@ -244,24 +251,26 @@ class _BotGlyphState extends State<BotGlyph> {
   Widget build(BuildContext context) {
     final size = widget.size;
     final colors = AppColors.of(context);
-    final radius = BorderRadius.circular(size / 4);
-    Widget tile({required Color background, required Widget child}) =>
+    Widget disc({required Color background, required Widget child}) =>
         ExcludeSemantics(
           child: Container(
             width: size,
             height: size,
             alignment: Alignment.center,
-            decoration: BoxDecoration(color: background, borderRadius: radius),
+            decoration: BoxDecoration(
+              color: background,
+              shape: BoxShape.circle,
+            ),
             child: child,
           ),
         );
     Widget glyph(CanopyGlyph glyph, Color tint) => SvgPicture.asset(
       glyph.assetPath,
-      width: size * 0.55,
-      height: size * 0.55,
+      width: _glyphSide(size),
+      height: _glyphSide(size),
       colorFilter: ColorFilter.mode(tint, BlendMode.srcIn),
     );
-    final fallback = tile(
+    final fallback = disc(
       background: colors['bg-muted'],
       child: glyph(botDefaultGlyph, colors.foregroundSecondary),
     );
@@ -270,18 +279,18 @@ class _BotGlyphState extends State<BotGlyph> {
         return fallback;
       case BotGlyphView_Icon(:final name, :final color):
         final derived = deriveBotColors(color, BotColorTheme.of(colors));
-        return tile(
+        return disc(
           background: _colorOfHex(derived.tile),
           child: glyph(botIconGlyph(name), _colorOfHex(derived.ink)),
         );
       case BotGlyphView_Emoji(:final emoji):
-        return tile(
+        return disc(
           background: colors['bg-muted'],
           child: Text(
             emoji,
             maxLines: 1,
             textScaler: TextScaler.noScaling,
-            style: TextStyle(fontSize: size * 0.55, height: 1),
+            style: TextStyle(fontSize: _glyphSide(size), height: 1),
           ),
         );
       case BotGlyphView_ImageUrl(:final url):

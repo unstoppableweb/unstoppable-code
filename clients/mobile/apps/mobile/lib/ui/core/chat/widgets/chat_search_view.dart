@@ -15,6 +15,7 @@ import 'package:mobile/ui/core/motion.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/core/navigation/home_recent_chat_row.dart';
 import 'package:mobile/ui/core/navigation/home_recent_chats.dart';
+import 'package:mobile/ui/core/orchestrator_glyph.dart';
 import 'package:mobile/ui/core/widgets/chat_list_notice.dart';
 
 class ChatSearchItem {
@@ -182,21 +183,20 @@ class _ChatSearchResultRow extends StatelessWidget {
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
           child: Row(
             children: [
-              DecoratedBox(
-                decoration: BoxDecoration(
-                  color: colors['bg-muted'],
-                  borderRadius: BorderRadius.circular(AppRadii.md + 2),
-                ),
-                child: SizedBox.square(
-                  dimension: 36,
-                  child: Center(
-                    child: RecentChatIcon(
-                      kind: result.kind,
-                      avatar: result.avatar,
-                    ),
+              if (result.kind == RecentChatKind.orchestrator ||
+                  result.avatar != null)
+                OrchestratorAvatar(avatar: result.avatar, size: 36)
+              else
+                DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: colors['bg-muted'],
+                    borderRadius: BorderRadius.circular(AppRadii.md + 2),
+                  ),
+                  child: SizedBox.square(
+                    dimension: 36,
+                    child: Center(child: RecentChatIcon(kind: result.kind)),
                   ),
                 ),
-              ),
               const SizedBox(width: 12),
               Expanded(
                 child: Column(

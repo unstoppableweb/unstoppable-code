@@ -33,3 +33,26 @@ class OrchestratorGlyph extends StatelessWidget {
     null => fallback,
   };
 }
+
+/// The Orchestrator's [avatar] in a [size] circle, where a surface shows it
+/// as an avatar rather than in place of an icon. Its default Bot mark stands
+/// in while a picture loads or when it can't, so the circle never changes
+/// shape or size.
+class OrchestratorAvatar extends StatelessWidget {
+  const OrchestratorAvatar({
+    super.key,
+    required this.avatar,
+    required this.size,
+  });
+
+  /// Null for the default mark.
+  final BotGlyphView? avatar;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) => OrchestratorGlyph(
+    avatar: avatar,
+    size: size,
+    fallback: BotGlyph(value: const BotGlyphView.default_(), size: size),
+  );
+}

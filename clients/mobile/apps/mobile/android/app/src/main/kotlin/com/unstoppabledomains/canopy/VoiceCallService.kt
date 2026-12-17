@@ -15,7 +15,9 @@ import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
@@ -232,7 +234,8 @@ fun buildVoiceCallNotification(context: Context, display: VoiceCallDisplay): Not
 /**
  * `com.unstoppabledomains.canopy/voice_call`: Dart calls `begin` when a call
  * connects, `update` when its state changes, `keepScreenOn`, `end` when it
- * ends and `playCue` for voice mode's short sounds; native calls `hangUp`
+ * ends, `playCue` for voice mode's short sounds and `startRingback` /
+ * `stopRingback` for the ring while a call rings; native calls `hangUp`
  * when the person ends it from the notification or removes the app, `mute`
  * from the notification's Mute action, and `show` when the notification
  * opens the app.
@@ -331,6 +334,7 @@ object VoiceCallBridge {
                         }
                     }
                     "end" -> {
+                        stopRingback()
                         if (pendingStarts > 0) {
                             // Not promoted yet: stopping now would crash.
                             stopWhenStarted = true
@@ -360,6 +364,15 @@ object VoiceCallBridge {
                     "playCue" -> {
                         val wav = call.argument<ByteArray>("wav")
                         if (wav != null) playCue(app, wav)
+                        result.success(null)
+                    }
+                    "startRingback" -> {
+                        val wav = call.argument<ByteArray>("wav")
+                        if (wav != null) startRingback(app, wav)
+                        result.success(null)
+                    }
+                    "stopRingback" -> {
+                        stopRingback()
                         result.success(null)
                     }
                     else -> result.notImplemented()
@@ -405,6 +418,81 @@ object VoiceCallBridge {
         } catch (error: Exception) {
             // A cue is decoration; the call goes on without it.
             release()
+        }
+    }
+
+    /** The ringback while a call rings, and its file; main thread only. */
+    private var ringback: MediaPlayer? = null
+    private var ringbackFile: File? = null
+    private val main = Handler(Looper.getMainLooper())
+
+    /**
+     * Loops the ringback on the call's route, with the cues' attributes,
+     * until [stopRingback]; a new one replaces one already playing.
+     */
+    private fun startRingback(context: Context, wav: ByteArray) {
+        stopRingback()
+        try {
+            val file = File.createTempFile("voice-ringback", ".wav", context.cacheDir)
+            ringbackFile = file
+            file.writeBytes(wav)
+            val player = MediaPlayer()
+            ringback = player
+            player.apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build(),
+                )
+                setDataSource(file.absolutePath)
+                isLooping = true
+                // Stopped before it was ready: never starts.
+                setOnPreparedListener { if (ringback === it) it.start() }
+                setOnErrorListener { failed, _, _ ->
+                    if (ringback === failed) stopRingback() else failed.release()
+                    true
+                }
+                prepareAsync()
+            }
+        } catch (error: Exception) {
+            // The ring is decoration; the call goes on without it. With no
+            // player yet, stopRingback has nothing to release the file with.
+            if (ringback == null) {
+                ringbackFile?.delete()
+                ringbackFile = null
+            }
+            stopRingback()
+        }
+    }
+
+    /** Fades the ringback out over 80 ms, then releases it and its file. */
+    private fun stopRingback() {
+        val player = ringback ?: return
+        val file = ringbackFile
+        ringback = null
+        ringbackFile = null
+        fun release() {
+            try {
+                player.release()
+            } finally {
+                file?.delete()
+            }
+        }
+        val steps = 4
+        for (step in 1..steps) {
+            main.postDelayed({
+                if (step == steps) {
+                    release()
+                } else {
+                    try {
+                        val volume = 1f - step.toFloat() / steps
+                        player.setVolume(volume, volume)
+                    } catch (error: IllegalStateException) {
+                        // Not prepared yet: released on the last step.
+                    }
+                }
+            }, step * 20L)
         }
     }
 

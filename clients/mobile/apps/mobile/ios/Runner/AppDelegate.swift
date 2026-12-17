@@ -71,6 +71,8 @@ final class VoiceCallSession {
   private var channel: FlutterMethodChannel?
   private var targets: [(MPRemoteCommand, Any)] = []
   private var cuePlayers: [AVAudioPlayer] = []
+  /// The call's ringback while it rings; one at a time.
+  private var ringback: AVAudioPlayer?
   private var title = ""
 
   func register(messenger: FlutterBinaryMessenger) {
@@ -100,6 +102,14 @@ final class VoiceCallSession {
         if let wav = arguments?["wav"] as? FlutterStandardTypedData {
           self.playCue(wav.data)
         }
+        result(nil)
+      case "startRingback":
+        if let wav = arguments?["wav"] as? FlutterStandardTypedData {
+          self.startRingback(wav.data)
+        }
+        result(nil)
+      case "stopRingback":
+        self.stopRingback()
         result(nil)
       default:
         result(FlutterMethodNotImplemented)
@@ -145,6 +155,7 @@ final class VoiceCallSession {
   }
 
   private func end() {
+    stopRingback()
     for (command, target) in targets {
       command.removeTarget(target)
       command.isEnabled = false
@@ -154,6 +165,25 @@ final class VoiceCallSession {
     // Every end lets the screen sleep again, even if Dart's own release
     // never arrives.
     UIApplication.shared.isIdleTimerDisabled = false
+  }
+
+  /// Loops the ringback on the call's current route until stopped,
+  /// replacing one already playing.
+  private func startRingback(_ wav: Data) {
+    stopRingback()
+    guard let player = try? AVAudioPlayer(data: wav) else { return }
+    player.numberOfLoops = -1
+    ringback = player
+    player.play()
+  }
+
+  /// Fades the ringback out over 80 ms, so a stop mid-tone doesn't click,
+  /// then stops it.
+  private func stopRingback() {
+    guard let player = ringback else { return }
+    ringback = nil
+    player.setVolume(0, fadeDuration: 0.08)
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { player.stop() }
   }
 
   /// Plays on the call's current route, mixed with the call audio.

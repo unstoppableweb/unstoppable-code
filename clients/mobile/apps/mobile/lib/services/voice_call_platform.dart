@@ -12,7 +12,8 @@ typedef VoiceMuteRequest = ({Object owner, bool muted});
 /// What the operating system provides a voice mode call: the microphone and
 /// speaker peer, keeping the call alive in the background and on the lock
 /// screen, showing its state and controlling it from there, keeping the
-/// screen on, and playing voice mode's cues. Tests substitute a fake.
+/// screen on, and playing voice mode's cues and ringback. Tests substitute
+/// a fake.
 abstract interface class VoiceCallPlatform {
   /// A new peer connection for one call's audio.
   VoicePeer createPeer();
@@ -62,6 +63,15 @@ abstract interface class VoiceCallPlatform {
 
   /// Plays a short WAV cue over the call's audio route.
   Future<void> playCue(Uint8List wav);
+
+  /// Loops [wav] (a call's ringback) over the call's audio route until
+  /// [stopRingback] or [end]. Ignored once [owner] lost the hold; one loop
+  /// at a time.
+  Future<void> startRingback({required Object owner, required Uint8List wav});
+
+  /// Fades the ringback out and stops it, if [owner] still has the hold: a
+  /// replaced call's late stop leaves the newer call ringing.
+  Future<void> stopRingback({required Object owner});
 }
 
 /// [VoiceCallPlatform] over `com.unstoppabledomains.canopy/voice_call`
@@ -163,6 +173,21 @@ final class MethodChannelVoiceCallPlatform implements VoiceCallPlatform {
   @override
   Future<void> playCue(Uint8List wav) async {
     await _invoke('playCue', {'wav': wav});
+  }
+
+  @override
+  Future<void> startRingback({
+    required Object owner,
+    required Uint8List wav,
+  }) async {
+    if (!identical(_owner, owner)) return;
+    await _invoke('startRingback', {'wav': wav});
+  }
+
+  @override
+  Future<void> stopRingback({required Object owner}) async {
+    if (!identical(_owner, owner)) return;
+    await _invoke('stopRingback');
   }
 
   /// Stops answering the host and releases the stream and notifier.

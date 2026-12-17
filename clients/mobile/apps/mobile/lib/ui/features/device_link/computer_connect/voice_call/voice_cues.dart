@@ -2,15 +2,11 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 /// The short sounds voice mode plays, the same tones as desktop voice mode
-/// (`voice-mode-cues.ts`).
+/// (`voice-mode-cues.ts`). A phone's call opens with a ringback
+/// ([voiceRingbackWav]) and its greeting instead of desktop's connecting and
+/// connected notes.
 enum VoiceCue {
-  /// One low, soft note that swells and fades.
-  connecting,
-
-  /// A soft rising pair of notes: voice mode is listening.
-  connected,
-
-  /// The same pair, falling: voice mode ended.
+  /// A soft falling pair of notes: voice mode ended.
   ended,
 
   /// One slow, quiet low swell, repeated while the voice agent works on a
@@ -35,7 +31,6 @@ typedef _Note = ({
 });
 
 const _d4 = 293.66;
-const _a4 = 440.0;
 const _d5 = 587.33;
 const _a5 = 880.0;
 const _peakGain = 0.14;
@@ -44,20 +39,6 @@ const _overtoneGain = 0.18;
 const _sampleRate = 24000;
 
 const Map<VoiceCue, List<_Note>> _notes = {
-  VoiceCue.connecting: [
-    (from: _a4, to: _a4, at: 0, length: 0.42, attack: 0.09, level: 0.6),
-  ],
-  VoiceCue.connected: [
-    (from: _d5, to: _d5, at: 0, length: 0.18, attack: _attack, level: 1),
-    (
-      from: _a5,
-      to: _a5 * 1.01,
-      at: 0.085,
-      length: 0.34,
-      attack: _attack,
-      level: 1,
-    ),
-  ],
   VoiceCue.ended: [
     (from: _a5, to: _a5, at: 0, length: 0.16, attack: _attack, level: 1),
     (
@@ -102,6 +83,40 @@ Uint8List voiceCueWav(VoiceCue cue) {
           envelope * (math.sin(phase) + _overtoneGain * math.sin(2 * phase));
     }
   }
+  return _wav(mix);
+}
+
+/// One cycle of a telephone's ringback, the sound a caller hears while the
+/// other end rings: the North American cadence, 440 Hz and 480 Hz together
+/// for 2 seconds, then 4 seconds of silence. Played on a loop while a call
+/// rings ([ringbackCycle] per loop), quietly, with soft edges so neither the
+/// loop nor a stop mid-tone clicks.
+Uint8List voiceRingbackWav() {
+  const tone = 2.0;
+  const fade = 0.03;
+  const level = 0.07;
+  final count = (ringbackCycle.inMilliseconds * _sampleRate) ~/ 1000;
+  final toneSamples = (tone * _sampleRate).round();
+  final fadeSamples = (fade * _sampleRate).round();
+  final mix = Float64List(count);
+  for (var i = 0; i < toneSamples; i++) {
+    final t = i / _sampleRate;
+    final edge = math.min(i, toneSamples - 1 - i);
+    final envelope = edge < fadeSamples ? edge / fadeSamples : 1.0;
+    mix[i] =
+        level *
+        envelope *
+        (math.sin(2 * math.pi * 440 * t) + math.sin(2 * math.pi * 480 * t));
+  }
+  return _wav(mix);
+}
+
+/// One ringback loop: 2 s of tone and 4 s of silence.
+const ringbackCycle = Duration(seconds: 6);
+
+/// [mix] as a 16-bit mono PCM WAV file at [_sampleRate].
+Uint8List _wav(Float64List mix) {
+  final count = mix.length;
   final bytes = ByteData(44 + count * 2);
   void ascii(int at, String text) {
     for (var i = 0; i < text.length; i++) {

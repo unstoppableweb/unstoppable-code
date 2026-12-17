@@ -1166,6 +1166,22 @@ body {
   right: var(--canopy-scrollbar-thumb-inset);
 }
 
+/* The horizontal rail (`OverlayScrollArea horizontalScroll`) is the same rail
+   turned on its side: it runs along the bottom edge, as tall as the vertical
+   rail is wide, and its thumb keeps the same thickness and inset from the
+   bottom edge. */
+[data-overlay-scrollbar][data-overlay-scrollbar-axis='x'] {
+  width: auto;
+  height: var(--canopy-scrollbar-rail-size);
+}
+
+[data-overlay-scrollbar-axis='x'] > [data-overlay-scrollbar-thumb] {
+  width: auto;
+  right: auto;
+  height: var(--canopy-scrollbar-thumb-size);
+  bottom: var(--canopy-scrollbar-thumb-inset);
+}
+
 /* Native scrollbars on surfaces not yet using OverlayScrollArea follow the
    same thickness, and get the same >=2px inset via a transparent border the
    background is clipped inside. */
@@ -1502,6 +1518,17 @@ body {
   scale: calc(8 / 6) 1;
   border-radius: 3px / 4px;
   background-color: var(--fg-quaternary);
+}
+
+/* The horizontal thumb grows the same way from its bottom edge. */
+[data-overlay-scrollbar-axis='x'] > [data-overlay-scrollbar-thumb] {
+  transform-origin: center bottom;
+}
+
+[data-overlay-scrollbar][data-overlay-scrollbar-axis='x']:hover
+  > [data-overlay-scrollbar-thumb] {
+  scale: 1 calc(8 / 6);
+  border-radius: 4px / 3px;
 }
 
 /*

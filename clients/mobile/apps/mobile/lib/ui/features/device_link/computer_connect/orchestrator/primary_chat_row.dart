@@ -50,6 +50,8 @@ class OrchestratorPrimaryChatRow extends StatelessWidget {
             child: Row(
               spacing: 10,
               children: [
+                // Round like the avatar it stands in for, so a picture
+                // loading or failing keeps the same silhouette.
                 OrchestratorGlyph(
                   avatar: avatar,
                   size: 36,
@@ -58,7 +60,7 @@ class OrchestratorPrimaryChatRow extends StatelessWidget {
                     height: 36,
                     decoration: BoxDecoration(
                       color: accent.withValues(alpha: 0.18),
-                      borderRadius: BorderRadius.circular(8),
+                      shape: BoxShape.circle,
                     ),
                     child: Center(
                       child: CanopyIcon(

@@ -11,6 +11,7 @@ import 'package:mobile/ui/core/motion.dart';
 import 'package:mobile/ui/core/theme.dart';
 import 'package:mobile/ui/core/typography.dart';
 
+import 'voice_mode_calling.dart';
 import 'voice_mode_controller.dart';
 import 'voice_mode_controls.dart';
 import 'voice_mode_elapsed.dart';
@@ -166,6 +167,7 @@ class _Immersive extends StatelessWidget {
                                         VoiceModeFocal(
                                           controller: controller,
                                           identity: identity,
+                                          backdrop: colors.background,
                                           // A proposal needs the room.
                                           size: state.proposal == null
                                               ? (constraints.maxHeight * 0.24)
@@ -178,7 +180,10 @@ class _Immersive extends StatelessWidget {
                                           agentName: agentName,
                                         ),
                                         const SizedBox(height: 12),
-                                        _Captions(state: state),
+                                        _Captions(
+                                          state: state,
+                                          agentName: agentName,
+                                        ),
                                       ],
                                     ),
                                     _Prompt(
@@ -315,9 +320,12 @@ class _Talker extends StatelessWidget {
 /// line's height is reserved, so a caption arriving doesn't shift the prompt
 /// below it.
 class _Captions extends StatelessWidget {
-  const _Captions({required this.state});
+  const _Captions({required this.state, required this.agentName});
 
   final VoiceModeState state;
+
+  /// Who the phone calls, named here until the call is answered.
+  final String agentName;
 
   static const _liveLines = 3;
   static const _previousLines = 2;
@@ -338,7 +346,11 @@ class _Captions extends StatelessWidget {
       constraints: BoxConstraints(
         minHeight: state.proposal == null ? lineOf(liveStyle) * _liveLines : 0,
       ),
-      child: Padding(
+      // While the call is placed, the name and its status; the greeting
+      // takes their place once it is answered.
+      child: state.outgoing
+          ? VoiceCallingTitle(state: state, agentName: agentName)
+          : Padding(
         padding: const EdgeInsets.symmetric(horizontal: 12),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -443,7 +455,13 @@ class _Prompt extends StatelessWidget {
           child: Semantics(
             liveRegion: true,
             child: Text(
-              voiceModeTurnLine(state, computerName: controller.computerName),
+              // Placing the call, its status shows under the name instead.
+              state.outgoing
+                  ? ''
+                  : voiceModeTurnLine(
+                      state,
+                      computerName: controller.computerName,
+                    ),
               key: const ValueKey('voice-mode-turn-line'),
               textAlign: TextAlign.center,
               style: AppTypography.body.copyWith(

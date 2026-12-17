@@ -55,7 +55,7 @@ extension VoiceEventViewPatterns on VoiceEventView {
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( VoiceEventView_Ice value)?  ice,TResult Function( VoiceEventView_State value)?  state,TResult Function( VoiceEventView_Caption value)?  caption,TResult Function( VoiceEventView_Handoff value)?  handoff,TResult Function( VoiceEventView_SpeechModels value)?  speechModels,required TResult orElse(),}){
+@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( VoiceEventView_Ice value)?  ice,TResult Function( VoiceEventView_State value)?  state,TResult Function( VoiceEventView_Caption value)?  caption,TResult Function( VoiceEventView_Handoff value)?  handoff,TResult Function( VoiceEventView_SpeechModels value)?  speechModels,TResult Function( VoiceEventView_GreetingReady value)?  greetingReady,required TResult orElse(),}){
 final _that = this;
 switch (_that) {
 case VoiceEventView_Ice() when ice != null:
@@ -63,7 +63,8 @@ return ice(_that);case VoiceEventView_State() when state != null:
 return state(_that);case VoiceEventView_Caption() when caption != null:
 return caption(_that);case VoiceEventView_Handoff() when handoff != null:
 return handoff(_that);case VoiceEventView_SpeechModels() when speechModels != null:
-return speechModels(_that);case _:
+return speechModels(_that);case VoiceEventView_GreetingReady() when greetingReady != null:
+return greetingReady(_that);case _:
   return orElse();
 
 }
@@ -81,7 +82,7 @@ return speechModels(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( VoiceEventView_Ice value)  ice,required TResult Function( VoiceEventView_State value)  state,required TResult Function( VoiceEventView_Caption value)  caption,required TResult Function( VoiceEventView_Handoff value)  handoff,required TResult Function( VoiceEventView_SpeechModels value)  speechModels,}){
+@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( VoiceEventView_Ice value)  ice,required TResult Function( VoiceEventView_State value)  state,required TResult Function( VoiceEventView_Caption value)  caption,required TResult Function( VoiceEventView_Handoff value)  handoff,required TResult Function( VoiceEventView_SpeechModels value)  speechModels,required TResult Function( VoiceEventView_GreetingReady value)  greetingReady,}){
 final _that = this;
 switch (_that) {
 case VoiceEventView_Ice():
@@ -89,7 +90,8 @@ return ice(_that);case VoiceEventView_State():
 return state(_that);case VoiceEventView_Caption():
 return caption(_that);case VoiceEventView_Handoff():
 return handoff(_that);case VoiceEventView_SpeechModels():
-return speechModels(_that);}
+return speechModels(_that);case VoiceEventView_GreetingReady():
+return greetingReady(_that);}
 }
 /// A variant of `map` that fallback to returning `null`.
 ///
@@ -103,7 +105,7 @@ return speechModels(_that);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( VoiceEventView_Ice value)?  ice,TResult? Function( VoiceEventView_State value)?  state,TResult? Function( VoiceEventView_Caption value)?  caption,TResult? Function( VoiceEventView_Handoff value)?  handoff,TResult? Function( VoiceEventView_SpeechModels value)?  speechModels,}){
+@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( VoiceEventView_Ice value)?  ice,TResult? Function( VoiceEventView_State value)?  state,TResult? Function( VoiceEventView_Caption value)?  caption,TResult? Function( VoiceEventView_Handoff value)?  handoff,TResult? Function( VoiceEventView_SpeechModels value)?  speechModels,TResult? Function( VoiceEventView_GreetingReady value)?  greetingReady,}){
 final _that = this;
 switch (_that) {
 case VoiceEventView_Ice() when ice != null:
@@ -111,7 +113,8 @@ return ice(_that);case VoiceEventView_State() when state != null:
 return state(_that);case VoiceEventView_Caption() when caption != null:
 return caption(_that);case VoiceEventView_Handoff() when handoff != null:
 return handoff(_that);case VoiceEventView_SpeechModels() when speechModels != null:
-return speechModels(_that);case _:
+return speechModels(_that);case VoiceEventView_GreetingReady() when greetingReady != null:
+return greetingReady(_that);case _:
   return null;
 
 }
@@ -128,14 +131,15 @@ return speechModels(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( String callId,  List<IceCandidateView> candidates)?  ice,TResult Function( String callId,  String state,  String? reason)?  state,TResult Function( String callId,  bool assistant,  String text,  bool isFinal)?  caption,TResult Function( String callId,  String handoffId,  String status,  String title,  String? request)?  handoff,TResult Function( SpeechModelsView field0)?  speechModels,required TResult orElse(),}) {final _that = this;
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( String callId,  List<IceCandidateView> candidates)?  ice,TResult Function( String callId,  String state,  String? reason)?  state,TResult Function( String callId,  bool assistant,  String text,  bool isFinal)?  caption,TResult Function( String callId,  String handoffId,  String status,  String title,  String? request)?  handoff,TResult Function( SpeechModelsView field0)?  speechModels,TResult Function( String callId)?  greetingReady,required TResult orElse(),}) {final _that = this;
 switch (_that) {
 case VoiceEventView_Ice() when ice != null:
 return ice(_that.callId,_that.candidates);case VoiceEventView_State() when state != null:
 return state(_that.callId,_that.state,_that.reason);case VoiceEventView_Caption() when caption != null:
 return caption(_that.callId,_that.assistant,_that.text,_that.isFinal);case VoiceEventView_Handoff() when handoff != null:
 return handoff(_that.callId,_that.handoffId,_that.status,_that.title,_that.request);case VoiceEventView_SpeechModels() when speechModels != null:
-return speechModels(_that.field0);case _:
+return speechModels(_that.field0);case VoiceEventView_GreetingReady() when greetingReady != null:
+return greetingReady(_that.callId);case _:
   return orElse();
 
 }
@@ -153,14 +157,15 @@ return speechModels(_that.field0);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( String callId,  List<IceCandidateView> candidates)  ice,required TResult Function( String callId,  String state,  String? reason)  state,required TResult Function( String callId,  bool assistant,  String text,  bool isFinal)  caption,required TResult Function( String callId,  String handoffId,  String status,  String title,  String? request)  handoff,required TResult Function( SpeechModelsView field0)  speechModels,}) {final _that = this;
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( String callId,  List<IceCandidateView> candidates)  ice,required TResult Function( String callId,  String state,  String? reason)  state,required TResult Function( String callId,  bool assistant,  String text,  bool isFinal)  caption,required TResult Function( String callId,  String handoffId,  String status,  String title,  String? request)  handoff,required TResult Function( SpeechModelsView field0)  speechModels,required TResult Function( String callId)  greetingReady,}) {final _that = this;
 switch (_that) {
 case VoiceEventView_Ice():
 return ice(_that.callId,_that.candidates);case VoiceEventView_State():
 return state(_that.callId,_that.state,_that.reason);case VoiceEventView_Caption():
 return caption(_that.callId,_that.assistant,_that.text,_that.isFinal);case VoiceEventView_Handoff():
 return handoff(_that.callId,_that.handoffId,_that.status,_that.title,_that.request);case VoiceEventView_SpeechModels():
-return speechModels(_that.field0);}
+return speechModels(_that.field0);case VoiceEventView_GreetingReady():
+return greetingReady(_that.callId);}
 }
 /// A variant of `when` that fallback to returning `null`
 ///
@@ -174,14 +179,15 @@ return speechModels(_that.field0);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( String callId,  List<IceCandidateView> candidates)?  ice,TResult? Function( String callId,  String state,  String? reason)?  state,TResult? Function( String callId,  bool assistant,  String text,  bool isFinal)?  caption,TResult? Function( String callId,  String handoffId,  String status,  String title,  String? request)?  handoff,TResult? Function( SpeechModelsView field0)?  speechModels,}) {final _that = this;
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( String callId,  List<IceCandidateView> candidates)?  ice,TResult? Function( String callId,  String state,  String? reason)?  state,TResult? Function( String callId,  bool assistant,  String text,  bool isFinal)?  caption,TResult? Function( String callId,  String handoffId,  String status,  String title,  String? request)?  handoff,TResult? Function( SpeechModelsView field0)?  speechModels,TResult? Function( String callId)?  greetingReady,}) {final _that = this;
 switch (_that) {
 case VoiceEventView_Ice() when ice != null:
 return ice(_that.callId,_that.candidates);case VoiceEventView_State() when state != null:
 return state(_that.callId,_that.state,_that.reason);case VoiceEventView_Caption() when caption != null:
 return caption(_that.callId,_that.assistant,_that.text,_that.isFinal);case VoiceEventView_Handoff() when handoff != null:
 return handoff(_that.callId,_that.handoffId,_that.status,_that.title,_that.request);case VoiceEventView_SpeechModels() when speechModels != null:
-return speechModels(_that.field0);case _:
+return speechModels(_that.field0);case VoiceEventView_GreetingReady() when greetingReady != null:
+return greetingReady(_that.callId);case _:
   return null;
 
 }
@@ -194,7 +200,7 @@ return speechModels(_that.field0);case _:
 
 class VoiceEventView_Ice extends VoiceEventView {
   const VoiceEventView_Ice({required this.callId, required final  List<IceCandidateView> candidates}): _candidates = candidates,super._();
-
+  
 
  final  String callId;
  final  List<IceCandidateView> _candidates;
@@ -268,7 +274,7 @@ as List<IceCandidateView>,
 
 class VoiceEventView_State extends VoiceEventView {
   const VoiceEventView_State({required this.callId, required this.state, this.reason}): super._();
-
+  
 
  final  String callId;
  final  String state;
@@ -338,7 +344,7 @@ as String?,
 
 class VoiceEventView_Caption extends VoiceEventView {
   const VoiceEventView_Caption({required this.callId, required this.assistant, required this.text, required this.isFinal}): super._();
-
+  
 
  final  String callId;
  final  bool assistant;
@@ -410,7 +416,7 @@ as bool,
 
 class VoiceEventView_Handoff extends VoiceEventView {
   const VoiceEventView_Handoff({required this.callId, required this.handoffId, required this.status, required this.title, this.request}): super._();
-
+  
 
  final  String callId;
  final  String handoffId;
@@ -484,7 +490,7 @@ as String?,
 
 class VoiceEventView_SpeechModels extends VoiceEventView {
   const VoiceEventView_SpeechModels(this.field0): super._();
-
+  
 
  final  SpeechModelsView field0;
 
@@ -539,6 +545,72 @@ class _$VoiceEventView_SpeechModelsCopyWithImpl<$Res>
   return _then(VoiceEventView_SpeechModels(
 null == field0 ? _self.field0 : field0 // ignore: cast_nullable_to_non_nullable
 as SpeechModelsView,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class VoiceEventView_GreetingReady extends VoiceEventView {
+  const VoiceEventView_GreetingReady({required this.callId}): super._();
+  
+
+ final  String callId;
+
+/// Create a copy of VoiceEventView
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$VoiceEventView_GreetingReadyCopyWith<VoiceEventView_GreetingReady> get copyWith => _$VoiceEventView_GreetingReadyCopyWithImpl<VoiceEventView_GreetingReady>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is VoiceEventView_GreetingReady&&(identical(other.callId, callId) || other.callId == callId));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,callId);
+
+@override
+String toString() {
+  return 'VoiceEventView.greetingReady(callId: $callId)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $VoiceEventView_GreetingReadyCopyWith<$Res> implements $VoiceEventViewCopyWith<$Res> {
+  factory $VoiceEventView_GreetingReadyCopyWith(VoiceEventView_GreetingReady value, $Res Function(VoiceEventView_GreetingReady) _then) = _$VoiceEventView_GreetingReadyCopyWithImpl;
+@useResult
+$Res call({
+ String callId
+});
+
+
+
+
+}
+/// @nodoc
+class _$VoiceEventView_GreetingReadyCopyWithImpl<$Res>
+    implements $VoiceEventView_GreetingReadyCopyWith<$Res> {
+  _$VoiceEventView_GreetingReadyCopyWithImpl(this._self, this._then);
+
+  final VoiceEventView_GreetingReady _self;
+  final $Res Function(VoiceEventView_GreetingReady) _then;
+
+/// Create a copy of VoiceEventView
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? callId = null,}) {
+  return _then(VoiceEventView_GreetingReady(
+callId: null == callId ? _self.callId : callId // ignore: cast_nullable_to_non_nullable
+as String,
   ));
 }
 

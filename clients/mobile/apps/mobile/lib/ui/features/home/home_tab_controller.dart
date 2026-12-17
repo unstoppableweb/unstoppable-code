@@ -124,9 +124,9 @@ class _HomeTabControllerProviderState extends State<HomeTabControllerProvider> {
     // headline flow is creating an organization FROM the Members tab, and
     // bouncing the user to Activity the moment it succeeds would be a
     // non-sequitur. `select` no-ops when the tab is gone, leaving the new
-    // shell's landing tab. A removed Settings destination (Usage, when
-    // Personal is selected) opens Activity instead, when the shell shows it
-    // (CAN-3715).
+    // shell's landing tab. A removed context or Settings destination
+    // (Statistics, when Personal is selected) opens Activity instead, when
+    // the shell shows it (CAN-3715).
     final previous = _controller.value;
     _controller.dispose();
     _controller = HomeTabController(
@@ -134,7 +134,8 @@ class _HomeTabControllerProviderState extends State<HomeTabControllerProvider> {
       initialTab: widget.initialTab,
     )..select(previous);
     if (!widget.tabs.contains(previous) &&
-        settingsHomeTabs.contains(previous)) {
+        (contextHomeTabs.contains(previous) ||
+            settingsHomeTabs.contains(previous))) {
       _controller.select(HomeTab.activity);
     }
   }

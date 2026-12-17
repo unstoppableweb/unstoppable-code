@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:mobile/config/app_config.dart';
 import 'package:mobile/services/voice_call_platform.dart';
+import 'package:mobile/ui/features/device_link/computer_connect/voice_call/voice_greetings.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/account_model.dart';
 import 'package:mobile/ui/features/device_link/computer_connect/usage_model.dart';
 import 'package:mobile/ui/core/provider_usage_source.dart';
@@ -35,10 +36,17 @@ class ComputerConnectScope extends StatefulWidget {
     required this.sessionToken,
     required this.twoFactorProof,
     required this.enabled,
+    this.displayName,
+    this.guest = true,
   });
   final Widget child;
   final String? accountId, sessionToken, twoFactorProof;
   final bool enabled;
+
+  /// The account's display name and whether it is a guest, for voice
+  /// greetings' first name.
+  final String? displayName;
+  final bool guest;
   @override
   State<ComputerConnectScope> createState() => _ComputerConnectScopeState();
 }
@@ -54,6 +62,12 @@ class _ComputerConnectScopeState extends State<ComputerConnectScope>
   /// Voice mode's background and lock-screen hold, one for the account's
   /// chats; a call in progress keeps the computer's session open.
   final _voiceCalls = MethodChannelVoiceCallPlatform();
+
+  /// What voice greetings remember for this account, this app session.
+  late final _voiceGreetings = VoiceGreetingMemory(
+    firstName: () =>
+        voiceGreetingFirstName(widget.displayName, guest: widget.guest),
+  );
   AppLifecycleState? _lifecycle;
   bool get _enabled =>
       widget.enabled && widget.accountId != null && widget.sessionToken != null;
@@ -154,6 +168,7 @@ class _ComputerConnectScopeState extends State<ComputerConnectScope>
         Provider<PushChatRouter>.value(value: pushChatRouter),
         // Read by voice mode in the computer's chat composers.
         Provider<VoiceCallPlatform>.value(value: _voiceCalls),
+        Provider<VoiceGreetingMemory>.value(value: _voiceGreetings),
         // Read by worktree and Cowork rows for their notification choices.
         spaceNotificationsProvider(
           sessionToken: () => widget.sessionToken,

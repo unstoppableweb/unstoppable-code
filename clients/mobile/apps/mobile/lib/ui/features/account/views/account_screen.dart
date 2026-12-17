@@ -154,7 +154,8 @@ class _OrganizationSection extends StatelessWidget {
         if (shellTabs.contains(tab)) tab,
     ];
     if (tabs.isEmpty) return const SizedBox.shrink();
-    // Personal Activity is the viewer's own work, not an organization's.
+    // In Personal, Members is not the selected organization's roster: it
+    // offers team creation, or asks to choose an organization.
     final personal = context.select<AuthViewModel?, bool>(
       (auth) => auth?.isPersonalActive ?? false,
     );

@@ -54,6 +54,9 @@ pub struct VoiceCapabilitiesView {
     /// Short-lived; fetched again for every call.
     pub ice_servers: Vec<IceServerView>,
     pub relay_only: bool,
+    /// The computer takes a greeting in `start`, sends `GreetingReady` once
+    /// it can play it, and waits for `VoiceControl::Begin`.
+    pub answer_on_ready: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +70,8 @@ pub enum VoiceControl {
     Mute,
     Unmute,
     StopSpeaking,
+    /// Answers a call started with a greeting, after `GreetingReady`.
+    Begin,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +105,10 @@ pub enum VoiceEventView {
         request: Option<String>,
     },
     SpeechModels(SpeechModelsView),
+    /// A call started with a greeting can speak now. Once per call.
+    GreetingReady {
+        call_id: String,
+    },
 }
 
 impl From<cc_core::SpeechModelsView> for SpeechModelsView {
@@ -198,6 +207,7 @@ impl From<cc_core::VoiceEventView> for VoiceEventView {
                 request,
             },
             E::SpeechModels(models) => Self::SpeechModels(models.into()),
+            E::GreetingReady { call_id } => Self::GreetingReady { call_id },
         }
     }
 }
@@ -225,16 +235,22 @@ impl VoiceService {
             model_on_computer: v.model_on_computer,
             ice_servers: v.ice_servers.into_iter().map(Into::into).collect(),
             relay_only: v.relay_only,
+            answer_on_ready: v.answer_on_ready,
         })
     }
-    /// Offers the phone's media for a call with `target`'s chat.
+    /// Offers the phone's media for a call with `target`'s chat. Send
+    /// `greeting` only when the capabilities say `answer_on_ready`.
     pub async fn start(
         &self,
         call_id: String,
         offer_sdp: String,
         target: VoiceChatTarget,
+        greeting: Option<String>,
     ) -> Result<VoiceStartView, CoreFailure> {
-        let v = self.inner.start(call_id, offer_sdp, target.into()).await?;
+        let v = self
+            .inner
+            .start(call_id, offer_sdp, target.into(), greeting)
+            .await?;
         Ok(VoiceStartView {
             answer_sdp: v.answer_sdp,
             expires_at: v.expires_at,
@@ -255,6 +271,7 @@ impl VoiceService {
             VoiceControl::Mute => cc_core::VoiceControl::Mute,
             VoiceControl::Unmute => cc_core::VoiceControl::Unmute,
             VoiceControl::StopSpeaking => cc_core::VoiceControl::StopSpeaking,
+            VoiceControl::Begin => cc_core::VoiceControl::Begin,
         };
         Ok(self.inner.control(call_id, control).await?)
     }

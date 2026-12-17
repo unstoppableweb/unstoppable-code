@@ -15,6 +15,7 @@ import '../account_model.dart';
 import 'voice_mode_bar.dart';
 import 'voice_mode_controller.dart';
 import 'voice_mode_controls.dart';
+import 'voice_greetings.dart';
 import 'voice_mode_focal.dart';
 import 'voice_mode_presentation.dart';
 import 'voice_mode_view.dart';
@@ -173,6 +174,7 @@ class _VoiceModeBindingState extends State<VoiceModeBinding>
             chatId: chat.id,
           ),
           computerName: widget.connection.hostName,
+          greetings: context.read<VoiceGreetingMemory?>(),
         )..addListener(_changed);
         final lifecycle = WidgetsBinding.instance.lifecycleState;
         controller.setForeground(
@@ -315,6 +317,7 @@ class _VoiceModeBindingState extends State<VoiceModeBinding>
                   projectId: projectId,
                   size: 24,
                 ),
+                agentName: voiceAgentName(widget.bot, projectId),
                 onExpand: _expand,
               )
             : null,

@@ -23,6 +23,7 @@ class VoiceModeBar extends StatelessWidget {
     super.key,
     required this.controller,
     required this.identity,
+    required this.agentName,
     required this.onExpand,
   });
 
@@ -30,6 +31,9 @@ class VoiceModeBar extends StatelessWidget {
 
   /// The chat's glyph, small.
   final Widget identity;
+
+  /// Who the phone calls, named while the call is placed.
+  final String agentName;
   final VoidCallback onExpand;
 
   @override
@@ -47,7 +51,11 @@ class VoiceModeBar extends StatelessWidget {
           ? heard
           : spoken.isNotEmpty
           ? spoken
-          : voiceModeTurnLine(state, computerName: controller.computerName);
+          : voiceModeTurnLine(
+              state,
+              computerName: controller.computerName,
+              agentName: agentName,
+            );
       return Column(
         key: const ValueKey('voice-mode-bar'),
         mainAxisSize: MainAxisSize.min,
@@ -70,6 +78,8 @@ class VoiceModeBar extends StatelessWidget {
                   child: VoiceModeFocal(
                     controller: controller,
                     identity: identity,
+                    // The composer's surface.
+                    backdrop: colors.surfaceRaised,
                     size: 26,
                   ),
                 ),

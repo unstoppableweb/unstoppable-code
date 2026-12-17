@@ -84,6 +84,10 @@ pub struct VoiceCapabilitiesView {
     /// Short-lived; fetched again for every call.
     pub ice_servers: Vec<IceServerView>,
     pub relay_only: bool,
+    /// The computer takes a greeting in [`VoiceService::start`], sends
+    /// [`VoiceEventView::GreetingReady`] once it can play it, and waits for
+    /// [`VoiceControl::Begin`]. False on a computer that predates it.
+    pub answer_on_ready: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,6 +103,10 @@ pub enum VoiceControl {
     Unmute,
     /// Stops the reply being spoken. Handed-off work keeps running.
     StopSpeaking,
+    /// Answers a call started with a greeting, after
+    /// [`VoiceEventView::GreetingReady`]: the greeting plays and listening
+    /// starts.
+    Begin,
 }
 
 /// The person's answer to a proposed handoff, from a tap.
@@ -139,6 +147,9 @@ pub enum VoiceEventView {
     /// Speech model download progress, not tied to a call. The last one is
     /// `installed` (ask for capabilities again) or `failed`.
     SpeechModels(SpeechModelsView),
+    /// A call started with a greeting can speak: its media is connected and
+    /// the greeting's audio is ready to play. Once per call.
+    GreetingReady { call_id: String },
 }
 
 #[derive(Deserialize)]
@@ -154,6 +165,8 @@ struct CapabilitiesWire {
     ice_servers: Vec<IceServerView>,
     #[serde(default)]
     relay_only: bool,
+    #[serde(default)]
+    answer_on_ready: bool,
 }
 
 #[derive(Deserialize)]
@@ -208,6 +221,8 @@ enum EventWire {
     },
     #[serde(rename = "speech-models")]
     SpeechModels(SpeechModelsView),
+    #[serde(rename = "greeting-ready", rename_all = "camelCase")]
+    GreetingReady { call_id: String },
 }
 
 impl From<EventWire> for VoiceEventView {
@@ -254,6 +269,7 @@ impl From<EventWire> for VoiceEventView {
                 request,
             },
             EventWire::SpeechModels(models) => Self::SpeechModels(models),
+            EventWire::GreetingReady { call_id } => Self::GreetingReady { call_id },
         }
     }
 }
@@ -353,6 +369,7 @@ impl VoiceService {
                 model_on_computer: false,
                 ice_servers: Vec::new(),
                 relay_only: false,
+                answer_on_ready: false,
             });
         }
         Ok(VoiceCapabilitiesView {
@@ -366,31 +383,36 @@ impl VoiceService {
             model_label: wire.language_model.map(|m| m.label),
             ice_servers: wire.ice_servers,
             relay_only: wire.relay_only,
+            answer_on_ready: wire.answer_on_ready,
         })
     }
 
     /// Offers the phone's media for a call with `target`'s chat; the
     /// computer answers. A chat that is gone or read-only fails with
-    /// `voice_call_chat_unavailable`.
+    /// `voice_call_chat_unavailable`. `greeting` goes only to a computer
+    /// whose capabilities say `answer_on_ready`, which refuses no field it
+    /// knows; an older one would refuse the start.
     pub async fn start(
         &self,
         call_id: String,
         offer_sdp: String,
         target: VoiceChatTarget,
+        greeting: Option<String>,
     ) -> Result<VoiceStartView, CoreFailure> {
-        let wire: StartWire = decode(
-            self.signal(json!({
-                "op": "start",
-                "callId": call_id,
-                "offer": {"type": "offer", "sdp": offer_sdp},
-                "target": {
-                    "projectId": target.project_id,
-                    "worktreeId": target.worktree_id,
-                    "chatId": target.chat_id,
-                },
-            }))
-            .await?,
-        )?;
+        let mut request = json!({
+            "op": "start",
+            "callId": call_id,
+            "offer": {"type": "offer", "sdp": offer_sdp},
+            "target": {
+                "projectId": target.project_id,
+                "worktreeId": target.worktree_id,
+                "chatId": target.chat_id,
+            },
+        });
+        if let Some(greeting) = greeting {
+            request["greeting"] = Value::String(greeting);
+        }
+        let wire: StartWire = decode(self.signal(request).await?)?;
         #[allow(clippy::cast_possible_truncation)]
         Ok(VoiceStartView {
             answer_sdp: wire.answer.sdp,
@@ -428,6 +450,7 @@ impl VoiceService {
             VoiceControl::Mute => "mute",
             VoiceControl::Unmute => "unmute",
             VoiceControl::StopSpeaking => "stop-speaking",
+            VoiceControl::Begin => "begin",
         };
         self.signal(json!({"op": "control", "callId": call_id, "action": action}))
             .await

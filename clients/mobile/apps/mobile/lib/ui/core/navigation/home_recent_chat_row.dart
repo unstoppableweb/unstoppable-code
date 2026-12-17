@@ -24,15 +24,14 @@ class RecentChatIcon extends StatelessWidget {
   final BotGlyphView? avatar;
 
   @override
-  Widget build(BuildContext context) => OrchestratorGlyph(
-    avatar: avatar,
-    size: 20,
-    fallback: CanopyIcon(
+  Widget build(BuildContext context) => switch (avatar) {
+    final avatar? => OrchestratorAvatar(avatar: avatar, size: 20),
+    null => CanopyIcon(
       glyph: recentChatGlyph(kind),
       size: 20,
       tint: Theme.of(context).colorScheme.onSurfaceVariant,
     ),
-  );
+  };
 }
 
 /// One recent chat: an icon for its kind, its title and an attention dot,

@@ -12,8 +12,15 @@ enum VoiceModePhase {
   idle,
 
   /// Checking the computer, or waiting while it downloads its speech
-  /// models.
+  /// models. The call screen already shows, without ringing.
   preparing,
+
+  /// The computer took the call and it rings: media connects and the
+  /// computer makes the greeting's audio. Nothing the person says leaves
+  /// the phone until the computer can speak and the call is answered.
+  calling,
+
+  /// The call reconnects after it was answered.
   connecting,
   listening,
   thinking,
@@ -60,8 +67,8 @@ final class VoiceModeState {
   /// clears it; their final words don't bring it back.
   final String agentText;
 
-  /// When the call first connected, in epoch milliseconds. A reconnect
-  /// keeps it; null until the first connect.
+  /// When the call was answered, in epoch milliseconds. A reconnect keeps
+  /// it; null until then.
   final int? startedAt;
 
   /// The computer's speech model download while [phase] is `preparing`.
@@ -84,9 +91,14 @@ final class VoiceModeState {
   bool get live => switch (phase) {
     VoiceModePhase.idle ||
     VoiceModePhase.preparing ||
+    VoiceModePhase.calling ||
     VoiceModePhase.connecting => false,
     _ => true,
   };
+
+  /// Preparing or ringing: the call isn't answered yet.
+  bool get outgoing =>
+      phase == VoiceModePhase.preparing || phase == VoiceModePhase.calling;
 
   /// The speech model download, as a whole percentage, once its size is
   /// known.
@@ -190,7 +202,10 @@ VoiceModeStep reduceVoiceEvent(
     case VoiceEventView_State(callId: final id, state: final next)
         when id == callId:
       final phase = _phase(next);
-      if (phase == null || phase == state.phase) {
+      // Ringing isn't connecting: the call isn't up yet to reconnect.
+      if (phase == null ||
+          phase == state.phase ||
+          (state.outgoing && phase == VoiceModePhase.connecting)) {
         return const VoiceModeUnchanged();
       }
       final shown = state.copyWith(
@@ -198,7 +213,7 @@ VoiceModeStep reduceVoiceEvent(
         // Muting stops listening, so the words heard so far go with it.
         liveText: phase == VoiceModePhase.muted ? '' : null,
       );
-      // The timer starts at the first connect; a reconnect keeps it.
+      // The timer starts when the call is answered; a reconnect keeps it.
       return VoiceModeShow(
         shown.live && state.startedAt == null
             ? shown.copyWith(startedAt: nowMs)

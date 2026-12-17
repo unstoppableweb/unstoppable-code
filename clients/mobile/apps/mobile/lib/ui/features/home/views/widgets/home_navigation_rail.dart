@@ -34,7 +34,8 @@ class HomeNavigationRail extends StatelessWidget {
     final destinations = [
       if (tabs.contains(HomeTab.chat)) HomeTab.chat,
       if (tabs.contains(HomeTab.advisor)) HomeTab.advisor,
-      if (tabs.contains(HomeTab.usage)) HomeTab.usage,
+      for (final tab in contextHomeTabs)
+        if (tabs.contains(tab)) tab,
       if (tabs.contains(HomeTab.account)) HomeTab.account,
     ];
     Widget action(

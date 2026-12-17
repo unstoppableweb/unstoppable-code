@@ -13,21 +13,24 @@
 /// web nav.
 ///
 /// [account] is the Settings page (CAN-4449). It has no row either; the
-/// drawer's pinned Settings cog selects it. [activity], [usage], and
-/// [members] are opened from Settings instead of from a row (see
-/// [settingsHomeTabs]).
+/// drawer's pinned Settings cog selects it. [members] is opened from Settings
+/// instead of from a row (see [settingsHomeTabs]).
+///
+/// [activity] and [usage] belong to the selected organization or Personal,
+/// so the drawer lists them right under its context picker (see
+/// [contextHomeTabs]).
 enum HomeTab { activity, usage, members, advisor, account, chat }
+
+/// Destinations scoped to the selected organization or Personal, in the
+/// order the drawer lists them directly under its context picker.
+const List<HomeTab> contextHomeTabs = [HomeTab.activity, HomeTab.usage];
 
 /// Destinations opened from Settings, in the order Settings lists them. They
 /// are opened only from Settings (CAN-3558).
 ///
-/// They stay shell destinations, so their org-scoped providers, kept state,
-/// and deep links work unchanged; each shows a back button to Settings.
-const List<HomeTab> settingsHomeTabs = [
-  HomeTab.activity,
-  HomeTab.usage,
-  HomeTab.members,
-];
+/// Members stays a shell destination, so its org-scoped providers, kept
+/// state, and deep links work unchanged; it shows a back button to Settings.
+const List<HomeTab> settingsHomeTabs = [HomeTab.members];
 
 /// Tabs shown when an organization is resolved: the full app.
 ///
@@ -35,23 +38,23 @@ const List<HomeTab> settingsHomeTabs = [
 /// same shape as [noOrganizationHomeTabs].
 const List<HomeTab> organizationHomeTabs = [
   HomeTab.advisor,
-  HomeTab.account,
   HomeTab.activity,
   HomeTab.usage,
+  HomeTab.account,
   HomeTab.members,
   HomeTab.chat,
 ];
 
-/// Tabs shown in Personal to an account with a Personal organization and no
-/// team organization (CAN-3715).
+/// Tabs shown in Personal (CAN-3715), with or without team organizations.
 ///
 /// Activity shows the viewer's own work through the Personal organization's
-/// feed. Usage is left out until mobile has Personal statistics, and Members
-/// leads to invitations and team creation.
+/// feed. Usage is left out until mobile has Personal statistics. Members
+/// offers team creation without a team, and asks to choose an organization
+/// with one.
 const List<HomeTab> personalHomeTabs = [
   HomeTab.advisor,
-  HomeTab.account,
   HomeTab.activity,
+  HomeTab.account,
   HomeTab.members,
   HomeTab.chat,
 ];

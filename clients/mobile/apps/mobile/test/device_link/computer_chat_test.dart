@@ -2,17 +2,33 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:computer_connect_core/computer_connect_core.dart'
-    show BotGlyphView, BotGlyphView_ImageUrl;
+    show
+        BotColorView,
+        BotGlyphView,
+        BotGlyphView_ImageUrl,
+        BotIdentityView,
+        VoiceCapabilitiesView,
+        VoiceEventView,
+        VoiceStartView;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:mobile/core/design-system/bot/bot_glyph.dart';
 import 'package:mobile/core/design-system/bot/bot_picture.dart';
+import 'package:mobile/core/design-system/icon/canopy_glyph.dart';
 import 'package:mobile/device_link/desktop/ipc.dart';
 import 'package:mobile/ui/core/orchestrator_glyph.dart';
 import 'package:mobile/ui/core/theme.dart';
 import 'package:mobile/ui/features/device_link/chats_view_model.dart';
+import 'package:mobile/ui/features/device_link/computer_connect/voice_call/voice_greetings.dart';
+import 'package:mobile/ui/features/device_link/computer_connect/voice_call/voice_mode_bar.dart';
+import 'package:mobile/ui/features/device_link/computer_connect/voice_call/voice_mode_focal.dart';
+import 'package:mobile/ui/features/device_link/computer_connect/voice_call/voice_mode_state.dart';
+import 'package:mobile/ui/features/device_link/computer_connect/voice_call/voice_mode_view.dart';
+import 'package:mobile/ui/features/home/views/widgets/home_navigation_drawer.dart';
 
 import '../support/device_chat_harness.dart';
 import '../support/fake_desktop_computer.dart';
+import '../support/fake_voice_call.dart';
 import '../support/rust_test_computer.dart';
 
 // Golden: a Computer connect chat on a connected computer shows the chat's
@@ -36,8 +52,314 @@ import '../support/rust_test_computer.dart';
 // names after the hello reaches the phone's connection as its cloud URL, and
 // a `bots:changed` push (a picture stored, Reset) reads it again without a
 // reconnect, as it does the open Bot chat's identity. Drawn where the
-// picture can't load, the Orchestrator's own mark shows.
+// picture can't load, the Orchestrator's own mark shows. Every kind of Bot
+// glyph, and voice mode's product mark, is a circle, so it sits evenly
+// inside voice mode's round rings.
+//
+// A phone's voice call is placed like a phone call: the outgoing screen and
+// a ringback while the computer connects media and holds the greeting's
+// audio, answered only once both are ready, in either order, when the ring
+// stops before the microphone opens and the computer is told to begin. Any
+// end stops the ring, and a late ready, a second tap or a reconnect never
+// greets again. The greeting is an authored line for the phone's time of
+// day, names the person only from a safe display name, and picks up a call
+// to the same chat that just ended. A computer that predates it gets no
+// greeting and answers with its first live state.
 void main() {
+  group('Voice mode call', () {
+    const callId = 'call-1-0123456789abcdef';
+    const ready = VoiceEventView.greetingReady(callId: callId);
+
+    Set<String> plain(List<String> parts) => {
+      for (final part in parts)
+        for (final line in voiceGreetingCatalog[part]!) line.plain,
+    };
+
+    test('greets with an authored line for the time, a safe name and a '
+        'recent call', () {
+      expect(voiceGreetingCatalog.values.expand((l) => l), hasLength(60));
+      for (final (hour, part) in const [
+        (4, 'lateNight'),
+        (5, 'morning'),
+        (11, 'morning'),
+        (12, 'afternoon'),
+        (16, 'afternoon'),
+        (17, 'evening'),
+        (21, 'evening'),
+        (22, 'lateNight'),
+      ]) {
+        final at = DateTime(2026, 12, 16, hour, 59);
+        String? previous;
+        for (var answered = 1; answered < 30; answered++) {
+          if (answered % 3 == 0) continue;
+          final line = selectVoiceGreeting(
+            localNow: at,
+            answered: answered,
+            returning: false,
+            firstName: 'Aaron',
+          );
+          expect(plain([part, 'neutral']), contains(line), reason: '$hour');
+          expect(line, isNot(previous));
+          previous = line;
+        }
+      }
+      final named = selectVoiceGreeting(
+        localNow: DateTime(2026, 12, 16, 9),
+        answered: 3,
+        returning: false,
+        firstName: 'Aaron',
+      );
+      expect(named, contains('Aaron'));
+      expect(named, isNot(contains('{name}')));
+      for (final (name, first) in const [
+        ('Aaron Quirk', 'Aaron'),
+        ('José García', 'José'),
+        ('Aaron', null),
+        ('山田 太郎', null),
+        ('aaron@example.com', null),
+        ('dev_user 42', null),
+      ]) {
+        expect(voiceGreetingFirstName(name, guest: false), first);
+      }
+      expect(voiceGreetingFirstName('Aaron Quirk', guest: true), isNull);
+      final memory = VoiceGreetingMemory();
+      final ended = DateTime(2026, 12, 16, 10).millisecondsSinceEpoch;
+      memory.ended(chatKey: 'a', nowMs: ended);
+      expect(
+        plain(['returning']),
+        contains(memory.choose(chatKey: 'a', nowMs: ended + 19 * 60000)),
+      );
+      for (final (chat, later) in const [('a', 21), ('b', 1)]) {
+        expect(
+          plain(['returning']),
+          isNot(
+            contains(
+              memory.choose(chatKey: chat, nowMs: ended + later * 60000),
+            ),
+          ),
+        );
+      }
+    });
+
+    test('rings until its media and the held greeting are both ready, in '
+        'either order, then answers once', () async {
+      for (final greetingFirst in [false, true]) {
+        final h = voiceCallHarness();
+        if (greetingFirst) h.s.startGate = Completer();
+        final start = h.c.start();
+        expect(h.c.state.phase, VoiceModePhase.preparing);
+        if (greetingFirst) {
+          await settleVoice();
+          await settleVoice();
+          h.s.events_.add(ready);
+          await settleVoice();
+          expect(h.c.state.phase, VoiceModePhase.calling);
+          h.s.startGate!.complete(
+            const VoiceStartView(answerSdp: 'v=0', expiresAt: 0),
+          );
+        }
+        await start;
+        await settleVoice();
+        if (!greetingFirst) {
+          expect(h.c.state.phase, VoiceModePhase.calling);
+          expect(h.c.state.startedAt, isNull);
+          expect(h.s.log, isNot(contains('control:begin')));
+          // A live state before greeting-ready doesn't answer a call that
+          // sent a greeting: only greeting-ready does, with begin.
+          h.s.events_.add(
+            const VoiceEventView.state(callId: callId, state: 'listening'),
+          );
+          await settleVoice();
+          expect(h.c.state.phase, VoiceModePhase.calling);
+          expect(h.p.log, isNot(contains('ring-stop')));
+          h.s.events_.add(ready);
+          await settleVoice();
+        }
+        expect(h.p.log.where((e) => e == 'ring'), hasLength(1));
+        expect(h.s.greetingSent, contains('Aaron'));
+        expect(h.c.state.phase, VoiceModePhase.speaking);
+        expect(h.c.state.startedAt, isNotNull);
+        // Nothing the person said while it rang was sent; the ring stops
+        // before the microphone opens, and no connected chirp plays.
+        final log = h.p.log;
+        expect(log.indexOf('mic:false'), lessThan(log.indexOf('ring-stop')));
+        expect(log.indexOf('ring-stop'), lessThan(log.indexOf('mic:true')));
+        expect(log, isNot(contains('cue')));
+        h.s.events_.add(ready);
+        await settleVoice();
+        expect(h.s.log.where((e) => e == 'control:begin'), hasLength(1));
+        await h.c.end();
+      }
+    });
+
+    test('any end stops the ring; a late ready, a second tap or a reconnect '
+        'never greets', () async {
+      final preparing = voiceCallHarness();
+      preparing.s.capsGate = Completer();
+      unawaited(preparing.c.start());
+      unawaited(preparing.c.start());
+      await settleVoice();
+      await preparing.c.end();
+      preparing.s.capsGate!.complete(
+        const VoiceCapabilitiesView(
+          available: true,
+          modelOnComputer: true,
+          iceServers: [],
+          relayOnly: false,
+          answerOnReady: true,
+        ),
+      );
+      await settleVoice();
+      expect(preparing.s.log, ['capabilities']);
+      expect(preparing.p.log, isNot(contains('ring')));
+
+      final ringing = voiceCallHarness();
+      await ringing.c.start();
+      await ringing.c.end();
+      expect(ringing.p.log, containsAllInOrder(['ring', 'ring-stop', 'end']));
+      expect(ringing.s.log, contains('hangup'));
+      ringing.s.events_.add(ready);
+      await settleVoice();
+      expect(ringing.s.log, isNot(contains('control:begin')));
+      expect(ringing.c.state.phase, VoiceModePhase.idle);
+
+      final answered = voiceCallHarness();
+      await answered.c.start();
+      final first = answered.s.greetingSent;
+      answered.s.events_.add(ready);
+      await settleVoice();
+      for (final state in ['connecting', 'listening']) {
+        answered.s.events_.add(
+          VoiceEventView.state(callId: callId, state: state),
+        );
+      }
+      await settleVoice();
+      expect(answered.p.log.where((e) => e == 'ring'), hasLength(1));
+      expect(answered.s.log.where((e) => e == 'control:begin'), hasLength(1));
+      await answered.c.end();
+      // The next call is a new attempt with a different line.
+      await answered.c.start();
+      expect(answered.s.greetingSent, isNot(first));
+      await answered.c.end();
+    });
+
+    test('gives up after ringing for 45 seconds, and ends when the computer '
+        'refuses to begin', () async {
+      final unanswered = voiceCallHarness();
+      await unanswered.c.start();
+      unanswered.t.advance(const Duration(seconds: 44));
+      expect(unanswered.c.state.phase, VoiceModePhase.calling);
+      unanswered.t.advance(const Duration(seconds: 1));
+      await settleVoice();
+      expect(unanswered.c.state.issue?.code, 'connect_timeout');
+      expect(unanswered.p.log, contains('ring-stop'));
+      expect(unanswered.s.log, contains('hangup'));
+
+      final refused = voiceCallHarness();
+      refused.s.refuseBegin = true;
+      await refused.c.start();
+      refused.s.events_.add(ready);
+      await settleVoice();
+      await settleVoice();
+      expect(refused.c.state.phase, VoiceModePhase.idle);
+      expect(refused.c.state.issue?.code, 'media_failed');
+    });
+
+    test('answers an older computer on its first live state, sending no '
+        'greeting', () async {
+      final h = voiceCallHarness(answerOnReady: false);
+      await h.c.start();
+      expect(h.s.greetingSent, isNull);
+      expect(h.c.state.phase, VoiceModePhase.calling);
+      h.s.events_.add(
+        const VoiceEventView.state(callId: callId, state: 'speaking'),
+      );
+      await settleVoice();
+      expect(h.c.state.phase, VoiceModePhase.speaking);
+      expect(h.c.state.startedAt, isNotNull);
+      expect(h.p.log, containsAllInOrder(['ring', 'ring-stop', 'mic:true']));
+      expect(h.s.log, isNot(contains('control:begin')));
+      await h.c.end();
+    });
+
+    testWidgets('shows an outgoing call at phone width, then the answered '
+        'call with the focal in place', (tester) async {
+      tester.view.physicalSize = const Size(390 * 3, 844 * 3);
+      tester.view.devicePixelRatio = 3;
+      addTearDown(tester.view.reset);
+      final h = voiceCallHarness();
+      await tester.runAsync(h.c.start);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.light,
+          home: Scaffold(
+            body: Column(
+              children: [
+                Expanded(
+                  child: VoiceModeView(
+                    controller: h.c,
+                    title: 'Fix the flaky test',
+                    agentName: 'Orchestrator',
+                    identity: const VoiceModeIdentity(
+                      bot: BotIdentityView(
+                        botId: 'app-advisor',
+                        name: 'Orchestrator',
+                        glyph: BotGlyphView.default_(),
+                      ),
+                      projectId: 'app-advisor',
+                      size: 132,
+                    ),
+                    onMinimize: () {},
+                  ),
+                ),
+                VoiceModeBar(
+                  controller: h.c,
+                  identity: const SizedBox.square(dimension: 24),
+                  agentName: 'Orchestrator',
+                  onExpand: () {},
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.byKey(const ValueKey('voice-mode-calling-name')), findsOne);
+      expect(find.text('Calling…'), findsOneWidget);
+      expect(find.text('Calling Orchestrator…'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('voice-mode-calling-halo')),
+        findsWidgets,
+      );
+      final focal = find.byKey(const ValueKey('voice-mode-focal')).first;
+      final before = tester.getCenter(focal);
+      h.s.events_
+        ..add(ready)
+        ..add(
+          const VoiceEventView.caption(
+            callId: callId,
+            assistant: true,
+            text: 'Good morning, Aaron. What is on your mind?',
+            isFinal: false,
+          ),
+        );
+      await tester.runAsync(settleVoice);
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(
+        find.byKey(const ValueKey('voice-mode-calling-name')),
+        findsNothing,
+      );
+      expect(
+        find.text('Good morning, Aaron. What is on your mind?'),
+        findsWidgets,
+      );
+      expect(tester.getCenter(focal), before);
+      expect(tester.takeException(), isNull);
+      await tester.runAsync(h.c.end);
+      await tester.pumpWidget(const SizedBox());
+    });
+  });
+
   group('Computer connect Orchestrator picture', () {
     const url = 'https://storage.example/bot-avatars/p/abc.png';
 
@@ -127,6 +449,84 @@ void main() {
         expect(find.byType(ClipOval), findsNothing);
       });
     }
+
+    testWidgets('draws every Bot glyph and the voice mark as a circle', (
+      tester,
+    ) async {
+      // A 1x1 PNG.
+      const png =
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==';
+      final round = find.byWidgetPredicate(
+        (widget) =>
+            widget is Container &&
+            widget.decoration is BoxDecoration &&
+            (widget.decoration! as BoxDecoration).shape == BoxShape.circle,
+      );
+      Future<void> pump(Widget child) => tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.dark,
+          home: Center(child: child),
+        ),
+      );
+      for (final glyph in const [
+        BotGlyphView.default_(),
+        BotGlyphView.icon(
+          name: 'rocket',
+          color: BotColorView.theme(key: 'categorical-3'),
+        ),
+        BotGlyphView.emoji(
+          emoji: '🦊',
+          color: BotColorView.theme(key: 'neutral'),
+        ),
+        // Bytes that don't decode draw the default mark, still round.
+        BotGlyphView.image(mediaType: 'image/png', data: '%%%'),
+      ]) {
+        await pump(BotGlyph(value: glyph, size: 40));
+        expect(round, findsOneWidget, reason: '$glyph');
+        expect(tester.getSize(round), const Size.square(40));
+      }
+      await pump(
+        const BotGlyph(
+          value: BotGlyphView.image(mediaType: 'image/png', data: png),
+          size: 40,
+        ),
+      );
+      expect(
+        find.descendant(
+          of: find.byType(ClipOval),
+          matching: find.byType(Image),
+        ),
+        findsOneWidget,
+      );
+      // The product mark, for a chat without a Bot.
+      await pump(
+        const VoiceModeIdentity(bot: null, projectId: 'project-1', size: 40),
+      );
+      expect(
+        find.descendant(
+          of: find.byType(ClipOval),
+          matching: find.byType(Image),
+        ),
+        findsOneWidget,
+      );
+      expect(tester.getSize(find.byType(ClipOval)), const Size.square(40));
+      // A drawer row's picture that hasn't loaded keeps the avatar's circle
+      // and size, so nothing moves or changes shape when it arrives.
+      await pump(
+        Material(
+          child: HomeNavigationDrawerRow(
+            glyph: CanopyGlyph.orbit,
+            label: 'Juniper',
+            selected: false,
+            onTap: () {},
+            avatar: const BotGlyphView.imageUrl(url: url),
+          ),
+        ),
+      );
+      expect(round, findsOneWidget);
+      expect(tester.getSize(round), const Size.square(32));
+      expect(tester.takeException(), isNull);
+    });
   });
 
   group('Computer connect overview against a newer desktop', () {

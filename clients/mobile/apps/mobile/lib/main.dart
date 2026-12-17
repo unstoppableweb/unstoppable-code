@@ -826,7 +826,7 @@ class AuthGate extends StatelessWidget {
     // which of the two org-less screens a mode gets decides whether a
     // create-organization CTA is offered, and that mapping is worth a test.
     final hasTeams = auth.organizations.isNotEmpty;
-    final tabs = homeTabsForShellMode(mode, hasTeams: hasTeams);
+    final tabs = homeTabsForShellMode(mode);
     final landingTab = landingTabForShellMode(mode);
     final membersTab = membersTabForShellMode(mode, hasTeams: hasTeams);
     final shell = switch (mode) {
@@ -870,8 +870,9 @@ class AuthGate extends StatelessWidget {
       ),
       // Personal (CAN-4429): the full shell, without the org-scoped view
       // models for the same reason as above. Activity shows the viewer's own
-      // work from the Personal organization (CAN-3715); the other
-      // organization destinations ask the user to choose an organization.
+      // work from the Personal organization (CAN-3715); Statistics is left
+      // out, and Members asks an account with teams to choose an
+      // organization.
       // The key differs from every organization's, so a switch rebuilds the
       // shell and closes a chat from the previous context. It includes the
       // Personal organization, so a promoted one rebuilds its providers.
@@ -973,6 +974,8 @@ class AuthGate extends StatelessWidget {
             sessionToken: _sessionStore.currentToken,
             twoFactorProof: _sessionStore.currentTwoFactorProof,
             enabled: auth.hasAccount && AppConfig.hasAuthApiConfig,
+            displayName: auth.user?.name,
+            guest: auth.user?.isAnonymous ?? true,
             child: PushTapBinding(
               coordinator: _pushMessageCoordinator,
               child: DesktopAppPromptBinding(child: child),

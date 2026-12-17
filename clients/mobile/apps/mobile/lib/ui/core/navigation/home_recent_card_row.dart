@@ -7,6 +7,7 @@ import 'package:mobile/ui/core/design_tokens.dart';
 import 'package:mobile/ui/core/format.dart';
 import 'package:mobile/ui/core/typography.dart';
 import 'package:mobile/ui/core/workspaces/project_tint.dart';
+import 'package:mobile/ui/core/orchestrator_glyph.dart';
 import 'home_recent_chat_row.dart';
 import 'home_recent_chats.dart';
 
@@ -134,33 +135,22 @@ class HomeRecentCardRow extends StatelessWidget {
 }
 
 /// The chat's kind on its project's tint; an Orchestrator chat shows its
-/// avatar on a neutral tile.
+/// avatar, or its default mark, in a circle the tile's size.
 class _KindTile extends StatelessWidget {
   const _KindTile({required this.entry});
   final HomeRecentChat entry;
 
   @override
   Widget build(BuildContext context) {
-    final tint = ProjectTint.of(context, entry.projectColor);
     if (entry.kind == RecentChatKind.orchestrator || entry.avatar != null) {
-      return DecoratedBox(
-        decoration: BoxDecoration(
-          color: tint.fill,
-          borderRadius: BorderRadius.circular(
-            HomeRecentCardRow.tileSize * 0.31,
-          ),
-        ),
-        child: SizedBox.square(
-          dimension: HomeRecentCardRow.tileSize,
-          child: Center(
-            child: RecentChatIcon(kind: entry.kind, avatar: entry.avatar),
-          ),
-        ),
+      return OrchestratorAvatar(
+        avatar: entry.avatar,
+        size: HomeRecentCardRow.tileSize,
       );
     }
     return ProjectGlyphTile(
       glyph: recentChatGlyph(entry.kind),
-      tint: tint,
+      tint: ProjectTint.of(context, entry.projectColor),
       size: HomeRecentCardRow.tileSize,
     );
   }

@@ -791,6 +791,7 @@ abstract class CoreBridgeApi extends BaseApi {
     required String callId,
     required String offerSdp,
     required VoiceChatTarget target,
+    String? greeting,
   });
 
   int crateApiWorktreesWorktreesServiceBegin({
@@ -6467,6 +6468,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
     required String callId,
     required String offerSdp,
     required VoiceChatTarget target,
+    String? greeting,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -6479,6 +6481,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           sse_encode_String(callId, serializer);
           sse_encode_String(offerSdp, serializer);
           sse_encode_box_autoadd_voice_chat_target(target, serializer);
+          sse_encode_opt_String(greeting, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -6491,7 +6494,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           decodeErrorData: sse_decode_core_failure,
         ),
         constMeta: kCrateApiVoiceVoiceServiceStartConstMeta,
-        argValues: [that, callId, offerSdp, target],
+        argValues: [that, callId, offerSdp, target, greeting],
         apiImpl: this,
       ),
     );
@@ -6500,7 +6503,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   TaskConstMeta get kCrateApiVoiceVoiceServiceStartConstMeta =>
       const TaskConstMeta(
         debugName: "VoiceService_start",
-        argNames: ["that", "callId", "offerSdp", "target"],
+        argNames: ["that", "callId", "offerSdp", "target", "greeting"],
       );
 
   @override
@@ -13834,8 +13837,8 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
   VoiceCapabilitiesView dco_decode_voice_capabilities_view(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 7)
-      throw Exception('unexpected arr length: expect 7 but see ${arr.length}');
+    if (arr.length != 8)
+      throw Exception('unexpected arr length: expect 8 but see ${arr.length}');
     return VoiceCapabilitiesView(
       available: dco_decode_bool(arr[0]),
       reason: dco_decode_opt_String(arr[1]),
@@ -13844,6 +13847,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
       modelOnComputer: dco_decode_bool(arr[4]),
       iceServers: dco_decode_list_ice_server_view(arr[5]),
       relayOnly: dco_decode_bool(arr[6]),
+      answerOnReady: dco_decode_bool(arr[7]),
     );
   }
 
@@ -13900,6 +13904,8 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
         return VoiceEventView_SpeechModels(
           dco_decode_box_autoadd_speech_models_view(raw[1]),
         );
+      case 5:
+        return VoiceEventView_GreetingReady(callId: dco_decode_String(raw[1]));
       default:
         throw Exception("unreachable");
     }
@@ -23127,6 +23133,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
     var var_modelOnComputer = sse_decode_bool(deserializer);
     var var_iceServers = sse_decode_list_ice_server_view(deserializer);
     var var_relayOnly = sse_decode_bool(deserializer);
+    var var_answerOnReady = sse_decode_bool(deserializer);
     return VoiceCapabilitiesView(
       available: var_available,
       reason: var_reason,
@@ -23135,6 +23142,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
       modelOnComputer: var_modelOnComputer,
       iceServers: var_iceServers,
       relayOnly: var_relayOnly,
+      answerOnReady: var_answerOnReady,
     );
   }
 
@@ -23209,6 +23217,9 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
           deserializer,
         );
         return VoiceEventView_SpeechModels(var_field0);
+      case 5:
+        var var_callId = sse_decode_String(deserializer);
+        return VoiceEventView_GreetingReady(callId: var_callId);
       default:
         throw UnimplementedError('');
     }
@@ -31648,6 +31659,7 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
     sse_encode_bool(self.modelOnComputer, serializer);
     sse_encode_list_ice_server_view(self.iceServers, serializer);
     sse_encode_bool(self.relayOnly, serializer);
+    sse_encode_bool(self.answerOnReady, serializer);
   }
 
   @protected
@@ -31717,6 +31729,9 @@ class CoreBridgeApiImpl extends CoreBridgeApiImplPlatform
       case VoiceEventView_SpeechModels(field0: final field0):
         sse_encode_i_32(4, serializer);
         sse_encode_box_autoadd_speech_models_view(field0, serializer);
+      case VoiceEventView_GreetingReady(callId: final callId):
+        sse_encode_i_32(5, serializer);
+        sse_encode_String(callId, serializer);
     }
   }
 
@@ -33394,16 +33409,19 @@ class VoiceServiceImpl extends RustOpaque implements VoiceService {
   Future<void> hangup({required String callId}) => CoreBridge.instance.api
       .crateApiVoiceVoiceServiceHangup(that: this, callId: callId);
 
-  /// Offers the phone's media for a call with `target`'s chat.
+  /// Offers the phone's media for a call with `target`'s chat. Send
+  /// `greeting` only when the capabilities say `answer_on_ready`.
   Future<VoiceStartView> start({
     required String callId,
     required String offerSdp,
     required VoiceChatTarget target,
+    String? greeting,
   }) => CoreBridge.instance.api.crateApiVoiceVoiceServiceStart(
     that: this,
     callId: callId,
     offerSdp: offerSdp,
     target: target,
+    greeting: greeting,
   );
 }
 

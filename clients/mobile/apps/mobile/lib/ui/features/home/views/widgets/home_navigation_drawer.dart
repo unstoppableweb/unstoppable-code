@@ -32,13 +32,16 @@ import 'package:mobile/ui/core/navigation/home_orchestrator_destination.dart';
 /// are pinned along the bottom edge above the list and stay put while the rows
 /// scroll underneath: the Settings button, which opens Settings, on the right,
 /// and, only for a host without [computers], the Chat button on the left
-/// (CAN-2930); with computers, a computer row opens Home. The [settingsHomeTabs] get no
-/// row either; Settings lists them (CAN-3558).
+/// (CAN-2930); with computers, a computer row opens Home. Members, the only
+/// one of the [settingsHomeTabs], gets no row either; Settings lists it
+/// (CAN-3558).
 ///
-/// The menu switches computers, agents and organizations (CAN-10067): after
-/// the context row, a Computers section lists [computers] with their
-/// connection, and a tap shows that computer on Home; the destination rows
-/// (the Orchestrator) follow under Agents. Recent chats live on Home.
+/// The menu switches computers, agents and organizations (CAN-10067): the
+/// [contextHomeTabs] (Timeline and Statistics) sit directly under the context
+/// row they are scoped to; then a Computers section lists [computers] with
+/// their connection, and a tap shows that computer on Home; the remaining
+/// destination rows (the Orchestrator) follow under Agents. Recent chats live
+/// on Home.
 class HomeNavigationDrawer extends StatelessWidget {
   const HomeNavigationDrawer({
     required this.tabs,
@@ -94,6 +97,11 @@ class HomeNavigationDrawer extends StatelessWidget {
       tab == HomeTab.chat ||
       tab == HomeTab.account ||
       settingsHomeTabs.contains(tab);
+
+  /// Destinations listed under Agents: every row but the [contextHomeTabs],
+  /// which follow the context row instead.
+  static bool _isAgentRow(HomeTab tab) =>
+      !_hasNoRow(tab) && !contextHomeTabs.contains(tab);
 
   /// Shared with the shell behind the rounded content card, so its exposed
   /// corners blend into the menu even beyond the panel's bounds.
@@ -237,6 +245,8 @@ class HomeNavigationDrawer extends StatelessWidget {
           },
         ),
         ?contextRow,
+        for (final tab in contextHomeTabs)
+          if (tabs.contains(tab)) _tabRow(context, tab),
         if (computers case final computers?) ...[
           _SectionHeader(
             key: const ValueKey('home-computers-header'),
@@ -262,34 +272,33 @@ class HomeNavigationDrawer extends StatelessWidget {
               onTap: onConnectComputer!,
             ),
         ],
-        if (tabs.any((tab) => !_hasNoRow(tab)) && computers != null)
+        if (tabs.any(_isAgentRow) && computers != null)
           const _SectionHeader(
             key: ValueKey('home-agents-header'),
             label: 'Agents',
           ),
         for (final tab in tabs)
-          if (!_hasNoRow(tab))
-            Padding(
-              padding: const EdgeInsets.only(bottom: 4),
-              child: HomeNavigationDrawerRow(
-                key: ValueKey('home-nav-${tab.name}'),
-                glyph: glyphFor(tab),
-                avatar: tab == HomeTab.advisor
-                    ? HomeOrchestratorDestination.maybeOf(context)?.glyph
-                    : null,
-                label: labelFor(
-                  tab,
-                  orchestratorName: HomeOrchestratorDestination.maybeOf(
-                    context,
-                  )?.name,
-                ),
-                selected: tab == selectedTab,
-                onTap: () => onSelected(tab),
-              ),
-            ),
+          if (_isAgentRow(tab)) _tabRow(context, tab),
       ],
     );
   }
+
+  Widget _tabRow(BuildContext context, HomeTab tab) => Padding(
+    padding: const EdgeInsets.only(bottom: 4),
+    child: HomeNavigationDrawerRow(
+      key: ValueKey('home-nav-${tab.name}'),
+      glyph: glyphFor(tab),
+      avatar: tab == HomeTab.advisor
+          ? HomeOrchestratorDestination.maybeOf(context)?.glyph
+          : null,
+      label: labelFor(
+        tab,
+        orchestratorName: HomeOrchestratorDestination.maybeOf(context)?.name,
+      ),
+      selected: tab == selectedTab,
+      onTap: () => onSelected(tab),
+    ),
+  );
 
   /// The destination's name, shared with Settings' rows for the
   /// [settingsHomeTabs]. The Orchestrator's is the selected computer's name
@@ -331,8 +340,8 @@ class HomeNavigationDrawerRow extends StatelessWidget {
 
   final CanopyGlyph glyph;
 
-  /// A Bot avatar drawn in place of [glyph]: the Orchestrator's picked
-  /// avatar (CAN-10020).
+  /// A Bot avatar drawn in place of [glyph] and its tile, as a circle the
+  /// tile's size: the Orchestrator's picked avatar (CAN-10020).
   final BotGlyphView? avatar;
   final String label;
   final bool selected;
@@ -342,17 +351,14 @@ class HomeNavigationDrawerRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = AppColors.of(context);
     final ink = selected ? colors['fg-accent'] : colors.foregroundSecondary;
+    final icon = CanopyIcon(glyph: glyph, size: 20, tint: ink);
+    final avatar = this.avatar;
     return _DrawerRowSurface(
       selected: selected,
       onTap: onTap,
-      leading: _DrawerGlyphTile(
-        selected: selected,
-        child: OrchestratorGlyph(
-          avatar: avatar,
-          size: 20,
-          fallback: CanopyIcon(glyph: glyph, size: 20, tint: ink),
-        ),
-      ),
+      leading: avatar == null
+          ? _DrawerGlyphTile(selected: selected, child: icon)
+          : OrchestratorAvatar(avatar: avatar, size: _DrawerGlyphTile.side),
       title: label,
     );
   }
@@ -448,6 +454,8 @@ class _DrawerRowSurface extends StatelessWidget {
 class _DrawerGlyphTile extends StatelessWidget {
   const _DrawerGlyphTile({required this.selected, required this.child});
 
+  static const double side = 32;
+
   final bool selected;
   final Widget child;
 
@@ -459,7 +467,10 @@ class _DrawerGlyphTile extends StatelessWidget {
         color: selected ? colors['bg-accent-muted'] : colors['bg-muted'],
         borderRadius: BorderRadius.circular(AppRadii.md + 1),
       ),
-      child: SizedBox.square(dimension: 32, child: Center(child: child)),
+      child: SizedBox.square(
+        dimension: side,
+        child: Center(child: child),
+      ),
     );
   }
 }

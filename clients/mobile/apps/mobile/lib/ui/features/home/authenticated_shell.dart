@@ -65,20 +65,17 @@ AuthenticatedShellMode resolveAuthenticatedShellMode({
       : AuthenticatedShellMode.noOrganization;
 }
 
-/// The side-menu destinations [mode] should show. [hasTeams] says whether the
-/// account belongs to any team organization: Personal without one has no
-/// organization to choose for Usage, so it leaves Usage out.
-List<HomeTab> homeTabsForShellMode(
-  AuthenticatedShellMode mode, {
-  required bool hasTeams,
-}) => switch (mode) {
-  AuthenticatedShellMode.organization => organizationHomeTabs,
-  AuthenticatedShellMode.personal =>
-    hasTeams ? organizationHomeTabs : personalHomeTabs,
-  AuthenticatedShellMode.noOrganization ||
-  AuthenticatedShellMode.organizationsUnavailable => noOrganizationHomeTabs,
-  AuthenticatedShellMode.guest => guestHomeTabs,
-};
+/// The side-menu destinations [mode] should show. Personal leaves Statistics
+/// out, with or without team organizations: the menu lists it under the
+/// context picker, and Personal has no statistics of its own yet.
+List<HomeTab> homeTabsForShellMode(AuthenticatedShellMode mode) =>
+    switch (mode) {
+      AuthenticatedShellMode.organization => organizationHomeTabs,
+      AuthenticatedShellMode.personal => personalHomeTabs,
+      AuthenticatedShellMode.noOrganization ||
+      AuthenticatedShellMode.organizationsUnavailable => noOrganizationHomeTabs,
+      AuthenticatedShellMode.guest => guestHomeTabs,
+    };
 
 /// Computer Connect is the signed-in landing page in every account context.
 HomeTab landingTabForShellMode(AuthenticatedShellMode mode) =>

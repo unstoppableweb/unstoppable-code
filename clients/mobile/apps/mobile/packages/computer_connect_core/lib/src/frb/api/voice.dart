@@ -37,11 +37,13 @@ abstract class VoiceService implements RustOpaqueInterface {
   /// Ends the call. Handed-off work keeps running.
   Future<void> hangup({required String callId});
 
-  /// Offers the phone's media for a call with `target`'s chat.
+  /// Offers the phone's media for a call with `target`'s chat. Send
+  /// `greeting` only when the capabilities say `answer_on_ready`.
   Future<VoiceStartView> start({
     required String callId,
     required String offerSdp,
     required VoiceChatTarget target,
+    String? greeting,
   });
 }
 
@@ -148,6 +150,10 @@ class VoiceCapabilitiesView {
   final List<IceServerView> iceServers;
   final bool relayOnly;
 
+  /// The computer takes a greeting in `start`, sends `GreetingReady` once
+  /// it can play it, and waits for `VoiceControl::Begin`.
+  final bool answerOnReady;
+
   const VoiceCapabilitiesView({
     required this.available,
     this.reason,
@@ -156,6 +162,7 @@ class VoiceCapabilitiesView {
     required this.modelOnComputer,
     required this.iceServers,
     required this.relayOnly,
+    required this.answerOnReady,
   });
 
   @override
@@ -166,7 +173,8 @@ class VoiceCapabilitiesView {
       modelLabel.hashCode ^
       modelOnComputer.hashCode ^
       const DeepCollectionEquality().hash(iceServers) ^
-      relayOnly.hashCode;
+      relayOnly.hashCode ^
+      answerOnReady.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -179,7 +187,8 @@ class VoiceCapabilitiesView {
           modelLabel == other.modelLabel &&
           modelOnComputer == other.modelOnComputer &&
           const DeepCollectionEquality().equals(iceServers, other.iceServers) &&
-          relayOnly == other.relayOnly;
+          relayOnly == other.relayOnly &&
+          answerOnReady == other.answerOnReady;
 }
 
 /// The chat a call talks to; its agent receives the call's handoffs.
@@ -208,7 +217,14 @@ class VoiceChatTarget {
           chatId == other.chatId;
 }
 
-enum VoiceControl { mute, unmute, stopSpeaking }
+enum VoiceControl {
+  mute,
+  unmute,
+  stopSpeaking,
+
+  /// Answers a call started with a greeting, after `GreetingReady`.
+  begin,
+}
 
 @freezed
 sealed class VoiceEventView with _$VoiceEventView {
@@ -238,6 +254,10 @@ sealed class VoiceEventView with _$VoiceEventView {
   }) = VoiceEventView_Handoff;
   const factory VoiceEventView.speechModels(SpeechModelsView field0) =
       VoiceEventView_SpeechModels;
+
+  /// A call started with a greeting can speak now. Once per call.
+  const factory VoiceEventView.greetingReady({required String callId}) =
+      VoiceEventView_GreetingReady;
 }
 
 enum VoiceHandoffAnswer { confirm, decline }
