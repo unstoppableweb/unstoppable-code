@@ -257,6 +257,29 @@ export default class FileScopedTimersEnvironment extends TestEnvironment {
     Object.assign(legacyApis, fileTimers);
     clearFakeTimersBeforeUninstall(this.fakeTimersModern);
     forgetRestoredSpies(this.moduleMocker);
+    /*
+     * Opt-in, with the docblock `@jest-environment-options
+     * {"cancelRealTimersPerDescribe": true}`: a module singleton's real timer
+     * holds its module set until the file ends, so a file that relaunches
+     * main in every top-level describe keeps each set alive (CAN-9907).
+     * Cancel the file's real timers as each top-level describe ends. Only an
+     * opted-in file gets the handler: Jest awaits it on every event, which
+     * would shift other files' microtask order.
+     */
+    const options = args[0].projectConfig.testEnvironmentOptions;
+    if (options['cancelRealTimersPerDescribe'] !== true) return;
+    const cancelAtTopLevelDescribeEnd = (event: {
+      name: string;
+      describeBlock?: { parent?: { parent?: unknown } };
+    }): void => {
+      const parent = event.describeBlock?.parent;
+      // Only Jest's root block has no parent.
+      if (event.name !== 'run_describe_finish' || parent === undefined) return;
+      if (parent.parent !== undefined) return;
+      for (const timer of pending) clearTimeout(timer);
+      pending.clear();
+    };
+    Reflect.set(this, 'handleTestEvent', cancelAtTopLevelDescribeEnd);
   }
 
   override async teardown(): Promise<void> {

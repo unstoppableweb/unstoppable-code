@@ -6,7 +6,6 @@ import {
   CustomizeInstalledRow,
   CustomizeRowSplitButton,
   CustomizeWorksWithChips,
-  InstalledItemStatusPicker,
   CustomizeInstalledUnavailable,
   CustomizeRowMenu,
   HarnessCatchUpNotice,
@@ -18,19 +17,16 @@ import {
   HelpHint,
   ITEM_STATE_LABEL_CLASS,
   StatusToneText,
-  type ItemStateTone,
   type CustomizeBreadcrumbItem,
   type HarnessCatchUpNoticeState,
   type CustomizeRowSplitAction,
 } from '@canopy/ui-shared/components';
 import type { HarnessCompatibility } from '@canopy/protocol/plugins';
 import { mcpRowHealthModel } from '@canopy/ui-shared/lib/mcp-row-health';
-import { badgeClassName } from '@canopy/ui-shared/lib/badge';
 import { CURATED_PLUGIN_LOGOS } from '@canopy/ui-shared/lib/curated-plugin-logos';
 import type {
   UnifiedEntryAlternative,
   UnifiedEntryHarnessRow,
-  UnifiedEntryPlacement,
   UnifiedPluginEntry,
 } from '@canopy/ui-shared/lib/unified-plugin-entry';
 import {
@@ -221,12 +217,12 @@ const LAB_ROW_ACTIONS: readonly {
   },
 ];
 
-const LAB_STATUS_ITEMS = [
+export const LAB_STATUS_ITEMS = [
   { id: 'details', label: 'Open details', onSelect: noop },
   { id: 'remove', label: 'Remove…', destructive: true, onSelect: noop },
 ] as const;
 
-function labStatus(
+export function labStatus(
   status: 'active' | 'available' | 'disabled',
   name: string,
 ): CustomizeRowSplitAction {
@@ -239,7 +235,7 @@ function labStatus(
   };
 }
 
-function labEntry(
+export function labEntry(
   id: string,
   fields: Partial<UnifiedPluginEntry> & Pick<UnifiedPluginEntry, 'name'>,
 ): UnifiedPluginEntry {
@@ -278,7 +274,7 @@ const LAB_PHOTO_AVATAR = `data:image/svg+xml;utf8,${encodeURIComponent(
 )}`;
 
 /** Harness rows as a host computes them, for the harness chip cases. */
-function labHarnessRows(
+export function labHarnessRows(
   rows: Readonly<
     Record<string, 'Installed' | 'Not installed' | 'Not supported'>
   >,
@@ -315,26 +311,12 @@ const LAB_SLACK_CLAUDE_COPY: UnifiedEntryAlternative = {
   }),
 };
 
-/** The label colors before Sergii's "only the icon is colored" rule. */
-const LAB_COLORED_STATE_TEXT: Readonly<Record<ItemStateTone, string>> = {
-  active: 'fg-success-strong',
-  available: 'fg-primary',
-  disabled: 'fg-tertiary',
-  unavailable: 'fg-tertiary',
-  add: 'fg-primary',
-  run: 'fg-primary',
-  installed: 'fg-secondary',
-  'sign-in': 'fg-warning',
-  failed: 'fg-destructive',
-  update: 'fg-secondary',
-};
-
 /** The shared logo with the lab's data URIs read as remote logos. */
 function LabRemoteLogo(props: McpServerLogoProps): JSX.Element {
   return <McpServerLogo {...props} useRemoteLogo={(url) => url} />;
 }
 
-const LAB_MCP = {
+export const LAB_MCP = {
   kind: 'app',
   origin: 'curated',
   typeLabel: 'MCP server',
@@ -797,23 +779,15 @@ export function CustomizePartsSpecimen(): JSX.Element {
             ] as const
           ).map((tone) => (
             <SpecimenCell key={tone} label={tone}>
-              <span className="flex flex-col gap-1 text-xs">
-                <span className="flex items-center gap-1.5">
-                  <span className="fg-tertiary">Before</span>
-                  <ItemStateMark tone={tone} />
-                  <span className={LAB_COLORED_STATE_TEXT[tone]}>{tone}</span>
-                </span>
-                <span className="flex items-center gap-1.5">
-                  <span className="fg-tertiary">After</span>
-                  <ItemStateMark tone={tone} />
-                  <span className={ITEM_STATE_LABEL_CLASS[tone]}>{tone}</span>
-                </span>
+              <span className="flex items-center gap-1.5 text-xs">
+                <ItemStateMark tone={tone} />
+                <span className={ITEM_STATE_LABEL_CLASS[tone]}>{tone}</span>
               </span>
             </SpecimenCell>
           ))}
         </SpecimenGrid>
       </SpecimenPanel>
-      <SpecimenPanel title="Status text: colored icon, plain text (before / after)">
+      <SpecimenPanel title="Status text: colored icon, plain text">
         <SpecimenGrid min={180}>
           {(
             [
@@ -825,8 +799,7 @@ export function CustomizePartsSpecimen(): JSX.Element {
             ] as const
           ).map(([tone, label]) => (
             <SpecimenCell key={label} label={label}>
-              <span className="flex flex-col gap-1 text-xs">
-                <span className={badgeClassName(tone)}>{label}</span>
+              <span className="text-xs">
                 <StatusToneText tone={tone}>{label}</StatusToneText>
               </span>
             </SpecimenCell>
@@ -870,128 +843,6 @@ export function CustomizePartsSpecimen(): JSX.Element {
           ))}
         </SpecimenGrid>
       </SpecimenPanel>
-      <SpecimenPanel title="Compact MCP rows">
-        <SpecimenGrid min={320}>
-          {(
-            ['desktop', 'account', 'both'] satisfies UnifiedEntryPlacement[]
-          ).flatMap((placement) =>
-            [320, 420].map((width) => {
-              const entry: UnifiedPluginEntry = {
-                id: `lab-mcp-${placement}-${width}`,
-                kind: 'app',
-                origin: 'installed-standalone',
-                name: 'An MCP server with a long name that truncates before its controls',
-                description: '',
-                categories: [],
-                typeLabel: 'MCP server',
-                components: {
-                  skills: 0,
-                  mcpServers: 1,
-                  commands: 0,
-                  agents: 0,
-                },
-                providerSupport: { claude: true, codex: true },
-                state: 'installed',
-                recommended: false,
-                ref: {
-                  type: 'local-mcp',
-                  serverId: 'lab-mcp',
-                  configId: 'default',
-                },
-                placement,
-              };
-              const checking = placement === 'both';
-              const model = mcpRowHealthModel({ status: 'connected' });
-              return (
-                <SpecimenCell
-                  key={entry.id}
-                  label={`${placement}, ${width}px; hover health for check time`}
-                  wide
-                >
-                  <div className="max-w-full" style={{ width }}>
-                    <CustomizeInstalledRow
-                      entry={entry}
-                      sectionId="installed"
-                      onSelect={noop}
-                      placement={placement}
-                      health={
-                        <McpRowHealth
-                          name={entry.name}
-                          model={
-                            checking
-                              ? { ...model, text: 'Checking…', tone: 'neutral' }
-                              : model
-                          }
-                          checkedLabel="Checked 7m ago"
-                          testId={`lab-row-health-${entry.id}`}
-                        />
-                      }
-                      status={
-                        <span className="flex min-w-28 shrink-0 justify-start">
-                          <InstalledItemStatusPicker
-                            itemName={entry.name}
-                            status="active"
-                            onChange={noop}
-                          />
-                        </span>
-                      }
-                      menuItems={[
-                        {
-                          id: 'test',
-                          label: 'Test connection',
-                          onSelect: noop,
-                          disabled: checking,
-                        },
-                      ]}
-                    />
-                  </div>
-                </SpecimenCell>
-              );
-            }),
-          )}
-        </SpecimenGrid>
-      </SpecimenPanel>
-      <SpecimenPanel title="Installed row Update badge (New Customize)">
-        <SpecimenGrid min={320}>
-          {[
-            { label: 'Update available', name: 'Review changes' },
-            { label: 'Long name truncates before the badge', name: LONG_NAME },
-          ].map(({ label, name }) => {
-            const entry: UnifiedPluginEntry = {
-              id: `lab-update-${name.length}`,
-              kind: 'skill',
-              origin: 'installed-standalone',
-              name,
-              description: '',
-              categories: [],
-              typeLabel: 'Skill',
-              components: { skills: 1, mcpServers: 0, commands: 0, agents: 0 },
-              providerSupport: { claude: true, codex: true },
-              state: 'installed',
-              updateAvailable: true,
-              recommended: false,
-              ref: {
-                type: 'skill',
-                skillName: 'review-changes',
-                sourceId: 'lab',
-              },
-            };
-            return (
-              <SpecimenCell key={entry.id} label={label} wide>
-                <div className="max-w-full" style={{ width: 420 }}>
-                  <CustomizeInstalledRow
-                    entry={entry}
-                    sectionId="installed"
-                    onSelect={noop}
-                    showEntryType
-                    updateBadge
-                  />
-                </div>
-              </SpecimenCell>
-            );
-          })}
-        </SpecimenGrid>
-      </SpecimenPanel>
       <SpecimenPanel title="Recommended MCP row (New Customize search)">
         <SpecimenGrid min={320}>
           {[
@@ -1024,6 +875,7 @@ export function CustomizePartsSpecimen(): JSX.Element {
                     sectionId="all"
                     onSelect={noop}
                     showEntryType
+                    discovery
                     recommended
                   />
                 </div>
@@ -1086,60 +938,8 @@ export function CustomizePartsSpecimen(): JSX.Element {
                     sectionId="installed"
                     onSelect={noop}
                     showEntryType
+                    discovery
                     skillMatch={{ names, moreCount }}
-                  />
-                </div>
-              </SpecimenCell>
-            );
-          })}
-        </SpecimenGrid>
-      </SpecimenPanel>
-      <SpecimenPanel title="Integration row installed line (New Customize)">
-        <SpecimenGrid min={320}>
-          {(
-            [
-              {
-                label: 'One harness, two more copies',
-                harness: 'codex',
-                more: 2,
-              },
-              { label: 'One copy only', harness: 'claude', more: 0 },
-              { label: 'MCP server, one more', harness: undefined, more: 1 },
-            ] as const
-          ).map(({ label, harness, more }) => {
-            const entry: UnifiedPluginEntry = {
-              id: `lab-integration-copies-${label.length}`,
-              kind: harness === undefined ? 'app' : 'plugin',
-              origin: 'marketplace',
-              name: 'PostHog',
-              description: '',
-              categories: [],
-              typeLabel: harness === undefined ? 'MCP server' : 'Plugin',
-              components: { skills: 0, mcpServers: 1, commands: 0, agents: 0 },
-              providerSupport: { claude: true, codex: true },
-              state: 'installed',
-              recommended: false,
-              integrationCopies: {
-                memberIds: ['a', 'b', 'c'].slice(0, more + 1),
-                installed: {
-                  ...(harness !== undefined ? { harness } : {}),
-                  moreCount: more,
-                },
-              },
-              ref: {
-                type: 'marketplace-plugin',
-                marketplaceId: 'lab',
-                pluginName: 'posthog',
-              },
-            };
-            return (
-              <SpecimenCell key={entry.id} label={label} wide>
-                <div className="max-w-full" style={{ width: 420 }}>
-                  <CustomizeInstalledRow
-                    entry={entry}
-                    sectionId="installed"
-                    onSelect={noop}
-                    showEntryType
                   />
                 </div>
               </SpecimenCell>

@@ -105,25 +105,44 @@ export interface BotPinnedMemoryAccess {
 }
 
 /** Storage operations injected into the portable `core.memory.*` handlers. */
+/** `accountId`: the request's `replicaAccountId` (revision 2, CAN-9910). */
 export interface CoreMemoryStorePort {
   saveNote(
     scope: LocalMemoryScopeRequest,
     note: MemoryNoteInput,
     maySave?: () => boolean | Promise<boolean>,
+    accountId?: string,
+    routing?: number,
   ): Promise<string>;
   search(
     scopes: readonly LocalMemoryScopeRequest[],
     query: string,
+    accountId?: string,
   ): Promise<MemorySearchHit[]>;
   readFile(
     scope: LocalMemoryScopeRequest,
     fileKey: string,
+    accountId?: string,
   ): Promise<string | undefined>;
   recordUsage(
     scope: LocalMemoryScopeRequest,
     fileKeys: string[],
+    accountId?: string,
+    routing?: number,
   ): Promise<void>;
-  seedUsage(scope: LocalMemoryScopeRequest, fileKey: string): Promise<void>;
+  seedUsage(
+    scope: LocalMemoryScopeRequest,
+    fileKey: string,
+    accountId?: string,
+    routing?: number,
+  ): Promise<void>;
+  /**
+   * Refuses (throws) once `accountId` is no longer the signed-in account, or
+   * replica routing changed since `routing` ({@link routingMark}).
+   */
+  confirmAccount?(accountId: string, routing?: number): Promise<void>;
+  /** The replica routing version a named read starts under. */
+  routingMark?(): number;
 }
 
 /** Policy and admission answers injected into the portable `core.memory.*` handlers. */
@@ -228,7 +247,11 @@ export interface CoreMemoryHandlersOptions {
 export interface CoreMemoryHandlers {
   readonly queries: {
     'core.memory.search': (
-      params: { scope: CanopyWorkspaceScope; query: string },
+      params: {
+        scope: CanopyWorkspaceScope;
+        query: string;
+        replicaAccountId?: string | undefined;
+      },
       context: CanopyHandlerContext,
     ) => Promise<MemorySearchResult>;
     'core.memory.entry.get': (
@@ -237,6 +260,7 @@ export interface CoreMemoryHandlers {
         memory: MemoryScopeKind;
         projectId?: string;
         fileKey: string;
+        replicaAccountId?: string | undefined;
       },
       context: CanopyHandlerContext,
     ) => Promise<MemoryEntryGetResult>;
@@ -462,8 +486,23 @@ export function createCoreMemoryHandlers(
 
   // A Bot save refused when it was about to commit is not kept for its key,
   // as a refusal at admission is not: a retry is admitted again, and writes
-  // once if the Bot is admitted by then.
+  // once if the Bot is admitted by then. Nor is a named save's refusal.
   const botCommitRefusals = new WeakSet<object>();
+  // A named call (`replicaAccountId`) needs a store that confirms the
+  // account: refused up front elsewhere, rechecked before it answers.
+  const confirmNamed = async (
+    accountId: string | undefined,
+    routing?: number,
+  ): Promise<void> => {
+    if (accountId === undefined) return;
+    if (!store.confirmAccount)
+      throw new CanopyOperationError({
+        kind: 'capability_unavailable',
+        message: 'This host cannot serve a named memory account.',
+        retry: { kind: 'never' },
+      });
+    await store.confirmAccount(accountId, routing);
+  };
   const appends = new KeyedOutcomes<{
     memory: MemoryScopeKind;
     fileKey: string;
@@ -483,6 +522,8 @@ export function createCoreMemoryHandlers(
   return {
     queries: {
       'core.memory.search': async (params, context) => {
+        const routing = store.routingMark?.(); // before policy; named only
+        await confirmNamed(params.replicaAccountId, routing);
         const policy = await admittedPolicy(
           policyPort,
           params.scope,
@@ -502,8 +543,13 @@ export function createCoreMemoryHandlers(
           scopes.push(userScope);
         if (policy.kind === 'scoped' && ownScope !== null)
           scopes.push(ownScope);
+        const use = (
+          scope: LocalMemoryScopeRequest,
+          keys: string[],
+        ): Promise<void> =>
+          store.recordUsage(scope, keys, params.replicaAccountId, routing);
         const hits = await botChecked(
-          () => store.search(scopes, params.query),
+          () => store.search(scopes, params.query, params.replicaAccountId),
           policy.kind === 'bot',
         );
         const keys = (memory: MemoryScopeKind): string[] =>
@@ -517,13 +563,11 @@ export function createCoreMemoryHandlers(
         const userKeys = keys('user');
         const ownKeys = ownScope === null ? [] : keys(ownScope.scope);
         await Promise.all([
-          ...(userKeys.length > 0
-            ? [store.recordUsage(userScope, userKeys)]
-            : []),
+          ...(userKeys.length > 0 ? [use(userScope, userKeys)] : []),
           ...(ownScope !== null && ownKeys.length > 0
             ? [
                 botChecked(
-                  () => store.recordUsage(ownScope, ownKeys),
+                  () => use(ownScope, ownKeys),
                   ownScope.scope === 'bot',
                 ),
               ]
@@ -533,10 +577,14 @@ export function createCoreMemoryHandlers(
           policy.kind === 'bot'
             ? await pinnedSearch(policyPort, store, policy.botId, params.query)
             : [];
+        // A named read answers only if still confirmed after every await.
+        await confirmNamed(params.replicaAccountId, routing);
         return { hits: [...hits.map(wireHit), ...pinned] };
       },
 
       'core.memory.entry.get': async (params, context) => {
+        const routing = store.routingMark?.(); // before policy; named only
+        await confirmNamed(params.replicaAccountId, routing);
         const policy = await admittedPolicy(
           policyPort,
           params.scope,
@@ -577,7 +625,8 @@ export function createCoreMemoryHandlers(
         let content: string | undefined;
         try {
           content = await botChecked(
-            () => store.readFile(scope, params.fileKey),
+            () =>
+              store.readFile(scope, params.fileKey, params.replicaAccountId),
             scope.scope === 'bot',
           );
         } catch (error) {
@@ -587,17 +636,27 @@ export function createCoreMemoryHandlers(
             throw error;
           }
         }
-        if (content === undefined)
+        if (content === undefined) {
+          // A miss answers a signed-out account as a hit would.
+          await confirmNamed(params.replicaAccountId, routing);
           throw new CanopyOperationError({
             kind: 'not_found',
             code: 'core.memory.entry.notFound',
             message: `Local memory file not found: [${params.memory}] ${params.fileKey}.`,
             retry: { kind: 'never' },
           });
+        }
         await botChecked(
-          () => store.recordUsage(scope, [params.fileKey]),
+          () =>
+            store.recordUsage(
+              scope,
+              [params.fileKey],
+              params.replicaAccountId,
+              routing,
+            ),
           scope.scope === 'bot',
         );
+        await confirmNamed(params.replicaAccountId, routing);
         return { memory: params.memory, fileKey: params.fileKey, content };
       },
 
@@ -619,6 +678,8 @@ export function createCoreMemoryHandlers(
 
     instructions: {
       'core.memory.entry.append': async (params, context) => {
+        const routing = store.routingMark?.(); // named: saved, seeded under it
+        await confirmNamed(params.replicaAccountId, routing);
         const botAdmission = isBotProjectId(params.scope.workspaceId ?? '')
           ? await admittedPolicy(
               policyPort,
@@ -627,7 +688,7 @@ export function createCoreMemoryHandlers(
               trustedAuthorityId,
             )
           : null;
-        return appends.run(context, params, async () => {
+        const outcome = await appends.run(context, params, async () => {
           const policy =
             botAdmission ??
             (await admittedPolicy(
@@ -643,18 +704,25 @@ export function createCoreMemoryHandlers(
           );
           let fileKey: string;
           try {
-            fileKey = await store.saveNote(scope, {
-              text: params.content,
-              source: params.source,
-              ...(policy.kind === 'scoped' && policy.owner !== undefined
-                ? {
-                    origin: {
-                      organizationId: policy.owner.organizationId.toLowerCase(),
-                      projectId: policy.owner.projectId.toLowerCase(),
-                    },
-                  }
-                : {}),
-            });
+            fileKey = await store.saveNote(
+              scope,
+              {
+                text: params.content,
+                source: params.source,
+                ...(policy.kind === 'scoped' && policy.owner !== undefined
+                  ? {
+                      origin: {
+                        organizationId:
+                          policy.owner.organizationId.toLowerCase(),
+                        projectId: policy.owner.projectId.toLowerCase(),
+                      },
+                    }
+                  : {}),
+              },
+              undefined,
+              params.replicaAccountId,
+              routing,
+            );
           } catch (error) {
             if (policyPort.isReadOnlyError?.(error) === true) {
               const message =
@@ -671,6 +739,8 @@ export function createCoreMemoryHandlers(
               botCommitRefusals.add(refusal);
               throw refusal;
             }
+            if (params.replicaAccountId !== undefined && error instanceof Error)
+              botCommitRefusals.add(error);
             throw error;
           }
           if (!fileKey)
@@ -681,11 +751,15 @@ export function createCoreMemoryHandlers(
             });
           options.onScopeChanged?.(scope);
           await botChecked(
-            () => store.seedUsage(scope, fileKey),
+            () =>
+              store.seedUsage(scope, fileKey, params.replicaAccountId, routing),
             scope.scope === 'bot',
           );
           return { memory: params.memory, fileKey };
         });
+        // A replayed (cached) save answers a signed-out account as a new one.
+        await confirmNamed(params.replicaAccountId, routing);
+        return outcome;
       },
     },
   };

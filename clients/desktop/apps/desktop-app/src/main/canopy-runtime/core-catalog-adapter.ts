@@ -19,6 +19,7 @@ import {
 import type { OperationServicePort } from '@canopy/core-runtime/node/operations';
 import { createDesktopCatalogHost } from './core-catalog-host';
 import { createDesktopCatalogMutationHost } from './core-catalog-mutation-host';
+import { isDaemonRoutableCaller } from './daemon-routable-caller';
 import { createDesktopSkillCatalogHost } from './core-skill-catalog-host';
 import {
   createDesktopMcpProxyHandlers,
@@ -72,7 +73,11 @@ export function createCoreCatalogAdapter(options: {
   const host =
     options.host ??
     createDesktopCatalogMutationHost(createDesktopCatalogHost());
-  const handlers = createCoreCatalogHandlers({ host, runs });
+  const handlers = createCoreCatalogHandlers({
+    host,
+    runs,
+    failClosed: (context) => isDaemonRoutableCaller(context.caller),
+  });
   const skillHandlers = createCoreSkillCatalogHandlers({
     host: options.skillHost ?? createDesktopSkillCatalogHost(),
     runs,

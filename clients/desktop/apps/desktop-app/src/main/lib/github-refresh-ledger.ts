@@ -1,7 +1,7 @@
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import { savedReferencesOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
-import { worktreeRowFor } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import { isUnlistedWorktreeId } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import {
   CORE_PULL_REQUEST_WATCH_LEDGER_GRANTS,
   type CanopyCallerDescriptor,
@@ -230,9 +230,9 @@ async function sendRemoval(
         (queued && pendingRemovals.get(removalKey(projectId, uuid)) !== pending)
       )
         return;
-      // A legacy key that is another listed worktree's own ID names that
-      // worktree, so its entry stays.
-      if (worktreeId !== uuid && worktreeRowFor(projectId, worktreeId))
+      // A legacy key goes only when the list exists, was read in full, and
+      // names no worktree by it; otherwise it may be a live entry, so it stays.
+      if (worktreeId !== uuid && !isUnlistedWorktreeId(projectId, worktreeId))
         continue;
       await client.instruction(
         'core.pullRequest.watchLedger.remove',

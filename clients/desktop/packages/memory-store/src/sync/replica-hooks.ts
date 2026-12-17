@@ -161,6 +161,13 @@ export interface LocalMemoryReplicaHooks {
     counts: ReadonlyMap<string, number>,
     usedAt: string,
   ): void;
+  /** `usageRecorded`, awaited and admitted; false when it was refused. */
+  recordUsageDeltas?(
+    scopeDir: string,
+    counts: ReadonlyMap<string, number>,
+    usedAt: string,
+    shouldContinue: () => boolean | Promise<boolean>,
+  ): Promise<boolean>;
   /**
    * Runs `run` holding the scope's consolidation lease. Resolves `run`'s
    * result, or a cancelled one when the lease cannot be taken now.

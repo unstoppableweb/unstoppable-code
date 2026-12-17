@@ -1,7 +1,10 @@
 import { defineRuntimeModule, type RuntimeModule } from '@canopy/core-runtime';
 import { createCoreBlueprintCatalogService } from '@canopy/core-runtime/node/catalog/blueprint-catalog';
 import { createCoreCatalogBlueprintHandlers } from '@canopy/core-runtime/node/catalog/blueprint-handlers';
-import type { DaemonCloudEndpoint } from '@canopy/core-runtime/node/cloud-account/daemon';
+import type {
+  CloudAccountRequestPort,
+  DaemonCloudEndpoint,
+} from '@canopy/core-runtime/node/cloud-account/daemon';
 import {
   CORE_CATALOG_BLUEPRINT_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_BLUEPRINT_QUERY_DEFINITIONS,
@@ -22,6 +25,7 @@ export const CORE_CATALOG_BLUEPRINT_OPERATIONS: readonly string[] = [
 
 export interface DaemonCatalogBlueprintsOptions {
   readonly dataRoot: string;
+  readonly requests?: CloudAccountRequestPort;
   readonly cloud: DaemonCloudEndpoint | null;
   readonly fetch?: typeof fetch;
   readonly maxAgeMs?: number;
@@ -56,7 +60,7 @@ function legacyPackageVersionRequired(
  * CAN-9199 S38: core-daemon module for the curated Cowork blueprint catalog
  * (`core.catalog.blueprint.list` and `core.catalog.blueprint.refresh`).
  *
- * Strictly public and credential-free: fetches only public share endpoints
+ * The curated service is public and credential-free: fetches only public share endpoints
  * without any `Authorization` header or account token, and serves or updates
  * `<dataRoot>/blueprint-catalog-cache.json`.
  */
@@ -131,6 +135,14 @@ export function createDaemonCatalogBlueprints(
   });
 
   const handlers = createCoreCatalogBlueprintHandlers({
+    // Separate authenticated read. Never feed an account reply into the public service.
+    ...(options.requests &&
+      options.cloud && {
+        shared: {
+          requests: options.requests,
+          apiNamespace: options.cloud.apiNamespace,
+        },
+      }),
     listBlueprints: (params) => service.list(params),
     refreshBlueprints: () => service.refresh(),
   });

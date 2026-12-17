@@ -266,6 +266,16 @@ function refusalError(
   return build ? build(error.cause) : null;
 }
 
+/** A host's pre-send outage refusal names its reason (CAN-9913). */
+function hasOutageReason(details: unknown): boolean {
+  return (
+    typeof details === 'object' &&
+    details !== null &&
+    'reason' in details &&
+    typeof details.reason === 'string'
+  );
+}
+
 /** A downstream failure whose effect may have run: retry the same key. */
 function mayHaveCompleted(error: unknown): boolean {
   return (
@@ -319,6 +329,8 @@ export function createCoreCatalogHandlers(options: {
   host: CoreCatalogHost;
   runs: CatalogMutationRuns;
   clock?: () => Date;
+  /** Whether a source write by this caller refuses a daemon outage (CAN-9913). */
+  failClosed?: (context: CanopyHandlerContext) => boolean;
 }): CoreCatalogHandlers {
   const { host, runs } = options;
   const clock = options.clock ?? ((): Date => new Date());
@@ -566,6 +578,7 @@ export function createCoreCatalogHandlers(options: {
             'This core only adds new GitHub sources that track their default branch for both providers.',
           );
         const repository = params.locator.repository;
+        const failClosed = options.failClosed?.(context) === true;
         return runs.run({
           kind: 'core.catalog.source.upsert',
           context,
@@ -586,6 +599,7 @@ export function createCoreCatalogHandlers(options: {
                   .update(params._meta.idempotencyKey)
                   .digest('hex')}`,
                 ...(attempt?.reconcile === true && { reconcile: true }),
+                failClosed,
               });
             } catch (error) {
               if (mayHaveCompleted(error))
@@ -594,6 +608,14 @@ export function createCoreCatalogHandlers(options: {
                   'The source may have been added. Retry with the same key to finish it.',
                   { retry: { kind: 'same_idempotency_key' }, cause: error },
                 );
+              // A window's outage refusal keeps its retry and reason (CAN-9913).
+              if (
+                failClosed &&
+                error instanceof CanopyOperationError &&
+                error.payload.kind === 'unavailable' &&
+                hasOutageReason(error.payload.details)
+              )
+                throw error;
               throw (
                 refusalError(error, {
                   'source-invalid': (cause) =>
@@ -636,6 +658,7 @@ export function createCoreCatalogHandlers(options: {
               const removal = await host.deleteSource({
                 sourceId: params.sourceId,
                 providers: params.providers,
+                failClosed: options.failClosed?.(context) === true,
                 guard: (current) => {
                   if (current === null) return 'absent';
                   if (
@@ -785,6 +808,7 @@ export function createCoreCatalogHandlers(options: {
               all,
               updateSourceIds,
               scanOnlySourceIds,
+              failClosed: options.failClosed?.(context) === true,
             });
             // An empty `'all'` names no source that could have failed.
             if (

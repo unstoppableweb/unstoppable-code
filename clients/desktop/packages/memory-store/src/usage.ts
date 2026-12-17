@@ -277,9 +277,13 @@ async function writeFileAtomically(
     });
     await assertMemoryAccessContained(scopeDir, temporaryPath);
     await assertMemoryAccessContained(scopeDir, filePath);
-    if (admit) await admit();
-    if (beforeRename) await beforeRename();
-    await renameWithRetry(temporaryPath, filePath);
+    // Admission last: only microtasks between it and each rename attempt.
+    const fence = async (): Promise<void> => {
+      if (beforeRename) await beforeRename();
+      if (admit) await admit();
+    };
+    await fence();
+    await renameWithRetry(temporaryPath, filePath, { beforeRetry: fence });
   } catch (error) {
     try {
       await assertMemoryAccessContained(scopeDir, temporaryPath);
@@ -745,10 +749,11 @@ function applyUsageCounts(
   usedAt: string,
   signals?: ReadonlyMap<string, UsageSignals>,
   shouldContinue?: UsageAdmission,
+  replicaHook?: MemoryUsageReplicaHook,
 ): Promise<void> {
   // A synced replica also sends its uses to the cloud (design §15).
   if (!isBotMemoryScopeDir(scopeDir)) {
-    usageReplicaHookProvider?.()?.(scopeDir, counts, usedAt);
+    (replicaHook ?? usageReplicaHookProvider?.())?.(scopeDir, counts, usedAt);
   }
   return enqueueUsageMutation(
     scopeDir,
@@ -931,10 +936,12 @@ export async function flushPendingUsage(): Promise<void> {
   );
 }
 
+/** `replicaHook`, when given, takes the place of the host-wide provider. */
 export async function recordUsage(
   scopeDir: string,
   fileKeys: string[],
   shouldContinue?: UsageAdmission,
+  replicaHook?: MemoryUsageReplicaHook,
 ): Promise<void> {
   const normalizedKeys = normalizedUniqueKeys(fileKeys);
   if (normalizedKeys.length === 0) return;
@@ -945,6 +952,7 @@ export async function recordUsage(
     new Date().toISOString(),
     undefined,
     shouldContinue,
+    replicaHook,
   );
 }
 

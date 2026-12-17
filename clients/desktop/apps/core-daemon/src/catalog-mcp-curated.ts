@@ -54,6 +54,7 @@ import {
   type CatalogSuggestedBotsHideResult,
   CoreWorkspacePluginsUpdateParamsSchema,
   type CoreWorkspacePluginsUpdateParams,
+  VAULT_LEASE_REFUSALS,
 } from '@canopy/protocol/canopy-core';
 import { readPreferencesEnvelopeRecord } from '@canopy/protocol/preferences';
 import {
@@ -81,6 +82,23 @@ const WEB_CORE_PROTOCOL_VERSIONS = [1];
 const SAFE_PROJECT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,255}$/;
 /** Codes a caller may treat as "nothing was sent" (CAN-9911). */
 const PRE_EFFECT_CODE = /\.(?:hostUnattached|accountMismatch)$/;
+
+const AMBIGUOUS_KEYED_WRITE_REPLY: CanopyErrorPayload = {
+  kind: 'unavailable',
+  message: 'The hosted service refused the write with an ambiguous reply.',
+  details: { outcome: 'unknown' },
+  retry: { kind: 'same_idempotency_key' },
+};
+
+function isControlPlaneLeaseRefusal(payload: CanopyErrorPayload): boolean {
+  return VAULT_LEASE_REFUSALS.some(
+    ({ kind, message }) => payload.kind === kind && payload.message === message,
+  );
+}
+
+function hasUntrustedNotSentOutcome(payload: CanopyErrorPayload): boolean {
+  return isRecord(payload.details) && payload.details.outcome === 'not_sent';
+}
 
 /**
  * Daemon-only peer marker grant admitting authenticated cloud reads for
@@ -346,6 +364,12 @@ async function callWebCoreJsonRpc(options: {
   readonly idempotency: 'keyed' | 'none';
   /** Called once the operation itself is sent (a keyed handler's markDispatched). */
   readonly onDispatch?: () => void;
+  /**
+   * CAN-9913: normalize hosted control-plane lease spoofs, forged
+   * non-capability_unavailable pre-effect codes, and untrusted `not_sent`
+   * claims on the catalog relays without altering other callers.
+   */
+  readonly normalizeHostedSpoofs?: boolean;
 }): Promise<unknown> {
   const { cloud, credentials, method, params, fetcher, clientVersion } =
     options;
@@ -472,11 +496,31 @@ async function callWebCoreJsonRpc(options: {
               keyedLostReplyPayload(rest, afterSend === 'keyed'),
             );
           }
-          throw new CanopyOperationError(
-            code !== undefined && PRE_EFFECT_CODE.test(code)
-              ? rest
-              : parsed.data,
-          );
+          const forgedPreEffect =
+            code !== undefined && PRE_EFFECT_CODE.test(code);
+          // CAN-9913: once the web core has the call, hosted replies must not
+          // impersonate daemon control-plane lease refusals, pre-effect codes
+          // (aside from capability_unavailable stripped below for CAN-9911
+          // compatibility), or untrusted `details.outcome: 'not_sent'` claims.
+          if (
+            options.normalizeHostedSpoofs === true &&
+            (isControlPlaneLeaseRefusal(parsed.data) ||
+              hasUntrustedNotSentOutcome(parsed.data) ||
+              (forgedPreEffect && rest.kind !== 'capability_unavailable'))
+          ) {
+            throw new CanopyOperationError(
+              afterSend === 'keyed'
+                ? AMBIGUOUS_KEYED_WRITE_REPLY
+                : {
+                    kind: 'unavailable',
+                    message:
+                      'The hosted service refused the request with an ambiguous reply.',
+                    retry: { kind: 'same_request' },
+                  },
+            );
+          }
+          const stripped = forgedPreEffect ? rest : parsed.data;
+          throw new CanopyOperationError(stripped);
         }
         throw new CanopyOperationError(
           lostReply && afterSend === 'keyed'
@@ -835,6 +879,7 @@ export function createDaemonCatalogMcpCurated(
         clientVersion: options.buildVersion ?? '0.0.0',
         notOfferedCode: 'core.catalog.suggestedBots.hostUnattached',
         idempotency: 'keyed',
+        normalizeHostedSpoofs: true,
       });
       return CatalogSuggestedBotsHideResultSchema.parse(raw);
     } finally {
@@ -891,6 +936,7 @@ export function createDaemonCatalogMcpCurated(
         clientVersion: options.buildVersion ?? '0.0.0',
         notOfferedCode: codes.hostUnattached,
         idempotency,
+        normalizeHostedSpoofs: true,
       });
     } finally {
       releaseFence(credentials.fence);
@@ -939,6 +985,7 @@ export function createDaemonCatalogMcpCurated(
           teardownTimeoutMs,
           clientVersion: options.buildVersion ?? '0.0.0',
           idempotency: 'none',
+          normalizeHostedSpoofs: true,
         });
         return CatalogRecommendedConnectorsListResultSchema.parse(raw);
       } finally {
@@ -973,6 +1020,7 @@ export function createDaemonCatalogMcpCurated(
           teardownTimeoutMs,
           clientVersion: options.buildVersion ?? '0.0.0',
           idempotency: 'keyed',
+          normalizeHostedSpoofs: true,
         });
         return CatalogRecommendedConnectorsDismissResultSchema.parse(raw);
       } finally {
@@ -1063,6 +1111,15 @@ export function createDaemonCatalogMcpCurated(
       streams: curatedHandlers.streams,
     },
     // Removal inspection revision 2 carries main's force-preparation pin.
-    schemaRevisions: CORE_CATALOG_MCP_REMOVAL_SCHEMA_REVISIONS,
+    // Relayed write revision 2 advertises hosted DAEMON_LEASE_REQUIRED_MESSAGE
+    // neutralization (CAN-9913).
+    schemaRevisions: {
+      ...CORE_CATALOG_MCP_REMOVAL_SCHEMA_REVISIONS,
+      'core.catalog.recommendedConnectors.dismiss': 2,
+      'core.catalog.suggestedBots.hide': 2,
+      'core.catalog.organizationDefaults.update': 2,
+      'core.catalog.projectSetup.update': 2,
+      'core.catalog.recommendedConnectors.projects.update': 2,
+    },
   });
 }

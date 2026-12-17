@@ -26,6 +26,7 @@ export {
   createEmptyTurnGroupCache,
   getRemoteControlTurnOutcomeSteps,
   hasLiveTurnTimer,
+  isTurnReplyMessage,
   isTurnTimerMessage,
   readStructuredChatFailureHeadline,
   type TurnGroupCache,
@@ -41,10 +42,13 @@ export {
 export { detectSentPrompt, type SentPromptSummary } from './chat/sent-prompt';
 export {
   decideRunningTurnSend,
+  runningTurnSendChoice,
   steerIntentForLiveTurn,
+  type RunningTurnSendChoice,
   type RunningTurnSendDecision,
   type RunningTurnSendInput,
   type RunningTurnSteerIntent,
+  type SendWhileRunningReadState,
 } from './chat/running-turn-send';
 export {
   isTranscriptPageForCurrentWindow,

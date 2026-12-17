@@ -1,9 +1,20 @@
 import { useState, type JSX } from 'react';
+import type { BotSettingsFocus } from '@canopy/desktop-shared/types';
 import { APP_ADVISOR_BOT_ID, type BotId } from '@canopy/protocol/chat-targets';
 import { AppAdvisorSettingsModal } from '@/components/app-advisor/AppAdvisorSettingsModal';
 import { DesktopBotSettingsModal } from '@/components/bots/DesktopBotSettingsModal';
 import { useActiveCustomBot } from '@/components/bots/useBotWorkspace';
 import { DesktopSlackConnectionSlotProvider } from './DesktopSlackConnectionSlot';
+
+/**
+ * A settings control to scroll to and focus (CAN-10290). `request` grows
+ * with each ask, so a second Change focuses it again while the settings
+ * stay open.
+ */
+export interface BotSettingsFocusRequest {
+  readonly control: BotSettingsFocus;
+  readonly request: number;
+}
 
 /**
  * The Bot page's settings: those of the Bot a request named (`botId`, which
@@ -16,9 +27,12 @@ import { DesktopSlackConnectionSlotProvider } from './DesktopSlackConnectionSlot
  */
 export function AppAdvisorWindowSettings({
   botId,
+  focus,
   onClose,
 }: {
   readonly botId?: BotId;
+  /** A control to scroll to, for a custom Bot's settings (CAN-10290). */
+  readonly focus?: BotSettingsFocusRequest;
   readonly onClose: () => void;
 }): JSX.Element {
   const shown = useActiveCustomBot()?.botId ?? null;
@@ -40,6 +54,7 @@ export function AppAdvisorWindowSettings({
           botId={customBotId}
           onClose={onClose}
           onDeleted={onClose}
+          {...(focus === undefined ? {} : { focus })}
         />
       )}
     </DesktopSlackConnectionSlotProvider>

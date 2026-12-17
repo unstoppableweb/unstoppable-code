@@ -2110,10 +2110,11 @@ export type PipelineExecutionStartResult =
         // not run (a timed fire records it as skipped before its If Command).
         | 'schedule_refused'
         // CAN-9578: the resource guard refused the start at the active
-        // workflow cap, or under memory pressure.
+        // workflow cap, or under memory pressure. CAN-10252: no background
+        // service took the run's admission, which was never sent.
         | Extract<
             AutomationFailureReason,
-            'workflow_limit' | 'memory_pressure'
+            'workflow_limit' | 'memory_pressure' | 'service_unavailable'
           >;
     };
 

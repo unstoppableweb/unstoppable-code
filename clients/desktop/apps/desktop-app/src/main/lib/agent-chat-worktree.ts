@@ -35,6 +35,8 @@ export async function createAgentChatWorktree(input: {
   callerSource?: 'agent-chat' | 'app-advisor';
   /** BOTS-21: the creating Bot, from the trusted caller only. */
   createdBy?: TaskCreator;
+  /** CAN-10290 S2a: held at the Bot's work limit instead of refused. */
+  botHoldable?: true;
   interfacePort: AgentInterfacePort;
   /** The window the new worktree's setup scripts report to. */
   getWindow: () => BrowserWindow | null;
@@ -56,6 +58,9 @@ export async function createAgentChatWorktree(input: {
     idempotencyKey: input.idempotencyKey,
     callerSource: input.callerSource ?? 'agent-chat',
     ...(input.createdBy ? { createdBy: input.createdBy } : {}),
+    ...(input.createdBy && input.botHoldable
+      ? { botHoldable: true as const }
+      : {}),
     onKeyedReplay: (): void => {
       replayed = true;
     },

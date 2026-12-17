@@ -19,6 +19,7 @@
 // (`lib/panels/browser-panel-sync.ts`) calling `destroyBrowser`.
 
 import { create } from 'zustand';
+import { BROWSER_PAGE_CLOSED_MESSAGE } from '@canopy/desktop-shared/browser-profile-error';
 import type {
   BrowserConsoleEntry,
   BrowserDownloadTransfer,
@@ -302,6 +303,20 @@ interface BrowserState {
     browserId: string,
   ) => Promise<void>;
   /**
+   * Opens a failed tab again. A tab main already dropped (its page closed
+   * after a profile switch stopped waiting) may still be marked live: it is
+   * rebuilt in a new view that loads its URL, or `url` when given, once, and
+   * this resolves true so the caller loads nothing more. Any other failed
+   * tab keeps its view and resolves false: the caller loads it there. Also
+   * false when it joins a rebuild already under way for an earlier request.
+   */
+  reopenLiveView: (
+    projectId: string,
+    worktreeId: string,
+    browserId: string,
+    url?: string,
+  ) => Promise<boolean>;
+  /**
    * Mirrors a main-supplied snapshot into the bucket (open-requested push
    * events), appending it to `browserOrder` when new. Marks the id live.
    */
@@ -510,11 +525,14 @@ function withPendingNavigation(
     return snapshot;
   }
   if (
-    snapshot.url === url ||
+    (snapshot.url === url &&
+      (snapshot.loading || snapshot.status !== 'idle')) ||
     (snapshot.status === 'failed' && isBlankBrowserUrl(snapshot.url))
   ) {
-    // The session loaded (or failed to load) the submitted URL itself, or
-    // the session could not be created at all.
+    // The session is loading, loaded or failed to load the submitted URL
+    // itself, or could not be created at all. An idle snapshot that merely
+    // shows the same address (a rebuilt tab's saved one, before it loads an
+    // earlier request) leaves it pending.
     pendingNavigations.delete(snapshot.id);
     return snapshot;
   }
@@ -1453,6 +1471,45 @@ export const useBrowserStore = create<BrowserState>((set, get) => ({
         releaseViewPromises.delete(key);
       }
     });
+  },
+
+  reopenLiveView: async (
+    projectId,
+    worktreeId,
+    browserId,
+    url,
+  ): Promise<boolean> => {
+    const key = worktreeKey(projectId, worktreeId);
+    // Only a tab main already dropped is rebuilt. An ordinary failed load
+    // keeps its view, and its page's own unload handling: the caller loads
+    // it again there.
+    if (
+      get().worktrees[key]?.browsers[browserId]?.lastError !==
+      BROWSER_PAGE_CLOSED_MESSAGE
+    ) {
+      await get().ensureLiveView(projectId, worktreeId, browserId);
+      return false;
+    }
+    // A rebuild already under way loads an earlier request's address.
+    const joined = ensureViewPromises.has(browserId);
+    set((state) => {
+      const current = state.worktrees[key];
+      if (!current?.live.has(browserId)) return state;
+      return {
+        worktrees: {
+          ...state.worktrees,
+          [key]: { ...current, live: withLive(current.live, browserId, false) },
+        },
+      };
+    });
+    // A typed address replaces the saved one before the view is built.
+    if (url !== undefined) get().startPendingNavigation(browserId, url);
+    await get().ensureLiveView(projectId, worktreeId, browserId);
+    // The newest typed address wins: a later one stays pending for its own
+    // request.
+    if (url !== undefined && pendingBrowserNavigationUrl(browserId) === url)
+      get().clearPendingNavigation(browserId);
+    return !joined && get().worktrees[key]?.live.has(browserId) === true;
   },
 
   ensureLiveView: async (projectId, worktreeId, browserId): Promise<void> => {

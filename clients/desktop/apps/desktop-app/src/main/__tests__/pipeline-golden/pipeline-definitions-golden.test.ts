@@ -79,6 +79,10 @@ import { StorageOutcomeUnknownError } from '@canopy/core-runtime/storage';
 import type * as CoreRuntimeStorage from '@canopy/core-runtime/storage';
 import type * as PipelineDefinitionsLegacyStorage from '@canopy/execution-engine/node/pipelines/__tests__/pipeline-definitions-legacy-storage';
 import { CanopyOperationError } from '@canopy/core-runtime';
+import {
+  OperationLedgerOutcomeUnknownError,
+  RemoteOperationService,
+} from '@canopy/core-runtime/node/operations';
 import { createCoreOperationAdapter } from '../../../__tests__/local-core-operation-adapter';
 import { computePipelinePackageDigestSync } from '@canopy/execution-engine/node/pipelines/package-contract';
 import { pipelineDefinitionOwnerKey } from '@canopy/core-runtime/node/pipeline';
@@ -17844,6 +17848,285 @@ describe('a routine run follows the workflow it started (CAN-9951)', () => {
       enabled.mockRestore();
     }
   });
+
+  describe('a slot that comes due while the background service reconnects (CAN-10252)', () => {
+    const NOT_RUNNING = "The background service isn't running.";
+    interface ServiceWait {
+      waitMs: number;
+      probeEveryMs: number;
+      ready: () => Promise<boolean>;
+    }
+
+    /** The ledger's own refusal while no background service is published. */
+    async function lateRefusal(): Promise<unknown> {
+      const ledger = new RemoteOperationService({
+        transport: (): Promise<never> => new Promise<never>(() => undefined),
+        liveness: {
+          read: (): Promise<'not-running'> => Promise.resolve('not-running'),
+        },
+      });
+      return ledger.admitting({ live: true }).then(
+        () => new Error('The ledger admitted.'),
+        (error: unknown) => error,
+      );
+    }
+
+    /**
+     * A one-time routine that is due now, fired by the scheduler's due pass
+     * (not Run now), with its first workflow start refused by `firstStart`.
+     */
+    async function fireRefused(
+      firstStart: () => Promise<never>,
+      wait: Partial<ServiceWait>,
+      during?: (id: string) => Promise<void>,
+    ): Promise<{
+      id: string;
+      run: ScheduledActivityRun;
+      starts: number;
+      probes: number;
+    }> {
+      const service = getAutomationsService();
+      const pipelineId = await world.saveUserPipeline(
+        SUCCESS_YAML,
+        `reconnect-${pipelineIds.length}`,
+      );
+      pipelineIds.push(pipelineId);
+      const created = await service.create({
+        name: 'Reconnect slot',
+        schedule: {
+          kind: 'one_time',
+          runAt: new Date(Date.now() + 300).toISOString(),
+          timezone: 'local',
+        },
+        action: {
+          type: 'worktree_pipeline',
+          workspaceId: GOLDEN_WORKSPACE_ID,
+          target: { kind: 'project' },
+          pipelineId,
+          pipelineSource: 'user',
+        },
+      });
+      if (!created.ok || !created.activity)
+        throw new Error(created.ok ? 'Missing routine' : created.error);
+      const id = created.activity.id;
+      routineIds.push(id);
+      const starts = jest
+        .spyOn(runRuntime.pipelineRuns, 'start')
+        .mockImplementationOnce(firstStart);
+      let probes = 0;
+      const ready =
+        wait.ready ?? ((): Promise<boolean> => Promise.resolve(false));
+      const original: unknown = Reflect.get(service, 'serviceWait');
+      Reflect.set(service, 'serviceWait', {
+        waitMs: wait.waitMs ?? 400,
+        probeEveryMs: wait.probeEveryMs ?? 20,
+        ready: async (): Promise<boolean> => {
+          probes += 1;
+          if (probes === 1) await during?.(id);
+          return ready();
+        },
+      } satisfies ServiceWait);
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        const port = await import('../../lib/daemon-automation-store-route');
+        const { revision } = await port.readAutomationState();
+        await (
+          Reflect.get(service, 'runDueCheck') as (
+            only: ReadonlySet<string>,
+            revision: string | null,
+          ) => Promise<unknown>
+        ).call(service, new Set([id]), revision);
+        let runId: string | undefined;
+        expect(
+          await pollUntil(async () => {
+            runId = (await service.list()).recentRuns.find(
+              (entry) => entry.activityId === id,
+            )?.id;
+            return runId !== undefined;
+          }),
+        ).toBe(true);
+        const run = await ended(runId ?? '');
+        const runs = (await service.list()).recentRuns.filter(
+          (entry) => entry.activityId === id,
+        );
+        expect(runs).toHaveLength(1);
+        return { id, run, starts: starts.mock.calls.length, probes };
+      } finally {
+        starts.mockRestore();
+        Reflect.set(service, 'serviceWait', original);
+      }
+    }
+
+    it('starts the same run once the service answers again', async () => {
+      let answers = 0;
+      const fired = await fireRefused(
+        async () => {
+          throw await lateRefusal();
+        },
+        {
+          ready: () => Promise.resolve((answers += 1) > 2),
+          waitMs: 5_000,
+        },
+      );
+      expect(fired.starts).toBe(2);
+      expect(fired.probes).toBe(3);
+      expect(fired.run).toMatchObject({
+        status: 'success',
+        trigger: 'scheduled',
+        result: { pipelineExecutionId: expect.any(String) as unknown },
+      });
+    });
+
+    it('fails with service_unavailable when the service stays away for the whole wait', async () => {
+      const fired = await fireRefused(async () => {
+        throw await lateRefusal();
+      }, {});
+      expect(fired.starts).toBe(1);
+      expect(fired.probes).toBeGreaterThan(1);
+      expect(fired.run).toMatchObject({
+        status: 'failure',
+        error: NOT_RUNNING,
+        failureReason: 'service_unavailable',
+      });
+    });
+
+    it('never starts again after a refusal whose admission may have been sent', async () => {
+      const fired = await fireRefused(
+        () =>
+          Promise.reject(
+            new OperationLedgerOutcomeUnknownError(
+              'core.operationLedger.admit',
+            ),
+          ),
+        { ready: () => Promise.resolve(true) },
+      );
+      expect(fired.starts).toBe(1);
+      expect(fired.probes).toBe(0);
+      expect(fired.run.status).toBe('failure');
+      expect(fired.run.failureReason).toBeUndefined();
+    });
+
+    it('starts nothing again when its schedule changed during the wait', async () => {
+      const fired = await fireRefused(
+        async () => {
+          throw await lateRefusal();
+        },
+        { ready: () => Promise.resolve(true), waitMs: 5_000 },
+        async (id) => {
+          const service = getAutomationsService();
+          const { action } =
+            (await service.list()).activities.find(
+              (entry) => entry.id === id,
+            ) ?? {};
+          if (action?.type !== 'worktree_pipeline')
+            throw new Error('The routine is gone.');
+          const updated = await service.update({
+            id,
+            action: { ...action, inputs: { greeting: 'edited' } },
+          });
+          expect(updated.ok).toBe(true);
+        },
+      );
+      expect(fired.starts).toBe(1);
+      expect(fired.run).toMatchObject({
+        status: 'failure',
+        failureReason: 'service_unavailable',
+      });
+    });
+
+    it('ends the wait when the scheduler stops, and a stop during the first start skips it', async () => {
+      const service = getAutomationsService();
+      const began = Date.now();
+      // The stop lands during the pause between checks, which only the
+      // stop's abort ends early.
+      const waited = await fireRefused(
+        async () => {
+          throw await lateRefusal();
+        },
+        { waitMs: 120_000, probeEveryMs: 60_000 },
+        () => {
+          setTimeout(() => {
+            service.stop();
+          }, 50);
+          return Promise.resolve();
+        },
+      );
+      expect(Date.now() - began).toBeLessThan(15_000);
+      expect(waited.probes).toBe(1);
+      expect(waited.starts).toBe(1);
+      expect(waited.run).toMatchObject({
+        status: 'failure',
+        failureReason: 'service_unavailable',
+      });
+
+      const stopped = await fireRefused(
+        async () => {
+          service.stop();
+          throw await lateRefusal();
+        },
+        { ready: () => Promise.resolve(true), waitMs: 60_000 },
+      );
+      expect(stopped.starts).toBe(1);
+      expect(stopped.probes).toBe(0);
+      expect(stopped.run).toMatchObject({
+        status: 'failure',
+        failureReason: 'service_unavailable',
+      });
+      await service.dispose();
+    });
+
+    it("starts again after the route's latched refusal, never after its later ones", async () => {
+      const { daemonPipelineUnavailable } =
+        await import('../../pipelines/daemon-pipeline-route');
+      const latched = await fireRefused(
+        () => Promise.reject(daemonPipelineUnavailable('latched')),
+        { ready: () => Promise.resolve(true), waitMs: 5_000 },
+      );
+      expect(latched.starts).toBe(2);
+      expect(latched.run.status).toBe('success');
+
+      const unreachable = await fireRefused(
+        () => Promise.reject(daemonPipelineUnavailable('unreachable')),
+        { ready: () => Promise.resolve(true) },
+      );
+      expect(unreachable.starts).toBe(1);
+      expect(unreachable.probes).toBe(0);
+      expect(unreachable.run.status).toBe('failure');
+      expect(unreachable.run.failureReason).toBeUndefined();
+    });
+
+    it('fails a Run now at once with the reason, since a person is watching', async () => {
+      const id = await routine(SUCCESS_YAML);
+      const service = getAutomationsService();
+      const starts = jest
+        .spyOn(runRuntime.pipelineRuns, 'start')
+        .mockImplementationOnce(async () => {
+          throw await lateRefusal();
+        });
+      const ready = jest.fn(() => Promise.resolve(true));
+      const original: unknown = Reflect.get(service, 'serviceWait');
+      Reflect.set(service, 'serviceWait', {
+        waitMs: 5_000,
+        probeEveryMs: 20,
+        ready,
+      } satisfies ServiceWait);
+      try {
+        expect(await service.runNow({ id })).toMatchObject({
+          ok: true,
+          run: {
+            status: 'failure',
+            error: NOT_RUNNING,
+            failureReason: 'service_unavailable',
+          },
+        });
+        expect(starts).toHaveBeenCalledTimes(1);
+        expect(ready).not.toHaveBeenCalled();
+      } finally {
+        starts.mockRestore();
+        Reflect.set(service, 'serviceWait', original);
+      }
+    });
+  });
 });
 
 import type * as C7524CDDaemonStoreRoute from '../../pipelines/__tests__/fixtures/daemon-store-definition-route';
@@ -18022,11 +18305,9 @@ describe('the pipeline definitions goldens where the daemon holds them (CAN-7524
      * link through the daemon, which refuses a link it can't have the owner
      * check. No share is left changed or created for a link that didn't land.
      *
-     * CAN-9910: the link check and the unlinked share's removal are now
-     * private to the share handlers, so these cases drive the handlers
-     * themselves: the cloud is the server client's create, update and
-     * delete, and the daemon's link answer is a route that serves the link
-     * write.
+     * CAN-9910: the create double runs the daemon's real compensation
+     * policy over the gated definition route below. The socket golden
+     * exercises the hosted request and the two real link stores.
      */
     const serverClient = jest.requireActual<
       typeof C7524PipelinesCanopyServerClient
@@ -18099,11 +18380,36 @@ describe('the pipeline definitions goldens where the daemon holds them (CAN-7524
       spies.push(
         jest
           .spyOn(serverClient, 'createSharedPipeline')
-          .mockImplementation(() => {
+          .mockImplementation(async ({ link }) => {
+            expect(link).toEqual({ definitionId: definition });
+            if (!link || !('definitionId' in link))
+              throw new Error('Missing link');
+            const { saveCreatedPipelineLink } = jest.requireActual<
+              typeof C7524CoreRuntimeNodePipelineDaemon
+            >('@canopy/core-runtime/node/pipeline/daemon');
             const id = `share-${++created}`;
             calls.push(`create ${id}`);
             shares.add(id);
-            return Promise.resolve(detailOf(id));
+            await saveCreatedPipelineLink(
+              linkOf(id),
+              async (remote) => {
+                const result = await setPipelineDefinitionRemoteLink(
+                  link.definitionId,
+                  remote,
+                );
+                if (!result.success)
+                  throw new CanopyOperationError({
+                    kind:
+                      result.outcome === 'unknown'
+                        ? 'unavailable'
+                        : 'failed_precondition',
+                    message: result.error ?? REFUSAL,
+                    retry: { kind: 'never' },
+                  });
+              },
+              serverClient.deleteSharedPipeline,
+            );
+            return detailOf(id);
           }),
         jest
           .spyOn(serverClient, 'updateSharedPipeline')

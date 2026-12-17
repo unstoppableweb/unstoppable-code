@@ -91,6 +91,7 @@ import { join } from 'node:path';
 import type { CanopyClientError } from '@canopy/core-client';
 import {
   createCanopyDispatcher,
+  DAEMON_LEASE_REQUIRED_MESSAGE,
   type CanopyDispatcher,
 } from '@canopy/core-runtime';
 import type { DaemonCloudAccountServices } from '@canopy/core-runtime/node/cloud-account/daemon-services';
@@ -111,6 +112,7 @@ import { classifyResourceOwner } from '@canopy/execution-engine/lib/resource-con
 import {
   CATALOG_COLLECTION_STORE_GRANT,
   CATALOG_GRANTS,
+  CORE_CATALOG_COLLECTION_DUPLICATE_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_COLLECTION_QUERY_DEFINITIONS,
   type CanopyCallerDescriptor,
@@ -1295,6 +1297,7 @@ describe('CAN-9911 R1: core.catalog.entry runs the daemon guard before any effec
             CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS[
               'core.catalog.entry.upsert'
             ],
+          ...CORE_CATALOG_COLLECTION_DUPLICATE_INSTRUCTION_DEFINITIONS,
         },
         streams: {},
       },
@@ -1512,6 +1515,7 @@ describe('CAN-9911 R1: main reads the daemon guard refusal as its own', () => {
     }));
     jest.doMock('../../lib/daemon-mcp-curated-route', () => ({
       selectDaemonMcpCurated: (): boolean => true,
+      daemonHostPlatform: (): string => 'linux',
     }));
     jest.doMock('../../lib/paths', () => ({
       getDataDir: (): string => '/data',
@@ -1519,12 +1523,14 @@ describe('CAN-9911 R1: main reads the daemon guard refusal as its own', () => {
     }));
     jest.doMock('../../canopy-runtime/electron-daemon-health', () => ({
       getElectronDaemonHealth: (): object => ({
+        isLatched: (): boolean => false,
         setConsumerEnabled: jest.fn(),
         noteFallback: jest.fn(),
       }),
     }));
     jest.doMock('../../canopy-runtime/daemon-routable-caller', () => ({
       isDaemonRoutableCaller: (): boolean => true,
+      isDaemonRoutableWindowCaller: (): boolean => false,
     }));
     jest.doMock('../../canopy-runtime/electron-daemon-access', () => ({
       getElectronDaemonFilesContext: (): Promise<object> =>
@@ -1781,6 +1787,7 @@ describe('CAN-9911 S-E2: core.catalog.entry read and upsert on the daemon under 
             CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS[
               'core.catalog.entry.upsert'
             ],
+          ...CORE_CATALOG_COLLECTION_DUPLICATE_INSTRUCTION_DEFINITIONS,
         },
         streams: {},
       },
@@ -1984,6 +1991,7 @@ describe('CAN-9911 S-E2: main sends the entry write and read to the daemon with 
     }));
     jest.doMock('../../lib/daemon-mcp-curated-route', () => ({
       selectDaemonMcpCurated: (): boolean => true,
+      daemonHostPlatform: (): string => 'linux',
     }));
     jest.doMock('../../lib/paths', () => ({
       getDataDir: (): string => '/data',
@@ -1991,12 +1999,14 @@ describe('CAN-9911 S-E2: main sends the entry write and read to the daemon with 
     }));
     jest.doMock('../../canopy-runtime/electron-daemon-health', () => ({
       getElectronDaemonHealth: (): object => ({
+        isLatched: (): boolean => false,
         setConsumerEnabled: jest.fn(),
         noteFallback: jest.fn(),
       }),
     }));
     jest.doMock('../../canopy-runtime/daemon-routable-caller', () => ({
       isDaemonRoutableCaller: (): boolean => true,
+      isDaemonRoutableWindowCaller: (): boolean => false,
     }));
     jest.doMock('../../canopy-runtime/electron-daemon-access', () => ({
       getElectronDaemonFilesContext: (): Promise<object> =>
@@ -2086,4 +2096,375 @@ describe('CAN-9911 S-E2: main sends the entry write and read to the daemon with 
     ).resolves.toEqual({ read: 'entry', ...answer });
     expect(mockInProcess).not.toHaveBeenCalled();
   });
+});
+
+/**
+ * CAN-9913 evict8: a call from this computer's own window (window IPC or the
+ * main surface's relay) to the Collection entry read, upsert, delete or
+ * duplicate refuses `unavailable` when the daemon can't take it (latched,
+ * host setup or dial failed, another data root, a lapsed lease), never
+ * running the op in process; the refusal passes each op's own error contract
+ * through the dispatcher. The App Advisor relay and a duplicate without
+ * `failClosed` keep the in-process fallback, as do an unadvertised op and a
+ * `capability_unavailable` decline.
+ */
+describe('CAN-9913 evict8: Collection entries fail closed for this computer’s windows', () => {
+  const mockInProcess = jest.fn();
+  const mockReadSource = jest.fn();
+  const mockNoteDelete = jest.fn();
+  let mockLatched = false;
+  let mockSameRoot = true;
+  let mockAdvertised = true;
+  let mockContext: () => Promise<object>;
+  let mockDial: () => Promise<object>;
+  let mockAnswer: () => Promise<unknown>;
+  let ClientError: typeof CanopyClientError;
+  let markUnreachable: (error: Error, reason: 'connect_timeout') => Error;
+  let translate: (definition: never, error: unknown) => { payload: object };
+  let definitions: Record<string, unknown>;
+  let route: typeof EntryRouteModule;
+
+  beforeAll(async () => {
+    jest.resetModules();
+    // The real window and relay caller checks, not an earlier suite's mock.
+    jest.dontMock('../../canopy-runtime/daemon-routable-caller');
+    jest.doMock('../../observability', () => ({
+      getObservabilityService: (): object => ({
+        recordSessionDiagnostic: jest.fn(),
+      }),
+    }));
+    jest.doMock('../../collections/collection-store', () => ({
+      readCollectionSharedSource: mockReadSource,
+      noteCollectionEntryDeleteInDaemon: mockNoteDelete,
+      noteCollectionEntryWriteInDaemon: jest.fn(),
+    }));
+    jest.doMock('../../lib/daemon-mcp-curated-route', () => ({
+      selectDaemonMcpCurated: (): boolean => !mockLatched,
+      daemonHostPlatform: (): string => 'win32',
+    }));
+    jest.doMock('../../lib/paths', () => ({
+      getDataDir: (): string => '/data',
+      isSameDataRoot: (): Promise<boolean> => Promise.resolve(mockSameRoot),
+    }));
+    jest.doMock('../../canopy-runtime/electron-daemon-health', () => ({
+      getElectronDaemonHealth: (): object => ({
+        isLatched: (): boolean => mockLatched,
+        setConsumerEnabled: jest.fn(),
+        noteFallback: jest.fn(),
+      }),
+    }));
+    jest.doMock('../../canopy-runtime/electron-daemon-access', () => ({
+      getElectronDaemonFilesContext: (): Promise<object> => mockContext(),
+      getElectronDaemonConnections: (): object => ({
+        get: (): Promise<object> => mockDial(),
+      }),
+    }));
+    await jest.isolateModulesAsync(async () => {
+      ({ CanopyClientError: ClientError } =
+        await import('@canopy/core-client'));
+      ({ markUnreachable } =
+        await import('../../canopy-runtime/electron-daemon-connection'));
+      ({ translateCanopyHandlerError: translate } =
+        await import('@canopy/core-runtime'));
+      const protocol = await import('@canopy/protocol/canopy-core');
+      definitions = {
+        ...protocol.CORE_CATALOG_COLLECTION_QUERY_DEFINITIONS,
+        ...protocol.CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS,
+      };
+      route =
+        await import('../../canopy-runtime/daemon-collection-entry-route');
+    });
+  });
+  afterAll(() => {
+    jest.resetModules();
+  });
+
+  const client = (): object => ({
+    manifest: { has: (): boolean => mockAdvertised },
+    signal: new AbortController().signal,
+    query: (): Promise<unknown> => mockAnswer(),
+    instruction: (): Promise<unknown> => mockAnswer(),
+  });
+  beforeEach(() => {
+    mockInProcess.mockReset().mockResolvedValue({ inProcess: true });
+    mockReadSource.mockReset().mockResolvedValue(null);
+    mockNoteDelete.mockReset();
+    mockLatched = false;
+    mockSameRoot = true;
+    mockAdvertised = true;
+    mockContext = (): Promise<object> =>
+      Promise.resolve({ authorityId: 'local', canonicalDataRoot: '/data' });
+    mockDial = (): Promise<object> => Promise.resolve({ client: client() });
+    mockAnswer = (): Promise<unknown> => Promise.resolve({ served: true });
+  });
+
+  // Main's window IPC caller, its main surface relay, and App Advisor's relay.
+  const desktop = { interfaceKind: 'desktop', authorityId: 'local-desktop' };
+  const callers = {
+    window: {
+      ...desktop,
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'electron-web-contents:7',
+    },
+    'main relay': {
+      ...desktop,
+      principalId: 'local-desktop-renderer:main',
+      clientInstanceId: 'renderer-relay:main-1',
+    },
+  };
+  const advisorCaller = {
+    ...desktop,
+    principalId: 'local-desktop-renderer:app-advisor',
+    clientInstanceId: 'renderer-relay:advisor-1',
+  };
+  const ctx = (caller: object): never =>
+    ({ caller, signal: new AbortController().signal }) as never;
+
+  const outages: Record<string, () => void> = {
+    latched: () => {
+      mockLatched = true;
+    },
+    'host setup failed': () => {
+      mockContext = (): Promise<object> => Promise.reject(new Error('no host'));
+    },
+    'dial failed': () => {
+      mockDial = (): Promise<object> =>
+        Promise.reject(markUnreachable(new Error('dial'), 'connect_timeout'));
+    },
+    'another data root': () => {
+      mockSameRoot = false;
+    },
+    'a lapsed lease': () => {
+      mockAnswer = (): Promise<never> =>
+        Promise.reject(
+          new ClientError({
+            kind: 'not_found',
+            message: DAEMON_LEASE_REQUIRED_MESSAGE,
+            retry: { kind: 'never' },
+          }),
+        );
+    },
+  };
+  const ops = {
+    'core.catalog.entry.get': async (caller: object): Promise<unknown> =>
+      route.withDaemonCollectionEntryGet(mockInProcess)(
+        { kind: 'collection', read: 'entry', entryId: `collection:${ID}` },
+        ctx(caller),
+      ),
+    'core.catalog.entry.upsert': async (caller: object): Promise<unknown> =>
+      route.withDaemonCollectionEntryUpsert(mockInProcess)(
+        {
+          kind: 'collection',
+          entryId: null,
+          expectedRevision: null,
+          name: 'Kit',
+          description: '',
+          members: { skills: [], plugins: [], mcpServers: [] },
+          sharedRevision: null,
+          _meta: { idempotencyKey: 'f'.repeat(32) },
+        } as never,
+        ctx(caller),
+      ),
+    'core.catalog.entry.delete': async (
+      caller: object,
+      key = 'f'.repeat(32),
+    ): Promise<unknown> =>
+      route.withDaemonCollectionEntryDelete(mockInProcess)(
+        {
+          kind: 'collection',
+          entryId: `collection:${ID}`,
+          expectedRevision: 'rev-1',
+          _meta: { idempotencyKey: key },
+        } as never,
+        ctx(caller),
+      ),
+  };
+  const retry = {
+    'core.catalog.entry.get': 'same_request',
+    'core.catalog.entry.upsert': 'same_idempotency_key',
+    'core.catalog.entry.delete': 'same_idempotency_key',
+  };
+
+  const cases = Object.keys(callers).flatMap((who) =>
+    Object.keys(outages).flatMap((outage) =>
+      (Object.keys(ops) as (keyof typeof ops)[]).map(
+        (op) => [who as keyof typeof callers, op, outage] as const,
+      ),
+    ),
+  );
+  it.each(cases)(
+    'a %s’s %s refuses unavailable on %s, never in process',
+    async (who, op, outage) => {
+      outages[outage]();
+      const error = await ops[op](callers[who]).catch((e: unknown) => e);
+      const payload = {
+        kind: 'unavailable',
+        message: "The app's background service isn't available. Try again.",
+        retry: { kind: retry[op] },
+      };
+      expect(error).toMatchObject({ payload });
+      expect((error as { payload: object }).payload).toEqual(payload);
+      // The dispatcher keeps it: the op's own error contract admits it.
+      expect(translate(definitions[op] as never, error).payload).toEqual(
+        payload,
+      );
+      expect(mockInProcess).not.toHaveBeenCalled();
+      // A delete reads its source only once a session was taken (a lapsed
+      // lease answers the send), and notes no removal for a call never admitted.
+      expect(mockReadSource).toHaveBeenCalledTimes(
+        op === 'core.catalog.entry.delete' && outage === 'a lapsed lease'
+          ? 1
+          : 0,
+      );
+      expect(mockNoteDelete).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(Object.keys(outages).filter((o) => o !== 'a lapsed lease'))(
+    'the App Advisor relay keeps the in-process read on %s',
+    async (outage) => {
+      outages[outage]();
+      await expect(
+        ops['core.catalog.entry.get'](advisorCaller),
+      ).resolves.toEqual({ inProcess: true });
+      expect(mockInProcess).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('the App Advisor relay keeps the daemon’s own lapsed-lease answer', async () => {
+    outages['a lapsed lease']();
+    await expect(
+      ops['core.catalog.entry.get'](advisorCaller),
+    ).rejects.toMatchObject({
+      payload: { kind: 'not_found', message: DAEMON_LEASE_REQUIRED_MESSAGE },
+    });
+    expect(mockInProcess).not.toHaveBeenCalled();
+  });
+
+  it('a window’s unadvertised op or capability_unavailable decline still runs in process', async () => {
+    mockAdvertised = false;
+    await expect(
+      ops['core.catalog.entry.upsert'](callers.window),
+    ).resolves.toEqual({ inProcess: true });
+    mockAdvertised = true;
+    mockAnswer = (): Promise<unknown> =>
+      Promise.reject(
+        new ClientError({
+          kind: 'capability_unavailable',
+          message: 'This Collection operation runs in the desktop app.',
+          retry: { kind: 'never' },
+        }),
+      );
+    await expect(
+      ops['core.catalog.entry.delete'](callers.window),
+    ).resolves.toEqual({ inProcess: true });
+    expect(mockInProcess).toHaveBeenCalledTimes(2);
+  });
+
+  it('a window’s sent delete whose reply is lost keeps its existing answer', async () => {
+    mockAnswer = (): Promise<unknown> =>
+      Promise.reject(markUnreachable(new Error('gone'), 'connect_timeout'));
+    const error = await ops['core.catalog.entry.delete'](callers.window).catch(
+      (e: unknown) => e,
+    );
+    expect(error).toMatchObject({
+      payload: { kind: 'unavailable', retry: { kind: 'same_idempotency_key' } },
+    });
+    expect((error as { message: string }).message).toContain(
+      'stopped before it answered',
+    );
+    expect(mockReadSource).toHaveBeenCalledTimes(1);
+    expect(mockNoteDelete).toHaveBeenCalledTimes(1);
+    expect(mockInProcess).not.toHaveBeenCalled();
+  });
+
+  const leaseExpired = (): Promise<never> =>
+    Promise.reject(
+      new ClientError({
+        kind: 'not_found',
+        message: 'The client lease expired.',
+        retry: { kind: 'never' },
+      }),
+    );
+  it('a window’s delete whose lease expired after admission may have run: its same-key replay confirms the removal', async () => {
+    // Its own key: no earlier test's unknown outcome; the source reads once.
+    const key = 'e'.repeat(32);
+    const source = { shareId: 'share-1' };
+    mockReadSource.mockResolvedValueOnce(source);
+    mockAnswer = leaseExpired;
+    const error = await ops['core.catalog.entry.delete'](
+      callers.window,
+      key,
+    ).catch((e: unknown) => e);
+    expect(error).toMatchObject({
+      payload: { kind: 'unavailable', retry: { kind: 'same_idempotency_key' } },
+    });
+    expect((error as { message: string }).message).toContain(
+      'stopped before it answered',
+    );
+    expect(mockNoteDelete).toHaveBeenNthCalledWith(1, ID, undefined);
+    // The same key, declined to main: its unknown outcome confirms the source.
+    mockAnswer = (): Promise<unknown> =>
+      Promise.reject(
+        new ClientError({
+          kind: 'capability_unavailable',
+          message: 'This Collection operation runs in the desktop app.',
+          retry: { kind: 'never' },
+        }),
+      );
+    await expect(
+      ops['core.catalog.entry.delete'](callers.window, key),
+    ).resolves.toEqual({ inProcess: true });
+    expect(mockReadSource).toHaveBeenCalledTimes(2);
+    expect(mockNoteDelete).toHaveBeenNthCalledWith(2, ID, source);
+  });
+
+  const duplicate = (options?: { failClosed?: boolean }): Promise<unknown> =>
+    route.duplicateCollectionOnDaemon(
+      ID,
+      mockInProcess,
+      (code, message) => new Error(`${code}: ${message}`),
+      options,
+    );
+  it.each(Object.keys(outages))(
+    'a window’s collections:duplicate-collection (core.catalog.collection.duplicate) refuses with retry never on %s',
+    async (outage) => {
+      outages[outage]();
+      const error = await duplicate({ failClosed: true }).catch(
+        (e: unknown) => e,
+      );
+      expect((error as { payload: object }).payload).toEqual({
+        kind: 'unavailable',
+        message: "The app's background service isn't available. Try again.",
+        retry: { kind: 'never' },
+      });
+      expect(mockInProcess).not.toHaveBeenCalled();
+    },
+  );
+
+  it('a window’s duplicate whose reply is lost answers unavailable, retry never', async () => {
+    mockAnswer = (): Promise<unknown> =>
+      Promise.reject(markUnreachable(new Error('gone'), 'connect_timeout'));
+    await expect(duplicate({ failClosed: true })).rejects.toMatchObject({
+      payload: { kind: 'unavailable', retry: { kind: 'never' } },
+    });
+    expect(mockInProcess).not.toHaveBeenCalled();
+  });
+
+  it('a window’s duplicate whose lease expired after admission answers unavailable, retry never', async () => {
+    mockAnswer = leaseExpired;
+    await expect(duplicate({ failClosed: true })).rejects.toMatchObject({
+      payload: { kind: 'unavailable', retry: { kind: 'never' } },
+    });
+    expect(mockInProcess).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, { failClosed: false }])(
+    'a duplicate without failClosed (%p) still runs in process when latched',
+    async (options) => {
+      mockLatched = true;
+      await expect(duplicate(options)).resolves.toEqual({ inProcess: true });
+      expect(mockInProcess).toHaveBeenCalledTimes(1);
+    },
+  );
 });

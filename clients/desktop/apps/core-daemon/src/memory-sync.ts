@@ -46,7 +46,10 @@ import {
   type MemoryFirstEnableMergeRunner,
 } from '@canopy/memory-store/sync/engine';
 import { createMemoryReplicaHooks } from '@canopy/memory-store/sync/note-hooks';
-import { LocalMemoryNoteUnsyncableError } from '@canopy/memory-store/sync/replica-hooks';
+import {
+  LocalMemoryNoteUnsyncableError,
+  type LocalMemoryReplicaHooks,
+} from '@canopy/memory-store/sync/replica-hooks';
 import {
   ProjectMemoryScopeDirectory,
   type ProjectMemoryScopeTarget,
@@ -91,6 +94,36 @@ function unavailable(): CanopyOperationError {
   });
 }
 
+/** Account replicas with the hooks the memory tools save and count uses with. */
+export type DaemonMemoryToolsReplicas = DaemonMemoryReplicas & {
+  readonly replicaHooks: LocalMemoryReplicaHooks;
+  /** Whether the authority still names `accountId` (false if unreadable). */
+  confirmAccount(accountId: string): Promise<boolean>;
+  /** Changes with replicas, project bindings or first enables (not status). */
+  routingVersion(): number;
+};
+
+/** Same account, credential generation and offered sync; not refused. */
+export function replicaSessionCurrent(
+  read: CloudAccountAuthorityRead,
+  session: {
+    readonly accountId: string;
+    readonly credentialGeneration: number;
+  },
+): boolean {
+  if (read.kind !== 'ok' || read.sessionExpired || read.credentialRefused)
+    return false;
+  const { record } = read;
+  return (
+    hasCloudAccountCredential(record) &&
+    !isGuestCloudAccount(record) &&
+    Array.isArray(record.entry.capabilities) &&
+    record.entry.capabilities.includes(MEMORY_SYNC_CAPABILITY) &&
+    read.credentialGeneration === session.credentialGeneration &&
+    record.accountId === session.accountId
+  );
+}
+
 /**
  * A user or project scope whose routing no reconciliation has decided: the
  * desktop surfaces it, never reading the scope in process instead.
@@ -113,7 +146,7 @@ export function createDaemonMemorySyncModule({
   retryConsolidation,
 }: Options): RuntimeModule & {
   canWriteDeviceLocal: (target: ExplorerMemoryTarget) => boolean;
-  replicas: DaemonMemoryReplicas & DaemonReplicaConsolidation;
+  replicas: DaemonMemoryToolsReplicas & DaemonReplicaConsolidation;
 } {
   let enabling = 0;
   const replicasRoot = join(dataRoot, 'memory-replicas');
@@ -128,7 +161,12 @@ export function createDaemonMemorySyncModule({
     emit({ kind: 'changed' });
     for (const listener of routingListeners) listener();
   };
-  const registry = new MemoryReplicaRegistry(changed);
+  let routingChanges = 0;
+  const rerouted = (): void => {
+    routingChanges += 1;
+    changed();
+  };
+  const registry = new MemoryReplicaRegistry(rerouted);
   const hooks = createMemoryReplicaHooks(registry);
   let stopped = false;
   let device: SyncDevice | undefined;
@@ -153,9 +191,12 @@ export function createDaemonMemorySyncModule({
   let bindingRead = Promise.resolve();
   const projects = new ProjectMemoryScopeDirectory((_workspaces, ids) => {
     active?.engine.projectEligibilityChanged(ids);
-    changed();
+    rerouted();
   });
+  let bindingReads = 0; // pending: named tool calls refuse (confirmAccount)
   const refreshBindings = (): Promise<void> => {
+    bindingReads += 1;
+    routingChanges += 1;
     const read = async (): Promise<void> => {
       try {
         projects.replaceAll(
@@ -164,6 +205,8 @@ export function createDaemonMemorySyncModule({
       } catch {
         projects.replaceAll([]);
         throw unavailable();
+      } finally {
+        bindingReads -= 1;
       }
     };
     bindingRead = bindingRead.then(read, read);
@@ -255,7 +298,7 @@ export function createDaemonMemorySyncModule({
       },
       onFirstEnablePending: (pending): void => {
         enabling += pending ? 1 : -1;
-        changed();
+        rerouted();
       },
       onStatusChanged: changed,
       onScopeChanged: changed,
@@ -365,7 +408,9 @@ export function createDaemonMemorySyncModule({
     // Not offered before and still not offered: nothing to start.
     return availability === 'not_offered' && !offered;
   };
+  let notices = 0; // synchronous: a confirmation spanning one is refused
   const notice = (): void => {
+    notices += 1;
     const version = epoch;
     const inspect = async (): Promise<void> => {
       if (!authority || stopped || version !== epoch) return;
@@ -554,7 +599,7 @@ export function createDaemonMemorySyncModule({
   // canWriteDeviceLocal says); while that is unsettled (stopping, a first
   // enable, a reconciliation in progress or failed, two replicas for one
   // project) it throws and nothing is served.
-  const replicas: DaemonMemoryReplicas & DaemonReplicaConsolidation = {
+  const replicas: DaemonMemoryToolsReplicas & DaemonReplicaConsolidation = {
     resolveScope: (target) => {
       if (target.scope === 'bot') return null;
       if (stopped || enabling || settledEpoch !== epoch)
@@ -580,6 +625,30 @@ export function createDaemonMemorySyncModule({
       return () => routingListeners.delete(listener);
     },
     replicaHooks: hooks,
+    routingVersion: () => routingChanges + epoch,
+    // Refuses after a sign-out or switch even before the notice's reset.
+    confirmAccount: async (accountId) => {
+      await checking;
+      const seen = notices;
+      const unsettled = (): boolean =>
+        stopped || enabling > 0 || bindingReads > 0 || settledEpoch !== epoch;
+      if (!authority || unsettled()) return false;
+      if (active?.engine.accountId !== accountId) return false;
+      const read = await authority
+        .read({ settleMutations: true })
+        .catch(() => null);
+      const session = active;
+      return (
+        read !== null &&
+        notices === seen &&
+        !unsettled() &&
+        session?.engine.accountId === accountId &&
+        replicaSessionCurrent(read, {
+          accountId,
+          credentialGeneration: session.credentialGeneration,
+        })
+      );
+    },
     // CAN-9910 PR2: a manual run takes the scheduled run's path, under the
     // replica's lease, and the desktop's cancel aborts it the same way. It
     // keeps the replica it was admitted to (`dir`, which names its account

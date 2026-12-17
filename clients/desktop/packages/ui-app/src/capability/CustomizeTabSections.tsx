@@ -1,8 +1,8 @@
 import { recordedErrorOf } from '@canopy/ui-shared';
-import { McpNeedsYouSection, type McpNeedsYouHost } from './McpNeedsYouSection';
+import type { McpNeedsYouHost } from './mcp-needs-you-host';
 import { RecommendedConnectorsSection } from './RecommendedConnectorsSection';
 import type { RecommendedConnectorEntryFor } from './RecommendedConnectorTile';
-export type { McpNeedsYouHost } from './McpNeedsYouSection';
+export type { McpNeedsYouHost } from './mcp-needs-you-host';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { MARKETPLACE_SHARE_BLOCKED_REASONS } from '@canopy/protocol/sharing';
 import {
@@ -111,6 +111,11 @@ import {
   customizeDiscoveryFilterCount,
   customizeDiscoveryFiltersForTab,
   customizeDiscoverySourceOptions,
+  customizeEntryMatchesPicks,
+  customizePicksCount,
+  NO_CUSTOMIZE_PICKS,
+  customizeHarnessesInUse,
+  type CustomizeDiscoveryFilters,
   type CustomizeDefaultHarness,
   DEFAULT_CUSTOMIZE_DISCOVERY_FILTERS,
   LOADING_PLACEHOLDER_DELAY_MS,
@@ -119,12 +124,14 @@ import {
 import {
   useCustomizeDiscoveryEnabled,
   useCustomizeDiscoveryFilters,
+  useCustomizeMode,
   useCustomizeSharedWithMe,
   usePublishCustomizeDiscoverySourceOptions,
   usePublishCustomizeSharedWithMe,
 } from './CustomizeDiscoveryProvider';
 import {
   buildCustomizeTabModel,
+  customizeEntryHasAnyStatus,
   entryHasUpdate,
   customizeTabHasInstalledStatuses,
   effectiveInstalledStatusFilter,
@@ -145,7 +152,10 @@ import {
   type CustomizeWorkflowActions,
 } from './customizeWorkflowActions';
 import { CustomizeWorkflowRowControls } from './CustomizeWorkflowRowControls';
-import { customizeRowAction } from './customizeRowAction';
+import {
+  customizeListRowAction,
+  type customizeRowAction,
+} from './customizeRowAction';
 import { bundledServerStandsBehindPlugin } from './unifiedPluginEntries';
 import { useCustomizeResultsTelemetry } from './customizeTelemetry';
 
@@ -882,7 +892,6 @@ function CustomizeTabSectionsBody(
   // Default-deny: a host without a client provider (the Portal page) or one
   // that does not report the capability cannot edit skills (CAN-4844).
   const capabilities = useOptionalCanopyClient()?.capabilities;
-  const [needsYouVisible, setNeedsYouVisible] = useState(false);
   const canEditCustomSkill =
     capabilities !== undefined &&
     isFeatureSurfaceAvailable(capabilities, 'custom-skill-edit') &&
@@ -898,7 +907,17 @@ function CustomizeTabSectionsBody(
     // Adjusting state during render resets before the stale value paints.
     setExpansion({ scope: expansionScope, expanded: false });
   }
+  // Installed, Recommended and Available each show one whole list; only the
+  // Workflows view keeps its sections and their previews.
+  const { mode, setMode, picks, setPicks, setInstalledCount } =
+    useCustomizeMode();
+  const modal = tab !== 'workflow';
+  useEffect(() => {
+    if (focusSection === 'recommended' || focusSection === 'installed')
+      setMode(focusSection);
+  }, [focusSection, setMode]);
   const installedExpanded =
+    modal ||
     focusSection === 'installed' ||
     controlledInstalledExpanded === true ||
     (expansion.scope === expansionScope && expansion.expanded);
@@ -912,9 +931,17 @@ function CustomizeTabSectionsBody(
   const browseActions = discoveryEnabled ? undefined : hostBrowseActions;
   const { filters: currentDiscoveryFilters, setFilters: setDiscoveryFilters } =
     useCustomizeDiscoveryFilters();
-  const discoveryFilters = discoveryEnabled
-    ? currentDiscoveryFilters
-    : undefined;
+  // The tab is the model's installed-or-not filter.
+  const discoveryFilters = useMemo(
+    (): CustomizeDiscoveryFilters | undefined =>
+      modal
+        ? {
+            ...currentDiscoveryFilters,
+            status: mode === 'available' ? 'available' : 'installed',
+          }
+        : currentDiscoveryFilters,
+    [modal, mode, currentDiscoveryFilters],
+  );
   usePublishCustomizeDiscoverySourceOptions(
     useMemo(
       () =>
@@ -1023,7 +1050,7 @@ function CustomizeTabSectionsBody(
     onInstalledStatusSnapshotChange,
   ]);
 
-  const model = useMemo(
+  const builtModel = useMemo(
     () =>
       buildCustomizeTabModel({
         tab,
@@ -1078,6 +1105,86 @@ function CustomizeTabSectionsBody(
       mcpSharedEntryIds,
     ],
   );
+  // The Installed tab's count: everything installed, whatever the search,
+  // type or filters show right now.
+  const installedTotal = useMemo(
+    () =>
+      installedInventory === 'ready'
+        ? (buildCustomizeTabModel({
+            tab: 'all',
+            entries,
+            installedInventory,
+            installedStatusStates: entryStatus?.states,
+            agentsAvailable,
+            projectTemplatesAvailable,
+            installedExpanded: true,
+            discoveryFilters: {
+              ...DEFAULT_CUSTOMIZE_DISCOVERY_FILTERS,
+              status: 'installed',
+            },
+            ...(defaultHarness ? { defaultHarness } : {}),
+          }).sections.find((section) => section.id === 'installed')?.count ?? 0)
+        : undefined,
+    [
+      entries,
+      installedInventory,
+      entryStatus?.states,
+      agentsAvailable,
+      projectTemplatesAvailable,
+      defaultHarness,
+    ],
+  );
+  // A refresh puts the inventory back to loading for a moment; the last
+  // count stays until the next one lands, so the tab does not blink. The
+  // first count waits for every read, so the tab never counts up.
+  const countSettled = useRef(false);
+  useEffect(() => {
+    if (installedTotal === undefined) return;
+    if (!countSettled.current && readsPending && !deadlinePassed) return;
+    countSettled.current = true;
+    setInstalledCount(installedTotal);
+  }, [installedTotal, setInstalledCount, readsPending, deadlinePassed]);
+  const harnessesInUse = useMemo(
+    () => customizeHarnessesInUse(entries),
+    [entries],
+  );
+  // The tabbed page lists by name, and a search by relevance. From narrows
+  // what the model listed; a section it empties goes away.
+  const picked = customizePicksCount(picks) > 0;
+  const model = useMemo(() => {
+    if (!modal) return builtModel;
+    return {
+      ...builtModel,
+      sections: builtModel.sections.flatMap((section) => {
+        const kept = picked
+          ? section.entries.filter(
+              (entry) =>
+                customizeEntryMatchesPicks(entry, picks, brandName) &&
+                (picks.statuses.length === 0 ||
+                  customizeEntryHasAnyStatus(
+                    entry,
+                    picks.statuses,
+                    entryStatus?.states,
+                  )),
+            )
+          : section.entries;
+        if (picked && kept.length === 0) return [];
+        return [
+          {
+            ...section,
+            entries: searchActive
+              ? kept
+              : [...kept].sort((a, b) =>
+                  a.name.localeCompare(b.name, undefined, {
+                    sensitivity: 'base',
+                  }),
+                ),
+            count: kept.length,
+          },
+        ];
+      }),
+    };
+  }, [builtModel, modal, picks, picked, searchActive, brandName, entryStatus]);
 
   // Analytics only (CAN-6806): no visible effect.
   const { trackPick } = useCustomizeResultsTelemetry({
@@ -2766,10 +2873,11 @@ function CustomizeTabSectionsBody(
                 run: connect,
               }
             : undefined;
-      const splitAction = ((): CustomizeRowSplitAction | undefined => {
+      const splitAction = ((): CustomizeRowSplitAction | null | undefined => {
         if (!discoveryEnabled) return undefined;
-        return customizeRowAction({
+        return customizeListRowAction({
           entry,
+          ...(defaultHarness ? { defaultHarness } : {}),
           workflow: workflowControls(entry),
           bundledSkill: isBundledSkill(entry)
             ? {
@@ -2836,7 +2944,9 @@ function CustomizeTabSectionsBody(
               : undefined
           }
           selected={entry.id === selectedEntryId}
-          showEntryType={section.showEntryTypes}
+          // Type is a filter on the tabbed page, not a label on every row.
+          showEntryType={section.showEntryTypes && !modal && !discoveryEnabled}
+          harnessesInUse={harnessesInUse}
           onSelect={(selected) => {
             if (!missingProvider) trackPick(selected, 'open');
             if (providerPlugin) openPlugin(providerPlugin);
@@ -3014,6 +3124,8 @@ function CustomizeTabSectionsBody(
       statusScope,
       supportedUpdateKinds,
       model.skillMatches,
+      modal,
+      harnessesInUse,
     ],
   );
 
@@ -3052,7 +3164,7 @@ function CustomizeTabSectionsBody(
                     : installedStatusFilterEmptyText(statusFilter)
                   : tab === 'collection'
                     ? 'No collections yet. Add a collection to group items you use together.'
-                    : 'Nothing is installed yet. Browse below to add an item.'
+                    : 'Nothing is installed yet. Add items from Available.'
               }
             />
           ))}
@@ -3191,16 +3303,6 @@ function CustomizeTabSectionsBody(
     !model.sections.some((section) => section.id === 'browse')
       ? browseActions
       : null;
-  // Stays mounted while a search or filter hides it, so a Not now in
-  // flight finishes every scope.
-  const needsYouHidden =
-    searchActive ||
-    Boolean(statusFilter) ||
-    sharedWithMeOnly ||
-    (discoveryFilters !== undefined &&
-      customizeDiscoveryFilterCount(
-        customizeDiscoveryFiltersForTab(discoveryFilters, tab),
-      ) > 0);
   // The connector's own catalog entry, whose page a recommendation card opens.
   const recommendedEntryFor: RecommendedConnectorEntryFor = (serverKey) => {
     const value = entries.find(
@@ -3215,56 +3317,43 @@ function CustomizeTabSectionsBody(
     );
   };
   // Both draw the same cards in the same grid (CAN-10195).
-  const needsYou =
-    tab === 'app' && props.mcpNeedsYou ? (
-      <McpNeedsYouSection
-        key={contextKey}
-        host={props.mcpNeedsYou}
-        hidden={needsYouHidden}
-        onVisibleChange={setNeedsYouVisible}
-        McpServerLogoComponent={McpServerLogoComponent}
-        entryFor={recommendedEntryFor}
-      />
-    ) : tab === 'all' ? (
-      // What the sidebar's Customize dot counts, for every member (CAN-9875).
-      <RecommendedConnectorsSection
-        key={contextKey}
-        host={props.mcpNeedsYou}
-        hidden={needsYouHidden}
-        reveal={focusSection === 'recommended'}
-        onRevealSettled={onFocusSectionSettled}
-        McpServerLogoComponent={McpServerLogoComponent}
-        entryFor={recommendedEntryFor}
-      />
-    ) : null;
-  // One stable place in every branch: a search or filter that empties the
-  // list must not remount the section mid Not now.
-  const wrapNeedsYou = (body: JSX.Element): JSX.Element =>
-    needsYou ? (
-      <Stack gap="hero">
-        {needsYou}
-        {body}
-      </Stack>
-    ) : (
-      body
-    );
+  const recommendedShown = modal && mode === 'recommended';
   // New Customize shows one centered spinner while the first reads are
   // pending, so the page appears whole; past the deadline it renders what has
   // arrived, never the skeleton. Recommendations don't wait for the list:
   // they read and show on their own above it (CAN-10195).
-  if (holdForSettle) return wrapNeedsYou(<CustomizeFirstLoadSpinner />);
+  // Recommended is its own tab: what the organization or a project suggests
+  // (CAN-9875). They read on their own, so the tab never waits for the list.
+  if (recommendedShown)
+    return (
+      <div data-testid="customize-recommended" className="flex flex-col">
+        <RecommendedConnectorsSection
+          key={contextKey}
+          host={props.mcpNeedsYou}
+          reveal={focusSection === 'recommended'}
+          onRevealSettled={onFocusSectionSettled}
+          McpServerLogoComponent={McpServerLogoComponent}
+          entryFor={recommendedEntryFor}
+        />
+        {/* Shows only while the section above draws nothing. */}
+        <p className="hidden py-10 text-center text-s fg-secondary only:block">
+          Nothing is recommended right now.
+        </p>
+      </div>
+    );
+  if (holdForSettle) return <CustomizeFirstLoadSpinner />;
 
   if (loading && !(readsPending && deadlinePassed))
-    return wrapNeedsYou(<PluginsDiscoveryListLoading />);
+    return <PluginsDiscoveryListLoading />;
 
   if (model.sections.length === 0) {
     const discoveryFiltered =
-      discoveryFilters !== undefined &&
+      picked ||
       customizeDiscoveryFilterCount(
-        customizeDiscoveryFiltersForTab(discoveryFilters, tab),
+        customizeDiscoveryFiltersForTab(currentDiscoveryFilters, tab),
       ) > 0;
     if (sharedWithMeOnly && !searchActive && !discoveryFiltered)
-      return wrapNeedsYou(
+      return (
         <div data-testid="customize-sections" data-result-count={0}>
           {remainingBrowseActions}
           <SearchEmptyState
@@ -3276,31 +3365,32 @@ function CustomizeTabSectionsBody(
             onAction={(): void => setSharedWithMeActive(false)}
             actionTestId="customize-sections-clear-shared"
           />
-        </div>,
+        </div>
       );
     if (discoveryFiltered && !searchActive)
-      return wrapNeedsYou(
+      return (
         <div data-testid="customize-sections" data-result-count={0}>
           {remainingBrowseActions}
           <SearchEmptyState
             testId="customize-sections-empty"
             title="Nothing matches these filters."
             actionLabel="Clear filters"
-            onAction={(): void =>
-              setDiscoveryFilters(DEFAULT_CUSTOMIZE_DISCOVERY_FILTERS)
-            }
+            onAction={(): void => {
+              setDiscoveryFilters(DEFAULT_CUSTOMIZE_DISCOVERY_FILTERS);
+              setPicks(NO_CUSTOMIZE_PICKS);
+            }}
             actionTestId="customize-sections-clear-filters"
           />
-        </div>,
+        </div>
       );
     const filtered =
       searchActive ||
       !!pipelineCategory ||
       (pipelineFilters !== undefined && pipelineFiltersActive(pipelineFilters));
-    return wrapNeedsYou(
+    return (
       <div data-testid="customize-sections" data-result-count={0}>
         {remainingBrowseActions}
-        {needsYou && needsYouVisible ? null : filtered ? (
+        {filtered ? (
           <SearchEmptyState
             testId="customize-sections-empty"
             title={searchEmptyMessage}
@@ -3321,11 +3411,11 @@ function CustomizeTabSectionsBody(
         ) : (
           emptyState
         )}
-      </div>,
+      </div>
     );
   }
 
-  return wrapNeedsYou(
+  return (
     <Stack
       data-testid="customize-sections"
       data-result-count={model.resultCount}
@@ -3348,8 +3438,9 @@ function CustomizeTabSectionsBody(
           domId={section.domId}
           // New Customize lists can run long, so Installed and Browse fold.
           // A search shows everything, so nothing hides a result.
+          bare={modal}
           collapsible={
-            discoveryEnabled &&
+            !modal &&
             !searchActive &&
             (section.id === 'installed' || section.id === 'browse')
               ? {
@@ -3474,7 +3565,7 @@ function CustomizeTabSectionsBody(
         </>
       )}
       {renderRemovalDialog()}
-    </Stack>,
+    </Stack>
   );
 }
 

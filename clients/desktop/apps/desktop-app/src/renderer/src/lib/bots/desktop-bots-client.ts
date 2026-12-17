@@ -1,6 +1,7 @@
 import type {
   BotMonitoredTask,
   BotMonitorStopOutcome,
+  BotHeldTasksSnapshot,
   BotMonitorsSnapshot,
   BotsArchiveFailureReason,
   BotsArchiveProgress,
@@ -26,6 +27,7 @@ import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
   BotArchiveProgressResultSchema,
   BotArchiveResultSchema,
+  BotHeldTasksListResultSchema,
   BotListResultSchema,
   BotMonitorStopResultSchema,
   BotMonitorsListResultSchema,
@@ -580,6 +582,32 @@ export function createDesktopBotsClient(): BotsClient {
           return { status: 'failed' };
         }
         return { status: 'ready', monitors: parsed.data.monitors };
+      } catch (error) {
+        reportClientAppError(error);
+        return { status: 'failed' };
+      }
+    },
+    heldTasks: async (): Promise<BotHeldTasksSnapshot> => {
+      const relay = window.canopyCore;
+      if (!relay || !botsExperimentEnabled()) return { status: 'unavailable' };
+      try {
+        const reply = await relay.invoke({
+          kind: 'request',
+          method: 'core.bots.heldTasks.list',
+          params: {},
+        });
+        // Bots off in main shows nothing; any other refusal is a failed
+        // read, which shows nothing too, never a stale list (CAN-10290).
+        if (!reply.ok)
+          return reply.error.kind === 'capability_unavailable'
+            ? { status: 'unavailable' }
+            : { status: 'failed' };
+        const parsed = BotHeldTasksListResultSchema.safeParse(reply.value);
+        if (!parsed.success) {
+          reportClientAppError(parsed.error);
+          return { status: 'failed' };
+        }
+        return { status: 'ready', tasks: parsed.data.tasks };
       } catch (error) {
         reportClientAppError(error);
         return { status: 'failed' };

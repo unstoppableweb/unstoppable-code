@@ -164,15 +164,21 @@ export function createMemoryReplicaHooks(
       await settleMemoryLocalChanges(scopeDir, now());
     },
     async dropNoteChange(scopeDir, noteId) {
-      const entry = registry.entryForDir(scopeDir);
-      if (entry === null) return;
-      await dropQueuedMemoryNoteOp(scopeDir, entry.binding, noteId);
+      // Also once a sign-out unregistered it: the replica's own binding.
+      const binding =
+        registry.entryForDir(scopeDir)?.binding ??
+        (await readMemorySyncState(scopeDir))?.binding;
+      if (binding) await dropQueuedMemoryNoteOp(scopeDir, binding, noteId);
     },
     noteChanged(scopeDir) {
       registry.entryForDir(scopeDir)?.onLocalChange();
     },
     usageRecorded(scopeDir, counts, usedAt) {
       registry.entryForDir(scopeDir)?.recordUsage(counts, usedAt);
+    },
+    async recordUsageDeltas(scopeDir, counts, usedAt, shouldContinue) {
+      const record = registry.entryForDir(scopeDir)?.recordUsageAdmitted;
+      return record ? record(counts, usedAt, shouldContinue) : true;
     },
     runSyncedConsolidation(scopeDir, reason, run, signal) {
       const entry = registry.entryForDir(scopeDir);

@@ -145,6 +145,7 @@
     "./worktree-display-labels": "./src/worktree-display-labels.ts",
     "./archive-retention": "./src/archive-retention/index.ts",
     "./work-entry-auto-delete": "./src/work-entry-auto-delete/index.ts",
+    "./work-entries": "./src/work-entries/index.ts",
     "./suggestions": "./src/suggestions/index.ts",
     "./onboarding-tips": "./src/onboarding-tips/index.ts",
     "./claude-mods": "./src/claude-mods/index.ts",

@@ -1,7 +1,26 @@
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import ts from 'typescript';
-import { ExecutionSecretGrants } from '@canopy/core-runtime/node/execution-secrets';
+import {
+  McpServerDiskRepository,
+  mcpServerStoredSecretSlots as daemonMcpServerSlots,
+  normalizePersistedMcpServerFile,
+  projectMcpServerFileView,
+} from '@canopy/core-runtime/node/catalog/mcp-servers';
+import {
+  ExecutionSecretGrants,
+  type ExecutionSecretReader,
+} from '@canopy/core-runtime/node/execution-secrets';
+import { createDaemonExecutionSecretReader } from '@canopy/core-runtime/node/vault';
+import { resetResolvedCanopyDataDirForTests } from '@canopy/desktop-shared/canopy-paths';
+import { normalizeMcpServerFile } from '@canopy/execution-engine/types/mcp-servers';
 import type { ExecutionSecretBinding } from '@canopy/protocol/canopy-core';
 import {
   createDefaultEnvironmentConfig,
@@ -25,6 +44,11 @@ import { SafeStorageWriteError } from '../../lib/safe-storage';
 import { getEnvironmentValueWritePolicy } from '../../lib/secure-storage-policy';
 import { storedSecretRef } from '../../lib/stored-secrets';
 import { environmentSecretSlot } from '../../lib/environment-secret-view';
+import { getMcpServerFilePath } from '../../lib/paths';
+import {
+  mcpServerStoredSecretSlots,
+  projectMcpServerFile,
+} from '../../mcp/server-secret-view';
 import { desktopExecutionSecretReader } from '../reader';
 import { buildScriptSecretBindings } from '../bindings';
 
@@ -245,4 +269,219 @@ it('keeps the historical plaintext exception only while a provider exists and sa
   } finally {
     spy.mockRestore();
   }
+});
+
+describe('mcp.server execution reads in main and the daemon (CAN-10294)', () => {
+  const ID = 'abc-123';
+  const now = '2026-12-16T00:00:00.000Z';
+  const config = (
+    id: string,
+    secrets: Record<string, unknown>,
+  ): Record<string, unknown> => ({
+    id,
+    name: id,
+    description: '',
+    enabled: true,
+    envVars: {},
+    extraArgs: [],
+    extraHeaders: {},
+    createdAt: now,
+    updatedAt: now,
+    ...secrets,
+  });
+  const fixture = (id = ID): unknown => ({
+    version: 1,
+    server: {
+      definition: {
+        id,
+        name: 'Fixture',
+        description: '',
+        type: 'http',
+        url: 'https://mcp.example.test/',
+        headers: { Authorization: 'Bearer header', 'X-Empty': '' },
+        oauth: { clientId: 'client', clientSecret: 'client-secret' },
+        createdAt: now,
+        updatedAt: now,
+      },
+      configs: [
+        config('c1', {
+          envVars: { API_KEY: 'env-value' },
+          extraHeaders: { 'X-Extra': 'extra-value' },
+          authToken: 'token-value',
+        }),
+        config('c2', { envVars: { API_KEY: 'other-env' } }),
+      ],
+    },
+  });
+  const binding = (
+    record: string,
+    slot: string,
+    name = 'SECRET',
+  ): ExecutionSecretBinding => ({
+    name,
+    source: {
+      kind: 'stored-secret',
+      family: 'mcp.server',
+      record,
+      ref: storedSecretRef('mcp.server', record, slot),
+    },
+  });
+  const refsOf = (value: unknown): string[] => {
+    if (Array.isArray(value)) return value.flatMap(refsOf);
+    if (typeof value !== 'object' || value === null) return [];
+    if ('kind' in value && value.kind === 'stored-secret' && 'ref' in value)
+      return typeof value.ref === 'string' ? [value.ref] : [];
+    return Object.values(value).flatMap(refsOf);
+  };
+  let root: string;
+  let previousDataDir: string | undefined;
+  let repository: McpServerDiskRepository;
+  const write = (text: string): void => {
+    const path = getMcpServerFilePath(ID);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, text);
+  };
+  const readers = (): ExecutionSecretReader[] => [
+    desktopExecutionSecretReader,
+    createDaemonExecutionSecretReader({ mcpServers: repository }),
+  ];
+  // Main's outcome, then the daemon's; a throw is what the grants report as unavailable.
+  const readBoth = (
+    bindings: readonly ExecutionSecretBinding[],
+  ): Promise<unknown[]> =>
+    Promise.all(
+      readers().map((reader) =>
+        reader.read(bindings, new AbortController().signal).then(
+          (reads) => ({ reads }),
+          () => 'unavailable',
+        ),
+      ),
+    );
+  beforeEach(() => {
+    previousDataDir = process.env.CANOPY_DATA_DIR;
+    root = mkdtempSync(join(tmpdir(), 'can-10294-mcp-reads-'));
+    process.env.CANOPY_DATA_DIR = root;
+    resetResolvedCanopyDataDirForTests();
+    repository = new McpServerDiskRepository(root);
+  });
+  afterEach(() => {
+    if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+    else process.env.CANOPY_DATA_DIR = previousDataDir;
+    resetResolvedCanopyDataDirForTests();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('maps one server file to identical references and values, never the OAuth client secret', async () => {
+    // Both read the same file, and the reference format is pinned.
+    expect(repository.serverPath(ID)).toBe(getMcpServerFilePath(ID));
+    expect(storedSecretRef('mcp.server', ID, 'config/c1/authToken')).toBe(
+      'ssr1_j8sHNqB752euB-B-pcV1CG9rzoewbdQ-_MKWUetEP54',
+    );
+    write(JSON.stringify(fixture()));
+    // The references each side's replies project are the ones a binding names.
+    const mainFile = normalizeMcpServerFile(fixture(), ID);
+    const daemonFile = normalizePersistedMcpServerFile(fixture(), ID);
+    const projected = refsOf(projectMcpServerFile(mainFile));
+    expect(projected).toHaveLength(6);
+    expect(refsOf(projectMcpServerFileView(daemonFile)).sort()).toEqual(
+      [...projected].sort(),
+    );
+    const slots = mcpServerStoredSecretSlots(mainFile.server).map(
+      ({ slot, value }) => ({ slot, value }),
+    );
+    expect(
+      daemonMcpServerSlots(daemonFile.server).map(({ slot, value }) => ({
+        slot,
+        value,
+      })),
+    ).toEqual(slots);
+    expect(slots).toHaveLength(7);
+
+    const bindings = [
+      ...slots.map(({ slot }) => binding(ID, slot)),
+      binding(ID, 'config/c3/authToken'),
+      binding('def-456', 'config/c1/authToken'),
+      {
+        ...binding(ID, 'config/c1/authToken'),
+        source: {
+          kind: 'stored-secret' as const,
+          family: 'mcp.server' as const,
+          record: ID,
+          ref: storedSecretRef('mcp.server', 'def-456', 'config/c1/authToken'),
+        },
+      },
+    ];
+    const [main, daemon] = await readBoth(bindings);
+    expect(daemon).toEqual(main);
+    expect(main).toEqual({
+      reads: [
+        { status: 'ok', value: 'Bearer header' },
+        { status: 'ok', value: '' },
+        { status: 'missing' },
+        { status: 'ok', value: 'env-value' },
+        { status: 'ok', value: 'extra-value' },
+        { status: 'ok', value: 'token-value' },
+        { status: 'ok', value: 'other-env' },
+        { status: 'missing' },
+        { status: 'missing' },
+        { status: 'missing' },
+      ],
+    });
+    expect(slots[2]).toEqual({
+      slot: 'definition/oauth/clientSecret',
+      value: 'client-secret',
+    });
+
+    // One daemon reader never keeps a value: a rewritten file reads anew.
+    const token = [binding(ID, 'config/c1/authToken')];
+    const signal = new AbortController().signal;
+    const daemonReader = createDaemonExecutionSecretReader({
+      mcpServers: repository,
+    });
+    expect(await daemonReader.read(token, signal)).toEqual([
+      { status: 'ok', value: 'token-value' },
+    ]);
+    write(JSON.stringify(fixture()).replace('token-value', 'rotated-value'));
+    expect(await daemonReader.read(token, signal)).toEqual([
+      { status: 'ok', value: 'rotated-value' },
+    ]);
+    // Without the server files the daemon serves no mcp.server source.
+    expect(
+      await createDaemonExecutionSecretReader({}).read(token, signal),
+    ).toEqual([{ status: 'unsupported' }]);
+  });
+
+  it('reads an absent server as missing and a damaged or misnamed one as unavailable', async () => {
+    const one = [binding(ID, 'config/c1/authToken')];
+    const missing = { reads: [{ status: 'missing' }] };
+    expect(await readBoth(one)).toEqual([missing, missing]);
+    for (const text of [
+      '{"version":1,',
+      JSON.stringify({ version: 2 }),
+      JSON.stringify(fixture('fff-000')),
+    ]) {
+      write(text);
+      expect(await readBoth(one)).toEqual(['unavailable', 'unavailable']);
+    }
+    // A record no saved server can have: main finds no file, the daemon's
+    // repository refuses the id. Both redeem as unavailable.
+    const unsafe = [binding('Not-Hex', 'config/c1/authToken')];
+    expect(await readBoth(unsafe)).toEqual([missing, 'unavailable']);
+    const audience = {
+      operation: 'worker.script.execute' as const,
+      key: 'run',
+    };
+    for (const reader of readers()) {
+      const grants = new ExecutionSecretGrants({ reader });
+      grants.stage(audience, unsafe);
+      await expect(
+        grants.redeem(
+          { audience, bindings: unsafe },
+          new AbortController().signal,
+        ),
+      ).rejects.toMatchObject({
+        payload: { code: 'worker.executionSecret.unavailable' },
+      });
+    }
+  });
 });

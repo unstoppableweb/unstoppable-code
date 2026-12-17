@@ -44,13 +44,15 @@ function lazyClaudeHarness(
   options: DaemonClaudeTurnHarnessOptions,
 ): ClaudeHarness {
   let harness: Promise<ClaudeHarness> | undefined;
+  const load = (): Promise<ClaudeHarness> =>
+    (harness ??= import('./agent-claude-turn-harness').then((module) =>
+      module.createDaemonClaudeTurnHarness(options),
+    ));
   return {
-    run: async (input) => {
-      harness ??= import('./agent-claude-turn-harness').then((module) =>
-        module.createDaemonClaudeTurnHarness(options),
-      );
-      return (await harness).run(input);
-    },
+    // Loaded before ready, so its refusal (a stopped harness) spends nothing.
+    prepare: async (params, signal) =>
+      (await load()).prepare?.(params, signal) ?? null,
+    run: async (input) => (await load()).run(input),
   };
 }
 

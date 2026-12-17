@@ -1,7 +1,10 @@
+import { randomUUID } from 'node:crypto';
+import { saveCreatedPipelineLink } from '@canopy/core-runtime/node/pipeline/daemon';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   CanopyOperationError,
   defineRuntimeModule,
+  type CanopyDispatcher,
   type CanopyHandlerContext,
   type RuntimeModule,
 } from '@canopy/core-runtime';
@@ -14,7 +17,14 @@ import {
 import {
   CORE_PIPELINE_SHARED_INSTRUCTION_DEFINITIONS,
   CORE_PIPELINE_SHARED_QUERY_DEFINITIONS,
+  PipelineCuratedListResultSchema,
+  PipelineCuratedSummarySchema,
   PipelineSharedDetailSchema,
+  PipelineSharedGetParamsSchema,
+  isUnknownKeyedWriteOutcome,
+  PIPELINE_GRANTS,
+  PIPELINE_PROJECT_GRANTS,
+  PIPELINE_SHARED_LINK_REVISION,
   PipelineSharedListResultSchema,
   PipelineSharedPublishToPublicResultSchema,
   type CanopyErrorKind,
@@ -23,6 +33,9 @@ import {
   PIPELINE_PACKAGE_CLIENT_VERSION,
   PIPELINE_PACKAGE_VERSION_HEADER,
 } from '@canopy/protocol/pipelines';
+import { readCuratedPipelineListResponse } from '@canopy/protocol/pipeline-catalog';
+
+const CURATED_SUMMARY_FIELDS = PipelineCuratedSummarySchema.keyof().options;
 
 export interface RequestOptions {
   method?: 'GET' | 'POST' | 'PUT' | 'DELETE';
@@ -130,6 +143,8 @@ function failure(
   family: DaemonCloudShareFamily,
   response: Response,
   body: unknown,
+  /** Keep only the kind and status: the account could not be fenced. */
+  statusOnly = false,
 ): CanopyOperationError {
   const json =
     response.headers
@@ -187,6 +202,7 @@ function failure(
             : `${family.code}.capabilityUnavailable`,
     message:
       validatedServerError &&
+      !statusOnly &&
       status >= 400 &&
       status < 500 &&
       status !== 401 &&
@@ -198,14 +214,18 @@ function failure(
     details: {
       httpStatus: status,
       validatedServerError,
-      ...(serverCode && { serverCode }),
-      ...(requestId && { requestId }),
-      ...(serverReason && { serverReason }),
-      ...(serverOrganizationId && { serverOrganizationId }),
-      ...(Number.isSafeInteger(retryMs) &&
-        retryMs >= 0 && { retryAfterMs: retryMs }),
-      ...(typeof required === 'number' &&
-        Number.isSafeInteger(required) && { requiredPackageVersion: required }),
+      ...(!statusOnly && {
+        ...(serverCode && { serverCode }),
+        ...(requestId && { requestId }),
+        ...(serverReason && { serverReason }),
+        ...(serverOrganizationId && { serverOrganizationId }),
+        ...(Number.isSafeInteger(retryMs) &&
+          retryMs >= 0 && { retryAfterMs: retryMs }),
+        ...(typeof required === 'number' &&
+          Number.isSafeInteger(required) && {
+            requiredPackageVersion: required,
+          }),
+      }),
     },
   });
 }
@@ -367,22 +387,56 @@ export function createDaemonCloudShareTransport(
           redirect: 'error',
           ...(opts.body && { body: JSON.stringify(opts.body) }),
         });
-        body = await readJson(response);
       } catch {
         throw unavailable(family, true);
       }
-      const current = await auth.current();
-      if (
-        current.kind !== 'ok' ||
-        current.credentialGeneration !== generation ||
-        current.accountId !== expected ||
-        current.sessionExpired
-      )
-        throw unavailable(family);
+      try {
+        body = await readJson(response);
+      } catch {
+        // CAN-9910: a refusal whose body failed to read keeps its status,
+        // with the generic message; only a success body is a network failure.
+        if (response.ok) throw unavailable(family, true);
+        body = undefined;
+      }
+      // CAN-9910: a received refusal re-reads once past a concurrent 401's
+      // stale-lease. One 401 notifies twice, so a second superseded read
+      // keeps the refusal's kind and status only: no server text or details
+      // are tied to an account the checks below could not fence.
+      const superseded = (error: unknown): null => {
+        if (
+          response.ok ||
+          !(error instanceof CloudAccountAuthorizationError) ||
+          error.reason !== 'stale-lease'
+        )
+          throw error;
+        return null;
+      };
+      const current =
+        (await auth.current().catch(superseded)) ??
+        (await auth.current().catch(superseded));
+      if (current === null) {
+        // A 401 is still recorded below; the authority fences its generation.
+        if (response.status === 304) throw unavailable(family);
+      } else {
+        if (
+          current.kind !== 'ok' ||
+          current.credentialGeneration !== generation ||
+          current.accountId !== expected
+        )
+          throw unavailable(family);
+        // CAN-9910: a refusal received for this same account and credential
+        // stays a refusal even if another request just marked the session
+        // expired; only a success needs the session still live.
+        if (current.sessionExpired) {
+          if (!response.ok && response.status !== 304)
+            throw failure(family, response, body);
+          throw unavailable(family);
+        }
+      }
       if (response.status === 304 && opts.ifNoneMatch)
         return { status: 'not-modified' };
       if (!response.ok) {
-        const refusal = failure(family, response, body);
+        const refusal = failure(family, response, body, current === null);
         if (refusal.payload.kind === 'unauthenticated') {
           await authority
             .recordCredentialRejected(generation, 'rejected', probe)
@@ -418,17 +472,99 @@ export function createDaemonCloudShareTransport(
   };
 }
 
+// Only the inner definition operation is keyed. Honor its replay directive
+// with one key and one time budget, even if the outer caller disconnects.
+export async function settleDefinitionLink(
+  write: (
+    metadata: { idempotencyKey: string },
+    signal: AbortSignal,
+  ) => Promise<unknown>,
+): Promise<void> {
+  const metadata = { idempotencyKey: randomUUID() };
+  const signal = AbortSignal.timeout(30_000);
+  let uncertain: CanopyOperationError | undefined;
+  for (let backoff = 1000; ; backoff = Math.min(8000, backoff * 2)) {
+    try {
+      await write(metadata, signal);
+      return;
+    } catch (error) {
+      if (!(error instanceof CanopyOperationError)) throw error;
+      if (isUnknownKeyedWriteOutcome(error.payload)) uncertain ??= error;
+      const retry = error.payload.retry;
+      if (retry.kind !== 'same_idempotency_key') throw uncertain ?? error;
+      // A later refusal cannot disprove an earlier possible commit.
+      await delay(Math.max(backoff, retry.delayMs ?? 0), undefined, {
+        signal,
+      }).catch(() => {
+        throw uncertain ?? error;
+      });
+    }
+  }
+}
+
+function requireLinkGrant(
+  ctx: CanopyHandlerContext,
+  grant: typeof PIPELINE_GRANTS.write | typeof PIPELINE_PROJECT_GRANTS.write,
+): void {
+  if (!ctx.caller.grants.includes(grant))
+    throw new CanopyOperationError({
+      kind: 'permission_denied',
+      code: 'core.pipeline.shared.capabilityUnavailable',
+      message: 'Workflow share links are unavailable.',
+      retry: { kind: 'never' },
+    });
+}
+
 export function createDaemonPipelineSharedModule(
   services: DaemonCloudAccountServices,
   cloud: DaemonCloudEndpoint,
+  dispatcher: () => CanopyDispatcher,
 ): RuntimeModule {
   const { send, fresh, parse } = createDaemonCloudShareTransport(
     services,
     cloud,
     PIPELINES,
   );
+  async function readDetail(
+    ctx: CanopyHandlerContext,
+    credentialGeneration: number,
+    remoteId: string,
+  ): Promise<unknown> {
+    const read = (version: number): Promise<unknown> =>
+      fresh(ctx, credentialGeneration, '/' + remoteId, { version });
+    let body: unknown;
+    try {
+      body = await read(PIPELINE_PACKAGE_CLIENT_VERSION);
+    } catch (error) {
+      const details =
+        error instanceof CanopyOperationError
+          ? error.payload.details
+          : undefined;
+      if (
+        !details ||
+        typeof details !== 'object' ||
+        Array.isArray(details) ||
+        details.httpStatus !== 426 ||
+        details.serverCode !== 'pipeline_package_client_upgrade_required'
+      )
+        throw error;
+      const required = details.requiredPackageVersion;
+      if (
+        typeof required !== 'number' ||
+        required < 1 ||
+        required >= PIPELINE_PACKAGE_CLIENT_VERSION
+      )
+        throw error;
+      body = await read(required);
+    }
+    return body;
+  }
   return defineRuntimeModule({
     name: 'core.pipeline.shared',
+    schemaRevisions: {
+      'core.pipeline.shared.create': PIPELINE_SHARED_LINK_REVISION,
+      'core.pipeline.shared.delete': PIPELINE_SHARED_LINK_REVISION,
+    },
     plane: 'core',
     definitions: {
       queries: CORE_PIPELINE_SHARED_QUERY_DEFINITIONS,
@@ -462,53 +598,117 @@ export function createDaemonPipelineSharedModule(
               : null;
           return { status: 'fresh' as const, ...page, etag };
         },
+        // CAN-9910: one curated catalog page. Unknown trigger types are
+        // dropped and each row is cut to its summary fields, as main read it.
+        'core.pipeline.curated.list': async (
+          { credentialGeneration, limit = 25, ...filters },
+          ctx,
+        ) => {
+          const query = new URLSearchParams({ limit: String(limit) });
+          for (const key of [
+            'q',
+            'category',
+            'cursor',
+            'triggerType',
+            'scope',
+          ] as const) {
+            const value = filters[key];
+            if (value) query.set(key, value);
+          }
+          const body = await fresh(
+            ctx,
+            credentialGeneration,
+            '/curated?' + query.toString(),
+          );
+          const list = readCuratedPipelineListResponse(body);
+          // An invalid page is the typed invalid-response failure.
+          return parse(
+            PipelineCuratedListResultSchema,
+            list && {
+              version: 1,
+              data: list.data.map((row) =>
+                Object.fromEntries(
+                  CURATED_SUMMARY_FIELDS.map((field) => [field, row[field]]),
+                ),
+              ),
+              nextCursor: list.nextCursor,
+            },
+          );
+        },
         'core.pipeline.shared.get': async (
           { remoteId, credentialGeneration },
           ctx,
         ) => {
-          const read = (version: number): Promise<unknown> =>
-            fresh(ctx, credentialGeneration, '/' + remoteId, { version });
-          let body: unknown;
-          try {
-            body = await read(PIPELINE_PACKAGE_CLIENT_VERSION);
-          } catch (error) {
-            const details =
-              error instanceof CanopyOperationError
-                ? error.payload.details
-                : undefined;
-            if (
-              !details ||
-              typeof details !== 'object' ||
-              Array.isArray(details) ||
-              details.httpStatus !== 426 ||
-              details.serverCode !== 'pipeline_package_client_upgrade_required'
-            )
-              throw error;
-            const required = details.requiredPackageVersion;
-            if (
-              typeof required !== 'number' ||
-              required < 1 ||
-              required >= PIPELINE_PACKAGE_CLIENT_VERSION
-            )
-              throw error;
-            body = await read(required);
-          }
+          const body = await readDetail(ctx, credentialGeneration, remoteId);
           return parse(PipelineSharedDetailSchema, body);
         },
       },
       instructions: {
         'core.pipeline.shared.create': async (
-          { credentialGeneration, ...fields },
+          { credentialGeneration, link, ...fields },
           ctx,
         ) => {
           delete fields._meta;
-          return parse(
+          if (link)
+            requireLinkGrant(
+              ctx,
+              'filePath' in link
+                ? PIPELINE_PROJECT_GRANTS.write
+                : PIPELINE_GRANTS.write,
+            );
+          const created = parse(
             PipelineSharedDetailSchema,
             await fresh(ctx, credentialGeneration, '', {
               method: 'POST',
               body: fields,
             }),
           );
+          if (link) {
+            // Validate the hosted id before it can become a DELETE path.
+            const remoteId = parse(
+              PipelineSharedGetParamsSchema.shape.remoteId,
+              created.id,
+            );
+            const { caller, lease } = ctx;
+            await saveCreatedPipelineLink(
+              {
+                remoteId,
+                accountId: created.createdBy.id,
+                contentHash: created.contentHash,
+                shareScope:
+                  created.shareScope ?? fields.shareScope ?? 'private',
+                sharedAt: created.updatedAt,
+              },
+              (remote) =>
+                'filePath' in link
+                  ? dispatcher().instruction(
+                      'core.pipeline.project.shareLink.set',
+                      { filePath: link.filePath, remote },
+                      { caller, lease },
+                    )
+                  : settleDefinitionLink((metadata, signal) =>
+                      dispatcher().instruction(
+                        'core.pipeline.definition.remote.set',
+                        {
+                          scope: {},
+                          source: 'user',
+                          definitionId: link.definitionId,
+                          remote,
+                          _meta: metadata,
+                        },
+                        { caller, lease, metadata, signal },
+                      ),
+                    ),
+              (id) =>
+                send(
+                  { ...ctx, signal: AbortSignal.timeout(15_000) },
+                  credentialGeneration,
+                  '/' + id,
+                  { method: 'DELETE' },
+                ),
+            );
+          }
+          return created;
         },
         'core.pipeline.shared.update': async (
           { remoteId, credentialGeneration, ...fields },
@@ -524,12 +724,68 @@ export function createDaemonPipelineSharedModule(
           );
         },
         'core.pipeline.shared.delete': async (
-          { remoteId, credentialGeneration },
+          { remoteId, credentialGeneration, clearLinks },
           ctx,
         ) => {
-          await send(ctx, credentialGeneration, '/' + remoteId, {
-            method: 'DELETE',
-          });
+          if (clearLinks) {
+            requireLinkGrant(ctx, PIPELINE_GRANTS.write);
+            requireLinkGrant(ctx, PIPELINE_PROJECT_GRANTS.write);
+          }
+          try {
+            if (clearLinks === 'ifMissing') {
+              await readDetail(ctx, credentialGeneration, remoteId);
+              throw new CanopyOperationError({
+                kind: 'failed_precondition',
+                code: 'core.pipeline.shared.failed',
+                message: 'The workflow still exists. Refresh and try again.',
+                details: { stillPresent: true },
+                retry: { kind: 'never' },
+              });
+            }
+            await send(ctx, credentialGeneration, '/' + remoteId, {
+              method: 'DELETE',
+            });
+          } catch (error) {
+            if (
+              !clearLinks ||
+              !(error instanceof CanopyOperationError) ||
+              error.payload.code !== 'core.pipeline.shared.notFound' ||
+              error.payload.message !== 'Workflow not found'
+            )
+              throw error;
+          }
+          if (clearLinks) {
+            // Once Cloud has answered, settle both stores even on disconnect.
+            const { caller, lease } = ctx;
+            const results = await Promise.allSettled([
+              settleDefinitionLink((metadata, signal) =>
+                dispatcher().instruction(
+                  'core.pipeline.definition.remote.clear',
+                  { scope: {}, source: 'user', remoteId, _meta: metadata },
+                  { caller, lease, metadata, signal },
+                ),
+              ),
+              dispatcher().instruction(
+                'core.pipeline.project.shareLink.clearByRemoteId',
+                { remoteId },
+                { caller, lease },
+              ),
+            ]);
+            const failure = results.find(
+              (result) => result.status === 'rejected',
+            );
+            if (failure)
+              throw new CanopyOperationError({
+                kind: 'failed_precondition',
+                code: 'core.pipeline.shared.failed',
+                message:
+                  failure.reason instanceof CanopyOperationError
+                    ? failure.reason.payload.message
+                    : 'Failed to clear workflow share link.',
+                details: { linkFailure: true, deletedRemoteId: remoteId },
+                retry: { kind: 'never' },
+              });
+          }
           return null;
         },
         'core.pipeline.shared.publishToPublic': async (

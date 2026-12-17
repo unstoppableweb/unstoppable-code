@@ -137,7 +137,17 @@ import {
   mergeToolResults,
   reorderMessagesForDisplay,
 } from '@canopy/desktop-shared/lib/message-transforms';
-import { groupIntoTurns } from '@canopy/desktop-shared/lib/turn-utils';
+import {
+  groupIntoTurns,
+  splitFinalMessages,
+  turnReplyText,
+} from '@canopy/desktop-shared/lib/turn-utils';
+import { persistedMessageToRemoteControlMessage } from '@canopy/agent-transcript/remote-control/persisted-chat-projection';
+import {
+  computeIncrementalTurnGroups,
+  createEmptyTurnGroupCache,
+  isTurnReplyMessage,
+} from '@canopy/app-state';
 import { getChatTurnOwnership } from '../chat-turn-ownership';
 import {
   isCurrentTurnBindingFull,
@@ -322,6 +332,7 @@ import {
 import type {
   AgentSession,
   ChatInputSubmitResult,
+  TypedSteerAppliedSettings,
   TypedSteeringHandoff,
 } from '@canopy/core-runtime/node/agent/session';
 import type * as InputDeliveryDiagnosticsModule from '../../lib/chat-input-delivery-diagnostics';
@@ -335,12 +346,27 @@ import { chatInputRefusal } from '@canopy/protocol/remote-control/shell/input-de
 import type { SessionDiagnosticRecord } from '../../observability/service';
 import { setDelegationActivity } from '@canopy/core-runtime/node/agent/session';
 import { installDelegationLifecycle } from '@canopy/core-runtime/node/agent/session';
-import { captureTypedSteerTurnModelConfig } from '@canopy/core-runtime/node/agent/session';
+import {
+  agentSessionRuntime,
+  appliedCodexTurnSettings,
+  captureTypedSteerTurnModelConfig,
+} from '@canopy/core-runtime/node/agent/session';
 import {
   resetWorkspaceTargetExclusionsForTests,
   withWorkspaceTargetAutoArchiveLease,
 } from '../../lib/workspace-target-exclusion';
-import type { PrimaryChatProtectedOperation } from '@canopy/protocol/chat-targets';
+import {
+  BOT_PROJECT_ID_PREFIX,
+  botIdForProjectId,
+  type PrimaryChatProtectedOperation,
+} from '@canopy/protocol/chat-targets';
+import type { BotMode } from '@canopy/protocol/bots/bot-mode';
+import {
+  orchestratorTypedSteerAdmission,
+  readOrchestratorSessionFlags,
+  type OrchestratorSessionFlags,
+  type OrchestratorTypedSteerDependencies,
+} from '../../app-advisor/typed-steer-admission';
 import type * as PrimaryChatModule from '../../bots/primary-chat';
 import { liveShareQuoteMarker } from '@canopy/protocol/untrusted-quote';
 
@@ -21327,6 +21353,20 @@ describe('chat state service', () => {
         // The follow-up resolves Regular speed, which Codex sends as `default`.
         getAppliedCodexServiceTier: () => 'default',
       };
+      // The one applied-settings read a typed steer makes, built from the
+      // Codex reads as codex-session builds it (CAN-10286).
+      const codexSession = (
+        reads: Partial<AgentSession>,
+      ): Partial<AgentSession> => ({
+        ...reads,
+        getTypedSteerAppliedSettings: (turnId) =>
+          appliedCodexTurnSettings({
+            thinkingLevel: reads.getAppliedCodexThinkingLevel?.(turnId),
+            aiCreditsRouted: reads.getAppliedCodexAiCreditsRouted?.(turnId),
+            serviceTier: reads.getAppliedCodexServiceTier?.(turnId),
+            contextWindow: reads.getAppliedCodexContextWindow?.(),
+          }),
+      });
 
       it.each<{
         name: string;
@@ -21369,10 +21409,12 @@ describe('chat state service', () => {
           submits: false,
         },
       ])('$name', async ({ session, sent, submits }) => {
-        const f = await deliveryFixture({}, {}, paths, {
-          ...matching,
-          ...session,
-        });
+        const f = await deliveryFixture(
+          {},
+          {},
+          paths,
+          codexSession({ ...matching, ...session }),
+        );
         // Dispatch recorded the same settings and speed as the follow-up, so
         // only the turn's applied reads can tell the rows apart.
         captureTypedSteerTurnModelConfig(
@@ -21417,24 +21459,818 @@ describe('chat state service', () => {
         }
       });
 
+      // CAN-10286: a Claude turn takes a typed steer on the same rule. The
+      // fake reports settings for the bound root turn only, as claude-session
+      // does, so an unbound or other turn reads as unknown.
+      describe('Claude turns', () => {
+        const claudeFollowUp = resolveProviderModelConfig(
+          'claude',
+          {
+            thinkingLevel: request.thinkingLevel,
+            modelConfig: normalizeAgentModelConfig(request.modelConfig),
+          },
+          undefined,
+        );
+        const applied: TypedSteerAppliedSettings = {
+          provider: 'claude',
+          thinkingLevel: claudeFollowUp.thinkingLevel,
+          aiCreditsRouted: false,
+        };
+        const claudeSession = (
+          reported: TypedSteerAppliedSettings | undefined,
+        ): Partial<AgentSession> => ({
+          getSteeringTarget: () => ({ sessionId: 'claude-session-1' }),
+          getTypedSteerAppliedSettings: (turnId) =>
+            turnId === 'root-1' ? reported : undefined,
+        });
+
+        it.each<{
+          name: string;
+          session: Partial<AgentSession>;
+          dispatched?: Partial<ChatSendMessageRequest>;
+          submits: boolean;
+        }>([
+          {
+            name: "control: the turn applied the follow-up's settings",
+            session: claudeSession(applied),
+            submits: true,
+          },
+          {
+            name: 'the turn runs at another thinking level',
+            session: claudeSession({ ...applied, thinkingLevel: 'low' }),
+            submits: false,
+          },
+          {
+            name: 'the turn runs through AI Credits',
+            session: claudeSession({ ...applied, aiCreditsRouted: true }),
+            submits: false,
+          },
+          {
+            name: "the turn's settings are unknown (not yet bound)",
+            session: claudeSession(undefined),
+            submits: false,
+          },
+          {
+            name: 'the session reports no applied settings at all',
+            session: {
+              getSteeringTarget: () => ({ sessionId: 'claude-session-1' }),
+            },
+            submits: false,
+          },
+          {
+            name: 'the turn was dispatched as a quick turn',
+            session: claudeSession(applied),
+            dispatched: { quickTurn: true },
+            submits: false,
+          },
+          // CAN-10287: Run now runs the live session's settings and a turn
+          // override runs one turn's own, so neither is the request's.
+          {
+            name: "the turn ran the live session's settings (Run now)",
+            session: claudeSession(applied),
+            dispatched: { useLiveSessionSettings: true },
+            submits: false,
+          },
+          {
+            name: 'the turn ran a one-turn override',
+            session: claudeSession(applied),
+            dispatched: { turnOverride: { version: 1, planMode: true } },
+            submits: false,
+          },
+        ])('$name', async ({ session, dispatched, submits }) => {
+          const f = await deliveryFixture({}, {}, paths, session);
+          captureTypedSteerTurnModelConfig(
+            f.session,
+            'root-1',
+            claudeFollowUp,
+            { ...request, ...dispatched },
+          );
+          mockTypedSteerPreferences = {};
+          try {
+            const steered = f.target.inputDelivery.steerQueued(
+              request,
+              () => [],
+              {
+                commandId: 'steer-1',
+                outcome: 'applied',
+                entityId: 'chat-1',
+              },
+              jest.fn(),
+              'desktop',
+              'restore',
+              undefined,
+              'queue-typed',
+              { steerTurnId: 'root-1', stillAdmitted: () => true },
+            );
+            if (submits) {
+              await steered;
+              expect(f.submittedCalls).toEqual([
+                expect.objectContaining({
+                  target: { sessionId: 'claude-session-1' },
+                }),
+              ]);
+              return;
+            }
+            await expect(steered).rejects.toThrow(
+              'The running turn no longer matches this message',
+            );
+            expect(f.submission).not.toHaveBeenCalled();
+            expect(
+              (await f.target.getState(f.scope)).tabsFile.tabs[0].inputDelivery
+                ?.rows ?? [],
+            ).toEqual([]);
+          } finally {
+            mockTypedSteerPreferences = undefined;
+          }
+        });
+
+        // CAN-10287: a session without steering (Cursor and the other
+        // agents) and one a worktree archive disposed never take a typed
+        // steer, even with a matching dispatch record.
+        it.each<{ name: string; session: Partial<AgentSession> }>([
+          {
+            name: 'the session has no steering capabilities',
+            session: {
+              ...claudeSession(applied),
+              getSteeringCapabilities: undefined,
+            },
+          },
+          {
+            name: 'the session was disposed',
+            session: { ...claudeSession(applied), isDisposed: () => true },
+          },
+        ])('$name: the typed send stays queued', async ({ session }) => {
+          const f = await deliveryFixture({}, {}, paths, session);
+          captureTypedSteerTurnModelConfig(
+            f.session,
+            'root-1',
+            claudeFollowUp,
+            request,
+          );
+          mockTypedSteerPreferences = {};
+          try {
+            await expect(
+              f.target.inputDelivery.steerQueued(
+                request,
+                () => [],
+                {
+                  commandId: 'steer-1',
+                  outcome: 'applied',
+                  entityId: 'chat-1',
+                },
+                jest.fn(),
+                'desktop',
+                'restore',
+                undefined,
+                'queue-typed',
+                { steerTurnId: 'root-1', stillAdmitted: () => true },
+              ),
+            ).rejects.toThrow(
+              'Steering is unavailable for the current session',
+            );
+            expect(f.submission).not.toHaveBeenCalled();
+            expect(
+              (await f.target.getState(f.scope)).tabsFile.tabs[0].inputDelivery
+                ?.rows ?? [],
+            ).toEqual([]);
+          } finally {
+            mockTypedSteerPreferences = undefined;
+          }
+        });
+      });
+
+      // CAN-8542: an Orchestrator turn takes a typed steer on the same rule,
+      // only when it is the person's own turn and its request names every
+      // setting the Orchestrator would otherwise fill in from its own.
+      describe('Orchestrator turns', () => {
+        const CUSTOM_BOT = `${BOT_PROJECT_ID_PREFIX}01hzzzzzzzzzzzzzzzzzzzzzzz`;
+        const advisor: ChatSendMessageRequest = {
+          projectId: APP_ADVISOR_PROJECT_ID,
+          worktreeId: 'entry-1',
+          chatId: 'chat-1',
+          userMessageId: 'root-1',
+          text: 'Original message',
+          // As an Orchestrator tab sends it: thinking only in its modelConfig.
+          model: 'claude-opus-4-6',
+          providerType: 'claude',
+          modelConfig: { thinkingLevel: 'high' },
+          pluginSelections: {
+            collectionIds: [],
+            skillRefs: [],
+            pluginRefs: [],
+            mcpServerRefs: [],
+          },
+          globalInstructionsSnapshot: '',
+        };
+        const resolved = (
+          provider: 'claude' | 'codex',
+          request: ChatSendMessageRequest,
+        ) =>
+          resolveProviderModelConfig(
+            provider,
+            {
+              thinkingLevel: request.thinkingLevel,
+              modelConfig: normalizeAgentModelConfig(request.modelConfig),
+            },
+            undefined,
+          );
+        const sessionFor = (
+          provider: 'claude' | 'codex',
+          turnId: string,
+          config: ReturnType<typeof resolved>,
+        ): AgentSession => {
+          const applied: TypedSteerAppliedSettings | undefined =
+            provider === 'claude'
+              ? {
+                  provider,
+                  thinkingLevel: config.thinkingLevel,
+                  aiCreditsRouted: false,
+                }
+              : appliedCodexTurnSettings({
+                  thinkingLevel: config.thinkingLevel,
+                  aiCreditsRouted: false,
+                  serviceTier: 'default',
+                  contextWindow: config.contextWindow ?? 'model-default',
+                });
+          return {
+            sendMessage: jest.fn(),
+            cancel: jest.fn(async () => undefined),
+            destroy: jest.fn(async () => undefined),
+            setPlanMode: jest.fn(async () => undefined),
+            setApprovalMode: jest.fn(async () => undefined),
+            setThinkingLevel: jest.fn(async () => undefined),
+            setModel: jest.fn(async () => undefined),
+            getSteeringTarget: () => ({ sessionId: `${provider}-session` }),
+            getTypedSteerAppliedSettings: (id) =>
+              id === turnId ? applied : undefined,
+          };
+        };
+        // The turn's dispatch records itself as production does, with the
+        // host's own check (admitting unless given; null records none); a
+        // plain typed send from this window then asks to join it.
+        const followUpJoins = async (
+          provider: 'claude' | 'codex',
+          dispatched: ChatSendMessageRequest,
+          sent: Partial<ChatSendMessageRequest> = {},
+          admits:
+            | ((followUp: ChatSendMessageRequest) => Promise<boolean>)
+            | null = async () => true,
+        ): Promise<boolean> => {
+          const turnId = dispatched.userMessageId;
+          const config = resolved(provider, dispatched);
+          const session = sessionFor(provider, turnId, config);
+          captureTypedSteerTurnModelConfig(
+            session,
+            turnId,
+            config,
+            dispatched,
+            admits ?? undefined,
+          );
+          mockTypedSteerPreferences = {};
+          try {
+            const admission = await agentSessionRuntime().typedSteerMatchesTurn(
+              session,
+              provider,
+              turnId,
+              {
+                ...advisor,
+                userMessageId: 'row-1',
+                text: 'Follow-up',
+                sendWhileRunning: 'steer',
+                steerTurnId: turnId,
+                ...sent,
+              },
+            );
+            if (admission === undefined) return false;
+            expect(admission.target).toEqual({
+              sessionId: `${provider}-session`,
+            });
+            return admission.stillMatches();
+          } finally {
+            mockTypedSteerPreferences = undefined;
+          }
+        };
+
+        it.each<{
+          name: string;
+          provider?: 'claude' | 'codex';
+          dispatched?: Partial<ChatSendMessageRequest>;
+          sent?: Partial<ChatSendMessageRequest>;
+          admits?:
+            | ((followUp: ChatSendMessageRequest) => Promise<boolean>)
+            | null;
+          joins: boolean;
+        }>([
+          { name: 'control: a Claude turn', joins: true },
+          { name: 'control: a Codex turn', provider: 'codex', joins: true },
+          {
+            name: "the dispatch's own check still admits the follow-up",
+            provider: 'codex',
+            admits: async () => true,
+            joins: true,
+          },
+          {
+            name: "the dispatch's own check refuses it (session shape or Bot mode changed)",
+            provider: 'codex',
+            admits: async () => false,
+            joins: false,
+          },
+          {
+            name: "the dispatch's own check fails",
+            provider: 'codex',
+            admits: async () => {
+              throw new Error('mode unreadable');
+            },
+            joins: false,
+          },
+          {
+            name: 'control: the requests name thinking outside their modelConfig',
+            dispatched: { modelConfig: undefined, thinkingLevel: 'high' },
+            sent: { modelConfig: undefined, thinkingLevel: 'high' },
+            joins: true,
+          },
+          {
+            name: 'the requests leave thinking to the Orchestrator',
+            dispatched: { modelConfig: undefined },
+            sent: { modelConfig: undefined },
+            joins: false,
+          },
+          {
+            name: "the requests leave plugins to the Orchestrator, and the host's check admits",
+            dispatched: { pluginSelections: undefined },
+            sent: { pluginSelections: undefined },
+            joins: true,
+          },
+          {
+            name: "an Orchestrator turn recorded without the host's check",
+            admits: null,
+            joins: false,
+          },
+          {
+            name: 'the follow-up names another project context',
+            dispatched: { contextProjectId: 'project-a' },
+            sent: { contextProjectId: 'project-b' },
+            joins: false,
+          },
+          {
+            name: 'the running turn is an agent message',
+            dispatched: {
+              agentSent: {
+                kind: 'external_agent',
+                connectionId: '123e4567-e89b-42d3-a456-426614174000',
+                clientName: 'Web MCP Agent',
+                verified: true,
+                userId: '123e4567-e89b-42d3-a456-426614174001',
+              },
+            },
+            joins: false,
+          },
+          {
+            name: 'the running turn answers an ambient Slack message',
+            dispatched: { userMessageId: 'ambient-root-1' },
+            joins: false,
+          },
+          {
+            name: 'the running turn resumed an interrupted one',
+            dispatched: { resumesInterruptedTurn: true },
+            joins: false,
+          },
+          {
+            name: 'the running turn resumed itself after a restart',
+            dispatched: {
+              autoResume: { reason: 'app_shutdown', resendsUserMessage: false },
+            },
+            joins: false,
+          },
+          {
+            name: 'the running turn answers a file comment',
+            dispatched: {
+              hiddenContext: {
+                kind: 'file-comment-instructions',
+                text: 'Reply to the comment.',
+              },
+            },
+            joins: false,
+          },
+          {
+            name: 'the running turn delivers an answer to a question',
+            dispatched: { asyncQuestionId: 'question-1' },
+            joins: false,
+          },
+          {
+            name: 'the follow-up comes from the Portal',
+            sent: { initiationSource: 'portal' },
+            joins: false,
+          },
+          {
+            name: 'the follow-up comes from a paired computer',
+            sent: { remoteInput: true },
+            joins: false,
+          },
+          // CAN-10288: a custom Bot's chat takes the same path.
+          {
+            name: "control: a custom Bot's Claude turn",
+            dispatched: { projectId: CUSTOM_BOT },
+            sent: { projectId: CUSTOM_BOT },
+            joins: true,
+          },
+          {
+            name: "control: a custom Bot's Codex turn",
+            provider: 'codex',
+            dispatched: { projectId: CUSTOM_BOT },
+            sent: { projectId: CUSTOM_BOT },
+            joins: true,
+          },
+          {
+            name: "a custom Bot turn recorded without the host's check",
+            dispatched: { projectId: CUSTOM_BOT },
+            sent: { projectId: CUSTOM_BOT },
+            admits: null,
+            joins: false,
+          },
+          {
+            name: "a custom Bot leaves plugins to its settings, and the host's check admits",
+            dispatched: { projectId: CUSTOM_BOT, pluginSelections: undefined },
+            sent: { projectId: CUSTOM_BOT, pluginSelections: undefined },
+            joins: true,
+          },
+          {
+            name: "a custom Bot's follow-up comes from another Bot",
+            dispatched: { projectId: CUSTOM_BOT },
+            sent: {
+              projectId: CUSTOM_BOT,
+              agentSent: {
+                kind: 'external_agent',
+                connectionId: '123e4567-e89b-42d3-a456-426614174000',
+                clientName: 'Another Bot',
+                verified: true,
+                userId: '123e4567-e89b-42d3-a456-426614174001',
+              },
+            },
+            joins: false,
+          },
+          {
+            name: "a custom Bot's follow-up comes from the Portal",
+            dispatched: { projectId: CUSTOM_BOT },
+            sent: { projectId: CUSTOM_BOT, initiationSource: 'portal' },
+            joins: false,
+          },
+        ])('$name', async (row) => {
+          expect(
+            await followUpJoins(
+              row.provider ?? 'claude',
+              { ...advisor, ...row.dispatched },
+              row.sent,
+              row.admits,
+            ),
+          ).toBe(row.joins);
+        });
+
+        // The Orchestrator's own check, with its switches and reads faked.
+        describe("the Orchestrator's own admission check", () => {
+          const flags = { botModesEnabled: false, botsExperimentEnabled: true };
+          const PLUGINS: ChatTabPluginSelections = {
+            collectionIds: ['bot-collection'],
+            skillRefs: [],
+            pluginRefs: [],
+            mcpServerRefs: [],
+          };
+          let state: {
+            flags: OrchestratorSessionFlags;
+            preferences: {
+              codexMultiAgentAppAdvisorEnabled: boolean;
+              codexMaxConcurrentSubagents: number | null;
+              appAdvisorPluginSelections: typeof PLUGINS;
+            };
+            guidance: string | null;
+            refusal: string | null;
+            /** The Bot's effective mode as a strict read sees it now. */
+            mode: BotMode | 'unreadable';
+            /** The Bot's own plugins (its settings, or the Orchestrator's). */
+            plugins: typeof PLUGINS | 'unreadable';
+            /** The custom Bot's registry record. */
+            record: { revision: number } | 'archived';
+          };
+          const dependencies: OrchestratorTypedSteerDependencies = {
+            readFlags: () => state.flags,
+            readPreferences: async () => state.preferences,
+            readMessagingGuidance: async () => state.guidance,
+            botModeRefusal: (_request, harness) =>
+              harness === 'claude' ? null : Promise.resolve(state.refusal),
+            readEffectiveMode: async () => {
+              if (state.mode === 'unreadable')
+                throw new Error('organization policy unreadable');
+              return state.mode;
+            },
+            readBotPlugins: async () => {
+              if (state.plugins === 'unreadable')
+                throw new Error('settings unreadable');
+              return state.plugins;
+            },
+            readCustomBotRevision: async () => {
+              if (state.record === 'archived')
+                throw new Error('This Bot is archived.');
+              return state.record.revision;
+            },
+          };
+          beforeEach(() => {
+            state = {
+              flags,
+              preferences: {
+                codexMultiAgentAppAdvisorEnabled: false,
+                codexMaxConcurrentSubagents: null,
+                appAdvisorPluginSelections: PLUGINS,
+              },
+              guidance: null,
+              refusal: null,
+              mode: 'autopilot',
+              plugins: PLUGINS,
+              record: { revision: 4 },
+            };
+          });
+          const modesOn = (): void => {
+            state.flags = { ...flags, botModesEnabled: true };
+          };
+
+          it.each<{
+            name: string;
+            provider?: 'claude' | 'codex';
+            /** A custom Bot's chat (CAN-10288); otherwise the Orchestrator's. */
+            custom?: boolean;
+            /** The tab leaves plugins to the Bot. */
+            leavesPlugins?: boolean;
+            /** Before the dispatch starts. */
+            before?: () => void;
+            /** Changed after the dispatch started, before its record. */
+            duringDispatch?: () => void;
+            /** The mode the turn's identity block shows, when not the read one. */
+            shownMode?: BotMode | 'unknown';
+            /** The record revision the dispatch read, when not the stored one. */
+            recordRevision?: 'unknown';
+            /** Changed after the record, before the follow-up. */
+            afterDispatch?: () => void;
+            joins: boolean;
+          }>([
+            { name: 'control: nothing changed (Claude)', joins: true },
+            {
+              name: 'control: nothing changed (Codex on Autopilot)',
+              provider: 'codex',
+              joins: true,
+            },
+            {
+              name: 'Labs Bot modes turned on after the dispatch',
+              afterDispatch: modesOn,
+              joins: false,
+            },
+            {
+              name: 'the bots experiment turned off after the dispatch',
+              afterDispatch: () => {
+                state.flags = { ...flags, botsExperimentEnabled: false };
+              },
+              joins: false,
+            },
+            {
+              name: 'a switch changed while the dispatch ran',
+              duringDispatch: modesOn,
+              joins: false,
+            },
+            {
+              name: 'Codex multi-agent was turned on',
+              afterDispatch: () => {
+                state.preferences = {
+                  ...state.preferences,
+                  codexMultiAgentAppAdvisorEnabled: true,
+                };
+              },
+              joins: false,
+            },
+            {
+              name: "the chat's messaging guidance changed",
+              afterDispatch: () => {
+                state.guidance = 'Reply in the Slack thread.';
+              },
+              joins: false,
+            },
+            {
+              name: 'the Bot left Autopilot (Codex)',
+              provider: 'codex',
+              afterDispatch: () => {
+                state.refusal = 'This Bot is on Ask first.';
+              },
+              joins: false,
+            },
+            {
+              name: 'the Bot left Autopilot with Bot modes off (Claude checks each tool call)',
+              afterDispatch: () => {
+                state.refusal = 'This Bot is on Ask first.';
+              },
+              joins: true,
+            },
+            // CAN-10288: a custom Bot's chat, within the Bot's mode.
+            {
+              name: 'control: a custom Bot, nothing changed (Claude)',
+              custom: true,
+              before: modesOn,
+              joins: true,
+            },
+            {
+              name: 'control: a custom Bot on Autopilot, nothing changed (Codex)',
+              custom: true,
+              provider: 'codex',
+              before: modesOn,
+              joins: true,
+            },
+            {
+              name: 'control: a custom Bot on Ask first, unchanged (Claude checks each tool call)',
+              custom: true,
+              before: () => {
+                modesOn();
+                state.mode = 'asks-first';
+              },
+              joins: true,
+            },
+            {
+              name: "a custom Bot's mode changed mid-turn",
+              custom: true,
+              before: modesOn,
+              afterDispatch: () => {
+                state.mode = 'asks-first';
+              },
+              joins: false,
+            },
+            {
+              name: 'a custom Bot on Ask first cannot take a Codex steer (needs Autopilot)',
+              custom: true,
+              provider: 'codex',
+              before: () => {
+                modesOn();
+                state.mode = 'asks-first';
+                state.refusal = 'This Bot is on Ask first.';
+              },
+              joins: false,
+            },
+            {
+              name: "the turn's identity block shows another mode than the Bot has now",
+              custom: true,
+              before: modesOn,
+              shownMode: 'decides-small-things',
+              joins: false,
+            },
+            {
+              name: "the turn's identity block could not read the mode",
+              custom: true,
+              before: modesOn,
+              shownMode: 'unknown',
+              joins: false,
+            },
+            {
+              name: "the Bot's mode cannot be read now (organization policy)",
+              custom: true,
+              before: modesOn,
+              afterDispatch: () => {
+                state.mode = 'unreadable';
+              },
+              joins: false,
+            },
+            {
+              name: 'with Bot modes off the mode is not read',
+              custom: true,
+              afterDispatch: () => {
+                state.mode = 'unreadable';
+              },
+              joins: true,
+            },
+            {
+              name: "the Orchestrator's mode changed mid-turn with Bot modes on",
+              before: modesOn,
+              afterDispatch: () => {
+                state.mode = 'read-only';
+              },
+              joins: false,
+            },
+            {
+              name: "a custom Bot's record changed mid-turn (pins)",
+              custom: true,
+              afterDispatch: () => {
+                state.record = { revision: 5 };
+              },
+              joins: false,
+            },
+            {
+              name: 'a custom Bot was archived mid-turn',
+              custom: true,
+              afterDispatch: () => {
+                state.record = 'archived';
+              },
+              joins: false,
+            },
+            {
+              name: "the dispatch could not read the custom Bot's record",
+              custom: true,
+              recordRevision: 'unknown',
+              joins: false,
+            },
+            {
+              name: "control: plugins left to the custom Bot's settings, unchanged",
+              custom: true,
+              leavesPlugins: true,
+              joins: true,
+            },
+            {
+              name: "the custom Bot's plugins changed mid-turn",
+              custom: true,
+              leavesPlugins: true,
+              afterDispatch: () => {
+                state.plugins = { ...PLUGINS, collectionIds: [] };
+              },
+              joins: false,
+            },
+            {
+              name: "the custom Bot's plugins cannot be read now",
+              custom: true,
+              leavesPlugins: true,
+              afterDispatch: () => {
+                state.plugins = 'unreadable';
+              },
+              joins: false,
+            },
+          ])('$name', async (row) => {
+            const provider = row.provider ?? 'claude';
+            const projectId = row.custom ? CUSTOM_BOT : APP_ADVISOR_PROJECT_ID;
+            const botId = botIdForProjectId(projectId);
+            if (botId === null) throw new Error('not a Bot project');
+            row.before?.();
+            const flagsAtStart = readOrchestratorSessionFlags(dependencies);
+            const recordRevision = row.custom
+              ? (row.recordRevision ??
+                (state.record === 'archived'
+                  ? 'unknown'
+                  : state.record.revision))
+              : null;
+            const modeShown =
+              flagsAtStart.botModesEnabled &&
+              flagsAtStart.botsExperimentEnabled &&
+              state.mode !== 'unreadable'
+                ? state.mode
+                : null;
+            row.duringDispatch?.();
+            const admits = orchestratorTypedSteerAdmission(
+              {
+                flagsAtStart,
+                preferences: state.preferences,
+                messagingGuidance: state.guidance,
+                executionHarness: provider,
+                botId,
+                shownMode: row.shownMode ?? modeShown,
+                botPluginsRead:
+                  row.leavesPlugins && state.plugins !== 'unreadable'
+                    ? state.plugins
+                    : undefined,
+                recordRevision,
+              },
+              dependencies,
+            );
+            row.afterDispatch?.();
+            const bot = {
+              projectId,
+              providerType: provider,
+              ...(row.leavesPlugins ? { pluginSelections: undefined } : {}),
+            };
+            expect(
+              await followUpJoins(
+                provider,
+                { ...advisor, ...bot },
+                bot,
+                admits,
+              ),
+            ).toBe(row.joins);
+          });
+        });
+      });
+
       // CAN-8967 Rule B: the steer goes only to the native turn its check
       // read; a turn Codex adopts after the check gets nothing.
       it('pins the Codex turn its check read: a native turn adopted after the check gets no steer', async () => {
         let adopted = false;
-        const f = await deliveryFixture({}, {}, paths, {
-          ...matching,
-          getAppliedCodexContextWindow: () => {
-            // Codex adopts a new native turn right after the check's reads.
-            void Promise.resolve().then(() => {
-              adopted = true;
-            });
-            return followUp.contextWindow ?? 'model-default';
-          },
-          getSteeringTarget: () => ({
-            sessionId: 'thread-1',
-            turnId: adopted ? 'native-2' : 'native-1',
+        const f = await deliveryFixture(
+          {},
+          {},
+          paths,
+          codexSession({
+            ...matching,
+            getAppliedCodexContextWindow: () => {
+              // Codex adopts a new native turn right after the check's reads.
+              void Promise.resolve().then(() => {
+                adopted = true;
+              });
+              return followUp.contextWindow ?? 'model-default';
+            },
+            getSteeringTarget: () => ({
+              sessionId: 'thread-1',
+              turnId: adopted ? 'native-2' : 'native-1',
+            }),
           }),
-        });
+        );
         captureTypedSteerTurnModelConfig(
           f.session,
           'root-1',
@@ -21479,13 +22315,18 @@ describe('chat state service', () => {
         async (_name, change) => {
           let queueReads = 0;
           let changed = false;
-          const f = await deliveryFixture({}, {}, paths, {
-            ...matching,
-            getSteeringTarget: () => ({
-              sessionId: 'thread-1',
-              turnId: change === 'adopt' && changed ? 'native-2' : 'native-1',
+          const f = await deliveryFixture(
+            {},
+            {},
+            paths,
+            codexSession({
+              ...matching,
+              getSteeringTarget: () => ({
+                sessionId: 'thread-1',
+                turnId: change === 'adopt' && changed ? 'native-2' : 'native-1',
+              }),
             }),
-          });
+          );
           captureTypedSteerTurnModelConfig(
             f.session,
             'root-1',
@@ -21553,7 +22394,7 @@ describe('chat state service', () => {
       // final pre-send callback, the actual write. A defaults change after the
       // claim published refuses there, and the row goes back to the queue.
       it('the Codex provider defaults change after the claim, before the final pre-send check: nothing is sent, the row goes back to the queue', async () => {
-        const f = await deliveryFixture({}, {}, paths, matching);
+        const f = await deliveryFixture({}, {}, paths, codexSession(matching));
         captureTypedSteerTurnModelConfig(
           f.session,
           'root-1',
@@ -24665,6 +25506,181 @@ describe('chat state service', () => {
     expect(f.submission.mock.calls[0][0]).toContain(
       'sent by an external agent, "Claude Desktop" (connection ID 123e4567-e89b-42d3-a456-426614174000)',
     );
+  });
+
+  // CAN-10308: a person's steer stays in view when its turn folds, also when
+  // the reply opens with a thinking row (as a high-effort reply does).
+  it('keeps a picked-up steer among its turn final messages when thinking precedes the reply', async () => {
+    const f = await deliveryFixture();
+    const upsert = (message: PersistedChatMessage) =>
+      f.repository.transact(
+        f.scope,
+        [{ type: 'message.upserted', chatId: f.scope.chatId, message }],
+        { source: 'provider', mutationId: `upsert-${message.id}` },
+      );
+    await upsert({
+      id: 'root-1',
+      role: 'user',
+      timestamp: 1,
+      blocks: [{ type: 'text', text: 'List the files one at a time' }],
+    });
+    await upsert({
+      id: 'a-tool',
+      role: 'assistant',
+      timestamp: 2,
+      blocks: [
+        { type: 'tool_use', toolUseId: 'tu-1', toolName: 'Bash', input: 'ls' },
+      ],
+    });
+    await f.steer();
+    const row = await f.getRow();
+    await f.target.ingestProviderEvent({
+      ...f.scope,
+      data: {
+        type: 'canopy_input_delivery',
+        provider: 'claude',
+        generation: 'generation-1',
+        attemptId: row.currentAttemptId,
+        phase: 'picked-up',
+      },
+    });
+    await upsert({
+      id: 'a-think',
+      role: 'assistant',
+      timestamp: 4,
+      blocks: [{ type: 'thinking', text: 'The person asked me to stop.' }],
+    });
+    await upsert({
+      id: 'a-reply',
+      role: 'assistant',
+      timestamp: 5,
+      blocks: [{ type: 'text', text: 'Hello!' }],
+    });
+    const page = await f.target.getTranscriptPage({
+      ...f.scope,
+      view: 'turns',
+    });
+    const turn = page.turns?.find(({ id }) => id === 'root-1');
+    expect(turn?.finalMessageIds).toEqual([row.id, 'a-reply']);
+    expect(turn?.summary.messages).toBe(0);
+    // Copy and Read aloud read the reply alone, never the steer.
+    const finals = mergeToolResults(
+      reorderMessagesForDisplay(page.messages),
+    ).filter(({ id }) => turn?.finalMessageIds.includes(id));
+    expect(finals.map(({ id }) => id)).toEqual([row.id, 'a-reply']);
+    expect(turnReplyText(finals)).toBe('Hello!');
+    // Remote Control folds the same turn the same way.
+    const remote = page.messages.map((message) =>
+      persistedMessageToRemoteControlMessage({
+        scope: 'app_advisor',
+        chatId: f.scope.chatId,
+        message,
+      }),
+    );
+    const webTurn = computeIncrementalTurnGroups(
+      f.scope.chatId,
+      remote,
+      createEmptyTurnGroupCache(),
+    ).find(({ userMessageId }) => userMessageId === 'root-1');
+    expect(webTurn?.finalMessageIds).toEqual([row.id, 'a-reply']);
+    expect(webTurn?.intermediateMessageIds).toEqual(['a-tool', 'a-think']);
+    expect(
+      remote
+        .filter(({ messageId }) => webTurn?.finalMessageIds.includes(messageId))
+        .filter(isTurnReplyMessage)
+        .map(({ messageId }) => messageId),
+    ).toEqual(['a-reply']);
+  });
+
+  // CAN-10308: an answer to the agent's question draws as its question's
+  // card, so it folds with the turn's steps on desktop and on the web alike.
+  it('folds an answer picked up mid-turn on desktop and Remote Control', () => {
+    const messages: PersistedChatMessage[] = [
+      {
+        id: 'root-1',
+        role: 'user',
+        timestamp: 1,
+        blocks: [{ type: 'text', text: 'Plan the release' }],
+      },
+      {
+        id: 'a-tool',
+        role: 'assistant',
+        timestamp: 2,
+        blocks: [
+          {
+            type: 'tool_use',
+            toolUseId: 'tu-1',
+            toolName: 'Bash',
+            input: 'ls',
+          },
+        ],
+      },
+      {
+        id: 'answer-1',
+        role: 'user',
+        timestamp: 3,
+        userMessageSource: 'human',
+        blocks: [
+          {
+            type: 'text',
+            text: 'Full',
+            asyncQuestionAnswer: {
+              requestId: 'question-1',
+              startsTurn: false,
+              answers: [
+                {
+                  question: 'Which scope?',
+                  selectedOptions: ['Full'],
+                },
+              ],
+            },
+            steering: { startsTurn: false, rootUserMessageId: 'root-1' },
+          },
+        ],
+      },
+      {
+        id: 'a-think',
+        role: 'assistant',
+        timestamp: 4,
+        blocks: [{ type: 'thinking', text: 'Full scope it is.' }],
+      },
+      {
+        id: 'a-reply',
+        role: 'assistant',
+        timestamp: 5,
+        blocks: [{ type: 'text', text: 'Planned.' }],
+      },
+      {
+        id: 'root-1:timer',
+        role: 'system',
+        timestamp: 6,
+        blocks: [{ type: 'turn_timer', startedAt: 1, completedAt: 6 }],
+      },
+    ];
+    const desktopTurn = groupIntoTurns(
+      mergeToolResults(reorderMessagesForDisplay(messages)),
+    ).find(
+      (group) =>
+        group.kind === 'turn-group' && group.userMessage.id === 'root-1',
+    );
+    if (desktopTurn?.kind !== 'turn-group') throw new Error('No turn');
+    expect(
+      splitFinalMessages(desktopTurn.assistantMessages).finalMessages.map(
+        ({ id }) => id,
+      ),
+    ).toEqual(['a-reply']);
+    const webTurn = computeIncrementalTurnGroups(
+      'chat-1',
+      messages.map((message) =>
+        persistedMessageToRemoteControlMessage({
+          scope: 'app_advisor',
+          chatId: 'chat-1',
+          message,
+        }),
+      ),
+      createEmptyTurnGroupCache(),
+    ).find(({ userMessageId }) => userMessageId === 'root-1');
+    expect(webTurn?.finalMessageIds).toEqual(['a-reply', 'root-1:timer']);
   });
 
   it('records the trusted sender on a steered message once it is picked up', async () => {
@@ -63230,7 +64246,7 @@ describe('ACP artifact receipt hydration and turn-index invalidation', () => {
     rmSync(rootDir, { recursive: true, force: true });
   });
 
-  it('rebuilds version-10 turn indexes, hydrates externalized ACP receipts on pages and pipeline-link reads, and rejects spoofed external MCP tools', async () => {
+  it('rebuilds version-11 turn indexes, hydrates externalized ACP receipts on pages and pipeline-link reads, and rejects spoofed external MCP tools', async () => {
     const { BRAND } = await import('@canopy/brand/current');
     const { buildPipelineRunArtifactReceipt } =
       await import('@canopy/desktop-shared/lib/agent-artifacts');
@@ -63442,19 +64458,19 @@ describe('ACP artifact receipt hydration and turn-index invalidation', () => {
       'transcripts',
       `${chatId}.turns.json`,
     );
-    const staleV10 = {
-      version: 10,
+    const staleV11 = {
+      version: 11,
       committedByteLength: 0,
       committedMessageCount: 0,
       turns: [],
     };
-    expect(isTranscriptTurnIndex(staleV10)).toBe(false);
+    expect(isTranscriptTurnIndex(staleV11)).toBe(false);
     writeFileSync(
       turnsPath,
       JSON.stringify({
-        ...staleV10,
+        ...staleV11,
         checksum: createHash('sha256')
-          .update(JSON.stringify(staleV10))
+          .update(JSON.stringify(staleV11))
           .digest('hex'),
       }),
     );
@@ -63465,7 +64481,7 @@ describe('ACP artifact receipt hydration and turn-index invalidation', () => {
     const rebuiltTurns = JSON.parse(readFileSync(turnsPath, 'utf8')) as {
       version: number;
     };
-    expect(rebuiltTurns.version).toBe(11);
+    expect(rebuiltTurns.version).toBe(12);
 
     const pageLegit = turnPage.messages.find((msg) => msg.id === 'a-legit');
     expect(pageLegit).toBeDefined();

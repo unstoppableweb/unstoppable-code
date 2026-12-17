@@ -3,6 +3,7 @@ import { cp, mkdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
   createWorkEntryRepository,
+  workEntryRegistryLockPort,
   type WorkEntryRegistryReconciler,
 } from '@canopy/core-runtime/node/work-entries';
 import {
@@ -76,6 +77,13 @@ function isMissing(error: unknown): boolean {
   return isErrnoException(error) && error.code === 'ENOENT';
 }
 
+// CAN-9912: the same lockfile core-daemon's registry writer takes. Main is the
+// creating host, so it may still make a missing folder on a first install.
+const registryLock = workEntryRegistryLockPort(
+  getWorkspaceWorkEntriesFilePath,
+  'install',
+);
+
 export const workEntryRepository = createWorkEntryRepository({
   registryPath: (workspaceId) => getWorkspaceWorkEntriesFilePath(workspaceId),
   io: {
@@ -124,6 +132,18 @@ export const workEntryRepository = createWorkEntryRepository({
   reconciler: () => registryReconciler,
   publishGroups: (workspaceId) => publishSidebarItemGroupsChanged(workspaceId),
   onListChanged: notifyWorkEntryListChanged,
+  async lock(workspaceId, work) {
+    try {
+      await guardBotStorageFile(getWorkspaceWorkEntriesFilePath(workspaceId));
+    } catch (error) {
+      // As before the lock: a refused Bot store still answers transactions
+      // that write nothing, and refuses at its first write.
+      return work(() => {
+        throw error;
+      });
+    }
+    return registryLock(workspaceId, work);
+  },
   assertWriter: () =>
     assertAdmittedWriter(
       'work_entries',

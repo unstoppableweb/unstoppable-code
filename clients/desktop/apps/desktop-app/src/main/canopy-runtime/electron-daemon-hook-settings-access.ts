@@ -48,9 +48,9 @@ async function session(): Promise<DaemonHookSettingsClient> {
 }
 
 /**
- * Registers the production hook settings route (CAN-4413): macOS and Linux
- * send the local window's own hook saves to the daemon. Registering makes no
- * contact.
+ * Registers the production hook settings route (CAN-4413, CAN-9913): macOS,
+ * Linux and Windows send the local window's own hook saves to the daemon and
+ * fail closed on pre-send daemon outages. Registering makes no contact.
  */
 export function registerDesktopDaemonHookSettingsRoute(): () => void {
   return registerDaemonHookSettingsRoute(
@@ -65,6 +65,7 @@ export function registerDesktopDaemonHookSettingsRoute(): () => void {
         ),
       captureExecutionContext: () => captureBackgroundExecutionContext(),
       track,
+      failClosed: true,
     }),
   );
 }

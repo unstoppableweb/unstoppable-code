@@ -162,11 +162,14 @@ export interface HelperRouteHost {
 
 export interface HelperPolicyPreflight {
   /** Whether the stored organization model policy blocks this model. */
-  isBlocked(request: {
-    model: string;
-    workspaceId?: string;
-    workOwner?: WorkOwner | null;
-  }): Promise<boolean>;
+  isBlocked(
+    request: {
+      model: string;
+      workspaceId?: string;
+      workOwner?: WorkOwner | null;
+    },
+    signal?: AbortSignal,
+  ): Promise<boolean>;
 }
 
 export interface HelperAudit {

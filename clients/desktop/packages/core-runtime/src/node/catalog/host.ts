@@ -85,6 +85,7 @@ export interface CatalogRefreshPlan {
   /** Git sources to update, in request order. */
   updateSourceIds: readonly string[];
   scanOnlySourceIds: readonly string[];
+  failClosed?: boolean;
 }
 
 export interface CatalogRefreshOutcome {
@@ -161,12 +162,14 @@ export interface CoreCatalogHost {
     options?: {
       readonly idempotencyKey?: string;
       readonly reconcile?: boolean;
+      readonly failClosed?: boolean;
     },
   ): Promise<CatalogSourceRecord>;
   /** `guard` runs inside the host's mutation slot, before any effect. */
   deleteSource(request: {
     sourceId: string;
     providers: readonly ('claude' | 'codex')[];
+    failClosed?: boolean;
     guard: (
       current: CatalogSourceRecord | null,
     ) => 'proceed' | 'conflict' | 'absent' | 'builtin';

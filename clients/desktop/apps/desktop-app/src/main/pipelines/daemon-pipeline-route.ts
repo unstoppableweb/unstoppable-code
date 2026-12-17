@@ -130,7 +130,10 @@ import {
   expectDaemonPipelineHostSteps,
   type DaemonPipelineHostStepsTarget,
 } from './daemon-pipeline-owner';
-import type { DaemonPipelineRouteContext } from './daemon-pipeline-route-context';
+import {
+  PIPELINE_DAEMON_UNAVAILABLE_CODE,
+  type DaemonPipelineRouteContext,
+} from './daemon-pipeline-route-context';
 import type { prepareNativePipelineStartAdmission } from './daemon-pipeline-start-setup';
 import { desktopPipelineHostActionsOf } from './pipeline-host-requests';
 import { isErrnoException } from '../lib/type-guards';
@@ -159,13 +162,7 @@ import {
 
 export { DAEMON_PIPELINE_PLATFORMS };
 
-/**
- * Main refuses a local start when the daemon or its required owner is
- * unavailable (CAN-9910). This code stays local and the IPC boundary
- * presents it as `external.background_service_unavailable`.
- */
-export const PIPELINE_DAEMON_UNAVAILABLE_CODE =
-  'worker.pipeline.daemonUnavailable';
+export { PIPELINE_DAEMON_UNAVAILABLE_CODE };
 
 /** No run was started, in the daemon or in process; the same start may be sent again. */
 export function daemonPipelineUnavailable(

@@ -5,8 +5,10 @@ import { subscribeChatSessionActivity } from '@canopy/core-runtime/node/agent/se
 import { subscribePipelineLifecycleTransitions } from '../pipelines/pipeline-execution-event-broadcaster';
 import { subscribeToActiveCountChange } from '../pipelines/pipeline-execution-registry';
 import { buildDesktopSessionSnapshot } from '../services/desktop-session-snapshot-service';
+import { getChatStateService } from '../services/chat-state-service';
 import {
   requestDesktopSessionSnapshotInvalidation,
+  staleSnapshotOnRunningTurnChange,
   subscribeDesktopSessionSnapshotInvalidation,
 } from '../services/desktop-session-snapshot-invalidation';
 import { registerIpcHandler } from './register';
@@ -14,6 +16,7 @@ import { sendToWindow } from '../lib/window-send';
 
 let unsubscribeDesktopSessionSnapshotInvalidation: (() => void) | null = null;
 let unsubscribeChatSessionActivity: (() => void) | null = null;
+let unsubscribeRunningTurn: (() => void) | null = null;
 let unsubscribePipelineLifecycle: (() => void) | null = null;
 let unsubscribePipelineActiveCount: (() => void) | null = null;
 
@@ -22,6 +25,8 @@ export function disposeDesktopSessionSnapshotHandlers(): void {
   unsubscribeDesktopSessionSnapshotInvalidation = null;
   unsubscribeChatSessionActivity?.();
   unsubscribeChatSessionActivity = null;
+  unsubscribeRunningTurn?.();
+  unsubscribeRunningTurn = null;
   unsubscribePipelineLifecycle?.();
   unsubscribePipelineLifecycle = null;
   unsubscribePipelineActiveCount?.();
@@ -59,6 +64,12 @@ export function registerDesktopSessionSnapshotHandlers(
   unsubscribeChatSessionActivity = subscribeChatSessionActivity((): void => {
     requestDesktopSessionSnapshotInvalidation('chat.session-activity');
   });
+  // A Cowork chat's summary names its running turn (CAN-10289); the turn
+  // state can name it after the session activity above was published.
+  unsubscribeRunningTurn?.();
+  unsubscribeRunningTurn = staleSnapshotOnRunningTurnChange(
+    getChatStateService(),
+  );
   // Mark the snapshot stale when workflows start, pause, resume, or finish so
   // paired computers refresh each task's live pipelineStatus badge.
   unsubscribePipelineLifecycle?.();

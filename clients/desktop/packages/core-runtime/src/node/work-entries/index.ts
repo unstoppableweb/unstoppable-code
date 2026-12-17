@@ -3,4 +3,5 @@
 export type * from './backup';
 export * from './lifecycle';
 export * from './registry';
+export * from './registry-lock';
 export * from './repository';

@@ -2819,7 +2819,15 @@ describe('CAN-9912 pre-flight reads on the real connection service: per-session 
         const error = await (returned as Promise<unknown>).catch(
           (caught: unknown) => caught,
         );
-        expect(error).toBe(session.signal.reason);
+        // A pre-forward refusal is a tagged copy of the close reason, so it
+        // never aliases the shared reason an in-flight call could still throw.
+        expect(error).toBeInstanceOf(localRepositoryClient.CanopyClientError);
+        expect((error as { payload: unknown }).payload).toEqual(
+          (session.signal.reason as { payload: unknown }).payload,
+        );
+        expect(
+          localRepositoryConnection.isElectronDaemonPreForwardRefusal(error),
+        ).toBe(true);
         expect(error).toMatchObject({ payload: { kind: 'cancelled' } });
       }
       expect(queried()).toBe(queries);

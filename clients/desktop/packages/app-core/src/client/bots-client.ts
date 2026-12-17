@@ -4,6 +4,7 @@ import type {
   BotArchiveStep,
   BotCreateParams,
   BotDeleteParams,
+  BotHeldTask,
   BotMonitor,
   BotMonitorStopParams,
   BotOperationErrorReason,
@@ -187,6 +188,16 @@ export type BotMonitorsSnapshot =
   | { readonly status: 'failed' }
   | { readonly status: 'ready'; readonly monitors: readonly BotMonitor[] };
 
+/**
+ * The Bot tasks the host holds until their Bot has a free slot (CAN-10290):
+ * `ready` with the waiting tasks, `failed` when the host serves them but
+ * could not read them, or `unavailable` (Bots off, or a host without them).
+ */
+export type BotHeldTasksSnapshot =
+  | { readonly status: 'unavailable' }
+  | { readonly status: 'failed' }
+  | { readonly status: 'ready'; readonly tasks: readonly BotHeldTask[] };
+
 /** A monitored task: its project and its worktree or Work Entry id. */
 export interface BotMonitoredTask {
   readonly projectId: string;
@@ -293,6 +304,12 @@ export interface BotsClient {
    * do not serve monitors; the mark then shows no monitoring state.
    */
   monitors?(): Promise<BotMonitorsSnapshot>;
+  /**
+   * `core.bots.heldTasks.list` (CAN-10290): the Bot tasks waiting for a free
+   * slot, for the Waiting line and row status. Absent where the host has no
+   * route to them (the web over Remote Control, for now); nothing shows then.
+   */
+  heldTasks?(): Promise<BotHeldTasksSnapshot>;
   /**
    * `core.bots.monitors.stop`: the person's Stop monitoring, under its own
    * narrow grant `core.bots.monitors.write`. It never starts a monitor.

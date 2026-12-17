@@ -6,6 +6,7 @@ import {
   BACKGROUND_SERVICE_IT_HELP_LABEL,
   backgroundServiceCopyAction,
   backgroundServiceNoticeCopy,
+  backgroundServiceRetryHelps,
   backgroundServiceUnavailableCopy,
 } from '@canopy/ui-shared/lib';
 import { DesktopRestartAppAction } from '@/components/shared/DesktopRestartAppAction';
@@ -376,7 +377,11 @@ export function WindowsGitRequiredScreen({
             testId="git-gate-error"
             errorSource="git-gate-error"
             error={`${copy.title}. ${copy.message}`}
-            onRetry={restart ? undefined : onRecheck}
+            onRetry={
+              restart || (status && !backgroundServiceRetryHelps(status))
+                ? undefined
+                : onRecheck
+            }
             retrying={status?.retry === 'running'}
             secondaryAction={
               copyAction && (

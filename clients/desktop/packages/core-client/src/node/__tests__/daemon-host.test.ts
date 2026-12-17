@@ -851,7 +851,8 @@ describe('daemon host', () => {
     },
   );
 
-  it('rejects a forged child before touching unrelated process ownership', async () => {
+  // Extended, not split: the native contract legs pin this file's test count.
+  it('rejects a forged child before touching unrelated process ownership, and retains only an owned child on request', async () => {
     const supervisor = host().ports.supervisor;
     const unrelated = {
       pid: process.pid,
@@ -863,6 +864,85 @@ describe('daemon host', () => {
     expect(() => supervisor.commitDaemon?.(unrelated, signal)).toThrow(
       CanopyClientError,
     );
+    // CAN-9855: only a host that asks keeps a still-starting child.
+    expect('retainDaemon' in supervisor).toBe(false);
+    expect('retainedDaemon' in supervisor).toBe(false);
+    const retaining = host({
+      retainStartingDaemon: true,
+      retainedDaemonMaxAgeMs: 60_000,
+    }).ports.supervisor;
+    expect(() => retaining.retainDaemon?.(unrelated)).toThrow(
+      CanopyClientError,
+    );
+    expect(retaining.retainedDaemon?.()).toBeUndefined();
+    // A kept child outlives its launch's abort until stopped; one at a time.
+    const launch = new AbortController();
+    const kept = await retaining.spawnDaemon({
+      executable: node,
+      args: ['-e', 'setInterval(()=>{},1e3)'],
+      signal: launch.signal,
+    });
+    const released: string[] = [];
+    try {
+      retaining.retainDaemon?.(kept, () => {
+        released.push('kept');
+        return Promise.resolve();
+      });
+      expect(retaining.retainedDaemon?.()).toEqual({
+        daemon: kept,
+        expired: false,
+      });
+      launch.abort();
+      await new Promise((settle) => setTimeout(settle, 300));
+      await expect(
+        native.supervision.inspectProcess({ pid: kept.pid }),
+      ).resolves.toMatchObject({ state: 'running' });
+      // Its stop is confirmed, so the claim it was spawned with is freed.
+      await retaining.terminateDaemon(kept, signal);
+      expect(retaining.retainedDaemon?.()).toBeUndefined();
+      expect(released).toEqual(['kept']);
+    } finally {
+      await retaining.terminateDaemon(kept, signal);
+    }
+    // One that exits on its own is no longer offered and frees its claim;
+    // past the bound, one is offered as expired.
+    const aging = host({
+      retainStartingDaemon: true,
+      retainedDaemonMaxAgeMs: 1,
+    }).ports.supervisor;
+    const exiting = await aging.spawnDaemon({
+      executable: node,
+      args: ['-e', 'setTimeout(()=>{},300)'],
+      signal,
+    });
+    try {
+      aging.retainDaemon?.(exiting, () => {
+        released.push('exited');
+        return Promise.resolve();
+      });
+      await new Promise((settle) => setTimeout(settle, 20));
+      expect(aging.retainedDaemon?.()?.expired).toBe(true);
+      expect(() =>
+        aging.retainDaemon?.({ pid: process.pid, exited: exiting.exited }),
+      ).toThrow(CanopyClientError);
+      await exiting.exited;
+      for (let i = 0; i < 50 && aging.retainedDaemon?.(); i++)
+        await new Promise((settle) => setTimeout(settle, 20));
+      expect(aging.retainedDaemon?.()).toBeUndefined();
+      expect(released).toEqual(['kept', 'exited']);
+    } finally {
+      await aging.terminateDaemon(exiting, signal);
+    }
+    // A committed child is never kept again; it is reaped once it exits.
+    const committed = await aging.spawnDaemon({
+      executable: node,
+      args: ['-e', 'setTimeout(()=>{},200)'],
+      signal,
+    });
+    aging.commitDaemon?.(committed, signal);
+    expect(() => aging.retainDaemon?.(committed)).toThrow(CanopyClientError);
+    expect(aging.retainedDaemon?.()).toBeUndefined();
+    await committed.exited;
   });
 
   it('preserves a typed native ownership limitation without falling back to Node spawn', async () => {

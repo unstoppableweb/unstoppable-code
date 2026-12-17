@@ -163,10 +163,6 @@ export async function launchArchiveActivityFixture(
           { queueActivity, activityMode, scope, holdArchiveAtCapture },
         ) => {
           globalThis.__restoreArchiveActivityOverrides?.();
-          const b2Override = globalThis.__CANOPY_E2E_B2_OVERRIDE__;
-          const useB2Override = Boolean(
-            b2Override && typeof b2Override.overrideInvoke === 'function',
-          );
           const b2Bridge = globalThis.__CANOPY_E2E_B2_EVALUATE__;
           const localActivity = globalThis.__CANOPY_E2E_WORKSPACE_ACTIVITY__;
           const useB2Activity = Boolean(
@@ -199,9 +195,8 @@ export async function launchArchiveActivityFixture(
           }
 
           if (
-            !useB2Override &&
             typeof ipcMain._invokeHandlers.get('worktree:archive') !==
-              'function'
+            'function'
           ) {
             throw new Error('Archive/activity test seam is unavailable');
           }
@@ -218,25 +213,6 @@ export async function launchArchiveActivityFixture(
             }
           };
           const wrapInvoke = (channel, wrapper, { optional = false } = {}) => {
-            if (useB2Override) {
-              try {
-                const restore = b2Override.overrideInvoke(
-                  channel,
-                  (forward, event, ...args) => wrapper(forward, event, ...args),
-                );
-                restores.push(restore);
-                return restore;
-              } catch (error) {
-                if (
-                  optional &&
-                  error instanceof Error &&
-                  error.message.includes('non-manifest')
-                ) {
-                  return null;
-                }
-                throw error;
-              }
-            }
             const original = ipcMain._invokeHandlers.get(channel);
             if (typeof original !== 'function') {
               if (optional) return null;
@@ -910,10 +886,6 @@ export async function installArchiveCaptureBarrier(
   await electronApp.evaluate(
     async ({ ipcMain }, scope) => {
       globalThis.__restoreArchiveActivityOverrides?.();
-      const b2Override = globalThis.__CANOPY_E2E_B2_OVERRIDE__;
-      const useB2Override = Boolean(
-        b2Override && typeof b2Override.overrideInvoke === 'function',
-      );
       const b2Bridge = globalThis.__CANOPY_E2E_B2_EVALUATE__;
       const localActivity = globalThis.__CANOPY_E2E_WORKSPACE_ACTIVITY__;
       const useB2Activity = Boolean(
@@ -946,7 +918,6 @@ export async function installArchiveCaptureBarrier(
       }
 
       if (
-        !useB2Override &&
         typeof ipcMain._invokeHandlers.get('worktree:archive') !== 'function'
       ) {
         throw new Error('Archive/activity performance seam is unavailable');
@@ -964,25 +935,6 @@ export async function installArchiveCaptureBarrier(
         }
       };
       const wrapInvoke = (channel, wrapper, { optional = false } = {}) => {
-        if (useB2Override) {
-          try {
-            const restore = b2Override.overrideInvoke(
-              channel,
-              (forward, event, ...args) => wrapper(forward, event, ...args),
-            );
-            restores.push(restore);
-            return restore;
-          } catch (error) {
-            if (
-              optional &&
-              error instanceof Error &&
-              error.message.includes('non-manifest')
-            ) {
-              return null;
-            }
-            throw error;
-          }
-        }
         const original = ipcMain._invokeHandlers.get(channel);
         if (typeof original !== 'function') {
           if (optional) return null;

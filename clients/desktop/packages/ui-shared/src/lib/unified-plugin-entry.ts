@@ -542,6 +542,16 @@ export interface UnifiedPluginEntry {
   /** The provider a shared plugin was shared from, for its small logo. */
   sharedSourceProvider?: 'Claude' | 'Codex';
   ownershipLabel?: string;
+  /**
+   * An organization installed it for its projects' chats. `projects` is
+   * empty when it is for all of them. `ownInstall` says the person also has
+   * it themselves, with a status of their own outside those projects.
+   */
+  providedBy?: {
+    readonly organizationName?: string;
+    readonly projects: readonly string[];
+    readonly ownInstall: boolean;
+  };
   /** Set on every entry shared with a team or organization. */
   sharedWith?: UnifiedEntrySharedWith;
   availabilityLabel?: string;

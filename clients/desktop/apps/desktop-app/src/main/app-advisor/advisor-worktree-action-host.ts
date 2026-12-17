@@ -111,7 +111,8 @@ export function mainAdvisorWorktreeActionHost(options: {
       const created = await createAgentChatWorktree({
         ...request,
         callerSource: 'app-advisor',
-        ...(creator ? { createdBy: creator } : {}),
+        // CAN-10290 S2a: a Bot's own create waits at its limit, not refused.
+        ...(creator ? { createdBy: creator, botHoldable: true as const } : {}),
         interfacePort: windowAgentInterfacePort(options.getMainWindow),
         getWindow: options.getMainWindow,
       });
@@ -135,6 +136,13 @@ export function mainAdvisorWorktreeActionHost(options: {
     isSplitLocked,
     launchFixChat: async (type, request) => {
       assertWritableScope(request.projectId);
+      // CAN-10290 R11: a Bot's held task starts only through its held brief.
+      if (creatingBot(options.chatProjectId)) {
+        const { BOT_HELD_TASK_FIX_CHAT_MESSAGE, isHeldBotTask } =
+          await import('../bots/bot-work-limit');
+        if (await isHeldBotTask(request.projectId, request.worktreeId))
+          throw new Error(BOT_HELD_TASK_FIX_CHAT_MESSAGE);
+      }
       const startFixChat =
         type === 'worktree.start_ci_check_fix'
           ? launchCiCheckFixChat

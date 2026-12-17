@@ -26,7 +26,11 @@ import {
   ChatStateV2Repository,
   type ChatStateV2RepositoryOptions,
 } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
-import type { PinnedChatScopeKey } from '@canopy/core-runtime/node/chat/state/services/chat-state-contracts';
+import type {
+  ChatScopeKey,
+  PinnedChatScopeKey,
+} from '@canopy/core-runtime/node/chat/state/services/chat-state-contracts';
+import type { DelegationTranscriptPort } from '@canopy/core-runtime/node/chat/delegation/transcript-port';
 import { StoppedTurnResumeService } from '@canopy/core-runtime/node/chat/state/services/stopped-turn-resume-service';
 import type { OperationServicePort } from '@canopy/core-runtime/node/operations';
 import { CanopyOperationError } from '@canopy/core-runtime';
@@ -85,6 +89,10 @@ import {
   DAEMON_CHAT_BOT_DECISION_OPERATIONS,
 } from './chat-host-bot-decision';
 import {
+  createDaemonChatQuestionWaits,
+  type DaemonChatQuestionWaitsAdapter,
+} from './chat-host-question-waits';
+import {
   createDaemonChatLiveTurnModule,
   DAEMON_CHAT_LIVE_TURN_OPERATIONS,
   type DaemonChatQuestionWaits,
@@ -129,6 +137,7 @@ import {
   DAEMON_CHAT_CONTENT_READ_OPERATIONS,
 } from './chat-host-reads-content';
 import { daemonBotStorageAuthority } from './chat-repository-port';
+import { createDaemonDelegationTranscriptPort } from './chat-host-delegation-transcript-port';
 import type { DaemonLiveShareQuotes } from './chat-live-share-quotes';
 import {
   createDaemonChatSearchEngine,
@@ -156,6 +165,7 @@ import {
   type DaemonChatTurnOwnership,
 } from './chat-turn-ownership';
 import { DAEMON_OPERATION_LEDGER_SERVICE } from './operation-ledger-health';
+import type { TurnModelPolicyIsBlocked } from '@canopy/core-runtime/node/agent/turn-model-policy';
 
 /**
  * What the daemon chat host runs on (CAN-6995 C1/C3, CAN-9199 S11b). Each
@@ -210,7 +220,7 @@ export interface DaemonChatHostSeams {
   readonly archive?: DaemonChatArchivePorts;
   /**
    * The question waits of daemon-hosted turns (CAN-9909 8-C `session.ui`).
-   * Production composes none: no daemon turn waits on a question, so a
+   * Absent, a host with turn attempts binds its own runs (L2-Q1); else a
    * synchronous answer is `invalidState` (D7) and nothing settles.
    */
   readonly questionWaits?: DaemonChatQuestionWaits;
@@ -261,6 +271,8 @@ export interface DaemonChatHostSeams {
     readonly getRepository: () => ChatStateV2Repository | undefined;
     /** D3 wiring: the turn ownership this host's queue admits by. */
     readonly ownership: DaemonChatTurnOwnership;
+    /** CAN-9909: this host's turn runs, where a handed-off run is steered. */
+    readonly getTurns: () => CoreChatTurnRuns | undefined;
   }) => DaemonChatTurnAttempts;
   /**
    * Bot archive states (CAN-9909 8-C D5a, Ruling 09:03 OQ-10): `daemon.ts`
@@ -275,6 +287,12 @@ export interface DaemonChatHostSeams {
    * to the turn attempts, whose launch resolves the quote by id.
    */
   readonly liveShareQuotes?: DaemonLiveShareQuotes;
+  /**
+   * CAN-9909 S4-MP: the shared organization model-policy check for daemon
+   * turns and steers (`helper.policy.check`). L2 A2c consumes this seam for
+   * steer pre-claim eligibility.
+   */
+  readonly isModelBlocked?: TurnModelPolicyIsBlocked;
 }
 
 /** A quit's interruption record when no chat owner channel is composed. */
@@ -666,6 +684,15 @@ export interface DaemonChatHost extends DaemonAgentHost {
   queue(): ChatQueueService | undefined;
   /** The started host's chat search engine; undefined before start, after stop, or when it refused. */
   search(): DaemonChatSearchEngine | undefined;
+  /**
+   * CAN-9909 B1: a delegation transcript port for one scope over the live
+   * repository; undefined before start, after stop, when it refused, or when
+   * the ownership rows leave chat storage with Electron main. A port held
+   * across a stop refuses each call typed. Consumed by B2's broker.
+   */
+  delegationTranscriptPort(
+    scope: ChatScopeKey,
+  ): DelegationTranscriptPort | undefined;
 }
 
 /**
@@ -703,6 +730,7 @@ export function composeDaemonChatHost(
       seams.turnAttemptsFrom?.({
         getRepository: () => (stopped ? undefined : host?.repository),
         ownership,
+        getTurns: () => (stopped ? undefined : host?.turns),
       }));
   // CAN-9199 L2-1': the live-turn bindings over the host's own attempts.
   const liveRepository = (): ChatStateV2Repository | undefined =>
@@ -949,13 +977,25 @@ export function composeDaemonChatHost(
   // CAN-9199 CQ-2a: live-turn and turn-cancel writes are admitted through the
   // scope deletion fences; a question answer, whose params name no scope,
   // through its looked-up scope.
+  // CAN-9908 L2-Q1: question waits over the host's own turn runs (S2a).
+  const questionWaitsAdapter: DaemonChatQuestionWaitsAdapter | undefined =
+    seams.questionWaits || !turnAttempts
+      ? undefined
+      : createDaemonChatQuestionWaits({
+          getRepository: liveRepository,
+          getTurns: () => (stopped ? undefined : host?.turns),
+          admit: admitFoundScope,
+          onError,
+        });
+  const questionWaits = seams.questionWaits ?? questionWaitsAdapter;
+  let unobserveWaits: (() => void) | undefined;
   const liveTurnModule = createDaemonChatLiveTurnModule({
     getRepository: () => (stopped ? undefined : host?.repository),
     getSearch: () => (stopped ? undefined : host?.search),
     dataRoot: options.canonicalDataRoot,
     ownership: options.ownership,
     resumes,
-    ...(seams.questionWaits && { questionWaits: seams.questionWaits }),
+    ...(questionWaits && { questionWaits }),
     ...(launchResume && { launchResume }),
     admitScope: admitFoundScope,
     admit: admitLiveScope,
@@ -1044,6 +1084,11 @@ export function composeDaemonChatHost(
     repository: () => (stopped ? undefined : host?.repository),
     queue: () => (stopped ? undefined : host?.queue.service),
     search: () => (stopped ? undefined : host?.search),
+    delegationTranscriptPort: (scope) =>
+      createDaemonDelegationTranscriptPort(
+        { getRepository: liveRepository, ownership: options.ownership },
+        scope,
+      ),
     clientLeaseEnded: (leaseId) => {
       getFences()?.leaseEnded(leaseId);
     },
@@ -1119,6 +1164,10 @@ export function composeDaemonChatHost(
               onError(error, 'chat host start reconciliation');
             });
           host = composed;
+          if (questionWaitsAdapter)
+            unobserveWaits = composed.turns.observeWaits(
+              questionWaitsAdapter.observer,
+            );
           // L2-1': with live execution composed, queued rows drain now.
           if (queueExecution) composed.queue.service.releaseStartupDrainHold();
           // A stop that ran during the reconciliation found no host to tear
@@ -1146,6 +1195,8 @@ export function composeDaemonChatHost(
             requestedBy: QUIT_REQUESTED_BY,
             onError,
           });
+          // A wait whose run settles after the repository stops keeps no row.
+          await questionWaitsAdapter?.close();
         },
         5: (): Promise<void> => {
           stopped = true;
@@ -1160,6 +1211,8 @@ export function composeDaemonChatHost(
     const current = host;
     if (!current) return Promise.resolve();
     stopping = (async (): Promise<void> => {
+      unobserveWaits?.();
+      unobserveWaits = undefined;
       current.events.close();
       try {
         current.unsubscribeChildSearch();

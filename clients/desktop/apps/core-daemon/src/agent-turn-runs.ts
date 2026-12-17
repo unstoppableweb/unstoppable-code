@@ -28,21 +28,19 @@ import {
  * with its `worker.agent.turn.events` stream, and `worker.agent.subagent.run`,
  * on the agent worker's serving host. This is the only daemon module that
  * builds agent-run handlers. `worker.agent.turn.control` is served for the
- * running turns' question waits (CAN-9909 S2). Helper and sign-in runs stay
- * unregistered, as do steer and the subagent events stream. The
+ * running turns' question waits (CAN-9909 S2) and withdrawals, and
+ * `worker.agent.turn.steer` for their steers (S1). Helper and sign-in runs
+ * stay unregistered, as does the subagent events stream. The
  * daemon composes it only behind the agent host gate, and no build opens the
  * gate yet. A run is served only from its launch; the daemon has no staged
  * closure to serve one without it.
  */
 
 // Turn and subagent runs, both from their launch, and the running turns'
-// controls. Steer stays unregistered until the host serves it.
+// controls and steers.
 const DAEMON_AGENT_TURN_RUN_DEFINITIONS = {
   ...WORKER_AGENT_RUN_INSTRUCTION_DEFINITIONS,
-  'worker.agent.turn.control':
-    WORKER_AGENT_TURN_CONTROL_INSTRUCTION_DEFINITIONS[
-      'worker.agent.turn.control'
-    ],
+  ...WORKER_AGENT_TURN_CONTROL_INSTRUCTION_DEFINITIONS,
 };
 // The subagent events stream stays unregistered: no worker emits them yet.
 const {
@@ -195,19 +193,20 @@ export function createDaemonAgentTurnModule(options: {
         controls: {
           control: (params, signal) =>
             options.turns.control?.(params, signal) ?? unserved(),
+          steer: (params, signal) =>
+            options.turns.steer?.(params, signal) ?? unserved(),
         },
       }),
     sinkFor: (turnRunId) => log.sink(turnRunId),
   });
-  // Only the turn and subagent runs and turn control are registered; helper,
-  // sign-in and steer instructions never reach a handler here.
+  // Only the turn and subagent runs, turn control and steer are registered;
+  // helper and sign-in instructions never reach a handler here.
   const {
     'worker.agent.helper.run': unservedHelper,
     'worker.agent.signIn.run': unservedSignIn,
-    'worker.agent.turn.steer': unservedTurnSteer,
     ...agentRuns
   } = instructions;
-  void [unservedHelper, unservedSignIn, unservedTurnSteer];
+  void [unservedHelper, unservedSignIn];
   return defineRuntimeModule({
     name: 'worker.agent.turns',
     plane: 'worker',

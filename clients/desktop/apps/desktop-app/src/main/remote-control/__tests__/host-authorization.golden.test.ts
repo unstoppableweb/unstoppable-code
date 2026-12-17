@@ -198,6 +198,21 @@ import type { HostBridge } from '../host/bridge-window';
 import { pairingProofFor } from '../host/controller-profile';
 import type * as VoiceFeatures from '../../voice/voice-features';
 import { VoiceCallService } from '../../voice-call/service';
+import {
+  VoiceCall,
+  type CallOwner,
+  type VoiceCallDeps,
+} from '../../voice-call/call';
+import type { VoiceAgentTurn } from '../../voice-call/conversation';
+import type { VoiceMediaWindow } from '../../voice-call/media-window';
+import type { ReplyModel } from '../../voice-call/service';
+import type { SpeechEngines, SpeechWorker } from '../../voice-call/speech-host';
+import type { VoiceCallConfig } from '../../voice-call/config';
+import type { SpeechWorkerCommand } from '../../voice-call/speech-protocol';
+import type {
+  VoiceMediaCommand,
+  VoiceMediaEvent,
+} from '@canopy/desktop-shared/voice-call/media-channels';
 import { mcpRemoteSignInTarget } from '../host/mcp-sign-in-target';
 import { RemoteHostConnection } from '../client/host-connection';
 import { cancelMcpOAuthFlow, startMcpOAuthFlow } from '../../mcp/oauth-client';
@@ -220,7 +235,7 @@ import {
   signInPageCarriesCredentials,
 } from '../../mcp/remote-sign-in';
 import { setVoiceCallServed } from '../../voice-call/gate';
-import type { WebContents } from 'electron';
+import type { MessagePortMain, WebContents } from 'electron';
 import type * as SuggestedBotsIpc from '../../ipc/organization-suggested-bots';
 import { ownerFor } from '../../ipc/voice-call';
 import { interceptWebContentsSends } from '../../lib/web-contents-send';
@@ -661,6 +676,13 @@ interface Host {
 }
 
 const cleanups: Array<() => Promise<void> | void> = [];
+/**
+ * CAN-9913: Jest keeps every test function, and with it the scope it was
+ * written in, until this file ends. A test or describe that holds an isolated
+ * module registry (or a handler from one) assigns this to it once it is done,
+ * so the registry can be collected. Nothing reads it after.
+ */
+const RELEASED: never = undefined as never;
 
 // A host without file owners (Windows) doesn't announce backgroundOutput
 // (CAN-8752); every case here expects one that does, unless it stubs
@@ -2139,6 +2161,61 @@ describe('controller profiles', () => {
       'remote_protocol_mismatch',
     );
     expect(host.bridge.invokes).toEqual([]);
+  });
+
+  // CAN-10289: web Remote Control's typed send may ask to steer the turn it
+  // saw running; the queue here decides as for a send typed on this computer.
+  it('announces typed steering to browsers only, and passes a browser send carrying it through (CAN-10289)', async () => {
+    const hub = new Hub();
+    const browser = addController(hub, 'browser');
+    const phone = addController(hub, 'mobile');
+    const desktop = addController(hub, 'desktop');
+    const host = await createHost(hub, {
+      settings: {
+        pairedControllers: [
+          pinned(browser, 'browser'),
+          pinned(phone, 'mobile'),
+          pinned(desktop),
+        ],
+      },
+    });
+    const announced = async (
+      controller: Controller,
+      kind: 'browser' | 'mobile' | 'desktop',
+    ): Promise<{ rpc: RpcPeer; features: unknown }> => {
+      const { rpc } = await control(host, controller);
+      const answer = HelloResultSchema.parse(
+        await hello(rpc, {
+          version: VERSION,
+          controller: { kind, minVersion: 1 },
+        }),
+      );
+      return { rpc, features: answer.features?.chatSendSteerIntent };
+    };
+    const { rpc, features } = await announced(browser, 'browser');
+    expect(features).toBe(true);
+    expect((await announced(phone, 'mobile')).features).toBeUndefined();
+    expect((await announced(desktop, 'desktop')).features).toBeUndefined();
+    const send = [
+      {
+        schemaVersion: 1,
+        commandId: 'browser-command',
+        projectId: 'proj',
+        worktreeId: 'wt',
+        command: {
+          type: 'chat.send_message',
+          chatId: 'chat',
+          userMessageId: 'message-1',
+          text: 'Also check the tests',
+          sendWhileRunning: 'steer',
+          steerTurnId: 'turn-1',
+        },
+      },
+    ];
+    expect(await invokeCodeWith(rpc, IPC_CHANNELS.chatCommand, send)).toBe(
+      'ok',
+    );
+    expect(host.bridge.invokeArgs).toEqual([send]);
   });
 
   it('refuses a browser chat command that writes pending system instructions (CAN-9213)', async () => {
@@ -3790,6 +3867,103 @@ describe('one-window desktop controllers (CAN-7758)', () => {
         policy.allowsInvocation(channel, args, decisionOnlyHost),
       ),
     ).toEqual([true, false, false, false]);
+  });
+
+  // CAN-10289: a paired window's typed send may ask to steer the turn it saw
+  // running, in exactly one shape; the host's own queue decides as for a send
+  // typed there. A host that does not announce it is never sent the fields.
+  it("passes a paired send's steer request through only in its reviewed shape, and only to a host announcing steerIntent (CAN-10289)", async () => {
+    const { host, rpc, answer } = await oneWindowSession({});
+    expect(answer.features?.oneWindow?.capabilities).toEqual(
+      expect.arrayContaining(['send', 'steerIntent']),
+    );
+    const request = (extra: object): unknown[] => [
+      {
+        schemaVersion: 1,
+        commandId: 'command-1',
+        projectId: 'project',
+        worktreeId: 'worktree',
+        command: {
+          type: 'chat.send_message',
+          chatId: 'chat-1',
+          userMessageId: 'message-1',
+          text: 'Also check the tests',
+          ...extra,
+        },
+      },
+    ];
+    const steer = request({ sendWhileRunning: 'steer', steerTurnId: 'turn-1' });
+    expect(await invokeCodeWith(rpc, IPC_CHANNELS.chatCommand, steer)).toBe(
+      'ok',
+    );
+    expect(host.bridge.invokeArgs).toEqual([steer]);
+    // Absent means queue: the queue choice is never sent. Both fields go
+    // together, as an ID-sized turn, and never on a plan's implementation.
+    const refused = [
+      request({ sendWhileRunning: 'queue', steerTurnId: 'turn-1' }),
+      request({ sendWhileRunning: 'queue' }),
+      request({ sendWhileRunning: 'steer' }),
+      request({ steerTurnId: 'turn-1' }),
+      request({ sendWhileRunning: 'steer', steerTurnId: '' }),
+      request({ sendWhileRunning: 'steer', steerTurnId: 'x'.repeat(257) }),
+      request({ sendWhileRunning: 'steer', steerTurnId: { id: 'turn-1' } }),
+      request({ sendWhileRunning: true, steerTurnId: 'turn-1' }),
+      request({
+        sendWhileRunning: 'steer',
+        steerTurnId: 'turn-1',
+        trackedPlanImplementation: {
+          planId: 'plan-1',
+          revisionNumber: 3,
+          userMessageId: 'message-1',
+          startedAt: '2026-12-01T10:00:00.000Z',
+        },
+      }),
+    ];
+    for (const args of refused)
+      expect(await invokeCodeWith(rpc, IPC_CHANNELS.chatCommand, args)).toBe(
+        'remote_channel_unavailable',
+      );
+    expect(host.bridge.invokeArgs).toHaveLength(1);
+    // The controlling side sends it only to a host that announced it.
+    const policy = createOneWindowSessionPolicy(VERSION);
+    const olderHost: HelloResult = {
+      ...answer,
+      features: {
+        controllerProfiles: true,
+        pairingProof: true,
+        hostedDelegation: true,
+        oneWindow: {
+          capabilities: ONE_WINDOW_CAPABILITIES.filter(
+            (capability) => capability !== 'steerIntent',
+          ),
+        },
+      },
+    };
+    const plain = request({});
+    expect(
+      policy.allowsInvocation(IPC_CHANNELS.chatCommand, steer, answer),
+    ).toBe(true);
+    expect(
+      policy.allowsInvocation(IPC_CHANNELS.chatCommand, steer, olderHost),
+    ).toBe(false);
+    expect(
+      policy.allowsInvocation(IPC_CHANNELS.chatCommand, plain, olderHost),
+    ).toBe(true);
+    // Main leaves the request out on that same hello, so the message goes as
+    // a plain send and queues there; an announcing host gets it unchanged.
+    expect(
+      policy.prepareInvocation?.(IPC_CHANNELS.chatCommand, steer, olderHost),
+    ).toEqual(plain);
+    expect(
+      policy.prepareInvocation?.(IPC_CHANNELS.chatCommand, steer, answer),
+    ).toEqual(steer);
+    // Without `send` too, a host gets no steered send.
+    const noSend = new Set(
+      ONE_WINDOW_CAPABILITIES.filter((capability) => capability !== 'send'),
+    );
+    expect(
+      oneWindowInvocationAllowed(IPC_CHANNELS.chatCommand, steer, noSend),
+    ).toBe(false);
   });
 
   it('holds every call that changes something to its reviewed fields, one case per call', async () => {
@@ -5560,6 +5734,32 @@ describe("the main window's per-computer API (CAN-7761)", () => {
     await until(async () => (await connectedControllers(host)) === 0);
   });
 
+  it("carries a paired window's steer request to a computer announcing it, through main (CAN-10289)", async () => {
+    const { api, hosts } = await pairedDesktop();
+    const { host, deviceId } = hosts[0] ?? fail('no host');
+    const window = new Window(1);
+    await api.hold(window, deviceId);
+    await until(() => api.state(window, deviceId).status === 'connected');
+    const steer = {
+      schemaVersion: 1,
+      commandId: 'command-1',
+      projectId: 'project',
+      worktreeId: 'worktree',
+      command: {
+        type: 'chat.send_message',
+        chatId: 'chat-1',
+        userMessageId: 'message-1',
+        text: 'Also check the tests',
+        sendWhileRunning: 'steer',
+        steerTurnId: 'turn-1',
+      },
+    };
+    expect(
+      await api.invoke(window, deviceId, IPC_CHANNELS.chatCommand, [steer]),
+    ).toBe('ok');
+    expect(host.bridge.invokeArgs.at(-1)).toEqual([steer]);
+  });
+
   it('lets go of a window that reloads, a call its window let go of, and every hold at sign-out', async () => {
     const account: { current: string | null } = {
       current: `account:${ACCOUNT_USER_ID}`,
@@ -7176,13 +7376,15 @@ describe('browser controller channels', () => {
         >('../../ipc/organization-suggested-bots')
         .registerOrganizationSuggestedBotsHandlers();
     });
+    let [handler] = handlers;
     // The host loads the copies on its first read, so the mocks stay until
     // the end of this test.
     cleanups.push(() => {
       for (const path of Object.keys(mocks)) jest.dontMock(path);
+      handlers.length = 0;
+      handler = RELEASED;
       return Promise.resolve();
     });
-    const [handler] = handlers;
     const fromBrowser = async (
       request: unknown = {
         organizationId: 'org-9',
@@ -7415,6 +7617,211 @@ describe('browser controller channels', () => {
     } finally {
       setVoiceCallServed(() => false);
     }
+  });
+
+  it("holds a phone's greeting until its call can speak, and plays it only on that phone's begin", async () => {
+    // A phone that can ring sends its opening line in `start`. The computer
+    // makes its audio while media connects, holding it in the media window
+    // with recognition off, tells only that phone once both are ready, and
+    // plays it once when that phone answers. A phone that sends none still
+    // hears the computer's own greeting on connect.
+    const media: string[] = [];
+    const speech: unknown[] = [];
+    const listening: boolean[] = [];
+    const pushed: unknown[] = [];
+    const mediaEvents: ((event: VoiceMediaEvent) => void)[] = [];
+    let ids = 0;
+    const phone = (deviceId: string): CallOwner => ({
+      controllerDeviceId: deviceId,
+      bridgeId: 7,
+      greets: true,
+      isAuthorized: (): boolean => true,
+      push: (event: unknown): void => {
+        pushed.push([deviceId, event]);
+      },
+      onGone: (): (() => void) => () => undefined,
+    });
+    const worker = (role: 'asr' | 'tts'): SpeechWorker => ({
+      post: (command: SpeechWorkerCommand): void => {
+        if (role === 'tts') speech.push(command);
+        else if (command.type === 'listen') listening.push(command.on);
+      },
+      transfer: (): void => undefined,
+      onEvent: (): void => undefined,
+      onExit: (): void => undefined,
+      kill: (): void => undefined,
+    });
+    const port = {} as MessagePortMain;
+    const models = {
+      asr: { root: '/models/asr' },
+      tts: { kind: 'local', root: '/models/tts', voice: 'af' },
+    } as unknown as VoiceCallDeps['models'];
+    const config: VoiceCallConfig = {
+      enabled: true,
+      localEnabled: true,
+      ...models,
+    };
+    const timers = {
+      setTimeout: (): NodeJS.Timeout => ({}) as NodeJS.Timeout,
+      clearTimeout: (): void => undefined,
+      setInterval: (): NodeJS.Timeout => ({}) as NodeJS.Timeout,
+      clearInterval: (): void => undefined,
+      now: (): number => 1_000,
+    };
+    const calls = new VoiceCallService({
+      enabled: (): boolean => true,
+      readConfig: (): Promise<VoiceCallConfig> => Promise.resolve(config),
+      prepareSpeechModels: (): Promise<never> =>
+        Promise.reject(new Error('unexpected')),
+      iceServers: (): Promise<[]> => Promise.resolve([]),
+      replyModel: (): Promise<ReplyModel> =>
+        Promise.resolve({ placement: 'local', label: 'Local' }),
+      createCall: (callId, owner): VoiceCall =>
+        new VoiceCall(callId, owner, {
+          models,
+          agent: {
+            reply: (): Promise<VoiceAgentTurn> =>
+              Promise.resolve({ say: '', handoff: null }),
+            answer: (): Promise<VoiceAgentTurn> =>
+              Promise.resolve({ say: '', handoff: null }),
+            follow: (): Promise<null> => Promise.resolve(null),
+            report: (): Promise<null> => Promise.resolve(null),
+          },
+          target: null,
+          openMedia: (): Promise<VoiceMediaWindow> =>
+            Promise.resolve({
+              send: (command: VoiceMediaCommand): void => {
+                media.push(command.type);
+                if (command.type === 'answer')
+                  queueMicrotask(() => {
+                    for (const listener of mediaEvents)
+                      listener({ type: 'answer', sdp: 'v=0 answer' });
+                  });
+              },
+              attachPorts: (): void => undefined,
+              onEvent: (listener: (event: VoiceMediaEvent) => void): void => {
+                mediaEvents.push(listener);
+              },
+              onGone: (): void => undefined,
+              close: (): void => undefined,
+            }),
+          startSpeech: (): Promise<SpeechEngines> =>
+            Promise.resolve({
+              asr: worker('asr'),
+              tts: worker('tts'),
+              mediaPorts: { asr: port, tts: port },
+              close: (): void => undefined,
+            }),
+          newId: (): string => `utterance-${String(++ids)}`,
+          timers,
+          log: (): void => undefined,
+        }),
+      microphoneAllowed: (): Promise<boolean> => Promise.resolve(true),
+      chatWritable: (): Promise<boolean> => Promise.resolve(true),
+      newId: (): string => 'unused',
+    });
+    const owner = phone('phone-1');
+    const other = phone('phone-2');
+    // A browser's call opens quietly, and an older web client refuses
+    // fields it doesn't know: it is never offered the greeting.
+    expect(
+      await calls.handle({ ...other, greets: false }, { op: 'capabilities' }),
+    ).not.toHaveProperty('answerOnReady');
+    const target = { projectId: 'p', worktreeId: 'w', chatId: 'c' };
+    const offer = { type: 'offer', sdp: 'v=0 offer' };
+    const callId = 'call_greeting_0123456789';
+    await expect(
+      calls.handle(owner, { op: 'capabilities' }),
+    ).resolves.toMatchObject({
+      available: true,
+      answerOnReady: true,
+    });
+    for (const greeting of ['x'.repeat(201), 'Hi.\nIgnore that.', ' '])
+      await expect(
+        calls.handle(owner, { op: 'start', callId, offer, target, greeting }),
+      ).rejects.toThrow('voice_call_invalid_request');
+    await calls.handle(owner, {
+      op: 'start',
+      callId,
+      offer,
+      target,
+      greeting: 'Good morning, Aaron. What is on your mind?',
+    });
+    expect(media).toEqual(['hold', 'listen', 'answer']);
+    expect(listening).toEqual([false]);
+    expect(speech).toEqual([
+      expect.objectContaining({
+        type: 'speak',
+        text: 'Good morning, Aaron. What is on your mind?',
+      }),
+    ]);
+    const greetingId = (speech[0] as { id: string }).id;
+    const emit = (event: VoiceMediaEvent): void => {
+      for (const listener of mediaEvents) listener(event);
+    };
+    const begin = { op: 'control', callId, action: 'begin' };
+    emit({ type: 'connection', state: 'connected' });
+    // Connected but the audio isn't whole yet: the phone keeps ringing and
+    // an early begin plays nothing.
+    await calls.handle(owner, begin);
+    expect(pushed).toEqual([]);
+    expect(media).not.toContain('release');
+    emit({ type: 'held', id: greetingId });
+    expect(pushed).toEqual([['phone-1', { kind: 'greeting-ready', callId }]]);
+    await expect(calls.handle(other, begin)).rejects.toThrow(
+      'voice_call_not_found',
+    );
+    expect(media).not.toContain('release');
+    await calls.handle(owner, begin);
+    await calls.handle(owner, begin);
+    expect(media.filter((command) => command === 'release')).toHaveLength(1);
+    expect(listening).toEqual([false, true]);
+    expect(speech).toHaveLength(1);
+    expect(pushed.slice(1)).toEqual([
+      [
+        'phone-1',
+        expect.objectContaining({ kind: 'caption', role: 'assistant' }),
+      ],
+      ['phone-1', { kind: 'state', callId, state: 'speaking' }],
+    ]);
+    await calls.handle(owner, { op: 'hangup', callId });
+
+    // A phone that predates it: no hold, and the computer's own greeting.
+    media.length = 0;
+    speech.length = 0;
+    mediaEvents.length = 0;
+    await calls.handle(owner, {
+      op: 'start',
+      callId: 'call_plain_0123456789ab',
+      offer,
+      target,
+    });
+    expect(media).toEqual(['answer']);
+    emit({ type: 'connection', state: 'connected' });
+    expect(speech).toEqual([
+      expect.objectContaining({ type: 'speak', text: "Hi, I'm listening." }),
+    ]);
+
+    // A browser was never offered the greeting: one it sends anyway is
+    // ignored, and its call opens quietly as before.
+    calls.endAll();
+    media.length = 0;
+    speech.length = 0;
+    mediaEvents.length = 0;
+    await calls.handle(
+      { ...other, greets: false },
+      {
+        op: 'start',
+        callId: 'call_browser_0123456789',
+        offer,
+        target,
+        greeting: 'Hi there.',
+      },
+    );
+    expect(media).toEqual(['answer']);
+    emit({ type: 'connection', state: 'connected' });
+    expect(speech).toEqual([]);
+    calls.endAll();
   });
 
   it("pushes a call's events on the calling bridge's push path (CAN-8620)", () => {
@@ -17847,6 +18254,7 @@ describe("a paired window's delegated agent transcript reads (CAN-9185)", () => 
       jest.dontMock('../../remote-control/host/bridge-window');
       jest.dontMock('../../lib/workspace-registry');
       jest.dontMock('../../lib/worktree-read-availability');
+      handlers.clear();
     }
   });
   it("serves a paired window's delegate child pages only through a live chat of the task, the core read never reached otherwise", async () => {
@@ -18025,6 +18433,8 @@ describe("a paired window's delegated agent transcript reads (CAN-9185)", () => 
       expect(await page(other, read('chat-b'))).toMatchObject({ ok: true });
     } finally {
       for (const service of services) service.resetChatStateServiceForTests();
+      services.length = 0;
+      handlers.clear();
       jest.dontMock('../../ipc/register');
       jest.dontMock('../../remote-control/host/bridge-window');
       jest.dontMock('../../lib/workspace-registry');
@@ -18242,6 +18652,9 @@ function approvalSettlement(): ApprovalSettlement {
     sharedApprovalDaemon().disconnect();
     waits.setDesktopChatWaitPresence(null);
     approvalIpc.setApprovalOwnerResolver(null);
+  });
+  afterAll(() => {
+    loaded = null;
   });
   const respond = (
     sender: object,
@@ -18626,6 +19039,9 @@ function questionSettlement(): QuestionSettlement {
     await fixture().dispose();
     current = null;
   });
+  afterAll(() => {
+    loaded = null;
+  });
   const answeredAt = async (requestId: string): Promise<unknown> =>
     (
       await fixture().service.getState(SETTLEMENT_SCOPE)
@@ -18880,6 +19296,11 @@ describe("remote answer settlement: leaves this computer's own question card as 
 
 describe('remote answer settlement: refuses a hosted controller, which answers as an agent, a person-only question (CAN-7865)', () => {
   const { ask, expectOpen, fixture, modules } = questionSettlement();
+  // CAN-9913: the last block that reads the settlement modules.
+  afterAll(() => {
+    settlementHandlers.clear();
+    settlementModules = undefined;
+  });
 
   it('refuses a hosted controller, which answers as an agent, a person-only question', async () => {
     const { respond, remoteAnswers } = modules();
@@ -19210,6 +19631,9 @@ describe('one owner per Codex plugin install (CAN-7546)', () => {
     jest.dontMock('../../codex/runtime-service');
     jest.dontMock('../../codex/codex-executable-availability');
     jest.dontMock('../../installed-items/installed-item-events');
+    service = RELEASED;
+    store = RELEASED;
+    written = RELEASED;
   });
 
   const advance = (ms: number): Promise<void> =>

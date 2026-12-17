@@ -407,24 +407,6 @@ test('shared rail stays current during continuous snapshot invalidations', async
         return snapshot;
       };
       globalThis.__restoreRailFreshness?.();
-      const b2Override = globalThis.__CANOPY_E2E_B2_OVERRIDE__;
-      if (b2Override && typeof b2Override.overrideInvoke === 'function') {
-        const restore = b2Override.overrideInvoke(
-          channel,
-          (forward, event, ...args) => delaySnapshot(forward, event, ...args),
-        );
-        let restored = false;
-        globalThis.__restoreRailFreshness = () => {
-          if (restored) return;
-          restored = true;
-          try {
-            restore();
-          } finally {
-            delete globalThis.__restoreRailFreshness;
-          }
-        };
-        return;
-      }
       // Electron has no public handler getter; retain real captures, delaying only replies.
       const original = ipcMain._invokeHandlers.get(channel);
       if (!original) throw new Error('Missing snapshot handler');

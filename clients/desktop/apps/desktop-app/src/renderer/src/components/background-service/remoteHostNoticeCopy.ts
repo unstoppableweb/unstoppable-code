@@ -2,6 +2,7 @@ import { remoteNoticeExplainsMissingRows } from '@canopy/protocol/remote-control
 import {
   backgroundServiceNoticeCopy,
   backgroundServiceRepairCommand,
+  dataFolderMismatchNoticeCopy,
 } from '@canopy/ui-shared/lib';
 import { formatBrandText } from '@/lib/brand';
 import type { RemoteHostNotices } from '@/stores/recoveryShellSnapshotStore';
@@ -23,6 +24,14 @@ export function describeRemoteHostUnavailable(
   if (!notices || !remoteNoticeExplainsMissingRows(notices)) return null;
   const { backgroundService, w5Recovery } = notices;
   if (backgroundService?.state === 'unavailable') {
+    if (backgroundService.reason === 'data_folder_mismatch')
+      return {
+        ...dataFolderMismatchNoticeCopy({
+          retry: backgroundService.retry,
+          elsewhere: true,
+        }),
+        includesCommand: false,
+      };
     const repairCommand =
       backgroundService.reason === 'endpoint_repair_required'
         ? backgroundServiceRepairCommand(formatBrandText('{cli}'))

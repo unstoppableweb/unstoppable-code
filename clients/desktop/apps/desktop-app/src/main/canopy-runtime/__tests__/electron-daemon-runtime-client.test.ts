@@ -3074,6 +3074,7 @@ describe('integration credential daemon seam route (CAN-9913 PR 7.9j)', () => {
 });
 
 it('routes shared workflows on Windows under the verified generation and never replays a lost write', async () => {
+  const schemaRevisions = new Map<string, number>();
   const account = { account: { id: 'account-1' }, apiKey: 'test-workflow-key' };
   const direct = jest.fn();
   const send = jest.fn((op: string, params: unknown) => {
@@ -3110,6 +3111,14 @@ it('routes shared workflows on Windows under the verified generation and never r
       }),
       peekCanopyCloudAccount: jest.fn().mockReturnValue(account),
     },
+    '../../pipelines/daemon-definition-owner-requests': {
+      registerDaemonDefinitionOwnerRequests: jest.fn(),
+    },
+    '../../pipelines/daemon-pipeline-owner': {
+      ensureDaemonPipelineOwnerSettlement: jest
+        .fn()
+        .mockResolvedValue(undefined),
+    },
     '../../pipelines/resource-lanes': {
       pipelineResourceContextEnabled: jest.fn().mockReturnValue(false),
     },
@@ -3140,6 +3149,7 @@ it('routes shared workflows on Windows under the verified generation and never r
             signal: new AbortController().signal,
             client: {
               instruction: send,
+              manifest: { schemaRevisions },
               query: jest.fn(
                 async (op: string, params: { endpointAuthority?: string }) => {
                   if (
@@ -3362,6 +3372,34 @@ it('routes shared workflows on Windows under the verified generation and never r
         code: 'network-error',
       });
       expect(fenced.writeSent()).toBe(true);
+      const link = { definitionId: 'user-id' };
+      const previous = send.mock.calls.length;
+      await expect(
+        client.createSharedPipeline({ rawPipeline: 'name: Workflow', link }),
+      ).rejects.toMatchObject({ code: 'unsupported-capability' });
+      await expect(
+        client.deleteSharedPipeline('w', { clearLinks: true }),
+      ).rejects.toMatchObject({ code: 'unsupported-capability' });
+      expect(send.mock.calls).toHaveLength(previous);
+      schemaRevisions.set('core.pipeline.shared.create', 2);
+      schemaRevisions.set('core.pipeline.shared.delete', 2);
+      await client.createSharedPipeline({
+        rawPipeline: 'name: Workflow',
+        link,
+      });
+      expect(send.mock.calls.at(-1)?.slice(0, 2)).toEqual([
+        'core.pipeline.shared.create',
+        expect.objectContaining({ link }),
+      ]);
+      await client.deleteSharedPipeline('w', { clearLinks: true });
+      expect(send.mock.calls.at(-1)?.slice(0, 2)).toEqual([
+        'core.pipeline.shared.delete',
+        expect.objectContaining({ remoteId: 'w', clearLinks: 'afterDelete' }),
+      ]);
+      expect(
+        modules['../../pipelines/daemon-pipeline-owner']
+          .ensureDaemonPipelineOwnerSettlement,
+      ).toHaveBeenCalledTimes(2);
       expect(direct).not.toHaveBeenCalled();
     });
   } finally {

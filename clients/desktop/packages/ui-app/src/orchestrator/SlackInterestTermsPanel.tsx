@@ -8,18 +8,40 @@ import type {
   SlackInterestTermOrigin,
 } from '@canopy/protocol/remote-control/slack-interest-terms';
 import {
-  Button,
+  Chip,
   ConfirmDialog,
   EmptyState,
   ErrorState,
   Notice,
-  SettingsRowsRow,
   SettingsRowsSection,
   Stack,
+  Tooltip,
 } from '@canopy/ui-shared/components';
-import { MessageIcon } from '@canopy/ui-shared/icons/AppIcons';
-import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
+import {
+  AgentIcon,
+  FolderIcon,
+  GitPullRequestIcon,
+  LinearIcon,
+  MessageIcon,
+  NoteIcon,
+  RepoIcon,
+  type AppIcon,
+} from '@canopy/ui-shared/icons/AppIcons';
+import {
+  AUTOCAPTURE_IGNORE_CLASS,
+  REPLAY_MASK_CLASS,
+} from '@canopy/ui-shared/lib/replay-privacy';
 import { useSlackConnectionSlot } from './slack-connection-slot';
+
+/** Each term's muted glyph: where it came from, named in its tooltip. */
+const ORIGIN_GLYPHS: Record<SlackInterestTermOrigin, AppIcon> = {
+  project: FolderIcon,
+  repo: RepoIcon,
+  pullRequest: GitPullRequestIcon,
+  issue: LinearIcon,
+  botName: AgentIcon,
+  botDescription: NoteIcon,
+};
 
 /** The Orchestrator's Slack tab lists the terms it contributes. */
 export const ORCHESTRATOR_SLACK_AGENT: SlackInterestAgent = {
@@ -45,6 +67,7 @@ export const SLACK_INTEREST_COPY = {
   unreadable:
     "Couldn't read the terms you removed on this computer, so nothing is shared with Slack until it can.",
   remove: 'Remove',
+  removeTerm: (text: string): string => `Remove ${text}`,
   // The web stores terms without their agent, so a removed text is left out
   // for every agent (CAN-9803).
   removeConfirmBody:
@@ -70,8 +93,10 @@ export interface SlackInterestTermsPanelProps {
 /**
  * An agent's Slack tab (CAN-9847): whether Slack reaches the computer the
  * agent runs on, with Connect (the host's slot), then the terms it
- * contributes to that computer's Slack interest profile, each with where it
- * came from, and Remove. Nothing adds a term. Shown only while the host
+ * contributes to that computer's Slack interest profile: compact chips that
+ * wrap, each with a glyph and tooltip saying where it came from and an "x"
+ * that removes it after a confirm (CAN-10305). Nothing adds a term. A
+ * custom Bot shows it inside Triggers, the Orchestrator as its own tab. Shown only while the host
  * serves the terms and Slack is offered there; the settings dialog hides the
  * tab otherwise. Until the computer listens for Slack, only the connection.
  */
@@ -170,25 +195,46 @@ function SlackInterestTerms({
           title={SLACK_INTEREST_COPY.sectionTitle}
           dataTestId={`${prefix}-terms`}
         >
-          {terms.map((term) => (
-            <SettingsRowsRow
-              key={`${term.origin}:${term.text}`}
-              label={<span className={REPLAY_MASK_CLASS}>{term.text}</span>}
-              description={SLACK_INTEREST_COPY.origins[term.origin]}
-              dataTestId={`${prefix}-term`}
-              control={
-                <Button
-                  variant="secondary"
-                  size="compact"
-                  onClick={(): void => setConfirming(term.text)}
-                  disabled={controls.removing !== null}
-                  data-testid={`${prefix}-remove`}
+          <ul className="flex flex-wrap gap-1.5">
+            {terms.map((term) => (
+              // Masked, so replay hides the term in the chip and in its
+              // x's accessible name alike; a click on the x doesn't send
+              // that name to analytics either.
+              <li
+                key={`${term.origin}:${term.text}`}
+                className={`flex min-w-0 max-w-full ${REPLAY_MASK_CLASS} ${AUTOCAPTURE_IGNORE_CLASS}`}
+                data-testid={`${prefix}-term`}
+                data-origin={term.origin}
+              >
+                {/* The tooltip holds the whole term, which the chip may cut
+                    off, and its origin, on a tap too; screen readers read
+                    the origin once, from the chip's hidden text. */}
+                <Tooltip
+                  label={
+                    <>
+                      <span className={REPLAY_MASK_CLASS}>{term.text}</span>
+                      {` · ${SLACK_INTEREST_COPY.origins[term.origin]}`}
+                    </>
+                  }
+                  className="max-w-full"
+                  showOnTouch
                 >
-                  {SLACK_INTEREST_COPY.remove}
-                </Button>
-              }
-            />
-          ))}
+                  <Chip
+                    icon={ORIGIN_GLYPHS[term.origin]}
+                    onRemove={(): void => setConfirming(term.text)}
+                    removeLabel={SLACK_INTEREST_COPY.removeTerm(term.text)}
+                    removeTestId={`${prefix}-remove`}
+                    disabled={controls.removing !== null}
+                  >
+                    {term.text}
+                    <span className="sr-only">
+                      {`, ${SLACK_INTEREST_COPY.origins[term.origin]}`}
+                    </span>
+                  </Chip>
+                </Tooltip>
+              </li>
+            ))}
+          </ul>
         </SettingsRowsSection>
       )}
       {confirming === null ? null : (

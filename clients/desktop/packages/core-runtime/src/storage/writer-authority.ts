@@ -66,6 +66,8 @@ export interface StorageOwnershipRow<Id extends string = string> {
    * 2026-12-24, and this field with it when no row uses it.
    */
   readonly transitionalWriters?: readonly LegacyStorageWriter[];
+  /** CAN-9910 opt-in: the listed daemon writes this legacy row as an admitted writer. */
+  readonly daemonAdmitted?: true;
 }
 
 /**
@@ -75,6 +77,9 @@ export interface StorageOwnershipRow<Id extends string = string> {
 export const TRANSITIONAL_WRITER_NAMESPACES: readonly string[] = [
   'pipeline_local_metadata',
 ];
+
+/** The only rows whose `daemonAdmitted` is honored (Ruling 08:09 C). */
+export const DAEMON_ADMITTED_NAMESPACES: readonly string[] = [];
 
 export type StorageWriteRefusalReason =
   | 'invalid_writer'
@@ -249,8 +254,18 @@ export function evaluateAdmittedWriter<Id extends string>(
   platform?: StorageHostPlatform,
 ): StorageWriteDecision {
   const decision = evaluateStorageWrite(namespaceId, writer, rows, platform);
-  if (!decision.allowed) return decision;
   const row = rows.find((candidate) => candidate.id === namespaceId);
+  // A listed daemon on an opted-in legacy row; its module is checked below.
+  const daemonAdmitted =
+    writer === 'daemon' &&
+    !decision.allowed &&
+    decision.reason === 'unlisted_writer' &&
+    row?.daemonAdmitted === true &&
+    DAEMON_ADMITTED_NAMESPACES.includes(row.id) &&
+    row.transitionOwner === 'legacy' &&
+    row.currentWriters.includes('daemon') &&
+    (row.admittedWriters?.length ?? 0) > 0;
+  if (!decision.allowed && !daemonAdmitted) return decision;
   // Only a daemon row still legacy on this platform swaps in its legacy
   // writers; every other row keeps its admitted writers.
   const admitted =

@@ -167,6 +167,10 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   'electron-main:ollama': events(),
   // CAN-9912 L6 A1: catalog calls plus its events stream, reopened on reconnect.
   'electron-main:org-project-catalog': events(),
+  // CAN-10302: org project links reads and decisions.
+  'electron-main:org-project-links': shared(
+    'unary list and decide calls; lease-bound, like the other shared reads',
+  ),
   // CAN-9912 L6: the external project import's provider presence query.
   'electron-main:external-provider-presence': shared(READS),
   // CAN-9912 L6: github:list-user-repos and the resource.list GitHub port.

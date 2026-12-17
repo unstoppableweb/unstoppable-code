@@ -313,7 +313,11 @@ posix.each([
   expect((await lstat(socketPath)).ino).toBe(before.ino);
 });
 
-test('Windows never recovers a departed claim; the pipe leaves no file behind', async () => {
+// CAN-7672: a pipe start replaces a claim whose owner the start identity proves
+// departed. The pipe leaves no file behind, so nothing else needs recovering.
+const PIPE = '\\\\.\\pipe\\c5d-test';
+/** A pipe daemon killed before publication: its marked claim names it, no descriptor. */
+async function strandPipeClaim(): Promise<string> {
   const claimant = createCanopyStartupClaimPort({
     dataRoot,
     owner: CRASHED,
@@ -322,32 +326,124 @@ test('Windows never recovers a departed claim; the pipe leaves no file behind', 
   });
   const held = await claimant.tryAcquire();
   if (held.kind !== 'acquired') throw new Error('Claim unavailable');
+  // A marker is harmless on a pipe: only the socket branch reads it.
   expect(await claimant.markEndpointBind(held.handle)).toBe(true);
+  return readFile(join(dataRoot, 'runtime', 'startup-claim.json'), 'utf8');
+}
+function pipeHost(
+  bind: PlatformPipeEndpointServices['bind'],
+): CanopyDaemonPublicationOptions {
   const options = host();
-  const endpoints: PlatformPipeEndpointServices = {
-    semantics: 'first-instance-pipe',
-    address: () => ({ kind: 'named-pipe', path: '\\\\.\\pipe\\c5d-test' }),
-    probe: () => Promise.resolve({ state: 'absent' }),
-    bind: () => Promise.reject(new Error('Unexpected bind')),
-  };
-  const tryAcquire = jest.spyOn(options.claims, 'tryAcquire');
-  await expect(
-    publishCanopyDaemon({
-      ...options,
-      platform: {
-        ...options.platform,
-        endpoints,
-        secureFiles: {
-          ...options.platform.secureFiles,
-          permissionModel: 'windows-dacl',
-          permissions: () => Promise.resolve({ state: 'private' }),
-        },
+  return {
+    ...options,
+    platform: {
+      ...options.platform,
+      endpoints: {
+        semantics: 'first-instance-pipe',
+        address: () => ({ kind: 'named-pipe', path: PIPE }),
+        probe: () => Promise.resolve({ state: 'absent' }),
+        bind,
       },
-    }),
-  ).rejects.toThrow('Startup claim unavailable.');
-  expect(tryAcquire).toHaveBeenCalledWith(undefined, {
-    recoverDeparted: false,
+      secureFiles: {
+        ...options.platform.secureFiles,
+        permissionModel: 'windows-dacl',
+        permissions: () => Promise.resolve({ state: 'private' }),
+      },
+    },
+  };
+}
+function boundPipe(): ReturnType<PlatformPipeEndpointServices['bind']> {
+  return Promise.resolve({
+    kind: 'bound',
+    listener: {
+      address: { kind: 'named-pipe', path: PIPE },
+      connections: async function* () {},
+      close: () => Promise.resolve(),
+    },
   });
+}
+
+test.each<CanopyStartupProcessInspection>([
+  { kind: 'dead' },
+  { kind: 'alive', startIdentity: 'reused-pid' },
+])('a pipe start replaces a claim whose owner departed: %j', async (state) => {
+  await strandPipeClaim();
+  crashed = state;
+  const options = pipeHost(boundPipe);
+  const tryAcquire = jest.spyOn(options.claims, 'tryAcquire');
+  const successor = await publishCanopyDaemon(options);
+  try {
+    expect(tryAcquire).toHaveBeenCalledWith(undefined, {
+      recoverDeparted: true,
+    });
+    expect(successor.descriptor.endpoint).toEqual({
+      kind: 'pipe',
+      path: PIPE,
+    });
+    expect(
+      JSON.parse(
+        await readFile(join(dataRoot, 'runtime', 'core.json'), 'utf8'),
+      ),
+    ).toEqual(successor.descriptor);
+  } finally {
+    await successor.close();
+  }
+  expect(await readdir(join(dataRoot, 'runtime'))).toEqual([]);
+});
+
+test.each<CanopyStartupProcessInspection>([
+  { kind: 'alive', startIdentity: CRASHED.startIdentity },
+  { kind: 'unknown' },
+])(
+  'a pipe start never takes a claim whose owner is live or unprovable: %j',
+  async (state) => {
+    const record = await strandPipeClaim();
+    crashed = state;
+    const bind = jest.fn(boundPipe);
+    await expect(publishCanopyDaemon(pipeHost(bind))).rejects.toThrow(
+      'Startup claim unavailable.',
+    );
+    expect(bind).not.toHaveBeenCalled();
+    expect(
+      await readFile(join(dataRoot, 'runtime', 'startup-claim.json'), 'utf8'),
+    ).toBe(record);
+    expect(await readdir(join(dataRoot, 'runtime'))).toEqual([
+      'startup-claim.json',
+    ]);
+  },
+);
+
+test('two starts recovering one departed claim: exactly one acquires it', async () => {
+  await strandPipeClaim();
+  const recoverers = [
+    { pid: 2_000_010, startIdentity: 'first' },
+    { pid: 2_000_011, startIdentity: 'second' },
+  ].map((owner) =>
+    createCanopyStartupClaimPort({
+      dataRoot,
+      owner,
+      inspectProcess: (pid) =>
+        Promise.resolve(
+          pid === CRASHED.pid
+            ? { kind: 'dead' }
+            : {
+                kind: 'alive',
+                startIdentity: pid === 2_000_010 ? 'first' : 'second',
+              },
+        ),
+    }),
+  );
+  const results = await Promise.all(
+    recoverers.map((claims) =>
+      claims.tryAcquire(undefined, { recoverDeparted: true }),
+    ),
+  );
+  expect(results.map(({ kind }) => kind).sort()).toEqual(['acquired', 'held']);
+  const winner = results.findIndex(({ kind }) => kind === 'acquired');
+  const acquired = results[winner];
+  if (acquired?.kind !== 'acquired') throw new Error('Claim unavailable');
+  expect(await recoverers[winner]?.release(acquired.handle)).toBe('released');
+  expect(await readdir(join(dataRoot, 'runtime'))).toEqual([]);
 });
 
 // CAN-8679 / CAN-7161: the startup guard names its holder, so one killed
@@ -432,8 +528,8 @@ test('a kill before the claim release leaves only the departed claim to decide',
     throw new Error('Claim unavailable');
   await strandGuard();
   const claims = successorClaims();
-  // Windows daemons pass recoverDeparted: false until CAN-7672, so this case
-  // stays ambiguous there; the guard is no longer what refuses it.
+  // A caller that never replaces a departed owner still sees it ambiguous;
+  // the guard is no longer what refuses it.
   expect(
     await claims.tryAcquire(undefined, { recoverDeparted: false }),
   ).toEqual({ kind: 'ambiguous' });

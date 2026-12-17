@@ -9896,3 +9896,850 @@ describe('Cowork window settings saves decided only by core-daemon (CAN-9913 S1a
     expect(session).not.toHaveBeenCalled();
   });
 });
+
+/*
+ * CAN-9910 curated-receipts. These cases live here, not in
+ * daemon-pipeline-definition-route-golden.test.ts (OOM P0, ex-#13787) or the
+ * HANDS-OFF daemon.test.ts.
+ */
+import { createHash, randomBytes } from 'node:crypto';
+import {
+  mkdtemp as mkdtempAsync,
+  readFile as readFileAsync,
+  realpath as realpathAsync,
+  rm as rmAsync,
+} from 'node:fs/promises';
+import { createServer as createCloudServer } from 'node:http';
+import { connectCanopyClient } from '@canopy/core-client/node';
+import { CANOPY_RUNTIME_QUERY_DEFINITIONS } from '@canopy/core-runtime';
+import { createFakeSecretProtection } from '@canopy/core-runtime/platform/testing';
+import { createCanopyDesktopPeerProof } from '@canopy/core-transport';
+import {
+  CORE_CLOUD_ACCOUNT_CUSTODY_INSTRUCTION_DEFINITIONS,
+  CORE_PIPELINE_SHARED_QUERY_DEFINITIONS,
+  CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
+  CoreRuntimeManifestGetResultSchema,
+  cloudAccountEndpointAuthority,
+} from '@canopy/protocol/canopy-core';
+import type * as CuratedCatalog from '../../pipelines/curated-pipeline-catalog';
+import type * as CuratedCloudClient from '../../canopy-cloud/client';
+import {
+  createDaemonPipelineDefinitionRoute,
+  createGatedDaemonPipelineDefinitionRoute,
+} from '../daemon-pipeline-definition-route';
+import { startCanopyDaemon } from '../../../../../core-daemon/src/daemon';
+import { createDaemonCloudShareTransport } from '../../../../../core-daemon/src/pipeline-shared';
+
+/*
+ * Main's production route sends the definition receipts over the owner
+ * session, which alone holds the ownerImport grant, and never over the
+ * interface session; nothing runs in main.
+ */
+describe('the production route sends the receipt ops over the owner session (CAN-9910)', () => {
+  const RECEIPT_OPS = [
+    ['queries', 'core.pipeline.definition.receipt.get'],
+    ['instructions', 'core.pipeline.definition.receipt.unpin'],
+    ['instructions', 'core.pipeline.definition.receipt.recordRecovered'],
+  ] as const;
+  const KEY = 'a'.repeat(64);
+
+  /** A session stand-in that records every call it is asked to send. */
+  function session(
+    answer: unknown,
+    advertised: readonly string[] = RECEIPT_OPS.map(
+      ([, operation]) => operation,
+    ),
+  ): {
+    readonly calls: string[];
+    readonly query: jest.Mock;
+    readonly instruction: jest.Mock;
+    readonly manifest: { has: (kind: string, name: string) => boolean };
+  } {
+    const calls: string[] = [];
+    const send = jest.fn((operation: string): Promise<unknown> => {
+      calls.push(operation);
+      return Promise.resolve(answer);
+    });
+    const manifest = {
+      has: (kind: string, name: string): boolean =>
+        kind === 'operations' && advertised.includes(name),
+    };
+    return { calls, query: send, instruction: send, manifest };
+  }
+
+  type Stub = ReturnType<typeof session>;
+
+  /** Main's production route, over a daemon that serves the definitions or not. */
+  function gatedReceipts(options: {
+    readonly iface: Stub;
+    readonly owner?: Stub | Error;
+    readonly serves?: boolean;
+  }): ReturnType<typeof createGatedDaemonPipelineDefinitionRoute> {
+    const { owner } = options;
+    return createGatedDaemonPipelineDefinitionRoute({
+      clientInstanceId: 'receipts-golden',
+      importClientInstanceId: 'receipts-golden-owner',
+      connect: () =>
+        Promise.resolve({
+          ...options.iface,
+          serves: (): boolean => options.serves ?? true,
+        }),
+      import: () => Promise.reject(new Error('No import in this golden.')),
+      ...(owner === undefined
+        ? {}
+        : {
+            receiptOwner: (): Promise<never> =>
+              owner instanceof Error
+                ? Promise.reject(owner)
+                : Promise.resolve(owner as never),
+          }),
+      waitMs: 30,
+      pollMs: 10,
+    });
+  }
+
+  async function sendEveryReceiptOp(
+    route: Pick<
+      ReturnType<typeof createDaemonPipelineDefinitionRoute>,
+      'receiptGet' | 'receiptUnpin' | 'receiptRecordRecovered'
+    >,
+  ): Promise<PromiseSettledResult<unknown>[]> {
+    return Promise.allSettled([
+      route.receiptGet({
+        operation: 'core.pipeline.definition.import',
+        key: KEY,
+      }),
+      route.receiptUnpin({
+        operation: 'core.pipeline.definition.import',
+        key: KEY,
+        _meta: { idempotencyKey: 'receipt-unpin' },
+      }),
+      route.receiptRecordRecovered({
+        operation: 'core.pipeline.definition.upsert',
+        key: KEY,
+        fingerprint: 'f'.repeat(64),
+        receipt: {
+          kind: 'definition',
+          definitionId: 'recovered-definition',
+          revision: 1,
+          checksum: 'recovered-checksum',
+          enabled: true,
+        },
+        _meta: { idempotencyKey: 'receipt-record' },
+      }),
+    ]);
+  }
+
+  it('sends every receipt op over the owner session, never the interface session', async () => {
+    const iface = session({});
+    const owner = session({ status: 'missing', unpinned: false });
+    const settled = await sendEveryReceiptOp(gatedReceipts({ iface, owner }));
+    expect(settled.map((result) => result.status)).toEqual([
+      'fulfilled',
+      'fulfilled',
+      'fulfilled',
+    ]);
+    expect(owner.calls).toEqual(RECEIPT_OPS.map(([, operation]) => operation));
+    expect(iface.calls).toEqual([]);
+  });
+
+  it('gates each receipt op on the owner advertising that exact op', async () => {
+    const iface = session({});
+    const owner = session({ status: 'missing' }, [
+      'core.pipeline.definition.receipt.get',
+    ]);
+    const settled = await sendEveryReceiptOp(gatedReceipts({ iface, owner }));
+    expect(settled.map((result) => result.status)).toEqual([
+      'fulfilled',
+      'rejected',
+      'rejected',
+    ]);
+    expect(owner.calls).toEqual(['core.pipeline.definition.receipt.get']);
+    expect(iface.calls).toEqual([]);
+  });
+
+  it.each([
+    ['no owner session is wired', undefined, true, 'Receipt operations'],
+    [
+      'the owner session cannot open',
+      new Error('owner closed'),
+      true,
+      'No background service owner session is open.',
+    ],
+    [
+      'an older daemon serves no definitions',
+      session({}),
+      false,
+      'The background service is still updating',
+    ],
+    [
+      'an older daemon serves the definitions but no receipt op',
+      session({}, []),
+      true,
+      'The background service is still updating',
+    ],
+  ] as const)(
+    'refuses every receipt op typed and unsent when %s, with nothing run in main',
+    async (_case, owner, serves, message) => {
+      const iface = session({});
+      const settled = await sendEveryReceiptOp(
+        gatedReceipts({ iface, owner, serves }),
+      );
+      for (const result of settled) {
+        expect(result).toMatchObject({
+          status: 'rejected',
+          reason: {
+            payload: {
+              kind: 'unavailable',
+              code: 'core.pipeline.targetUnavailable',
+              message: expect.stringContaining(message) as unknown,
+            },
+          },
+        });
+        if (result.status === 'rejected')
+          expect(
+            (result.reason as Record<symbol, unknown>)[
+              Symbol.for('canopy.definition.notSent')
+            ],
+          ).toBe(true);
+      }
+      // receipt.get is a query: waiting out an older daemon keeps a
+      // query-safe retry, never the write-only same-key resend.
+      if (message.startsWith('The background service is still updating'))
+        expect(settled[0]).toMatchObject({
+          reason: { payload: { retry: { kind: 'same_request' } } },
+        });
+      expect(iface.calls).toEqual([]);
+      if (owner && !(owner instanceof Error)) expect(owner.calls).toEqual([]);
+    },
+  );
+
+  it("refuses on the runtime's ungated route too when the owner lacks the receipt op", async () => {
+    const iface = session({});
+    const owner = session({}, []);
+    const settled = await sendEveryReceiptOp(
+      createDaemonPipelineDefinitionRoute({
+        platform: 'linux',
+        client: () => Promise.resolve(iface as never),
+        ownerClient: () => Promise.resolve(owner as never),
+      }),
+    );
+    expect(
+      settled.map((result) =>
+        result.status === 'rejected'
+          ? [
+              (result.reason as { payload: { retry: unknown } }).payload.retry,
+              (result.reason as Record<symbol, unknown>)[
+                Symbol.for('canopy.definition.notSent')
+              ],
+            ]
+          : result.status,
+      ),
+    ).toEqual([
+      [{ kind: 'same_request' }, true],
+      [{ kind: 'same_idempotency_key' }, true],
+      [{ kind: 'same_idempotency_key' }, true],
+    ]);
+    expect(owner.calls).toEqual([]);
+    expect(iface.calls).toEqual([]);
+  });
+
+  it('refuses not-sent with a query-safe retry when the owner session cannot open', async () => {
+    const iface = session({});
+    const settled = await sendEveryReceiptOp(
+      createDaemonPipelineDefinitionRoute({
+        platform: 'linux',
+        client: () => Promise.resolve(iface as never),
+        ownerClient: () => Promise.reject(new Error('socket closed')),
+      }),
+    );
+    expect(
+      settled.map((result) =>
+        result.status === 'rejected'
+          ? [
+              (result.reason as { payload: { retry: unknown } }).payload.retry,
+              (result.reason as Record<symbol, unknown>)[
+                Symbol.for('canopy.definition.notSent')
+              ],
+            ]
+          : result.status,
+      ),
+    ).toEqual([
+      [{ kind: 'same_request' }, true],
+      [{ kind: 'same_idempotency_key' }, true],
+      [{ kind: 'same_idempotency_key' }, true],
+    ]);
+    expect(iface.calls).toEqual([]);
+  });
+});
+
+/*
+ * With the daemon's cloud account selected (every production build), main's
+ * pipelines:curated-list IPC (PIPELINE_CHANNELS.CURATED_LIST) reads a curated
+ * catalog page only through core.pipeline.curated.list and keeps its page
+ * cache. Nothing is fetched from the Cloud in main, so a daemon that can't
+ * answer leaves only the cached page.
+ */
+describe('the curated workflow catalog is read through the daemon (CAN-9910)', () => {
+  const ROW = {
+    key: 'release-notes',
+    name: 'Release notes',
+    shortDescription: 'Draft notes',
+    icon: 'file',
+    version: '1.0.0',
+    triggerTypes: ['dispatch' as const],
+    scopes: ['worktree' as const],
+    jobCount: 1,
+    stepCount: 2,
+    contentHash: 'a'.repeat(64),
+    contentSizeBytes: 120,
+    categories: ['writing'],
+    popular: false,
+    sortOrder: 0,
+    revision: 1,
+    authorName: null,
+    authorUrl: null,
+    docsUrl: null,
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-01T00:00:00.000Z',
+  };
+  const PAGE = { version: 1 as const, data: [ROW], nextCursor: null };
+  // The page cache, under the golden's data root; cleared around each case.
+  let cacheFile = '';
+
+  async function curatedCatalog(): Promise<{
+    list: typeof CuratedCatalog.listCuratedPipelines;
+    daemon: jest.SpyInstance;
+    cloudJson: jest.SpyInstance;
+    CloudError: typeof CuratedCloudClient.CanopyCloudClientError;
+  }> {
+    const paths = await import('../../lib/paths');
+    cacheFile = paths.getCuratedPipelinesCatalogFilePath();
+    rmSync(cacheFile, { force: true });
+    const cloud = await import('../../canopy-cloud/client');
+    const route = await import('../../pipelines/daemon-shared-route');
+    jest.spyOn(cloud, 'resolveCanopyCloudCredentialContext').mockResolvedValue({
+      baseUrl: 'https://cloud.test',
+      apiKey: 'csk_curated_golden',
+    });
+    return {
+      list: (await import('../../pipelines/curated-pipeline-catalog'))
+        .listCuratedPipelines,
+      daemon: jest.spyOn(route.sharedPipelineDaemon, 'curatedList'),
+      cloudJson: jest.spyOn(cloud, 'requestCanopyCloudJson'),
+      CloudError: cloud.CanopyCloudClientError,
+    };
+  }
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+    rmSync(cacheFile, { force: true });
+  });
+
+  it('reads the page through the daemon with only the filters set, and caches it', async () => {
+    const { list, daemon, cloudJson } = await curatedCatalog();
+    daemon.mockResolvedValue(PAGE);
+    const request = { q: 'notes', category: '', scope: 'worktree' as const };
+    await expect(list(request)).resolves.toEqual({ ...PAGE, stale: false });
+    expect(daemon.mock.calls).toEqual([
+      [
+        { limit: 25, q: 'notes', scope: 'worktree' },
+        {
+          digest: createHash('sha256')
+            .update('csk_curated_golden')
+            .digest('hex'),
+        },
+      ],
+    ]);
+    // A fresh cached page answers without another read.
+    await list(request);
+    expect(daemon).toHaveBeenCalledTimes(1);
+    expect(cloudJson).not.toHaveBeenCalled();
+  });
+
+  it('answers the cached page as stale when the daemon cannot, and never fetches in main', async () => {
+    const { list, daemon, cloudJson, CloudError } = await curatedCatalog();
+    daemon.mockResolvedValueOnce(PAGE);
+    await list({});
+    daemon.mockRejectedValue(
+      new CloudError('network-error', 'The workflow service is unavailable.'),
+    );
+    await expect(list({ forceRefresh: true })).resolves.toEqual({
+      ...PAGE,
+      stale: true,
+    });
+    await expect(list({ limit: 5 })).rejects.toThrow(
+      'The workflow service is unavailable.',
+    );
+    expect(cloudJson).not.toHaveBeenCalled();
+  });
+
+  it('surfaces a Cloud refusal the daemon relays instead of a cached page', async () => {
+    const { list, daemon, cloudJson, CloudError } = await curatedCatalog();
+    daemon.mockResolvedValueOnce(PAGE);
+    await list({});
+    daemon.mockRejectedValue(new CloudError('http-error', 'Forbidden', 403));
+    await expect(list({ forceRefresh: true })).rejects.toThrow('Forbidden');
+    expect(cloudJson).not.toHaveBeenCalled();
+  });
+
+  it('keeps an invalid page the daemon refused invalid: no stale page, no retry, no fetch in main', async () => {
+    const { list, daemon, cloudJson } = await curatedCatalog();
+    daemon.mockResolvedValueOnce(PAGE);
+    await list({});
+    // The real route over a fake admitted connection to the daemon.
+    const store = await import('../../lib/canopy-cloud-account-store');
+    const access = await import('../electron-daemon-access');
+    const paths = await import('../../lib/paths');
+    const entry: CanopyCloudAccountStore.CanopyCloudAccountEntry = {
+      // The credential main captured for this read (curatedCatalog()).
+      apiKey: 'csk_curated_golden',
+      capabilities: [],
+      account: {
+        id: 'acct-curated',
+        email: 'curated@example.com',
+        name: 'curated',
+        role: 'DEVELOPER',
+      },
+      organizations: [],
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    };
+    jest
+      .spyOn(store, 'readCanopyCloudAccountWithStatus')
+      .mockResolvedValue({ status: 'ok', entry });
+    jest.spyOn(store, 'peekCanopyCloudAccount').mockReturnValue(entry);
+    jest
+      .spyOn(await import('../../canopy-cloud/config'), 'getCanopyCloudBaseUrl')
+      .mockReturnValue('https://cloud.test');
+    jest
+      .spyOn(
+        await import('../../canopy-cloud/daemon-account-provisioning'),
+        'daemonCloudAccountAdmissionIdentity',
+      )
+      .mockResolvedValue('acct-curated');
+    const { cloudAccountCredentialDigest } =
+      await import('../../canopy-cloud/daemon-account-route');
+    jest.spyOn(access, 'getElectronDaemonFilesContext').mockResolvedValue({
+      authorityId: 'golden-authority',
+      canonicalDataRoot: paths.getDataDir(),
+    });
+    const sent: string[] = [];
+    const client = {
+      query: jest.fn((name: string, params: { endpointAuthority?: string }) => {
+        sent.push(name);
+        if (name === 'core.integration.cloudAccount.custody.get')
+          return Promise.resolve({
+            state: 'active',
+            endpointAuthority: params.endpointAuthority,
+            credentialDigest: cloudAccountCredentialDigest(entry.apiKey),
+            credentialGeneration: 1,
+            sessionExpired: false,
+          });
+        return Promise.reject(
+          new CanopyClientError({
+            kind: 'internal',
+            code: 'core.pipeline.shared.failed',
+            message: 'The workflow service returned an invalid response.',
+            retry: { kind: 'never' },
+            details: { invalidCloudResult: true },
+          }),
+        );
+      }),
+    };
+    jest.spyOn(access, 'getElectronDaemonConnections').mockReturnValue({
+      get: () =>
+        Promise.resolve({ client, signal: new AbortController().signal }),
+    } as never);
+    await expect(list({ forceRefresh: true })).rejects.toThrow(
+      'Invalid curated workflow catalog response.',
+    );
+    expect(
+      sent.filter((name) => name === 'core.pipeline.curated.list'),
+    ).toEqual(['core.pipeline.curated.list']);
+    expect(cloudJson).not.toHaveBeenCalled();
+    // Admission requires main's captured credential on every attempt: after
+    // a switch, nothing goes to the daemon.
+    sent.length = 0;
+    const route = await import('../../pipelines/daemon-shared-route');
+    await expect(
+      route.sharedPipelineDaemon.curatedList(
+        { limit: 25 },
+        { digest: 'f'.repeat(64) },
+      ),
+    ).rejects.toMatchObject({ code: 'network-error' });
+    await expect(
+      route.sharedPipelineDaemon.curatedList(
+        { limit: 25 },
+        {
+          digest: createHash('sha256')
+            .update('csk_curated_golden')
+            .digest('hex'),
+          accountId: 'acct-other',
+        },
+      ),
+    ).rejects.toMatchObject({ code: 'network-error' });
+    expect(sent).toEqual([]);
+  });
+});
+
+// core.pipeline.curated.list (CAN-9910): the daemon reads one curated
+// workflow catalog page under its cloud account, for the proven desktop peer
+// only. Kept out of daemon.test.ts, which is HANDS-OFF.
+const curatedPosix = process.platform === 'win32' ? describe.skip : describe;
+
+curatedPosix('daemon curated workflow catalog (CAN-9910)', () => {
+  const summary = {
+    key: 'release-notes',
+    name: 'Release notes',
+    shortDescription: 'Draft notes',
+    icon: 'file',
+    version: '1.0.0',
+    triggerTypes: ['dispatch'],
+    scopes: ['worktree'],
+    jobCount: 1,
+    stepCount: 2,
+    contentHash: 'a'.repeat(64),
+    contentSizeBytes: 120,
+    categories: ['writing'],
+    popular: true,
+    sortOrder: 1,
+    revision: 3,
+    authorName: null,
+    authorUrl: null,
+    docsUrl: null,
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-01T00:00:00.000Z',
+  };
+
+  it('advertises the page only to the proven desktop peer and serves it cut to its summary fields', async () => {
+    const calls: { method: string; url: string; authorization?: string }[] = [];
+    let body: unknown = {
+      version: 1,
+      data: [
+        { ...summary, rawPipeline: 'name: leaked', apiKey: 'discarded' },
+        { ...summary, key: 'future-only', triggerTypes: ['future_trigger'] },
+      ],
+      nextCursor: 'two',
+    };
+    const apiKey = 'csk-pipeline-curated-test';
+    // Set to hold the next catalog reply until the lease is gone.
+    let hold: { reached: () => void; release: Promise<void> } | null = null;
+    // Set to answer 403 headers and then drop the connection mid-body.
+    let refuseMidBody = false;
+    const server = createCloudServer((req, res) => {
+      req.resume();
+      req.on('end', async () => {
+        res.setHeader('content-type', 'application/json');
+        if (req.url?.startsWith('/.well-known/')) return res.end('{}');
+        if (req.url?.endsWith('/account'))
+          return res.end('{"id":"test-account"}');
+        // The Labs module's background read once custody is provisioned.
+        if (req.url?.startsWith('/api/v1/experiments/'))
+          return res.end('{"choices":{}}');
+        calls.push({
+          method: req.method ?? '',
+          url: req.url ?? '',
+          authorization: req.headers.authorization,
+        });
+        if (hold) {
+          hold.reached();
+          await hold.release;
+        }
+        if (refuseMidBody) {
+          res.writeHead(403, { 'content-type': 'application/json' });
+          res.write('{"error":{"message":"Forbid');
+          setTimeout(() => res.destroy(), 20);
+          return;
+        }
+        res.end(JSON.stringify(body));
+      });
+    });
+    const root = await realpathAsync(
+      await mkdtempAsync(join(tmpdir(), 'pcl-')),
+    );
+    try {
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      );
+      const address = server.address();
+      if (!address || typeof address === 'string')
+        throw new Error('No listening port');
+      const cloud = {
+        baseUrl: 'http://127.0.0.1:' + address.port,
+        wellKnownNamespace: 'canopy',
+        apiNamespace: 'desktop-app',
+      };
+      const ownerSecret = randomBytes(32);
+      const kit = createFakeSecretProtection({ backend: 'macos_keychain' });
+      const daemon = await startCanopyDaemon({
+        dataRoot: root,
+        runtimeMode: 'dev',
+        buildVersion: 'test',
+        brandId: 'canopy',
+        secureDataRoot: join(root, 'secure'),
+        coworkManagedDirName: '.canopy',
+        environment: process.env,
+        ownerSecret,
+        secretProtectionFor: () => kit.port,
+        cloudAccount: { cloud, activationSelected: true },
+      });
+      try {
+        const dataRootHash = createHash('sha256').update(root).digest('hex');
+        const secret = await readFileAsync(daemon.descriptor.tokenRef, 'utf8');
+        for (const peer of [false, true]) {
+          const client = await connectCanopyClient({
+            endpoint: {
+              kind: 'socket',
+              path: daemon.descriptor.endpoint.path,
+              auth: { secret, dataRootHash },
+            },
+            ...(peer && {
+              desktopPeerProof: (id: string): string =>
+                createCanopyDesktopPeerProof(ownerSecret, id, dataRootHash),
+            }),
+            clientName: 'pipeline-curated-list',
+            clientVersion: '0',
+            definitions: {
+              queries: {
+                ...CANOPY_RUNTIME_QUERY_DEFINITIONS,
+                ...CORE_PIPELINE_SHARED_QUERY_DEFINITIONS,
+              },
+              instructions: {
+                ...CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
+                ...CORE_CLOUD_ACCOUNT_CUSTODY_INSTRUCTION_DEFINITIONS,
+              },
+              streams: {},
+            },
+          });
+          try {
+            await client.instruction('core.client.lease.acquire', {
+              clientInstanceId: 'curated-' + peer,
+              interfaceKind: 'desktop',
+              label: 'Curated catalog',
+              interactive: false,
+              foreground: false,
+              renewalIntervalMs: 1000,
+              _meta: { idempotencyKey: 'curated-lease-' + peer },
+            });
+            const manifest = CoreRuntimeManifestGetResultSchema.parse(
+              await client.query('core.runtime.manifest.get', {}),
+            );
+            expect(
+              manifest.operations.some(
+                (op) =>
+                  op.available && op.name === 'core.pipeline.curated.list',
+              ),
+            ).toBe(peer);
+            if (!peer) continue;
+            await client.instruction(
+              'core.integration.cloudAccount.provision',
+              {
+                entry: {
+                  apiKey,
+                  account: {
+                    id: 'test-account',
+                    name: 'Test',
+                    email: 'test@example.com',
+                    role: 'ADMIN',
+                  },
+                  authMode: 'oauth',
+                  credentialSource: 'oauth_desktop',
+                  createdAt: '2026-12-01T00:00:00.000Z',
+                  updatedAt: '2026-12-01T00:00:00.000Z',
+                },
+                endpointAuthority: cloudAccountEndpointAuthority(cloud),
+                expectedCredentialDigest: null,
+                expectedCredentialGeneration: 0,
+              },
+            );
+            const binding = {
+              credentialGeneration: 1,
+              _meta: { expectedCloudAccountId: 'test-account' },
+            };
+            await expect(
+              client.query('core.pipeline.curated.list', {
+                ...binding,
+                _meta: { expectedCloudAccountId: 'other' },
+              }),
+            ).rejects.toMatchObject({
+              payload: { kind: 'failed_precondition' },
+            });
+            expect(calls).toHaveLength(0);
+            expect(
+              await client.query('core.pipeline.curated.list', {
+                ...binding,
+                q: 'notes',
+                category: '',
+                scope: 'worktree',
+              }),
+            ).toEqual({ version: 1, data: [summary], nextCursor: 'two' });
+            expect(
+              calls.map((c) => [c.method, c.url.split('/pipelines')[1]]),
+            ).toEqual([['GET', '/curated?limit=25&q=notes&scope=worktree']]);
+            expect(calls[0]?.authorization).toBe('Bearer ' + apiKey);
+            body = {
+              version: 1,
+              data: [{ ...summary, jobCount: 0 }],
+              nextCursor: null,
+            };
+            await expect(
+              client.query('core.pipeline.curated.list', binding),
+            ).rejects.toMatchObject({
+              payload: {
+                kind: 'internal',
+                code: 'core.pipeline.shared.failed',
+                details: { invalidCloudResult: true },
+              },
+            });
+            // A refusal whose body breaks keeps its 403, generic and unretried.
+            refuseMidBody = true;
+            const before = calls.length;
+            await expect(
+              client.query('core.pipeline.curated.list', binding),
+            ).rejects.toMatchObject({
+              payload: {
+                message: 'The workflow service declined the request.',
+                details: { httpStatus: 403, validatedServerError: false },
+              },
+            });
+            expect(calls).toHaveLength(before + 1);
+            refuseMidBody = false;
+            // Lease-bound: losing the lease fences the reply in flight, and
+            // the proven peer with no live lease is refused before any call.
+            body = { version: 1, data: [summary], nextCursor: null };
+            const reached = Promise.withResolvers<void>();
+            const release = Promise.withResolvers<void>();
+            hold = { reached: reached.resolve, release: release.promise };
+            const inFlight = client.query(
+              'core.pipeline.curated.list',
+              binding,
+            );
+            inFlight.catch(() => undefined);
+            await reached.promise;
+            hold = null;
+            await client.instruction('core.client.lease.release', {
+              reason: 'replaced',
+            });
+            release.resolve();
+            await expect(inFlight).rejects.toMatchObject({
+              payload: { kind: 'cancelled' },
+            });
+            const sent = calls.length;
+            await expect(
+              client.query('core.pipeline.curated.list', binding),
+            ).rejects.toMatchObject({
+              payload: { code: 'core.runtime.notAdmitted' },
+            });
+            expect(calls).toHaveLength(sent);
+          } finally {
+            await client.close();
+          }
+        }
+      } finally {
+        await daemon.stop('test');
+      }
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await rmAsync(root, { recursive: true, force: true });
+    }
+  }, 30000);
+
+  // One real 401 notifies twice (on report, then once custody is read), and
+  // each notice can land during a re-check read.
+  // A second superseded re-check keeps the refusal's kind and status only:
+  // no server text or details are tied to an account it could not fence,
+  // and a 401 is still recorded.
+  it.each([
+    [1, 403, 'Forbidden'],
+    [2, 403, 'The workflow service declined the request.'],
+    [2, 401, 'The workflow service declined the request.'],
+  ])(
+    'keeps a received refusal when a concurrent 401 notifies %i time(s) during the account re-check (%i)',
+    async (notices, status, message) => {
+      let reads = 0;
+      let sessionExpired = false;
+      let invalidate = (): void => undefined;
+      const authority = {
+        beginProbe: (): object => ({}),
+        onAccountChanged: (): (() => void) => (): void => undefined,
+        onCustodyInvalidated: (listener: () => void): (() => void) => {
+          invalidate = listener;
+          return (): void => undefined;
+        },
+        read: (): Promise<unknown> => {
+          reads += 1;
+          // The re-check after the reply: another request records its 401
+          // (custody invalidated, session expired) while this read is pending.
+          if (reads >= 2 && reads <= 1 + notices) {
+            sessionExpired = true;
+            invalidate();
+          }
+          return Promise.resolve({
+            kind: 'ok',
+            record: { accountId: 'acct-race', apiKey: 'csk-race' },
+            sessionExpired,
+            credentialGeneration: 1,
+          });
+        },
+        recordCredentialRejected: jest.fn(
+          (): Promise<void> => Promise.resolve(),
+        ),
+      };
+      const fetchSpy = jest.spyOn(globalThis, 'fetch').mockImplementation(
+        (): Promise<Response> =>
+          Promise.resolve(
+            new Response(JSON.stringify({ error: 'Forbidden' }), {
+              status,
+              headers: {
+                'content-type': 'application/json',
+                'x-request-id': 'req-race',
+              },
+            }),
+          ),
+      );
+      try {
+        const transport = createDaemonCloudShareTransport(
+          { authority } as never,
+          { baseUrl: 'http://127.0.0.1:9', apiNamespace: 'canopy' } as never,
+          {
+            resource: 'pipelines',
+            code: 'core.pipeline.shared',
+            service: 'workflow',
+          },
+        );
+        const ctx = {
+          signal: new AbortController().signal,
+          metadata: { expectedCloudAccountId: 'acct-race' },
+        };
+        const error: unknown = await transport
+          .send(ctx as never, 1, '/curated')
+          .catch((caught: unknown) => caught);
+        // A typed refusal carrying the received status, never an outage, and
+        // no second Cloud call.
+        expect(error).toMatchObject({
+          payload: {
+            kind: status === 401 ? 'unauthenticated' : 'permission_denied',
+            message,
+            details: { httpStatus: status, validatedServerError: true },
+          },
+        });
+        expect(
+          (error as { payload: { details: Record<string, unknown> } }).payload
+            .details.requestId,
+        ).toBe(notices === 1 ? 'req-race' : undefined);
+        expect(authority.recordCredentialRejected).toHaveBeenCalledTimes(
+          status === 401 ? 1 : 0,
+        );
+        expect(
+          (error as { payload: { details: Record<string, unknown> } }).payload
+            .details.networkFailure,
+        ).toBeUndefined();
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+        expect(reads).toBe(3);
+      } finally {
+        fetchSpy.mockRestore();
+      }
+    },
+  );
+});

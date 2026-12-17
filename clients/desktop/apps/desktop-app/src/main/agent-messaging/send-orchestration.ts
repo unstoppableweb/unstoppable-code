@@ -3,6 +3,7 @@ import {
   CoworkFolderMissingError,
 } from '../lib/cowork-folder-guard';
 import { randomUUID } from 'node:crypto';
+import type { BotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
 import {
   parseChatSendAction,
   type AgentSendAcceptanceFacts,
@@ -77,6 +78,7 @@ import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
 import type {
   AcceptedInputReceipt,
   AgentSendRefusalCode,
+  HeldInputReceipt,
   ChatSendAction,
   InlineChatWatcherReservationPort,
 } from '@canopy/desktop-shared/lib/chat-send-actions';
@@ -86,6 +88,7 @@ import type {
 } from '@canopy/desktop-shared/types';
 import type { AppAdvisorToolRuntimeSurfaces } from '../app-advisor/runtime';
 import type { AgentSenderRuntimeSource } from './sender-context';
+import type { HeldMessage } from '../bots/bot-held-starts';
 import { BackgroundExecutionRefusedError } from '../services/background-execution-refusal';
 import { WatcherRegistrationRollbackError } from '../app-advisor/watcher-registration-errors';
 import {
@@ -299,6 +302,23 @@ export interface AgentChatSendContext {
   >;
   fixedIds?: AgentSendFixedIds;
   /**
+   * Main-only (CAN-10290): a held first message carries the Bot mode
+   * origins of the turn that created its task, captured when it was held.
+   */
+  heldBotModeOrigins?: BotModeOrigins;
+  /**
+   * Main-only (CAN-10290): set only by the held-start pass for a held first
+   * message. The chat state owner runs it as the message commits and as its
+   * turn starts; a refusal leaves the message unsent.
+   */
+  heldStartCommit?: (tab: object) => string | undefined;
+  /**
+   * Main-only (CAN-10290 S2a, R13): the caller maps a held receipt. Only
+   * then can a Bot's first message into its own held task be held; without
+   * it that send is refused, as R11 refuses every other send into it.
+   */
+  acceptsHeld?: true;
+  /**
    * Main-only: the first message of a chat this creation started in a new
    * worktree. The creation's start admission, against the root carried into
    * that worktree, stands in for the send admission, and the queued delivery
@@ -396,8 +416,20 @@ export function isAgentChatSendError(
  */
 export async function dispatchAgentChatSend(
   action: ChatSendAction,
+  context: AgentChatSendContext & { acceptsHeld: true },
+): Promise<AcceptedInputReceipt | HeldInputReceipt>;
+export async function dispatchAgentChatSend(
+  action: ChatSendAction,
+  context: AgentChatSendContext & { acceptsHeld?: undefined },
+): Promise<AcceptedInputReceipt>;
+export async function dispatchAgentChatSend(
+  action: ChatSendAction,
   context: AgentChatSendContext,
-): Promise<AcceptedInputReceipt> {
+): Promise<AcceptedInputReceipt | HeldInputReceipt>;
+export async function dispatchAgentChatSend(
+  action: ChatSendAction,
+  context: AgentChatSendContext,
+): Promise<AcceptedInputReceipt | HeldInputReceipt> {
   try {
     return await send(action, context);
   } catch (error) {
@@ -422,6 +454,8 @@ export async function dispatchAgentChatSend(
         error.code === 'unsupported_action'
           ? error.message
           : 'The target chat is not available.',
+        // CAN-10290: a held send tells a failed read from a missing chat.
+        error,
       );
     throw error;
   }
@@ -430,7 +464,7 @@ export async function dispatchAgentChatSend(
 async function send(
   input: ChatSendAction,
   context: AgentChatSendContext,
-): Promise<AcceptedInputReceipt> {
+): Promise<AcceptedInputReceipt | HeldInputReceipt> {
   const parsed = parseChatSendAction(input);
   if (!parsed.ok)
     throw new AgentChatSendError('validation_failed', parsed.message);
@@ -577,6 +611,39 @@ async function send(
       'unsupported_action',
       'A chat cannot send a message to itself.',
     );
+  // CAN-10290 R11: a Bot's held task starts only through its held message;
+  // R13: a Bot's first message into its own held task becomes that message.
+  if (
+    trusted.kind === 'app_advisor' &&
+    action.type === 'projects.send_message' &&
+    context.heldStartCommit === undefined
+  ) {
+    const scope = target.scope;
+    const brief =
+      context.acceptsHeld &&
+      source &&
+      !action.watchers?.length &&
+      !context.composition &&
+      !context.fixedIds
+        ? { source, action }
+        : undefined;
+    const held = await runResolvedBotEffect(effectTarget, sendAdmission, () =>
+      holdBotSendToHeldTask(scope, brief),
+    );
+    if (held)
+      return {
+        address:
+          'botId' in target.address
+            ? {
+                projectId: action.projectId,
+                taskId: action.taskId,
+                chatId: action.chatId,
+              }
+            : target.address,
+        disposition: 'held',
+        held: { reason: 'bot_work_limit', message: held },
+      };
+  }
   const userMessageId = context.fixedIds?.userMessageId ?? randomUUID();
   const commandId = context.fixedIds?.commandId ?? randomUUID();
   const port = chatCommandPort();
@@ -615,11 +682,13 @@ async function send(
       )
     : undefined;
   const admission =
-    action.type === 'projects.send_message' &&
-    context.admission &&
-    !context.startedChat
-      ? await context.admission(target.scope)
-      : undefined;
+    action.type !== 'projects.send_message'
+      ? undefined
+      : context.admission && !context.startedChat
+        ? await context.admission(target.scope)
+        : context.heldStartCommit
+          ? heldStartAdmission(context.heldStartCommit)
+          : undefined;
   const fields =
     pipelineFields ??
     (source
@@ -627,7 +696,8 @@ async function send(
           source,
           userMessageId,
           target.scope.workspaceId,
-          await sendingTurnBotModeOrigins(source),
+          context.heldBotModeOrigins ??
+            (await sendingTurnBotModeOrigins(source)),
         )
       : {});
   const composition = {
@@ -895,6 +965,70 @@ async function send(
     action.type === 'bots.send_message' ? botAdmission : undefined,
     () => acceptedReceipt(target.address, accepted, watcherReceipts),
   );
+}
+
+/**
+ * CAN-10290 R11 and R13: a Bot's send into its own task while it is held.
+ * With `brief` (a Bot chat's first message, no watchers, for a caller that
+ * maps a held receipt) it may become the task's held message, and the held
+ * receipt's text is returned. Undefined: the task isn't held, send as usual.
+ * Otherwise refused.
+ */
+async function holdBotSendToHeldTask(
+  scope: { workspaceId: string; worktreeId: string; chatId: string },
+  brief:
+    | {
+        source: AgentSenderRuntimeSource;
+        action: Extract<ChatSendAction, { type: 'projects.send_message' }>;
+      }
+    | undefined,
+): Promise<string | undefined> {
+  const { BOT_HELD_BRIEF_MESSAGE, holdBotTaskMessage } =
+    await import('../bots/bot-work-limit');
+  let outcome: Awaited<ReturnType<typeof holdBotTaskMessage>>;
+  try {
+    outcome = await holdBotTaskMessage(
+      scope.workspaceId,
+      scope.worktreeId,
+      brief &&
+        (async (): Promise<HeldMessage> => ({
+          source: brief.source,
+          chatId: scope.chatId,
+          text: brief.action.text,
+          commandId: randomUUID(),
+          userMessageId: randomUUID(),
+          botModeOrigins: await sendingTurnBotModeOrigins(brief.source),
+          ...(brief.action.queueForSetup
+            ? { queueForSetup: true as const }
+            : {}),
+        })),
+    );
+  } catch {
+    throw new AgentChatSendError(
+      'target_not_ready',
+      "Whether this task is waiting for a free slot couldn't be read. Try again shortly.",
+    );
+  }
+  if (outcome === 'send') return undefined;
+  if (outcome === 'held') return BOT_HELD_BRIEF_MESSAGE;
+  throw new AgentChatSendError('target_not_ready', outcome.refused);
+}
+
+/** A held first message's commit check as a send admission (CAN-10290 R8). */
+function heldStartAdmission(
+  check: (tab: object) => string | undefined,
+): AgentSendAdmission {
+  let refusal: string | undefined;
+  return {
+    check: (tab) => {
+      refusal = check(tab);
+      return refusal;
+    },
+    refusal: () =>
+      refusal === undefined
+        ? undefined
+        : new AgentChatSendError('target_not_ready', refusal),
+  };
 }
 
 /**

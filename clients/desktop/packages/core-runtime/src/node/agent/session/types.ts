@@ -323,6 +323,17 @@ export interface TypedSteeringHandoff {
   canHandoff(): boolean;
 }
 
+/** What a running turn applied, for typed steer admission (CAN-10286). */
+export interface TypedSteerAppliedSettings {
+  readonly provider: ChatSteeringCapabilities['provider'];
+  readonly thinkingLevel: ThinkingLevel;
+  readonly aiCreditsRouted: boolean;
+  /** Codex only: the service tier the turn started with. */
+  readonly serviceTier?: string;
+  /** Codex only: the live thread's context window selection. */
+  readonly contextWindow?: CodexContextWindowSetting;
+}
+
 export interface AgentSession {
   sendMessage(text: string, options?: AgentSessionSendOptions): void;
   getSteeringCapabilities?(): ChatSteeringCapabilities;
@@ -334,6 +345,13 @@ export interface AgentSession {
   /** The service tier Codex started the running `turnId` with. */
   getAppliedCodexServiceTier?(turnId: string): string | undefined;
   getSteeringWorkingDirectory?(): string;
+  /**
+   * The settings the running user turn `turnId` applied, as a typed steer
+   * compares them; undefined for any other turn or when unknown (CAN-10286).
+   */
+  getTypedSteerAppliedSettings?(
+    turnId: string,
+  ): TypedSteerAppliedSettings | undefined;
   /**
    * Where a steer submitted now would land: the provider session (Claude SDK
    * session id, Codex thread id) and, for Codex, the active root turn.

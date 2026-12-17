@@ -1,0 +1,98 @@
+'use client';
+
+import {
+  createContext,
+  useContext,
+  useMemo,
+  useSyncExternalStore,
+  type JSX,
+  type ReactNode,
+} from 'react';
+import type { BotHeldTasksSnapshot } from '@canopy/app-core';
+import { useBotIdentityDirectory } from '@canopy/ui-shared';
+import {
+  UNAVAILABLE_BOT_HELD_TASKS,
+  createBotHeldTasksStore,
+  type BotHeldTasksStore,
+} from '@canopy/app-state/bots';
+import { useOptionalCanopyClient } from '@canopy/app-state';
+
+const HeldTasksContext = createContext<BotHeldTasksStore | null>(null);
+
+/**
+ * Mount once per window, inside the `CanopyClientProvider`: one read of the
+ * Bot tasks waiting for a free slot for every chat line and row status
+ * (CAN-10290). A host without held tasks (the web, for now) mounts no store,
+ * and nothing shows.
+ */
+export function BotHeldTasksProvider({
+  children,
+}: {
+  children: ReactNode;
+}): JSX.Element {
+  const bots = useOptionalCanopyClient()?.bots;
+  const store = useMemo(
+    () => (bots?.heldTasks ? createBotHeldTasksStore(bots) : null),
+    [bots],
+  );
+  return (
+    <HeldTasksContext.Provider value={store}>
+      {children}
+    </HeldTasksContext.Provider>
+  );
+}
+
+const noopSubscribe = (): (() => void) => () => undefined;
+const unavailable = (): BotHeldTasksSnapshot => UNAVAILABLE_BOT_HELD_TASKS;
+
+/** A task as the sidebar and chat name it: its project and worktree or entry id. */
+export interface BotHeldTaskTarget {
+  readonly projectId: string;
+  readonly taskId: string;
+}
+
+/** A waiting task's Bot and that Bot's Work at once now. */
+export interface BotHeldTaskState {
+  readonly botId: string;
+  readonly workAtOnce: number;
+}
+
+/**
+ * The held state of one task, or `null`: nothing to show. It is `null` while
+ * Bots is off, on a host without held tasks, while the read is pending or
+ * has failed (nothing rather than something wrong), for a task the host does
+ * not list, and for a Bot the directory can't name as live. With
+ * `creatorBotId`, the task must also be that Bot's.
+ */
+export function useBotHeldTask(
+  target: BotHeldTaskTarget | null,
+  creatorBotId?: string,
+): BotHeldTaskState | null {
+  const store = useContext(HeldTasksContext);
+  const directory = useBotIdentityDirectory();
+  const reading = store !== null && directory !== null && target !== null;
+  const snapshot = useSyncExternalStore(
+    reading ? store.subscribe : noopSubscribe,
+    reading ? store.getSnapshot : unavailable,
+    reading ? store.getSnapshot : unavailable,
+  );
+  if (!reading || snapshot.status !== 'ready') return null;
+  const task = snapshot.tasks.find(
+    (held) =>
+      held.projectId === target.projectId &&
+      held.taskId === target.taskId &&
+      (creatorBotId === undefined || held.botId === creatorBotId),
+  );
+  if (task === undefined || directory.get(task.botId)?.live !== true)
+    return null;
+  return { botId: task.botId, workAtOnce: task.workAtOnce };
+}
+
+/**
+ * Reads the held tasks again, for a host that sees a held task's chat start
+ * (a person's message, or a send landing): that changes no held row, so no
+ * notice comes for it. `null` where the host has no held tasks.
+ */
+export function useBotHeldTasksRefresh(): (() => void) | null {
+  return useContext(HeldTasksContext)?.refresh ?? null;
+}

@@ -45,6 +45,7 @@ import type * as S14ConfigPaths from '@canopy/execution-engine/pipelines/config-
 import type * as S14McpTypes from '@canopy/execution-engine/types/mcp-servers';
 import type * as S14Protocol from '@canopy/protocol/canopy-core';
 import type * as S14Plugins from '@canopy/protocol/plugins';
+import type * as SharedTemplateIpc from '../ipc/app-error-rejection';
 import type * as S14Connection from '../canopy-runtime/electron-daemon-connection';
 import type * as S14DaemonModule from '../../../../core-daemon/src/mcp-harness-installs';
 import type * as T14DaemonMcpServers from '../../../../core-daemon/src/mcp-servers';
@@ -5157,7 +5158,19 @@ describe('CAN-9199 S38: Electron main daemon blueprint catalog route (chat-proje
   let route: typeof BlueprintRouteModule;
   let seed: typeof BlueprintSeedModule;
 
+  let account: string | null | undefined = 'test-account';
+  const admissionIdentity = jest.fn<Promise<string | undefined>, [unknown]>();
+  let refusedAdmission = false;
+  let sessionExpired = false;
+  type AccountEntry = { account: { id: string }; apiKey: string } | null;
+  let accountChange: ((entry: AccountEntry) => void) | undefined;
+  let ClientError: typeof S14CoreClient.CanopyClientError;
+  let refuse: typeof S14Connection.electronDaemonRefusal;
+  let ipcRejection: typeof SharedTemplateIpc.toIpcRejection;
   const MOCKED = [
+    '../canopy-runtime/electron-daemon-runtime-client',
+    '../lib/canopy-cloud-account-store',
+    '../canopy-cloud/session-status',
     '../lib/paths',
     '../canopy-runtime/electron-daemon-access',
     '../canopy-runtime/electron-daemon-health',
@@ -5169,6 +5182,37 @@ describe('CAN-9199 S38: Electron main daemon blueprint catalog route (chat-proje
   beforeAll(async () => {
     tempDataDir = await mkdtemp(join(tmpdir(), 'canopy-s38-route-'));
     mockDataDir = tempDataDir;
+    jest.doMock('../canopy-runtime/electron-daemon-runtime-client', () => ({
+      ...jest.requireActual<Record<string, unknown>>(
+        '../canopy-runtime/electron-daemon-runtime-client',
+      ),
+      getDaemonDomainRoute: (): unknown => ({
+        admissionIdentity,
+        admissionRefused: (): boolean => refusedAdmission,
+      }),
+    }));
+    jest.doMock('../canopy-cloud/session-status', () => ({
+      isCanopyCloudSessionExpired: (entry: unknown): boolean =>
+        sessionExpired && entry !== null,
+    }));
+    jest.doMock('../lib/canopy-cloud-account-store', () => ({
+      peekCanopyCloudAccountId: (): string | null | undefined => account,
+      peekCanopyCloudAccount: (): unknown =>
+        account ? { account: { id: account } } : null,
+      loadCanopyCloudAccountPublicState: (): Promise<unknown> =>
+        Promise.resolve({
+          read: 'ok',
+          account: { id: 'test-account' },
+        }),
+      subscribeCanopyCloudAccountChanges: (
+        listener: (entry: AccountEntry) => void,
+      ): (() => void) => {
+        accountChange = listener;
+        return (): void => {
+          accountChange = undefined;
+        };
+      },
+    }));
     jest.doMock('../lib/paths', () => ({
       ...jest.requireActual<Record<string, unknown>>('../lib/paths'),
       getDataDir: (): string => mockDataDir,
@@ -5215,6 +5259,12 @@ describe('CAN-9199 S38: Electron main daemon blueprint catalog route (chat-proje
       }),
     }));
     await jest.isolateModulesAsync(async () => {
+      ({ CanopyClientError: ClientError } =
+        await import('@canopy/core-client'));
+      ({ electronDaemonRefusal: refuse } =
+        await import('../canopy-runtime/electron-daemon-connection'));
+      ({ toIpcRejection: ipcRejection } =
+        await import('../ipc/app-error-rejection'));
       route = await import('../lib/daemon-blueprint-catalog-route');
       seed = await import('../lib/curated-blueprint-seed');
     });
@@ -5228,6 +5278,7 @@ describe('CAN-9199 S38: Electron main daemon blueprint catalog route (chat-proje
   });
 
   beforeEach(() => {
+    admissionIdentity.mockReset().mockResolvedValue('test-account');
     mockGet.mockReset();
     mockFilesContext.mockReset();
     mockNoteFallback.mockReset();
@@ -5248,6 +5299,307 @@ describe('CAN-9199 S38: Electron main daemon blueprint catalog route (chat-proje
       win32: true,
     });
     expect(route.selectDaemonBlueprintCatalog()).toBe(true);
+  });
+
+  it('CAN-9912 shared templates bind the desktop account and refuse outages and stale answers', async () => {
+    const query = jest
+      .fn<Promise<unknown>, [string, unknown, unknown]>()
+      .mockResolvedValue({ shares: [] });
+    mockGet.mockResolvedValue({
+      client: { signal: new AbortController().signal, query },
+    });
+    const run = (): Promise<unknown> =>
+      route.listSharedTemplatesInDaemon({ createdBy: 'me' });
+    account = undefined;
+    const waitForCustody = async (): Promise<{
+      pending: Promise<unknown>;
+      release: (id: string | undefined) => void;
+    }> => {
+      const waiting = Promise.withResolvers<void>();
+      const held = Promise.withResolvers<string | undefined>();
+      admissionIdentity.mockImplementationOnce(() => {
+        waiting.resolve();
+        return held.promise;
+      });
+      const pending = run();
+      await Promise.race([waiting.promise, pending]);
+      return { pending, release: held.resolve };
+    };
+    const cold = await waitForCustody();
+    expect(query).not.toHaveBeenCalled();
+    cold.release('test-account');
+    await expect(cold.pending).resolves.toEqual({ shares: [] });
+    expect(mockGet.mock.calls[0]?.[0].grants).toEqual([
+      'core.catalog.blueprint.shared.read',
+    ]);
+    expect(query.mock.calls[0]).toMatchObject([
+      'core.catalog.blueprint.shared.list',
+      { createdBy: 'me' },
+      { metadata: { expectedCloudAccountId: 'test-account' } },
+    ]);
+    account = 'test-account';
+    const unavailable = {
+      payload: { kind: 'unavailable', retry: { kind: 'same_request' } },
+    };
+    mockLatched = true;
+    await expect(run()).rejects.toMatchObject(unavailable);
+    mockLatched = false;
+    mockDataDir += '-other';
+    await expect(run()).rejects.toMatchObject(unavailable);
+    mockDataDir = tempDataDir;
+    mockGet.mockRejectedValueOnce(new Error('down'));
+    await expect(run()).rejects.toMatchObject(unavailable);
+    const rotating = await waitForCustody();
+    expect(query).toHaveBeenCalledTimes(1);
+    rotating.release(undefined);
+    await expect(rotating.pending).rejects.toMatchObject(unavailable);
+    admissionIdentity.mockResolvedValueOnce('other');
+    await expect(run()).rejects.toMatchObject({
+      payload: { kind: 'failed_precondition' },
+    });
+    expect(query).toHaveBeenCalledTimes(1);
+    query.mockRejectedValueOnce(refuse());
+    await expect(run()).rejects.toMatchObject(unavailable);
+    const dropped = new AbortController();
+    mockGet.mockResolvedValueOnce({
+      client: { signal: dropped.signal, query },
+    });
+    query.mockImplementationOnce(() => {
+      dropped.abort();
+      return Promise.reject(
+        new ClientError({
+          kind: 'cancelled',
+          message: 'lost',
+          retry: { kind: 'never' },
+        }),
+      );
+    });
+    await expect(run()).rejects.toMatchObject(unavailable);
+    expect(mockNoteFallback).toHaveBeenCalledWith(
+      'catalog_mcp_curated',
+      'connection_lost',
+    );
+    for (const [kind, code] of [
+      ['unauthenticated', 'external.sign_in_required'],
+      ['unavailable', 'external.service_unavailable'],
+      ['resource_exhausted', 'external.rate_limited'],
+    ] as const) {
+      // Main retries a transient outage twice before reporting it.
+      for (let i = kind === 'unavailable' ? 3 : 1; i > 0; i--)
+        query.mockRejectedValueOnce(
+          new ClientError({
+            kind,
+            message: 'refused',
+            retry:
+              kind === 'unauthenticated'
+                ? { kind: 'never' }
+                : {
+                    kind: 'same_request',
+                    delayMs: kind === 'unavailable' ? 1 : 17000,
+                  },
+          }),
+        );
+      const before = Date.now();
+      const error = await run().catch((cause: unknown) => cause);
+      if (kind === 'resource_exhausted')
+        expect(readErrorClassification(error)?.retryAt).toBeGreaterThanOrEqual(
+          before + 17000,
+        );
+      expect(
+        ipcRejection('chat-project:shared-templates-list', error).message,
+      ).toContain(code);
+    }
+    query.mockImplementationOnce(() => {
+      accountChange?.(null);
+      return Promise.resolve({ shares: [] });
+    });
+    await expect(run()).rejects.toMatchObject({
+      payload: { kind: 'failed_precondition' },
+    });
+    expect(query.mock.calls.at(-1)?.[2]).toMatchObject({
+      signal: { aborted: true },
+    });
+    expect(accountChange).toBeUndefined();
+    query.mockImplementationOnce(() => {
+      account = null;
+      return Promise.resolve({ shares: [] });
+    });
+    await expect(run()).rejects.toMatchObject({
+      payload: { kind: 'failed_precondition' },
+    });
+    await expect(run()).rejects.toMatchObject({
+      payload: { kind: 'unauthenticated' },
+    });
+    expect(query).toHaveBeenCalledTimes(10);
+    account = 'test-account';
+  });
+
+  it('CAN-6997 shared templates ask for sign-in only after reconciled custody refuses an expired session', async () => {
+    const query = jest
+      .fn<Promise<unknown>, [string, unknown, unknown]>()
+      .mockResolvedValue({ shares: [] });
+    mockGet.mockResolvedValue({
+      client: { signal: new AbortController().signal, query },
+    });
+    const listed = async (): Promise<unknown> => {
+      const error = await route
+        .listSharedTemplatesInDaemon()
+        .catch((cause: unknown) => cause);
+      return ipcRejection('chat-project:shared-templates-list', error).message;
+    };
+    account = 'test-account';
+    admissionIdentity.mockResolvedValue(undefined);
+    try {
+      // Confirmed expiry: custody reconciled, the desktop still holds the account.
+      refusedAdmission = true;
+      sessionExpired = true;
+      expect(await listed()).toContain('external.sign_in_required');
+      // Unresolved or in-flight admission stays retryable without a call.
+      refusedAdmission = false;
+      for (const expired of [true, false]) {
+        sessionExpired = expired;
+        expect(await listed()).toContain('external.service_unavailable');
+      }
+      expect(query).not.toHaveBeenCalled();
+      // Only the daemon has confirmed the expiry: its custody answer asks for
+      // sign-in. Any other answer under a refused admission, even a list or a
+      // rate limit, stays a retryable outage.
+      refusedAdmission = true;
+      sessionExpired = false;
+      const daemonSays = (
+        kind: 'unauthenticated' | 'unavailable' | 'resource_exhausted',
+      ): InstanceType<typeof ClientError> =>
+        new ClientError({
+          kind,
+          message: 'custody',
+          retry:
+            kind === 'unauthenticated'
+              ? { kind: 'never' }
+              : { kind: 'same_request', delayMs: 17000 },
+        });
+      query.mockRejectedValueOnce(daemonSays('unauthenticated'));
+      expect(await listed()).toContain('external.sign_in_required');
+      expect(query).toHaveBeenCalledTimes(1);
+      // Custody only: the probe carries no filters and never reaches Cloud.
+      expect(query.mock.calls[0]?.[1]).toEqual({ custodyOnly: true });
+      expect(query.mock.calls[0]?.[2]).toMatchObject({
+        metadata: { expectedCloudAccountId: 'test-account' },
+      });
+      query.mockRejectedValueOnce(daemonSays('unavailable'));
+      expect(await listed()).toContain('external.service_unavailable');
+      query.mockRejectedValueOnce(daemonSays('resource_exhausted'));
+      expect(await listed()).toContain('external.service_unavailable');
+      expect(await listed()).toContain('external.service_unavailable');
+      expect(query).toHaveBeenCalledTimes(4);
+      // A true outage after admission keeps its retry delay.
+      admissionIdentity.mockResolvedValue('test-account');
+      query.mockRejectedValueOnce(daemonSays('resource_exhausted'));
+      const before = Date.now();
+      const limited = await route
+        .listSharedTemplatesInDaemon()
+        .catch((cause: unknown) => cause);
+      expect(readErrorClassification(limited)).toMatchObject({
+        code: 'external.rate_limited',
+      });
+      expect(readErrorClassification(limited)?.retryAt).toBeGreaterThanOrEqual(
+        before + 17000,
+      );
+      // A replacement credential saved mid-request, before the daemon holds
+      // it: an expiry reported for the dispatched credential stays retryable,
+      // after admission and under a refused one alike.
+      const replacedMidRequest = (): Promise<never> => {
+        accountChange?.({
+          account: { id: 'test-account' },
+          apiKey: 'replacement',
+        });
+        return Promise.reject(daemonSays('unauthenticated'));
+      };
+      query.mockImplementationOnce(replacedMidRequest);
+      expect(await listed()).toContain('external.service_unavailable');
+      query.mockRejectedValueOnce(daemonSays('unauthenticated'));
+      expect(await listed()).toContain('external.sign_in_required');
+      admissionIdentity.mockResolvedValue(undefined);
+      query.mockImplementationOnce(replacedMidRequest);
+      expect(await listed()).toContain('external.service_unavailable');
+      // Main, not the daemon, retries a transient outage, admitting each
+      // attempt again; a sign-out during the wait ends it with nothing sent.
+      refusedAdmission = false;
+      admissionIdentity.mockClear().mockResolvedValue('test-account');
+      const busy = (delayMs: number): InstanceType<typeof ClientError> =>
+        new ClientError({
+          kind: 'unavailable',
+          message: 'busy',
+          retry: { kind: 'same_request', delayMs },
+        });
+      // A key rotated while admission waits is the key sent: its own expiry
+      // still asks for sign-in.
+      admissionIdentity.mockImplementationOnce(() => {
+        accountChange?.({ account: { id: 'test-account' }, apiKey: 'rotated' });
+        return Promise.resolve('test-account');
+      });
+      query.mockRejectedValueOnce(daemonSays('unauthenticated'));
+      expect(await listed()).toContain('external.sign_in_required');
+      admissionIdentity.mockClear();
+      const sent = query.mock.calls.length;
+      query.mockRejectedValueOnce(busy(1));
+      await expect(route.listSharedTemplatesInDaemon()).resolves.toEqual({
+        shares: [],
+      });
+      expect(query.mock.calls.length - sent).toBe(2);
+      expect(admissionIdentity).toHaveBeenCalledTimes(3);
+      query.mockImplementationOnce(() => {
+        setTimeout(() => accountChange?.(null), 5);
+        return Promise.reject(busy(5000));
+      });
+      const started = Date.now();
+      await expect(route.listSharedTemplatesInDaemon()).rejects.toMatchObject({
+        payload: { kind: 'failed_precondition' },
+      });
+      expect(Date.now() - started).toBeLessThan(4000);
+      expect(query.mock.calls.length - sent).toBe(3);
+      // Custody confirms the expiry during the wait: the re-admission's
+      // refusal runs the custody-only probe, and no second list is sent.
+      admissionIdentity
+        .mockClear()
+        .mockResolvedValueOnce('test-account')
+        .mockImplementationOnce(() => {
+          refusedAdmission = true;
+          return Promise.resolve(undefined);
+        });
+      query.mockRejectedValueOnce(busy(1));
+      query.mockRejectedValueOnce(daemonSays('unauthenticated'));
+      expect(await listed()).toContain('external.sign_in_required');
+      expect(query.mock.calls.slice(sent + 3).map((call) => call[1])).toEqual([
+        { createdBy: undefined, query: undefined },
+        { custodyOnly: true },
+      ]);
+      refusedAdmission = false;
+      // A key saved once admission began is admitted again before sending.
+      admissionIdentity.mockClear().mockImplementationOnce(() => {
+        const admitted = Promise.resolve('test-account');
+        void admitted.then(() =>
+          accountChange?.({ account: { id: 'test-account' }, apiKey: 'late' }),
+        );
+        return admitted;
+      });
+      query.mockRejectedValueOnce(daemonSays('unauthenticated'));
+      expect(await listed()).toContain('external.sign_in_required');
+      expect(admissionIdentity).toHaveBeenCalledTimes(2);
+      expect(query.mock.calls.length - sent).toBe(6);
+      // An outage the daemon marks as not automatically retryable is sent once.
+      query.mockRejectedValueOnce(
+        new ClientError({
+          kind: 'unavailable',
+          message: 'down',
+          retry: { kind: 'never' },
+        }),
+      );
+      expect(await listed()).toContain('external.service_unavailable');
+      expect(query.mock.calls.length - sent).toBe(7);
+    } finally {
+      refusedAdmission = false;
+      sessionExpired = false;
+    }
   });
 
   it('routes list, refresh, prefetch, and seed verification to core-daemon with exact grants and never writes locally', async () => {

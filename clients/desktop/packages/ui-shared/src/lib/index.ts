@@ -46,6 +46,7 @@ export * from './description-markdown-hint';
 export * from './markdown-plain-text';
 export * from './marketplace-card-subtitle';
 export * from './customize-row-copy';
+export * from './customize-source';
 export * from './marketplace-share';
 export * from './installed-item-status';
 export * from './installed-entry-batch';

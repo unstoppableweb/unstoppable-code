@@ -142,14 +142,21 @@ export async function dispatchLegacyChatCreation(
         );
       // No queueForSetup: the legacy tool never supplied the nested Home flow's
       // setup-queue intent. That retained renderer-only flow is unchanged.
-      await dispatchAgentChatSend(
+      const receipt = await dispatchAgentChatSend(
         {
           type: 'projects.send_message',
           ...address,
           text: action.initialMessage,
         },
-        sendContext,
+        // CAN-10290 R13: a first message into a held task is held.
+        { ...sendContext, acceptsHeld: true },
       );
+      if (receipt.disposition === 'held')
+        return {
+          requestId,
+          ok: true,
+          result: { chatId: address.chatId, held: { ...receipt.held } },
+        };
     }
     return { requestId, ok: true, result: { chatId: address.chatId } };
   } catch (error) {

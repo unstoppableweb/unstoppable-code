@@ -23,6 +23,8 @@ import {
   WorkerAgentTurnEventSchema,
   WorkerAgentTurnRunParamsSchema,
   WorkerAgentTurnRunResultSchema,
+  WorkerAgentTurnSteerParamsSchema,
+  WorkerAgentTurnSteerResultSchema,
   type WorkerAgentSubagentRunParams,
   type WorkerAgentSubagentRunResult,
   type WorkerAgentHarness,
@@ -31,6 +33,8 @@ import {
   type WorkerAgentTurnEvent,
   type WorkerAgentTurnRunParams,
   type WorkerAgentTurnRunResult,
+  type WorkerAgentTurnSteerParams,
+  type WorkerAgentTurnSteerResult,
 } from '@canopy/protocol/canopy-core';
 
 export const DAEMON_AGENT_HOST_PROTOCOL = 'canopy.daemon-agent-host.v1';
@@ -162,12 +166,24 @@ export interface DaemonAgentHostTurnControlRequest {
   readonly control: WorkerAgentTurnControlParams['control'];
 }
 
-/** Why a host could not apply a control; no text crosses. */
+/** A steer for a running turn, answered by `turn.steer.result` (CAN-9909 S1). */
+export interface DaemonAgentHostTurnSteerRequest {
+  readonly protocol: typeof DAEMON_AGENT_HOST_PROTOCOL;
+  readonly kind: 'turn.steer';
+  readonly turnRunId: string;
+  readonly requestId: string;
+  readonly steer: Omit<WorkerAgentTurnSteerParams, 'turnRunId'>;
+}
+
+/** Why a host could not apply a control or steer; no text crosses. */
 export const DAEMON_AGENT_HOST_CONTROL_ERRORS = [
   'run_not_found',
   'unavailable',
   'invalid_answers',
+  'generation_stale',
 ] as const;
+
+const SteerSchema = WorkerAgentTurnSteerParamsSchema.omit({ turnRunId: true });
 
 /**
  * A subagent run (CAN-9909): always from its portable launch, since the
@@ -310,6 +326,7 @@ export type DaemonAgentHostServingMessage =
   | DaemonAgentHostTurnRunRequest
   | DaemonAgentHostTurnCancelRequest
   | DaemonAgentHostTurnControlRequest
+  | DaemonAgentHostTurnSteerRequest
   | DaemonAgentHostTurnConsumeRequest
   | DaemonAgentHostTurnRevokeRequest
   | DaemonAgentHostSubagentRunRequest
@@ -370,10 +387,16 @@ export type DaemonAgentHostServingReply =
       readonly result: WorkerAgentTurnControlResult;
     }
   | {
-      readonly kind: 'turn.control.result';
+      readonly kind: 'turn.control.result' | 'turn.steer.result';
       readonly turnRunId: string;
       readonly requestId: string;
       readonly error: (typeof DAEMON_AGENT_HOST_CONTROL_ERRORS)[number];
+    }
+  | {
+      readonly kind: 'turn.steer.result';
+      readonly turnRunId: string;
+      readonly requestId: string;
+      readonly result: WorkerAgentTurnSteerResult;
     }
   | {
       readonly kind: 'subagent.result';
@@ -652,6 +675,27 @@ export function parseDaemonAgentHostServingMessage(
         }
       : null;
   }
+  if (value.kind === 'turn.steer') {
+    const steer = SteerSchema.safeParse(asJson(value.steer));
+    return hasOnlyKeys(value, [
+      'protocol',
+      'kind',
+      'turnRunId',
+      'requestId',
+      'steer',
+    ]) &&
+      isId(value.turnRunId) &&
+      isId(value.requestId) &&
+      steer.success
+      ? {
+          protocol: DAEMON_AGENT_HOST_PROTOCOL,
+          kind: 'turn.steer',
+          turnRunId: value.turnRunId,
+          requestId: value.requestId,
+          steer: steer.data,
+        }
+      : null;
+  }
   if (value.kind === 'turn.consume')
     return hasOnlyKeys(value, [
       'protocol',
@@ -828,28 +872,29 @@ export function parseDaemonAgentHostServingReply(
       : null;
   }
   if (
-    value.kind === 'turn.control.result' &&
+    (value.kind === 'turn.control.result' ||
+      value.kind === 'turn.steer.result') &&
     isId(value.turnRunId) &&
     isId(value.requestId)
   ) {
-    const { turnRunId, requestId } = value;
+    const { kind, turnRunId, requestId } = value;
     if (hasOnlyKeys(value, ['kind', 'turnRunId', 'requestId', 'error'])) {
       const error = DAEMON_AGENT_HOST_CONTROL_ERRORS.find(
         (known) => known === value.error,
       );
-      return error
-        ? { kind: 'turn.control.result', turnRunId, requestId, error }
+      return error ? { kind, turnRunId, requestId, error } : null;
+    }
+    if (!hasOnlyKeys(value, ['kind', 'turnRunId', 'requestId', 'result']))
+      return null;
+    if (kind === 'turn.steer.result') {
+      const steered = WorkerAgentTurnSteerResultSchema.safeParse(value.result);
+      return steered.success
+        ? { kind, turnRunId, requestId, result: steered.data }
         : null;
     }
     const result = WorkerAgentTurnControlResultSchema.safeParse(value.result);
-    return hasOnlyKeys(value, ['kind', 'turnRunId', 'requestId', 'result']) &&
-      result.success
-      ? {
-          kind: 'turn.control.result',
-          turnRunId,
-          requestId,
-          result: result.data,
-        }
+    return result.success
+      ? { kind, turnRunId, requestId, result: result.data }
       : null;
   }
   if (

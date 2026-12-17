@@ -4,7 +4,7 @@ import { useCursorChatAvailable } from './useCursorChatAvailable';
 /**
  * Whether Settings → Harnesses shows a Cursor column, and whether Cursor is
  * connected there. The one place harnesses get connected; Customize reads it
- * to point "Connect a harness…" at the column that still needs it.
+ * to point its Filter menu's harness row at the column that still needs it.
  */
 export function useCursorHarnessState(enabled: boolean): {
   readonly cursorAvailable: boolean;

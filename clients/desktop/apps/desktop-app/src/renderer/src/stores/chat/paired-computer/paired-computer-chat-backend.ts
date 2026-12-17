@@ -1803,6 +1803,12 @@ export function createPairedComputerChatBackendCore(
       target,
       text: req.text,
       userMessageId: req.userMessageId,
+      ...(req.sendWhileRunning === undefined
+        ? {}
+        : { sendWhileRunning: req.sendWhileRunning }),
+      ...(req.steerTurnId === undefined
+        ? {}
+        : { steerTurnId: req.steerTurnId }),
     });
     const storeRuntime = options.getRevisionedRuntime?.({
       projectId: req.projectId,

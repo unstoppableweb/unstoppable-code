@@ -22,11 +22,15 @@
  * - The default Bot is never deleted or read here, and its only edit is its
  *   avatar (CAN-10020): its name is fixed (D3), and its other settings keep
  *   their Orchestrator routes.
+ * - CAN-10204: a Bot mode save, with the Bot modes switch on, leaves the
+ *   "Mode changed to … by you" row in the Bot's Primary chat before it is
+ *   acknowledged (`bots/bot-mode-change-row.ts`). Mode saves of one Bot run
+ *   one at a time, so rows land in the order the modes were saved.
  * - Bots off: nothing is read or written.
  */
 import type { IpcMainInvokeEvent } from 'electron';
 import { z } from 'zod';
-import { BotModeSchema } from '@canopy/protocol/bots/bot-mode';
+import { BotModeSchema, type BotMode } from '@canopy/protocol/bots/bot-mode';
 import { BotTriggerChangeSchema } from '@canopy/protocol/bots/bot-triggers';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
@@ -68,6 +72,8 @@ import {
   type BotSettingsFile,
   type BotSettingsPatch,
 } from '../bots/bot-settings';
+import type { BotModeChangeRecorder } from '../bots/bot-mode-change-row';
+import { logMainProcessWarn } from '../lib/main-process-logging';
 import { BOT_CREATE_MAX_INSTRUCTIONS_LENGTH } from './bot-create';
 import { registerIpcHandler } from './register';
 
@@ -222,6 +228,10 @@ export interface BotSettingsHandlerDependencies {
   /** CAN-9953: the proposal service's Always allow switch. */
   readAlwaysAllow: () => Promise<boolean>;
   setAlwaysAllow: (enabled: boolean) => Promise<void>;
+  /** CAN-10204: true while the Bot modes switch is on. */
+  isBotModesEnabled?: () => boolean;
+  /** CAN-10204: the "Mode changed" row after a mode save. */
+  recordBotModeChange?: BotModeChangeRecorder;
 }
 
 /** A core refusal is definite; anything else may have written. */
@@ -466,6 +476,72 @@ export function createBotSettingsHandlers(
     }
   };
 
+  const saveBotMode = async (
+    botId: BotId,
+    botMode: BotMode | null,
+  ): Promise<BotSettingsSaveResponse> => {
+    if (dependencies.updateSettings) {
+      const saved = await updateReadableSettings(botId, { botMode });
+      if (saved === null) return SETTINGS_UNREADABLE;
+      return { kind: 'botMode', botMode: saved.botMode };
+    }
+    const saved = await dependencies
+      .runtime()
+      .instruction(
+        'core.bots.settings.save',
+        { botId, kind: 'botMode', botMode },
+        { caller: PERSON_CALLER },
+      );
+    if (saved.kind === 'refused') {
+      if (saved.reason === 'unsupported_definition_version') {
+        throw new BotDefinitionVersionError(undefined);
+      }
+      return SETTINGS_UNREADABLE;
+    }
+    if (saved.kind === 'botMode') {
+      return { kind: 'botMode', botMode: saved.botMode };
+    }
+    return SETTINGS_UNREADABLE;
+  };
+
+  // CAN-10204: one mode save per Bot at a time, from the read before it to
+  // its row. In-process order only: nothing is stored or compared across
+  // restarts.
+  const modeSaves = new Map<BotId, Promise<void>>();
+  const serializeModeSave = <T>(
+    botId: BotId,
+    run: () => Promise<T>,
+  ): Promise<T> => {
+    const previous = modeSaves.get(botId) ?? Promise.resolve();
+    // A failed save never blocks the next one.
+    const current = previous.then(run, run);
+    const settled = current.then(
+      () => undefined,
+      () => undefined,
+    );
+    modeSaves.set(botId, settled);
+    void settled.then(() => {
+      if (modeSaves.get(botId) === settled) modeSaves.delete(botId);
+    });
+    return current;
+  };
+
+  /** The stored override before a save; `undefined` when unreadable. */
+  const readStoredBotMode = async (
+    botId: BotId,
+  ): Promise<BotMode | null | undefined> => {
+    try {
+      if (dependencies.readSettings)
+        return (await dependencies.readSettings(botId)).botMode;
+      const settings = await dependencies
+        .runtime()
+        .query('core.bots.settings.get', { botId }, { caller: PERSON_CALLER });
+      return settings.botMode;
+    } catch {
+      return undefined;
+    }
+  };
+
   const save: BotSettingsHandlers['save'] = async (event, request) => {
     admit(event);
     const parsed = saveRequestSchema.safeParse(request);
@@ -651,32 +727,32 @@ export function createBotSettingsHandlers(
         }
         return SETTINGS_UNREADABLE;
       }
-      case 'botMode': {
-        if (dependencies.updateSettings) {
-          const saved = await updateReadableSettings(botId, {
-            botMode: next.botMode,
-          });
-          if (saved === null) return SETTINGS_UNREADABLE;
-          return { kind: 'botMode', botMode: saved.botMode };
-        }
-        const saved = await dependencies
-          .runtime()
-          .instruction(
-            'core.bots.settings.save',
-            { botId, kind: 'botMode', botMode: next.botMode },
-            { caller: PERSON_CALLER },
-          );
-        if (saved.kind === 'refused') {
-          if (saved.reason === 'unsupported_definition_version') {
-            throw new BotDefinitionVersionError(undefined);
+      case 'botMode':
+        // Every mode save of a Bot queues, so one made while Bot modes turn
+        // off never overtakes a recorded one; the switch is read in turn.
+        return serializeModeSave(botId, async () => {
+          const record = dependencies.recordBotModeChange;
+          if (!record || dependencies.isBotModesEnabled?.() !== true)
+            return saveBotMode(botId, next.botMode);
+          const before = await readStoredBotMode(botId);
+          const saved = await saveBotMode(botId, next.botMode);
+          if (saved.kind !== 'botMode') return saved;
+          try {
+            const outcome = await record(botId, before, saved.botMode);
+            if (outcome === 'no-primary' || outcome === 'chat-not-found')
+              logMainProcessWarn(
+                `[bots] A Bot mode change has no row in its chat (${outcome})`,
+              );
+          } catch (error: unknown) {
+            // The mode is saved and the window must show it. The row stays
+            // missing until a later save writes one (R2 in the design).
+            logMainProcessWarn(
+              '[bots] Could not record a Bot mode change in its chat',
+              error,
+            );
           }
-          return SETTINGS_UNREADABLE;
-        }
-        if (saved.kind === 'botMode') {
-          return { kind: 'botMode', botMode: saved.botMode };
-        }
-        return SETTINGS_UNREADABLE;
-      }
+          return saved;
+        });
       case 'triggers': {
         // The release switch is checked here, at main's window route,
         // before anything is written (CAN-10216).

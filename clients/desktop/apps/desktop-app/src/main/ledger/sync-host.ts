@@ -23,6 +23,7 @@ import {
 } from '../lib/workspace-persistence';
 import { getTelemetrySyncService } from '../services/telemetry-sync-service';
 import { controlLedgerSyncOnDaemon } from './daemon-ledger-lifecycle-route';
+import { onLedgerHostChannelAttached } from './daemon-ledger-route';
 
 /*
  * The desktop's Ledger sync (phase 13) runs on core-daemon since CAN-9905
@@ -155,8 +156,9 @@ let newest: OrderedFacts | null = null;
 /** The order of the facts this generation last dispatched. */
 let dispatched = 0;
 /**
- * Sync turned on and the daemon has not accepted that enable yet: the next
- * send of this generation goes out as the enable.
+ * Sync turned on and the daemon has not accepted that enable yet, or main's
+ * Ledger host channel (re)attached since (`resendEnable`): the next send of
+ * this generation goes out as the enable.
  */
 let enableOwed = false;
 let unsubscribers: Array<() => void> = [];
@@ -167,8 +169,9 @@ let unsubscribers: Array<() => void> = [];
  * it, so facts a later change made obsolete never reach the daemon first. A
  * send whose own read failed uses the newest facts read successfully this
  * generation, if those have not gone out yet. Nothing is sent without facts:
- * the enable goes out with the first facts this generation dispatches, and
- * is owed again if the daemon refuses it.
+ * while an enable is owed (sync just turned on, or the host channel
+ * (re)attached since), it goes out with the next facts this generation
+ * dispatches, and is owed again if the daemon refuses it.
  */
 function sendInOrder(): void {
   const started = generation;
@@ -209,6 +212,19 @@ function sendFacts(): void {
 }
 
 /**
+ * Main's Ledger host channel (re)attached. A restarted daemon has sync off
+ * and no facts, so while sync is on the enable is owed again and goes out in
+ * this generation's order. It also sends an enable the daemon could not take
+ * before it was up. For sync already on, the daemon keeps it on and only
+ * takes the facts again.
+ */
+function resendEnable(): void {
+  if (!enabled) return;
+  enableOwed = true;
+  sendInOrder();
+}
+
+/**
  * Follows `canopy-ledger-enabled`: the daemon's sync starts when it turns on,
  * with main's facts, and stops when it turns off.
  */
@@ -230,6 +246,7 @@ export function setLedgerSyncEnabled(next: boolean): void {
     unsubscribers = [
       subscribeCanopyCloudAccountChanges(sendFacts),
       getTelemetrySyncService().subscribeSummariesSharing(sendFacts),
+      onLedgerHostChannelAttached(resendEnable),
     ];
   }
 }

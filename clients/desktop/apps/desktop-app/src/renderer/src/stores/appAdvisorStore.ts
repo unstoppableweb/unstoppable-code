@@ -35,6 +35,7 @@ import {
   type AppAdvisorWindowLayout,
   type AppAdvisorWindowOpenRequest,
   type AppAdvisorWindowState,
+  type BotSettingsFocus,
   type ChatInterfaceMode,
   type ChatModel,
   type ChatTabPluginSelections,
@@ -227,6 +228,7 @@ export interface AppAdvisorStore {
       | 'workEntryId'
       | 'newWorkEntry'
       | 'openSettings'
+      | 'settingsFocus'
       | 'archivedOverview'
     >,
   ) => void;
@@ -251,6 +253,8 @@ export interface AppAdvisorStore {
        * (CAN-7405); the window keeps the Bot it shows.
        */
       readonly openSettings?: boolean;
+      /** With `openSettings`: the control to scroll to (CAN-10290). */
+      readonly settingsFocus?: BotSettingsFocus;
     },
   ) => void;
   /** Turns the floating chat into the Orchestrator page in the main window. */
@@ -679,6 +683,9 @@ export const useAppAdvisorStore = create<AppAdvisorStore>((set, get) => ({
         ? {}
         : { workEntryId: options.workEntryId }),
       ...(options.openSettings === true ? { openSettings: true } : {}),
+      ...(options.openSettings === true && options.settingsFocus !== undefined
+        ? { settingsFocus: options.settingsFocus }
+        : {}),
     };
     if (options.docked) {
       get().openDocked({ botId, ...context, ...selection });

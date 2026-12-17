@@ -69,6 +69,7 @@ import {
   onBotMonitorsWritten,
   onBotUpdatesChanged,
 } from '../bots/registry-change-events';
+import { onHeldStartsChanged } from '../bots/bot-held-starts';
 import { subscribeDaemonBotEvents } from '../lib/daemon-bots-route';
 import { sendToAllWindows } from '../lib/window-send';
 import { logMainProcessWarn } from '../lib/main-process-logging';
@@ -284,13 +285,15 @@ export function registerBotRegistryHandlers(
 ): void {
   stopChangeEvents?.();
   stopChangeEvents = forwardBotRegistryChanges({
-    // Registry commits, Bot monitor starts and stops (BOTS-21), and shared
-    // copies' update states (CAN-9529).
+    // Registry commits, Bot monitor starts and stops (BOTS-21), shared
+    // copies' update states (CAN-9529), and held tasks and Work at once
+    // (CAN-10290).
     onCommitted: (listener): (() => void) => {
       const stops = [
         subscribeDaemonBotEvents(() => listener()),
         onBotMonitorsWritten(listener),
         onBotUpdatesChanged(listener),
+        onHeldStartsChanged(listener),
       ];
       return (): void => {
         for (const stop of stops) stop();

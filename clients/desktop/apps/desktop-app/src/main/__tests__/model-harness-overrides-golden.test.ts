@@ -71,6 +71,11 @@ let mockCatalogConnections: object | undefined;
 const mockDaemon: {
   wire: { name: string; params: unknown }[];
   setup: 'answer' | 'refused' | 'latched' | 'stall' | 'dropped';
+  /**
+   * The data root the daemon reports: main's spelling, or its real path, as
+   * daemon host setup canonicalizes it.
+   */
+  reportedRoot: 'main' | 'canonical';
   /** How many of the next connections are refused, whatever the setup. */
   refuseNext: number;
   /** The signals of reads the daemon held without answering. */
@@ -95,6 +100,7 @@ const mockDaemon: {
 } = {
   wire: [],
   setup: 'answer',
+  reportedRoot: 'main',
   refuseNext: 0,
   stalled: [],
   beforeChange: null,
@@ -221,11 +227,15 @@ jest.mock('../canopy-runtime/electron-daemon-access', () => {
       mockDaemon.leaseActive.add(listener);
       return () => mockDaemon.leaseActive.delete(listener);
     },
-    getElectronDaemonFilesContext: (): Promise<object> =>
-      Promise.resolve({
-        authorityId: 'daemon-authority',
-        canonicalDataRoot: getDataDir(),
-      }),
+    getElectronDaemonFilesContext: async (): Promise<object> => ({
+      authorityId: 'daemon-authority',
+      canonicalDataRoot:
+        mockDaemon.reportedRoot === 'canonical'
+          ? await jest
+              .requireActual<typeof FsPromises>('node:fs/promises')
+              .realpath(getDataDir())
+          : getDataDir(),
+    }),
     onElectronDaemonConnectionsDisposed: (): (() => void) => (): void =>
       undefined,
     getElectronDaemonConnections: (): object =>
@@ -302,7 +312,7 @@ jest.mock('../canopy-runtime/electron-daemon-access', () => {
 });
 
 // The test reads and writes the file itself without the fault seam.
-const { mkdir, mkdtemp, readFile, readdir, rm, writeFile } =
+const { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } =
   jest.requireActual<typeof FsPromises>('node:fs/promises');
 
 const mockHandlers = new Map<
@@ -552,6 +562,7 @@ beforeEach(async () => {
   // The daemon serves this data root through its own module.
   mockDaemon.wire = [];
   mockDaemon.setup = 'answer';
+  mockDaemon.reportedRoot = 'main';
   mockDaemon.refuseNext = 0;
   mockDaemon.stalled = [];
   mockOpenCode.gate = null;
@@ -1151,6 +1162,38 @@ describe('model harness overrides on the daemon (CAN-9905)', () => {
     buildModelRegistrySnapshot();
     await loadAssignments();
     expect(mockMainPolicy).toEqual(before);
+  });
+
+  // CAN-10359: main keeps a data root reached through a symlink as given,
+  // while the daemon reports its real path. The same folder reads and writes
+  // through the daemon, never through main's file fallback.
+  it('reads through the daemon when the data root is reached through a symlink', async () => {
+    await writeFile(overridesPath(), SAVED_FILE);
+    const link = `${root}-link`;
+    await symlink(root, link);
+    try {
+      process.env.CANOPY_DATA_DIR = link;
+      resetResolvedCanopyDataDirCache();
+      mockDaemon.reportedRoot = 'canonical';
+      const before = { ...mockMainPolicy };
+      const { wire, loaded, store } = await startDesktop();
+      expect(sent(wire)).toEqual([PUBLISH]);
+      expect(store).toEqual(['get']);
+      expect(mockFallbacks).toEqual([]);
+      expect(mockMainPolicy).toEqual(before);
+      expect(harnessesOf(loaded, SAVED)).toEqual([[SAVED, 'claude']]);
+      expect(getExecutionHarnessForModel(SAVED)).toBe('claude');
+
+      await setHarness(EDITED, 'claude');
+      expect(sent()).toEqual([SET]);
+      expect(getExecutionHarnessForModel(EDITED)).toBe('claude');
+      await expect(savedOverrides()).resolves.toEqual({
+        [SAVED]: 'claude',
+        [EDITED]: 'claude',
+      });
+    } finally {
+      await rm(link, { force: true });
+    }
   });
 
   it('refuses unknown and locked models with the codes main always answered', async () => {

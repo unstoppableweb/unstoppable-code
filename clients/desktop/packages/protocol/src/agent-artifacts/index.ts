@@ -314,19 +314,22 @@ export type AutomationSkipReason =
  * Why a run failed, when the cause is known and has a fix the app can point
  * to. Absent for any other failure, which keeps only its error message.
  * `access_removed`: the automation's owner can no longer reach its project,
- * chat or bot.
+ * chat or bot. `service_unavailable`: the background service wasn't running,
+ * so the workflow start was refused before it was sent (CAN-10252).
  */
 export type AutomationFailureReason =
   | 'workflow_limit'
   | 'memory_pressure'
-  | 'access_removed';
+  | 'access_removed'
+  | 'service_unavailable';
 export function isAutomationFailureReason(
   value: unknown,
 ): value is AutomationFailureReason {
   return (
     value === 'workflow_limit' ||
     value === 'memory_pressure' ||
-    value === 'access_removed'
+    value === 'access_removed' ||
+    value === 'service_unavailable'
   );
 }
 export const AGENT_ARTIFACT_CHANGED_FIELDS = [

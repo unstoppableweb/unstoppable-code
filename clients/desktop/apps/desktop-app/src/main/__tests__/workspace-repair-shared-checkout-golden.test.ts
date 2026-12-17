@@ -18,7 +18,12 @@ import { BrowserWindow } from 'electron';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import type * as WorktreeDiscovery from '../ipc/worktree-discovery';
 
-jest.mock('../lib/window-send', () => ({ sendToWindow: (): number => 0 }));
+// CAN-10303: the window events a repair sends, by channel and payload.
+const mockSent: { channel: string; payload: unknown }[] = [];
+jest.mock('../lib/window-send', () => ({
+  sendToWindow: (_window: unknown, channel: string, payload: unknown): number =>
+    mockSent.push({ channel, payload }),
+}));
 const mockHandlers = new Map<
   string,
   (event: unknown, request: unknown) => Promise<unknown>
@@ -65,6 +70,9 @@ import {
 } from '../lib/workspace-registry';
 import { validateWorktreeHealth } from '../lib/worktree-health';
 import * as decisionPort from '../lib/worktree-record-decision-port';
+import * as gitSetup from '../lib/worktree-git-setup';
+import * as sourceControl from '../lib/workspace-source-control';
+import { triggerDiscovery } from '../ipc/worktree-discovery';
 import { settleDetachedWork } from '@canopy/desktop-shared/node/lib/detached-work';
 
 // The grants every desktop IPC caller carries (desktop-ipc-caller.ts).
@@ -814,5 +822,213 @@ describe('repair and add-repository keep the recorded checkout repository true (
     const added = readdirSync(members).filter((name) => name !== 'm');
     expect(added).toHaveLength(1);
     expect(commonDir(join(members, added[0] ?? ''))).toBe(commonDir(joined));
+  });
+});
+
+// CAN-10303 PR-1a: develop's repair, pinned through the real channel before
+// its orchestration moves into core-runtime (and then onto the daemon). The
+// branch modes, the root files, the retained creation's guard, what the
+// handler answers, and the window-side effects it keeps after the answer.
+describe('repair through workspace:repair-worktree, pinned before the move (CAN-10303)', () => {
+  const restores: (() => void)[] = [];
+  beforeEach(() => {
+    mockSent.length = 0;
+    jest.mocked(triggerDiscovery).mockClear();
+  });
+  afterEach(() => {
+    while (restores.length) restores.pop()?.();
+  });
+
+  function repairWith(ws: string, request: object): Promise<unknown> {
+    const handler = mockHandlers.get(IPC_CHANNELS.workspaceRepairWorktree);
+    if (!handler) throw new Error('missing handler');
+    return handler(
+      {},
+      { workspaceId: ws, worktreeId: UUID, branchName: 'task', ...request },
+    );
+  }
+
+  function checkoutOf(ws: string, folder: string): string {
+    return getWorkspaceWorktreeRepoDir(ws, UUID, folder);
+  }
+
+  function rootOf(ws: string): string {
+    return join(data, 'workspaces', ws, 'worktrees', 'task');
+  }
+
+  function commit(path: string, file: string): string {
+    writeFileSync(join(path, file), file);
+    git(path, ['add', file]);
+    git(path, ['commit', '-qm', file]);
+    return git(path, ['rev-parse', 'HEAD']);
+  }
+
+  it('checks out an existing branch the repair names, as its create would have', async () => {
+    const shared = seed('existing-local', ['a'], true);
+    git(shared, ['branch', 'feature']);
+    await expect(
+      repairWith('existing-local', { existingBranch: 'feature' }),
+    ).resolves.toEqual({
+      id: UUID,
+      branchName: 'task',
+      createdAt: '2026-12-01T00:00:00.000Z',
+    });
+    expect(
+      git(checkoutOf('existing-local', 'a'), ['branch', '--show-current']),
+    ).toBe('feature');
+    expect(savedRow('existing-local')).toEqual(READY);
+  });
+
+  it('makes the named branch when the existing branch it names is gone', async () => {
+    seed('existing-gone', ['a'], true);
+    await repairWith('existing-gone', { existingBranch: 'gone' });
+    expect(
+      git(checkoutOf('existing-gone', 'a'), ['branch', '--show-current']),
+    ).toBe('task');
+    expect(savedRow('existing-gone')).toEqual(READY);
+  });
+
+  it("starts a member's new branch at its tracked base", async () => {
+    const shared = seed('tracked-base', ['a'], true);
+    git(shared, ['checkout', '-qb', 'base']);
+    const baseTip = commit(shared, 'base.txt');
+    git(shared, ['checkout', '-q', 'main']);
+    await expect(
+      repairWith('tracked-base', { trackedRepoBaseBranches: { a: 'base' } }),
+    ).resolves.toEqual({
+      id: UUID,
+      branchName: 'task',
+      createdAt: '2026-12-01T00:00:00.000Z',
+      trackedRepoBaseBranches: { a: 'base' },
+    });
+    const checkout = checkoutOf('tracked-base', 'a');
+    expect(git(checkout, ['branch', '--show-current'])).toBe('task');
+    expect(git(checkout, ['rev-parse', 'HEAD'])).toBe(baseTip);
+  });
+
+  it('writes back the root files a project root lost, restoring CLAUDE.md only when asked', async () => {
+    for (const restoreClaudeMd of [true, false]) {
+      const ws = `root-files-${String(restoreClaudeMd)}`;
+      seed(ws, ['a'], true);
+      writeFileSync(join(root, `${ws}-source`, 'CLAUDE.md'), '# Project\n');
+      const checkout = rootOf(ws);
+      rmSync(join(checkout, '.gitignore'));
+      rmSync(join(checkout, 'canopy.json'));
+      await repairWith(ws, { restoreClaudeMd });
+      expect(readFileSync(join(checkout, '.gitignore'), 'utf8')).toContain(
+        'repos/',
+      );
+      expect(existsSync(join(checkout, 'canopy.json'))).toBe(true);
+      expect(existsSync(join(checkout, 'CLAUDE.md'))).toBe(restoreClaudeMd);
+      expect(savedRow(ws)).toEqual(READY);
+    }
+  });
+
+  it('refuses a project with no source repository and adds no member checkout', async () => {
+    seed('no-source', ['a'], true);
+    const path = join(data, 'workspaces', 'no-source', 'workspace.json');
+    const config = JSON.parse(readFileSync(path, 'utf8')) as Record<
+      string,
+      unknown
+    >;
+    delete config.sourceRepoPath;
+    json(path, config);
+    await expect(repairWith('no-source', {})).rejects.toThrow(
+      'Project does not have a source repository',
+    );
+    expect(existsSync(checkoutOf('no-source', 'a'))).toBe(false);
+    expect(savedRow('no-source')).not.toEqual(READY);
+    expect(mockSent).toEqual([]);
+  });
+
+  it('refuses when its retained creation is replaced during the repair, and completes nothing', async () => {
+    seed('replaced-retained', ['a'], true);
+    const repairRoot = sourceControl.repairWorkspaceRootWorktree;
+    const spy = jest
+      .spyOn(sourceControl, 'repairWorkspaceRootWorktree')
+      .mockImplementationOnce(async (...args) => {
+        const path = join(
+          data,
+          'workspaces',
+          'replaced-retained',
+          'worktrees.json',
+        );
+        const list = JSON.parse(readFileSync(path, 'utf8')) as {
+          worktrees: { createdAt: string }[];
+        };
+        for (const row of list.worktrees)
+          row.createdAt = '2026-12-02T00:00:00.000Z';
+        writeFileSync(path, JSON.stringify(list));
+        return repairRoot(...args);
+      });
+    restores.push(() => spy.mockRestore());
+    await expect(repairWith('replaced-retained', {})).rejects.toThrow(
+      'Worktree creation changed while repairing its checkout; recovery is required.',
+    );
+    expect(existsSync(checkoutOf('replaced-retained', 'a'))).toBe(false);
+    expect(savedRow('replaced-retained')).not.toEqual(READY);
+  });
+
+  it('announces a completed retained creation as ready, then settles its held sends and starts discovery', async () => {
+    seed('ready-events', ['a'], true);
+    const settle = jest.spyOn(gitSetup, 'settleWorktreeGitSetup');
+    restores.push(() => settle.mockRestore());
+    await repairWith('ready-events', {});
+    expect(mockSent).toEqual([
+      {
+        channel: IPC_CHANNELS.worktreeGitReady,
+        payload: {
+          projectId: 'ready-events',
+          worktreeId: UUID,
+          branchName: 'task',
+        },
+      },
+    ]);
+    expect(settle).toHaveBeenCalledWith('ready-events', UUID, 'ready');
+    expect(jest.mocked(triggerDiscovery)).toHaveBeenCalledWith(
+      'ready-events',
+      UUID,
+      expect.any(Function),
+    );
+  });
+
+  it('repairs a row with no retained creation without announcing it ready, still settling and starting discovery', async () => {
+    seed('not-retained', ['a'], false);
+    const settle = jest.spyOn(gitSetup, 'settleWorktreeGitSetup');
+    restores.push(() => settle.mockRestore());
+    await expect(repairWith('not-retained', {})).resolves.toEqual({
+      id: UUID,
+      branchName: 'task',
+    });
+    expect(mockSent).toEqual([]);
+    expect(settle).toHaveBeenCalledWith('not-retained', UUID, 'ready');
+    expect(jest.mocked(triggerDiscovery)).toHaveBeenCalledTimes(1);
+    expect(existsSync(checkoutOf('not-retained', 'a'))).toBe(true);
+  });
+
+  it('repairs every configured member of a project with no listed row, recording nothing', async () => {
+    // One member: with no record, members on one repository would each add
+    // the branch at their own folder, which Git refuses.
+    keepMembers('no-row', ['a'], seed('no-row', undefined, false));
+    json(join(data, 'workspaces', 'no-row', 'worktrees.json'), {
+      version: 2,
+      worktrees: [],
+    });
+    await expect(repairWith('no-row', {})).resolves.toEqual({
+      id: UUID,
+      branchName: 'task',
+    });
+    expect(mockSent).toEqual([]);
+    expect(git(checkoutOf('no-row', 'a'), ['branch', '--show-current'])).toBe(
+      'task',
+    );
+    expect(
+      JSON.parse(
+        readFileSync(
+          join(data, 'workspaces', 'no-row', 'worktrees.json'),
+          'utf8',
+        ),
+      ),
+    ).toEqual({ version: 2, worktrees: [] });
   });
 });

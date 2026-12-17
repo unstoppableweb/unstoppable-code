@@ -1,4 +1,6 @@
 /**
+ * @jest-environment-options {"cancelRealTimersPerDescribe": true}
+ *
  * CAN-7420 (BOTS-20 slice 1) golden: the Orchestrator, the default Bot, gets
  * one fresh, protected Primary chat in its Bot-level scope
  * `(app-advisor, home)` while the Bots experiment is on, through the same
@@ -33,17 +35,19 @@ import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import {
   cp,
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
   readdir,
+  rename,
   rm,
   stat,
   symlink,
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative } from 'node:path';
+import { dirname, join, relative, sep } from 'node:path';
 import { BRAND } from '@canopy/brand/current';
 
 const gate = { enabled: false };
@@ -256,6 +260,15 @@ function forgetDoMock(path: string): void {
   jest.dontMock(path);
 }
 
+/**
+ * Jest keeps a describe's closures until the file ends, so a module a block
+ * loaded once keeps its whole graph in this worker's heap through every later
+ * block. A block's `afterAll` assigns this to what it loaded to drop it.
+ */
+function released<T>(): T {
+  return undefined as unknown as T;
+}
+
 import type { BotRecord } from '@canopy/protocol/canopy-core';
 import {
   APP_ADVISOR_BOT_ID,
@@ -350,6 +363,7 @@ import type * as BotModeIntroPendingModule from '../../../renderer/src/lib/bots/
 import type * as DesktopBotModeModule from '../../../renderer/src/lib/bots/desktop-bot-mode';
 import type * as DesktopBotsClientModule from '../../../renderer/src/lib/bots/desktop-bots-client';
 import type * as FeatureFlagsStoreModule from '../../../renderer/src/stores/featureFlagsStore';
+import type * as BrowserStoreModule from '../../../renderer/src/stores/browserStore';
 import type * as WorkspaceContextStoreModule from '../../../renderer/src/stores/workspaceContextStore';
 import type * as HostedSettingsRegistryModule from '../../../renderer/src/client/hosted-settings-client-registry';
 import type * as UiAppBots from '@canopy/ui-app/bots';
@@ -370,6 +384,8 @@ import type * as BotWriteAdmissionModule from '../../../renderer/src/stores/chat
 import type * as ChatNotificationsModule from '../../../renderer/src/stores/chat/notifications';
 import type * as AppAdvisorStoreModule from '../../../renderer/src/stores/appAdvisorStore';
 import type * as BotChatSeenModule from '../../../renderer/src/lib/bots/bot-chat-seen';
+import type * as BotChatsTrackedModule from '../../../renderer/src/lib/bots/bot-chats-tracked';
+import type * as ChatSidebarStoreModule from '../../../renderer/src/stores/chatSidebarStore';
 import { LABS_EXPERIMENTS } from '@canopy/desktop-shared/lib/labs-experiments';
 import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import {
@@ -401,9 +417,12 @@ import type * as RemoteChatCreateModule from '../../remote-control/host/remote-c
 import type * as ChatStateIpcModule from '../../ipc/chat-state';
 import type * as DesktopRuntimeModule from '../../canopy-runtime/desktop-runtime';
 import type * as WorkspaceContextModule from '../../lib/workspace-context-service';
+import type * as TerminalPersistenceModule from '../../terminal/persistence';
+import type * as ProviderAuthStateModule from '../../auth/provider-auth-state';
 import type * as VisibilityModule from '../visibility';
 import type * as TelemetrySyncModule from '../../services/telemetry-sync-service';
 import type * as WorkEntryArchiveModule from '../../lib/work-entry-archive';
+import type * as WorkEntryRepositoryModule from '../../lib/work-entry-repository';
 import type * as ArchiveCaptureModule from '../../lib/archived-container-capture';
 import type * as ArchivedContainersModule from '../../lib/archived-containers';
 import type * as WatchersModule from '../../app-advisor/watchers';
@@ -460,6 +479,8 @@ type ChatState = typeof ChatStateModule;
 type Admission = typeof AdmissionModule;
 type WorkEntries = typeof WorkEntriesModule;
 type WorkspaceContext = typeof WorkspaceContextModule;
+type TerminalPersistence = typeof TerminalPersistenceModule;
+type ProviderAuthState = typeof ProviderAuthStateModule;
 
 interface Host {
   provisioning: Provisioning;
@@ -468,6 +489,8 @@ interface Host {
   admission: Admission;
   workEntries: WorkEntries;
   workspaceContext: WorkspaceContext;
+  terminalPersistence: TerminalPersistence;
+  providerAuthState: ProviderAuthState;
 }
 
 const HOME = { projectId: APP_ADVISOR_PROJECT_ID, worktreeId: 'home' };
@@ -494,6 +517,14 @@ function restart(): Host {
     ),
     workspaceContext: jest.requireActual<WorkspaceContext>(
       '../../lib/workspace-context-service',
+    ),
+    // Loaded so `afterEach` can seal this graph's terminal store and stop
+    // its provider sign-in follower; see there.
+    terminalPersistence: jest.requireActual<TerminalPersistence>(
+      '../../terminal/persistence',
+    ),
+    providerAuthState: jest.requireActual<ProviderAuthState>(
+      '../../auth/provider-auth-state',
     ),
   };
   hosts.push(host);
@@ -629,14 +660,31 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  // Jest keeps the restore of every spy until it is restored, and a spy's
+  // original method closes over the restarted graph it came from, about
+  // 470 MB of main each. A spy any block leaves would hold its graph until
+  // the file ends, so restore them all here.
+  jest.restoreAllMocks();
   // Stop each graph's chat state as main does at quit. Its repository keeps
   // an hourly visual staging sweep timer, which would otherwise hold every
   // restarted graph in this Jest worker's heap until the worker exits. The
   // workspace context, once a watcher reads it, retries its unavailable
   // account read on a backoff timer chain for about two minutes, which holds
-  // its graph the same way.
-  for (const host of hosts)
+  // its graph the same way. The terminal store, once an archive or teardown
+  // touches it, retries its outbox every 30 seconds until the outbox from
+  // earlier runs is merged, which this golden never does; seal it as main's
+  // quit does, which stops that retry, and before the chat state drain, in
+  // main's quit order. Provider sign-in state, once a graph
+  // observes it, follows the background service's events and, with no
+  // service here, reattaches on a backoff of up to 30 seconds forever.
+  for (const host of hosts) {
     host.workspaceContext.__resetWorkspaceContextServiceForTests();
+    host.providerAuthState.resetProviderAuthStateForTests();
+  }
+  for (const host of hosts)
+    host.terminalPersistence.terminalPersistenceStore.markAllLiveTerminalsExited(
+      'app-quit',
+    );
   for (const host of hosts) await host.chatState.getChatStateService().drain();
   hosts = [];
   if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
@@ -1725,10 +1773,24 @@ describe("Bot trigger events reach the Bot's Events tab (CAN-10217)", () => {
     const posted = (): string[] =>
       cloud.posts.map((post) => `${post.dedupeKey} ${post.text}`).sort();
 
+    /**
+     * S2 sent `count` messages and recorded each send. A message reaches
+     * the chat before its ledger entry leaves `pending`, and a reply pass
+     * waits on a pending entry, so a pass run between the two posts nothing.
+     */
+    async function sent(count: number, ...botIds: BotId[]): Promise<void> {
+      await settled(() => taken.length === count);
+      await settled(async () =>
+        (await Promise.all(botIds.map(pendingCount))).every(
+          (pending) => pending === 0,
+        ),
+      );
+    }
+
     it("posts each delivered event's answer once, from the turn that carried its message on (CAN-10221)", async () => {
       const { host, inbox, reply, turns } = await bootReplies();
-      await createBot(host);
-      await createBot(host, 'Copy Editor', LINEAR_DEFAULT_LABEL);
+      const design = await createBot(host);
+      const copy = await createBot(host, 'Copy Editor', LINEAR_DEFAULT_LABEL);
       cloud.accountId = 'account-1';
       const batch = {
         schemaVersion: 1,
@@ -1748,7 +1810,7 @@ describe("Bot trigger events reach the Bot's Events tab (CAN-10217)", () => {
         ],
       };
       await inbox.serveBotTriggerDeliverCall(batch);
-      await settled(() => taken.length === 7);
+      await sent(7, design, copy);
       // Nothing settled yet: nothing posts.
       await reply.scheduleBotTriggerReplies();
       expect(cloud.posts).toEqual([]);
@@ -1800,7 +1862,7 @@ describe("Bot trigger events reach the Bot's Events tab (CAN-10217)", () => {
       await serve(cloudEvent('labelled', '0', { labels: ['bot:design'] }));
       cloud.accountId = 'account-1';
       await serve(cloudEvent('labelled', '1', { labels: ['bot:design'] }));
-      await settled(() => taken.length === 2);
+      await sent(2, design);
       ended(turns, sentFor('ENG-0'), 'Never asked for.');
       ended(turns, sentFor('ENG-1'), 'Answer one.');
       cloud.outcomes = ['throw', 'unreachable', 'posted'];
@@ -1828,7 +1890,7 @@ describe("Bot trigger events reach the Bot's Events tab (CAN-10217)", () => {
       later.mockRestore();
       // Another account signed in: its answer waits for that account.
       await serve(cloudEvent('labelled', '2', { labels: ['bot:design'] }));
-      await settled(() => taken.length === 3);
+      await sent(3, design);
       ended(turns, sentFor('ENG-2'), 'Answer two.');
       cloud.accountId = 'account-2';
       await reply.scheduleBotTriggerReplies();
@@ -1860,7 +1922,7 @@ describe("Bot trigger events reach the Bot's Events tab (CAN-10217)", () => {
         url: null,
         body: 'Call 1.',
       });
-      await settled(() => taken.length === 4);
+      await sent(4, design);
       ended(turns, taken[3]?.userMessageId ?? '', 'Webhook answer.');
       await reply.scheduleBotTriggerReplies();
       expect(cloud.posts).toHaveLength(4);
@@ -1871,8 +1933,8 @@ describe("Bot trigger events reach the Bot's Events tab (CAN-10217)", () => {
 
     it('keeps to its limits: five sends, a final refusal, a day, a week, a read that fails and records it cannot read (CAN-10221)', async () => {
       const { host, inbox, reply, turns } = await bootReplies();
-      await createBot(host);
-      await createBot(host, 'Copy Editor', LINEAR_DEFAULT_LABEL);
+      const design = await createBot(host);
+      const copy = await createBot(host, 'Copy Editor', LINEAR_DEFAULT_LABEL);
       cloud.accountId = 'account-1';
       const path = join(dataDir, 'bot-triggers', 'replies.json');
       const serve = (...events: Record<string, unknown>[]): Promise<unknown> =>
@@ -1887,7 +1949,7 @@ describe("Bot trigger events reach the Bot's Events tab (CAN-10217)", () => {
       await mkdir(dirname(path), { recursive: true });
       await writeFile(path, '{"version":2}');
       await serve(cloudEvent('labelled', '1', { labels: ['bot:design'] }));
-      await settled(() => taken.length === 1);
+      await sent(1, design);
       ended(turns, sentFor('ENG-1'), 'Never posted.');
       await pass(0);
       expect(cloud.posts).toEqual([]);
@@ -1898,7 +1960,7 @@ describe("Bot trigger events reach the Bot's Events tab (CAN-10217)", () => {
       await serve(cloudEvent('labelled', '2', { labels: ['bot:design'] }));
       // A final refusal: never sent again.
       await serve(cloudEvent('labelled', '3', { labels: ['bot:design'] }));
-      await settled(() => taken.length === 3);
+      await sent(3, design);
       ended(turns, sentFor('ENG-2'), 'Two.');
       ended(turns, sentFor('ENG-3'), 'Three.');
       cloud.outcomes = ['unreachable', 'not_linked'];
@@ -1920,7 +1982,7 @@ describe("Bot trigger events reach the Bot's Events tab (CAN-10217)", () => {
         }),
         cloudEvent('labelled', '5', { labels: ['bot:copy-editor'] }),
       );
-      await settled(() => taken.length === 6);
+      await sent(6, design, copy);
       const designTab = taken.find((one) =>
         one.text.startsWith('ENG-1 '),
       )?.chatId;
@@ -2356,6 +2418,7 @@ describe('Main never writes the Bot registry for a Primary (CAN-9910)', () => {
     await ensure(host);
 
     expect(mainWrites).not.toHaveBeenCalled();
+    mainWrites.mockRestore();
     expect(daemonPrimary.writes).toHaveLength(1);
     expect(daemonPrimary.writes[0]).toMatchObject({
       botId: APP_ADVISOR_BOT_ID,
@@ -2389,6 +2452,7 @@ describe('Main never writes the Bot registry for a Primary (CAN-9910)', () => {
     daemonPrimary.refuse = null;
     await ensure(host);
     expect(mainWrites).not.toHaveBeenCalled();
+    mainWrites.mockRestore();
     const named = (await defaultRecord(host))?.primaryChatId ?? null;
     expect(named).not.toBeNull();
     expect(await homeTabs(host)).toEqual([{ id: named, role: 'primary' }]);
@@ -2895,13 +2959,14 @@ describe("browser:create opens a browser profile under this app's own session da
   /** One app process: its profile authority and Electron's Sessions. */
   function appProcess(
     sessionRoot: string,
+    userDataRoot?: string,
   ): InstanceType<ProfileService['BrowserProfileService']> {
     electronSessions.root = sessionRoot;
     electronSessions.byPartition.clear();
     const { BrowserProfileService } = jest.requireActual<ProfileService>(
       '../../browser/browser-profile-service',
     );
-    return new BrowserProfileService(dataDir, sessionRoot);
+    return new BrowserProfileService(dataDir, sessionRoot, userDataRoot);
   }
 
   async function recordedLocator(profileId: string): Promise<string> {
@@ -3310,6 +3375,140 @@ describe("browser:create opens a browser profile under this app's own session da
     expect(await service.repository.getCleanupJobs()).toEqual([]);
     expect(await readFile(join(otherStore, 'Cookies'), 'utf8')).toBe('theirs');
   });
+
+  it('refuses a store reached through a linked folder between userData and session data, or a file at its path', async () => {
+    const host = restart();
+    gate.enabled = true;
+    await ensure(host);
+    // Session data sits two folders below userData; the folder between them
+    // is a link.
+    const userData = join(root, 'User data');
+    const linked = join(root, 'Other app');
+    const sessionRoot = join(userData, 'Profiles', 'Network');
+    await mkdir(join(linked, 'Network'), { recursive: true });
+    await mkdir(userData, { recursive: true });
+    await symlink(linked, join(userData, 'Profiles'), 'junction');
+    let service = appProcess(sessionRoot, userData);
+    const opened = await service.resolve(
+      APP_ADVISOR_PROJECT_ID,
+      BOT_PRIMARY_SCOPE_ID,
+    );
+    await expect(service.acquireSession(opened)).rejects.toMatchObject({
+      code: 'recovery_required',
+    });
+    expect(electronSessions.byPartition.has(opened.partition)).toBe(false);
+
+    // Also with userData at the filesystem root, which already ends with a
+    // separator (a Windows drive root such as `C:\`).
+    service = appProcess(sessionRoot, sep);
+    await expect(service.acquireSession(opened)).rejects.toMatchObject({
+      code: 'recovery_required',
+    });
+    expect(electronSessions.byPartition.has(opened.partition)).toBe(false);
+
+    // A restored file where the partition's folder belongs is not a store.
+    await rm(join(userData, 'Profiles'));
+    const leaf = opened.partition.slice('persist:'.length).toLowerCase();
+    await mkdir(join(sessionRoot, 'Partitions'), { recursive: true });
+    await writeFile(join(sessionRoot, 'Partitions', leaf), 'restored', 'utf8');
+    service = appProcess(sessionRoot, userData);
+    await expect(service.acquireSession(opened)).rejects.toMatchObject({
+      code: 'recovery_required',
+    });
+    expect(electronSessions.byPartition.has(opened.partition)).toBe(false);
+
+    // Its own folder opens.
+    await rm(join(sessionRoot, 'Partitions', leaf));
+    service = appProcess(sessionRoot, userData);
+    await expect(service.acquireSession(opened)).resolves.toMatchObject({
+      storagePath: join(sessionRoot, 'Partitions', leaf),
+    });
+  });
+
+  it('never deletes through a store or Partitions folder relinked between the cleanup check and the removal', async () => {
+    const host = restart();
+    gate.enabled = true;
+    await ensure(host);
+    const ownRoot = join(root, 'Own session data');
+    const otherRoot = join(root, 'Other app');
+    let service = appProcess(ownRoot);
+    const opened = await service.resolve(
+      APP_ADVISOR_PROJECT_ID,
+      BOT_PRIMARY_SCOPE_ID,
+    );
+    await service.acquireSession(opened);
+    const leaf = opened.partition.slice('persist:'.length).toLowerCase();
+    const ownStore = join(ownRoot, 'Partitions', leaf);
+    const otherStore = join(otherRoot, 'Partitions', leaf);
+    await mkdir(ownStore, { recursive: true });
+    await mkdir(otherStore, { recursive: true });
+    await writeFile(join(otherStore, 'Cookies'), 'theirs', 'utf8');
+    const record = await service.repository.get(opened.profile.profileId);
+    await service.repository.resetProfile(
+      randomUUID(),
+      {
+        profileId: record.profileId,
+        storageGeneration: record.storageGeneration,
+        metadataRevision: record.metadataRevision,
+      },
+      { authorizedRecovery: true },
+    );
+    /** Runs `swap` right after the nth on-disk ownership check passes. */
+    const swapAfterCheck = (
+      target: typeof service,
+      nth: number,
+      swap: () => Promise<void>,
+    ): jest.SpyInstance => {
+      const owner = target as unknown as {
+        ownsOnDisk(partition: string): Promise<boolean>;
+      };
+      const check = owner.ownsOnDisk.bind(target);
+      let calls = 0;
+      return jest
+        .spyOn(owner, 'ownsOnDisk')
+        .mockImplementation(async (partition) => {
+          const owned = await check(partition);
+          if (++calls === nth) await swap();
+          return owned;
+        });
+    };
+
+    // The store becomes a link into the other app's after the check.
+    service = appProcess(ownRoot);
+    let swapped = swapAfterCheck(service, 1, async () => {
+      await rm(ownStore, { recursive: true });
+      await symlink(otherStore, ownStore, 'junction');
+    });
+    await service.purgeRetired();
+    swapped.mockRestore();
+    expect(await readFile(join(otherStore, 'Cookies'), 'utf8')).toBe('theirs');
+    expect((await lstat(ownStore)).isSymbolicLink()).toBe(true);
+    expect([...service.cleanupErrors.values()]).toEqual([
+      'Retired browser storage is not an owned directory.',
+    ]);
+    expect(await service.repository.getCleanupJobs()).toHaveLength(1);
+
+    // Partitions becomes a link into the other app's after the last check:
+    // only the store already moved aside is in reach, never theirs.
+    await rm(ownStore);
+    await mkdir(ownStore, { recursive: true });
+    service = appProcess(ownRoot);
+    swapped = swapAfterCheck(service, 2, async () => {
+      await rename(
+        join(ownRoot, 'Partitions'),
+        join(ownRoot, 'Partitions moved'),
+      );
+      await symlink(
+        join(otherRoot, 'Partitions'),
+        join(ownRoot, 'Partitions'),
+        'junction',
+      );
+    });
+    await service.purgeRetired();
+    swapped.mockRestore();
+    expect(await readFile(join(otherStore, 'Cookies'), 'utf8')).toBe('theirs');
+    expect((await stat(otherStore)).isDirectory()).toBe(true);
+  });
 });
 
 /**
@@ -3565,8 +3764,8 @@ describe('browser:switch-profile "Replace this tab" settles when the source page
     BrowserService = undefined;
     journal = undefined;
     ipcMainOn = undefined;
-    service = undefined as unknown as BrowserServiceInstance;
-    openView = undefined as unknown as jest.SpyInstance;
+    service = released();
+    openView = released();
   });
 
   beforeEach(() => {
@@ -3746,6 +3945,30 @@ describe('browser:switch-profile "Replace this tab" settles when the source page
     expect(switched.result()).toMatchObject({ status: 'complete' });
     expect(tab.page.close).toHaveBeenCalledTimes(2);
     expect(second?.preventDefault).toHaveBeenCalled();
+    // The tab opens again on the profile the switch resolved, in a view
+    // built for that profile's partition, not the source page's.
+    expect(openView).toHaveBeenCalledTimes(1);
+    const [request, , prepared] = openView.mock.calls[0] as [
+      { browserId: string },
+      string,
+      {
+        resolution: {
+          partition: string;
+          binding: { runtimeGeneration: number };
+          profile: { displayName: string };
+        };
+        view: { webContents: object };
+      },
+    ];
+    expect(request.browserId).toBe(tab.id);
+    expect(prepared.resolution.partition).toMatch(
+      /^persist:canopy-browser-profile-/,
+    );
+    expect(prepared.resolution).toMatchObject({
+      binding: { runtimeGeneration: 2 },
+      profile: { displayName: 'Work' },
+    });
+    expect(prepared.view.webContents).not.toBe(tab.page);
   });
 
   it("retires a tab whose page closes after an agent's switch was cancelled", async () => {
@@ -3771,6 +3994,696 @@ describe('browser:switch-profile "Replace this tab" settles when the source page
         result: switched.result(),
       }),
     );
+  });
+
+  /** The page closes its own prompt when DevTools answers it. */
+  function answersPrompts(tab: { page: Page; state: object }): void {
+    (
+      tab.page as unknown as {
+        debugger: {
+          sendCommand: (
+            method: string,
+            params?: { accept?: boolean },
+          ) => Promise<object>;
+        };
+      }
+    ).debugger.sendCommand = (method, params): Promise<object> => {
+      if (method === 'Page.handleJavaScriptDialog')
+        setImmediate(() =>
+          devtools(tab, 'Page.javascriptDialogClosed', {
+            result: params?.accept === true,
+          }),
+        );
+      return Promise.resolve({});
+    };
+  }
+
+  /** The page shows its leave prompt through DevTools alone. */
+  function pagePrompt(tab: { state: object }): void {
+    devtools(tab, 'Page.javascriptDialogOpening', {
+      type: 'beforeunload',
+      message: 'Leave site?',
+      url: 'https://example.com/form',
+    });
+  }
+
+  it("settles at once when the person chooses Stay on the page's own prompt, long after the bound", async () => {
+    const tab = openTab(() => pagePrompt(tab));
+    answersPrompts(tab);
+    const switched = replace(tab);
+    await until(
+      () => tab.page.close.mock.calls.length === 1,
+      () => ({ waiting: 'the first close', result: switched.result() }),
+    );
+    expect(tab.state.pendingDialog).toMatchObject({ type: 'beforeunload' });
+    expect(tab.state.appBeforeUnloadDialog).toBeUndefined();
+    // The prompt holds the switch past the close bound.
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(switched.result()).toBeUndefined();
+    const dialog = tab.state.pendingDialog as { id: string };
+    await service.handleDialog({
+      browserId: tab.id,
+      dialogId: dialog.id,
+      accept: false,
+    });
+    await until(
+      () => switched.result() !== undefined,
+      () => ({ waiting: 'the switch to settle', result: switched.result() }),
+    );
+    expect(switched.result()).toMatchObject({ status: 'cancelled' });
+    expect(tab.page.close).toHaveBeenCalledTimes(1);
+    expect(service.hasLiveBrowser(tab.id)).toBe(true);
+  });
+
+  it("completes when the person chooses Leave on the page's own prompt after the bound and the page closes seconds later", async () => {
+    const tab = openTab(() => pagePrompt(tab));
+    answersPrompts(tab);
+    const switched = replace(tab);
+    await until(
+      () => tab.page.close.mock.calls.length === 1,
+      () => ({ waiting: 'the first close', result: switched.result() }),
+    );
+    // Past the first 5 s: the prompt now holds the switch.
+    await jest.advanceTimersByTimeAsync(6_000);
+    expect(switched.result()).toBeUndefined();
+    const dialog = tab.state.pendingDialog as { id: string };
+    await service.handleDialog({
+      browserId: tab.id,
+      dialogId: dialog.id,
+      accept: true,
+    });
+    // Chromium carries on with the same close, within a fresh close bound.
+    await jest.advanceTimersByTimeAsync(4_000);
+    expect(switched.result()).toBeUndefined();
+    tab.page.emit('destroyed');
+    await until(
+      () => switched.result() !== undefined,
+      () => ({ waiting: 'the switch to settle', result: switched.result() }),
+    );
+    expect(switched.result()).toMatchObject({ status: 'complete' });
+    expect(tab.page.close).toHaveBeenCalledTimes(1);
+    expect(openView).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails within the close bound when the page never closes after Leave on its own prompt', async () => {
+    const tab = openTab(() => pagePrompt(tab));
+    answersPrompts(tab);
+    const switched = replace(tab);
+    await until(
+      () => tab.page.close.mock.calls.length === 1,
+      () => ({ waiting: 'the first close', result: switched.result() }),
+    );
+    await jest.advanceTimersByTimeAsync(30_000);
+    const dialog = tab.state.pendingDialog as { id: string };
+    await service.handleDialog({
+      browserId: tab.id,
+      dialogId: dialog.id,
+      accept: true,
+    });
+    await jest.advanceTimersByTimeAsync(4_900);
+    expect(switched.result()).toBeUndefined();
+    await jest.advanceTimersByTimeAsync(100);
+    await until(
+      () => switched.result() !== undefined,
+      () => ({ waiting: 'the switch to settle', result: switched.result() }),
+    );
+    expect(switched.result()).toMatchObject({ code: 'storage_unavailable' });
+  });
+
+  it('shows a tab whose page closed after its switch failed as failed, and opens it again through create', async () => {
+    const emitted = jest.spyOn(
+      service as unknown as { emit: (event: object) => void },
+      'emit',
+    );
+    const tab = openTab(() => undefined);
+    const switched = replace(tab);
+    await until(
+      () => tab.page.close.mock.calls.length === 1,
+      () => ({ waiting: 'the first close', result: switched.result() }),
+    );
+    await jest.advanceTimersByTimeAsync(5_000);
+    await until(
+      () => switched.result() !== undefined,
+      () => ({ waiting: 'the switch to settle', result: switched.result() }),
+    );
+    tab.page.emit('destroyed');
+    await until(
+      () => !service.hasLiveBrowser(tab.id),
+      () => ({
+        waiting: 'the live view to be retired',
+        result: switched.result(),
+      }),
+    );
+    await until(
+      () =>
+        emitted.mock.calls.some(
+          ([event]) => (event as { type: string }).type === 'load-failed',
+        ),
+      () => ({
+        waiting: 'the tab to be shown as failed',
+        result: switched.result(),
+      }),
+    );
+    const failures = emitted.mock.calls
+      .map(([event]) => event)
+      .filter((event) => (event as { type: string }).type === 'load-failed');
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toMatchObject({
+      browserId: tab.id,
+      runtimeGeneration: 1,
+      snapshot: {
+        id: tab.id,
+        status: 'failed',
+        loading: false,
+        lastError: 'The page closed. Try again to reopen it.',
+      },
+    });
+    // The pane's Try again: the renderer's create for the same tab.
+    await (
+      service as unknown as { create(request: object): Promise<object> }
+    ).create({
+      projectId,
+      worktreeId,
+      browserId: tab.id,
+      url: 'https://example.com/form',
+    });
+    expect(openView).toHaveBeenCalledWith(
+      expect.objectContaining({ browserId: tab.id }),
+      'user',
+      undefined,
+      undefined,
+      expect.any(Function),
+    );
+    emitted.mockRestore();
+  });
+
+  it("leaves a retry's outcome to the retry when the failed attempt's page closes during it", async () => {
+    const emitted = jest.spyOn(
+      service as unknown as { emit: (event: object) => void },
+      'emit',
+    );
+    const tab = openTab(() => undefined);
+    const first = replace(tab);
+    await until(
+      () => tab.page.close.mock.calls.length === 1,
+      () => ({ waiting: 'the first close', result: first.result() }),
+    );
+    await jest.advanceTimersByTimeAsync(5_000);
+    await until(
+      () => first.result() !== undefined,
+      () => ({
+        waiting: 'the first attempt to settle',
+        result: first.result(),
+      }),
+    );
+    // The retry is building its target view when the page finally closes.
+    let building = false;
+    let built: () => void = () => undefined;
+    authority.acquireSession = (): Promise<object> =>
+      new Promise((resolve) => {
+        building = true;
+        built = (): void =>
+          resolve({
+            setUserAgent: (): void => undefined,
+            getUserAgent: (): string => 'Mozilla/5.0 Electron/1',
+            on: (): void => undefined,
+          });
+      });
+    const retry = replace(tab);
+    await until(
+      () => building,
+      () => ({
+        waiting: 'the retry to build its target view',
+        result: retry.result(),
+      }),
+    );
+    tab.page.emit('destroyed');
+    await until(
+      () => !service.hasLiveBrowser(tab.id),
+      () => ({
+        waiting: 'the live view to be retired',
+        result: retry.result(),
+      }),
+    );
+    built();
+    await until(
+      () => retry.result() !== undefined,
+      () => ({ waiting: 'the retry to settle', result: retry.result() }),
+    );
+    expect(retry.result()).toMatchObject({ code: 'stale_runtime' });
+    // Only once the retry ended does the pane show the tab as failed, with
+    // Try again to reopen it.
+    const failed = (): unknown[] =>
+      emitted.mock.calls
+        .map(([event]) => event)
+        .filter((event) => (event as { type: string }).type === 'load-failed');
+    await until(
+      () => failed().length > 0,
+      () => ({
+        waiting: 'the tab to be shown as failed',
+        result: retry.result(),
+      }),
+    );
+    expect(failed()).toHaveLength(1);
+    expect(failed()[0]).toMatchObject({
+      browserId: tab.id,
+      snapshot: {
+        status: 'failed',
+        lastError: 'The page closed. Try again to reopen it.',
+      },
+    });
+    expect(openView).not.toHaveBeenCalled();
+    emitted.mockRestore();
+  });
+
+  it('asks the page itself again once a close a retry took over also goes unanswered', async () => {
+    const tab = openTab(() => undefined);
+    const attempts: (() => unknown)[] = [];
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const switched = replace(tab);
+      attempts.push(switched.result);
+      await until(
+        () => tab.state.pendingBeforeUnloadAction !== undefined,
+        () => ({
+          waiting: `attempt ${attempt + 1} to ask for the close`,
+          result: switched.result(),
+        }),
+      );
+      await jest.advanceTimersByTimeAsync(5_000);
+      await until(
+        () => switched.result() !== undefined,
+        () => ({
+          waiting: `attempt ${attempt + 1} to settle`,
+          result: switched.result(),
+        }),
+      );
+      expect(switched.result()).toMatchObject({ code: 'storage_unavailable' });
+    }
+    // The first retry took over the first close; the second asked again.
+    expect(tab.page.close).toHaveBeenCalledTimes(2);
+  });
+
+  it('asks the page once when its late veto lands while a retry is being authorized', async () => {
+    const tab = openTab((page) => {
+      if (page.close.mock.calls.length === 2) {
+        veto(page);
+        page.emit('destroyed');
+      }
+    });
+    const first = replace(tab);
+    await until(
+      () => tab.page.close.mock.calls.length === 1,
+      () => ({ waiting: 'the first close', result: first.result() }),
+    );
+    await jest.advanceTimersByTimeAsync(5_000);
+    await until(
+      () => first.result() !== undefined,
+      () => ({
+        waiting: 'the first attempt to settle',
+        result: first.result(),
+      }),
+    );
+    // The retry's authorization before its close takes a second.
+    const active = authority.assertActive.bind(authority);
+    authority.assertActive = (): Promise<void> =>
+      (tab.state.pendingBeforeUnloadAction as { kind?: string } | undefined)
+        ?.kind === 'profile-switch'
+        ? new Promise((resolve) => setTimeout(resolve, 1_000))
+        : active();
+    const retry = replace(tab);
+    await until(
+      () => tab.state.pendingBeforeUnloadAction !== undefined,
+      () => ({
+        waiting: 'the retry to ask for the close',
+        result: retry.result(),
+      }),
+    );
+    veto(tab.page);
+    expect(tab.state.appBeforeUnloadDialog).toMatchObject({
+      action: { kind: 'profile-switch' },
+    });
+    await jest.advanceTimersByTimeAsync(1_000);
+    // The prompt already answers this retry's close: no second close.
+    expect(tab.page.close).toHaveBeenCalledTimes(1);
+    const dialog = tab.state.pendingDialog as { id: string };
+    await service.handleDialog({
+      browserId: tab.id,
+      dialogId: dialog.id,
+      accept: true,
+    });
+    await until(
+      () => retry.result() !== undefined,
+      () => ({ waiting: 'the retry to settle', result: retry.result() }),
+    );
+    expect(retry.result()).toMatchObject({ status: 'complete' });
+    expect(tab.page.close).toHaveBeenCalledTimes(2);
+  });
+
+  it("sends no close of its own when the person answers Leave before the retry's authorization ends", async () => {
+    // The page vetoes any close it was not told to allow.
+    const tab = openTab((page) => {
+      if (page.close.mock.calls.length < 2) return;
+      if (veto(page).preventDefault.mock.calls.length > 0)
+        page.emit('destroyed');
+    });
+    const first = replace(tab);
+    await until(
+      () => tab.page.close.mock.calls.length === 1,
+      () => ({ waiting: 'the first close', result: first.result() }),
+    );
+    await jest.advanceTimersByTimeAsync(5_000);
+    await until(
+      () => first.result() !== undefined,
+      () => ({
+        waiting: 'the first attempt to settle',
+        result: first.result(),
+      }),
+    );
+    // The retry's own authorization ends at 1 s, the one for Leave at 2 s.
+    const active = authority.assertActive.bind(authority);
+    const delays = [1_000, 2_000];
+    authority.assertActive = (): Promise<void> => {
+      const delay =
+        tab.state.profileSwitchDecision !== undefined
+          ? delays.shift()
+          : undefined;
+      return delay === undefined
+        ? active()
+        : new Promise((resolve) => setTimeout(resolve, delay));
+    };
+    const retry = replace(tab);
+    await until(
+      () => tab.state.pendingBeforeUnloadAction !== undefined,
+      () => ({
+        waiting: 'the retry to ask for the close',
+        result: retry.result(),
+      }),
+    );
+    veto(tab.page);
+    const dialog = tab.state.pendingDialog as { id: string };
+    await service.handleDialog({
+      browserId: tab.id,
+      dialogId: dialog.id,
+      accept: true,
+    });
+    await jest.advanceTimersByTimeAsync(1_000);
+    // The answered prompt was this retry's: nothing closes the page unasked.
+    expect(tab.page.close).toHaveBeenCalledTimes(1);
+    expect(tab.state.pendingDialog).toBeUndefined();
+    await jest.advanceTimersByTimeAsync(1_000);
+    await until(
+      () => retry.result() !== undefined,
+      () => ({ waiting: 'the retry to settle', result: retry.result() }),
+    );
+    expect(retry.result()).toMatchObject({ status: 'complete' });
+    expect(tab.page.close).toHaveBeenCalledTimes(2);
+  });
+
+  it("still asks the page itself when a late veto's prompt was held back by a page alert", async () => {
+    const tab = openTab(() => undefined);
+    const first = replace(tab);
+    await until(
+      () => tab.page.close.mock.calls.length === 1,
+      () => ({ waiting: 'the first close', result: first.result() }),
+    );
+    await jest.advanceTimersByTimeAsync(5_000);
+    await until(
+      () => first.result() !== undefined,
+      () => ({
+        waiting: 'the first attempt to settle',
+        result: first.result(),
+      }),
+    );
+    // The retry's authorization before its close takes a second.
+    const active = authority.assertActive.bind(authority);
+    authority.assertActive = (): Promise<void> =>
+      (tab.state.pendingBeforeUnloadAction as { kind?: string } | undefined)
+        ?.kind === 'profile-switch'
+        ? new Promise((resolve) => setTimeout(resolve, 1_000))
+        : active();
+    const retry = replace(tab);
+    await until(
+      () => tab.state.pendingBeforeUnloadAction !== undefined,
+      () => ({
+        waiting: 'the retry to ask for the close',
+        result: retry.result(),
+      }),
+    );
+    // A page alert is open when the late veto lands: no leave prompt shows.
+    devtools(tab, 'Page.javascriptDialogOpening', {
+      type: 'alert',
+      message: 'Saved.',
+      url: 'https://example.com/form',
+    });
+    veto(tab.page);
+    expect(tab.state.appBeforeUnloadDialog).toBeUndefined();
+    await jest.advanceTimersByTimeAsync(1_000);
+    // The retry asks the page itself, and fails within its close bound.
+    expect(tab.page.close).toHaveBeenCalledTimes(2);
+    await jest.advanceTimersByTimeAsync(5_000);
+    await until(
+      () => retry.result() !== undefined,
+      () => ({ waiting: 'the retry to settle', result: retry.result() }),
+    );
+    expect(retry.result()).toMatchObject({ code: 'storage_unavailable' });
+  });
+
+  it("lets a retry take over the failed attempt's unanswered close, so its late veto is the retry's one prompt", async () => {
+    const tab = openTab((page) => {
+      if (page.close.mock.calls.length === 2) {
+        veto(page);
+        page.emit('destroyed');
+      }
+    });
+    const first = replace(tab);
+    await until(
+      () => tab.page.close.mock.calls.length === 1,
+      () => ({ waiting: 'the first close', result: first.result() }),
+    );
+    await jest.advanceTimersByTimeAsync(5_000);
+    await until(
+      () => first.result() !== undefined,
+      () => ({
+        waiting: 'the first attempt to settle',
+        result: first.result(),
+      }),
+    );
+    const retry = replace(tab);
+    await until(
+      () => tab.state.pendingBeforeUnloadAction !== undefined,
+      () => ({
+        waiting: 'the retry to ask the page to close',
+        result: retry.result(),
+      }),
+    );
+    await jest.advanceTimersByTimeAsync(1_000);
+    // No second close while the first one is still running.
+    expect(tab.page.close).toHaveBeenCalledTimes(1);
+    // The page's veto of that close now asks the person, once, for the retry.
+    veto(tab.page);
+    expect(tab.state.appBeforeUnloadDialog).toMatchObject({
+      action: { kind: 'profile-switch' },
+    });
+    const dialog = tab.state.pendingDialog as { id: string };
+    await service.handleDialog({
+      browserId: tab.id,
+      dialogId: dialog.id,
+      accept: true,
+    });
+    await until(
+      () => retry.result() !== undefined,
+      () => ({ waiting: 'the retry to settle', result: retry.result() }),
+    );
+    expect(retry.result()).toMatchObject({ status: 'complete' });
+    expect(tab.page.close).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('A failed browser tab opens again once, keeping the view of a page main still holds (CAN-9907)', () => {
+  let store: typeof BrowserStoreModule.useBrowserStore;
+  let dom: JSDOM | undefined;
+  const domGlobals: string[] = [];
+  const calls: string[] = [];
+  /** What main's create returns for the recreated view. */
+  let created: { status: BrowserSessionSnapshot['status']; url: string } = {
+    status: 'ready',
+    url: '',
+  };
+  /** While set, main's create waits for it. */
+  let hold: Promise<void> | undefined;
+  let pendingBrowserNavigationUrl: typeof BrowserStoreModule.pendingBrowserNavigationUrl;
+  const projectId = 'project-9907';
+  const worktreeId = 'worktree-9907';
+  const browserId = 'browser-9907';
+  function snapshot(
+    fields: Partial<BrowserSessionSnapshot>,
+  ): BrowserSessionSnapshot {
+    return {
+      id: browserId,
+      projectId,
+      worktreeId,
+      createdAt: 1,
+      updatedAt: 1,
+      url: 'https://example.com/form',
+      title: 'Form',
+      status: 'ready',
+      canGoBack: false,
+      canGoForward: false,
+      loading: false,
+      themeMode: 'light',
+      pickMode: false,
+      recording: false,
+      ...fields,
+    };
+  }
+  beforeAll(async () => {
+    dom = new JSDOM('<!doctype html><html><body></body></html>', {
+      url: 'http://localhost/',
+    });
+    for (const key of Object.getOwnPropertyNames(dom.window)) {
+      if (key in globalThis) continue;
+      Object.defineProperty(globalThis, key, {
+        configurable: true,
+        writable: true,
+        value: Reflect.get(dom.window, key),
+      });
+      domGlobals.push(key);
+    }
+    // Main's browser API, as the preload exposes it.
+    Reflect.set(dom.window, 'api', {
+      browser: {
+        setVisible: (): Promise<void> => Promise.resolve(),
+        disposeLiveView: (): Promise<void> => {
+          calls.push('disposeLiveView');
+          return Promise.resolve();
+        },
+        create: async (request: {
+          url?: string;
+        }): Promise<BrowserSessionSnapshot> => {
+          calls.push(`create ${request.url ?? ''}`);
+          await hold;
+          return snapshot({ status: created.status, url: request.url ?? '' });
+        },
+        navigate: (): Promise<never> => {
+          calls.push('navigate');
+          return Promise.reject(new Error('Not expected.'));
+        },
+      },
+    });
+    ({ useBrowserStore: store, pendingBrowserNavigationUrl } =
+      await import('../../../renderer/src/stores/browserStore'));
+  });
+  afterAll(() => {
+    for (const key of domGlobals) Reflect.deleteProperty(globalThis, key);
+    dom?.window.close();
+    dom = undefined;
+    // This describe's closures live as long as the file: holding the store
+    // would keep the renderer's module graph (about 500 MB) in this worker's
+    // heap through every later block.
+    store = released();
+    pendingBrowserNavigationUrl = released();
+  });
+  /** A failed tab, still marked live in the renderer. */
+  function failedTab(lastError: string): void {
+    calls.length = 0;
+    store.getState().registerBrowserSnapshot(snapshot({}));
+    store.getState().applySnapshot(snapshot({ status: 'failed', lastError }));
+  }
+  const live = (): boolean =>
+    store
+      .getState()
+      .worktrees[`${projectId}/${worktreeId}`]?.live.has(browserId) === true;
+
+  it('rebuilds a tab main dropped in one new view, even when its first load fails', async () => {
+    failedTab('The page closed. Try again to reopen it.');
+    // The recreated view's first request fails too.
+    created = { status: 'failed', url: '' };
+    await expect(
+      store.getState().reopenLiveView(projectId, worktreeId, browserId),
+    ).resolves.toBe(true);
+    // One load, by create: the caller loads nothing more.
+    expect(calls).toEqual(['create https://example.com/form']);
+    expect(live()).toBe(true);
+  });
+
+  it('keeps the view of a failed load main still holds, never closing its page', async () => {
+    failedTab('net::ERR_NAME_NOT_RESOLVED');
+    await expect(
+      store.getState().reopenLiveView(projectId, worktreeId, browserId),
+    ).resolves.toBe(false);
+    // Nothing closes or replaces the page: the caller navigates it once.
+    expect(calls).toEqual([]);
+    expect(live()).toBe(true);
+  });
+
+  it('keeps the newest address pending through an idle snapshot of the saved one', async () => {
+    failedTab('The page closed. Try again to reopen it.');
+    created = { status: 'loading', url: '' };
+    let release: () => void = () => undefined;
+    hold = new Promise<void>((resolve) => (release = resolve));
+    const first = store
+      .getState()
+      .reopenLiveView(
+        projectId,
+        worktreeId,
+        browserId,
+        'https://example.com/a',
+      );
+    // The person submits the tab's saved address while the view is built.
+    store
+      .getState()
+      .startPendingNavigation(browserId, 'https://example.com/form');
+    // Main shows the saved address, idle, before it starts loading A.
+    store
+      .getState()
+      .applySnapshot(
+        snapshot({ status: 'idle', url: 'https://example.com/form' }),
+      );
+    release();
+    hold = undefined;
+    await expect(first).resolves.toBe(true);
+    expect(calls).toEqual(['create https://example.com/a']);
+    // The newest submission is still waiting: its caller navigates to it.
+    expect(pendingBrowserNavigationUrl(browserId)).toBe(
+      'https://example.com/form',
+    );
+    store.getState().clearPendingNavigation(browserId);
+  });
+
+  it('opens a typed address in the new view, and the newest address wins', async () => {
+    failedTab('The page closed. Try again to reopen it.');
+    created = { status: 'ready', url: '' };
+    let release: () => void = () => undefined;
+    hold = new Promise<void>((resolve) => (release = resolve));
+    const first = store
+      .getState()
+      .reopenLiveView(
+        projectId,
+        worktreeId,
+        browserId,
+        'https://example.com/a',
+      );
+    // A second address while the first rebuild is still opening.
+    store.getState().startPendingNavigation(browserId, 'https://example.com/b');
+    const second = store
+      .getState()
+      .reopenLiveView(
+        projectId,
+        worktreeId,
+        browserId,
+        'https://example.com/b',
+      );
+    release();
+    hold = undefined;
+    await expect(first).resolves.toBe(true);
+    // The second joined a view built for the first address: its caller loads
+    // its own, which stays pending for it.
+    await expect(second).resolves.toBe(false);
+    expect(calls).toEqual(['create https://example.com/a']);
+    expect(pendingBrowserNavigationUrl(browserId)).toBe(
+      'https://example.com/b',
+    );
+    store.getState().clearPendingNavigation(browserId);
   });
 });
 
@@ -5377,6 +6290,14 @@ describe('legacy task migration into a Bot', () => {
       );
       await repository.drainAll();
       await seeding.drain();
+      // A journal checkpoint refreshes the task's summary stamp in the
+      // background, holding the Work Entry registry lock (CAN-9912). A no-op
+      // transaction queues behind it, so the quit leaves no lockfile behind.
+      await jest
+        .requireActual<
+          typeof WorkEntryRepositoryModule
+        >('../../lib/work-entry-repository')
+        .workEntryRepository.transact(APP_ADVISOR_PROJECT_ID, async () => {});
     }
     // The next launch: nothing runs a turn in this process.
     const host = restart();
@@ -8090,9 +9011,15 @@ describe("A Bot archive's queued messages under the daemon agent host route (CAN
   const lifecycle = new Map<string, Lifecycle>();
   const logged: unknown[] = [];
   let extraStops: Stop[] = [];
-  let host: Host;
-  let archive: Archive;
+  // Cleared in afterAll: Jest keeps this block's tests, and so this scope,
+  // until the file ends (CAN-9907).
+  let host: Host | undefined;
+  let archive: Archive | undefined;
   let refuse: (payload: Refusal) => Error = () => new Error('not loaded');
+  const loaded = <T>(value: T | undefined): T => {
+    if (value === undefined) throw new Error('The archive host is not loaded.');
+    return value;
+  };
 
   const record = (botId: string): BotRecord =>
     ({
@@ -8286,7 +9213,7 @@ describe("A Bot archive's queued messages under the daemon agent host route (CAN
         log: (_message, error) => logged.push(error),
         // The queue and turns stops under test, plus any a case adds.
         beginStops: (target, signal) => [
-          ...host
+          ...loaded(host)
             .beginBotActivityStops(target, signal)
             .filter(
               (stop) =>
@@ -8299,6 +9226,12 @@ describe("A Bot archive's queued messages under the daemon agent host route (CAN
   });
   afterAll(() => {
     for (const path of MOCKED) forgetDoMock(path);
+    host = undefined;
+    archive = undefined;
+    refuse = (): Error => new Error('not loaded');
+    // The last case's step failures belong to its isolated module sets.
+    logged.length = 0;
+    extraStops = [];
   });
   beforeEach(() => {
     Object.assign(daemon, {
@@ -8365,7 +9298,7 @@ describe("A Bot archive's queued messages under the daemon agent host route (CAN
     return result.value;
   };
   const archiveBot = (): ReturnType<Archive['archive']> =>
-    isolated(() => archive.archive(BOT));
+    isolated(() => loaded(archive).archive(BOT));
   const failedSteps = async (): Promise<unknown> => {
     const failure: unknown = await archiveBot().then(
       () => new Error('The archive should have failed.'),
@@ -8553,7 +9486,7 @@ describe("A Bot archive's queued messages under the daemon agent host route (CAN
   });
 
   it('never reaches main’s queue from the turns stop: no main session exists under the daemon route (archive-host :182 is dead there)', async () => {
-    const turns = host
+    const turns = loaded(host)
       .beginBotActivityStops(
         { botId: BOT, projectId: PROJECT },
         new AbortController().signal,
@@ -9679,13 +10612,22 @@ describe('The Slack interest profile (CAN-9803)', () => {
   describe("An agent's Slack tab (CAN-9847)", () => {
     // The tab needs a DOM, but this file's other rows run in node; install
     // one only for this block, before React DOM reads it at import.
-    let react: typeof ReactModule;
-    let reactDom: typeof ReactDomClient;
-    let modal: typeof OrchestratorSettingsModalModule;
-    let panel: typeof SlackInterestTermsPanelModule;
-    let connectionSlot: typeof SlackConnectionSlotModule;
-    let appState: typeof AppStateModule;
-    let ipcClient: typeof IpcCanopyClientModule;
+    interface SlackTabModules {
+      react: typeof ReactModule;
+      reactDom: typeof ReactDomClient;
+      modal: typeof OrchestratorSettingsModalModule;
+      panel: typeof SlackInterestTermsPanelModule;
+      connectionSlot: typeof SlackConnectionSlotModule;
+      appState: typeof AppStateModule;
+      ipcClient: typeof IpcCanopyClientModule;
+    }
+    // Cleared in afterAll: Jest keeps this block's test, and so this scope,
+    // until the file ends (CAN-9907).
+    let loaded: SlackTabModules | undefined;
+    const modules = (): SlackTabModules => {
+      if (loaded === undefined) throw new Error('The Slack tab is not loaded.');
+      return loaded;
+    };
     let dom: JSDOM | undefined;
     const domGlobals: string[] = [];
     beforeAll(async () => {
@@ -9702,16 +10644,18 @@ describe('The Slack interest profile (CAN-9803)', () => {
         domGlobals.push(key);
       }
       Reflect.set(globalThis, 'IS_REACT_ACT_ENVIRONMENT', true);
-      react = await import('react');
-      reactDom = await import('react-dom/client');
-      modal =
-        await import('@canopy/ui-app/orchestrator/OrchestratorSettingsModal');
-      panel =
-        await import('@canopy/ui-app/orchestrator/SlackInterestTermsPanel');
-      connectionSlot =
-        await import('@canopy/ui-app/orchestrator/slack-connection-slot');
-      appState = await import('@canopy/app-state');
-      ipcClient = await import('@canopy/ipc-canopy-client');
+      loaded = {
+        react: await import('react'),
+        reactDom: await import('react-dom/client'),
+        modal:
+          await import('@canopy/ui-app/orchestrator/OrchestratorSettingsModal'),
+        panel:
+          await import('@canopy/ui-app/orchestrator/SlackInterestTermsPanel'),
+        connectionSlot:
+          await import('@canopy/ui-app/orchestrator/slack-connection-slot'),
+        appState: await import('@canopy/app-state'),
+        ipcClient: await import('@canopy/ipc-canopy-client'),
+      };
     });
     afterAll(() => {
       Reflect.deleteProperty(globalThis, 'IS_REACT_ACT_ENVIRONMENT');
@@ -9719,6 +10663,7 @@ describe('The Slack interest profile (CAN-9803)', () => {
         Reflect.deleteProperty(globalThis, key);
       dom?.window.close();
       dom = undefined;
+      loaded = undefined;
     });
 
     const q = <T extends Element>(testId: string): T | null =>
@@ -9729,24 +10674,24 @@ describe('The Slack interest profile (CAN-9803)', () => {
       while (!done()) {
         if (Date.now() > deadline)
           throw new Error('Timed out waiting for the Slack tab.');
-        await react.act(
+        await modules().react.act(
           () => new Promise<void>((resolve) => setTimeout(resolve, 5)),
         );
       }
     };
     const settle = async (): Promise<void> => {
       for (let i = 0; i < 10; i += 1)
-        await react.act(
+        await modules().react.act(
           () => new Promise<void>((resolve) => setTimeout(resolve, 5)),
         );
     };
     const click = async (testId: string): Promise<void> => {
-      react.act(() => {
+      modules().react.act(() => {
         q<HTMLElement>(testId)?.click();
       });
       await settle();
     };
-    /** Each listed row: its term and where it came from. */
+    /** Each listed chip: its term and where it came from (read aloud). */
     const rows = (): string[] =>
       Array.from(
         document.querySelectorAll('[data-testid="app-advisor-slack-term"]'),
@@ -9754,6 +10699,15 @@ describe('The Slack interest profile (CAN-9803)', () => {
       );
 
     it("lists each agent's own terms with their origin, hides a removed one at once and never shares it again, hides the tab while Slack is off, and shows only how to connect while it is offered but not listening", async () => {
+      const {
+        react,
+        reactDom,
+        modal,
+        panel,
+        connectionSlot,
+        appState,
+        ipcClient,
+      } = modules();
       const { blockList, sync, build, botId } = await setup();
       const ipc = jest.requireActual<typeof SlackInterestTermsIpcModule>(
         '../../ipc/slack-interest-terms',
@@ -9825,7 +10779,13 @@ describe('The Slack interest profile (CAN-9803)', () => {
       const root = reactDom.createRoot(host);
       // Each show opens the dialog afresh, as a person does.
       let opened = 0;
-      const show = (agent: SlackInterestAgent): void => {
+      const show = (
+        agent: SlackInterestAgent,
+        slackPlacement: 'tab' | 'triggers' = 'tab',
+        triggers?: (
+          slack: ReactModule.ReactNode | null,
+        ) => ReactModule.ReactNode,
+      ): void => {
         opened += 1;
         react.act(() => {
           root.render(
@@ -9848,6 +10808,8 @@ describe('The Slack interest profile (CAN-9803)', () => {
                       onClose: () => undefined,
                       testIdPrefix: 'app-advisor',
                       slackAgent: agent,
+                      slackPlacement,
+                      ...(triggers === undefined ? {} : { triggers }),
                       formLayout: 'stack',
                       defaults: null,
                       instructions: '',
@@ -9903,20 +10865,24 @@ describe('The Slack interest profile (CAN-9803)', () => {
         q('app-advisor-slack-connection')?.getAttribute('data-listening'),
       ).toBe('true');
       const orchestratorRows = [
-        '#12544Pull request',
-        'CAN-9803Linear issue',
-        'canopyProject',
-        'PlatformProject',
-        'infrastructureRepository',
-        'terraform-modulesRepository',
-        'Route Slack messages to the best-suited BotPull request',
-        'Answer untagged Slack postsLinear issue',
-      ].map((row) => `${row}${panel.SLACK_INTEREST_COPY.remove}`);
+        '#12544, Pull request',
+        'CAN-9803, Linear issue',
+        'canopy, Project',
+        'Platform, Project',
+        'infrastructure, Repository',
+        'terraform-modules, Repository',
+        'Route Slack messages to the best-suited Bot, Pull request',
+        'Answer untagged Slack posts, Linear issue',
+      ];
       expect(rows()).toEqual(orchestratorRows);
 
-      // Remove asks first; confirmed, the term leaves the list at once.
+      // Each chip's x removes it, and says which term (CAN-10305); Remove
+      // asks first; confirmed, the term leaves the list at once.
       const removeButtons = document.querySelectorAll<HTMLElement>(
         '[data-testid="app-advisor-slack-remove"]',
+      );
+      expect(removeButtons[0]?.getAttribute('aria-label')).toBe(
+        'Remove #12544',
       );
       react.act(() => removeButtons[0]?.click());
       await settle();
@@ -9956,15 +10922,39 @@ describe('The Slack interest profile (CAN-9803)', () => {
       expect(await readFile(blockFile, 'utf8')).toBe(before);
 
       // A Bot's tab lists only that Bot's terms.
+      const botRows = [
+        'Design bot, Bot name',
+        'Mockups and visual design reviews., Bot description',
+      ];
       show(SlackInterestAgentSchema.parse({ kind: 'bot', botId }));
       await until(() => q(slackTab) !== null);
       await click(slackTab);
-      expect(rows()).toEqual(
-        [
-          'Design botBot name',
-          'Mockups and visual design reviews.Bot description',
-        ].map((row) => `${row}${panel.SLACK_INTEREST_COPY.remove}`),
+      expect(rows()).toEqual(botRows);
+
+      // A custom Bot's settings hold Slack in Triggers (CAN-10305): with no
+      // trigger sources (their release flag off), Triggers is Slack alone,
+      // with no source tabs, and there is no Slack tab.
+      const triggersTab = 'app-advisor-settings-tab-triggers';
+      show(SlackInterestAgentSchema.parse({ kind: 'bot', botId }), 'triggers');
+      await until(() => q(triggersTab) !== null);
+      expect(q(slackTab)).toBeNull();
+      await click(triggersTab);
+      expect(rows()).toEqual(botRows);
+      expect(q('app-advisor-triggers-tab-slack')).toBeNull();
+      // With trigger sources, the modal hands the Slack panel to the
+      // Triggers tab, which shows it as its first source tab.
+      show(
+        SlackInterestAgentSchema.parse({ kind: 'bot', botId }),
+        'triggers',
+        (slack) =>
+          react.createElement('div', { 'data-testid': 'sources' }, slack),
       );
+      await until(() => q(triggersTab) !== null);
+      await click(triggersTab);
+      expect(
+        q('sources')?.querySelector('[data-testid="app-advisor-slack-panel"]'),
+      ).not.toBeNull();
+      expect(rows()).toEqual(botRows);
 
       // With Bots off the Bot contributes nothing: its tab is empty.
       gate.enabled = false;
@@ -10044,6 +11034,23 @@ describe("Migrate into a Bot from a legacy task's row (CAN-9556)", () => {
       Reflect.deleteProperty(globalThis, key);
     dom?.window.close();
     dom = undefined;
+    react = released();
+    reactDom = released();
+    bots = released();
+    hook = released();
+    menuItem = released();
+    chatStore = released();
+    inbox = released();
+    draftStorage = released();
+    tabUtils = released();
+    selection = released();
+    pendingEntries = released();
+    appendDraftText = released();
+    host = released();
+    reactRoot = released();
+    deps = released();
+    service = released();
+    controls = released();
   });
 
   const TASK = { id: 'legacy-task-1', title: 'Ship the release notes' };
@@ -11928,6 +12935,15 @@ describe("Another Bot's reply is saved as unread while a different Bot is shown 
       Reflect.deleteProperty(globalThis, key);
     dom?.window.close();
     dom = undefined;
+    chatStore = released();
+    tabs = released();
+    nav = released();
+    standalone = released();
+    labs = released();
+    admission = released();
+    notifications = released();
+    appAdvisor = released();
+    botChatSeen = released();
   });
 
   const unreadOf = (botId: BotId): boolean | undefined =>
@@ -12148,6 +13164,219 @@ describe("Another Bot's reply is saved as unread while a different Bot is shown 
         BOT_PRIMARY_SCOPE_ID,
       );
       standalone.useStandaloneChatStore.setState(standaloneBefore);
+    }
+  });
+});
+
+describe("A custom Bot's row shows a reply left unread before a restart (CAN-10355)", () => {
+  // The main window's read-only mirror of a custom Bot's chats, as its
+  // sidebar row reads it, after the app restarted with a Task reply and a
+  // reply beside the Primary left unread. Main answers the Bot's Work
+  // Entries list and each scope's saved chat state as it does after a
+  // restart: the Task's list row carries the unread, and the scopes' tabs
+  // keep their saved `unread`.
+  const BOT = 'bot_01jabcdefghjkmnpqrstvwxyc3' as const;
+  const PROJECT = projectIdForBotId(BOT);
+  const UNREAD_TASK = 'entry-unread';
+  const READ_TASK = 'entry-read';
+  const savedTabs: Record<string, { id: string; unread: boolean }[]> = {
+    [`${PROJECT}/${UNREAD_TASK}`]: [{ id: 'chat-task', unread: true }],
+    [`${PROJECT}/${READ_TASK}`]: [{ id: 'chat-read', unread: false }],
+    [`${PROJECT}/${BOT_PRIMARY_SCOPE_ID}`]: [
+      { id: 'chat-primary', unread: false },
+      { id: 'chat-beside', unread: true },
+    ],
+  };
+  const reads: string[] = [];
+  const commands: string[] = [];
+  let dom: JSDOM | undefined;
+  const domGlobals: string[] = [];
+  let react: typeof ReactModule;
+  let reactDom: typeof ReactDomClient;
+  let chatStore: typeof ChatStoreModule;
+  let sidebar: typeof ChatSidebarStoreModule;
+  let tracked: typeof BotChatsTrackedModule;
+  beforeAll(async () => {
+    // The main window: it mirrors every Bot's chats read-only.
+    dom = new JSDOM('<!doctype html><html><body></body></html>', {
+      url: 'http://localhost/',
+    });
+    for (const key of Object.getOwnPropertyNames(dom.window)) {
+      if (key in globalThis) continue;
+      Object.defineProperty(globalThis, key, {
+        configurable: true,
+        writable: true,
+        value: Reflect.get(dom.window, key),
+      });
+      domGlobals.push(key);
+    }
+    Reflect.set(globalThis, 'IS_REACT_ACT_ENVIRONMENT', true);
+    const entry = (
+      id: string,
+      unreadChatId?: string,
+    ): Record<string, unknown> => ({
+      id,
+      title: id,
+      createdAt: '2026-12-16T00:00:00.000Z',
+      lastMessageAt: '2026-12-16T00:00:01.000Z',
+      chatCount: 1,
+      ...(unreadChatId === undefined
+        ? {}
+        : { unreadChats: [{ chatId: unreadChatId }] }),
+    });
+    // A call of any name, at any depth, answers undefined.
+    const quiet: unknown = new Proxy(
+      (): Promise<undefined> => Promise.resolve(undefined),
+      { get: (): unknown => quiet },
+    );
+    Reflect.set(
+      globalThis.window,
+      'api',
+      new Proxy(
+        {
+          workEntries: {
+            list: ({
+              projectId,
+            }: {
+              projectId: string;
+            }): Promise<{ entries: Record<string, unknown>[] }> =>
+              Promise.resolve({
+                entries:
+                  projectId === PROJECT
+                    ? [entry(UNREAD_TASK, 'chat-task'), entry(READ_TASK)]
+                    : [],
+              }),
+          },
+          chat: new Proxy(
+            {
+              getState: ({
+                projectId,
+                worktreeId,
+              }: {
+                projectId: string;
+                worktreeId: string;
+              }): Promise<ChatStateSnapshot> => {
+                const key = `${projectId}/${worktreeId}`;
+                reads.push(key);
+                const tabs = savedTabs[key] ?? [];
+                return Promise.resolve({
+                  schemaVersion: 1,
+                  projectId,
+                  worktreeId,
+                  revision: 1,
+                  tabsFile: {
+                    version: 1,
+                    tabs: tabs.map(({ id, unread }) => ({
+                      ...createPersistedChatTab({
+                        id,
+                        createdAt: '2026-12-16T00:00:00.000Z',
+                      }),
+                      unread,
+                    })),
+                    activeTabId: tabs[0]?.id ?? '',
+                  },
+                  archives: [],
+                  runtimeByChatId: {},
+                  queue: [],
+                });
+              },
+              command: (envelope: {
+                command: { type: string };
+              }): Promise<never> => {
+                commands.push(envelope.command.type);
+                return new Promise(() => undefined);
+              },
+              // No turn runs, so an idle scope may unload, as in production.
+              activeSessions: (): Promise<{ activeChatIds: string[] }> =>
+                Promise.resolve({ activeChatIds: [] }),
+            },
+            {
+              get: (chat, name): unknown => Reflect.get(chat, name) ?? quiet,
+            },
+          ),
+        },
+        { get: (api, name): unknown => Reflect.get(api, name) ?? quiet },
+      ),
+    );
+    await jest.isolateModulesAsync(async () => {
+      react = await import('react');
+      reactDom = await import('react-dom/client');
+      chatStore = await import('../../../renderer/src/stores/chatStore');
+      sidebar = await import('../../../renderer/src/stores/chatSidebarStore');
+      tracked =
+        await import('../../../renderer/src/lib/bots/bot-chats-tracked');
+    });
+  });
+  afterAll(() => {
+    Reflect.deleteProperty(globalThis, 'IS_REACT_ACT_ENVIRONMENT');
+    for (const key of domGlobals.splice(0))
+      Reflect.deleteProperty(globalThis, key);
+    dom?.window.close();
+    dom = undefined;
+  });
+
+  /** Whether the mirror the Bot's row reads holds this chat unread. */
+  const mirroredUnread = (worktreeId: string, chatId: string): boolean =>
+    sidebar.useChatSidebarStore
+      .getState()
+      .worktrees[
+        `${PROJECT}/${worktreeId}`
+      ]?.tabs.some((tab) => tab.id === chatId && tab.unread === true) === true;
+  const waitFor = async (done: () => boolean): Promise<void> => {
+    const deadline = Date.now() + 5_000;
+    while (!done()) {
+      if (Date.now() > deadline) throw new Error('Timed out waiting.');
+      await react.act(
+        () => new Promise<void>((resolve) => setTimeout(resolve, 5)),
+      );
+    }
+  };
+
+  it('reads each saved unread into the mirror the row shows, writes nothing, and keeps it past the idle unload', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = reactDom.createRoot(host);
+    // The sidebar lists the custom Bot, as it does once the app loads.
+    const Sidebar = (): null => {
+      tracked.useCustomBotsSavedUnreadTracked(PROJECT);
+      return null;
+    };
+    react.act(() => root.render(react.createElement(Sidebar)));
+    try {
+      await waitFor(
+        () =>
+          mirroredUnread(UNREAD_TASK, 'chat-task') &&
+          mirroredUnread(BOT_PRIMARY_SCOPE_ID, 'chat-beside'),
+      );
+      // Only what may hold an unread is read: the Task the list marks
+      // unread and the Primary scope, never a read Task.
+      expect([...new Set(reads)].sort()).toEqual(
+        [
+          `${PROJECT}/${BOT_PRIMARY_SCOPE_ID}`,
+          `${PROJECT}/${UNREAD_TASK}`,
+        ].sort(),
+      );
+      expect(commands).toEqual([]);
+      // A read Task the window loaded for another reason.
+      tracked.trackBotScopes([`${PROJECT}/${READ_TASK}`]);
+      const readKey = `${PROJECT}/${READ_TASK}`;
+      await waitFor(
+        () => readKey in sidebar.useChatSidebarStore.getState().worktrees,
+      );
+      // Idle scopes unload after ten minutes; one holding an unread stays
+      // until the Bot renderer reads it, or the row would lose its dot.
+      await chatStore.useChatStore
+        .getState()
+        .unloadIdleWorktreeChats(Date.now() + 24 * 60 * 60 * 1000);
+      expect(mirroredUnread(UNREAD_TASK, 'chat-task')).toBe(true);
+      expect(mirroredUnread(BOT_PRIMARY_SCOPE_ID, 'chat-beside')).toBe(true);
+      await waitFor(
+        () => !(readKey in sidebar.useChatSidebarStore.getState().worktrees),
+      );
+      expect(commands).toEqual([]);
+    } finally {
+      react.act(() => root.unmount());
+      host.remove();
     }
   });
 });
@@ -12665,7 +13894,7 @@ describe('A Bot runs at most its limit of tasks at once (CAN-10092)', () => {
     settingsFiles.clear();
   });
   afterAll(() => {
-    for (const path of MOCKED) jest.dontMock(path);
+    for (const path of MOCKED) forgetDoMock(path);
   });
   // Bot settings' save route in main, writing the Bot's settings file.
   const settingsRoute = createBotSettingsHandlers({
@@ -13062,14 +14291,17 @@ describe('A Bot runs at most its limit of tasks at once (CAN-10092)', () => {
     activeChatInput: typeof ActiveChatInputModule;
     watcherDelivery: typeof WatcherChatDeliveryModule;
   };
+  // Made outside `launchList`, so the mock module Jest keeps for this path
+  // until the next reset does not share a scope with the modules it loads.
+  const ownerPolicy = (): object => ({
+    requireAuthorizedProject: (projectId: string): Promise<unknown> =>
+      Promise.resolve({ projectId, type: 'code', readiness: 'ready' }),
+  });
   const launchList = async (): Promise<ListModules> => {
     let loaded: ListModules | undefined;
     await jest.isolateModulesAsync(async () => {
       mockState();
-      jest.doMock('../../project-discovery/owner-policy', () => ({
-        requireAuthorizedProject: (projectId: string): Promise<unknown> =>
-          Promise.resolve({ projectId, type: 'code', readiness: 'ready' }),
-      }));
+      jest.doMock('../../project-discovery/owner-policy', ownerPolicy);
       loaded = {
         tasks: await import('../../project-discovery/tasks-list'),
         runtime: await import('../../project-discovery/runtime-state'),
@@ -15469,6 +16701,16 @@ describe('Bot modes: the streak card waits only while the intro card shows (CAN-
       Reflect.deleteProperty(globalThis, key);
     dom?.window.close();
     dom = undefined;
+    restoreStores = undefined;
+    react = released();
+    reactDom = released();
+    introHost = released();
+    introMarks = released();
+    botMode = released();
+    botsClient = released();
+    flagsStore = released();
+    contextStore = released();
+    hostedSettings = released();
   });
 
   const GRANTS = 'Merge PRs without asking once CI is green.';

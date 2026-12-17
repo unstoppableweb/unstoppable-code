@@ -265,26 +265,39 @@ function McpLogoImage({
   radiusStyle?: { readonly borderRadius: string };
 }): JSX.Element {
   const [broken, setBroken] = useState(false);
+  // Until the image paints, the tile is a plain neutral block: a white plate
+  // or an empty box read as a broken row.
+  const [loaded, setLoaded] = useState(false);
   if (broken) return fallback;
   const image = (
     <img
+      // A cached image can finish before React attaches `onLoad`.
+      ref={(node): void => {
+        if (node?.complete && node.naturalWidth > 0) setLoaded(true);
+      }}
       src={src}
       alt=""
       draggable={false}
       loading="lazy"
       decoding="async"
       referrerPolicy={imageReferrerPolicyFor(src)}
+      onLoad={() => setLoaded(true)}
       onError={() => setBroken(true)}
       style={{ width: size, height: size, ...radiusStyle }}
-      className={className}
+      className={`${className} ${loaded ? '' : plate === undefined ? 'bg-subtle' : 'opacity-0'}`}
       data-testid={imgTestId}
+      data-logo-loading={loaded ? undefined : ''}
     />
   );
   if (plate === undefined) return image;
   return (
     <span
       data-logo-plate=""
-      className={plate.className}
+      className={
+        loaded
+          ? plate.className
+          : plate.className.replace(LOGO_PLATE_CLASSNAME, 'bg-subtle')
+      }
       style={{ width: plate.size, height: plate.size, ...plate.radiusStyle }}
     >
       {image}

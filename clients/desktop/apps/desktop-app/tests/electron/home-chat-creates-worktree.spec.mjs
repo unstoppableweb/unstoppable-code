@@ -27,12 +27,6 @@ async function waitForHomeWorkspaceSelection(homePage) {
   );
 }
 
-/**
- * Installs a per-app shell helper that routes invoke overrides through the
- * `__CANOPY_E2E__`-gated B2 shell proxy seam (`globalThis.__CANOPY_E2E_B2_OVERRIDE__`)
- * when active, falling back to `ipcMain._invokeHandlers` on legacy builds (or
- * for shell-owned channels explicitly marked `allowShellFallback`).
- */
 async function ensureShellInvokeOverrides(electronApp) {
   await electronApp.evaluate(({ ipcMain }) => {
     if (globalThis.__canopyE2eInvokeOverrides) return;
@@ -41,46 +35,25 @@ async function ensureShellInvokeOverrides(electronApp) {
       onCleanup(fn) {
         cleanups.push(fn);
       },
-      override(channel, handler, options = {}) {
-        const { allowShellFallback = false } = options;
-        const b2 = globalThis.__CANOPY_E2E_B2_OVERRIDE__;
-        let restore;
-        let usedB2 = false;
-        if (b2 && typeof b2.overrideInvoke === 'function') {
-          try {
-            restore = b2.overrideInvoke(channel, handler);
-            usedB2 = true;
-          } catch (error) {
-            const isNonManifest =
-              error instanceof Error &&
-              error.message.includes(
-                'Cannot override non-manifest B2 invoke channel',
-              );
-            if (!allowShellFallback || !isNonManifest) {
-              throw error;
-            }
-          }
+      override(channel, handler) {
+        const original = ipcMain._invokeHandlers.get(channel);
+        if (typeof original !== 'function') {
+          throw new Error(`Expected ${channel} handler to be registered`);
         }
-        if (!usedB2) {
-          const original = ipcMain._invokeHandlers.get(channel);
-          if (typeof original !== 'function') {
-            throw new Error(`Expected ${channel} handler to be registered`);
+        const forward = async (event, ...args) => original(event, ...args);
+        const wrapped = (event, ...args) => handler(forward, event, ...args);
+        ipcMain.removeHandler(channel);
+        ipcMain.handle(channel, wrapped);
+        const installed = ipcMain._invokeHandlers.get(channel);
+        let restored = false;
+        const restore = () => {
+          if (restored) return;
+          restored = true;
+          if (ipcMain._invokeHandlers.get(channel) === installed) {
+            ipcMain.removeHandler(channel);
+            ipcMain.handle(channel, original);
           }
-          const forward = async (event, ...args) => original(event, ...args);
-          const wrapped = (event, ...args) => handler(forward, event, ...args);
-          ipcMain.removeHandler(channel);
-          ipcMain.handle(channel, wrapped);
-          const installed = ipcMain._invokeHandlers.get(channel);
-          let restored = false;
-          restore = () => {
-            if (restored) return;
-            restored = true;
-            if (ipcMain._invokeHandlers.get(channel) === installed) {
-              ipcMain.removeHandler(channel);
-              ipcMain.handle(channel, original);
-            }
-          };
-        }
+        };
         cleanups.push(restore);
         return restore;
       },
@@ -147,10 +120,7 @@ test.describe('Home chat send', () => {
           globalThis.__releaseHomeStartup?.();
           delete globalThis.__releaseHomeStartup;
         });
-        // app:workspace-startup-wait is shell-owned (not in the B2 manifest).
-        scope.override('app:workspace-startup-wait', () => ready, {
-          allowShellFallback: true,
-        });
+        scope.override('app:workspace-startup-wait', () => ready);
       });
       await window.reload();
       const loading = window.getByTestId('workspace-startup-loading');
@@ -1326,10 +1296,7 @@ test.describe('Home chat send', () => {
       await electronApp.evaluate(({ ipcMain }) => {
         const scope = globalThis.__canopyE2eInvokeOverrides;
         const listChannel = 'worktree:list-branches';
-        if (
-          !globalThis.__CANOPY_E2E_B2_OVERRIDE__ &&
-          typeof ipcMain._invokeHandlers.get(listChannel) !== 'function'
-        ) {
+        if (typeof ipcMain._invokeHandlers.get(listChannel) !== 'function') {
           throw new Error('Branch fixture handlers missing');
         }
         let restoreCreate;

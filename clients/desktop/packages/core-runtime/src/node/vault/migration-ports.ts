@@ -36,7 +36,12 @@ const ALL_HOSTS: readonly MigrationHostOs[] = Object.freeze([
 
 /**
  * The safeStorage stores at the pin (W7): doc 07's five plus Copilot, which
- * has no Linux store (D22). Data, not a type: V5 owns additions.
+ * has no Linux store (D22). Data, not a type: V5 owns additions. Not every id
+ * is a migration-channel slot (q-15): `github-pat` and `linear-token` are
+ * vault families seeded over `credential.set` (D-1 / q-1 "b"),
+ * `user-environment-secrets` and `mcp-oauth-tokens` leave the channel by the
+ * peer-only family seed, and `cloud-account` has its own CAN-6997 record.
+ * Only Copilot and the device key stay on it (`MIGRATION_ENABLED_SLOTS`).
  */
 export const MIGRATION_SLOTS_AT_PIN: readonly MigrationSlotDefinition[] =
   Object.freeze(

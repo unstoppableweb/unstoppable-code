@@ -4490,7 +4490,7 @@ export class TranscriptStreamStore {
     });
 
     const logicalIndex: TranscriptTurnIndex = {
-      version: 11,
+      version: 12,
       committedByteLength: index.committedByteLength,
       committedMessageCount: context.totalCount,
       turns,
@@ -7889,7 +7889,7 @@ export class TranscriptStreamStore {
       )),
     ];
     const next: TranscriptTurnIndex = {
-      version: 11,
+      version: 12,
       committedByteLength: index.committedByteLength,
       committedMessageCount: index.committedMessageCount,
       turns,

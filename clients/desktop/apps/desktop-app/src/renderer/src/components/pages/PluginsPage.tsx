@@ -15,7 +15,7 @@ import {
 import type { PluginMcpNavigationTarget } from '@canopy/ui-shared/components';
 import {
   CustomizeSearchRow,
-  CustomizeTypeTabs,
+  CustomizeModeTabs,
   CustomizeTabSections,
   type CustomizeTabSectionsProps,
   useCustomizeDiscoveryEnabled,
@@ -37,7 +37,6 @@ import {
   type CustomizeMcpRowActions,
   type McpNeedsYouHost,
   type McpTestTarget,
-  customizeDiscoveryDescription,
 } from '@canopy/ui-app/capability';
 import { useCapabilities, useCanopyClient } from '@canopy/app-state';
 import type { MarketplaceSource } from '@canopy/app-core/client';
@@ -234,6 +233,7 @@ import { marketplaceEntryInstallLink } from '@/lib/sharedResourceInstallLink';
 import { useDesktopInstalledItemStatuses } from '@/hooks/useDesktopInstalledItemStatuses';
 import { useOfferedPluginHarnesses } from '@/hooks/useOfferedPluginHarnesses';
 import { useInstalledShareSourceHashes } from '@/hooks/useInstalledShareSourceHashes';
+import { useOrganizationProvidedEntries } from '@/hooks/useOrganizationProvidedEntries';
 import { installedEntryStatusStates } from '@canopy/ui-shared';
 import { addToast } from '@/stores/toastStore';
 import { AgentModelModal } from '../agents/AgentModelModal';
@@ -325,7 +325,7 @@ interface PluginsPageProps {
  * The page IS discovery: search over one unified list of
  * curated plugins, curated/local MCP "apps", local/shared skills, pipelines,
  * and Collections. Installed content collapses into the Installed section, and
- * the technical add-flows live behind the "Add custom…" dropdown — each item
+ * the technical add-flows live behind the "Add" dropdown — each item
  * opening the pre-existing dialog.
  */
 const SCROLL_PRESENTATION_WRITE_DELAY_MS = 150;
@@ -599,7 +599,7 @@ export function PluginsPage({
   // New Customize (CAN-6809, Labs): its own tabs, filter pills and one filter menu. Off, the
   // page is exactly as before.
   const discoveryEnabled = useCustomizeDiscoveryEnabled();
-  // "Connect a harness…" points at the first harness Settings, Providers
+  // The Filter menu's harness row points at the first harness Settings
   // still offers to connect, and hides once every harness is connected.
   const cursorHarness = useCursorHarnessState(discoveryEnabled);
   const harnessToConnect =
@@ -749,29 +749,38 @@ export function PluginsPage({
   );
   const selectedLocalAgentId =
     selectedEntryId === null ? null : localAgentIdFromEntryId(selectedEntryId);
-  const curatedEnabled = kindFilter === null || kindFilter === 'workflow';
+  // New Customize's type is a filter over one list: every type stays loaded,
+  // so picking one re-reads nothing. The old type tabs each loaded their own.
+  const inventoryKind =
+    discoveryEnabled && kindFilter !== 'workflow' && kindFilter !== 'sources'
+      ? null
+      : kindFilter;
+  const curatedEnabled = inventoryKind === null || inventoryKind === 'workflow';
   const capabilityInventory = useCapabilityMarketplaceInventory(deferredQuery, {
     category: category ?? undefined,
     curatedEnabled,
     completeSharedCatalogs:
       ownershipAvailable &&
-      (kindFilter === null ||
-        kindFilter === 'skill' ||
-        kindFilter === 'collection'),
+      (inventoryKind === null ||
+        inventoryKind === 'skill' ||
+        inventoryKind === 'collection'),
     // Automations list on the All and Automations tabs only, so their catalog
     // stays unloaded everywhere else. "Shared by me" lists no curated rows.
-    curatedAutomationsEnabled: kindFilter === null || kindFilter === 'workflow',
+    curatedAutomationsEnabled:
+      inventoryKind === null || inventoryKind === 'workflow',
     ownedAutomationSharesEnabled:
-      ownershipAvailable && (kindFilter === null || kindFilter === 'workflow'),
+      ownershipAvailable &&
+      (inventoryKind === null || inventoryKind === 'workflow'),
     // Shared agents and plugin references load only where they list.
-    sharedAgentsEnabled: kindFilter === null || kindFilter === 'agent',
+    sharedAgentsEnabled: inventoryKind === null || inventoryKind === 'agent',
     ownedAgentSharesEnabled:
-      ownershipAvailable && (kindFilter === null || kindFilter === 'agent'),
+      ownershipAvailable &&
+      (inventoryKind === null || inventoryKind === 'agent'),
     // Local agents also load for an open agent detail or a pending editor,
     // so a deep link resolves whichever tab was selected before.
     localAgentsEnabled:
-      kindFilter === null ||
-      kindFilter === 'agent' ||
+      inventoryKind === null ||
+      inventoryKind === 'agent' ||
       selectedLocalAgentId !== null ||
       pendingAgentEditId !== null ||
       agentDialog !== null,
@@ -780,13 +789,14 @@ export function PluginsPage({
     // (CAN-4842), and for MCP servers, whose Shared by me lists the plugin
     // shares that match a listed server (CAN-4843).
     sharedPluginsEnabled:
-      kindFilter === null ||
-      kindFilter === 'plugin' ||
-      kindFilter === 'app' ||
+      inventoryKind === null ||
+      inventoryKind === 'plugin' ||
+      inventoryKind === 'app' ||
       selectedEntryId?.startsWith('mkt:') === true ||
       selectedEntryId?.startsWith('curated:') === true ||
       selectedEntryId?.startsWith('plugin:shared:') === true,
-    sharedBlueprintsEnabled: kindFilter === null || kindFilter === 'blueprint',
+    sharedBlueprintsEnabled:
+      inventoryKind === null || inventoryKind === 'blueprint',
   });
   const [retainedDetail, setRetainedDetail] = useState<{
     /** The id the page was opened on; its row's id can change (CAN-9920). */
@@ -1233,6 +1243,8 @@ export function PluginsPage({
       skillUpdates.project,
     ],
   );
+  // What organizations pushed to this computer's projects joins the list.
+  const listedEntries = useOrganizationProvidedEntries(entries);
   const listingIds = useMemo(
     () => recordedListingIds(marketplaces),
     [marketplaces],
@@ -2727,7 +2739,7 @@ export function PluginsPage({
     },
     [entries, selectEntry],
   );
-  // An item created from Add custom opens its detail, as its row would.
+  // An item created from the Add menu opens its detail, as its row would.
   const openCreatedCustomItem = useOpenCreatedCustomItem(
     entries,
     handleSelectEntry,
@@ -3696,8 +3708,6 @@ export function PluginsPage({
     setCategory(null);
     setSelectedSourceId(null);
   };
-  // New Customize's Manage marketplaces… opens the Marketplaces page
-  // (CAN-6814).
   const openMarketplacesView = (): void => selectTypeTab('sources');
   // The open detail's identity; its row's id can change under it (CAN-9920).
   const openedIdOf = (entry: UnifiedPluginEntry): string =>
@@ -4331,7 +4341,7 @@ export function PluginsPage({
           </div>
         ) : discoveryEnabled && sourcesVisible ? (
           // New Customize (CAN-6814): Marketplaces is its own page, opened
-          // from Manage marketplaces… and from the old tab's links.
+          // from the Filter menu and from the old tab's links.
           <>
             {mcpCleanupNotice}
             <MarketplacesManagePage
@@ -4354,11 +4364,9 @@ export function PluginsPage({
             <div className="flex flex-col gap-0">
               <PageHeader
                 title={CUSTOMIZE_LABEL}
-                wideDescription={discoveryEnabled}
+                // New Customize has no subheader; each status explains itself in its menu.
                 description={
-                  discoveryEnabled
-                    ? customizeDiscoveryDescription(kindFilter ?? 'all')
-                    : CUSTOMIZE_SECTION_SUBTITLE
+                  discoveryEnabled ? undefined : CUSTOMIZE_SECTION_SUBTITLE
                 }
                 actions={
                   <PluginsAddCustomMenu
@@ -4370,9 +4378,6 @@ export function PluginsPage({
                     onAddMcpServer={() => setMcpDialogOpen(true)}
                     onInstallSkillsFromGitHub={() => setAddSkillsOpen(true)}
                     onCreateCustomSkill={() => setCreateSkillOpen(true)}
-                    onCreateCollection={
-                      canCreateCollection ? openCollectionCreate : undefined
-                    }
                     onCreateAgent={(): void =>
                       openAgentDialog({ mode: 'create' })
                     }
@@ -4409,9 +4414,8 @@ export function PluginsPage({
               }
             >
               <div className="flex flex-col gap-4">
-                <CustomizeTypeTabs
+                <CustomizeModeTabs
                   value={activeTypeTab}
-                  tabs={typeTabs}
                   onChange={(tab) => selectTypeTab(tab)}
                 />
 
@@ -4420,6 +4424,8 @@ export function PluginsPage({
                 {!showingSources && (
                   <CustomizeSearchRow
                     tab={activeTypeTab}
+                    tabs={typeTabs}
+                    onTabChange={selectTypeTab}
                     search={{
                       inputRef: searchInputRef,
                       value: query,
@@ -4430,7 +4436,7 @@ export function PluginsPage({
                         setFocusSection(null);
                       },
                       onEscapeEmpty: () => setCategory(null),
-                      ariaLabel: 'Search all capabilities',
+                      ariaLabel: `Search ${CUSTOMIZE_LABEL}`,
                       clearAriaLabel: `Clear ${CUSTOMIZE_LABEL} search`,
                       testId: 'plugins-search',
                       clearTestId: 'plugins-search-clear',
@@ -4451,6 +4457,7 @@ export function PluginsPage({
                       onChange: setPipelineFilterValues,
                     }}
                     discovery={{
+                      appName: brand.displayName,
                       onFiltersChanged: () => setFocusSection(null),
                       ...(harnessToConnect !== undefined
                         ? {
@@ -4583,7 +4590,7 @@ export function PluginsPage({
                         mcpNeedsYou={mcpNeedsYou}
                         brandName={brand.displayName}
                         tab={activeCatalogTab}
-                        entries={entries}
+                        entries={listedEntries}
                         defaultHarness={defaultHarness}
                         query={deferredQuery}
                         onClearSearch={() => {
@@ -4716,7 +4723,7 @@ export function PluginsPage({
                             />
                           </div>
                         }
-                        emptyMessage="Nothing here yet. Use Add custom to bring in your own."
+                        emptyMessage="Nothing here yet. Use Add to bring in your own."
                         emptyState={
                           kindFilter === 'collection' ? (
                             <EmptyState

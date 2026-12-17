@@ -19,7 +19,10 @@ import { getWorkspaceScopingContext } from '../lib/workspace-context-service';
 import { readCanopyCloudAccountWithStatus } from '../lib/canopy-cloud-account-store';
 import { sendToWebContents } from '../lib/web-contents-send';
 import { isBotsExperimentEnabled } from '../bots/gate';
-import { hideSuggestedBotInDaemon } from '../lib/daemon-mcp-curated-route';
+import {
+  hideSuggestedBotInDaemon,
+  type CuratedFailClosedOptions,
+} from '../lib/daemon-mcp-curated-route';
 import {
   createOrganizationSuggestedBotsService,
   type OrganizationSuggestedBotsService,
@@ -190,10 +193,12 @@ export function rebroadcastOrganizationSuggestedBots(): void {
  * the member's list was read for, with that account's credential; otherwise
  * nothing is sent. Whatever the outcome, the list is then read again in the
  * background and sent to every window, so a hide that committed but lost its
- * reply still takes the row away.
+ * reply still takes the row away. `failClosed` (a window's Hide) refuses a
+ * daemon outage instead of sending the Hide from main (CAN-9913).
  */
 export async function hideOrganizationSuggestedBot(
   params: CatalogSuggestedBotsHideParams,
+  options: CuratedFailClosedOptions = {},
 ): Promise<CatalogSuggestedBotsHideResult> {
   if (!isBotsExperimentEnabled())
     throw new CanopyOperationError({
@@ -222,6 +227,7 @@ export async function hideOrganizationSuggestedBot(
     result = await hideSuggestedBotInDaemon(
       { ...request, expectedAccountId },
       () => hideSuggestedBot(expectedAccountId, request),
+      options,
     );
   } catch (error) {
     failure = error;

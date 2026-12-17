@@ -1,4 +1,7 @@
-import { createHash } from 'node:crypto';
+import {
+  storedSecretRef,
+  type StoredSecretFamily,
+} from '@canopy/core-runtime/node/execution-secrets';
 import {
   isStoredSecretValue,
   type SecretValueInput,
@@ -10,14 +13,12 @@ import {
  * Stored-secret references for the CAN-4411 replies. A reference names the
  * slot that holds a secret, so it survives restarts and value replacement and
  * reveals nothing about the value. It is not a capability: keeping a value
- * is only honoured inside the record that holds it.
+ * is only honoured inside the record that holds it. The reference itself is
+ * core-runtime's, shared with the daemon's execution-secret reader.
  *
  * Design: docs/planning/2026-11-02-can-4411-secret-replies/README.md
  */
-export type StoredSecretFamily = 'environment' | 'mcp.server' | 'agent.chat';
-
-const REF_PREFIX = 'ssr1_';
-const DOMAIN = 'canopy.stored-secret.v1';
+export { storedSecretRef, type StoredSecretFamily };
 
 export class StoredSecretError extends Error {
   constructor(
@@ -33,17 +34,6 @@ export function isStoredSecretError(
   error: unknown,
 ): error is StoredSecretError {
   return error instanceof StoredSecretError;
-}
-
-export function storedSecretRef(
-  family: StoredSecretFamily,
-  record: string,
-  slot: string,
-): string {
-  const digest = createHash('sha256')
-    .update([DOMAIN, family, record, slot].join('\0'))
-    .digest('base64url');
-  return `${REF_PREFIX}${digest}`;
 }
 
 /** Projects one stored value: empty stays empty, anything else is a reference. */

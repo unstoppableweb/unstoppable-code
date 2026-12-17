@@ -10,13 +10,11 @@ import {
   InstalledItemStatusPicker,
   InstalledItemStatusRow,
   InstalledItemStatusUnavailable,
-  InstalledStatusFilterDropdown,
 } from '@canopy/ui-shared/components';
 import type { InstalledItemRemovalScopeRow } from '@canopy/ui-shared/lib';
 import type {
   InstalledEntryStatusState,
   InstalledItemMutationOutcome,
-  InstalledStatusFilterValue,
 } from '@canopy/ui-shared/lib/installed-item-status';
 import {
   SpecimenCell,
@@ -179,21 +177,9 @@ function InteractivePicker(): JSX.Element {
   );
 }
 
-function FilterDropdownDemo(): JSX.Element {
-  const [value, setValue] = useState<InstalledStatusFilterValue | null>(null);
-  return (
-    <InstalledStatusFilterDropdown
-      value={value}
-      onChange={setValue}
-      includeUpdateAvailable
-      testId="lab-installed-status-filter"
-    />
-  );
-}
-
 /**
  * The Active / Available / Disabled picker, the card control and detail Status
- * row built on it, and the Customize status filter. Hover and focus are real
+ * row built on it. Hover and focus are real
  * pointer and keyboard states; menus open on click.
  */
 export function InstalledStatusSpecimen(): JSX.Element {
@@ -386,23 +372,6 @@ export function InstalledStatusSpecimen(): JSX.Element {
             testId="lab-removal-scope-long"
           />
         </SpecimenCell>
-      </SpecimenPanel>
-
-      <SpecimenPanel title="InstalledStatusFilterDropdown" hint="Click to open">
-        <SpecimenGrid min={220}>
-          <SpecimenCell label="Live: any status, then each one">
-            <FilterDropdownDemo />
-          </SpecimenCell>
-          {(['active', 'available', 'disabled'] as const).map((value) => (
-            <SpecimenCell key={value} label={`Filtered to ${value}`}>
-              <InstalledStatusFilterDropdown
-                value={value}
-                onChange={noop}
-                testId={`lab-installed-status-filter-${value}`}
-              />
-            </SpecimenCell>
-          ))}
-        </SpecimenGrid>
       </SpecimenPanel>
     </div>
   );

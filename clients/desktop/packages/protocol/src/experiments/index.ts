@@ -174,7 +174,7 @@ export const STEER_BY_DEFAULT_EXPERIMENT: SharedLabsExperiment = {
   id: 'steer-by-default',
   name: 'Steer by default',
   description:
-    'Send a message while work is in progress to steer the current turn.',
+    'Messages you send while Claude or Codex works can steer the current turn, and other agents get them when they finish.',
   // `CLIENT_FEATURE_FLAGS.canopyDesktopLabsSteerByDefault.key`.
   flagKey: 'canopy-desktop-labs-steer-by-default',
 };

@@ -81,7 +81,9 @@ export { DAEMON_PIPELINE_DEFINITION_PLATFORMS };
 type DefinitionClient = Pick<ElectronDaemonClient, 'query' | 'instruction'> &
   Partial<Pick<ElectronDaemonClient, 'signal'>>;
 type OwnerClient = Pick<ElectronDaemonOwnerClient, 'query' | 'instruction'> &
-  Partial<Pick<ElectronDaemonOwnerClient, 'signal'>>;
+  Partial<Pick<ElectronDaemonOwnerClient, 'signal' | 'manifest'>>;
+type ReceiptOwnerClient = OwnerClient &
+  Pick<ElectronDaemonOwnerClient, 'manifest'>;
 
 export interface DaemonPipelineDefinitionRouteOptions {
   /** An established interface session's client (or async getter), or null; read at each call. */
@@ -147,7 +149,10 @@ async function connected(
   });
 }
 
-function ownerUnavailable(notOwner: boolean): CanopyOperationError {
+function ownerUnavailable(
+  notOwner: boolean,
+  query = false,
+): CanopyOperationError {
   const code: PipelineDefinitionQueryErrorCode =
     'core.pipeline.targetUnavailable';
   return new CanopyOperationError({
@@ -156,7 +161,9 @@ function ownerUnavailable(notOwner: boolean): CanopyOperationError {
     message: notOwner
       ? "This app is not the background service's owner."
       : 'No background service owner session is open.',
-    retry: notOwner ? { kind: 'never' } : { kind: 'same_idempotency_key' },
+    retry: notOwner
+      ? { kind: 'never' }
+      : { kind: query ? 'same_request' : 'same_idempotency_key' },
   });
 }
 
@@ -168,6 +175,31 @@ async function connectedOwner(
     return await options.ownerClient();
   } catch (error) {
     throw ownerUnavailable(isDaemonOwnerUnavailable(error));
+  }
+}
+
+/**
+ * CAN-9910: the receipt preflight. The owner session must open and advertise
+ * this receipt op; any failure here is refused typed and not-sent, and a
+ * query keeps a retry its schema accepts.
+ */
+async function receiptOwnerClient(
+  options: DaemonPipelineDefinitionRouteOptions,
+  operation: string,
+): Promise<OwnerClient> {
+  const query = operation.endsWith('.get');
+  try {
+    if (!options.ownerClient) throw ownerUnavailable(false, query);
+    let client: OwnerClient;
+    try {
+      client = await options.ownerClient();
+    } catch (error) {
+      throw ownerUnavailable(isDaemonOwnerUnavailable(error), query);
+    }
+    assertOwnerServes(client, operation, query);
+    return client;
+  } catch (error) {
+    throw markDefinitionNotSent(error);
   }
 }
 
@@ -280,14 +312,22 @@ export function createDaemonPipelineDefinitionRoute(
         definitionSendOptions(callOptions, client),
       );
     },
-    receiptGet: async (params, callOptions) =>
-      (await connectedOwner(options)).query(
+    receiptGet: async (params, callOptions) => {
+      const client = await receiptOwnerClient(
+        options,
+        'core.pipeline.definition.receipt.get',
+      );
+      return client.query(
         'core.pipeline.definition.receipt.get',
         params,
         callOptions,
-      ),
+      );
+    },
     receiptUnpin: async (params, callOptions) => {
-      const client = await connectedOwner(options);
+      const client = await receiptOwnerClient(
+        options,
+        'core.pipeline.definition.receipt.unpin',
+      );
       return client.instruction(
         'core.pipeline.definition.receipt.unpin',
         params,
@@ -295,7 +335,10 @@ export function createDaemonPipelineDefinitionRoute(
       );
     },
     receiptRecordRecovered: async (params, callOptions) => {
-      const client = await connectedOwner(options);
+      const client = await receiptOwnerClient(
+        options,
+        'core.pipeline.definition.receipt.recordRecovered',
+      );
       return client.instruction(
         'core.pipeline.definition.receipt.recordRecovered',
         params,
@@ -343,6 +386,11 @@ export interface GatedDaemonPipelineDefinitionRouteOptions {
    * absent, writes don't wait for it.
    */
   readonly ownerReady?: () => Promise<void>;
+  /**
+   * The owner session's client, which alone serves the definition receipts
+   * (CAN-9910); absent, every receipt call is refused typed.
+   */
+  readonly receiptOwner?: () => Promise<ReceiptOwnerClient>;
   /** How long a write waits for a daemon that serves it. */
   readonly waitMs?: number;
   readonly pollMs?: number;
@@ -385,7 +433,11 @@ function ownerNotSubscribed(cause: unknown): CanopyOperationError {
   );
 }
 
-function stillUpdating(): CanopyOperationError {
+function stillUpdating(
+  retry: { kind: 'same_idempotency_key' | 'same_request' } = {
+    kind: 'same_idempotency_key',
+  },
+): CanopyOperationError {
   const code: PipelineDefinitionQueryErrorCode =
     'core.pipeline.targetUnavailable';
   return new CanopyOperationError({
@@ -393,8 +445,24 @@ function stillUpdating(): CanopyOperationError {
     code,
     message:
       'The background service is still updating, so nothing was changed. Try again in a moment.',
-    retry: { kind: 'same_idempotency_key' },
+    retry,
   });
+}
+
+/**
+ * CAN-9910: an owner session that does not advertise this receipt op (an
+ * older daemon that still serves upsert) is refused typed and not-sent
+ * before the call goes out.
+ */
+function assertOwnerServes(
+  client: OwnerClient,
+  operation: string,
+  query: boolean,
+): void {
+  if (client.manifest?.has('operations', operation) === false)
+    throw markDefinitionNotSent(
+      stillUpdating(query ? { kind: 'same_request' } : undefined),
+    );
 }
 
 function receiptUnsupported(): never {
@@ -441,6 +509,8 @@ export function createGatedDaemonPipelineDefinitionRoute(
     operation: string,
     signal: AbortSignal | undefined,
     required?: { readonly operation: string; readonly revision: number },
+    // A query (receipt.get) gating on a write op keeps a query-safe retry.
+    retry?: { kind: 'same_request' },
   ): Promise<DaemonDefinitionConnection> => {
     const deadline = Date.now() + waitMs;
     for (let reprobe = false; ; reprobe = true) {
@@ -483,7 +553,7 @@ export function createGatedDaemonPipelineDefinitionRoute(
       if (!reprobe) options.record?.('not_capable');
       if (Date.now() + pollMs > deadline) {
         options.record?.('not_capable_expired');
-        throw stillUpdating();
+        throw stillUpdating(retry);
       }
       if (!connection.waitForRelease) await pause(signal);
       else
@@ -492,7 +562,7 @@ export function createGatedDaemonPipelineDefinitionRoute(
         } catch {
           signal?.throwIfAborted();
           options.record?.('not_capable_expired');
-          throw stillUpdating();
+          throw stillUpdating(retry);
         }
     }
   };
@@ -517,6 +587,36 @@ export function createGatedDaemonPipelineDefinitionRoute(
       }
       signal?.throwIfAborted();
       return connection;
+    } catch (error) {
+      throw markDefinitionNotSent(error);
+    }
+  };
+  // The receipts ride the owner session, which alone advertises them: an
+  // older daemon that serves the definitions but not this receipt op is
+  // refused before the call. Nothing has gone out on any failure here.
+  const receiptOwner = async (
+    operation: string,
+    signal: AbortSignal | undefined,
+  ): Promise<OwnerClient> => {
+    try {
+      const owner = options.receiptOwner;
+      if (!owner) receiptUnsupported();
+      const query = operation.endsWith('.get');
+      await capable(
+        'core.pipeline.definition.upsert',
+        signal,
+        undefined,
+        query ? { kind: 'same_request' } : undefined,
+      );
+      let client: ReceiptOwnerClient;
+      try {
+        client = await owner();
+      } catch (error) {
+        throw ownerUnavailable(isDaemonOwnerUnavailable(error), query);
+      }
+      assertOwnerServes(client, operation, query);
+      signal?.throwIfAborted();
+      return client;
     } catch (error) {
       throw markDefinitionNotSent(error);
     }
@@ -655,9 +755,35 @@ export function createGatedDaemonPipelineDefinitionRoute(
         revision: CORE_PIPELINE_DEFINITION_PREPARED_IMPORT_REVISION,
       });
     },
-    receiptGet: () => receiptUnsupported(),
-    receiptUnpin: () => receiptUnsupported(),
-    receiptRecordRecovered: () => receiptUnsupported(),
+    receiptGet: async (params, callOptions) =>
+      (
+        await receiptOwner(
+          'core.pipeline.definition.receipt.get',
+          callOptions?.signal,
+        )
+      ).query('core.pipeline.definition.receipt.get', params, callOptions),
+    receiptUnpin: async (params, callOptions) => {
+      const client = await receiptOwner(
+        'core.pipeline.definition.receipt.unpin',
+        callOptions?.signal,
+      );
+      return client.instruction(
+        'core.pipeline.definition.receipt.unpin',
+        params,
+        definitionSendOptions(callOptions, client),
+      );
+    },
+    receiptRecordRecovered: async (params, callOptions) => {
+      const client = await receiptOwner(
+        'core.pipeline.definition.receipt.recordRecovered',
+        callOptions?.signal,
+      );
+      return client.instruction(
+        'core.pipeline.definition.receipt.recordRecovered',
+        params,
+        definitionSendOptions(callOptions, client),
+      );
+    },
   };
 }
 
@@ -741,6 +867,7 @@ export function getDesktopPipelineDefinitionRoute():
       },
       import: (params, callOptions) => importRoute.import(params, callOptions),
       importRevision: () => importRoute.importRevision(),
+      receiptOwner: getDaemonPipelineOwnerClient,
       // Opens the owner subscription again when an earlier open failed, as
       // one that raced the daemon's start does.
       ownerReady: () =>

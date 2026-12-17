@@ -15,6 +15,7 @@ export {
   type DaemonPipelineDefinitionSourcesLoader,
   type DaemonPipelineDefinitionWriter,
 } from './daemon-definitions';
+export { saveCreatedPipelineLink } from './created-share-link';
 export { isDaemonPipelineDefinitionOwner } from './core-pipeline-definitions';
 export {
   createPipelineLocalMetadataFence,

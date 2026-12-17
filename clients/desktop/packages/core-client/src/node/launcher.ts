@@ -1,4 +1,7 @@
-import { CANOPY_DAEMON_EXIT_ENDPOINT_REPAIR_REQUIRED } from '@canopy/core-transport';
+import {
+  CANOPY_DAEMON_EXIT_ENDPOINT_REPAIR_REQUIRED,
+  canopyDataFolderEvidenceFromExitCode,
+} from '@canopy/core-transport';
 import { CANOPY_CLIENT_PROTOCOL_VERSIONS, CanopyClientError } from '../errors';
 import { toCanopyInitializeError } from '../handshake';
 import type {
@@ -63,8 +66,17 @@ export interface CanopyDaemonLaunchOptions<T> {
   readonly dispose: (value: T) => void | PromiseLike<void>;
   /** Gets a redacted release failure that left the client or earlier error primary; throws are ignored. */
   readonly onClaimReleaseError?: (error: CanopyClientError) => void;
-  /** One deadline for every phase; defaults to 30000 ms. */
+  /**
+   * The budget before a spawn, then again from the spawn on, so pre-spawn
+   * work never eats the child's startup time (CAN-9855); defaults to 30000
+   * ms. A launch spends at most twice this, plus any `beforeSpawn` budget.
+   */
   readonly timeoutMs?: number;
+  /**
+   * Called once this launch spawned its child, after the budget restarts.
+   * Never called for an adopted child. Throws are ignored.
+   */
+  readonly onSpawn?: () => void;
   /** Fixed re-probe interval; defaults to 100 ms. */
   readonly probeIntervalMs?: number;
   /** Bounds each cleanup that outlives a failed launch; defaults to 5000 ms. */
@@ -94,7 +106,7 @@ export interface CanopyDaemonBeforeSpawn {
 export interface CanopyDaemonLaunchResult<T> {
   readonly value: T;
   readonly descriptor: CanopyRuntimeDescriptor;
-  /** Whether this call spawned the daemon it attached to. */
+  /** Whether this host spawned the daemon it attached to, an adopted one included. */
   readonly started: boolean;
   /** Present only for a host requesting the inherited channel; never implies endpoint access. */
   readonly migration?: 'launcher' | 'not_launcher';
@@ -128,16 +140,26 @@ const ambiguousClaim = (
 };
 const exitedBeforeReady = (
   exit?: Awaited<CanopySpawnedDaemon['exited']>,
-): CanopyClientError =>
-  exit?.code === CANOPY_DAEMON_EXIT_ENDPOINT_REPAIR_REQUIRED &&
-  exit.signal === null
-    ? canopyEndpointRepairRequiredError()
-    : canopyDaemonRefusalError(
-        'exited_before_ready',
-        'Core exited before it was ready.',
-        'unavailable',
-        canopyLaunchDetails({ exitCode: exit?.code, signal: exit?.signal }),
+): CanopyClientError => {
+  if (exit?.signal === null) {
+    if (exit.code === CANOPY_DAEMON_EXIT_ENDPOINT_REPAIR_REQUIRED)
+      return canopyEndpointRepairRequiredError();
+    const dataFolderEvidence = canopyDataFolderEvidenceFromExitCode(exit.code);
+    if (dataFolderEvidence)
+      return canopyDaemonRefusalError(
+        'data_folder_mismatch',
+        'Core refused the data folder: it appears to have been copied or moved from another install.',
+        'failed_precondition',
+        canopyLaunchDetails({ exitCode: exit.code, dataFolderEvidence }),
       );
+  }
+  return canopyDaemonRefusalError(
+    'exited_before_ready',
+    'Core exited before it was ready.',
+    'unavailable',
+    canopyLaunchDetails({ exitCode: exit?.code, signal: exit?.signal }),
+  );
+};
 
 const readTokenDetails = canopyLaunchStepDetails('read_token');
 const tokenReadFailed = (): CanopyClientError =>
@@ -279,6 +301,132 @@ async function launch<T>(
     })();
     return rollback;
   };
+  // CAN-9855: a child that is still starting when time runs out keeps running
+  // for a later launch to adopt; stopping it would restart any one-time
+  // recovery on every launch. Only a host that can retain it opts in.
+  let adopted = false;
+  let retained = false;
+  /** This launch's own failure, once it has one. */
+  let launchFailure: unknown;
+  /** The claim this launch's own child was spawned with, if any. */
+  let spawnClaim: CanopyStartupClaimHandle | undefined;
+  const timedOut = (): boolean => {
+    // A caller abort wins over an earlier deadline: W5 recovery or quit
+    // aborting after the deadline must never leave a child kept.
+    if (options.signal?.aborted) {
+      const reason: unknown = options.signal.reason;
+      return (
+        reason instanceof CanopyClientError &&
+        reason.payload.kind === 'deadline_exceeded'
+      );
+    }
+    return deadline.failure?.payload.kind === 'deadline_exceeded';
+  };
+  /**
+   * Frees the claim a kept child was spawned with, once the host confirmed
+   * it stopped before ever being committed (CAN-9855); a claim it adopted
+   * belongs to a dead process by then.
+   */
+  const keptClaimRelease = (): (() => Promise<void>) | undefined => {
+    const held = spawnClaim;
+    if (!claim || !held) return undefined;
+    return async (): Promise<void> => {
+      const scope = new Deadline(config.cleanupMs);
+      try {
+        const result = await scope.run(
+          (signal) => claim.release(held, signal),
+          fixed('Core startup claim release failed.'),
+        );
+        if (result === 'ambiguous') throw ambiguousClaim();
+      } catch (error) {
+        const failure = typed('Core startup claim release failed.')(error);
+        void Promise.resolve(failure)
+          .then(options.onClaimReleaseError)
+          .then(ignore, ignore);
+      } finally {
+        scope.dispose();
+      }
+    };
+  };
+  const settleChild = async (owned: CanopySpawnedDaemon): Promise<void> => {
+    if (retained) return;
+    // Only a timeout keeps a child, and never one whose stop was requested.
+    if (supervisor.retainDaemon && !rollback && !exited && timedOut()) {
+      try {
+        supervisor.retainDaemon(
+          owned,
+          adopted ? undefined : keptClaimRelease(),
+        );
+        retained = true;
+        return;
+      } catch {
+        // The host keeps one child at a time: stop this one, as before.
+      }
+    }
+    if (adopted) {
+      // Another launch committed or stopped it, or its host reaps it on exit.
+      if (supervisor.retainedDaemon?.()?.daemon !== owned) return;
+      // Others may still be waiting on it: only this launch's own failure
+      // (a refused attach, not a timeout or a cancellation) stops it. Quit
+      // and W5 recovery stop it through the host.
+      if (!launchFailure || deadline.failure || timedOut()) return;
+    }
+    await rollbackChild(owned);
+  };
+  const watchExit = (owned: CanopySpawnedDaemon): void => {
+    owned.exited.then((result) => {
+      observeExit(result);
+      if (!claim && deadline.isBeforeExpiration())
+        unclaimedExitBeforeDeadline = true;
+    }, ignore);
+  };
+  const spawnStop = new AbortController();
+  if (supervisor.retainDaemon) {
+    // The spawn port stops its child when this signal aborts; a retaining
+    // host only stops one whose spawn is still pending.
+    const stopPendingSpawn = (): void => {
+      if (!child) spawnStop.abort(deadline.signal.reason);
+    };
+    deadline.signal.addEventListener('abort', stopPendingSpawn, { once: true });
+  }
+  // Read synchronously: a kept child's exit can't clear it in between.
+  const kept = supervisor.retainedDaemon?.();
+  if (kept && !kept.expired) {
+    child = kept.daemon;
+    adopted = true;
+    watchExit(kept.daemon);
+  }
+  /**
+   * Stops a kept child past the host's bound before this launch spawns, or
+   * adopts it when it already serves its endpoint.
+   */
+  const replaceExpired = async (): Promise<void> => {
+    if (!kept?.expired) return;
+    const stale = kept.daemon;
+    const state = await deadline.run(
+      (signal) =>
+        classifyCanopyDescriptor({
+          source,
+          supervisor,
+          protocolVersions: config.versions,
+          secureStorageLayout: options.secureStorageLayout,
+          signal,
+        }),
+      typed('Core discovery failed.'),
+    );
+    if (state.kind === 'live' && state.descriptor.pid === stale.pid) {
+      child = stale;
+      adopted = true;
+      watchExit(stale);
+      return;
+    }
+    const failed = fixed('Core cleanup failed.');
+    await deadline.run(
+      (signal) => supervisor.terminateDaemon(stale, signal),
+      failed,
+    );
+    await deadline.run(() => stale.exited, failed);
+  };
 
   // The latest probe found a live descriptor without its token.
   let tokenAbsent = false;
@@ -308,12 +456,21 @@ async function launch<T>(
         typed('Core attach failed.'),
         (pending) => void pending.then(options.dispose).then(ignore, ignore),
       );
-      const started = !exited && child?.pid === descriptor.pid;
-      if (started && child) {
+      // A kept child this host spawned is committed by whichever launch
+      // reaches it, so a later launch never stops a serving one (CAN-9855).
+      const keptChild = supervisor.retainedDaemon?.()?.daemon;
+      const serving =
+        !exited && child?.pid === descriptor.pid
+          ? child
+          : keptChild?.pid === descriptor.pid
+            ? keptChild
+            : undefined;
+      const started = serving !== undefined;
+      if (serving) {
         try {
           deadline.signal.throwIfAborted();
-          supervisor.commitDaemon?.(child, deadline.signal);
-          committed = true;
+          supervisor.commitDaemon?.(serving, deadline.signal);
+          if (serving === child) committed = true;
         } catch {
           await options.dispose(value);
           throw canopyConnectError(
@@ -438,7 +595,7 @@ async function launch<T>(
                 .spawnDaemon({
                   executable: options.daemon.executable,
                   args: config.args,
-                  signal,
+                  signal: supervisor.retainDaemon ? spawnStop.signal : signal,
                   ...(handle ? { claimHandle: handle } : {}),
                 })
                 .catch((error: unknown) => {
@@ -450,11 +607,15 @@ async function launch<T>(
                 })),
             fixed('Core launch failed.', canopyLaunchDetails),
           );
-          child.exited.then((result) => {
-            observeExit(result);
-            if (!claim && deadline.isBeforeExpiration())
-              unclaimedExitBeforeDeadline = true;
-          }, ignore);
+          watchExit(child);
+          spawnClaim = handle;
+          // The child's startup budget starts now, not at the claim.
+          deadline.restart(config.timeoutMs);
+          try {
+            options.onSpawn?.();
+          } catch {
+            // An observer never fails the launch.
+          }
         } else if (!claim) {
           if (!unclaimedSpawnLeases.has(options.dataRootHash)) {
             lease = Symbol('unclaimed spawn lease');
@@ -500,8 +661,11 @@ async function launch<T>(
         if (result === 'ambiguous') throw ambiguousClaim();
       };
       try {
-        if (late) child = late;
-        if (child && !committed) await rollbackChild(child);
+        // A late child never started its budget: it is stopped, not retained.
+        if (late) {
+          child = late;
+          await rollbackChild(late);
+        } else if (child && !committed) await settleChild(child);
         const releaseDeadline = (cleanup = new Deadline(config.cleanupMs));
         const releaseOwned = async (): Promise<void> => {
           try {
@@ -549,6 +713,7 @@ async function launch<T>(
   };
 
   try {
+    await replaceExpired();
     for (;;) {
       const pending = discover();
       pending.catch(ignore);
@@ -568,6 +733,7 @@ async function launch<T>(
       await deadline.sleep(config.probeMs);
     }
   } catch (error) {
+    launchFailure = error;
     // No attachable winner in time: report the child's exit, as with a claim.
     const { failure } = deadline;
     if (
@@ -605,7 +771,7 @@ async function launch<T>(
     throw error;
   } finally {
     try {
-      if (child && !committed) await rollbackChild(child);
+      if (child && !committed) await settleChild(child);
     } finally {
       deadline.dispose();
     }

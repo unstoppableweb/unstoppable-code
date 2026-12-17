@@ -274,10 +274,12 @@ async function readInDaemon<O extends CapabilitySetupReadOperation>(
   method: O,
   params: CapabilitySetupReadParams<O>,
   inProcess: () => Promise<unknown>,
+  failClosed = false,
 ): Promise<unknown> {
   const accountId = (await currentRecommendationAccount())?.accountId;
+  const options = failClosed ? { failClosed: true } : undefined;
   return accountId
-    ? readCapabilitySetupInDaemon(method, params, accountId, inProcess)
+    ? readCapabilitySetupInDaemon(method, params, accountId, inProcess, options)
     : inProcess();
 }
 
@@ -291,6 +293,7 @@ async function writeInDaemon<O extends CapabilitySetupWriteOperation>(
   params: CapabilitySetupWriteParams<O> & {
     readonly _meta: { readonly idempotencyKey: string };
   },
+  failClosed = false,
 ): Promise<unknown> {
   const inProcess = (): Promise<unknown> =>
     withWebCoreClient(async (client) => {
@@ -298,10 +301,30 @@ async function writeInDaemon<O extends CapabilitySetupWriteOperation>(
       return client.instruction(method, params as never);
     });
   const accountId = (await currentRecommendationAccount())?.accountId;
+  const options = failClosed ? { failClosed: true } : undefined;
   return accountId
-    ? writeCapabilitySetupInDaemon(method, params, accountId, inProcess)
+    ? writeCapabilitySetupInDaemon(
+        method,
+        params,
+        accountId,
+        inProcess,
+        options,
+      )
     : inProcess();
 }
+
+const readSettingsInDaemon = <O extends CapabilitySetupReadOperation>(
+  method: O,
+  params: CapabilitySetupReadParams<O>,
+  inProcess: () => Promise<unknown>,
+): Promise<unknown> => readInDaemon(method, params, inProcess, true);
+
+const writeSettingsInDaemon = <O extends CapabilitySetupWriteOperation>(
+  method: O,
+  params: CapabilitySetupWriteParams<O> & {
+    readonly _meta: { readonly idempotencyKey: string };
+  },
+): Promise<unknown> => writeInDaemon(method, params, true);
 
 const NOT_OFFERED = Symbol('not offered');
 
@@ -456,7 +479,7 @@ async function readRecommendedConnectorCandidates(
 ): Promise<CatalogRecommendedConnectorCandidatesResult> {
   const candidatesMethod = 'core.catalog.recommendedConnectors.candidates';
   return CatalogRecommendedConnectorCandidatesResultSchema.parse(
-    await readInDaemon(candidatesMethod, params, () =>
+    await readSettingsInDaemon(candidatesMethod, params, () =>
       withWebCoreClient(async (client) => {
         requireOperation(client, candidatesMethod);
         return client.query(candidatesMethod, params);
@@ -475,7 +498,7 @@ export function createWebCoreOrganizationDefaultsSettingsCalls(): OrganizationDe
     recommendedConnectors: async (params) => {
       const listMethod = 'core.catalog.recommendedConnectors.organization.list';
       return CatalogOrganizationRecommendedConnectorsListResultSchema.parse(
-        await readInDaemon(listMethod, params, () =>
+        await readSettingsInDaemon(listMethod, params, () =>
           withWebCoreClient(async (client) => {
             requireOperation(client, listMethod);
             return client.query(listMethod, params);
@@ -485,7 +508,7 @@ export function createWebCoreOrganizationDefaultsSettingsCalls(): OrganizationDe
     },
     updateRecommendedConnectorProjects: async ({ idempotencyKey, ...params }) =>
       CatalogRecommendedConnectorProjectsUpdateResultSchema.parse(
-        await writeInDaemon(
+        await writeSettingsInDaemon(
           'core.catalog.recommendedConnectors.projects.update',
           { ...params, _meta: { idempotencyKey } },
         ),
@@ -493,7 +516,7 @@ export function createWebCoreOrganizationDefaultsSettingsCalls(): OrganizationDe
     read: async (organizationId) => {
       const method = 'core.catalog.organizationDefaults.get';
       return CatalogOrganizationDefaultsGetResultSchema.parse(
-        await readInDaemon(method, { organizationId }, () =>
+        await readSettingsInDaemon(method, { organizationId }, () =>
           withWebCoreClient(async (client) => {
             requireOperation(client, method);
             return client.query(method, { organizationId });
@@ -510,7 +533,7 @@ export function createWebCoreOrganizationDefaultsSettingsCalls(): OrganizationDe
       suggestedBots,
       idempotencyKey,
     }) =>
-      writeInDaemon('core.catalog.organizationDefaults.update', {
+      writeSettingsInDaemon('core.catalog.organizationDefaults.update', {
         organizationId,
         expectedRevision,
         items: [...items],
@@ -565,7 +588,7 @@ export function createWebCoreProjectSetupSettingsCalls(): ProjectSetupSettingsCa
     read: async (projectId) => {
       const method = 'core.catalog.projectSetup.get';
       return CatalogProjectSetupGetResultSchema.parse(
-        await readInDaemon(method, { projectId }, () =>
+        await readSettingsInDaemon(method, { projectId }, () =>
           withWebCoreClient(async (client) => {
             requireOperation(client, method);
             return client.query(method, { projectId });
@@ -580,7 +603,7 @@ export function createWebCoreProjectSetupSettingsCalls(): ProjectSetupSettingsCa
       dismissedRecommendations,
       ...input
     }) =>
-      writeInDaemon('core.catalog.projectSetup.update', {
+      writeSettingsInDaemon('core.catalog.projectSetup.update', {
         ...input,
         added: [...added],
         removed: [...removed],

@@ -7,6 +7,10 @@ import {
   type CanopyHandlerContext,
   type RuntimeModule,
 } from '@canopy/core-runtime';
+import {
+  TURN_MODEL_POLICY_BLOCKED_MESSAGE,
+  type TurnModelPolicyCheck,
+} from '@canopy/core-runtime/node/agent/turn-model-policy';
 import type { ChatStateTransactionContext } from '@canopy/core-runtime/node/chat/state/services/chat-state-contracts';
 import type { ChatStateV2Repository } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
 import {
@@ -24,7 +28,16 @@ import {
   type CoreChatTurnLaunchRefusal,
   type CoreChatTurnLaunchResult,
 } from '@canopy/protocol/canopy-core';
+import {
+  CODE_REVIEW_CHAT_PROJECT_ID,
+  isBotProjectId,
+  PIPELINE_EDITOR_PROJECT_ID,
+  PLAN_EXPLORE_CHAT_PROJECT_ID,
+  STANDALONE_CHAT_PROJECT_ID,
+} from '@canopy/protocol/chat-targets';
+import type { WorkOwner } from '@canopy/protocol/llm-gateway';
 import { stableStringify } from '@canopy/protocol/plans';
+import { parseWorkspaceContext } from '@canopy/protocol/workspace-context';
 import type { DaemonChatFileRoots } from './chat-host-file-roots';
 import {
   resolveLaunchLiveShareQuote,
@@ -188,7 +201,10 @@ export function chatTurnLaunchRefused(
           ? 'conflict'
           : 'failed_precondition',
     code: REFUSED_CODE,
-    message: 'The chat turn launch was refused.',
+    message:
+      reason === 'model_policy_blocked'
+        ? TURN_MODEL_POLICY_BLOCKED_MESSAGE
+        : 'The chat turn launch was refused.',
     details: { reason },
     retry: { kind: 'never' },
   });
@@ -299,6 +315,7 @@ export interface DaemonChatTurnAttemptsOptions {
   readonly getRepository: () => ChatStateV2Repository | undefined;
   readonly fileRoots?: DaemonChatFileRoots;
   readonly facts?: DaemonChatTurnAttemptFacts;
+  readonly modelPolicy?: TurnModelPolicyCheck;
   readonly handoff?: DaemonChatTurnHandoff;
   /** CAN-10172: the comments an attached live share message is read from. */
   readonly liveShareQuotes?: DaemonLiveShareQuotes;
@@ -359,6 +376,10 @@ type LaunchInput = {
   readonly admissionGeneration: number;
   readonly launchRequestId: string;
   readonly intent: CoreChatTurnLaunchIntent;
+  readonly fromQueue?: boolean;
+  readonly precheckedModel?: string | null;
+  readonly signal?: AbortSignal;
+  readonly markDispatched?: (() => void) | undefined;
 };
 
 /**
@@ -388,6 +409,40 @@ async function userText(
   );
   if (queued) return queued.request.text;
   throw chatTurnLaunchRefused('not_admitted');
+}
+
+const SENTINELS: ReadonlySet<string> = new Set([
+  STANDALONE_CHAT_PROJECT_ID,
+  PLAN_EXPLORE_CHAT_PROJECT_ID,
+  CODE_REVIEW_CHAT_PROJECT_ID,
+  PIPELINE_EDITOR_PROJECT_ID,
+]);
+const LIVE_STATUSES: ReadonlySet<string> = new Set([
+  'starting',
+  'streaming',
+  'awaiting_input',
+  'completing',
+]);
+
+/** Direct sends defer workspace/nav lookup to main (`undefined`); isolated/sentinel/malformed fail closed (`null`). */
+function resolveLaunchPolicyOwners(
+  projectId: string,
+  tab: { readonly executionContext?: string } | undefined,
+  isolateNav: boolean,
+): readonly (WorkOwner | null | undefined)[] {
+  if (!tab || SENTINELS.has(projectId)) return [null];
+  const ctx: unknown = tab.executionContext;
+  const tabOwner =
+    ctx === undefined
+      ? undefined
+      : typeof ctx === 'string'
+        ? parseWorkspaceContext(ctx)
+        : null;
+  if (tabOwner === null) return [null];
+  const org = tabOwner?.kind === 'organization' ? tabOwner : undefined;
+  if (isolateNav) return org ? [org, null] : [null];
+  if (isBotProjectId(projectId)) return [org ?? { kind: 'personal' }];
+  return org ? [org, undefined] : [undefined];
 }
 
 /** The intent's stable digest; the replay key binds it. */
@@ -491,6 +546,7 @@ export function createDaemonChatTurnAttempts(
     }
   };
   const turns = new Map<string, Promise<unknown>>();
+  const preflights = new Map<string, Promise<unknown>>();
 
   /** Runs `run` after every earlier turn of this attempt settles. */
   const exclusive = <T>(
@@ -505,7 +561,23 @@ export function createDaemonChatTurnAttempts(
     });
     return next;
   };
-
+  const acquirePreflight = async (key: string): Promise<() => void> => {
+    const prev = preflights.get(key) ?? Promise.resolve();
+    let release = (): void => undefined;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const tail = prev.then(() => gate);
+    preflights.set(key, tail);
+    await prev;
+    let done = false;
+    return (): void => {
+      if (done) return;
+      done = true;
+      release();
+      if (preflights.get(key) === tail) preflights.delete(key);
+    };
+  };
   const requireRepository = (): ChatStateV2Repository => {
     const repository = options.getRepository();
     if (!repository)
@@ -571,6 +643,51 @@ export function createDaemonChatTurnAttempts(
       throw chatTurnLaunchRefused('native_auth');
   };
 
+  const assertActive = (s?: AbortSignal): void => {
+    if (!s?.aborted) return;
+    throw new CanopyOperationError({
+      kind: 'cancelled',
+      message: 'The chat turn launch was cancelled.',
+      retry: { kind: 'never' },
+    });
+  };
+  type PolicyOutcome =
+    | { ok: true; model: string | null }
+    | {
+        ok: false;
+        reason: 'model_policy_blocked' | 'model_policy_unavailable';
+      };
+  const checkModelPolicy = async (
+    repo: ChatStateV2Repository,
+    input: Pick<LaunchInput, 'scope' | 'chatId' | 'intent' | 'signal'>,
+    isolateNav: boolean,
+  ): Promise<PolicyOutcome> => {
+    assertActive(input.signal);
+    const check = options.modelPolicy;
+    const state = check
+      ? await repo
+          .getState(input.scope, { chatIds: [input.chatId] })
+          .catch(() => undefined)
+      : undefined;
+    if (!check || !state)
+      return { ok: false, reason: 'model_policy_unavailable' };
+    const found = state.tabsFile.tabs.find((t) => t.id === input.chatId);
+    const tab = found && found.kind !== 'file' ? found : undefined;
+    const raw = input.intent.model.selectedModelId ?? tab?.model ?? null;
+    const pid = input.scope.projectId;
+    const owners = resolveLaunchPolicyOwners(pid, tab, isolateNav);
+    const o = { workspaceId: pid, signal: input.signal };
+    assertActive(input.signal);
+    const settled = await Promise.allSettled(
+      owners.map((w) => check(raw, w, o)),
+    );
+    assertActive(input.signal);
+    if (settled.some((r) => r.status === 'fulfilled' && r.value === 'blocked'))
+      return { ok: false, reason: 'model_policy_blocked' };
+    if (settled.some((r) => r.status !== 'fulfilled' || r.value !== 'allowed'))
+      return { ok: false, reason: 'model_policy_unavailable' };
+    return { ok: true, model: typeof raw === 'string' ? raw.trim() : null };
+  };
   const disposition = (
     record: ChatTurnLaunchAttemptRecord,
   ): DaemonChatTurnLaunchResult => {
@@ -642,6 +759,74 @@ export function createDaemonChatTurnAttempts(
       },
     );
     return staged;
+  };
+
+  /** Atomically retire a policy-refused parked row (re-checks wake/live turn, strips durable queue fields). */
+  const retireParked = async (
+    repository: ChatStateV2Repository,
+    key: DaemonChatTurnAttemptKey,
+    attemptRef: string,
+    queueEntryId: string,
+    reason: 'model_policy_blocked' | 'model_policy_unavailable',
+  ): Promise<
+    | { kind: 'settled' | 'blocked'; record: ChatTurnLaunchAttemptRecord }
+    | undefined
+  > => {
+    let outcome:
+      | { kind: 'settled' | 'blocked'; record: ChatTurnLaunchAttemptRecord }
+      | undefined;
+    await repository.transactWith(
+      key.scope,
+      (current, _revision, transaction) => {
+        const view = transaction.turnLaunchAttempts;
+        const r = view?.find(attemptRef);
+        if (!view || r?.state !== 'parked') return [];
+        const rt = current.runtimeByChatId[key.chatId];
+        if (
+          options.wakeBlocker?.(key) ||
+          rt?.turn?.current !== undefined ||
+          (rt?.status !== undefined && LIVE_STATUSES.has(rt.status))
+        ) {
+          outcome = { kind: 'blocked', record: r };
+          return [];
+        }
+        outcome = {
+          kind: 'settled',
+          record: view.put({ ...r, state: 'rejected', reason }),
+        };
+        const eid = r.queueEntryId ?? queueEntryId;
+        const drop = (x: NonNullable<typeof rt>): NonNullable<typeof rt> => ({
+          ...x,
+          queuedMessageIds: (x.queuedMessageIds ?? []).filter(
+            (id) => id !== eid,
+          ),
+          ...(x.queuedMessages
+            ? { queuedMessages: x.queuedMessages.filter((q) => q.id !== eid) }
+            : {}),
+        });
+        let patched = false;
+        const next = [
+          ...options.endTurn(current, key.chatId, key.messageId, 'failed'),
+        ].map((m) =>
+          m.type === 'runtime.patched' && m.chatId === key.chatId
+            ? ((patched = true), { ...m, runtime: drop(m.runtime) })
+            : m,
+        );
+        if (!patched && rt)
+          next.push({
+            type: 'runtime.patched',
+            chatId: key.chatId,
+            runtime: drop(rt),
+          });
+        return next;
+      },
+      {
+        source: 'renderer-command',
+        mutationId: `turn-launch:${attemptRef}:${randomUUID()}`,
+        chatIds: [key.chatId],
+      },
+    );
+    return outcome;
   };
 
   /**
@@ -776,6 +961,18 @@ export function createDaemonChatTurnAttempts(
     input: LaunchInput,
     claimRace = false,
   ): Promise<DaemonChatTurnLaunchResult> => {
+    const unlock = await acquirePreflight(input.attemptRef);
+    try {
+      return await launchAttemptBody(input, claimRace, unlock);
+    } finally {
+      unlock();
+    }
+  };
+  const launchAttemptBody = async (
+    input: LaunchInput,
+    claimRace: boolean,
+    unlock: () => void,
+  ): Promise<DaemonChatTurnLaunchResult> => {
     const repository = requireRepository();
     // Gate 3: lookup only; a miss never reaches the claim.
     const view = await readAttempts(repository, input.scope);
@@ -816,9 +1013,37 @@ export function createDaemonChatTurnAttempts(
     };
     const identity = await bindCwd(input.scope, input.intent.cwdRootId);
     await requireFacts(attempt, input.intent);
+    const prior = view
+      .toLedger()
+      .records.some(
+        (r) =>
+          r.chatId === input.chatId &&
+          r.messageId === input.messageId &&
+          r.attemptRef !== record.attemptRef,
+      );
+    const iso = Boolean(
+      input.fromQueue ||
+      record.queueEntryId ||
+      prior ||
+      input.launchRequestId.startsWith('resume-'),
+    );
+    const checked =
+      input.precheckedModel !== undefined
+        ? input.precheckedModel
+        : await checkModelPolicy(repository, input, iso).then((r) => {
+            if (!r.ok) throw chatTurnLaunchRefused(r.reason);
+            return r.model;
+          });
+    const m = input.intent.model;
+    const effectiveIntent: CoreChatTurnLaunchIntent =
+      checked !== null && checked !== m.selectedModelId
+        ? { ...input.intent, model: { ...m, selectedModelId: checked } }
+        : input.intent;
     // CAN-10172: the prompt, read before the claim, for its attached live
     // share message; a failed read, or no prompt, leaves it unclaimed.
     const text = options.handoff ? await userText(repository, input) : '';
+    assertActive(input.signal);
+    input.markDispatched?.();
     // Gate 8: admitted -> claimed, once; the losing racer rereads.
     const turnRunId = randomUUID();
     const claimed = await transition(repository, input, (current) =>
@@ -826,9 +1051,8 @@ export function createDaemonChatTurnAttempts(
         ? {
             ...current,
             state: 'claimed',
-            // L2-1': the intent stays on the record, so a provider Stop's
-            // resume relaunches with the same settings.
-            intent: input.intent,
+            // L2-1': keep the frozen checked model for resume; claim.intentDigest keeps input.intent for replay.
+            intent: effectiveIntent,
             claim: {
               launchRequestId: input.launchRequestId,
               intentDigest: digest,
@@ -837,9 +1061,13 @@ export function createDaemonChatTurnAttempts(
           }
         : undefined,
     );
-    if (!claimed) return launchAttempt(input, true);
+    if (!claimed) {
+      unlock();
+      return launchAttempt(input, true);
+    }
     tally.claimed += 1;
     inFlight.add(record.attemptRef);
+    unlock();
     try {
       return await exclusive(record.attemptRef, async () => {
         // A Stop that landed first ends the attempt: no hand-off.
@@ -864,7 +1092,7 @@ export function createDaemonChatTurnAttempts(
             input.scope,
             current,
             woken.turnId,
-            input.intent,
+            effectiveIntent,
           );
         // Gate 9: the identity is rechecked before the handoff.
         const recheck = await bindCwd(
@@ -890,7 +1118,7 @@ export function createDaemonChatTurnAttempts(
             input.scope,
             current,
             late.turnId,
-            input.intent,
+            effectiveIntent,
           );
         if (handoff) tally.dispatched += 1;
         const outcome = handoff
@@ -898,7 +1126,7 @@ export function createDaemonChatTurnAttempts(
               key: attempt,
               attemptRef: record.attemptRef,
               turnRunId,
-              intent: input.intent,
+              intent: effectiveIntent,
               liveShareQuote,
             })
           : 'harness_unavailable';
@@ -1037,6 +1265,8 @@ export function createDaemonChatTurnAttempts(
         admissionGeneration: params.receipt.admissionGeneration,
         launchRequestId: params.launchRequestId,
         intent: params.intent,
+        signal: context.signal,
+        markDispatched: context.markDispatched,
       });
     },
     launchQueued: async (key, queueEntryId) => {
@@ -1053,26 +1283,84 @@ export function createDaemonChatTurnAttempts(
         record.queueEntryId !== queueEntryId
       )
         throw chatTurnLaunchRefused('not_admitted');
+      let precheckedModel: string | null | undefined;
       if (record.state === 'parked') {
-        // D3: a parked row drains only as g+1, once its wake turn settled.
-        if (
-          (options.ownershipKnown && !(await options.ownershipKnown(key))) ||
-          options.wakeBlocker?.(key)
-        )
-          return disposition(record);
-        record = await drainParked(repository, key.scope, record);
+        const read = (): Promise<ChatTurnLaunchAttemptRecord | undefined> =>
+          readAttempts(repository, key.scope).then((v) =>
+            v.forMessage(key.chatId, key.messageId),
+          );
+        const wait = async (): Promise<boolean> =>
+          Boolean(
+            (options.ownershipKnown && !(await options.ownershipKnown(key))) ||
+            options.wakeBlocker?.(key),
+          );
+        const unlock = await acquirePreflight(record.attemptRef);
+        try {
+          const cur = await read();
+          if (cur?.state !== 'parked') record = cur;
+          else if (await wait()) return disposition(cur);
+          else {
+            const p = CoreChatTurnLaunchIntentSchema.safeParse(cur.intent);
+            if (!p.success) throw chatTurnLaunchRefused('not_admitted');
+            const arg = { ...key, intent: p.data };
+            const checked = await checkModelPolicy(repository, arg, true);
+            const next = await read();
+            if (next?.state !== 'parked' || next.attemptRef !== cur.attemptRef)
+              record = next;
+            else if (await wait()) return disposition(next);
+            else if (!checked.ok) {
+              const res = await retireParked(
+                repository,
+                key,
+                next.attemptRef,
+                queueEntryId,
+                checked.reason,
+              );
+              if (res?.kind === 'blocked') return disposition(res.record);
+              if (res?.kind === 'settled') {
+                countRefused(checked.reason);
+                return disposition(res.record);
+              }
+              const after = await read();
+              if (
+                after?.claim &&
+                (after.attemptRef === next.attemptRef ||
+                  after.queueEntryId === queueEntryId)
+              )
+                return disposition(after);
+              throw chatTurnLaunchRefused(checked.reason);
+            } else {
+              record = await drainParked(repository, key.scope, next);
+              precheckedModel = checked.model;
+            }
+          }
+        } finally {
+          unlock();
+        }
       }
       const intent = CoreChatTurnLaunchIntentSchema.safeParse(record?.intent);
       if (!record || !intent.success)
         throw chatTurnLaunchRefused('not_admitted');
+      const launchRequestId = `queue:${queueEntryId}`;
+      if (record.claim) {
+        if (
+          record.claim.launchRequestId !== launchRequestId &&
+          record.state !== 'rejected' &&
+          record.state !== 'stopped'
+        )
+          throw chatTurnLaunchRefused('receipt_spent');
+        return disposition(record); // Policy already settled or passed before this claim was written.
+      }
       return launchAttempt({
         scope: key.scope,
         chatId: key.chatId,
         messageId: key.messageId,
         attemptRef: record.attemptRef,
         admissionGeneration: record.admissionGeneration,
-        launchRequestId: `queue:${queueEntryId}`,
+        launchRequestId,
         intent: intent.data,
+        fromQueue: true,
+        ...(precheckedModel !== undefined && { precheckedModel }),
       });
     },
     lookup: async (key) => {

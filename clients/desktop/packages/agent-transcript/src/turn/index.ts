@@ -109,6 +109,20 @@ export function chatTurnTimerId(turnId: string): string {
 }
 
 /**
+ * The user message that started the turn running in the foreground, the id
+ * the chat runtime's `activeTurn` carries and a typed steer names
+ * (CAN-10289). Undefined while idle or in background work, and for a turn
+ * with no user message of its own.
+ */
+export function foregroundTurnUserMessageId(
+  state: Pick<ChatTurnState, 'phase' | 'current'> | undefined,
+): string | undefined {
+  return state?.phase === 'foreground'
+    ? state.current?.userMessageId
+    : undefined;
+}
+
+/**
  * The display key of a wake's turn: its boundary row's id, and the key its
  * own turn diff is stored under (turn-state phases 40d and 40f).
  */

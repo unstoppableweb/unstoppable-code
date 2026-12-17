@@ -15,8 +15,8 @@
     {
       "path": "chat-storage-v2/scope.staging-<uuid>/transcripts/chat.turns.json.<uuid>.tmp",
       "bytes": 868,
-      "sha256": "0eefbb13621d60dece1a033276e9d26c3adff44a314d8e56227db83cc3fec7cf",
-      "text": "{\"version\":11,\"committedByteLength\":443,\"committedMessageCount\":3,\"turns\":[{\"id\":\"m0\",\"start\":0,\"end\":3,\"complete\":false,\"summary\":{\"messages\":0,\"thinking\":0,\"bash\":0,\"read\":0,\"readLines\":0,\"writeEdit\":0,\"plan\":0,\"fileEdit\":0,\"fileAdd\":0,\"fileDelete\":0,\"search\":0,\"grep\":0,\"web\":0,\"agent\":0,\"workflow\":0,\"tasks\":0,\"taskStop\":0,\"skills\":0,\"monitor\":0,\"claude\":0,\"scheduleWakeup\":0,\"askUser\":0,\"scriptOutput\":0,\"watcher\":0,\"canopy\":0,\"graph\":0,\"appAdvisor\":0,\"pipelineEditor\":0,\"computerUse\":0,\"mcp\":0,\"other\":0},\"outcomes\":{\"blocked\":0,\"failed\":0,\"interrupted\":0},\"deniedToolUseIds\":[],\"finalMessageIds\":[\"m1\",\"m2\"],\"files\":[],\"frame\":[0],\"frameTimer\":{\"id\":\"m0-implicit-turn-timer\",\"role\":\"system\",\"timestamp\":1e+21,\"blocks\":[{\"type\":\"turn_timer\",\"completedAt\":null}]},\"retained\":[0,1,2]}],\"checksum\":\"7df568e86a36d966cae1fbabec546968385a4e2fd96dcde937b2626263de6c14\"}"
+      "sha256": "41f416cd6ee12ddc4687bb2043a1a5453428a4f925abb40f4d5a59e3342a7c3f",
+      "text": "{\"version\":12,\"committedByteLength\":443,\"committedMessageCount\":3,\"turns\":[{\"id\":\"m0\",\"start\":0,\"end\":3,\"complete\":false,\"summary\":{\"messages\":0,\"thinking\":0,\"bash\":0,\"read\":0,\"readLines\":0,\"writeEdit\":0,\"plan\":0,\"fileEdit\":0,\"fileAdd\":0,\"fileDelete\":0,\"search\":0,\"grep\":0,\"web\":0,\"agent\":0,\"workflow\":0,\"tasks\":0,\"taskStop\":0,\"skills\":0,\"monitor\":0,\"claude\":0,\"scheduleWakeup\":0,\"askUser\":0,\"scriptOutput\":0,\"watcher\":0,\"canopy\":0,\"graph\":0,\"appAdvisor\":0,\"pipelineEditor\":0,\"computerUse\":0,\"mcp\":0,\"other\":0},\"outcomes\":{\"blocked\":0,\"failed\":0,\"interrupted\":0},\"deniedToolUseIds\":[],\"finalMessageIds\":[\"m1\",\"m2\"],\"files\":[],\"frame\":[0],\"frameTimer\":{\"id\":\"m0-implicit-turn-timer\",\"role\":\"system\",\"timestamp\":1e+21,\"blocks\":[{\"type\":\"turn_timer\",\"completedAt\":null}]},\"retained\":[0,1,2]}],\"checksum\":\"a311d0311b16f87f0a28df7b5b2a5b129b5c84a0817c4dc8d0e0cd7fc665bcb2\"}"
     },
     {
       "path": "chat-storage-v2/scope.staging-<uuid>/transcripts/sibling.<uuid>.rewrite.tmp",
@@ -33,8 +33,8 @@
     {
       "path": "chat-storage-v2/scope.staging-<uuid>/transcripts/sibling.turns.json.<uuid>.tmp",
       "bytes": 723,
-      "sha256": "2425d43abd0b2bc97f070cbe8f16ba100ab9ed089aaecf44ae1cdccacba0a61c",
-      "text": "{\"version\":11,\"committedByteLength\":84,\"committedMessageCount\":1,\"turns\":[{\"id\":\"s0\",\"start\":0,\"end\":1,\"complete\":false,\"summary\":{\"messages\":0,\"thinking\":0,\"bash\":0,\"read\":0,\"readLines\":0,\"writeEdit\":0,\"plan\":0,\"fileEdit\":0,\"fileAdd\":0,\"fileDelete\":0,\"search\":0,\"grep\":0,\"web\":0,\"agent\":0,\"workflow\":0,\"tasks\":0,\"taskStop\":0,\"skills\":0,\"monitor\":0,\"claude\":0,\"scheduleWakeup\":0,\"askUser\":0,\"scriptOutput\":0,\"watcher\":0,\"canopy\":0,\"graph\":0,\"appAdvisor\":0,\"pipelineEditor\":0,\"computerUse\":0,\"mcp\":0,\"other\":0},\"outcomes\":{\"blocked\":0,\"failed\":0,\"interrupted\":0},\"deniedToolUseIds\":[],\"finalMessageIds\":[],\"files\":[],\"frame\":[0],\"retained\":[0]}],\"checksum\":\"bf2b0087d1f0bb6f28de50dc9e02e5d879107c4154e75e31acb11ec83e207178\"}"
+      "sha256": "ec14d8c2d391f108e98b3704fbe3432e1d36411ae9eae78f3a1c02fd31926200",
+      "text": "{\"version\":12,\"committedByteLength\":84,\"committedMessageCount\":1,\"turns\":[{\"id\":\"s0\",\"start\":0,\"end\":1,\"complete\":false,\"summary\":{\"messages\":0,\"thinking\":0,\"bash\":0,\"read\":0,\"readLines\":0,\"writeEdit\":0,\"plan\":0,\"fileEdit\":0,\"fileAdd\":0,\"fileDelete\":0,\"search\":0,\"grep\":0,\"web\":0,\"agent\":0,\"workflow\":0,\"tasks\":0,\"taskStop\":0,\"skills\":0,\"monitor\":0,\"claude\":0,\"scheduleWakeup\":0,\"askUser\":0,\"scriptOutput\":0,\"watcher\":0,\"canopy\":0,\"graph\":0,\"appAdvisor\":0,\"pipelineEditor\":0,\"computerUse\":0,\"mcp\":0,\"other\":0},\"outcomes\":{\"blocked\":0,\"failed\":0,\"interrupted\":0},\"deniedToolUseIds\":[],\"finalMessageIds\":[],\"files\":[],\"frame\":[0],\"retained\":[0]}],\"checksum\":\"a0bc4c8f56b57a30a679384a56220cca28f58038ce0ca215b9ba6d21fda4ff4c\"}"
     },
     {
       "path": "chat-storage-v2/scope.staging-<uuid>/live-index.json.<uuid>.tmp",
@@ -410,8 +410,8 @@
     {
       "path": "chat-storage-v2/scope/transcripts/fresh.turns.json.<uuid>.tmp",
       "bytes": 857,
-      "sha256": "698ba107624e4654ac16f56e33d7dc3f1d1d19214e03ee8f6e8c4c68c6e2ba5c",
-      "text": "{\"version\":11,\"committedByteLength\":178,\"committedMessageCount\":2,\"turns\":[{\"id\":\"f0\",\"start\":0,\"end\":2,\"complete\":false,\"summary\":{\"messages\":0,\"thinking\":0,\"bash\":0,\"read\":0,\"readLines\":0,\"writeEdit\":0,\"plan\":0,\"fileEdit\":0,\"fileAdd\":0,\"fileDelete\":0,\"search\":0,\"grep\":0,\"web\":0,\"agent\":0,\"workflow\":0,\"tasks\":0,\"taskStop\":0,\"skills\":0,\"monitor\":0,\"claude\":0,\"scheduleWakeup\":0,\"askUser\":0,\"scriptOutput\":0,\"watcher\":0,\"canopy\":0,\"graph\":0,\"appAdvisor\":0,\"pipelineEditor\":0,\"computerUse\":0,\"mcp\":0,\"other\":0},\"outcomes\":{\"blocked\":0,\"failed\":0,\"interrupted\":0},\"deniedToolUseIds\":[],\"finalMessageIds\":[\"f1\"],\"files\":[],\"frame\":[0],\"frameTimer\":{\"id\":\"f0-implicit-turn-timer\",\"role\":\"system\",\"timestamp\":1,\"blocks\":[{\"type\":\"turn_timer\",\"completedAt\":null}]},\"retained\":[0,1]}],\"checksum\":\"23d6890579de0e3d2670be5f448d3ab88af06755c803af9496c87f288e7ba95d\"}"
+      "sha256": "3d7b35cee60c073b5c3d984ee0cd20373812d3f70ef6869c84ea0174dade913f",
+      "text": "{\"version\":12,\"committedByteLength\":178,\"committedMessageCount\":2,\"turns\":[{\"id\":\"f0\",\"start\":0,\"end\":2,\"complete\":false,\"summary\":{\"messages\":0,\"thinking\":0,\"bash\":0,\"read\":0,\"readLines\":0,\"writeEdit\":0,\"plan\":0,\"fileEdit\":0,\"fileAdd\":0,\"fileDelete\":0,\"search\":0,\"grep\":0,\"web\":0,\"agent\":0,\"workflow\":0,\"tasks\":0,\"taskStop\":0,\"skills\":0,\"monitor\":0,\"claude\":0,\"scheduleWakeup\":0,\"askUser\":0,\"scriptOutput\":0,\"watcher\":0,\"canopy\":0,\"graph\":0,\"appAdvisor\":0,\"pipelineEditor\":0,\"computerUse\":0,\"mcp\":0,\"other\":0},\"outcomes\":{\"blocked\":0,\"failed\":0,\"interrupted\":0},\"deniedToolUseIds\":[],\"finalMessageIds\":[\"f1\"],\"files\":[],\"frame\":[0],\"frameTimer\":{\"id\":\"f0-implicit-turn-timer\",\"role\":\"system\",\"timestamp\":1,\"blocks\":[{\"type\":\"turn_timer\",\"completedAt\":null}]},\"retained\":[0,1]}],\"checksum\":\"2ea0a8c120165826024b0752360a0c65281b6da0cd0792ba6195e8cef2b4a2b0\"}"
     },
     {
       "path": "chat-storage-v2/scope/pending-transcripts/<uuid>/0.jsonl",
@@ -438,8 +438,8 @@
     {
       "path": "chat-storage-v2/scope/transcripts/chat.turns.json.<uuid>.tmp",
       "bytes": 1561,
-      "sha256": "709ad5b1ea95e3c795346a115f8481b3873a0b2dbfd8b1e2f53987c98c2946e0",
-      "text": "{\"version\":11,\"committedByteLength\":172912,\"committedMessageCount\":5,\"turns\":[{\"id\":\"m0\",\"start\":0,\"end\":2,\"complete\":true,\"summary\":{\"messages\":0,\"thinking\":0,\"bash\":0,\"read\":0,\"readLines\":0,\"writeEdit\":0,\"plan\":0,\"fileEdit\":0,\"fileAdd\":0,\"fileDelete\":0,\"search\":0,\"grep\":0,\"web\":0,\"agent\":0,\"workflow\":0,\"tasks\":0,\"taskStop\":0,\"skills\":0,\"monitor\":0,\"claude\":0,\"scheduleWakeup\":0,\"askUser\":0,\"scriptOutput\":0,\"watcher\":0,\"canopy\":0,\"graph\":0,\"appAdvisor\":0,\"pipelineEditor\":0,\"computerUse\":0,\"mcp\":0,\"other\":0},\"outcomes\":{\"blocked\":0,\"failed\":0,\"interrupted\":0},\"deniedToolUseIds\":[],\"finalMessageIds\":[\"m1\"],\"files\":[],\"frame\":[0],\"frameTimer\":{\"id\":\"m0-implicit-turn-timer\",\"role\":\"system\",\"timestamp\":1,\"blocks\":[{\"type\":\"turn_timer\",\"completedAt\":1}]},\"retained\":[0,1]},{\"id\":\"p1\",\"start\":2,\"end\":5,\"complete\":false,\"summary\":{\"messages\":0,\"thinking\":0,\"bash\":0,\"read\":0,\"readLines\":0,\"writeEdit\":0,\"plan\":0,\"fileEdit\":0,\"fileAdd\":0,\"fileDelete\":0,\"search\":0,\"grep\":0,\"web\":0,\"agent\":0,\"workflow\":0,\"tasks\":0,\"taskStop\":0,\"skills\":0,\"monitor\":0,\"claude\":0,\"scheduleWakeup\":0,\"askUser\":0,\"scriptOutput\":0,\"watcher\":0,\"canopy\":0,\"graph\":0,\"appAdvisor\":0,\"pipelineEditor\":0,\"computerUse\":0,\"mcp\":0,\"other\":0},\"outcomes\":{\"blocked\":0,\"failed\":0,\"interrupted\":0},\"deniedToolUseIds\":[],\"finalMessageIds\":[\"a1\"],\"files\":[],\"frame\":[2],\"frameTimer\":{\"id\":\"p1-implicit-turn-timer\",\"role\":\"system\",\"timestamp\":2,\"blocks\":[{\"type\":\"turn_timer\",\"completedAt\":null}]},\"retained\":[2,3,4]}],\"checksum\":\"ddacc7f756a2cc7ef00dbd1c6e497ee90ed28d120585876f2b9b68b77e5cb614\"}"
+      "sha256": "9198e0ef25fceea0afca5033e662ffea31bc14a408af87e2a89691091162d1b6",
+      "text": "{\"version\":12,\"committedByteLength\":172912,\"committedMessageCount\":5,\"turns\":[{\"id\":\"m0\",\"start\":0,\"end\":2,\"complete\":true,\"summary\":{\"messages\":0,\"thinking\":0,\"bash\":0,\"read\":0,\"readLines\":0,\"writeEdit\":0,\"plan\":0,\"fileEdit\":0,\"fileAdd\":0,\"fileDelete\":0,\"search\":0,\"grep\":0,\"web\":0,\"agent\":0,\"workflow\":0,\"tasks\":0,\"taskStop\":0,\"skills\":0,\"monitor\":0,\"claude\":0,\"scheduleWakeup\":0,\"askUser\":0,\"scriptOutput\":0,\"watcher\":0,\"canopy\":0,\"graph\":0,\"appAdvisor\":0,\"pipelineEditor\":0,\"computerUse\":0,\"mcp\":0,\"other\":0},\"outcomes\":{\"blocked\":0,\"failed\":0,\"interrupted\":0},\"deniedToolUseIds\":[],\"finalMessageIds\":[\"m1\"],\"files\":[],\"frame\":[0],\"frameTimer\":{\"id\":\"m0-implicit-turn-timer\",\"role\":\"system\",\"timestamp\":1,\"blocks\":[{\"type\":\"turn_timer\",\"completedAt\":1}]},\"retained\":[0,1]},{\"id\":\"p1\",\"start\":2,\"end\":5,\"complete\":false,\"summary\":{\"messages\":0,\"thinking\":0,\"bash\":0,\"read\":0,\"readLines\":0,\"writeEdit\":0,\"plan\":0,\"fileEdit\":0,\"fileAdd\":0,\"fileDelete\":0,\"search\":0,\"grep\":0,\"web\":0,\"agent\":0,\"workflow\":0,\"tasks\":0,\"taskStop\":0,\"skills\":0,\"monitor\":0,\"claude\":0,\"scheduleWakeup\":0,\"askUser\":0,\"scriptOutput\":0,\"watcher\":0,\"canopy\":0,\"graph\":0,\"appAdvisor\":0,\"pipelineEditor\":0,\"computerUse\":0,\"mcp\":0,\"other\":0},\"outcomes\":{\"blocked\":0,\"failed\":0,\"interrupted\":0},\"deniedToolUseIds\":[],\"finalMessageIds\":[\"a1\"],\"files\":[],\"frame\":[2],\"frameTimer\":{\"id\":\"p1-implicit-turn-timer\",\"role\":\"system\",\"timestamp\":2,\"blocks\":[{\"type\":\"turn_timer\",\"completedAt\":null}]},\"retained\":[2,3,4]}],\"checksum\":\"0211eb7a96562ad3f41eab8458482b2f96ac94a9ed9650a63b990a360d9f5ac7\"}"
     },
     {
       "path": "chat-storage-v2/scope/live-index.json.<uuid>.tmp",
@@ -558,8 +558,8 @@
     {
       "path": "chat-storage-v2/scope/transcripts/imported.turns.json.<uuid>.tmp",
       "bytes": 857,
-      "sha256": "575a7d4e8aecc6d8085b44c0b33bbdeeb9e21a3019ad64163e31aef05cb8304e",
-      "text": "{\"version\":11,\"committedByteLength\":352,\"committedMessageCount\":2,\"turns\":[{\"id\":\"i0\",\"start\":0,\"end\":2,\"complete\":false,\"summary\":{\"messages\":0,\"thinking\":0,\"bash\":0,\"read\":0,\"readLines\":0,\"writeEdit\":0,\"plan\":0,\"fileEdit\":0,\"fileAdd\":0,\"fileDelete\":0,\"search\":0,\"grep\":0,\"web\":0,\"agent\":0,\"workflow\":0,\"tasks\":0,\"taskStop\":0,\"skills\":0,\"monitor\":0,\"claude\":0,\"scheduleWakeup\":0,\"askUser\":0,\"scriptOutput\":0,\"watcher\":0,\"canopy\":0,\"graph\":0,\"appAdvisor\":0,\"pipelineEditor\":0,\"computerUse\":0,\"mcp\":0,\"other\":0},\"outcomes\":{\"blocked\":0,\"failed\":0,\"interrupted\":0},\"deniedToolUseIds\":[],\"finalMessageIds\":[\"i1\"],\"files\":[],\"frame\":[0],\"frameTimer\":{\"id\":\"i0-implicit-turn-timer\",\"role\":\"system\",\"timestamp\":1,\"blocks\":[{\"type\":\"turn_timer\",\"completedAt\":null}]},\"retained\":[0,1]}],\"checksum\":\"303f0a91d25833a2423ceff28fa56331551672895c8888784aa8a8e9d78e0381\"}"
+      "sha256": "585455cdc9537a8814e2191dad9abab703f7d669fc4c450d2468ea79b0bb1f7c",
+      "text": "{\"version\":12,\"committedByteLength\":352,\"committedMessageCount\":2,\"turns\":[{\"id\":\"i0\",\"start\":0,\"end\":2,\"complete\":false,\"summary\":{\"messages\":0,\"thinking\":0,\"bash\":0,\"read\":0,\"readLines\":0,\"writeEdit\":0,\"plan\":0,\"fileEdit\":0,\"fileAdd\":0,\"fileDelete\":0,\"search\":0,\"grep\":0,\"web\":0,\"agent\":0,\"workflow\":0,\"tasks\":0,\"taskStop\":0,\"skills\":0,\"monitor\":0,\"claude\":0,\"scheduleWakeup\":0,\"askUser\":0,\"scriptOutput\":0,\"watcher\":0,\"canopy\":0,\"graph\":0,\"appAdvisor\":0,\"pipelineEditor\":0,\"computerUse\":0,\"mcp\":0,\"other\":0},\"outcomes\":{\"blocked\":0,\"failed\":0,\"interrupted\":0},\"deniedToolUseIds\":[],\"finalMessageIds\":[\"i1\"],\"files\":[],\"frame\":[0],\"frameTimer\":{\"id\":\"i0-implicit-turn-timer\",\"role\":\"system\",\"timestamp\":1,\"blocks\":[{\"type\":\"turn_timer\",\"completedAt\":null}]},\"retained\":[0,1]}],\"checksum\":\"0a96d28edcefe85df190952ed9a62df09846a36115bf17b595cde8de2742b05b\"}"
     },
     {
       "path": "chat-storage-v2/scope/live-index.json.<uuid>.tmp",
@@ -907,59 +907,59 @@
   "steps": [
     {
       "label": "migrated",
-      "tree": "989b1b4b97e9057916f239e4e3499ecb1517eaf7291d1e64d47bf76484786432"
+      "tree": "29e53e2cfcef3ef3ec14abea7037645aba3bac9ff6f78f2f015f2500c34ae9c1"
     },
     {
       "label": "prompt appended while streaming",
-      "tree": "c21519b39ef72cc568e7bd8c7fbc27e55181e957c463b681f3bca879db4d14ca"
+      "tree": "8aa46c1995c4cf2dfb77c53bd1ded90bdfffc4e2d2d21bff6a5d7af01c3e1d5e"
     },
     {
       "label": "active reply",
-      "tree": "50b87be03b2c536e7a28a21f2f14c1fc355857ac1b17f24da391ca47e0641bea"
+      "tree": "2232cc26f6b9801e30dc890a2e26fd58b64ee53fbaae29db73a69d44aafd3ce0"
     },
     {
       "label": "active reply grows past the native threshold",
-      "tree": "7f62f0d221e7adc6f76ad81ca8a46c0d87f7a3efea362c37af72c235b0698dce"
+      "tree": "344ab01e51f77820cfef33d21e5a45b3c10724df774ef1fcd47503b5ab38f141"
     },
     {
       "label": "externalized tool output",
-      "tree": "e0d9176d9cda72f2fe54afb931109441aa36daaae9822421441f859af5e53f1c"
+      "tree": "2b6ed9ac11d2a73fb99a51df2bbc7ad215c720d7f27263473754482ec907c87b"
     },
     {
       "label": "turn finalized",
-      "tree": "17bb2199c16d3f336b7e93fd2c0f5f45d95402112954bc66f2b2babbbd75dbef"
+      "tree": "cda949e4073e05c26fab3c604142cd155aae19ff920da1b522e93cfeb345ec2c"
     },
     {
       "label": "metadata-only commit with a receipt",
-      "tree": "4c8c9ed37e54f7e78c477adfcd7e1a4b0dc909ea90245fce44ddefc107abca71"
+      "tree": "443b94b99a289fc3ea6ba39c4c27b0095b1072b174282de97a139550312f61fe"
     },
     {
       "label": "new chat with a transcript",
-      "tree": "d6285456f2dc12e8e332e026ede46d7840893e3ebb0b25afb80f8d433a07d3c5"
+      "tree": "ed09b07c3e9138031df37abeab04bd6892bd143d578c891e9f8e3c7c14d83a37"
     },
     {
       "label": "committed message removed",
-      "tree": "1a0fdafe380f76eb01f111a49aae71cf800f6d7c120d4d3e90990cbc79b4fcfc"
+      "tree": "ec227354312e6973a283b122937bd6c5b8e281b89c25fc32db6f0ad7c3962639"
     },
     {
       "label": "chat archived",
-      "tree": "bf1b2f33b7dd1c853807ce4102e5ef0897d7aff42faf29faf87340b50b0d8101"
+      "tree": "ea08101267c6b863749a6f0a15a2dd3e9f421800862dc0bf25959153abe59a64"
     },
     {
       "label": "chat deleted",
-      "tree": "60d9ba091cbc948c466fa8c351fdfe32437f366c8384c94a69de0bd64987e793"
+      "tree": "ec86e5075c9e5f896680733d5ef6379b7b5d01faded9d7b70d7710753d54e68e"
     },
     {
       "label": "merged import",
-      "tree": "3919f23e0f76063dda609177bb180f40e1afe5dd2940f96a77f26e0a22d22adc"
+      "tree": "23b7200855631acac8068d7f151f37a0777e4804329a3dbb3ffd5ad0e938454e"
     },
     {
       "label": "journal published, apply interrupted",
-      "tree": "6786f1e4a34daf5b4c929e349321f25756bf20c0b56f20e8a6ec93bb498e68dd"
+      "tree": "36572d239e39f18d47af1358d174101fe4563a7564c90586288eea3b392b0a29"
     },
     {
       "label": "recovered",
-      "tree": "3ed372bd4bdc96416451af4b8741b7c567374b5f231b97b6ae9d2fd1a637289a"
+      "tree": "1982f69df6fee9a25a672e3a2ff99f35f0174e9665d521e9751ecc8a5eb8b585"
     }
   ],
   "tree": {
@@ -994,8 +994,8 @@
     },
     "chat-storage-v2/scope/transcripts/chat.turns.json": {
       "bytes": 1561,
-      "sha256": "709ad5b1ea95e3c795346a115f8481b3873a0b2dbfd8b1e2f53987c98c2946e0",
-      "text": "{\"version\":11,\"committedByteLength\":172912,\"committedMessageCount\":5,\"turns\":[{\"id\":\"m0\",\"start\":0,\"end\":2,\"complete\":true,\"summary\":{\"messages\":0,\"thinking\":0,\"bash\":0,\"read\":0,\"readLines\":0,\"writeEdit\":0,\"plan\":0,\"fileEdit\":0,\"fileAdd\":0,\"fileDelete\":0,\"search\":0,\"grep\":0,\"web\":0,\"agent\":0,\"workflow\":0,\"tasks\":0,\"taskStop\":0,\"skills\":0,\"monitor\":0,\"claude\":0,\"scheduleWakeup\":0,\"askUser\":0,\"scriptOutput\":0,\"watcher\":0,\"canopy\":0,\"graph\":0,\"appAdvisor\":0,\"pipelineEditor\":0,\"computerUse\":0,\"mcp\":0,\"other\":0},\"outcomes\":{\"blocked\":0,\"failed\":0,\"interrupted\":0},\"deniedToolUseIds\":[],\"finalMessageIds\":[\"m1\"],\"files\":[],\"frame\":[0],\"frameTimer\":{\"id\":\"m0-implicit-turn-timer\",\"role\":\"system\",\"timestamp\":1,\"blocks\":[{\"type\":\"turn_timer\",\"completedAt\":1}]},\"retained\":[0,1]},{\"id\":\"p1\",\"start\":2,\"end\":5,\"complete\":false,\"summary\":{\"messages\":0,\"thinking\":0,\"bash\":0,\"read\":0,\"readLines\":0,\"writeEdit\":0,\"plan\":0,\"fileEdit\":0,\"fileAdd\":0,\"fileDelete\":0,\"search\":0,\"grep\":0,\"web\":0,\"agent\":0,\"workflow\":0,\"tasks\":0,\"taskStop\":0,\"skills\":0,\"monitor\":0,\"claude\":0,\"scheduleWakeup\":0,\"askUser\":0,\"scriptOutput\":0,\"watcher\":0,\"canopy\":0,\"graph\":0,\"appAdvisor\":0,\"pipelineEditor\":0,\"computerUse\":0,\"mcp\":0,\"other\":0},\"outcomes\":{\"blocked\":0,\"failed\":0,\"interrupted\":0},\"deniedToolUseIds\":[],\"finalMessageIds\":[\"a1\"],\"files\":[],\"frame\":[2],\"frameTimer\":{\"id\":\"p1-implicit-turn-timer\",\"role\":\"system\",\"timestamp\":2,\"blocks\":[{\"type\":\"turn_timer\",\"completedAt\":null}]},\"retained\":[2,3,4]}],\"checksum\":\"ddacc7f756a2cc7ef00dbd1c6e497ee90ed28d120585876f2b9b68b77e5cb614\"}"
+      "sha256": "9198e0ef25fceea0afca5033e662ffea31bc14a408af87e2a89691091162d1b6",
+      "text": "{\"version\":12,\"committedByteLength\":172912,\"committedMessageCount\":5,\"turns\":[{\"id\":\"m0\",\"start\":0,\"end\":2,\"complete\":true,\"summary\":{\"messages\":0,\"thinking\":0,\"bash\":0,\"read\":0,\"readLines\":0,\"writeEdit\":0,\"plan\":0,\"fileEdit\":0,\"fileAdd\":0,\"fileDelete\":0,\"search\":0,\"grep\":0,\"web\":0,\"agent\":0,\"workflow\":0,\"tasks\":0,\"taskStop\":0,\"skills\":0,\"monitor\":0,\"claude\":0,\"scheduleWakeup\":0,\"askUser\":0,\"scriptOutput\":0,\"watcher\":0,\"canopy\":0,\"graph\":0,\"appAdvisor\":0,\"pipelineEditor\":0,\"computerUse\":0,\"mcp\":0,\"other\":0},\"outcomes\":{\"blocked\":0,\"failed\":0,\"interrupted\":0},\"deniedToolUseIds\":[],\"finalMessageIds\":[\"m1\"],\"files\":[],\"frame\":[0],\"frameTimer\":{\"id\":\"m0-implicit-turn-timer\",\"role\":\"system\",\"timestamp\":1,\"blocks\":[{\"type\":\"turn_timer\",\"completedAt\":1}]},\"retained\":[0,1]},{\"id\":\"p1\",\"start\":2,\"end\":5,\"complete\":false,\"summary\":{\"messages\":0,\"thinking\":0,\"bash\":0,\"read\":0,\"readLines\":0,\"writeEdit\":0,\"plan\":0,\"fileEdit\":0,\"fileAdd\":0,\"fileDelete\":0,\"search\":0,\"grep\":0,\"web\":0,\"agent\":0,\"workflow\":0,\"tasks\":0,\"taskStop\":0,\"skills\":0,\"monitor\":0,\"claude\":0,\"scheduleWakeup\":0,\"askUser\":0,\"scriptOutput\":0,\"watcher\":0,\"canopy\":0,\"graph\":0,\"appAdvisor\":0,\"pipelineEditor\":0,\"computerUse\":0,\"mcp\":0,\"other\":0},\"outcomes\":{\"blocked\":0,\"failed\":0,\"interrupted\":0},\"deniedToolUseIds\":[],\"finalMessageIds\":[\"a1\"],\"files\":[],\"frame\":[2],\"frameTimer\":{\"id\":\"p1-implicit-turn-timer\",\"role\":\"system\",\"timestamp\":2,\"blocks\":[{\"type\":\"turn_timer\",\"completedAt\":null}]},\"retained\":[2,3,4]}],\"checksum\":\"0211eb7a96562ad3f41eab8458482b2f96ac94a9ed9650a63b990a360d9f5ac7\"}"
     },
     "chat-storage-v2/scope/transcripts/imported.index.json": {
       "bytes": 838,
@@ -1009,8 +1009,8 @@
     },
     "chat-storage-v2/scope/transcripts/imported.turns.json": {
       "bytes": 857,
-      "sha256": "575a7d4e8aecc6d8085b44c0b33bbdeeb9e21a3019ad64163e31aef05cb8304e",
-      "text": "{\"version\":11,\"committedByteLength\":352,\"committedMessageCount\":2,\"turns\":[{\"id\":\"i0\",\"start\":0,\"end\":2,\"complete\":false,\"summary\":{\"messages\":0,\"thinking\":0,\"bash\":0,\"read\":0,\"readLines\":0,\"writeEdit\":0,\"plan\":0,\"fileEdit\":0,\"fileAdd\":0,\"fileDelete\":0,\"search\":0,\"grep\":0,\"web\":0,\"agent\":0,\"workflow\":0,\"tasks\":0,\"taskStop\":0,\"skills\":0,\"monitor\":0,\"claude\":0,\"scheduleWakeup\":0,\"askUser\":0,\"scriptOutput\":0,\"watcher\":0,\"canopy\":0,\"graph\":0,\"appAdvisor\":0,\"pipelineEditor\":0,\"computerUse\":0,\"mcp\":0,\"other\":0},\"outcomes\":{\"blocked\":0,\"failed\":0,\"interrupted\":0},\"deniedToolUseIds\":[],\"finalMessageIds\":[\"i1\"],\"files\":[],\"frame\":[0],\"frameTimer\":{\"id\":\"i0-implicit-turn-timer\",\"role\":\"system\",\"timestamp\":1,\"blocks\":[{\"type\":\"turn_timer\",\"completedAt\":null}]},\"retained\":[0,1]}],\"checksum\":\"303f0a91d25833a2423ceff28fa56331551672895c8888784aa8a8e9d78e0381\"}"
+      "sha256": "585455cdc9537a8814e2191dad9abab703f7d669fc4c450d2468ea79b0bb1f7c",
+      "text": "{\"version\":12,\"committedByteLength\":352,\"committedMessageCount\":2,\"turns\":[{\"id\":\"i0\",\"start\":0,\"end\":2,\"complete\":false,\"summary\":{\"messages\":0,\"thinking\":0,\"bash\":0,\"read\":0,\"readLines\":0,\"writeEdit\":0,\"plan\":0,\"fileEdit\":0,\"fileAdd\":0,\"fileDelete\":0,\"search\":0,\"grep\":0,\"web\":0,\"agent\":0,\"workflow\":0,\"tasks\":0,\"taskStop\":0,\"skills\":0,\"monitor\":0,\"claude\":0,\"scheduleWakeup\":0,\"askUser\":0,\"scriptOutput\":0,\"watcher\":0,\"canopy\":0,\"graph\":0,\"appAdvisor\":0,\"pipelineEditor\":0,\"computerUse\":0,\"mcp\":0,\"other\":0},\"outcomes\":{\"blocked\":0,\"failed\":0,\"interrupted\":0},\"deniedToolUseIds\":[],\"finalMessageIds\":[\"i1\"],\"files\":[],\"frame\":[0],\"frameTimer\":{\"id\":\"i0-implicit-turn-timer\",\"role\":\"system\",\"timestamp\":1,\"blocks\":[{\"type\":\"turn_timer\",\"completedAt\":null}]},\"retained\":[0,1]}],\"checksum\":\"0a96d28edcefe85df190952ed9a62df09846a36115bf17b595cde8de2742b05b\"}"
     },
     "chat-storage-v2/scope/transcripts/message-index/chat/628b49d96dcde97a430dd4f597705899e09a968f793491e4b704cae33a40dc02.json": {
       "bytes": 135,
@@ -1069,8 +1069,8 @@
     },
     "chat-storage-v2/scope/transcripts/sibling.turns.json": {
       "bytes": 723,
-      "sha256": "2425d43abd0b2bc97f070cbe8f16ba100ab9ed089aaecf44ae1cdccacba0a61c",
-      "text": "{\"version\":11,\"committedByteLength\":84,\"committedMessageCount\":1,\"turns\":[{\"id\":\"s0\",\"start\":0,\"end\":1,\"complete\":false,\"summary\":{\"messages\":0,\"thinking\":0,\"bash\":0,\"read\":0,\"readLines\":0,\"writeEdit\":0,\"plan\":0,\"fileEdit\":0,\"fileAdd\":0,\"fileDelete\":0,\"search\":0,\"grep\":0,\"web\":0,\"agent\":0,\"workflow\":0,\"tasks\":0,\"taskStop\":0,\"skills\":0,\"monitor\":0,\"claude\":0,\"scheduleWakeup\":0,\"askUser\":0,\"scriptOutput\":0,\"watcher\":0,\"canopy\":0,\"graph\":0,\"appAdvisor\":0,\"pipelineEditor\":0,\"computerUse\":0,\"mcp\":0,\"other\":0},\"outcomes\":{\"blocked\":0,\"failed\":0,\"interrupted\":0},\"deniedToolUseIds\":[],\"finalMessageIds\":[],\"files\":[],\"frame\":[0],\"retained\":[0]}],\"checksum\":\"bf2b0087d1f0bb6f28de50dc9e02e5d879107c4154e75e31acb11ec83e207178\"}"
+      "sha256": "ec14d8c2d391f108e98b3704fbe3432e1d36411ae9eae78f3a1c02fd31926200",
+      "text": "{\"version\":12,\"committedByteLength\":84,\"committedMessageCount\":1,\"turns\":[{\"id\":\"s0\",\"start\":0,\"end\":1,\"complete\":false,\"summary\":{\"messages\":0,\"thinking\":0,\"bash\":0,\"read\":0,\"readLines\":0,\"writeEdit\":0,\"plan\":0,\"fileEdit\":0,\"fileAdd\":0,\"fileDelete\":0,\"search\":0,\"grep\":0,\"web\":0,\"agent\":0,\"workflow\":0,\"tasks\":0,\"taskStop\":0,\"skills\":0,\"monitor\":0,\"claude\":0,\"scheduleWakeup\":0,\"askUser\":0,\"scriptOutput\":0,\"watcher\":0,\"canopy\":0,\"graph\":0,\"appAdvisor\":0,\"pipelineEditor\":0,\"computerUse\":0,\"mcp\":0,\"other\":0},\"outcomes\":{\"blocked\":0,\"failed\":0,\"interrupted\":0},\"deniedToolUseIds\":[],\"finalMessageIds\":[],\"files\":[],\"frame\":[0],\"retained\":[0]}],\"checksum\":\"a0bc4c8f56b57a30a679384a56220cca28f58038ce0ca215b9ba6d21fda4ff4c\"}"
     },
     "chat-storage-v2/scope/transcripts/tool-output/chat/sha256-v1-4cbeb572a5fc8a07c4b62274b6db56a9ea13e09479704f7e20602a4dddc09fc0.txt": {
       "bytes": 102000,

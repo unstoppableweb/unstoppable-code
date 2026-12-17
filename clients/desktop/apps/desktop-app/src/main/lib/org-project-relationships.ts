@@ -1,16 +1,12 @@
 import type { OrgProjectSummary } from '@canopy/protocol/org-projects';
-import { normalizeRemoteUrl } from './repo-url-matcher';
-import type {
-  OrgProjectRelationship,
-  SidebarItem,
-} from '@canopy/desktop-shared/types';
+import { computeRelationships } from '@canopy/core-runtime/node/org-projects/links-service';
 
-export interface PersonalRepository extends Pick<
-  SidebarItem,
-  'id' | 'type' | 'owner'
-> {
-  remoteUrl: string | null;
-}
+// The same-repository rule moved to core-runtime with the daemon's org project
+// links (CAN-10302); main's folder inspection and materialization still use it.
+export {
+  computeRelationships,
+  type PersonalRepository,
+} from '@canopy/core-runtime/node/org-projects/links-service';
 
 /**
  * A project whose repository a member's multi-repo project may gather
@@ -30,77 +26,6 @@ export function holdsOrganizationRepository(
     project.topology !== 'multi-repo' &&
     project.repository !== null
   );
-}
-
-/** Device-only comparison. No filesystem, provider lookup, telemetry or catalog mutation. */
-export function computeRelationships(
-  allProjects: readonly OrgProjectSummary[],
-  sidebarItems: readonly PersonalRepository[],
-): OrgProjectRelationship[] {
-  // A multi-repository project (CAN-3532) is a member's converted multi-repo
-  // project. It copies organization repositories, so it is never what one
-  // checkout of them belongs to.
-  const catalog = allProjects.filter(
-    (project): boolean => project.topology !== 'multi-repo',
-  );
-  const relationships: OrgProjectRelationship[] = [];
-  for (const item of sidebarItems) {
-    if (
-      item.type === 'single-repo' &&
-      item.owner?.type === undefined &&
-      item.remoteUrl
-    ) {
-      const remote = normalizeRemoteUrl(item.remoteUrl, true);
-      if (remote === null) continue;
-      const aliases = catalog.filter((project): boolean => {
-        const repository = project.repository;
-        if (repository === null || (repository.provider === 'github') === false)
-          return false;
-        const identity = normalizeRemoteUrl(
-          `https://${repository.host}/${repository.owner}/${repository.name}`,
-          true,
-        );
-        return identity === remote;
-      });
-      const verified = aliases.filter(
-        (project): boolean =>
-          project.repository?.verification === 'VERIFIED' &&
-          Boolean(project.repository.providerRepoId),
-      );
-      const ids = new Set(
-        verified.map(
-          (project): string | null | undefined =>
-            project.repository?.providerRepoId,
-        ),
-      );
-      if (ids.size > 1) continue;
-      // A verified alias resolves the immutable identity. Other verified
-      // catalog definitions of that identity can use its renamed alias.
-      // Name-only fallback has no such evidence and must be unambiguous.
-      const verifiedId = verified[0]?.repository?.providerRepoId;
-      const host = remote.split('/')[0];
-      const candidates =
-        verified.length > 0
-          ? catalog.filter(
-              (project): boolean =>
-                project.repository?.provider === 'github' &&
-                project.repository.host.toLowerCase() === host &&
-                project.repository.verification === 'VERIFIED' &&
-                project.repository.providerRepoId === verifiedId,
-            )
-          : aliases.length === 1
-            ? aliases
-            : [];
-      for (const project of candidates) {
-        if (project.state === 'ACTIVE' && project.capabilities.use)
-          relationships.push({
-            projectId: project.id,
-            personalWorkspaceId: item.id,
-          });
-      }
-    }
-  }
-  return relationships;
 }
 
 /** One organization's catalog; `null` when it has never been fetched. */

@@ -149,6 +149,15 @@ export function botVisibilityMockFactory(): object {
   };
 }
 jest.mock('../visibility', () => botVisibilityMockFactory());
+/**
+ * CAN-10290: when set, main's Bot settings read answers from it. A golden
+ * that loads main in an isolated registry gets this file's settings mock
+ * there too (Jest reuses a mock it already made), so it can't `doMock` the
+ * read; it sets this instead and clears it when done.
+ */
+export const botSettingsRead: {
+  read: typeof BotSettings.readBotSettings | null;
+} = { read: null };
 export function botSettingsMockFactory(): object {
   const actual = jest.requireActual<typeof BotSettings>('../bot-settings');
   return {
@@ -156,6 +165,7 @@ export function botSettingsMockFactory(): object {
     readBotSettings: (
       ...args: Parameters<typeof actual.readBotSettings>
     ): ReturnType<typeof actual.readBotSettings> => {
+      if (botSettingsRead.read !== null) return botSettingsRead.read(...args);
       if (mainShare.selections === null) return actual.readBotSettings(...args);
       const defaults = actual.normalizeBotSettings(undefined);
       return Promise.resolve({
@@ -275,6 +285,15 @@ function shareWorkflowOf(activity: ScheduledActivity): {
     ? { target, storedText: stored.data.rawContent }
     : { target };
 }
+/**
+ * CAN-10290 S2c: when set, main's automations service is this fake. As with
+ * {@link botSettingsRead}, a golden that loads main in an isolated registry
+ * gets the mock below there too, so it sets this instead of a `doMock` and
+ * clears it when done.
+ */
+export const automationsServiceFake: { service: object | null } = {
+  service: null,
+};
 jest.mock('../../automations/service', (): object => {
   const actual = jest.requireActual<typeof AutomationsService>(
     '../../automations/service',
@@ -282,6 +301,8 @@ jest.mock('../../automations/service', (): object => {
   return {
     ...actual,
     getAutomationsService: (): unknown => {
+      if (automationsServiceFake.service !== null)
+        return automationsServiceFake.service;
       const stored = shareSchedules.stored;
       if (stored === null) return actual.getAutomationsService();
       const snapshot = { activities: stored, recentRuns: [] };

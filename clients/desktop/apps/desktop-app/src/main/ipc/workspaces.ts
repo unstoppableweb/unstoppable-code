@@ -6,6 +6,8 @@ import {
 } from '@canopy/protocol/canopy-core';
 import { routeWindowRemoteAttach } from '../canopy-runtime/daemon-checkout-write-route';
 import { sourceChangeGit } from '../canopy-runtime/worker-git-worktree-adapter';
+import type { WorktreeCreateTarget } from '@canopy/core-runtime/node/worktree/create-orchestration';
+import { repairWorktree } from '@canopy/core-runtime/node/worktree/repair';
 import type { ScriptActionsAddMetadata } from '@canopy/protocol/script-actions';
 import { normalizeRepositoryCloneUrl } from '@canopy/protocol/remote-control/shell';
 import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
@@ -95,6 +97,7 @@ import {
   type WorkspaceRequestReferenceRepoRefreshRequest,
   type WorkspaceRepairWorktreeRequest,
   type WorkspaceRepairWorktreeResponse,
+  type WorktreeData,
   type WorktreeGitReadyEvent,
   type WorkspaceRepoData,
   type WorkspaceSettingsDataRequest,
@@ -241,7 +244,6 @@ import {
 } from '../lib/desktop-telemetry';
 import {
   settleAll,
-  settleEach,
   trackDetachedWork,
 } from '@canopy/desktop-shared/node/lib/detached-work';
 
@@ -1394,7 +1396,7 @@ export function registerWorkspaceHandlers(
 
       // CAN-10087: a Bot's relayed create records the Bot, from main's own
       // record of the relay; the request never names a creator.
-      const createdBy = relayedActionCreator(
+      const relayed = relayedActionCreator(
         request.relayedAction,
         event.sender.id,
       );
@@ -1414,7 +1416,7 @@ export function registerWorkspaceHandlers(
             createWorktreeFromSelection({
               workspaceId: request.workspaceId,
               workspaceKind: 'multi-repo',
-              ...(createdBy ? { createdBy } : {}),
+              ...relayed,
               ...resolveWorktreeCreationSelection(
                 {
                   baseWorktreeId: request.baseWorktreeId,
@@ -1481,255 +1483,192 @@ export function registerWorkspaceHandlers(
       return withStorageAdmission([WORKTREE_LIST_STORAGE], async () => {
         validateId(request.workspaceId, 'workspaceId');
         validateId(request.worktreeId, 'worktreeId');
-        const { legacyResult: worktrees } =
-          await runtime.dispatcher.queryWorktreeListForLegacyIpc(
-            { scope: { workspaceId: request.workspaceId } },
-            { caller: runtime.resolveCaller(event) },
-          );
-        if (!Array.isArray(worktrees)) {
-          throw new Error('Scoped worktree projection was not captured.');
-        }
-        const retainedCreation = worktrees.find(
-          (row) =>
-            row.uuid === request.worktreeId &&
-            row.creation?.state === 'recovery-required' &&
-            row.creation.phase === 'source-root-repair' &&
-            row.setupPhase === 'git-pending',
-        );
-        const retainedOperationId = retainedCreation?.creation?.operationId;
-        const repairedRow = worktrees.find(
-          (row) => row.uuid === request.worktreeId,
-        );
-        const includedRepoIds = repairedRow?.includedRepoIds;
-        const assertRetainedIncarnation = async (): Promise<void> => {
-          if (!retainedCreation || !retainedOperationId) return;
-          const currentResult =
+        const { workspaceId, worktreeId } = request;
+        const readRow = async (): Promise<WorktreeData | undefined> => {
+          const { legacyResult } =
             await runtime.dispatcher.queryWorktreeListForLegacyIpc(
-              { scope: { workspaceId: request.workspaceId } },
+              { scope: { workspaceId } },
               { caller: runtime.resolveCaller(event) },
             );
-          if (!Array.isArray(currentResult.legacyResult)) {
+          if (!Array.isArray(legacyResult)) {
             throw new Error('Scoped worktree projection was not captured.');
           }
-          const current = currentResult.legacyResult.find(
-            (row) => row.uuid === request.worktreeId,
-          );
-          if (
-            !current ||
-            current.createdAt !== retainedCreation.createdAt ||
-            current.creation?.operationId !== retainedOperationId
-          ) {
-            throw new Error(
-              'Worktree creation changed while repairing its checkout; recovery is required.',
-            );
-          }
+          return legacyResult.find((row) => row.uuid === worktreeId);
         };
-        await assertRetainedIncarnation();
-        await mkdir(
-          getWorktreeDataDir(request.workspaceId, request.worktreeId),
+        // Each checkout's configured repository, by the target objects
+        // `checkouts` hands core.
+        const repositories = new Map<
+          WorktreeCreateTarget,
+          { repoPath: string }
+        >();
+        const repositoryOf = (target: WorktreeCreateTarget): string => {
+          const repository = repositories.get(target);
+          if (!repository) throw new Error('Unknown repair checkout.');
+          return repository.repoPath;
+        };
+        const folderPath = (target: WorktreeCreateTarget): string =>
+          getWorkspaceWorktreeRepoDir(
+            workspaceId,
+            worktreeId,
+            target.repoId ?? '',
+          );
+        const { createdAt, completedBranchName } = await repairWorktree(
           {
-            recursive: true,
+            readRow,
+            ensureDataDir: async () => {
+              await mkdir(getWorktreeDataDir(workspaceId, worktreeId), {
+                recursive: true,
+              });
+            },
+            rootFiles: {
+              repair: (_target, restoreClaudeMd) =>
+                repairWorkspaceRootWorktree(
+                  workspaceId,
+                  worktreeId,
+                  restoreClaudeMd,
+                ),
+            },
+            checkouts: async (row) => {
+              const effectiveConfig =
+                await readEffectiveWorkspaceConfig(workspaceId);
+              const includedRepoIds = row?.includedRepoIds;
+              // A recorded row's shared checkout goes where its record (and
+              // so every reader) places it, once; a row without one keeps
+              // repos/<id>. Repair restores only the repositories the
+              // worktree selected; a missing scope means every configured
+              // repository, [] root-only.
+              return memberCheckoutRepairTargets(
+                effectiveConfig.localConfig.repos,
+                effectiveConfig.repos.filter(
+                  (repo) =>
+                    includedRepoIds === undefined ||
+                    includedRepoIds.includes(repo.id),
+                ),
+                row?.creation,
+              ).map(({ dirName, repo, members }) => {
+                const target = { workspaceId, worktreeId, repoId: dirName };
+                repositories.set(target, repo);
+                return {
+                  target,
+                  repoId: repo.id,
+                  name: repo.name,
+                  members: members.map((member) => {
+                    const memberTarget = {
+                      workspaceId,
+                      worktreeId,
+                      repoId: member.dirName,
+                    };
+                    repositories.set(memberTarget, member.repo);
+                    return { target: memberTarget, name: member.repo.name };
+                  }),
+                };
+              });
+            },
+            folders: {
+              exists: (target) => pathExists(folderPath(target)),
+              isRegistered: (target, checkout) =>
+                isRegisteredWorktreePath(
+                  repositoryOf(checkout.target),
+                  folderPath(target),
+                ),
+            },
+            dirs: {
+              prepareParent: async (target) => {
+                await mkdir(dirname(folderPath(target)), { recursive: true });
+              },
+            },
+            branchFacts: {
+              existsAfterFetch: async (target, branch) => {
+                const repoPath = repositoryOf(target);
+                await fetchOrigin(repoPath);
+                const [local, remote] = await settleAll([
+                  doesLocalBranchExist(repoPath, branch),
+                  doesRemoteBranchExist(repoPath, branch),
+                ]);
+                return { local, remote };
+              },
+            },
+            git: {
+              add: (target, branch, mode) => {
+                const repoPath = repositoryOf(target);
+                const path = folderPath(target);
+                if (mode?.kind === 'existingBranch')
+                  return createWorktreeForExistingBranch(
+                    repoPath,
+                    path,
+                    branch,
+                  );
+                if (mode?.kind === 'startPoint')
+                  return createWorktreeFromStartPoint(
+                    repoPath,
+                    path,
+                    branch,
+                    mode.startPoint,
+                  );
+                return createWorktree(repoPath, path, branch);
+              },
+            },
+            decisions: {
+              recordCheckoutRepository: async (checkout, rowCreatedAt) => {
+                await recordCheckoutRepository({
+                  workspaceId,
+                  worktreeId,
+                  createdAt: rowCreatedAt,
+                  checkoutPath: folderPath(checkout.target),
+                  repositoryPath: repositoryOf(checkout.target),
+                });
+              },
+              completeSourceRootRepair: async (rowCreatedAt, operationId) =>
+                (
+                  await reconcileWorktreeRecovery({
+                    kind: 'complete-source-root-repair',
+                    workspaceId,
+                    worktreeId,
+                    createdAt: rowCreatedAt,
+                    operationId,
+                  })
+                ).worktree ?? null,
+            },
+          },
+          {
+            workspaceId,
+            worktreeId,
+            branchName: request.branchName,
+            ...(request.existingBranch !== undefined && {
+              existingBranch: request.existingBranch,
+            }),
+            restoreClaudeMd: request.restoreClaudeMd ?? true,
+            ...(request.trackedRepoBaseBranches !== undefined && {
+              trackedRepoBaseBranches: request.trackedRepoBaseBranches,
+            }),
           },
         );
-
-        const issues = await repairWorkspaceRootWorktree(
-          request.workspaceId,
-          request.worktreeId,
-          request.restoreClaudeMd ?? true,
-        );
-        if (issues.some((issue) => issue.blocking)) {
-          throw new Error(issues.map((issue) => issue.message).join('\n'));
-        }
-        await assertRetainedIncarnation();
-
-        const effectiveConfig = await readEffectiveWorkspaceConfig(
-          request.workspaceId,
-        );
-        // A recorded row's shared checkout goes where its record (and so
-        // every reader) places it, once; a row without one keeps repos/<id>.
-        const repairTargets = memberCheckoutRepairTargets(
-          effectiveConfig.localConfig.repos,
-          // Repair restores only the repositories the worktree selected; a
-          // missing scope means every configured repository, [] root-only.
-          effectiveConfig.repos.filter(
-            (repo) =>
-              includedRepoIds === undefined ||
-              includedRepoIds.includes(repo.id),
-          ),
-          repairedRow?.creation,
-        );
-        const createResults = await settleEach(
-          repairTargets.map(async ({ dirName, repo, members }) => {
-            const folderPath = (folder: string): string =>
-              getWorkspaceWorktreeRepoDir(
-                request.workspaceId,
-                request.worktreeId,
-                folder,
-              );
-            const assertRegisteredWorktree = async (
-              path: string,
-              name: string,
-            ): Promise<void> => {
-              if (!(await isRegisteredWorktreePath(repo.repoPath, path))) {
-                throw new Error(
-                  `Repo "${name}" has an existing directory that is not a registered worktree`,
-                );
-              }
-            };
-            const repoWorktreePath = folderPath(dirName);
-            await assertRetainedIncarnation();
-            const recordedPresent = await pathExists(repoWorktreePath);
-            if (recordedPresent)
-              await assertRegisteredWorktree(repoWorktreePath, repo.name);
-            // Develop's check on each member's existing own folder, which
-            // health counts too: an earlier repair's checkout is kept in
-            // place, never moved, and anything else refuses rather than
-            // marking the row ready or adding a checkout readers skip.
-            let unplaced = false;
-            for (const member of members) {
-              const memberPath = folderPath(member.dirName);
-              if (member.dirName !== dirName && (await pathExists(memberPath)))
-                await assertRegisteredWorktree(memberPath, member.repo.name);
-              else unplaced = true;
-            }
-            if (recordedPresent || !unplaced) return repo.id;
-
-            await mkdir(dirname(repoWorktreePath), { recursive: true });
-            await assertRetainedIncarnation();
-            const trackedRepoBaseBranch =
-              request.trackedRepoBaseBranches?.[repo.id];
-            if (request.existingBranch) {
-              await fetchOrigin(repo.repoPath);
-              const [localBranchExists, remoteBranchExists] = await settleAll([
-                doesLocalBranchExist(repo.repoPath, request.existingBranch),
-                doesRemoteBranchExist(repo.repoPath, request.existingBranch),
-              ]);
-              const hasExistingBranch = localBranchExists || remoteBranchExists;
-              const createdBranchName = hasExistingBranch
-                ? await createWorktreeForExistingBranch(
-                    repo.repoPath,
-                    repoWorktreePath,
-                    request.existingBranch,
-                  )
-                : await createWorktree(
-                    repo.repoPath,
-                    repoWorktreePath,
-                    request.branchName,
-                  );
-              const expectedBranchName = hasExistingBranch
-                ? request.existingBranch
-                : request.branchName;
-              if (createdBranchName !== expectedBranchName) {
-                throw new Error(
-                  `Repo "${repo.name}" checked out branch "${createdBranchName}" instead of "${expectedBranchName}"`,
-                );
-              }
-            } else if (trackedRepoBaseBranch) {
-              const createdBranchName = await createWorktreeFromStartPoint(
-                repo.repoPath,
-                repoWorktreePath,
-                request.branchName,
-                trackedRepoBaseBranch,
-              );
-              if (createdBranchName !== request.branchName) {
-                throw new Error(
-                  `Repo "${repo.name}" created branch "${createdBranchName}" instead of "${request.branchName}"`,
-                );
-              }
-            } else {
-              await createWorktree(
-                repo.repoPath,
-                repoWorktreePath,
-                request.branchName,
-              );
-            }
-            return repo.id;
-          }),
-        );
-
-        const failed = createResults.filter(
-          (result): result is PromiseRejectedResult =>
-            result.status === 'rejected',
-        );
-        if (failed.length > 0) {
-          const reasons = failed
-            .map((result) =>
-              result.reason instanceof Error
-                ? result.reason.message
-                : String(result.reason),
-            )
-            .join('\n');
-          throw new Error(reasons);
-        }
-
-        // Each target folder that exists was just made from `repo.repoPath`
-        // or passed `assertRegisteredWorktree` for it, so its record names it
-        // (CAN-9520), before a retained creation completes.
-        if (repairedRow)
-          for (const { dirName, repo } of repairTargets) {
-            const checkoutPath = getWorkspaceWorktreeRepoDir(
-              request.workspaceId,
-              request.worktreeId,
-              dirName,
-            );
-            if (await pathExists(checkoutPath))
-              await recordCheckoutRepository({
-                workspaceId: request.workspaceId,
-                worktreeId: request.worktreeId,
-                createdAt: repairedRow.createdAt,
-                checkoutPath,
-                repositoryPath: repo.repoPath,
-              });
-          }
-
-        await assertRetainedIncarnation();
-        let createdAt: string | undefined;
-        if (retainedCreation?.creation && retainedOperationId) {
-          const completed = await reconcileWorktreeRecovery({
-            kind: 'complete-source-root-repair',
-            workspaceId: request.workspaceId,
-            worktreeId: request.worktreeId,
-            createdAt: retainedCreation.createdAt,
-            operationId: retainedOperationId,
-          });
-          if (
-            completed.worktree?.creation?.operationId !== retainedOperationId ||
-            completed.worktree?.creation?.state !== 'complete'
-          ) {
-            throw new Error(
-              'Worktree creation changed while repairing its checkout.',
-            );
-          }
-          createdAt = completed.worktree.createdAt;
+        if (completedBranchName !== undefined) {
           // The deferred create ended at needs-repair without a ready event,
           // so this completion is the row's readiness decision. Announce it
           // like a finished Phase B: the renderer releases work it queued
           // while the row was pending.
           const readyEvent: WorktreeGitReadyEvent = {
-            projectId: request.workspaceId,
-            worktreeId: request.worktreeId,
-            branchName: completed.worktree.branchName,
+            projectId: workspaceId,
+            worktreeId,
+            branchName: completedBranchName,
           };
-          refreshCachedDiffStats(request.workspaceId, request.worktreeId);
+          refreshCachedDiffStats(workspaceId, worktreeId);
           sendToWindow(getWindow(), IPC_CHANNELS.worktreeGitReady, readyEvent);
         }
 
         // A deferred create that stopped at needs-repair left its Git setup
         // pending; this repair is its outcome, so sends held for the setup
         // dispatch now.
-        settleWorktreeGitSetup(
-          request.workspaceId,
-          request.worktreeId,
-          'ready',
-        );
-        triggerDiscovery(request.workspaceId, request.worktreeId, getWindow);
+        settleWorktreeGitSetup(workspaceId, worktreeId, 'ready');
+        triggerDiscovery(workspaceId, worktreeId, getWindow);
         recordWorktreeCrudTelemetry({
           action: 'repair',
-          workspaceId: request.workspaceId,
+          workspaceId,
           source: 'multi_repo',
         });
         return {
-          id: request.worktreeId,
+          id: worktreeId,
           branchName: request.branchName,
           ...(createdAt === undefined ? {} : { createdAt }),
           trackedRepoBaseBranches: request.trackedRepoBaseBranches,

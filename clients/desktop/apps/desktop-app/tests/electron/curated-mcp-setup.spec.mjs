@@ -31,6 +31,11 @@ test('curated device install can be cancelled in detail and reconnected from Cus
     const app = new CanopyAppDriver(window);
     await app.waitForShell();
     await app.openPluginsPage();
+    // Not installed yet, so it is listed on Available.
+    await window
+      .getByTestId('customize-mode-tabs')
+      .getByRole('tab', { name: 'Available' })
+      .click();
     await window.getByTestId('plugins-search').fill(CURATED_NAME);
     await window
       .getByTestId(`plugins-entry-mcp-catalog:${CURATED_KEY}`)

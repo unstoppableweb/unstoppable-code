@@ -8,6 +8,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type Dispatch,
   type JSX,
@@ -22,7 +23,12 @@ import {
   DEFAULT_CUSTOMIZE_DISCOVERY_FILTERS,
   type CustomizeDiscoveryFilters,
 } from '@canopy/ui-shared/lib/customize-discovery';
-import type { UnifiedPluginEntry } from '@canopy/ui-shared/lib';
+import {
+  NO_CUSTOMIZE_PICKS,
+  type CustomizeMode,
+  type CustomizePicks,
+  type UnifiedPluginEntry,
+} from '@canopy/ui-shared/lib';
 
 /**
  * Customize's filter state (CAN-6809; graduated from the
@@ -34,6 +40,15 @@ import type { UnifiedPluginEntry } from '@canopy/ui-shared/lib';
  * toggle and its counter.
  */
 interface CustomizeDiscoveryState {
+  /** Installed, Recommended or Available: the page's three tabs. */
+  readonly mode: CustomizeMode;
+  readonly setMode: (mode: CustomizeMode) => void;
+  /** The Filter menu's Type, From, Status and Marketplace ticks. */
+  readonly picks: CustomizePicks;
+  readonly setPicks: (picks: CustomizePicks) => void;
+  /** Everything installed, whatever the search or filters; unread at first. */
+  readonly installedCount: number | undefined;
+  readonly setInstalledCount: (count: number | undefined) => void;
   readonly filters: CustomizeDiscoveryFilters;
   readonly setFilters: Dispatch<SetStateAction<CustomizeDiscoveryFilters>>;
   /** Marketplace source labels the listed entries carry. */
@@ -118,6 +133,12 @@ function mergeShares(
 }
 
 const CustomizeDiscoveryContext = createContext<CustomizeDiscoveryState>({
+  mode: 'installed',
+  setMode: () => undefined,
+  picks: NO_CUSTOMIZE_PICKS,
+  setPicks: () => undefined,
+  installedCount: undefined,
+  setInstalledCount: () => undefined,
   filters: DEFAULT_CUSTOMIZE_DISCOVERY_FILTERS,
   setFilters: () => undefined,
   sourceOptions: NO_SOURCES,
@@ -171,6 +192,19 @@ export function CustomizeDiscoveryProvider({
     );
   }, []);
   const [sharedWithMe, setSharedWithMe] = useState(false);
+  const [mode, setModeState] = useState<CustomizeMode>('installed');
+  const [picks, setPicks] = useState<CustomizePicks>(NO_CUSTOMIZE_PICKS);
+  const [installedCount, setInstalledCount] = useState<number>();
+  // From and Status offer other choices on another tab, so they do not
+  // carry over.
+  const shownMode = useRef(mode);
+  const setMode = useCallback((next: CustomizeMode): void => {
+    // Asking for the tab already shown keeps its ticks.
+    if (shownMode.current === next) return;
+    shownMode.current = next;
+    setModeState(next);
+    setPicks((picks) => ({ ...picks, from: [], statuses: [] }));
+  }, []);
   const [registry, setRegistry] = useState<SharedRegistry>(EMPTY_REGISTRY);
   const publishShares = useCallback(
     (scope: string, shares: readonly CustomizeSharedWithMeShare[]): void => {
@@ -201,6 +235,12 @@ export function CustomizeDiscoveryProvider({
       : customizeSharedWithMeNewCount(sharedShares, sharedSeen);
   const value = useMemo(
     (): CustomizeDiscoveryState => ({
+      mode,
+      setMode,
+      picks,
+      setPicks,
+      installedCount,
+      setInstalledCount,
       filters,
       setFilters,
       sourceOptions,
@@ -211,6 +251,10 @@ export function CustomizeDiscoveryProvider({
       sharedNewCount,
     }),
     [
+      mode,
+      setMode,
+      picks,
+      installedCount,
       filters,
       setFilters,
       sourceOptions,
@@ -236,6 +280,20 @@ export function useCustomizeDiscoveryEnabled(): boolean {
   return true;
 }
 
+/** Which of Installed, Recommended and Available shows, and its From filter. */
+export function useCustomizeMode(): {
+  readonly mode: CustomizeMode;
+  readonly setMode: (mode: CustomizeMode) => void;
+  readonly picks: CustomizePicks;
+  readonly setPicks: (picks: CustomizePicks) => void;
+  readonly installedCount: number | undefined;
+  readonly setInstalledCount: (count: number | undefined) => void;
+} {
+  const { mode, setMode, picks, setPicks, installedCount, setInstalledCount } =
+    useContext(CustomizeDiscoveryContext);
+  return { mode, setMode, picks, setPicks, installedCount, setInstalledCount };
+}
+
 /** The filter menu's state, shared by the toolbar and the list. */
 export function useCustomizeDiscoveryFilters(): {
   readonly filters: CustomizeDiscoveryFilters;
@@ -251,11 +309,14 @@ export function useCustomizeDiscoveryFilters(): {
  * points at (CAN-9875).
  */
 export function useResetCustomizeDiscovery(): () => void {
-  const { setFilters, setSharedWithMe } = useContext(CustomizeDiscoveryContext);
+  const { setFilters, setSharedWithMe, setPicks } = useContext(
+    CustomizeDiscoveryContext,
+  );
   return useCallback((): void => {
     setFilters(DEFAULT_CUSTOMIZE_DISCOVERY_FILTERS);
     setSharedWithMe(false);
-  }, [setFilters, setSharedWithMe]);
+    setPicks(NO_CUSTOMIZE_PICKS);
+  }, [setFilters, setSharedWithMe, setPicks]);
 }
 
 /** The marketplaces Source offers, as the list last published them. */

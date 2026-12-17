@@ -29,9 +29,28 @@ interface AttemptFacts extends LaunchFacts {
   readonly attemptId: string;
   readonly loadDiagnostic?: string;
   readonly stderrTail?: string;
-  readonly stderrEnd?: 'eof' | 'drain_deadline' | 'truncated' | 'unavailable';
+  readonly stderrEnd?:
+    | 'eof'
+    | 'drain_deadline'
+    | 'truncated'
+    | 'unavailable'
+    | 'migration_declined';
   readonly daemonPid?: number;
+  /** A kept launch whose migration failed: its closed stage and reason (CAN-9055). */
+  readonly migrationStage?: string;
+  readonly migrationReason?: string;
 }
+/** How a kept launch's migration ended, closed codes only (CAN-9055). */
+export interface DeclinedMigrationFacts {
+  readonly stage: string;
+  readonly reason?: string;
+}
+/**
+ * How long a kept launch's stderr is still read after its migration ended:
+ * the daemon logs why it declined as it closes the channel, so its line can
+ * arrive just after the launcher sees the channel end.
+ */
+const MIGRATION_DECLINE_GRACE_MS = 1000;
 export interface DaemonHandoffFacts extends LaunchFacts {
   readonly stage?: W5HandoffStage;
   readonly errorKind?: CanopyErrorKind;
@@ -105,6 +124,12 @@ export function createDaemonStartDiagnostics(options: Options): {
   handoff(
     facts: DaemonHandoffFacts,
   ): DaemonHandoffFacts & Partial<EndpointFacts>;
+  /**
+   * CAN-9055: the latest spawn's launch is kept though its migration failed.
+   * Its stderr tail, which names the daemon's side of the decline, is kept
+   * briefly and recorded instead of being dropped at commit.
+   */
+  migrationDeclined(facts: DeclinedMigrationFacts): void;
   dispose(): void;
   flush(): Promise<void>;
 } {
@@ -114,6 +139,7 @@ export function createDaemonStartDiagnostics(options: Options): {
   let latestAttemptId: string | undefined;
   let disposed = false;
   const active = new Set<() => void>();
+  const declines = new Map<string, (facts: DeclinedMigrationFacts) => void>();
   function sanitize(value: string, limit: number, tail = false): string {
     const assignments = value.replace(
       /\b[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\[\s\S]|[^"\\]|\\$)*(?:"|$)|'(?:\\[\s\S]|[^'\\]|\\$)*(?:'|$)|\\[^\r\n]|[^\s"'\\]|\\(?=\r|\n|$))*/g,
@@ -204,6 +230,9 @@ export function createDaemonStartDiagnostics(options: Options): {
       endpoint = facts;
     },
     attempt,
+    migrationDeclined(facts): void {
+      if (latestAttemptId) declines.get(latestAttemptId)?.(facts);
+    },
     handoff(facts): DaemonHandoffFacts & Partial<EndpointFacts> {
       const result = { ...facts, ...endpoint };
       const { cause, ...rest } = result;
@@ -282,18 +311,23 @@ export function createDaemonStartDiagnostics(options: Options): {
           let finished = false;
           let drainDeadline: AbortSignal | undefined;
           let exit: Awaited<typeof child.exited> | undefined;
+          let declined: DeclinedMigrationFacts | undefined;
+          let declineGrace: ReturnType<typeof setTimeout> | undefined;
           function dispose(): void {
             if (finished) return;
             finished = true;
             drainDeadline?.removeEventListener('abort', deadlineReached);
+            if (declineGrace) clearTimeout(declineGrace);
             stream?.destroy();
             ring = Buffer.alloc(0);
             active.delete(dispose);
+            declines.delete(attemptId);
           }
           function finalize(
-            stderrEnd: 'eof' | 'drain_deadline' | 'truncated' | 'unavailable',
+            stderrEnd: NonNullable<AttemptFacts['stderrEnd']>,
           ): void {
-            if (finished || !exit) return;
+            if (finished || (!exit && stderrEnd !== 'migration_declined'))
+              return;
             // Eviction may remove NAME= and the opening quote of a multiline value.
             let start = 0;
             while (ringStartsMidRecord && start < ring.length) {
@@ -304,9 +338,16 @@ export function createDaemonStartDiagnostics(options: Options): {
             const facts = {
               attemptId,
               daemonPid: child.pid,
-              ...canopyLaunchDetails({
-                exitCode: exit.code,
-                signal: exit.signal,
+              ...(exit &&
+                canopyLaunchDetails({
+                  exitCode: exit.code,
+                  signal: exit.signal,
+                })),
+              ...(declined && {
+                migrationStage: declined.stage,
+                ...(declined.reason !== undefined && {
+                  migrationReason: declined.reason,
+                }),
               }),
               ...(stream && { stderrTail }),
               stderrEnd,
@@ -315,6 +356,14 @@ export function createDaemonStartDiagnostics(options: Options): {
             void attempt(facts);
           }
           active.add(dispose);
+          declines.set(attemptId, (facts): void => {
+            if (finished || declined) return;
+            declined = facts;
+            declineGrace = setTimeout(
+              () => finalize('migration_declined'),
+              MIGRATION_DECLINE_GRACE_MS,
+            );
+          });
           if (disposed) dispose();
           stream?.on('data', (chunk: Buffer): void => {
             if (finished) return;
@@ -363,7 +412,8 @@ export function createDaemonStartDiagnostics(options: Options): {
             commit(signal): void {
               child.commit(signal);
               if (latestAttemptId === attemptId) latestAttemptId = undefined;
-              dispose();
+              // A declined migration's tail is recorded once its grace ends.
+              if (!declined) dispose();
             },
             terminate(signal): Promise<void> {
               return child.terminate(signal);

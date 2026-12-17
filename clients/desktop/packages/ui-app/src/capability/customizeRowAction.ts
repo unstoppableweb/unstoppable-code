@@ -13,7 +13,11 @@ import type {
   InstalledItemStatus,
   InstalledItemTarget,
 } from '@canopy/protocol/installed-items';
-import type { UnifiedPluginEntry } from '@canopy/ui-shared/lib';
+import {
+  bundledSkillStatusReason,
+  type UnifiedPluginEntry,
+  organizationLocksStatus,
+} from '@canopy/ui-shared/lib';
 import type { CustomizeWorkflowAvailability } from './customizeWorkflowActions';
 
 /**
@@ -53,6 +57,8 @@ export interface CustomizeRowActionInput {
   };
   /** Browse and not installed: the host's install flow, when it has one. */
   readonly add?: (listing: UnifiedPluginEntry) => void;
+  /** The harness new chats use: the listing a several-marketplace Add opens. */
+  readonly defaultHarness?: 'claude' | 'codex';
   readonly installed: boolean;
   readonly statuses: readonly CustomizeRowActionStatus[];
   readonly pendingKeys: ReadonlySet<string>;
@@ -107,6 +113,7 @@ function customizeAddChoices(
 function addAction(
   entry: UnifiedPluginEntry,
   add: ((listing: UnifiedPluginEntry) => void) | undefined,
+  defaultHarness: 'claude' | 'codex' | undefined,
 ): CustomizeRowSplitAction {
   const base = {
     label: 'Add',
@@ -120,14 +127,64 @@ function addAction(
   const [only] = choices;
   if (choices.length === 1 && only !== undefined)
     return { ...base, onPrimary: () => add(only.listing) };
+  // Listed in several marketplaces: Add opens the default harness's listing,
+  // and the caret offers each.
+  const main =
+    choices.find(
+      ({ provider }) => provider?.toLowerCase() === defaultHarness,
+    ) ?? only;
   return {
     ...base,
+    ...(main ? { onPrimary: () => add(main.listing) } : {}),
     leadingItems: choices.map(({ provider, listing }) => ({
       id: `add-${(provider ?? listing.id).toLowerCase()}`,
       label: `Add from ${provider ?? listing.name}`,
       onSelect: () => add(listing),
     })),
   };
+}
+
+const STATUS_UNREAD = {
+  label: 'Unavailable',
+  glyph: 'unavailable',
+  reason: 'Its status could not be read. Reload the page to try again.',
+} as const;
+
+/**
+ * An installed item with no status to set: the value that is true of it, and
+ * on hover why it is fixed and what changes it. "Installed" said neither.
+ * Nothing for an item with no such value: its row shows no status.
+ */
+function noStatus(entry: UnifiedPluginEntry):
+  | {
+      readonly label: string;
+      readonly glyph: NonNullable<CustomizeRowSplitAction['glyph']>;
+      readonly reason: string;
+    }
+  | undefined {
+  switch (entry.ref.type) {
+    // On in every chat of the harness whose account holds it.
+    case 'provider-connector':
+      return {
+        label: INSTALLED_ITEM_STATUS_COPY.active.label,
+        glyph: 'active',
+        reason: entry.sourceLabel
+          ? `Set up in your ${entry.sourceLabel}. Turn it off there.`
+          : 'Set up in your harness account. Turn it off there.',
+      };
+    // An agent is a chat's model choice (docs/agent-runtime-maintenance.md):
+    // nothing adds it to a chat until the person picks it.
+    case 'local-agent':
+    case 'shared-agent':
+      return {
+        label: INSTALLED_ITEM_STATUS_COPY.available.label,
+        glyph: 'available',
+        reason:
+          'Used when you pick it as a chat’s model. Remove it on its page.',
+      };
+    default:
+      return undefined;
+  }
 }
 
 function statusLabel(state: InstalledEntryStatusState): {
@@ -139,7 +196,11 @@ function statusLabel(state: InstalledEntryStatusState): {
 } {
   switch (state.kind) {
     case 'loading':
-      return { label: 'Installed', busy: true };
+      return {
+        label: 'Checking…',
+        busy: true,
+        reason: 'Still checking its status. Try again in a moment.',
+      };
     case 'read-only':
       return {
         label: 'Unavailable',
@@ -154,15 +215,20 @@ function statusLabel(state: InstalledEntryStatusState): {
       };
     case 'ready': {
       const status = state.item.status;
-      if (status === null)
-        return {
-          label: state.item.notices.some(
-            (notice) => notice.code === 'partial_removal',
-          )
-            ? 'Uninstall incomplete'
-            : 'Installed',
-          tone: 'installed',
-        };
+      if (status === null) {
+        const partial = state.item.notices.some(
+          (notice) => notice.code === 'partial_removal',
+        );
+        // No status and no removal pending: the read failed.
+        return partial
+          ? {
+              label: 'Uninstall incomplete',
+              tone: 'installed',
+              reason:
+                'Some of it could not be removed. Open it to finish uninstalling.',
+            }
+          : STATUS_UNREAD;
+      }
       return { label: INSTALLED_ITEM_STATUS_COPY[status].label, glyph: status };
     }
   }
@@ -218,8 +284,31 @@ function statusChoice(
 export function customizeRowAction(
   input: CustomizeRowActionInput,
 ): CustomizeRowSplitAction {
+  return (
+    customizeListRowAction(input) ?? {
+      ...STATUS_UNREAD,
+      accessibleName: `Status for ${input.entry.name}: ${STATUS_UNREAD.label}`,
+      primaryTestId: `plugins-entry-status-${input.entry.id}`,
+    }
+  );
+}
+
+/** The list's control: `null` for a row with no status to show or set. */
+export function customizeListRowAction(
+  input: CustomizeRowActionInput,
+): CustomizeRowSplitAction | null {
   const { entry } = input;
   const workflow = input.workflow;
+  // Where the organization decides, only an admin moves it. An item for some
+  // projects leaves the person's own status below.
+  if (entry.providedBy && organizationLocksStatus(entry))
+    return {
+      label: INSTALLED_ITEM_STATUS_COPY.active.label,
+      glyph: 'active',
+      reason: `Provided by ${entry.providedBy.organizationName ?? 'your organization'}. Ask an admin to change it.`,
+      accessibleName: `Status for ${entry.name}: ${INSTALLED_ITEM_STATUS_COPY.active.label}`,
+      primaryTestId: `plugins-entry-status-${entry.id}`,
+    };
   if (workflow && entry.workflow) {
     const enabled = entry.workflow.enabled;
     if (entry.kind === 'automation' && enabled !== undefined) {
@@ -275,6 +364,7 @@ export function customizeRowAction(
       label: 'Installed',
       tone: 'installed',
       accessibleName: `${entry.name} is installed with ${pluginName}`,
+      reason: bundledSkillStatusReason(pluginName),
       primaryTestId: `plugins-entry-installed-via-${entry.id}`,
       leadingItems: [
         {
@@ -286,7 +376,8 @@ export function customizeRowAction(
       ],
     };
   }
-  if (!input.installed) return addAction(entry, input.add);
+  if (!input.installed)
+    return addAction(entry, input.add, input.defaultHarness);
   const several = input.statuses.length > 1;
   const statuses = input.statuses.flatMap((status) => {
     const choice = statusChoice(
@@ -302,13 +393,17 @@ export function customizeRowAction(
       (status) =>
         status.state.kind === 'ready' && status.state.item.status !== null,
     ) ?? input.statuses[0];
-  if (first === undefined)
+  if (first === undefined) {
+    const fixed = noStatus(entry);
+    // The host read no status for it, so there is none to show or set. A
+    // failed read arrives as a state and says so below.
+    if (fixed === undefined) return null;
     return {
-      label: 'Installed',
-      tone: 'installed',
-      accessibleName: `${entry.name} is installed`,
+      ...fixed,
+      accessibleName: `Status for ${entry.name}: ${fixed.label}`,
       primaryTestId: `plugins-entry-status-${entry.id}`,
     };
+  }
   const shown = statusLabel(first.state);
   return {
     label: shown.label,

@@ -662,6 +662,8 @@ interface DaemonCoreOptions {
   readonly credentials?: RuntimeModule;
   /** CAN-10238 CF-0r: the inert execution read; daemon-only, like the vault. */
   readonly executionSecrets?: RuntimeModule;
+  /** CAN-10293: the peer-only family seed; daemon-only, like the vault. */
+  readonly familySeed?: RuntimeModule;
   /** The owner's mutation fence (CAN-4730 E2-G): its publish operation. */
   readonly mutationFence?: RuntimeModule;
   /** The destructive lifecycle journal writer (CAN-9912 D3-3a), owner only. */
@@ -802,6 +804,8 @@ interface DaemonCoreOptions {
   readonly pluginShared?: RuntimeModule;
   /** `core.orgProject.catalog.*` catalog owner (CAN-9912 L6 A1). */
   readonly orgProjectCatalog?: RuntimeModule;
+  /** `core.orgProject.links.*` device-private links (CAN-10302). */
+  readonly orgProjectLinks?: RuntimeModule;
   /** `core.share.resolve`, the deep-link landing's share read (CAN-9913 L7). */
   readonly share?: RuntimeModule;
   readonly pipelineShared?: RuntimeModule;
@@ -955,6 +959,8 @@ interface DaemonCoreOptions {
   };
   /** The runtime's epoch when a composed journal shares it (W5e). */
   readonly daemonEpoch?: string;
+  /** Each core service's start time, for the startup timing log (CAN-9855). */
+  readonly onServiceStart?: (name: string, durationMs: number) => void;
 }
 
 export interface CanopyDaemonGraphOptions extends DaemonCoreOptions {
@@ -1103,6 +1109,7 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
     ...(options.vault ? [options.vault] : []),
     ...(options.credentials ? [options.credentials] : []),
     ...(options.executionSecrets ? [options.executionSecrets] : []),
+    ...(options.familySeed ? [options.familySeed] : []),
     ...(options.mutationFence ? [options.mutationFence] : []),
     ...(options.destructiveJournal ? [options.destructiveJournal] : []),
     ...(options.windowAdmission ? [options.windowAdmission] : []),
@@ -1156,6 +1163,7 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
     ...(options.pluginShared ? [options.pluginShared] : []),
     ...(options.skillShared ? [options.skillShared] : []),
     ...(options.orgProjectCatalog ? [options.orgProjectCatalog] : []),
+    ...(options.orgProjectLinks ? [options.orgProjectLinks] : []),
     ...(options.share ? [options.share] : []),
     ...(options.pipelineShared ? [options.pipelineShared] : []),
     ...(options.automationShared ? [options.automationShared] : []),
@@ -1322,6 +1330,7 @@ export async function createCanopyDaemonGraph(
       ...coreModules(options),
     ],
     daemonEpoch: options.daemonEpoch,
+    ...(options.onServiceStart && { onServiceStart: options.onServiceStart }),
     // Control-plane connections are interfaces, except the proven owner (CAN-5771); the host resolves this, never the caller.
     principalFor: daemonPrincipalFor,
     // The second dispatcher re-checks the same definition after forwarding.
@@ -1390,6 +1399,7 @@ export function createCanopyDaemonSplitGraph(
       worker: options.worker,
     },
     daemonEpoch: options.daemonEpoch,
+    ...(options.onServiceStart && { onServiceStart: options.onServiceStart }),
     principalFor: daemonPrincipalFor,
     peerScopedIdempotency: DAEMON_PEER_SCOPED_IDEMPOTENCY,
     ...(options.instructionGuard && {

@@ -23,7 +23,7 @@ import {
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 import { logMainProcessWarn } from '../lib/main-process-logging';
-import { getDataDir } from '../lib/paths';
+import { getDataDir, isSameDataRoot } from '../lib/paths';
 
 /**
  * Electron main's model harness assignments on the daemon (CAN-9905, model
@@ -116,7 +116,7 @@ async function acquireSession(
   } catch (error) {
     throw markUnreachable(error, 'host_unavailable');
   }
-  if (context.canonicalDataRoot !== getDataDir()) {
+  if (!(await isSameDataRoot(context.canonicalDataRoot, getDataDir()))) {
     noteUnavailable(operation, 'another data root spelling');
     throw new ModelHarnessOverridesDaemonUnavailableError();
   }

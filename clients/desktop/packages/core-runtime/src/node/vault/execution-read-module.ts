@@ -42,8 +42,10 @@ const EXECUTION = Object.freeze([
  * q-10 (a), r6 §7.4: the compiled family and purpose table. Each row is named
  * debt (CAN-10238-vault-execution-read.yaml), deleted when its consumer runs
  * in the daemon (Lane 3, CAN-9909; Lane 5). A source or purpose outside it is
- * `notGranted`. `mcp.server` reads exclude `definition/oauth/clientSecret`
- * (MCP_OAUTH_CLIENT_SECRET_SLOT) when its reader lands; `mcp-oauth-access`
+ * `notGranted`. `mcp.server` has no family: the daemon's in-process reader
+ * (`createDaemonExecutionSecretReader`) reads its plaintext server files and
+ * never maps `definition/oauth/clientSecret` (MCP_OAUTH_CLIENT_SECRET_SLOT),
+ * while its wire read stays `custodyLegacy`; `mcp-oauth-access`
  * returns the access token only, for the agent MCP HTTP proxy, cloud
  * reach-back and main's `owner.mcp.*` owner (tool refresh and settings probes
  * move into the daemon instead of reading back).
@@ -120,12 +122,12 @@ function refused(
 }
 
 /**
- * Inert CF-0r (CAN-10238): the definitions and refusals of
+ * CF-0r (CAN-10238): the definitions and refusals of
  * `core.vault.executionSecret.read` / `reject`. A row is served only when its
  * family is `active`, `executionRead: 'debt'` and `owned`; no row is, and no
  * reader is composed, so every call is refused and nothing is ever read,
- * cached or logged. The grant reaches only the launching desktop's proven
- * peer, and no composition gives it yet.
+ * cached or logged. The daemon grants it only to the launching desktop's
+ * proven peer (CAN-9910), each call under its live lease (CAN-10311).
  */
 export function createVaultExecutionReadModule(
   options: {

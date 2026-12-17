@@ -119,6 +119,8 @@ export interface CreateCanopyRuntimeOptions<
   principalFor?: (context: CanopyHandlerContext) => RuntimePrincipal | null;
   /** Per shutdown phase; phase 3 must outlast the dispatcher's own drain. */
   phaseDeadlineMs: number;
+  /** See `ServiceContainerOptions.onServiceStart`. */
+  onServiceStart?: (name: string, durationMs: number) => void;
   createDispatcher(input: CanopyRuntimeDispatcherInput<Q, I, S>): D;
 }
 
@@ -200,6 +202,7 @@ export function createCanopyRuntime<
   const container = createServiceContainer({
     profile,
     services: options.services,
+    ...(options.onServiceStart && { onServiceStart: options.onServiceStart }),
     onChange: ({ state, checks }) => {
       if (state !== 'starting')
         journal.append({

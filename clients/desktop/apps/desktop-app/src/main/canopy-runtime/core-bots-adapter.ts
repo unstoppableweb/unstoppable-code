@@ -25,7 +25,10 @@ import {
   APP_ADVISOR_BOT_ID,
   projectIdForBotId,
 } from '@canopy/protocol/chat-targets';
-import { BOT_ARCHIVE_SHARE_REFUSALS } from '@canopy/protocol/canopy-core';
+import {
+  BOT_ARCHIVE_SHARE_REFUSALS,
+  normalizeBotWorkAtOnce,
+} from '@canopy/protocol/canopy-core';
 import type {
   CanopyInstructionHandlerMap,
   CanopyQueryHandlerMap,
@@ -46,6 +49,7 @@ import type {
   BotMonitorStopParams,
   BotMonitorStopResult,
   BotMonitorsListResult,
+  BotHeldTasksListResult,
   BotPlacementPinsSetParams,
   BotPlacementUpdateParams,
   BotProposalAnswerParams,
@@ -105,6 +109,7 @@ export type CoreBotsQueryHandlers = Pick<
   | 'core.bots.proposals.get'
   | 'core.bots.archive.progress'
   | 'core.bots.monitors.list'
+  | 'core.bots.heldTasks.list'
   | 'core.bots.sharedUpdates.check'
   | 'core.bots.sharedUpdates.review'
 >;
@@ -475,6 +480,25 @@ export function createCoreBotsAdapter(
         withMonitorErrors(async () =>
           (await loadDaemonBotsRoute()).listBotMonitorsInDaemon(),
         ),
+      // CAN-10290 S3: the Bot tasks held for a free slot, read from main's
+      // held-start store (its only host until Bot task creation moves to
+      // core-daemon, CAN-3166).
+      'core.bots.heldTasks.list': async (): Promise<BotHeldTasksListResult> =>
+        withBotErrors(async () => {
+          const enabled = currentHost().isEnabled ?? isBotsExperimentEnabled;
+          if (!enabled()) throw new BotRegistryError('experiment_off');
+          const { listWaitingHeldTasks } =
+            await import('../bots/bot-work-limit');
+          const tasks = await listWaitingHeldTasks();
+          return {
+            tasks: tasks.map((task) => ({
+              botId: task.botId,
+              projectId: task.projectId,
+              taskId: task.taskId,
+              workAtOnce: normalizeBotWorkAtOnce(task.workAtOnce),
+            })),
+          };
+        }),
       // CAN-9529: a copy of a shared Bot, never the default Bot. The checker
       // answers nothing while Bots is off in Labs. CAN-9910 B4b: core-daemon
       // checks, reading each share through main's owner cloud transport.
@@ -795,6 +819,28 @@ export function createCoreBotsAdapter(
               .catch((error: unknown) => {
                 logMainProcessError(
                   'Failed to apply a Bot’s Resume after usage limits',
+                  error,
+                );
+              });
+          }
+          // CAN-10290 S3: a changed Work at once reaches every Waiting line
+          // at once, and a raised one starts a held task without waiting for
+          // the pass's retry. Also after a failed or lost reply: the save
+          // may have landed, and a read shows what is stored.
+          if (params.kind === 'workAtOnce') {
+            void write
+              .catch(() => undefined)
+              .then(async () => {
+                const { notifyHeldStartsChanged } =
+                  await import('../bots/bot-held-starts');
+                notifyHeldStartsChanged();
+                await (
+                  await import('../bots/bot-work-limit')
+                ).kickBotHeldStarts();
+              })
+              .catch((error: unknown) => {
+                logMainProcessError(
+                  'Failed to start held Bot tasks after Work at once changed',
                   error,
                 );
               });

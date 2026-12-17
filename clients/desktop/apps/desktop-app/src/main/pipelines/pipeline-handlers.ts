@@ -65,6 +65,7 @@ import {
 import { registerCuratedPipelineHandlers } from './curated-pipeline-handlers';
 import { randomUUID } from 'node:crypto';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import { isOwnerConnectionLate } from '@canopy/core-runtime/node/operations/remote';
 import { LocalSandboxStateError } from '@canopy/core-platform/local-sandbox/store';
 import {
   pipelineSandboxErrorCodeFromWorker,
@@ -97,6 +98,7 @@ import { registerIpcHandler } from '../ipc/register';
 import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window';
 import { isDaemonPipelineExecutionHandle } from './daemon-pipeline-execution';
 import {
+  PIPELINE_DAEMON_UNAVAILABLE_CODE,
   withDaemonPipelineRoute,
   type DaemonPipelineRouteContext,
 } from './daemon-pipeline-route-context';
@@ -116,7 +118,6 @@ import { getStoredPipelineIndexEntry } from '@canopy/execution-engine/pipelines/
 import {
   createSharedPipeline,
   deleteSharedPipeline,
-  deleteSharedPipelineIfPresent,
   getSharedPipeline,
   getSharedPipelineForExecutionContext,
   listSharedOrganizations,
@@ -427,7 +428,6 @@ import {
   type WorkflowProvenanceVia,
 } from '@canopy/protocol/pipelines';
 import {
-  clearPipelineDefinitionRemoteLinks,
   deleteUserPipeline,
   duplicatePipelineDefinition,
   importRemotePipeline,
@@ -782,12 +782,31 @@ type PipelineStartErrorCode = NonNullable<
   Extract<PipelineExecutionStartResult, { success: false }>['errorCode']
 >;
 
+/**
+ * CAN-10252: the start was refused before its run admission was sent, so
+ * the same start may run once the background service answers. Only these
+ * two: the ledger's refusal while no owner session came (sent nothing), and
+ * the daemon route's latched refusal (`daemonPipelineUnavailable('latched')`,
+ * thrown before anything is staged). The route's other reasons come later.
+ */
+function refusedBeforeAdmission(error: unknown): boolean {
+  if (isOwnerConnectionLate(error)) return true;
+  if (!(error instanceof CanopyOperationError)) return false;
+  const { code, details } = error.payload;
+  return (
+    code === PIPELINE_DAEMON_UNAVAILABLE_CODE &&
+    isRecord(details) &&
+    details.reason === 'latched'
+  );
+}
+
 /** The typed code a refused start carries, when its cause is known. */
 function pipelineStartErrorCode(
   error: unknown,
   sandboxErrorCode: PipelineSandboxErrorCode | undefined,
 ): PipelineStartErrorCode | undefined {
   if (sandboxErrorCode) return sandboxErrorCode;
+  if (refusedBeforeAdmission(error)) return 'service_unavailable';
   if (error instanceof SharedPipelinePinMismatchError)
     return 'shared_pipeline_changed';
   if (
@@ -1380,6 +1399,23 @@ async function loadProjectPipelineData(
   }
 }
 
+function pipelineLinkTarget(
+  request: Pick<
+    SharedPipelineWriteRequest,
+    'sourcePipeline' | 'sourcePipelineId'
+  >,
+): { filePath: string } | { definitionId: string } | undefined {
+  const source = request.sourcePipeline;
+  if (source?.kind === 'project') return { filePath: source.pipelineFilePath };
+  const id =
+    source?.kind === 'stored'
+      ? source.source === 'user'
+        ? source.id
+        : undefined
+      : request.sourcePipelineId;
+  return id ? { definitionId: id } : undefined;
+}
+
 async function persistPipelineRemoteMetadata(
   request: Pick<
     SharedPipelineWriteRequest,
@@ -1396,21 +1432,11 @@ async function persistPipelineRemoteMetadata(
     shareScope: detail.shareScope ?? request.shareScope ?? 'private',
     sharedAt: detail.updatedAt,
   };
-  if (request.sourcePipeline?.kind === 'project') {
-    return service.writeProjectPipelineRemoteMetadata(
-      request.sourcePipeline.pipelineFilePath,
-      remote,
-    );
-  }
-  const sourceId =
-    request.sourcePipeline?.kind === 'stored'
-      ? request.sourcePipeline.source === 'user'
-        ? request.sourcePipeline.id
-        : undefined
-      : request.sourcePipelineId;
-  return sourceId
-    ? setPipelineDefinitionRemoteLink(sourceId, remote)
-    : undefined;
+  const target = pipelineLinkTarget(request);
+  if (!target) return undefined;
+  return 'filePath' in target
+    ? service.writeProjectPipelineRemoteMetadata(target.filePath, remote)
+    : setPipelineDefinitionRemoteLink(target.definitionId, remote);
 }
 
 /**
@@ -2425,6 +2451,7 @@ export function registerPipelineHandlers(): void {
             if (pipelineResourceContextEnabled() && request.sourcePipelineId)
               validateId(request.sourcePipelineId, 'sourcePipelineId');
             const created = await createSharedPipeline({
+              link: pipelineLinkTarget(request),
               ...(pipelineResourceContextEnabled()
                 ? {
                     sourcePipeline: request.sourcePipeline,
@@ -2438,23 +2465,6 @@ export function registerPipelineHandlers(): void {
               distributionMode: request.distributionMode,
               committedPackageUploadId: request.committedPackageUploadId,
             });
-            const linked = await persistPipelineRemoteMetadata(
-              request,
-              created,
-            );
-            if (linked && !linked.success) {
-              // A link whose save may have committed keeps its share: the
-              // workflow could already point at it (CAN-9910).
-              if (linked.outcome !== 'unknown')
-                await discardUnlinkedShare(
-                  created.id,
-                  linked.error,
-                  deleteSharedPipeline,
-                );
-              throw new Error(
-                linked.error ?? 'Failed to store workflow share link.',
-              );
-            }
             return hydrateSharedPipelineDetailScopes(created);
           });
           return outcome.ok
@@ -2611,28 +2621,15 @@ export function registerPipelineHandlers(): void {
         { action: 'shared_delete', source: 'shared', hasPipelineId: true },
         async () => {
           try {
-            // A share an earlier attempt already deleted still has its local
-            // link cleared below, so a retry never strands it (CAN-9910).
-            await deleteSharedPipelineIfPresent(request.remoteId);
-            // The Portal shared list memoizes cloud rows and hides the
-            // author's linked share; once the link is cleared below, a stale
-            // memo would list the deleted share as a separate row.
+            // A partial delete can also invalidate the Portal's cached rows.
             const { clearSharedPipelineListCache } =
               await import('../services/pipelines-service');
-            clearSharedPipelineListCache();
-            const cleared = await clearPipelineDefinitionRemoteLinks(
-              request.remoteId,
-            );
-            const projectCleared =
-              await service.clearProjectPipelineRemoteMetadataByRemoteId(
-                request.remoteId,
-              );
-            if (!cleared.success || !projectCleared.success) {
-              throw new Error(
-                cleared.error ??
-                  projectCleared.error ??
-                  'Failed to clear workflow share link.',
-              );
+            try {
+              await deleteSharedPipeline(request.remoteId, {
+                clearLinks: true,
+              });
+            } finally {
+              clearSharedPipelineListCache();
             }
             return { success: true };
           } catch (error) {
@@ -5155,11 +5152,15 @@ async function startPipelineExecutionFromMainInternal(args: {
     };
   } catch (error) {
     const sandboxErrorCode = sandboxAdmissionErrorCode(error);
-    if (sandboxErrorCode && sharedPipelineSource)
+    const errorCode = pipelineStartErrorCode(error, sandboxErrorCode);
+    // A start that may run again takes a new execution, and its snapshot.
+    if (
+      (sandboxErrorCode || errorCode === 'service_unavailable') &&
+      sharedPipelineSource
+    )
       await discardRefusedSharedSnapshot(
         sharedPipelineSource.cachedPipelinePath,
       );
-    const errorCode = pipelineStartErrorCode(error, sandboxErrorCode);
     return {
       success: false,
       error: formatPipelineExecutionError(error),

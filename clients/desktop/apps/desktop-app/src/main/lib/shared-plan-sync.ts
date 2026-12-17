@@ -1,29 +1,25 @@
-import { createHash } from 'node:crypto';
 import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
-import { worktreePublishedId } from '@canopy/core-runtime/node/w5/worktree-publication';
+import {
+  buildCreatePayload,
+  buildPayloadParts as buildSharePayloadParts,
+  buildUpdatePayload,
+  commentThreadsHash,
+  computeSnapshotHash,
+  shareFromRemote,
+  toWireCommentThreads,
+  type SharedPlanPayloadParts,
+} from '@canopy/core-runtime/node/plans/share/payload';
 import { assertShareScopeTarget } from './share-scope-target';
 import type { BrowserWindow } from 'electron';
 import { CANOPY_CLOUD_SERVER_ID } from '@canopy/desktop-shared/constants/canopy-cloud';
 import {
   IPC_CHANNELS,
-  type PlanComment,
-  type PlanCommentThread,
   type ShareTrackedPlanRequest,
   type TrackedPlanData,
   type UnshareTrackedPlanRequest,
   type TrackedPlanShareState,
 } from '@canopy/desktop-shared/types';
-import {
-  buildSharedPlanSnapshotInput,
-  stableStringify,
-  type PlanShareScope,
-  type SharedPlanCreateRequest,
-  type SharedPlanDetail,
-  type SharedPlanRepositoryRef,
-  type SharedPlanUpdateRequest,
-  type WirePlanComment,
-  type WirePlanCommentThread,
-} from '@canopy/protocol/plans';
+import type { SharedPlanDetail } from '@canopy/protocol/plans';
 import { CanopyCloudClientError } from '../canopy-cloud/client';
 import {
   createSharedPlan,
@@ -67,11 +63,6 @@ export type StartupTrackedPlanInventory =
 
 interface SyncRuntime {
   getWindow: () => BrowserWindow | null;
-}
-
-interface SharedPlanPayloadParts {
-  repositories: SharedPlanRepositoryRef[];
-  snapshotHash: string;
 }
 
 let runtime: SyncRuntime = {
@@ -142,10 +133,6 @@ export function initializeSharedPlanSync(nextRuntime: SyncRuntime): void {
   stopAllPlanRealtimeSubscriptions();
 }
 
-function commentThreadsHash(threads: WirePlanCommentThread[]): string {
-  return sha256Hex(stableStringify(threads));
-}
-
 function planKey(ref: SyncRef): string {
   return `${ref.projectId}/${ref.worktreeId}/${ref.planId}`;
 }
@@ -167,30 +154,6 @@ function withCurrentWorktreeId(plan: TrackedPlanData): TrackedPlanData {
   return worktreeId === plan.worktreeId ? plan : { ...plan, worktreeId };
 }
 
-function sha256Hex(input: string): string {
-  return createHash('sha256').update(input).digest('hex');
-}
-
-function computeSnapshotHash(
-  plan: TrackedPlanData,
-  repositories: SharedPlanRepositoryRef[],
-): string {
-  const contentHash = sha256Hex(plan.content);
-  const diagramsHash = sha256Hex(stableStringify(plan.diagrams ?? null));
-  const repositoriesHash = sha256Hex(stableStringify(repositories));
-  return sha256Hex(
-    buildSharedPlanSnapshotInput({
-      contentHash,
-      diagramsHash,
-      repositoriesHash,
-      title: plan.title,
-      source: plan.source,
-      reviewStatus: plan.reviewStatus,
-      localRevisionNumber: plan.latestRevisionNumber,
-    }),
-  );
-}
-
 async function buildPayloadParts(
   plan: TrackedPlanData,
 ): Promise<SharedPlanPayloadParts> {
@@ -198,116 +161,7 @@ async function buildPayloadParts(
     plan.projectId,
     worktreeIdForSavedReference(plan.projectId, plan.worktreeId),
   );
-  return {
-    repositories,
-    snapshotHash: computeSnapshotHash(plan, repositories),
-  };
-}
-
-/**
- * Map a local comment to its wire shape, dropping the renderer-only `staged` /
- * `submittedToChat` flags. Posted comments sync regardless of whether they have
- * been submitted to the chat agent yet, so the two humans can converse on the
- * shared plan before any LLM hand-off (CAN-393).
- */
-function toWireComment(comment: PlanComment): WirePlanComment {
-  const wire: WirePlanComment = {
-    id: comment.id,
-    author: comment.author,
-    body: comment.body,
-    createdAt: comment.createdAt,
-  };
-  if (comment.author === 'remote' && comment.remoteAuthor) {
-    wire.remoteAuthor = comment.remoteAuthor;
-  }
-  return wire;
-}
-
-/**
- * Map local comment threads to the wire shape for an outbound sync payload.
- */
-function toWireCommentThreads(
-  threads: PlanCommentThread[] | undefined,
-): WirePlanCommentThread[] {
-  if (!threads || threads.length === 0) {
-    return [];
-  }
-  return threads
-    .filter((thread) => thread.comments.length > 0)
-    .map((thread) => ({
-      id: thread.id,
-      status: thread.status,
-      createdAt: thread.createdAt,
-      anchor: thread.anchor,
-      anchorState: thread.anchorState,
-      comments: thread.comments.map(toWireComment),
-    }));
-}
-
-function buildCreatePayload(
-  plan: TrackedPlanData,
-  parts: SharedPlanPayloadParts,
-  options: {
-    shareScope?: PlanShareScope;
-    teamId?: string;
-    organizationId?: string;
-  },
-): SharedPlanCreateRequest {
-  const commentThreads = toWireCommentThreads(plan.commentThreads);
-  return {
-    clientLocalPlanId: plan.id,
-    workspaceLocalId: plan.projectId,
-    worktreeLocalId: worktreePublishedId(plan.projectId, plan.worktreeId),
-    title: plan.title,
-    content: plan.content,
-    source: plan.source,
-    reviewStatus: plan.reviewStatus,
-    localRevisionNumber: plan.latestRevisionNumber,
-    localCreatedAt: plan.createdAt,
-    localUpdatedAt: plan.updatedAt,
-    ...(plan.diagrams ? { diagrams: plan.diagrams } : {}),
-    repositories: parts.repositories,
-    snapshotHash: parts.snapshotHash,
-    ...(commentThreads.length > 0 ? { commentThreads } : {}),
-    shareScope: options.shareScope ?? 'private',
-    ...(options.shareScope === 'team' && options.teamId
-      ? { teamId: options.teamId }
-      : {}),
-    ...(options.shareScope === 'organization' && options.organizationId
-      ? { organizationId: options.organizationId }
-      : {}),
-  };
-}
-
-function buildUpdatePayload(
-  plan: TrackedPlanData,
-  parts: SharedPlanPayloadParts,
-  share: TrackedPlanShareState,
-): SharedPlanUpdateRequest {
-  if (!share.lastSyncedSnapshotHash) {
-    throw new Error(
-      'Cannot update a shared plan without a last synced snapshot hash.',
-    );
-  }
-
-  const commentThreads = toWireCommentThreads(plan.commentThreads);
-  return {
-    clientLocalPlanId: plan.id,
-    workspaceLocalId: plan.projectId,
-    worktreeLocalId: worktreePublishedId(plan.projectId, plan.worktreeId),
-    title: plan.title,
-    content: plan.content,
-    source: plan.source,
-    reviewStatus: plan.reviewStatus,
-    localRevisionNumber: plan.latestRevisionNumber,
-    localCreatedAt: plan.createdAt,
-    localUpdatedAt: plan.updatedAt,
-    ...(plan.diagrams ? { diagrams: plan.diagrams } : {}),
-    repositories: parts.repositories,
-    snapshotHash: parts.snapshotHash,
-    ...(commentThreads.length > 0 ? { commentThreads } : {}),
-    expectedSnapshotHash: share.lastSyncedSnapshotHash,
-  };
+  return buildSharePayloadParts(plan, repositories);
 }
 
 /**
@@ -360,33 +214,6 @@ export async function refreshSharedPlanFromServer(ref: {
     emitPlanUpdated(result.plan);
   }
   return withCurrentWorktreeId(result?.plan ?? plan);
-}
-
-function shareFromRemote(
-  remote: SharedPlanDetail,
-  previous: TrackedPlanShareState | undefined,
-  overrides: Partial<TrackedPlanShareState> = {},
-): TrackedPlanShareState {
-  const targetIds =
-    remote.shareScope === 'team' && remote.owner.type === 'team'
-      ? { teamId: overrides.teamId ?? remote.owner.id }
-      : remote.shareScope === 'organization' &&
-          remote.owner.type === 'organization'
-        ? { organizationId: overrides.organizationId ?? remote.owner.id }
-        : {};
-
-  return {
-    serverId: CANOPY_CLOUD_SERVER_ID,
-    remoteId: remote.id,
-    shareScope: remote.shareScope,
-    ...targetIds,
-    syncStatus: 'synced',
-    lastSyncedAt: new Date().toISOString(),
-    lastSyncedLocalRevisionNumber: remote.localRevisionNumber,
-    lastSyncedRemoteRevisionNumber: remote.remoteRevisionNumber,
-    lastSyncedSnapshotHash: remote.snapshotHash,
-    ...overrides,
-  };
 }
 
 function emitPlanUpdated(plan: TrackedPlanData): void {
@@ -544,8 +371,8 @@ async function shareTrackedPlanNow(
         }
       : {};
     const nextShare = shareFromRemote(
+      CANOPY_CLOUD_SERVER_ID,
       remote,
-      plan.share,
       initialShareTargetIds,
     );
     retryAttempts.delete(planKey(ref));
@@ -883,7 +710,7 @@ async function syncLatestPlan(ref: SyncRef): Promise<void> {
       latest.share.remoteId,
       buildUpdatePayload(latest, parts, latest.share),
     );
-    await writeShareState(ref, shareFromRemote(remote, latest.share));
+    await writeShareState(ref, shareFromRemote(CANOPY_CLOUD_SERVER_ID, remote));
     await mergeRemoteCommentsFromDetail(ref, remote);
     lastPushedCommentHash.set(
       key,

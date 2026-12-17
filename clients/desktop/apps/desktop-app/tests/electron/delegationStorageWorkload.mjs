@@ -1173,30 +1173,6 @@ export async function installTranscriptPageGate(electronApp, { chatId }) {
         return page;
       };
 
-      const b2Override = globalThis.__CANOPY_E2E_B2_OVERRIDE__;
-      if (b2Override && typeof b2Override.overrideInvoke === 'function') {
-        const restoreOverride = b2Override.overrideInvoke(
-          channel,
-          (forward, event, ...args) => handlePage(forward, event, ...args),
-        );
-        let restored = false;
-        gate.restore = () => {
-          if (restored) return;
-          restored = true;
-          try {
-            if (typeof gate.release === 'function') gate.release();
-          } finally {
-            try {
-              restoreOverride();
-            } finally {
-              if (globalThis[gateKey] === gate) delete globalThis[gateKey];
-            }
-          }
-        };
-        globalThis[gateKey] = gate;
-        return true;
-      }
-
       const original = ipcMain._invokeHandlers.get(channel);
       if (typeof original !== 'function')
         throw new Error(`Missing ${channel} IPC handler`);

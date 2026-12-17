@@ -24,7 +24,7 @@
     "app-advisor:watchers-changed": "f4de95736f68b3d9c700c84a46a500a9",
     "app-advisor:watchers-completed-list": "c3bd64889e0ba2e278bb589cad32f9cd",
     "app-advisor:watchers-list": "506f956c6ed68c13cb823fa1fa937f5f",
-    "app-advisor:window-command": "3c3bbf94dde323461d6e4458287e31dc",
+    "app-advisor:window-command": "ed417c551ac639b64ef6219a3014505c",
     "app-advisor:window-renderer-ready": "4f3727966cdac8641dc78766fe792406",
     "auth-terminal:exit": "a8196bc040e9874844d1bad4d78be2e1",
     "auth-terminal:output": "a6f9d05589e59ac51c45692494bef440",
@@ -42,9 +42,9 @@
     "chat-search:updated": "3279b2989130ee7aeea331eebc0201da",
     "chat:cancel": "c58fe62e00cb82b567c81d8028dcd164",
     "chat:command": "1219db8a63b79a48348a03d64897ba54",
-    "chat:event": "0ed9f44783fbcf0296b56bdff68d3e4b",
-    "chat:get-state": "6094d365f26b61899a696918c796c292",
-    "chat:get-transcript-page": "9848b2999ad5a97141423b90a283e9a6",
+    "chat:event": "0f8465c0bf8e2887bcf0f4b29987858a",
+    "chat:get-state": "e753ae310ccdaa661471f469599905b4",
+    "chat:get-transcript-page": "f9ca9b4404c3b583ee5c07e4bcfe10c3",
     "chat:queue-cancel": "3dc9775b61a06dccfe4782a505486c54",
     "chat:queue-edit": "c22c0e2847bb9448733246e541f23071",
     "chat:queue-force": "9dcb651e368e01763ebb937a18e2c612",
@@ -59,7 +59,7 @@
     "chat:send-message": "5725342337285c88dbdc201ece7e2c7c",
     "chat:set-interest": "ed3f4e9c7ceaefb2d01241be6f7c614a",
     "chat:set-state-scopes": "ed3f4e9c7ceaefb2d01241be6f7c614a",
-    "chat:state-changed": "bca5f995d3705dffca444b71836e283b",
+    "chat:state-changed": "340b329b6657cf133a0fc84e04f7c0a7",
     "claude-mods:get": "b9dfb904b13996cec92989e4333b66ac",
     "claude-mods:surface-command": "ed3f4e9c7ceaefb2d01241be6f7c614a",
     "claude-mods:surface-push": "801db58eccad7202170dea67a4822b4c",
@@ -89,7 +89,7 @@
     "cursor-connection:disconnect": "f4cac6475bf68c7f6ff16d2c25d36e6f",
     "cursor-connection:progress": "fea4faaef296c25c063ef98f61b09bc6",
     "cursor-connection:status": "29ab33360bcf7cd35dce445ec11a9dd5",
-    "desktop:session-snapshot": "7a3a2fba7452211bcd4dab684629f39d",
+    "desktop:session-snapshot": "f92dadf77ff2853f7e25f7ebbd9330ac",
     "desktop:session-snapshot-invalidate": "f4cac6475bf68c7f6ff16d2c25d36e6f",
     "desktop:session-snapshot-stale": "3279b2989130ee7aeea331eebc0201da",
     "editor:list-invocables": "278f49d0a9a1e4f4f105824923cbe6e3",
@@ -152,7 +152,7 @@
     "pipelines:cancel-execution": "2f5cf486aa4d4e44c459a35d4ad5af30",
     "pipelines:curated-import": "4ca9360919d43197aa48f14e58eca3de",
     "pipelines:discover-project": "81a7f3ecb5ea5882e431fdf151eb5914",
-    "pipelines:execute": "d106b4ac45c7e3e59cf0e2b03fb48bd9",
+    "pipelines:execute": "671c045bce695e185c7cd2a194b196a1",
     "pipelines:execution-event": "9f1b72495a08280a4016168d06b308ec",
     "pipelines:get": "31c411c9f41d27ed326d0daee6e42542",
     "pipelines:get-execution": "b75d759962e5c424eb522a7f6564d381",
@@ -165,9 +165,9 @@
     "pipelines:queue-event": "4ab9f786ec59e4a8ef8301f7f2f74ee6",
     "pipelines:read-report-file": "7c2940292a5f293d78281c491dea9425",
     "pipelines:read-step-log": "f765d57d4fc0d67b1c7ca99ba08e4a34",
-    "pipelines:rerun-execution": "c2f10f56642cc1b3f0c6771d2697a288",
-    "pipelines:resume": "b8a39c4ab0bf5d10143de47bde5c7aa9",
-    "pipelines:retry-execution": "c2f10f56642cc1b3f0c6771d2697a288",
+    "pipelines:rerun-execution": "96494326bda94b79727f2952beb0893b",
+    "pipelines:resume": "9623e61e5b818ddb422a105662217b7e",
+    "pipelines:retry-execution": "96494326bda94b79727f2952beb0893b",
     "pipelines:step-output-event": "b189b6d662881260d02fa9712d7719aa",
     "plugin-catalog:list": "7c4b93036038f30ff93220271a6c9c9f",
     "plugins:install-built-in-plugin": "d283bf5a67ca14b0c064ef94e2eff45e",
@@ -215,7 +215,7 @@
     "tracked-plans:list": "1918f9d7d0a26e8f487b85cd5202e236",
     "tracked-plans:update": "439e9ed248be28330f6f721ae6683b81",
     "tracked-plans:updated": "3e0848032c8d15b37bc10ba22f5b73bd",
-    "voice-call:event": "7992c54d0e170b6a226d4fb04320c1be",
+    "voice-call:event": "031ac267d0f823410a1950993c415587",
     "voice-call:signal": "cf60611792755900467429ab608f1237",
     "work-entries:create": "80f645ca7180f299fb207da47d8beecd",
     "work-entries:delete": "d1dbdbe5722a84488a63827f18268746",
@@ -317,8 +317,8 @@
       },
       "approval:auto-resolved": {
         "capability": "approvals",
-        "shape": "ce31f8389bf70a006b42291be0b09774",
-        "fingerprint": "646c931c4cd50f667e4fa1f3dae43e98"
+        "shape": "1098a3ac39234cf0d3887430d39ecb6e",
+        "fingerprint": "7acd141baff0ac5f80735860b1594066"
       },
       "approval:cancelled": {
         "capability": "approvals",
@@ -388,23 +388,23 @@
       },
       "chat:event": {
         "capability": "chats",
-        "shape": "0ed9f44783fbcf0296b56bdff68d3e4b",
-        "fingerprint": "7084c28a9da68350dfaeaafb9feaaa97"
+        "shape": "0f8465c0bf8e2887bcf0f4b29987858a",
+        "fingerprint": "c56373e5395f92f4f903faf3d1812c1a"
       },
       "chat:get-state": {
         "capability": "chats",
-        "shape": "6094d365f26b61899a696918c796c292",
-        "fingerprint": "a3c8fc18703e18b11a7168f01ecb8074"
+        "shape": "e753ae310ccdaa661471f469599905b4",
+        "fingerprint": "f465208a326e7607dc8f1e838bcb4c6a"
       },
       "chat:get-transcript-page": {
         "capability": "chats",
-        "shape": "9848b2999ad5a97141423b90a283e9a6",
-        "fingerprint": "3e64f90de618cf99ae015d64da9a9bc3"
+        "shape": "f9ca9b4404c3b583ee5c07e4bcfe10c3",
+        "fingerprint": "a0adcc2872ebd30a0061676889e53ace"
       },
       "chat:load-tabs": {
         "capability": "chats",
-        "shape": "9d7de64d26b2f742d908d9a79cd06d32",
-        "fingerprint": "2e318193d49f66688ba052f9e8cd221e"
+        "shape": "e38b3f8049ba0ba856d99d3984ec874a",
+        "fingerprint": "df8be9e08ed53d14f29240566039b98d"
       },
       "chat:model-change": {
         "capability": "settings",
@@ -479,13 +479,13 @@
       },
       "chat:state-changed": {
         "capability": "chats",
-        "shape": "bca5f995d3705dffca444b71836e283b",
-        "fingerprint": "8dfb90f5611eb1dc8ccde1e722fe08a2"
+        "shape": "340b329b6657cf133a0fc84e04f7c0a7",
+        "fingerprint": "0dade0dd2e436acdbd99b457239a2fe8"
       },
       "desktop:session-snapshot": {
         "capability": "sidebar",
-        "shape": "7a3a2fba7452211bcd4dab684629f39d",
-        "fingerprint": "146c664024da6844e8bbe730635cd8d3"
+        "shape": "f92dadf77ff2853f7e25f7ebbd9330ac",
+        "fingerprint": "1cf67b24baa62a792a5b4328037d8111"
       },
       "desktop:session-snapshot-stale": {
         "capability": "sidebar",
@@ -673,8 +673,8 @@
           "schemaVersion",
           "worktreeId"
         ],
-        "shape": "77098d34d15386685a755382d9a8aaa4",
-        "fingerprint": "e5fb3132fb00be21a242d3837440929d"
+        "shape": "010fa55da4851c645c459adbb374c537",
+        "fingerprint": "0be1c580237e0939cdd70dd306c2503c"
       },
       "chat:command#chat.dismiss_attention": {
         "capability": "readState",
@@ -812,6 +812,8 @@
         "fields": [
           "command",
           "command.chatId",
+          "command.sendWhileRunning",
+          "command.steerTurnId",
           "command.text",
           "command.trackedPlanImplementation",
           "command.type",
@@ -822,7 +824,7 @@
           "worktreeId"
         ],
         "shape": "b24a7d406e99eead6a23499a58f60548",
-        "fingerprint": "674eb0639e8437d46398a5b5379b236a"
+        "fingerprint": "4fc9fbd9944e86ef0ac4b871dd1281a0"
       },
       "chat:command#chat.set_queued_message_edit_lock": {
         "capability": "queueEdit",
@@ -979,29 +981,19 @@
         "reason": "Neither peer sends Persistent. The canonical host refuses effort changes that would replace a hidden Persistent choice and merges speed independently."
       },
       {
-        "channel": "chat:command#chat.send_message",
-        "fingerprint": "674eb0639e8437d46398a5b5379b236a",
-        "reason": "CAN-10119 adds the main-only live-share-quote hiddenContext kind. Every untrusted ingress refuses it (assertUntrustedChatInput), so no controller sends it and an older host never receives one; main adds it only at the provider chokepoint, after the send."
-      },
-      {
-        "channel": "desktop:session-snapshot",
-        "fingerprint": "146c664024da6844e8bbe730635cd8d3",
-        "reason": "The first hello opts in to an optional native Codex hint on scoped models and compact chat rows. Older controllers get the ordinary projection and older hosts omit the hint."
-      },
-      {
         "channel": "approval:auto-resolved",
-        "fingerprint": "646c931c4cd50f667e4fa1f3dae43e98",
-        "reason": "CAN-9910 A1 adds the host_unavailable skip reason to automation_run artifact receipts (a due run skipped while no desktop was attached to core-daemon). An older reader's receipt normalizer refuses an unknown skipReason and drops only that receipt; the rest of the payload is unchanged."
+        "fingerprint": "7acd141baff0ac5f80735860b1594066",
+        "reason": "CAN-9910 A1 adds the host_unavailable skip reason to automation_run artifact receipts (a due run skipped while no desktop was attached to core-daemon). An older reader's receipt normalizer refuses an unknown skipReason and drops only that receipt; the rest of the payload is unchanged. CAN-10204 adds the optional botModeChange field ({mode, sequence}) to the text block of a system message: a Bot's \"Mode changed to … by you\" row in its Primary chat. Additive: no existing field changes, and the block keeps its plain sentence in text with verbatim: true. An older computer's paired-computer translator rebuilds each text block from an allow-list that copies text and verbatim and drops botModeChange (apps/desktop-app/src/renderer/src/stores/chat/paired-computer/translate.ts:617, raw records at :2372), so it shows the sentence as verbatim text (ChatBlockRenderer.tsx:1606) and refuses nothing."
       },
       {
         "channel": "chat:event",
-        "fingerprint": "7084c28a9da68350dfaeaafb9feaaa97",
-        "reason": "CAN-9910 A1 adds the host_unavailable skip reason to automation_run artifact receipts (a due run skipped while no desktop was attached to core-daemon). An older reader's receipt normalizer refuses an unknown skipReason and drops only that receipt; the rest of the payload is unchanged."
+        "fingerprint": "c56373e5395f92f4f903faf3d1812c1a",
+        "reason": "CAN-9910 A1 adds the host_unavailable skip reason to automation_run artifact receipts (a due run skipped while no desktop was attached to core-daemon). An older reader's receipt normalizer refuses an unknown skipReason and drops only that receipt; the rest of the payload is unchanged. CAN-10204 adds the optional botModeChange field ({mode, sequence}) to the text block of a system message: a Bot's \"Mode changed to … by you\" row in its Primary chat. Additive: no existing field changes, and the block keeps its plain sentence in text with verbatim: true. An older computer's paired-computer translator rebuilds each text block from an allow-list that copies text and verbatim and drops botModeChange (apps/desktop-app/src/renderer/src/stores/chat/paired-computer/translate.ts:617, raw records at :2372), so it shows the sentence as verbatim text (ChatBlockRenderer.tsx:1606) and refuses nothing."
       },
       {
         "channel": "chat:get-transcript-page",
-        "fingerprint": "3e64f90de618cf99ae015d64da9a9bc3",
-        "reason": "CAN-9910 A1 adds the host_unavailable skip reason to automation_run artifact receipts (a due run skipped while no desktop was attached to core-daemon). An older reader's receipt normalizer refuses an unknown skipReason and drops only that receipt; the rest of the payload is unchanged."
+        "fingerprint": "a0adcc2872ebd30a0061676889e53ace",
+        "reason": "CAN-9910 A1 adds the host_unavailable skip reason to automation_run artifact receipts (a due run skipped while no desktop was attached to core-daemon). An older reader's receipt normalizer refuses an unknown skipReason and drops only that receipt; the rest of the payload is unchanged. CAN-10204 adds the optional botModeChange field ({mode, sequence}) to the text block of a system message: a Bot's \"Mode changed to … by you\" row in its Primary chat. Additive: no existing field changes, and the block keeps its plain sentence in text with verbatim: true. An older computer's paired-computer translator rebuilds each text block from an allow-list that copies text and verbatim and drops botModeChange (apps/desktop-app/src/renderer/src/stores/chat/paired-computer/translate.ts:617, raw records at :2372), so it shows the sentence as verbatim text (ChatBlockRenderer.tsx:1606) and refuses nothing."
       },
       {
         "channel": "model-registry:get",
@@ -1010,23 +1002,33 @@
       },
       {
         "channel": "chat:get-state",
-        "fingerprint": "a3c8fc18703e18b11a7168f01ecb8074",
-        "reason": "PR #14101: ChatSendMessageRequest (and the queued input payloads in chat state that carry it) gains an optional main-only turnSource (person, agent or continuation) for completion push rules. Older controllers ignore the optional field. Hosts refuse it from any controller (FORBIDDEN_CHAT_INPUT_FIELDS) and the chat:send-message handler drops it, so no controller can send it; requests and required fields are unchanged."
+        "fingerprint": "f465208a326e7607dc8f1e838bcb4c6a",
+        "reason": "PR #14101: ChatSendMessageRequest (and the queued input payloads in chat state that carry it) gains an optional main-only turnSource (person, agent or continuation) for completion push rules. Older controllers ignore the optional field. Hosts refuse it from any controller (FORBIDDEN_CHAT_INPUT_FIELDS) and the chat:send-message handler drops it, so no controller can send it; requests and required fields are unchanged. CAN-10204 adds the optional botModeChange field ({mode, sequence}) to the text block of a system message: a Bot's \"Mode changed to … by you\" row in its Primary chat. Additive: no existing field changes, and the block keeps its plain sentence in text with verbatim: true. An older computer's paired-computer translator rebuilds each text block from an allow-list that copies text and verbatim and drops botModeChange (apps/desktop-app/src/renderer/src/stores/chat/paired-computer/translate.ts:617, raw records at :2372), so it shows the sentence as verbatim text (ChatBlockRenderer.tsx:1606) and refuses nothing."
       },
       {
         "channel": "chat:load-tabs",
-        "fingerprint": "2e318193d49f66688ba052f9e8cd221e",
-        "reason": "PR #14101: ChatSendMessageRequest (and the queued input payloads in chat state that carry it) gains an optional main-only turnSource (person, agent or continuation) for completion push rules. Older controllers ignore the optional field. Hosts refuse it from any controller (FORBIDDEN_CHAT_INPUT_FIELDS) and the chat:send-message handler drops it, so no controller can send it; requests and required fields are unchanged."
+        "fingerprint": "df8be9e08ed53d14f29240566039b98d",
+        "reason": "PR #14101: ChatSendMessageRequest (and the queued input payloads in chat state that carry it) gains an optional main-only turnSource (person, agent or continuation) for completion push rules. Older controllers ignore the optional field. Hosts refuse it from any controller (FORBIDDEN_CHAT_INPUT_FIELDS) and the chat:send-message handler drops it, so no controller can send it; requests and required fields are unchanged. CAN-10204 adds the optional botModeChange field ({mode, sequence}) to the text block of a system message: a Bot's \"Mode changed to … by you\" row in its Primary chat. Additive: no existing field changes, and the block keeps its plain sentence in text with verbatim: true. An older computer's paired-computer translator rebuilds each text block from an allow-list that copies text and verbatim and drops botModeChange (apps/desktop-app/src/renderer/src/stores/chat/paired-computer/translate.ts:617, raw records at :2372), so it shows the sentence as verbatim text (ChatBlockRenderer.tsx:1606) and refuses nothing."
       },
       {
         "channel": "chat:state-changed",
-        "fingerprint": "8dfb90f5611eb1dc8ccde1e722fe08a2",
-        "reason": "PR #14101: ChatSendMessageRequest (and the queued input payloads in chat state that carry it) gains an optional main-only turnSource (person, agent or continuation) for completion push rules. Older controllers ignore the optional field. Hosts refuse it from any controller (FORBIDDEN_CHAT_INPUT_FIELDS) and the chat:send-message handler drops it, so no controller can send it; requests and required fields are unchanged."
+        "fingerprint": "0dade0dd2e436acdbd99b457239a2fe8",
+        "reason": "PR #14101: ChatSendMessageRequest (and the queued input payloads in chat state that carry it) gains an optional main-only turnSource (person, agent or continuation) for completion push rules. Older controllers ignore the optional field. Hosts refuse it from any controller (FORBIDDEN_CHAT_INPUT_FIELDS) and the chat:send-message handler drops it, so no controller can send it; requests and required fields are unchanged. CAN-10204 adds the optional botModeChange field ({mode, sequence}) to the text block of a system message: a Bot's \"Mode changed to … by you\" row in its Primary chat. Additive: no existing field changes, and the block keeps its plain sentence in text with verbatim: true. An older computer's paired-computer translator rebuilds each text block from an allow-list that copies text and verbatim and drops botModeChange (apps/desktop-app/src/renderer/src/stores/chat/paired-computer/translate.ts:617, raw records at :2372), so it shows the sentence as verbatim text (ChatBlockRenderer.tsx:1606) and refuses nothing."
       },
       {
         "channel": "chat:command#chat.create_tab",
-        "fingerprint": "e5fb3132fb00be21a242d3837440929d",
-        "reason": "PR #14101: ChatSendMessageRequest (and the queued input payloads in chat state that carry it) gains an optional main-only turnSource (person, agent or continuation) for completion push rules. Older controllers ignore the optional field. Hosts refuse it from any controller (FORBIDDEN_CHAT_INPUT_FIELDS) and the chat:send-message handler drops it, so no controller can send it; requests and required fields are unchanged."
+        "fingerprint": "0be1c580237e0939cdd70dd306c2503c",
+        "reason": "PR #14101: ChatSendMessageRequest (and the queued input payloads in chat state that carry it) gains an optional main-only turnSource (person, agent or continuation) for completion push rules. Older controllers ignore the optional field. Hosts refuse it from any controller (FORBIDDEN_CHAT_INPUT_FIELDS) and the chat:send-message handler drops it, so no controller can send it; requests and required fields are unchanged. CAN-10204 adds the optional botModeChange field ({mode, sequence}) to the text block of a system message: a Bot's \"Mode changed to … by you\" row in its Primary chat. Additive: no existing field changes, and the block keeps its plain sentence in text with verbatim: true. An older computer's paired-computer translator rebuilds each text block from an allow-list that copies text and verbatim and drops botModeChange (apps/desktop-app/src/renderer/src/stores/chat/paired-computer/translate.ts:617, raw records at :2372), so it shows the sentence as verbatim text (ChatBlockRenderer.tsx:1606) and refuses nothing."
+      },
+      {
+        "channel": "chat:command#chat.send_message",
+        "fingerprint": "4fc9fbd9944e86ef0ac4b871dd1281a0",
+        "reason": "Additive (CAN-10289): a one-window send may carry sendWhileRunning 'steer' with an ID-sized steerTurnId, both or neither, never with a plan link, under the new steerIntent capability. Main sends the fields only to a host announcing steerIntent and leaves them out otherwise, so an older host gets the same text-only send as before and queues it. The host's queue decides the steer as for a send typed there."
+      },
+      {
+        "channel": "desktop:session-snapshot",
+        "fingerprint": "1cf67b24baa62a792a5b4328037d8111",
+        "reason": "Additive (CAN-10339): BackgroundServiceStatus gains the codes data_folder_mismatch (reason, handoff, launch.refusal) and an optional launch.dataFolderEvidence, and omits recovery for that reason. An older computer's reader drops each unknown code or fact on its own and keeps the generic outage copy; requests are unchanged."
       }
     ]
   },

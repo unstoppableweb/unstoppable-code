@@ -60,6 +60,7 @@ import {
   assertCoworkWorkspaceRootPresent,
 } from '../lib/cowork-folder-guard';
 import { isDeepStrictEqual } from 'node:util';
+import { backgroundServiceReady } from '../agent-runs/background-service-refusal';
 import { CanopyOperationError } from '@canopy/core-runtime';
 import {
   DEFAULT_ARTIFACT_REPUBLISH_GRANT_DEPS,
@@ -3135,6 +3136,17 @@ export class AutomationsService {
    */
   private readonly unconvertedDueHoldsLogged = new Set<string>();
   private ifCommandAbortHandlers: Set<() => void> = new Set();
+  /**
+   * CAN-10252: how long a scheduled run whose workflow start the background
+   * service refused waits for it, and how often it checks.
+   */
+  private readonly serviceWait = {
+    waitMs: 180_000,
+    probeEveryMs: 5_000,
+    ready: (): Promise<boolean> => backgroundServiceReady(),
+  };
+  /** Ends each such wait at a stop. */
+  private readonly serviceWaitAborts = new Set<() => void>();
   private cancellableRuns = new Map<string, IfCommandAbortController>();
   /**
    * How many of an activity's runs an agent started (CAN-5782), counted so
@@ -3486,6 +3498,8 @@ export class AutomationsService {
       abortIfCommand();
     });
     this.ifCommandAbortHandlers.clear();
+    for (const abort of this.serviceWaitAborts) abort();
+    this.serviceWaitAborts.clear();
     this.cancellableRuns.clear();
   }
 
@@ -9664,45 +9678,8 @@ export class AutomationsService {
         if (refusal) throw new Error(refusal.error);
       }
 
-      if (backgroundExecutionContextEnabled()) {
-        const { resources, destination, sharedPipelineReadFailure } =
-          await this.backgroundAuthorizationInput(activity);
-        if (sharedPipelineReadFailure) {
-          if (sharedPipelineReadFailure.decision)
-            await this.rejectBackgroundRun(
-              activityId,
-              sharedPipelineReadFailure.decision,
-              activity.executionContext,
-            );
-          throw sharedPipelineReadFailure.error;
-        }
-        let decision = await authorizeBackgroundExecution(
-          activity.executionContext,
-          resources,
-          destination,
-        );
-        if (!decision.allow && decision.reason === 'context-mismatch') {
-          const followed = await this.followMovedTarget(
-            activityId,
-            runId,
-            activity,
-          );
-          if (followed !== null) {
-            activity.executionContext = followed;
-            decision = await authorizeBackgroundExecution(
-              followed,
-              resources,
-              destination,
-            );
-          }
-        }
-        if (!decision.allow)
-          await this.rejectBackgroundRun(
-            activityId,
-            decision,
-            activity.executionContext,
-          );
-      }
+      if (backgroundExecutionContextEnabled())
+        await this.authorizeBackgroundRun(activityId, runId, activity);
 
       // A convertible chat automation that couldn't convert is refused before
       // its If command runs, so the command never runs for a refused run and
@@ -9783,11 +9760,13 @@ export class AutomationsService {
         }
       }
 
-      const result = await this.executeAction(
+      const result = await this.executeActionOnceServiceAnswers(
+        activityId,
+        runId,
+        enabledIntentRevision,
         activity,
         ifCommandOutput,
-        !manual,
-        runId,
+        manual,
       );
       if (
         activity.action.type === 'worktree_pipeline' &&
@@ -9865,6 +9844,155 @@ export class AutomationsService {
       });
     } finally {
       this.liveRuns.delete(runId);
+    }
+  }
+
+  /**
+   * The run's owner may still run it in the background (CAN-9910): its
+   * context authorizes it, following a moved target once. Refuses otherwise.
+   */
+  private async authorizeBackgroundRun(
+    activityId: string,
+    runId: string,
+    activity: ScheduledActivity,
+  ): Promise<void> {
+    const { resources, destination, sharedPipelineReadFailure } =
+      await this.backgroundAuthorizationInput(activity);
+    if (sharedPipelineReadFailure) {
+      if (sharedPipelineReadFailure.decision)
+        await this.rejectBackgroundRun(
+          activityId,
+          sharedPipelineReadFailure.decision,
+          activity.executionContext,
+        );
+      throw sharedPipelineReadFailure.error;
+    }
+    let decision = await authorizeBackgroundExecution(
+      activity.executionContext,
+      resources,
+      destination,
+    );
+    if (!decision.allow && decision.reason === 'context-mismatch') {
+      const followed = await this.followMovedTarget(
+        activityId,
+        runId,
+        activity,
+      );
+      if (followed !== null) {
+        activity.executionContext = followed;
+        decision = await authorizeBackgroundExecution(
+          followed,
+          resources,
+          destination,
+        );
+      }
+    }
+    if (!decision.allow)
+      await this.rejectBackgroundRun(
+        activityId,
+        decision,
+        activity.executionContext,
+      );
+  }
+
+  /**
+   * CAN-10252: a scheduled workflow run whose start was refused before its
+   * run admission was sent (`service_unavailable`) waits a bounded time for
+   * the background service, then starts once more as the same run. A run
+   * starting in a new worktree doesn't: its cleanup may not have run. Never
+   * a third time, and never after a stop or a change to its schedule; the
+   * first refusal stands then.
+   */
+  private async executeActionOnceServiceAnswers(
+    activityId: string,
+    runId: string,
+    enabledIntentRevision: number,
+    activity: ScheduledActivity,
+    ifCommandOutput: string | undefined,
+    manual: boolean,
+  ): Promise<NonNullable<ScheduledActivityRun['result']>> {
+    const generation = this.startGeneration;
+    // `activity` may be the stored row itself, which an edit changes.
+    const { action } = cloneActivity(activity);
+    try {
+      return await this.executeAction(
+        activity,
+        ifCommandOutput,
+        !manual,
+        runId,
+      );
+    } catch (error) {
+      if (
+        manual ||
+        !(error instanceof AutomationRunFailure) ||
+        error.reason !== 'service_unavailable' ||
+        action.type !== 'worktree_pipeline' ||
+        resolveAutomationPipelineTarget(action)?.kind === 'new_worktree' ||
+        !(await this.serviceAnswered(generation))
+      )
+        throw error;
+      const stored = await this.ensureFile().then(
+        (file) => file.activities.find((entry) => entry.id === activityId),
+        () => undefined,
+      );
+      if (
+        this.startGeneration !== generation ||
+        stored === undefined ||
+        // A one-time schedule turns off as its run is dispatched.
+        (!stored.enabled && stored.schedule.kind !== 'one_time') ||
+        (this.enabledIntentRevisions.get(activityId) ?? 0) !==
+          enabledIntentRevision ||
+        !isDeepStrictEqual(stored.action, action)
+      )
+        throw error;
+      // CAN-7308: as the first attempt, never against a workflow whose
+      // interrupted update is still being undone.
+      if (await pipelineDefinitionRecoveryRefusal(action.pipelineId))
+        throw error;
+      if (backgroundExecutionContextEnabled())
+        await this.authorizeBackgroundRun(activityId, runId, activity);
+      if (this.startGeneration !== generation) throw error;
+      return await this.executeAction(
+        activity,
+        ifCommandOutput,
+        !manual,
+        runId,
+      );
+    }
+  }
+
+  /**
+   * Whether the background service answers again within the wait
+   * (CAN-10252). False once the wait ends or the scheduler stops; a stop
+   * leaves a check in flight behind.
+   */
+  private async serviceAnswered(generation: number): Promise<boolean> {
+    const { waitMs, probeEveryMs, ready } = this.serviceWait;
+    const deadline = Date.now() + waitMs;
+    let abort = (): void => undefined;
+    const stopped = new Promise<false>((resolve) => {
+      abort = (): void => {
+        resolve(false);
+      };
+    });
+    this.serviceWaitAborts.add(abort);
+    try {
+      while (this.startGeneration === generation && Date.now() < deadline) {
+        if (await Promise.race([ready(), stopped]))
+          return this.startGeneration === generation;
+        const pause = Math.min(probeEveryMs, deadline - Date.now());
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        if (pause > 0)
+          await Promise.race([
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, pause);
+            }),
+            stopped,
+          ]).finally(() => clearTimeout(timer));
+      }
+      return false;
+    } finally {
+      this.serviceWaitAborts.delete(abort);
     }
   }
 

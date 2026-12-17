@@ -280,7 +280,7 @@ export function registerWorktreeHandlers(
       }
       // CAN-10087: a Bot's relayed create records the Bot, from main's own
       // record of the relay; the request never names a creator.
-      const createdBy = relayedActionCreator(
+      const relayed = relayedActionCreator(
         request.relayedAction,
         event.sender.id,
       );
@@ -303,7 +303,7 @@ export function registerWorktreeHandlers(
             createWorktreeFromSelection({
               workspaceId: request.projectId,
               workspaceKind: 'single-repo',
-              ...(createdBy ? { createdBy } : {}),
+              ...relayed,
               ...resolveWorktreeCreationSelection(
                 {
                   baseWorktreeId: request.baseWorktreeId,

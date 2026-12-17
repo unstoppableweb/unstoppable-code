@@ -958,15 +958,27 @@ export function BrowserPane({
       return;
     }
     // Explicit action targeting the view: materialize it even when hidden.
-    void useBrowserStore
-      .getState()
-      .ensureLiveView(projectId, worktreeId, browserId)
-      .then(() => window.api.browser.navigate({ browserId, url: snapshot.url }))
-      .then((next) => applySnapshot(next))
+    // A failed tab's view may be gone in main although it is marked live.
+    const store = useBrowserStore.getState();
+    void (
+      failed
+        ? store.reopenLiveView(projectId, worktreeId, browserId)
+        : store
+            .ensureLiveView(projectId, worktreeId, browserId)
+            .then(() => false)
+    )
+      .then(async (reopened) => {
+        // A view opened again already loads its URL.
+        if (reopened) return;
+        applySnapshot(
+          await window.api.browser.navigate({ browserId, url: snapshot.url }),
+        );
+      })
       .catch(() => undefined);
   }, [
     applySnapshot,
     browserId,
+    failed,
     openFailed,
     projectId,
     snapshot?.url,

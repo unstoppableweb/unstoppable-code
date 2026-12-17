@@ -78,6 +78,11 @@ export const VAULT_ERROR_CODES = [
   'core.vault.executionSecret.notGranted',
   'core.vault.executionSecret.unavailable',
   'core.vault.executionSecret.custodyLegacy',
+  'core.vault.family.notServed',
+  'core.vault.family.tooLarge',
+  'core.vault.family.staleGeneration',
+  'core.vault.family.storageUnavailable',
+  'core.vault.family.seedRefused',
 ] as const;
 export type VaultErrorCode = (typeof VAULT_ERROR_CODES)[number];
 
@@ -222,6 +227,51 @@ export const VAULT_ERROR_SPECS = {
     required: [],
     optional: [],
   },
+  'core.vault.family.notServed': {
+    kind: 'capability_unavailable',
+    retry: NEVER,
+    message: 'This core does not serve a seed for this family.',
+    meaning:
+      "The family has no active, labeled row written by the family operation, or its seed mode isn't served under its custody (`newest-wins` until CAN-10239). Until a family's leg activates its row, every family answers this code. The caller keeps its legacy store.",
+    required: [],
+    optional: [],
+  },
+  'core.vault.family.tooLarge': {
+    kind: 'invalid_argument',
+    retry: NEVER,
+    message: 'The material exceeds the size this family holds.',
+    meaning:
+      "The UTF-8 material is larger than the family row's `maxBytes`. Nothing was read or written.",
+    required: [],
+    optional: [],
+  },
+  'core.vault.family.staleGeneration': {
+    kind: 'failed_precondition',
+    retry: NEVER,
+    message: 'The legacy copy has changed or is gone.',
+    meaning:
+      '`generation` is not the generation of the legacy copy the daemon reads now, or there is none. Read the legacy copy again and send a new seed; nothing was written.',
+    required: [],
+    optional: [],
+  },
+  'core.vault.family.storageUnavailable': {
+    kind: 'unavailable',
+    retry: REFRESH_STATUS,
+    message: 'The vault cannot store this seed now.',
+    meaning:
+      'The vault is locked, its key is missing, or its storage or the legacy generation read failed. Refresh `core.vault.status.get` before retrying; the caller never falls back to another store.',
+    required: [],
+    optional: [],
+  },
+  'core.vault.family.seedRefused': {
+    kind: 'failed_precondition',
+    retry: NEVER,
+    message: 'The vault refused this seed.',
+    meaning:
+      "The family's seed mode or fence refused the write, or its outcome could not be confirmed: a cleared `create-only` family stays cleared until a save, committed bytes are never overwritten, or the vault's copy changed while the seed ran. A legacy copy that changed while the seed ran is `core.vault.family.staleGeneration` instead. The caller keeps its legacy store.",
+    required: [],
+    optional: [],
+  },
 } as const satisfies Readonly<Record<VaultErrorCode, VaultErrorSpec>>;
 
 export function vaultErrorSpec(code: VaultErrorCode): VaultErrorSpec {
@@ -361,6 +411,44 @@ function checkVaultErrorPairing(
   for (const message of problems) context.addIssue({ code: 'custom', message });
 }
 
+/**
+ * The daemon control plane's uncoded refusals of a lease-bound call: the
+ * first when the connection holds no live lease at admission
+ * (`DAEMON_LEASE_REQUIRED_MESSAGE`), the rest when the admitting lease is
+ * released, expires or moves to another connection before the reply. Only
+ * schemas built with `leaseBound` accept them. Keep them equal to
+ * control-plane.ts; the framed control-plane test fails on drift.
+ */
+export const VAULT_LEASE_REFUSALS = [
+  {
+    kind: 'not_found',
+    message: 'This operation requires a live client lease on this connection.',
+  },
+  { kind: 'cancelled', message: 'The client lease was released.' },
+  { kind: 'not_found', message: 'The client lease expired.' },
+  {
+    kind: 'failed_precondition',
+    message: 'The client lease moved to another connection.',
+  },
+] as const satisfies readonly VaultUncodedErrorShape[];
+
+/** `checkVaultErrorPairing`, plus the lease refusals of a lease-bound call. */
+function checkLeaseBoundVaultErrorPairing(
+  payload: VaultErrorShape,
+  context: z.RefinementCtx,
+): void {
+  if (
+    payload.code === undefined &&
+    payload.details === undefined &&
+    VAULT_LEASE_REFUSALS.some(
+      ({ kind, message }) =>
+        payload.kind === kind && payload.message === message,
+    )
+  )
+    return;
+  checkVaultErrorPairing(payload, context);
+}
+
 export type VaultOperationErrorPayload<
   Code extends VaultErrorCode = VaultErrorCode,
 > = Omit<CanopyErrorPayload, 'code' | 'details'> & {
@@ -373,12 +461,18 @@ export function vaultOperationErrorSchema<
 >(
   codes: Codes,
   retry: z.ZodType<CanopyRetryDirective>,
+  /** Accept the control plane's lease refusal (`leaseBoundOperations`). */
+  options: { readonly leaseBound?: boolean } = {},
 ): z.ZodType<VaultOperationErrorPayload<Codes[number]>> {
   return CanopyErrorPayloadSchema.extend({
     code: z.enum(codes).optional(),
     details: VaultErrorDetailsSchema.optional(),
     retry,
-  }).superRefine(checkVaultErrorPairing);
+  }).superRefine(
+    options.leaseBound
+      ? checkLeaseBoundVaultErrorPairing
+      : checkVaultErrorPairing,
+  );
 }
 
 function checkVaultKeyedRetry(

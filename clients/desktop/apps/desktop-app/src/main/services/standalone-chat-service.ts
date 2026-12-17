@@ -64,6 +64,10 @@ import {
   backgroundTaskCount,
   summaryTurnActive,
 } from '@canopy/agent-transcript/lib/background-work';
+import {
+  foregroundTurnUserMessageId,
+  type PersistedChatTurnState,
+} from '@canopy/agent-transcript/turn';
 import { CanopyClientError } from '@canopy/core-client';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
@@ -86,15 +90,19 @@ import { RemoteControlServiceError } from './remote-control-service-error';
  * A standalone summary's turn fields, from the chat's live session: whether
  * a turn runs and, for a session that applies setters only from its next
  * turn, its declaration and the running turn's settings, so a composer can
- * show a mid-turn change as pending.
+ * show a mid-turn change as pending. The canonical turn names the running
+ * turn, which a typed send from another device names to steer it
+ * (CAN-10289).
  */
-function standaloneTurnFields(
+export function standaloneTurnFields(
   session: ChatActiveSessionInfo | undefined,
+  canonicalTurn: PersistedChatTurnState | undefined,
 ): Pick<
   RemoteControlStandaloneChatSummary,
-  'turnActive' | 'settingApplication' | 'turnSettings'
+  'turnActive' | 'settingApplication' | 'turnSettings' | 'runningTurnId'
 > {
   const turnActive = session?.turnActive === true;
+  const runningTurnId = foregroundTurnUserMessageId(canonicalTurn);
   return {
     turnActive,
     ...(session?.settingApplication
@@ -103,6 +111,7 @@ function standaloneTurnFields(
     ...(turnActive && session?.turnSettings
       ? { turnSettings: { ...session.turnSettings } }
       : {}),
+    ...(runningTurnId !== undefined ? { runningTurnId } : {}),
   };
 }
 
@@ -705,6 +714,7 @@ function buildStandaloneChatSummary(
           getActiveSessionInfos(projectId, workEntryId).find(
             (session) => session.chatId === tab.id,
           ),
+          canonicalTurn,
         )
       : {}),
     ...(lastTurnEnd ? { lastTurnEnd } : {}),
@@ -885,6 +895,9 @@ export function projectStandaloneChatSnapshot(
       : {}),
     ...(chat.turnSettings !== undefined
       ? { turnSettings: chat.turnSettings }
+      : {}),
+    ...(chat.runningTurnId !== undefined
+      ? { runningTurnId: chat.runningTurnId }
       : {}),
     ...(chat.lastTurnEnd !== undefined
       ? { lastTurnEnd: chat.lastTurnEnd }

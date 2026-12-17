@@ -6,7 +6,11 @@ import {
   oneWindowInvocationAllowed,
   type OneWindowCapability,
 } from '@canopy/protocol/remote-control/channels';
-import type { HelloResult, RemoteVersion } from '../remote-protocol';
+import {
+  withoutSendSteerIntent,
+  type HelloResult,
+  type RemoteVersion,
+} from '../remote-protocol';
 import type { WindowlessSessionPolicy } from './paired-computer-connections';
 
 /**
@@ -53,6 +57,13 @@ export function createOneWindowSessionPolicy(
     allowsInvocation: (channel, args, hello) =>
       channelsOf(hello).has(channel) &&
       oneWindowInvocationAllowed(channel, args, capabilitiesOf(hello)),
+    // A send's steer request goes only to a computer that announced it;
+    // without it the message goes as a plain send and queues (CAN-10289).
+    prepareInvocation: (channel, args, hello) => [
+      ...(capabilitiesOf(hello).has('steerIntent')
+        ? args
+        : withoutSendSteerIntent(channel, args)),
+    ],
   };
 }
 

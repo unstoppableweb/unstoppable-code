@@ -1,6 +1,7 @@
 import {
   isVoiceSpeechAudio,
   type VoiceMediaEvent,
+  type VoiceSpeechAudio,
   type VoiceSpeechPlayed,
 } from './media-channels';
 
@@ -107,6 +108,23 @@ export class VoiceAudioEngine {
   private readers: ReadableStreamDefaultReader<AudioData>[] = [];
   private closed = false;
   private paced = false;
+  /**
+   * While held, speech that arrives waits here in order instead of
+   * playing; null otherwise.
+   */
+  private held:
+    | (
+        | {
+            readonly id: string;
+            readonly sampleRate: number;
+            readonly samples: Float32Array;
+          }
+        | { readonly id: string; readonly end: true }
+      )[]
+    | null = null;
+  private heldSamples = 0;
+  /** Held phrases that lost audio at the queue limit. */
+  private readonly heldDropped = new Set<string>();
 
   constructor(private readonly options: VoiceAudioEngineOptions) {
     const contextOptions: SinkAudioContextOptions = {
@@ -198,9 +216,40 @@ export class VoiceAudioEngine {
     }
   }
 
+  /**
+   * Holds speech that arrives from now on, reporting `held` as each phrase
+   * is complete, until {@link release}. A held phrase is whole before it
+   * plays, so it never starts and then stalls.
+   */
+  hold(): void {
+    if (this.closed || this.held !== null) return;
+    this.held = [];
+    this.heldSamples = 0;
+    this.heldDropped.clear();
+  }
+
+  /** Plays everything held, in order, and stops holding. */
+  release(): void {
+    const held = this.held;
+    this.held = null;
+    this.heldSamples = 0;
+    if (held === null || this.closed) return;
+    for (const part of held) {
+      if ('end' in part) {
+        this.ended.add(part.id);
+        this.finishIfDone(part.id);
+      } else this.play(part.id, part.sampleRate, part.samples);
+    }
+  }
+
   /** Drops queued and playing speech older than `epoch`. */
   flush(epoch: number): void {
     this.epoch = epoch;
+    if (this.held !== null) {
+      this.held = [];
+      this.heldSamples = 0;
+      this.heldDropped.clear();
+    }
     for (const sources of this.playing.values()) {
       for (const source of sources) {
         source.onended = null;
@@ -236,12 +285,46 @@ export class VoiceAudioEngine {
   private onSpeechAudio(message: unknown): void {
     if (this.closed || !isVoiceSpeechAudio(message)) return;
     if (message.epoch < this.epoch) return;
+    if (this.held !== null) {
+      this.holdPart(message);
+      return;
+    }
     if (message.type === 'end') {
       this.ended.add(message.id);
       this.finishIfDone(message.id);
       return;
     }
     this.play(message.id, message.sampleRate, message.samples);
+  }
+
+  private holdPart(message: VoiceSpeechAudio): void {
+    const held = this.held;
+    if (held === null) return;
+    if (message.type === 'end') {
+      held.push({ id: message.id, end: true });
+      // Only a whole phrase with audio is ready: a failed one ends with none,
+      // and one cut at the queue limit isn't whole.
+      if (
+        !this.heldDropped.has(message.id) &&
+        held.some((part) => part.id === message.id && !('end' in part))
+      )
+        this.options.report({ type: 'held', id: message.id });
+      return;
+    }
+    // Bounded as the playback queue is: later audio is dropped.
+    const limit =
+      (this.options.maxQueuedSeconds ?? MAX_QUEUED_SECONDS) *
+      message.sampleRate;
+    if (this.heldSamples + message.samples.length > limit) {
+      this.heldDropped.add(message.id);
+      return;
+    }
+    this.heldSamples += message.samples.length;
+    held.push({
+      id: message.id,
+      sampleRate: message.sampleRate,
+      samples: message.samples,
+    });
   }
 
   private play(id: string, sampleRate: number, samples: Float32Array): void {

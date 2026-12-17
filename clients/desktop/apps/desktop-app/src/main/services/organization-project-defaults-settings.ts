@@ -1,6 +1,9 @@
 import { CanopyClientError } from '@canopy/core-client';
 import { CanopyTransportError } from '@canopy/core-transport';
-import type { CanopyErrorPayload } from '@canopy/protocol/canopy-core';
+import {
+  VAULT_LEASE_REFUSALS,
+  type CanopyErrorPayload,
+} from '@canopy/protocol/canopy-core';
 import {
   SettingsOperationError,
   type SettingsOperationName,
@@ -13,6 +16,7 @@ import {
 import type { OrganizationDefaultsSettingsCalls } from '../organization-capabilities/web-core-calls';
 import type { SettingsOrchestratedOperation } from './account-organization-settings';
 import { isRecord } from '../lib/type-guards';
+import { isCuratedPreSendOutageError } from '../lib/daemon-mcp-curated-route';
 
 // ---------------------------------------------------------------------------
 // The organization Settings Project defaults and recommended connectors calls
@@ -56,6 +60,19 @@ export function projectDefaultsSettingsError(
     code: write ? 'uncertain' : 'failed',
   });
   if (payload === null) return fallback;
+  // Defense-in-depth (CAN-9913): an untrusted `not_sent` claim or spoofed
+  // control-plane lease message on a write must stay `uncertain` (never 404,
+  // 409, or `offline`), even on a stale daemon or direct hand-back.
+  if (
+    write &&
+    !isCuratedPreSendOutageError(error) &&
+    ((isRecord(payload.details) && payload.details.outcome === 'not_sent') ||
+      VAULT_LEASE_REFUSALS.some(
+        (refusal) =>
+          refusal.kind === payload.kind && refusal.message === payload.message,
+      ))
+  )
+    return fallback;
   switch (payload.kind) {
     case 'conflict':
       return payload.code === REVISION_CONFLICT
@@ -94,6 +111,15 @@ export function projectDefaultsSettingsError(
         : new SettingsOperationError({ code: 'unauthenticated' });
     case 'capability_unavailable':
       return new SettingsOperationError({ code: 'unsupported_server' });
+    case 'unavailable':
+      // Fail-closed daemon outage minted before the send, or any unavailable read (CAN-9913).
+      return !write ||
+        (isCuratedPreSendOutageError(error) &&
+          payload.code === undefined &&
+          isRecord(payload.details) &&
+          payload.details.outcome === 'not_sent')
+        ? new SettingsOperationError({ code: 'offline' })
+        : fallback;
     default:
       return fallback;
   }

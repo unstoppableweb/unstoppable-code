@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from 'node:timers/promises';
 import { app } from 'electron';
 import { toCanopyClientError } from '@canopy/core-client';
 import {
@@ -19,10 +20,14 @@ import {
 } from '../lib/w5-handoff-store';
 import {
   getElectronDaemonFilesContext,
+  isElectronDaemonStarting,
   probeElectronDaemonW5,
   type ElectronW5DaemonProbe,
 } from './electron-daemon-access';
-import { leaseElectronW5RecordPort } from './electron-w5-record-port';
+import {
+  leaseElectronW5RecordPort,
+  type ElectronW5RecordPortLease,
+} from './electron-w5-record-port';
 import {
   getDesktopW5ReadCache,
   isDesktopW5ReadCacheSelected,
@@ -37,6 +42,12 @@ import { settleRefusedW5Daemon } from './w5-refused-daemon';
 const PROBE_TIMEOUT_MS = 30_000;
 /** A refused daemon's 30 s idle grace, up to 5 s to stop, and slack. */
 const W5_RELEASE_WAIT_MS = 45_000;
+/**
+ * CAN-9855: how long the handoff keeps attaching to a daemon it spawned that
+ * is still starting, as after an unclean shutdown's one-time recovery.
+ */
+const STARTING_DAEMON_WAIT_MS = 180_000;
+const STARTING_DAEMON_RETRY_MS = 1_000;
 
 export interface W5FlipHandoffInput {
   /** Main's W11 startup admission; `refused` already stopped the app. */
@@ -140,6 +151,46 @@ async function awaitServableDaemon(
   }
 }
 
+/**
+ * Attaches or starts, then checks the daemon's W5 capability and leases. A
+ * daemon this launch spawned that was still starting when the setup timed out
+ * keeps running; each new setup adopts it, until it serves or the bound. A
+ * setup started just before the bound may finish up to two launch budgets,
+ * plus a pre-spawn step, past it.
+ */
+async function attachOrStart(
+  lease: ElectronW5RecordPortLease,
+  signal: AbortSignal,
+): Promise<void> {
+  const bound = performance.now() + STARTING_DAEMON_WAIT_MS;
+  // Once a kept child was seen, another session may commit it meanwhile;
+  // keep re-attaching until the bound, and the re-attach finds it serving.
+  let sawStarting = false;
+  for (;;) {
+    let failure: unknown;
+    try {
+      await lease.transport.recovery();
+      return;
+    } catch (error) {
+      failure = error;
+    }
+    // A typed refusal (another build, a writer held elsewhere) is final.
+    if (signal.aborted || canopyDaemonRefusal(failure) !== null) throw failure;
+    // The launcher keeps a timed-out child in its own cleanup, which can
+    // settle after this rejection: wait before asking whether one is kept.
+    await sleep(STARTING_DAEMON_RETRY_MS, undefined, { signal });
+    sawStarting ||= isElectronDaemonStarting();
+    if (!sawStarting || performance.now() >= bound) throw failure;
+    // The timeout latched the service; a new setup lifts it once it reaches.
+    // Other failures reach health and the setup failure report themselves.
+    const reattached = await lease.reattach().then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    if (canopyDaemonRefusal(reattached) !== null) throw reattached;
+  }
+}
+
 function handoffFailureOf(
   error: unknown,
   signal: AbortSignal,
@@ -196,9 +247,8 @@ export async function runW5FlipHandoff(
     const { canonicalDataRoot } = await getElectronDaemonFilesContext();
     stage = 'root_scope';
     const servedScope = await w5RootEvidenceScope(canonicalDataRoot);
-    // Attaches or starts, then checks the daemon's W5 capability and leases.
     stage = 'attach_or_start';
-    await lease.transport.recovery();
+    await attachOrStart(lease, input.signal);
     // A lease-free probe alone must not authorize stopped-host crash respawns.
     input.signal.throwIfAborted();
     stage = 'note_served';

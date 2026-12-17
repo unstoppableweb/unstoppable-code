@@ -1474,6 +1474,11 @@ class RuntimeThreadHandle
   }
 
   private requestUnsubscribe(): Promise<void> {
+    // A stopped turn may still be running: the connection unsubscribes the
+    // thread once it is terminal.
+    if (this.connection.isThreadCancelling(this.threadId)) {
+      return Promise.resolve();
+    }
     return this.connection
       .request(
         'thread/unsubscribe',

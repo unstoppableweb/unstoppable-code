@@ -1,12 +1,17 @@
 import {
   isWorkspaceTargetRemovalPending,
   subscribeWorkspaceTargetRemoval,
+  whenWorkspaceTargetRemovalSettled,
 } from './workspace-target-exclusion';
 import {
   isWorktreeReadAvailable,
   withWorktreeGitRead,
 } from './worktree-read-availability';
 import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
+import {
+  capturedWorktreeKeysFor,
+  worktreeRowFor,
+} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { registerWorktreeGitReadyHook } from './worktree-git-ready-hooks';
 import { existsSync } from 'node:fs';
 import { basename } from 'node:path';
@@ -2197,18 +2202,35 @@ export function syncTrackedWorktrees(
   scheduleNext();
 }
 
+function scheduleLedgerRemoval(
+  projectId: string,
+  worktreeId: string,
+  storageKey?: string,
+): void {
+  // While removal is pending, W5 still lists the worktree row; wait until the
+  // removal settles so a committed archive removes the ledger entries and a
+  // rolled-back archive keeps them.
+  trackDetachedWork(async () => {
+    await whenWorkspaceTargetRemovalSettled(projectId, worktreeId);
+    if (tracked.has(worktreeKey(projectId, worktreeId))) return;
+    await removeGitHubRefreshLedgerEntry(
+      projectId,
+      worktreeId,
+      storageKey,
+    ).catch(() => undefined);
+  });
+}
+
 function removeTrackedKey(key: string): void {
   const previous = tracked.get(key);
+  tracked.delete(key);
   if (previous)
     // The ledger client retries latched removals once on recovery.
-    trackDetachedWork(() =>
-      removeGitHubRefreshLedgerEntry(
-        previous.projectId,
-        previous.worktreeId,
-        previous.storageKey,
-      ).catch(() => undefined),
+    scheduleLedgerRemoval(
+      previous.projectId,
+      previous.worktreeId,
+      previous.storageKey,
     );
-  tracked.delete(key);
   removeFromQueue(immediateQueue, key);
   for (const stateKey of Array.from(sweptTargets.keys())) {
     if (stateKey.startsWith(sweptTargetKey(key, ''))) {
@@ -2316,9 +2338,12 @@ subscribeWorkspaceTargetRemoval((projectId, worktreeId) => {
   const wasTracked = tracked.has(worktreeKey(projectId, worktreeId));
   stopTracking(projectId, worktreeId);
   if (wasTracked) return;
-  trackDetachedWork(() =>
-    removeGitHubRefreshLedgerEntry(projectId, worktreeId).catch(
-      () => undefined,
-    ),
+  // Take the legacy key now, while W5 still lists the row; once the archive
+  // commits, no one can resolve it from the UUID.
+  scheduleLedgerRemoval(
+    projectId,
+    worktreeId,
+    capturedWorktreeKeysFor(projectId, worktreeId)?.storageKey ??
+      worktreeRowFor(projectId, worktreeId)?.storageKey,
   );
 });

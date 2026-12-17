@@ -178,7 +178,7 @@ async function runAddSkillsModalStep(
 
 /**
  * GitHub skills-install dialog. Exported so the Plugins discovery page's
- * "Add custom…" dropdown can open the same dialog the Skills surface uses
+ * Add menu can open the same dialog the Skills surface uses
  * (API-2153) instead of forking it.
  */
 export function AddSkillsModal({
@@ -2254,7 +2254,7 @@ interface CreateSkillModalProps {
 
 /**
  * Custom skill authoring dialog. Exported for the same reason as
- * {@link AddSkillsModal}: the Plugins discovery page's "Add custom…" dropdown
+ * {@link AddSkillsModal}: the Plugins discovery page's Add menu
  * opens this dialog directly rather than forking it (API-2153). Editing an
  * existing skill opens {@link CustomSkillEditor} as a page instead (CAN-3485).
  */

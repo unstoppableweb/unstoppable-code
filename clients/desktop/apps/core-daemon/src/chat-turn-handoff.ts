@@ -3,6 +3,10 @@ import {
   type ApprovalRuleRevisions,
 } from '@canopy/core-runtime/node/agent/approvals';
 import type { ChatStateV2Repository } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
+import {
+  steeringUnavailableError,
+  type CoreChatTurnRuns,
+} from '@canopy/core-runtime/node/agent/turns';
 import type { TurnLaunchReferencePort } from '@canopy/core-runtime/node/agent/turns/turn-launch-resolver';
 import type { DaemonAgentWorker } from './agent-host-worker';
 import {
@@ -32,7 +36,12 @@ export interface DaemonChatTurnHandoffsOptions extends Omit<
   /** Absent: its own; `daemon.ts` shares them with `core.approval.*`. */
   readonly revisions?: ApprovalRuleRevisions;
   /** The agent worker, read per hand-off: it composes after the chat host. */
-  readonly worker: () => Pick<DaemonAgentWorker, 'bindTurn'> | undefined;
+  readonly worker: () =>
+    | (Pick<DaemonAgentWorker, 'bindTurn'> & {
+        /** Its steer, for the handed-off runs' steers (CAN-9909). */
+        readonly turns?: Pick<DaemonAgentWorker['turns'], 'steer'>;
+      })
+    | undefined;
   readonly now?: () => number;
 }
 
@@ -65,6 +74,11 @@ export interface DaemonChatTurnHandoffs {
   handoff(host: {
     readonly getRepository: () => ChatStateV2Repository | undefined;
     readonly ownership: DaemonChatTurnOwnership;
+    /**
+     * CAN-9909: the host's turn runs. A handed-off run is attached there
+     * from bind to its end, so it is steered like a run the host began.
+     */
+    readonly getTurns?: () => Pick<CoreChatTurnRuns, 'attach'> | undefined;
   }): DaemonChatTurnHandoff;
 }
 
@@ -111,7 +125,7 @@ export function createDaemonChatTurnHandoffs(
       return true;
     },
     handoff:
-      ({ getRepository, ownership }): DaemonChatTurnHandoff =>
+      ({ getRepository, ownership, getTurns }): DaemonChatTurnHandoff =>
       async ({ key, attemptRef, turnRunId, intent }) => {
         const worker = options.worker();
         const repository = getRepository();
@@ -126,17 +140,29 @@ export function createDaemonChatTurnHandoffs(
         const admissionId = built.params.launch?.approval.admissionId ?? '';
         leases.set(turnRunId, { cwdRootId: intent.cwdRootId, admissionId });
         const scope = { ...key.scope, chatId: key.chatId };
+        const signal = new AbortController().signal;
+        // Steerable from bind to its end, like a run the host began.
+        const attached = getTurns?.()?.attach(turnRunId, (params) =>
+          worker.turns?.steer
+            ? worker.turns.steer(params, signal)
+            : Promise.reject(steeringUnavailableError()),
+        );
+        const end = (): void => {
+          attached?.detach();
+          release(turnRunId);
+        };
         let binding;
         try {
           // Turn frames are I2's: until its writer composes, none is kept.
+          // The attached sink reads only the run's steering envelope.
           binding = await worker.bindTurn(
             built.params,
             { attemptRef, generation: key.admissionGeneration },
-            new AbortController().signal,
-            () => Promise.resolve(),
+            signal,
+            attached?.sink ?? ((): Promise<void> => Promise.resolve()),
           );
         } catch {
-          release(turnRunId);
+          end();
           return 'harness_unavailable';
         }
         let accepted = false;
@@ -146,7 +172,7 @@ export function createDaemonChatTurnHandoffs(
           .finally(() => {
             ended = true;
             live.delete(turnRunId);
-            release(turnRunId);
+            end();
             if (accepted)
               ownership.publish(scope, {
                 ...IDLE,
@@ -156,13 +182,21 @@ export function createDaemonChatTurnHandoffs(
         // D3 again on ready: a turn that woke meanwhile keeps the permission.
         if (daemonChatQueueWakeBlocker(ownership.port)(key)) {
           binding.revoke();
-          release(turnRunId);
+          end();
           return 'harness_unavailable';
         }
         const consumed = await binding.consume();
         if (consumed === 'accepted') {
           accepted = true;
-          if (!ended) live.set(turnRunId, binding);
+          // A stopped run takes no steer either.
+          const held = binding;
+          if (!ended)
+            live.set(turnRunId, {
+              revoke: () => {
+                attached?.detach();
+                return held.revoke();
+              },
+            });
           // The wake producer: a later claim on this chat parks behind it.
           if (!ended)
             ownership.publish(scope, {
@@ -178,6 +212,8 @@ export function createDaemonChatTurnHandoffs(
             });
           return 'accepted';
         }
+        // Never accepted: no steer, though the lease waits for the end.
+        attached?.detach();
         if (consumed === 'outcome_unknown') return 'outcome_unknown';
         release(turnRunId);
         return 'harness_unavailable';

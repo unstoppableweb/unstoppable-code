@@ -42,6 +42,7 @@ import {
   CanopyCloudClientError,
 } from '../canopy-cloud/client';
 import { registerIpcHandler } from '../ipc/register';
+import { duplicateCollectionOnDaemon } from '../canopy-runtime/daemon-collection-entry-route';
 import {
   clearCollectionRemoteMetadataByRemoteId,
   deleteCollectionConfig,
@@ -1033,10 +1034,16 @@ export async function installCollectionPackageForCaller(
 export function registerCollectionHandlers(): void {
   registerIpcHandler(
     COLLECTIONS_CHANNELS.DUPLICATE_COLLECTION,
-    async (_event, request: DuplicateLocalCollectionRequest) => {
-      const { duplicateLocalCollection } =
+    async (event, request: DuplicateLocalCollectionRequest) => {
+      const { duplicateLocalCollection, CollectionUpdateError } =
         await import('./collection-mutations');
-      return duplicateLocalCollection(request);
+      // CAN-9911 L5: the daemon owns the duplicate; main only when declined.
+      return duplicateCollectionOnDaemon(
+        request?.collectionId,
+        () => duplicateLocalCollection(request),
+        (code, message) => new CollectionUpdateError(code, message),
+        { failClosed: windowCall(event) },
+      );
     },
   );
   registerIpcHandler(

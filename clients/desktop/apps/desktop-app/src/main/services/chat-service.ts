@@ -1111,6 +1111,9 @@ async function dispatchLocalWorktreeChatMessageNow(
             hiddenContinuationKind: 'stopped_turn_resume' as const,
           }
         : {
+            // A typed send may steer this turn when its settings match
+            // (CAN-10287); a hidden continuation records no request.
+            typedSteerRequest: request,
             onTurnAccepted: (accepted): void => {
               turnHandoffAccepted = true;
               sessionDisposedAtAcceptance = accepted?.sessionDisposed === true;

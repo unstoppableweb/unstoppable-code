@@ -165,7 +165,7 @@ import {
 } from '@/lib/scriptDescriptors';
 import { getWorkspaceDisplayName } from '@/lib/workspaceDisplayName';
 import { nonBlankName, worktreeNameForId } from '@/lib/worktreeNameForId';
-import { registerCoworkWorkspaceIds } from '@/lib/cowork-registry';
+import { registerWorkspaceIds } from '@/lib/cowork-registry';
 import { isWebCoreScope } from '@/lib/chat-authority';
 import { resolveSidebarSortMode } from '@/lib/sidebar-ordering';
 import {
@@ -7344,7 +7344,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
   };
 });
 
-// Keep the renderer cowork-workspace-id registry (`@/lib/cowork-registry`)
+// Keep the renderer workspace-id registry (`@/lib/cowork-registry`)
 // in sync with the projects store's `projects` state. `cowork.ts` reads
 // this registry instead of importing this store directly to avoid an
 // import cycle (this store imports `chatStore.ts`, which imports
@@ -7355,11 +7355,17 @@ useProjectsStore.subscribe((state, previousState) => {
   if (state.projects === previousState.projects) {
     return;
   }
-  registerCoworkWorkspaceIds(
-    state.projects
+  registerWorkspaceIds({
+    cowork: state.projects
       .filter((project) => project.type === 'cowork')
       .map((project) => project.id),
-  );
+    code: state.projects
+      .filter(
+        (project) =>
+          project.type === 'single-repo' || project.type === 'multi-repo',
+      )
+      .map((project) => project.id),
+  });
   // A worktree restored with its archived UUID returns under the same key:
   // drop what the renderer cached for the archived incarnation.
   for (const returned of trackWorktreeIncarnations(state.projects)) {

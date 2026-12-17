@@ -461,6 +461,17 @@ describe('delegation host ports (CAN-9184)', () => {
       oldPath: 'apps/desktop-app/src/main/agents/delegation/recovery.ts',
       consumers: ['apps/desktop-app/src/main/agents/delegation/service.ts'],
     },
+    // CAN-9909 B1: the daemon chat host binds it over its own repository.
+    'repository-transcript-port': {
+      oldPath:
+        'apps/desktop-app/src/main/agents/delegation/repository-transcript-port.ts',
+      consumers: [
+        'apps/desktop-app/src/main/agents/delegation/service.ts',
+        'apps/desktop-app/src/main/agents/delegation/record-reader.ts',
+        'apps/desktop-app/src/main/agents/delegation/host-read-composition.ts',
+        'apps/core-daemon/src/chat-host-delegation-transcript-port.ts',
+      ],
+    },
   };
   const SKIPPED_DIRECTORIES = new Set([
     'node_modules',

@@ -768,6 +768,45 @@ export async function botModeStepRefusal(
   );
 }
 
+/**
+ * CAN-10290 R7: whether a Bot's held first message must wait now. The
+ * `projects.create_task` call that held it passed this gate when it was
+ * made, allowed or approved, and the approval covered its first message. The
+ * send reads again, in the selected context, the mode of the Bot and of every
+ * Bot in `origins` (the creating turn's). It waits when the lowest of them
+ * blocks that call's class (Read-only), when the set is garbled, or when a
+ * mode can't be read or a Bot is gone. "Needs approval" does not hold it.
+ */
+export async function botModeBlocksHeldSend(
+  botId: BotId,
+  origins: unknown,
+  deps: BotModeGateDeps = DEFAULT_DEPS,
+): Promise<boolean> {
+  if (!deps.isEnabled()) return false;
+  const parsed = parseBotModeOrigins(origins);
+  if (parsed.kind === 'garbled') return true;
+  const bots = new Set<BotId>([botId]);
+  if (parsed.kind === 'set')
+    for (const origin of parsed.origins) bots.add(origin);
+  try {
+    const context = await deps.readContext();
+    let mode: BotMode = 'autopilot';
+    for (const bot of bots) {
+      const read = await readOriginMode(bot, context, deps);
+      if (isBotModeAbove(mode, read.mode)) mode = read.mode;
+    }
+    return (
+      classDecision(
+        classifyBotAction('dispatch_action', { type: 'projects.create_task' }),
+        mode,
+        deps,
+      ) === BLOCK
+    );
+  } catch {
+    return true;
+  }
+}
+
 type CarriedBotMode = EffectiveBotMode & {
   readonly carried: boolean;
   readonly startedByBot: boolean;

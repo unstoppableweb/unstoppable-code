@@ -5,15 +5,19 @@ import {
   CANOPY_NOT_ADMITTED_CODE,
   CLOUD_ACCOUNT_TRUSTED_CONNECTION_GRANT,
   CORE_PIPELINE_SHARED_READ_GRANT,
+  PIPELINE_SHARED_LINK_REVISION,
   CORE_PIPELINE_SHARED_WRITE_GRANT,
   SHARED_PIPELINE_MAX_YAML_BYTES,
   SHARED_PIPELINE_YAML_LIMIT_MESSAGE,
   cloudAccountEndpointAuthority,
   type CanopyGrantName,
   type PipelineSharedCreateParams,
+  type PipelineSharedDeleteParams,
   type PipelineSharedUpdateParams,
   type PipelineSharedListParams,
+  type PipelineCuratedListParams,
 } from '@canopy/protocol/canopy-core';
+import type { CuratedPipelineListResponse } from '@canopy/protocol/pipeline-catalog';
 import { BRAND } from '@canopy/brand/current';
 import {
   CanopyCloudClientError,
@@ -155,7 +159,10 @@ function projectError(
   return result;
 }
 
-async function admit(family: CloudShareRouteFamily): Promise<{
+async function admit(
+  family: CloudShareRouteFamily,
+  credential?: CapturedCredential,
+): Promise<{
   client: ElectronDaemonClient;
   signal: AbortSignal;
   binding: Binding;
@@ -173,6 +180,15 @@ async function admit(family: CloudShareRouteFamily): Promise<{
   if (!read.entry?.account?.id) throw family.refused();
   const expectedCloudAccountId = read.entry.account.id;
   const digest = cloudAccountCredentialDigest(read.entry.apiKey);
+  // CAN-9910: a read made for main's captured credential runs only under
+  // that credential, on every attempt; nothing is sent after a switch.
+  if (
+    credential &&
+    (credential.digest !== digest ||
+      (credential.accountId !== undefined &&
+        credential.accountId !== expectedCloudAccountId))
+  )
+    throw projectError(undefined, false, family);
   const context = await getElectronDaemonFilesContext();
   if (!(await isSameDataRoot(context.canonicalDataRoot, getDataDir())))
     throw projectError(undefined, false, family);
@@ -287,11 +303,21 @@ interface RouteOptions {
   write: boolean;
   /** create/update: a refusal before send is the hosted YAML size limit. */
   sizeLimited?: boolean;
+  /** The credential main captured for this read; admission must match it. */
+  credential?: CapturedCredential;
+  linkOperation?: 'core.pipeline.shared.create' | 'core.pipeline.shared.delete';
+  prepareDefinitionOwner?: boolean;
+}
+
+/** Main's captured credential: its digest and, when known, its account. */
+export interface CapturedCredential {
+  digest: string;
+  accountId?: string;
 }
 
 export async function route<T>(
   snapshot: string | undefined,
-  { write, sizeLimited = false }: RouteOptions,
+  options: RouteOptions,
   send: (
     client: ElectronDaemonClient,
     binding: Binding,
@@ -299,16 +325,16 @@ export async function route<T>(
   ) => Promise<T>,
   family = PIPELINES,
 ): Promise<T> {
-  for (const wait of write ? [] : READ_RETRY_DELAYS_MS) {
+  for (const wait of options.write ? [] : READ_RETRY_DELAYS_MS) {
     try {
-      return await routeOnce(snapshot, { write, sizeLimited }, send, family);
+      return await routeOnce(snapshot, options, send, family);
     } catch (error) {
       if (!(error instanceof RetryableHop)) throw error;
       await new Promise((resolve) => setTimeout(resolve, wait));
     }
   }
   try {
-    return await routeOnce(snapshot, { write, sizeLimited }, send, family);
+    return await routeOnce(snapshot, options, send, family);
   } catch (error) {
     if (error instanceof RetryableHop) throw error.projected;
     throw error;
@@ -317,7 +343,13 @@ export async function route<T>(
 
 async function routeOnce<T>(
   snapshot: string | undefined,
-  { write, sizeLimited }: Required<RouteOptions>,
+  {
+    write,
+    sizeLimited,
+    linkOperation,
+    prepareDefinitionOwner,
+    credential,
+  }: RouteOptions,
   send: (
     client: ElectronDaemonClient,
     binding: Binding,
@@ -327,6 +359,7 @@ async function routeOnce<T>(
 ): Promise<T> {
   const { client, signal, binding, stillCurrent, sameAccount } = await admit(
     family,
+    credential,
   ).catch((error: unknown) => {
     if (error instanceof RetryableHop) throw write ? error.projected : error;
     if (error instanceof CanopyCloudClientError) throw error;
@@ -337,6 +370,23 @@ async function routeOnce<T>(
     if (!write) throw new RetryableHop(projectError(error, false, family));
     throw projectError(error, false, family);
   });
+  if (
+    linkOperation &&
+    (client.manifest.schemaRevisions?.get(linkOperation) ?? 1) <
+      PIPELINE_SHARED_LINK_REVISION
+  )
+    throw new CanopyCloudClientError(
+      'unsupported-capability',
+      'The background service does not support workflow share links. Restart the app and try again.',
+    );
+  if (prepareDefinitionOwner) {
+    const { registerDaemonDefinitionOwnerRequests } =
+      await import('./daemon-definition-owner-requests');
+    const { ensureDaemonPipelineOwnerSettlement } =
+      await import('./daemon-pipeline-owner');
+    registerDaemonDefinitionOwnerRequests();
+    await ensureDaemonPipelineOwnerSettlement();
+  }
   if (snapshot !== undefined) await family.assertSnapshot(snapshot);
   if (!stillCurrent()) throw projectError(undefined, false, family);
   let result: T;
@@ -345,6 +395,28 @@ async function routeOnce<T>(
   } catch (error) {
     if (error instanceof CanopyClientError) {
       const { code, kind, details } = error.payload;
+      if (
+        code === 'core.pipeline.shared.failed' &&
+        details &&
+        typeof details === 'object' &&
+        !Array.isArray(details)
+      ) {
+        if (details.stillPresent === true)
+          throw new Error(error.payload.message);
+        if (details.linkFailure === true) {
+          noteCloudWriteSent();
+          // A local clear failure must not keep the deleted workflow's chat alive.
+          if (typeof details.deletedRemoteId === 'string' && stillCurrent()) {
+            const { retireDeletedWorkflowChatScopesInBackground } =
+              await import('../pipeline-editor/workflow-chat-registry');
+            retireDeletedWorkflowChatScopesInBackground({
+              kind: 'shared',
+              remoteId: details.deletedRemoteId,
+            });
+          }
+          throw new Error(error.payload.message);
+        }
+      }
       // The daemon's account moved off the one admitted: access is removed
       // only when the desktop's own sign-in moved too; otherwise it is a lag.
       if (code === `${family.code}.accountMismatch`) {
@@ -451,6 +523,35 @@ export const sharedPipelineDaemon = {
     if (reply.status !== 'fresh') throw projectError(undefined, false);
     return reply.body;
   },
+  /**
+   * One curated catalog page (CAN-9910); main keeps the page cache. An
+   * invalid Cloud page the daemon refused is null, never a network error, so
+   * main's stale and remembered-revision fallbacks stay closed for it.
+   */
+  curatedList: (
+    params: Input<PipelineCuratedListParams>,
+    credential: CapturedCredential,
+  ): Promise<CuratedPipelineListResponse | null> =>
+    route(undefined, { write: false, credential }, (client, binding, signal) =>
+      client
+        .query(
+          'core.pipeline.curated.list',
+          { ...params, ...binding },
+          { signal },
+        )
+        .catch((error: unknown) => {
+          const details =
+            error instanceof CanopyClientError && error.payload.details;
+          if (
+            details &&
+            typeof details === 'object' &&
+            'invalidCloudResult' in details &&
+            details.invalidCloudResult === true
+          )
+            return null;
+          throw error;
+        }),
+    ),
   get: (remoteId: string, snapshot?: string): Promise<SharedPipelineDetail> =>
     route(snapshot, { write: false }, (client, binding, signal) =>
       client.query(
@@ -466,7 +567,12 @@ export const sharedPipelineDaemon = {
     validateSize(params.rawPipeline);
     return route(
       snapshot,
-      { write: true, sizeLimited: true },
+      {
+        write: true,
+        sizeLimited: true,
+        linkOperation: params.link ? 'core.pipeline.shared.create' : undefined,
+        prepareDefinitionOwner: !!params.link && 'definitionId' in params.link,
+      },
       (client, binding, signal) =>
         client.instruction(
           'core.pipeline.shared.create',
@@ -491,13 +597,24 @@ export const sharedPipelineDaemon = {
         ),
     );
   },
-  delete: (remoteId: string, snapshot?: string): Promise<null> =>
-    route(snapshot, { write: true }, (client, binding, signal) =>
-      client.instruction(
-        'core.pipeline.shared.delete',
-        { remoteId, ...binding },
-        { signal },
-      ),
+  delete: (
+    remoteId: string,
+    snapshot?: string,
+    clearLinks?: PipelineSharedDeleteParams['clearLinks'],
+  ): Promise<null> =>
+    route(
+      snapshot,
+      {
+        write: true,
+        linkOperation: clearLinks ? 'core.pipeline.shared.delete' : undefined,
+        prepareDefinitionOwner: !!clearLinks,
+      },
+      (client, binding, signal) =>
+        client.instruction(
+          'core.pipeline.shared.delete',
+          { remoteId, ...binding, ...(clearLinks && { clearLinks }) },
+          { signal },
+        ),
     ),
   publish: (
     remoteId: string,

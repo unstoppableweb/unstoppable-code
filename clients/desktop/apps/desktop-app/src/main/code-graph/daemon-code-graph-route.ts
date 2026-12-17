@@ -29,7 +29,10 @@ import {
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import { recordDaemonRoute } from '../canopy-runtime/daemon-route-telemetry';
-import type { DaemonCodeGraphRouteOutcome } from './daemon-code-graph-route-context';
+import {
+  currentDaemonCodeGraphRoute,
+  type DaemonCodeGraphRouteOutcome,
+} from './daemon-code-graph-route-context';
 import { getDaemonCodeGraphQueue } from '../canopy-runtime/daemon-code-graph-queue';
 import { installDaemonCodeGraphBuildStatusHost } from './daemon-code-graph-build-status';
 import { desktopDaemonCodeGraphBuildStatusHost } from './daemon-code-graph-build-status-host';
@@ -51,9 +54,9 @@ import { CanopyClientError } from '@canopy/core-client';
  * (CAN-5089). Every worktree build, summary repair and eager seed runs in the
  * daemon and fails closed when it can't be reached (CAN-9905), and so does
  * every workspace base build; only plan-explore and code-review placeholder
- * workspaces keep Electron main's own graph hosts. Renderer reads take the route
- * from this app's own windows and read in process when the daemon can't be
- * reached. Both hosts read and write the same graph files under one writer
+ * workspaces keep Electron main's own graph hosts. Worktree summary requests
+ * from this app's own windows also fail closed (CAN-9913). Remote Control and
+ * Portal read locally. Both hosts use the same graph files under one writer
  * lease (CAN-5084).
  */
 
@@ -194,9 +197,8 @@ export function noteDaemonCodeGraphBuildSettled(
 }
 
 /**
- * Whether a daemon call failed because the daemon could not be reached, so
- * the request runs in process instead (shown as the background service
- * warning). Any refusal from a reached daemon is the request's answer.
+ * Records an unreachable daemon for the background service warning.
+ * The caller decides whether an in-process retry is allowed.
  */
 export function noteDaemonCodeGraphFallback(error: unknown): boolean {
   const reason = daemonUnreachableReason(error);
@@ -208,9 +210,19 @@ export function noteDaemonCodeGraphFallback(error: unknown): boolean {
 const owner = new AbortController();
 
 /** Main's own code-graph session with the daemon, under its verified authority. */
-async function client(): Promise<ElectronDaemonClient> {
+async function client(windowSummary = false): Promise<ElectronDaemonClient> {
   getElectronDaemonHealth().setConsumerEnabled('code_graph', true);
-  const { authorityId } = await getElectronDaemonFilesContext();
+  let authorityId: string;
+  try {
+    ({ authorityId } = await getElectronDaemonFilesContext());
+  } catch (error) {
+    if (!windowSummary) throw error;
+    // Other callers can share the same failed host promise. Tag only our copy.
+    throw markUnreachable(
+      new Error('Code Graph host setup failed'),
+      'host_unavailable',
+    );
+  }
   const caller: CanopyCallerDescriptor = {
     principalId: 'local-desktop-user',
     clientInstanceId: 'electron-main:code-graph',
@@ -403,7 +415,7 @@ export async function cancelUnavailableDaemonCodeGraphBuilds(
 
 /**
  * One worktree read in the daemon. A session that closed under the read
- * reads as an unreachable daemon, so the summary comes from the local graph.
+ * counts as an unreachable daemon. Window summary requests fail closed.
  * The reads it took, on the answer or the refusal, are recorded here as
  * Electron main records its own reads (CAN-5691); callers get the answer
  * an in-process read gives.
@@ -415,7 +427,7 @@ export async function queryCodeGraphInDaemon(
     'kind' in params.scope
       ? `${params.scope.workspaceId}/`
       : worktreeKey(params.scope.workspaceId, params.scope.worktreeId);
-  const session = await client();
+  const session = await client(currentDaemonCodeGraphRoute()?.failClosed);
   let result: WorkerCodeGraphQueryResult;
   try {
     result = await session.query('worker.codeGraph.query', params);

@@ -391,7 +391,7 @@ function PipelineLayoutDetail({
               <div className={REPLAY_BLOCK_CLASS}>
                 <CodeBlock
                   variant="bare"
-                  className="max-h-144 overflow-auto"
+                  className="max-h-144"
                   data-testid="pipeline-read-detail-yaml"
                 >
                   {definition.canonicalYaml}

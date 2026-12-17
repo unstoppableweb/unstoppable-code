@@ -13,6 +13,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -93,6 +94,15 @@ import {
   type OrgProjectCatalogService as DaemonOrgProjectCatalogService,
 } from '@canopy/core-runtime/node/org-projects/catalog-service';
 import type { OrgProjectCatalogService as MainOrgProjectCatalogService } from '../services/org-project-catalog-service';
+import type * as RelationshipService from '../services/org-project-relationship-service';
+import { GitRepositoryReadError } from '@canopy/core-runtime/node/git/repository-reads';
+import {
+  createOrgProjectLinksService,
+  type OrgProjectLinksService,
+  createW5OrgProjectLinksWorkspaces,
+  readStrictOriginUrl,
+  type OrgProjectLinksDeps,
+} from '@canopy/core-runtime/node/org-projects/links-service';
 
 jest.setTimeout(30_000);
 
@@ -5669,5 +5679,334 @@ describe('skill residual reads through core-daemon (CAN-9911)', () => {
     await expect(
       local[SKILLS_CHANNELS.DEPENDENCY_READINESS](WINDOW, { dependencies: 1 }),
     ).rejects.toThrow('Invalid skill dependency readiness request');
+  });
+});
+
+describe('org project links on core-daemon (CAN-10302)', () => {
+  // Pins what the `org-projects:links-list` and `org-projects:links-decide`
+  // IPC channels answer once main routes them to `core.orgProject.links.list`
+  // and `core.orgProject.links.decide` on the daemon. Parity notes: the
+  // daemon reads the W5 index and manifests directly, leaving out what main's
+  // sidebar read left out (unreadable manifests, single-repo workspaces
+  // without an absolute path), and treats a malformed owner as not Personal.
+  const ORG_ID = '11111111-1111-4111-8111-111111111111';
+  const PROJECT_ID = '22222222-2222-4222-8222-222222222222';
+  const ORG_PROJECT = {
+    id: PROJECT_ID,
+    organizationId: ORG_ID,
+    name: 'Repo',
+    description: null,
+    kind: 'CODE',
+    purpose: 'project',
+    visibility: 'organization',
+    memberOwned: false,
+    location: 'LOCAL',
+    repository: {
+      provider: 'github',
+      host: 'github.com',
+      owner: 'acme',
+      name: 'repo',
+      verification: 'VERIFIED',
+      providerRepoId: '42',
+    },
+    state: 'ACTIVE',
+    revision: 1,
+    authorizationVersion: 1,
+    defaultListed: true,
+    preference: 'FOLLOW_DEFAULTS',
+    listed: true,
+    capabilities: { administer: false, use: true, manageCloud: false },
+    instance: null,
+  };
+  const LINK = { projectId: PROJECT_ID, personalWorkspaceId: 'personal-1' };
+
+  interface LinksHarness {
+    readonly service: OrgProjectLinksService;
+    readonly linksFile: string;
+    readonly sets: unknown[];
+  }
+
+  function links(
+    overrides: Partial<OrgProjectLinksDeps> & {
+      organizations?: string[];
+      selected?: 'org' | 'personal';
+      accountId?: string | null;
+    } = {},
+  ): LinksHarness {
+    const root = mkdtempSync(join(tmpdir(), 'org-links-'));
+    const revision = 3;
+    const sets: unknown[] = [];
+    const organizations = overrides.organizations ?? [ORG_ID];
+    const context: OrgProjectLinksDeps['context'] = {
+      get: () =>
+        Promise.resolve({
+          context:
+            overrides.selected === 'personal'
+              ? { kind: 'personal' }
+              : { kind: 'organization', organizationId: ORG_ID },
+          revision,
+          organizations: organizations.map((id) => ({ id, name: id })),
+          accountEpoch: 1,
+        } as never),
+      set: (selection) => {
+        sets.push(selection);
+        return context.get();
+      },
+      accountId: () =>
+        overrides.accountId === undefined ? 'acct-1' : overrides.accountId,
+      organizationProjectsAvailable: () => true,
+    };
+    const linksFile = join(root, 'org-project-links.json');
+    const service = createOrgProjectLinksService({
+      context,
+      peekCatalog: () => ({
+        context: `org:${ORG_ID}`,
+        revision: 'r1',
+        projects: [ORG_PROJECT as never],
+        fetchedAt: '2026-12-16T00:00:00.000Z',
+        stale: false,
+        error: null,
+      }),
+      workspaces: () =>
+        Promise.resolve([
+          { id: 'personal-1', type: 'single-repo', repoPath: '/repos/one' },
+          {
+            id: 'org-ws',
+            type: 'single-repo',
+            repoPath: '/repos/org',
+            owner: {
+              type: 'organization',
+              organizationId: ORG_ID,
+              projectId: PROJECT_ID,
+            },
+          },
+        ]),
+      readOriginUrl: () => Promise.resolve('git@github.com:acme/repo.git'),
+      linksFile,
+      ...overrides,
+    });
+    return { service, linksFile, sets };
+  }
+
+  it('links a Personal checkout of an organization repository, and only that', async () => {
+    const { service } = links();
+    await expect(service.list({})).resolves.toEqual({
+      status: 'resolved',
+      links: [LINK],
+    });
+    await expect(
+      links({ selected: 'personal' }).service.list({}),
+    ).resolves.toEqual({ status: 'ineligible' });
+    await expect(
+      links({ organizations: [] }).service.list({ organizationId: ORG_ID }),
+    ).resolves.toEqual({ status: 'ineligible' });
+  });
+
+  it('answers unknown with the same reasons main did', async () => {
+    await expect(links({ accountId: null }).service.list({})).resolves.toEqual({
+      status: 'unknown',
+      reason: 'credentials-unavailable',
+    });
+    await expect(
+      links({ peekCatalog: () => null }).service.list({}),
+    ).resolves.toEqual({ status: 'unknown', reason: 'catalog-unavailable' });
+    await expect(
+      links({
+        workspaces: () => Promise.reject(new Error('unreadable')),
+      }).service.list({}),
+    ).resolves.toEqual({ status: 'unknown', reason: 'inventory-unavailable' });
+    await expect(
+      links({
+        readOriginUrl: () => Promise.reject(new Error('git failed')),
+      }).service.list({}),
+    ).resolves.toEqual({ status: 'unknown', reason: 'remote-unavailable' });
+  });
+
+  it('the daemon writes the dismissal; list leaves it out, includeDismissed keeps it', async () => {
+    const { service, linksFile } = links();
+    await expect(
+      service.decide({ ...LINK, decision: 'dismiss' }),
+    ).resolves.toBeNull();
+    expect(JSON.parse(readFileSync(linksFile, 'utf8'))).toEqual({
+      version: 1,
+      byAccount: { 'acct-1': { [`${PROJECT_ID}:personal-1`]: 'dismissed' } },
+    });
+    if (process.platform !== 'win32')
+      expect(statSync(linksFile).mode & 0o777).toBe(0o600);
+    await expect(service.list({})).resolves.toEqual({
+      status: 'resolved',
+      links: [],
+    });
+    await expect(service.list({ includeDismissed: true })).resolves.toEqual({
+      status: 'resolved',
+      links: [LINK],
+    });
+  });
+
+  it('view selects the organization and opens its workspace; a stale link is refused', async () => {
+    const { service, sets } = links();
+    await expect(
+      service.decide({ ...LINK, decision: 'view' }),
+    ).resolves.toEqual({
+      ok: true,
+      organizationId: ORG_ID,
+      projectId: PROJECT_ID,
+      workspaceId: 'org-ws',
+    });
+    expect(sets).toEqual([{ kind: 'organization', organizationId: ORG_ID }]);
+    await expect(
+      service.decide({
+        projectId: PROJECT_ID,
+        personalWorkspaceId: 'other',
+        decision: 'dismiss',
+      }),
+    ).rejects.toThrow('Project not available');
+  });
+
+  it('reads the W5 workspaces as main sidebar does', async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'org-links-w5-'));
+    const workspacesRoot = join(dataRoot, 'workspaces');
+    const entries: Record<string, unknown>[] = [];
+    const add = (id: string, manifest: Record<string, unknown>): void => {
+      entries.push({ id, name: id, type: manifest.type, color: '#000000' });
+      mkdirSync(join(workspacesRoot, id), { recursive: true });
+      writeFileSync(
+        join(workspacesRoot, id, 'workspace.json'),
+        JSON.stringify({ version: 1, name: id, repos: [], ...manifest }),
+      );
+    };
+    add('personal-1', { type: 'single-repo', repoPath: '/repos/one' });
+    add('relative', { type: 'single-repo', repoPath: 'repos/two' });
+    add('org-ws', {
+      type: 'single-repo',
+      repoPath: '/repos/org',
+      owner: {
+        type: 'organization',
+        organizationId: ORG_ID,
+        projectId: PROJECT_ID,
+        instanceId: '33333333-3333-4333-8333-333333333333',
+        bindingGeneration: 0,
+      },
+    });
+    add('malformed', {
+      type: 'single-repo',
+      repoPath: '/repos/m',
+      owner: { type: 'organization', organizationId: 42 },
+    });
+    writeFileSync(
+      join(workspacesRoot, 'index.json'),
+      JSON.stringify({ version: 1, workspaces: entries }),
+    );
+    await expect(
+      createW5OrgProjectLinksWorkspaces(dataRoot)(),
+    ).resolves.toEqual([
+      { id: 'personal-1', type: 'single-repo', repoPath: '/repos/one' },
+      {
+        id: 'org-ws',
+        type: 'single-repo',
+        repoPath: '/repos/org',
+        owner: {
+          type: 'organization',
+          organizationId: ORG_ID,
+          projectId: PROJECT_ID,
+        },
+      },
+      {
+        id: 'malformed',
+        type: 'single-repo',
+        repoPath: '/repos/m',
+        owner: { type: 'malformed' },
+      },
+    ]);
+  });
+
+  it("reads origin as main's getRemoteUrlStrict: exit 2 without an origin is null, any other failure rejects", async () => {
+    // `git remote get-url` exits 2 for an unknown remote; only then are the
+    // remotes listed. A timeout never establishes absence.
+    const git = (
+      origin: 'url' | 'none' | 'present' | 'timeout',
+    ): { read: (read: { kind: string }) => Promise<string> } => ({
+      read: (read: { kind: string }): Promise<string> =>
+        read.kind === 'origin-url'
+          ? origin === 'url'
+            ? Promise.resolve('git@github.com:acme/repo.git\n')
+            : Promise.reject(
+                origin === 'timeout'
+                  ? new GitRepositoryReadError('timeout', {})
+                  : new GitRepositoryReadError('exit_status', { exitCode: 2 }),
+              )
+          : Promise.resolve(origin === 'none' ? 'upstream\n' : 'origin\n'),
+    });
+    await expect(
+      readStrictOriginUrl(git('url') as never, '/r', 1_000),
+    ).resolves.toBe('git@github.com:acme/repo.git');
+    await expect(
+      readStrictOriginUrl(git('none') as never, '/r', 1_000),
+    ).resolves.toBeNull();
+    await expect(
+      readStrictOriginUrl(git('present') as never, '/r', 1_000),
+    ).rejects.toBeInstanceOf(GitRepositoryReadError);
+    await expect(
+      readStrictOriginUrl(git('timeout') as never, '/r', 1_000),
+    ).rejects.toBeInstanceOf(GitRepositoryReadError);
+  });
+
+  it('main answers from the daemon only: ineligible lists nothing, an outage is unknown, a decision is refused', async () => {
+    const query = jest.fn();
+    const instruction = jest.fn();
+    let main: typeof RelationshipService | null = null;
+    jest.isolateModules(() => {
+      jest.doMock('../canopy-runtime/electron-daemon-access', () => ({
+        getElectronDaemonFilesContext: (): Promise<unknown> =>
+          Promise.resolve({ authorityId: 'a', canonicalDataRoot: '/x' }),
+        getElectronDaemonConnections: (): unknown => ({
+          get: (): Promise<unknown> =>
+            Promise.resolve({
+              client: { query, instruction },
+              signal: new AbortController().signal,
+            }),
+        }),
+      }));
+      jest.doMock('../canopy-runtime/electron-daemon-health', () => ({
+        getElectronDaemonHealth: (): unknown => ({
+          isLatched: (): boolean => false,
+        }),
+      }));
+      jest.doMock('../local-only/hosted-features', () => ({
+        organizationProjectsAvailable: (): boolean => true,
+      }));
+      main = jest.requireActual('../services/org-project-relationship-service');
+    });
+    if (main === null) throw new Error('main links client not loaded');
+    const client: typeof RelationshipService = main;
+    query.mockResolvedValueOnce({ status: 'ineligible' });
+    await expect(client.listOrgProjectRelationships()).resolves.toEqual({
+      status: 'resolved',
+      links: [],
+    });
+    expect(query).toHaveBeenLastCalledWith('core.orgProject.links.list', {});
+    query.mockResolvedValueOnce({ status: 'resolved', links: [LINK] });
+    await expect(
+      client.resolveOrgProjectRelationships(ORG_ID),
+    ).resolves.toEqual({ status: 'resolved', links: [LINK] });
+    expect(query).toHaveBeenLastCalledWith('core.orgProject.links.list', {
+      organizationId: ORG_ID,
+    });
+    query.mockResolvedValueOnce({ status: 'resolved', links: [LINK] });
+    await expect(
+      client.hasPersonalOrgProjectRelationship(PROJECT_ID),
+    ).resolves.toBe(true);
+    expect(query).toHaveBeenLastCalledWith('core.orgProject.links.list', {
+      includeDismissed: true,
+    });
+    query.mockRejectedValueOnce(new Error('daemon gone'));
+    await expect(client.listOrgProjectRelationships()).resolves.toEqual({
+      status: 'unknown',
+      reason: 'catalog-unavailable',
+    });
+    instruction.mockRejectedValueOnce(new Error('daemon gone'));
+    await expect(
+      client.decideOrgProjectRelationship({ ...LINK, decision: 'dismiss' }),
+    ).rejects.toThrow('Project not available');
   });
 });

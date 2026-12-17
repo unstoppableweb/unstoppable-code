@@ -2,7 +2,8 @@
 
 /**
  * A custom Bot's Triggers tab (CAN-10216): what starts the Bot from Linear,
- * GitHub or a webhook. Presentational: the host reads and saves the Bot's
+ * GitHub or a webhook, after the Bot's Slack settings when the host shows
+ * them (CAN-10305). Presentational: the host reads and saves the Bot's
  * triggers and passes each change on.
  *
  * Patterns it reuses:
@@ -29,7 +30,6 @@ import {
 import type { BotsWriteFailureReason } from '@canopy/app-core';
 import {
   BOT_TRIGGER_EVENT_KINDS,
-  BOT_TRIGGER_SOURCES,
   botTriggerEventChange,
   botTriggerSlug,
   defaultBotTriggerLabel,
@@ -73,6 +73,7 @@ import {
   LinearIcon,
   MoreHorizontalIcon,
   RefreshIcon,
+  SlackIcon,
   TrashIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
@@ -82,9 +83,12 @@ import {
   type LinearConnectionState,
   type LinearTriggerConnection,
 } from './linear-connection';
+import { SLACK_INTEREST_COPY } from '../../orchestrator/SlackInterestTermsPanel';
 import {
   readLastTriggersTab,
   rememberTriggersTab,
+  TRIGGERS_SUB_TABS,
+  type TriggersSubTab,
 } from './triggers-tab-memory';
 
 const MENU_GAP = 4;
@@ -123,6 +127,11 @@ export interface BotTriggersPanelProps {
    * through it. Without it the webhook row says its URL is available soon.
    */
   readonly webhook?: BotWebhookHost;
+  /**
+   * The Bot's Slack settings, the first tab (CAN-10305); absent or `null`
+   * while Slack isn't shown for this Bot, so there is no Slack tab.
+   */
+  readonly slack?: ReactNode;
   readonly testIdPrefix: string;
 }
 
@@ -139,12 +148,13 @@ export interface BotWebhookHost {
 }
 
 const SOURCE_GLYPHS = {
+  slack: SlackIcon,
   linear: LinearIcon,
   github: GitHubIcon,
   webhook: HookIcon,
 } as const;
 
-function sourceGlyph(source: BotTriggerSource): JSX.Element {
+function sourceGlyph(source: TriggersSubTab): JSX.Element {
   const Glyph = SOURCE_GLYPHS[source];
   return <Glyph size="sm" className="fg-secondary" aria-hidden="true" />;
 }
@@ -152,7 +162,8 @@ function sourceGlyph(source: BotTriggerSource): JSX.Element {
 export function BotTriggersPanel(props: BotTriggersPanelProps): JSX.Element {
   const { botId, triggers, loadFailed, failure, onRetry, testIdPrefix } = props;
   const prefix = `${testIdPrefix}-triggers`;
-  const [tab, setTab] = useState<BotTriggerSource>(() =>
+  const slack = props.slack ?? null;
+  const [chosen, setTab] = useState<TriggersSubTab>(() =>
     readLastTriggersTab(botId),
   );
   const [shownBot, setShownBot] = useState(botId);
@@ -160,8 +171,15 @@ export function BotTriggersPanel(props: BotTriggersPanelProps): JSX.Element {
     setShownBot(botId);
     setTab(readLastTriggersTab(botId));
   }
+  // Slack chosen but not shown (Slack off here): Linear, without forgetting
+  // the choice.
+  const tab: TriggersSubTab =
+    chosen === 'slack' && slack === null ? 'linear' : chosen;
+  const tabs = TRIGGERS_SUB_TABS.filter(
+    (option) => option !== 'slack' || slack !== null,
+  );
   const [removing, setRemoving] = useState<BotTriggerSource | null>(null);
-  const setUp = triggers !== null && triggers[tab] !== null;
+  const setUp = tab !== 'slack' && triggers !== null && triggers[tab] !== null;
   useEnsureDefaultLinearLabel(
     props.linear,
     triggers?.linear ?? null,
@@ -169,7 +187,9 @@ export function BotTriggersPanel(props: BotTriggersPanelProps): JSX.Element {
   );
 
   let body: ReactNode;
-  if (loadFailed) {
+  if (tab === 'slack') {
+    body = slack;
+  } else if (loadFailed) {
     body = (
       <ErrorState
         space="panel"
@@ -213,11 +233,14 @@ export function BotTriggersPanel(props: BotTriggersPanelProps): JSX.Element {
               setTab(next);
               rememberTriggersTab(botId, next);
             }}
-            options={BOT_TRIGGER_SOURCES.map((source) => ({
-              value: source,
-              label: COPY.sources[source],
-              leading: sourceGlyph(source),
-              dataTestId: `${prefix}-tab-${source}`,
+            options={tabs.map((option) => ({
+              value: option,
+              label:
+                option === 'slack'
+                  ? SLACK_INTEREST_COPY.tab
+                  : COPY.sources[option],
+              leading: sourceGlyph(option),
+              dataTestId: `${prefix}-tab-${option}`,
             }))}
           />
           {setUp ? (
@@ -234,7 +257,7 @@ export function BotTriggersPanel(props: BotTriggersPanelProps): JSX.Element {
             />
           ) : null}
         </div>
-        {failure === null ? null : (
+        {failure === null || tab === 'slack' ? null : (
           <Notice
             intent="attention"
             announcement="assertive"

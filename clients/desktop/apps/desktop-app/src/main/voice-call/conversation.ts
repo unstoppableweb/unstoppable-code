@@ -150,6 +150,15 @@ export class VoiceConversation {
   }
 
   /**
+   * A greeting whose audio was synthesized ahead as `utteranceId` and starts
+   * playing now: reported and guarded against its echo as a spoken phrase,
+   * without asking for its speech again.
+   */
+  greetPrepared(utteranceId: string, text: string): void {
+    this.say(text, utteranceId);
+  }
+
+  /**
    * Opens a call without a greeting: reports where the conversation stands
    * (listening, or muted), so the window leaves its starting state.
    */
@@ -421,15 +430,15 @@ export class VoiceConversation {
     for (const phrase of phrases) this.say(phrase);
   }
 
-  private say(text: string): void {
+  private say(text: string, prepared?: string): void {
     if (this.ended || this.muted) return;
-    const id = this.ports.newId();
+    const id = prepared ?? this.ports.newId();
     this.outstanding.add(id);
     this.spokenThisTurn = this.spokenThisTurn
       ? `${this.spokenThisTurn} ${text}`
       : text;
     this.echo.spoke(text, this.ports.now());
-    this.ports.speak(id, text);
+    if (prepared === undefined) this.ports.speak(id, text);
     this.ports.emit({
       kind: 'caption',
       role: 'assistant',

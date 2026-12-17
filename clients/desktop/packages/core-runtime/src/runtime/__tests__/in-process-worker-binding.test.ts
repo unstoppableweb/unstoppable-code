@@ -21,7 +21,10 @@ import {
   resolveClaudeEntryIdentity,
   retirePluginCopies,
 } from '../../node/catalog/plugin-copy-retirement';
-import { createWorkerCatalogCacheHandlers } from '../../node/catalog/plugin-cache-store';
+import {
+  createPluginCacheStore,
+  createWorkerCatalogCacheHandlers,
+} from '../../node/catalog/plugin-cache-store';
 import {
   pluginCacheRootDigest,
   projectPluginCacheHostPaths,
@@ -1165,15 +1168,21 @@ describe('CAN-9911 plugin copy retirement', () => {
 
   const expected = { instance: 'run', revision: 0, digest: 'a'.repeat(64) };
   const catalog = { version: 2, lastRefreshed: '2026-01-02', marketplaces: [] };
-  function writer(fail?: (document: string) => void): {
+  function writer(
+    fail?: (document: string) => void,
+    afterIndex?: (token: Promise<typeof expected>) => void,
+  ): {
     writes: string[];
     store: PluginCopyPublisher;
   } {
     const writes: string[] = [];
     const roots = { data: '/data' };
-    const handlers = createWorkerCatalogCacheHandlers({
+    const cache = createPluginCacheStore({
       instance: expected.instance,
       roots,
+      onPublished: (document) => {
+        if (document === 'plugin_cache_index') afterIndex?.(cache.token());
+      },
       port: {
         catalogIsLegacy: () => Promise.resolve(false),
         digest: () => Promise.resolve(expected.digest),
@@ -1185,6 +1194,7 @@ describe('CAN-9911 plugin copy retirement', () => {
         },
       },
     });
+    const handlers = createWorkerCatalogCacheHandlers({ store: cache });
     const definitions = {
       queries: {},
       instructions: WORKER_CATALOG_CACHE_INSTRUCTION_DEFINITIONS,
@@ -1258,6 +1268,26 @@ describe('CAN-9911 plugin copy retirement', () => {
     expect(result.token.revision).toBe(2);
     expect(await publish()).toEqual(result);
     expect(writes).toEqual(['plugin_cache_index', 'plugins_cache']);
+  });
+
+  it('can publish against a token requested between the two installs of a retirement', async () => {
+    const observation = Promise.withResolvers<typeof expected>();
+    const { store, writes } = writer(undefined, observation.resolve);
+    const result = await publishCatalogRetiringCopies(store, {
+      plan: await removal(),
+      catalog,
+      expected,
+    });
+    const token = await observation.promise;
+    expect(token).toEqual(result.token);
+    await expect(
+      store.publish({ form: 'host', catalog, expected: token }),
+    ).resolves.toMatchObject({ token: { revision: 3 } });
+    expect(writes).toEqual([
+      'plugin_cache_index',
+      'plugins_cache',
+      'plugins_cache',
+    ]);
   });
 
   it('retains the partial pair outcome on replay and never retries a failed catalog leg', async () => {

@@ -45,6 +45,7 @@ export interface CoreMemoryModuleOptions {
   ) => Promise<void>;
   /** Called during stop phase 3 (e.g. flushing pending usage). */
   readonly onStop?: () => Promise<void> | void;
+  readonly schemaRevisions?: Readonly<Record<string, number>>;
 }
 
 function memoryModuleStopped(): CanopyOperationError {
@@ -244,5 +245,8 @@ export function createCoreMemoryModule(
         },
       },
     },
+    ...(options.schemaRevisions !== undefined
+      ? { schemaRevisions: options.schemaRevisions }
+      : {}),
   });
 }

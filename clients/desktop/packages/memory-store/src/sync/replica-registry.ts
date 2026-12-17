@@ -29,6 +29,12 @@ export interface MemoryReplicaEntry {
   onLocalChange: () => void;
   /** Uses counted here, queued as the scope's usage deltas. */
   recordUsage: (counts: ReadonlyMap<string, number>, usedAt: string) => void;
+  /** `recordUsage`, awaited and admitted; absent where no deltas queue. */
+  recordUsageAdmitted?: (
+    counts: ReadonlyMap<string, number>,
+    usedAt: string,
+    shouldContinue: () => boolean | Promise<boolean>,
+  ) => Promise<boolean>;
   /** Runs a consolidation of this replica holding its lease. */
   runConsolidation: (
     reason: 'scheduled' | 'manual',

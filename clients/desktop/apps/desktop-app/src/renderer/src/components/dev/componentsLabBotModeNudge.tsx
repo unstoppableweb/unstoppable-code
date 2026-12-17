@@ -1,9 +1,6 @@
 import { useState, type JSX } from 'react';
 import type { BotModeNudgeClass } from '@canopy/protocol/bots/bot-mode-nudge';
-import {
-  BotModeNudgeCard,
-  BotModeNudgeSwitchedLine,
-} from '@canopy/ui-app/bots';
+import { BotModeNudgeCard, BotModeChangedLine } from '@canopy/ui-app/bots';
 import { Button } from '@canopy/ui-shared/components';
 import { SpecimenCell, SpecimenPanel } from './componentsLabParts';
 
@@ -33,7 +30,8 @@ function NudgeSample({
 }): JSX.Element {
   const [phase, setPhase] = useState<Phase>('offer');
   const [failedOnce, setFailedOnce] = useState(false);
-  if (phase === 'switched') return <BotModeNudgeSwitchedLine />;
+  if (phase === 'switched')
+    return <BotModeChangedLine mode="autopilot" announce />;
   if (phase === 'hidden')
     return (
       <span className="text-s fg-tertiary">
@@ -77,6 +75,11 @@ export function BotModeNudgeSpecimen(): JSX.Element {
       </SpecimenCell>
       <SpecimenCell label="Sharing, settings and deletes">
         <NudgeSample action="share-settings-delete" count={5} />
+      </SpecimenCell>
+      {/* CAN-10204: the rows main records in a Bot's Primary chat. */}
+      <SpecimenCell label="Recorded in the chat: a mode, and the default">
+        <BotModeChangedLine mode="read-only" />
+        <BotModeChangedLine mode={null} />
       </SpecimenCell>
     </SpecimenPanel>
   );

@@ -1,6 +1,8 @@
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const localJest = require('./scripts/lib/local-jest-workers.mjs');
 const maxWorkers = localJest.getLocalJestMaxWorkers();
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const { isCiEnvironment } = require('./scripts/lib/dev-script-safety.mjs');
 
 /** @type {import('jest').Config} */
 const config = {
@@ -8,12 +10,23 @@ const config = {
     '<rootDir>/apps/desktop-app/src/__tests__/jestFileScopedTimersEnvironment.ts',
   // Local direct runs share the same cap as the checks scripts; CI keeps its default.
   ...(maxWorkers === undefined ? {} : { maxWorkers }),
+  // CI's Tests shards run up to six daemon-starting files at once on 8 vCPU,
+  // where Jest's 5 s default is too short; local runs keep 5 s. A file's own
+  // jest.setTimeout or a test's timeout argument still wins.
+  ...(isCiEnvironment() ? { testTimeout: 15_000 } : {}),
   // A worker keeps the heap of every suite it ran. Each CI leg runs its root
   // Jest shard as one Jest process, without per-file worker recycling, so a
   // worker that grows past this between suites is replaced instead of running
   // out of the process's heap. `--runInBand` runs every suite in the Jest
   // process itself, where this limit never applies, so serial runs such as
-  // `test:platform-services` use `--maxWorkers=1` instead.
+  // `test:platform-services` use `--maxWorkers=1` instead. That run also passes
+  // `--workerIdleMemoryLimit=512MB` (512,000,000 bytes): on Windows its worker
+  // heap stops near 2,036 MiB, and pipeline-install-qualification alone peaks
+  // at about 1,700 MiB (CAN-10174). The limit is a recycle threshold, not a
+  // hard cap: after a file, Jest asks the worker for its heap and, when that is
+  // over the limit, replaces the worker. The check is asynchronous, so the
+  // next file may start in the old worker; Jest kills it and reruns that file
+  // in the new one.
   workerIdleMemoryLimit: '1GB',
   roots: [
     '<rootDir>/apps/desktop-app/src',

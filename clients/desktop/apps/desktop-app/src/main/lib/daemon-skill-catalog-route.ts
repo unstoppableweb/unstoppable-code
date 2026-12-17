@@ -21,6 +21,7 @@ import { CanopyClientError } from '@canopy/core-client';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import {
   CanopyOperationError,
+  DAEMON_LEASE_REQUIRED_MESSAGE,
   type CanopyDispatcherHandlerMap,
   type PlatformOperatingSystem,
 } from '@canopy/core-runtime';
@@ -65,6 +66,7 @@ import { getDataDir } from './paths';
  * launching desktop's peer, and the daemon's own refusal, which it gives
  * rather than migrate, recover or follow a link. Any other refusal is the
  * answer. Each in-process read is logged with its code and reason only.
+ * CAN-9913: main's own window (not App Advisor) refuses on those outages.
  */
 
 type SkillListHandler = CanopyDispatcherHandlerMap<
@@ -194,21 +196,55 @@ function declinedReason(error: unknown): string | null {
     : null;
 }
 
-/** The skill list: the daemon's answer where selected, else `inProcess`. */
+/** A lease missing at admission, or one the daemon fenced as expired. */
+function leaseLapsed(error: unknown): boolean {
+  const payload =
+    error instanceof CanopyClientError || error instanceof CanopyOperationError
+      ? error.payload
+      : undefined;
+  return (
+    payload?.kind === 'not_found' &&
+    payload.code === undefined &&
+    (payload.message === DAEMON_LEASE_REQUIRED_MESSAGE ||
+      payload.message === 'The client lease expired.')
+  );
+}
+
+/** The skill list: the daemon's answer where selected, else `inProcess` (an outage refuses with `failClosed`). */
 export async function listSkillsInDaemon(
   params: SkillListParams,
   inProcess: () => Promise<SkillListResult>,
+  { failClosed = false }: { failClosed?: boolean } = {},
 ): Promise<SkillListResult> {
-  if (!selectDaemonSkillCatalogList()) return inProcess();
-  return guardedRead(async (session) => {
-    const answer = await session.query('core.catalog.skill.list', params);
-    return { skills: answer.skills.map(labelled) };
-  }, inProcess);
+  const platform = hostPlatform();
+  if (
+    platform === null ||
+    DAEMON_SKILL_CATALOG_LIST_PLATFORMS[platform] !== true ||
+    (getElectronDaemonHealth().isLatched() &&
+      (!failClosed || (await contextGateOn()) || skillMutationPending()))
+  )
+    return inProcess();
+  return guardedRead(
+    async (session) => {
+      const answer = await session.query('core.catalog.skill.list', params);
+      return { skills: answer.skills.map(labelled) };
+    },
+    (down, outage) => {
+      if (failClosed && (down === true || outage === true))
+        throw new CanopyOperationError({
+          kind: 'unavailable',
+          message: SKILLS_DOWN,
+          retry: { kind: 'same_request' },
+        });
+      return inProcess();
+    },
+  );
 }
 
+// `outage`: another data root or a lapsed lease (down only when failing closed).
 async function guardedRead<T>(
   query: Ask<T>,
-  inProcess: (down?: boolean) => T | Promise<T>,
+  inProcess: (down?: boolean, outage?: boolean) => T | Promise<T>,
 ): Promise<T> {
   if (getElectronDaemonHealth().isLatched()) return inProcess(true);
   if (await contextGateOn()) {
@@ -234,13 +270,13 @@ async function guardedRead<T>(
     const declined = declinedReason(error);
     if (declined !== null) {
       noteFallback('daemon_declined', declined);
-      return inProcess();
+      return inProcess(false, leaseLapsed(error));
     }
     throw error instanceof CanopyClientError
       ? new CanopyOperationError(error.payload, error)
       : error;
   }
-  if (answer === IN_PROCESS) return inProcess();
+  if (answer === IN_PROCESS) return inProcess(false, true);
   if (
     skillLinkGeneration() !== generation ||
     skillMutationPending() ||
@@ -252,13 +288,16 @@ async function guardedRead<T>(
   return answer;
 }
 
-/** The skill list with main's own windows routed to the daemon where selected. */
+/** The skill list with main's own windows routed to the daemon where selected; App Advisor never fails closed. */
 export function withDaemonSkillCatalogList(
   inProcess: SkillListHandler,
 ): SkillListHandler {
   return (params, context) =>
     isDaemonRoutableCaller(context?.caller)
-      ? listSkillsInDaemon(params, async () => inProcess(params, context))
+      ? listSkillsInDaemon(params, async () => inProcess(params, context), {
+          failClosed:
+            context.caller.principalId !== 'local-desktop-renderer:app-advisor',
+        })
       : inProcess(params, context);
 }
 

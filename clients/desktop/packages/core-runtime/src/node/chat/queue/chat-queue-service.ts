@@ -1,4 +1,5 @@
 import { isSlackAmbientMessageId } from '@canopy/protocol/remote-control/channels';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { DELEGATION_NOTICE_KIND } from '@canopy/protocol/delegation';
 import { isBotTriggerWatcherKind } from '@canopy/protocol/bots/bot-triggers';
 import {
@@ -912,8 +913,8 @@ export interface ChatQueueServiceDependencies {
     target: ChatQueueTarget,
     deliveryId: string,
   ) => boolean;
-  /** Whether the project is a co-work workspace. */
-  checkCoworkWorkspace?: (projectId: string) => boolean;
+  /** Whether typed sends in the project's chats may steer (CAN-10287). */
+  checkTypedSteerWorkspace?: (projectId: string) => boolean;
   /** Plugin selection equality, respecting MCP auth targets. */
   pluginSelectionsEqual?(
     a: ChatTabPluginSelections | undefined,
@@ -1508,13 +1509,12 @@ function hiddenFromPairedCaller(
 }
 
 /**
- * A person's own Cowork send that asks to steer the turn it names. Claude, App
- * Advisor and Worktree chats stay queued until their turns record the
- * settings a steer must match (CAN-8967).
+ * A person's own Cowork, Code worktree or Bot send that asks to steer the
+ * turn it names (CAN-8967, CAN-10286, CAN-10287, CAN-8542, CAN-10288).
  */
 function isTypedSteerRequest(
   request: ChatSendMessageRequest,
-  checkCoworkWorkspace?: (projectId: string) => boolean,
+  checkTypedSteerWorkspace?: (projectId: string) => boolean,
 ): boolean {
   return (
     request.sendWhileRunning === 'steer' &&
@@ -1529,7 +1529,8 @@ function isTypedSteerRequest(
     request.hiddenContext?.kind !== 'agent-sender-context' &&
     !request.autoResume &&
     !request.resumesInterruptedTurn &&
-    (checkCoworkWorkspace?.(request.projectId) ?? false)
+    ((checkTypedSteerWorkspace?.(request.projectId) ?? false) ||
+      isBotProjectId(request.projectId))
   );
 }
 
@@ -4713,8 +4714,10 @@ export class ChatQueueService {
       entry.guardedSave !== undefined
     ) {
       const typed =
-        isTypedSteerRequest(request, this.#dependencies.checkCoworkWorkspace) &&
-        this.#dependencies.typedSteeringEnabled?.() === true;
+        isTypedSteerRequest(
+          request,
+          this.#dependencies.checkTypedSteerWorkspace,
+        ) && this.#dependencies.typedSteeringEnabled?.() === true;
       if (typed) this.refreshSessionSteerBlockedReason(entry);
       const message: HostQueuedMessage = {
         id: this.#dependencies.createId(),

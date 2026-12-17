@@ -2,11 +2,16 @@ import { drainDirectoryEffects } from './directory-effect-admission';
 import type { BigIntStats } from 'node:fs';
 import { lstat, readdir, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
+import {
+  isWorkEntryRegistryLockEntry,
+  withWorkEntryRegistryLock,
+} from '@canopy/core-runtime/node/work-entries';
 import { removeArchiveTree } from '../archive/archive-file-operations';
 import { getWorkspaceDir } from './paths';
 import { currentW5CommitScope } from './w5-commit-scope';
 import { logMainProcessWarn } from './main-process-logging';
 import { isErrnoException } from './type-guards';
+import { WORK_ENTRIES_FILE_NAME } from './work-entry-registry-files';
 import {
   INCARNATION_MARKER,
   removeDestructiveWorkspaceDirectory,
@@ -25,9 +30,12 @@ async function isReservedRecordEntry(
   directory: string,
   child: string,
 ): Promise<boolean> {
+  // CAN-9912: another process may hold the Work Entry registry lock. Keep it
+  // until the index removal commits; the folder stage drops it under the lock.
   if (
     child.toLowerCase() === INCARNATION_MARKER ||
-    /^(?:workspace|worktrees)\.json$/iu.test(child)
+    /^(?:workspace|worktrees)\.json$/iu.test(child) ||
+    isWorkEntryRegistryLockEntry(join(directory, WORK_ENTRIES_FILE_NAME), child)
   )
     return true;
   const entry = await entryIdentity(join(directory, child));
@@ -113,6 +121,18 @@ export async function removeWorkspaceDirectoryAfterRecordRemoval(
 ): Promise<void> {
   assertOutsideCommit();
   await drainDirectoryEffects(getWorkspaceDir(workspaceId));
+  // Waits out a live holder and reclaims a dead one's lockfile; releasing
+  // unlinks it. A missing folder takes no lock. The index removal already
+  // committed, so a failure here only keeps the folder (logged below).
+  await withWorkEntryRegistryLock(
+    join(getWorkspaceDir(workspaceId), WORK_ENTRIES_FILE_NAME),
+    () => Promise.resolve(),
+  ).catch((error: unknown) =>
+    logMainProcessWarn('Work Entry registry lock kept after record removal', {
+      workspaceId,
+      error: error instanceof Error ? error.message : String(error),
+    }),
+  );
   try {
     await removeDestructiveWorkspaceDirectory(workspaceId);
   } catch (error) {

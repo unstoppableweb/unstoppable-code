@@ -1,68 +1,33 @@
 import { useEffect } from 'react';
 import {
   decideRunningTurnSend,
+  runningTurnSendChoice,
+  type RunningTurnSendChoice,
   type RunningTurnSendDecision,
 } from '@canopy/app-state';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { STEER_BY_DEFAULT_EXPERIMENT } from '@canopy/protocol/experiments';
-import {
-  resolveSendWhileRunningPreference,
-  type SendWhileRunning,
-} from '@canopy/protocol/remote-control/shell';
 import { isWebCoreScope } from '@/lib/chat-authority';
 import { isTypedSteerChatTarget } from '@/lib/cowork';
+import { isPairedCoworkWorkspace } from '@/paired-computers/paired-computers-sidebar-store';
 import {
   isLabsExperimentEnabled,
   useLabsExperimentEnabled,
   useLabsExperimentsStore,
 } from '@/stores/labsExperimentsStore';
+import { pairedComputerAddress } from '@/stores/remoteControlStore';
 import {
   ensureSendWhileRunningSubscription,
   useSendWhileRunningStore,
-  type SendWhileRunningState,
 } from '@/stores/sendWhileRunningStore';
+import {
+  pairedComputerHasCapability,
+  usePairedComputerConnectionStore,
+} from './paired-computer/connection-store';
 import type { ChatTabRenderEntry } from './render-stores';
 import type { ChatState } from './state';
 import type { SendMessageDispatchOptions } from './types';
-
-/** The person's "When a turn is running" choice and the Labs gate over it. */
-export interface RunningTurnSendChoice {
-  readonly steerByDefaultEnabled: boolean;
-  readonly preference: SendWhileRunning;
-  /**
-   * A read of main confirmed the choice and nothing is saving: only then is
-   * `preference` the person's, and only then may ⌘↵ send the other way.
-   */
-  readonly known: boolean;
-}
-
-/**
- * The choice a send while a turn runs follows: Queue until a read of main has
- * confirmed a value, then the confirmed choice, else Steer while Labs "Steer
- * by default" is on. A pending or failed read, or a choice
- * still being saved, is an unknown, and every unknown queues (CAN-7353): a
- * Send pressed while a switch to Queue saves must not steer (CAN-7355). The
- * placeholder and the send both resolve through here.
- */
-export function runningTurnSendChoice(
-  sendWhileRunning: Pick<
-    SendWhileRunningState,
-    'loaded' | 'confirmed' | 'saving'
-  >,
-  steerByDefaultEnabled: boolean,
-): RunningTurnSendChoice {
-  const known = sendWhileRunning.loaded && !sendWhileRunning.saving;
-  return {
-    steerByDefaultEnabled,
-    known,
-    preference: known
-      ? resolveSendWhileRunningPreference(
-          sendWhileRunning.confirmed,
-          steerByDefaultEnabled,
-        )
-      : 'queue',
-  };
-}
 
 /** The choice as the stores hold it now, for a send's press-time decision. */
 export function readRunningTurnSendChoice(): RunningTurnSendChoice {
@@ -99,9 +64,37 @@ const DELIVERY_ROW_WAITING_STATES: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * Whether the chat's host takes the steer fields: main's chat host, and a
+ * paired computer that announced `steerIntent` (CAN-10289). The web core
+ * does not yet.
+ */
+function hostAcceptsSteerIntent(projectId: string): boolean {
+  if (isPairedComputerId(projectId))
+    return pairedComputerHasCapability(
+      usePairedComputerConnectionStore.getState(),
+      projectId,
+      'steerIntent',
+    );
+  return !isWebCoreScope(projectId);
+}
+
+/**
+ * Whether the chat's host steers a person's typed send in it. A paired
+ * computer's chat follows that computer's rule, as `isTypedSteerChatTarget`
+ * reads this one's: a chat of a Cowork project there.
+ */
+function isTypedSteerChat(projectId: string): boolean {
+  const paired = pairedComputerAddress(projectId);
+  if (paired === null) return isTypedSteerChatTarget(projectId);
+  return (
+    !isBotProjectId(paired.localId) &&
+    isPairedCoworkWorkspace(paired.deviceId, paired.localId)
+  );
+}
+
+/**
  * Whether a person's send in this chat would ask to steer its running turn,
- * from this computer's view of the chat. Main's chat host accepts the steer
- * fields; a paired computer or the web core does not yet.
+ * from this computer's view of the chat. The chat's host still decides.
  */
 export function decideDesktopRunningTurnSend(
   projectId: string,
@@ -111,11 +104,10 @@ export function decideDesktopRunningTurnSend(
   return decideRunningTurnSend({
     steerByDefaultEnabled: choice.steerByDefaultEnabled,
     preference: choice.preference,
-    hostAcceptsSteerIntent:
-      !isPairedComputerId(projectId) && !isWebCoreScope(projectId),
+    hostAcceptsSteerIntent: hostAcceptsSteerIntent(projectId),
     steeringCapabilities: runtime?.steeringCapabilities,
     runningTurnId: runtime?.activeTurn?.userMessageId,
-    typedSteerChat: isTypedSteerChatTarget(projectId),
+    typedSteerChat: isTypedSteerChat(projectId),
     otherRowsWaiting:
       (tab?.queuedMessages.length ?? 0) > 0 ||
       (runtime?.queuedMessageIds.length ?? 0) > 0 ||

@@ -110,6 +110,8 @@ export interface ChatHydrationOptions {
   readonly waitingDelegationIds?: readonly string[];
   readonly inputDelivery?: readonly ChatInputDeliveryView[];
   readonly steeringCapabilities?: ChatSteeringCapabilities;
+  /** Sets (`true`) or clears (`false`) {@link ChatThreadState.turnInterrupted}. */
+  readonly turnInterrupted?: boolean;
   /**
    * The claim this hydrate writes under. While a chat's transcript is
    * claimed, only its claimant's hydrates write messages; others still apply
@@ -139,6 +141,13 @@ export interface ChatThreadState {
    * (CAN-1006). Independent of assistant-frame streaming.
    */
   readonly turnActive: boolean;
+  /**
+   * A connection reset closed the thread that read this chat while its turn
+   * ran; the next thread clears it with its first turn report. It never
+   * changes `status` or `turnActive`: only a liveness check that keeps a
+   * hidden chat bound reads it (CAN-10266).
+   */
+  readonly turnInterrupted?: true;
   /** Host-authoritative queue mirror. */
   readonly queuedMessages: readonly RemoteControlQueuedMessage[];
   /** Delegations whose request to this chat waits in its queue (ids only). */
@@ -1853,6 +1862,8 @@ export function createChatStore(
               const pendingPlanExit = options?.settings
                 ? options.settings.pendingPlanExit
                 : prev.pendingPlanExit;
+              const turnInterrupted =
+                options?.turnInterrupted ?? prev.turnInterrupted === true;
 
               // Snapshot arrays are rebuilt whenever the portal projection changes,
               // including unrelated chats. If neither the transcript nor explicit
@@ -1872,6 +1883,7 @@ export function createChatStore(
                 proposalMode === prev.proposalMode &&
                 thinkingLevel === prev.thinkingLevel &&
                 pendingPlanExit === prev.pendingPlanExit &&
+                turnInterrupted === (prev.turnInterrupted === true) &&
                 (!clearsIncompleteHistory || prev.historyIncomplete !== true)
               ) {
                 return state;
@@ -1917,6 +1929,7 @@ export function createChatStore(
                 proposalMode,
                 thinkingLevel,
                 pendingPlanExit,
+                turnInterrupted: turnInterrupted ? true : undefined,
                 ...(!clearsIncompleteHistory &&
                 previousHistoryIncomplete === true
                   ? { historyIncomplete: true as const }

@@ -20005,6 +20005,9 @@ export interface AppAdvisorBotContextProject {
   name: string;
 }
 
+/** A Bot settings control an open request may scroll to (CAN-10290). */
+export type BotSettingsFocus = 'workAtOnce';
+
 export interface AppAdvisorWindowOpenRequest {
   /**
    * The Bot to show (BOTS-09: one renderer hosts every Bot). A custom Bot
@@ -20044,6 +20047,12 @@ export interface AppAdvisorWindowOpenRequest {
    * the Bot the window shows.
    */
   openSettings?: boolean;
+  /**
+   * With `openSettings` and a custom `botId`: scroll the settings to this
+   * control and focus it (CAN-10290, a held task's Change). Main forwards
+   * only the values listed here and ignores anything else.
+   */
+  settingsFocus?: BotSettingsFocus;
   /**
    * Select this Work Entry once the window is ready (e.g. revealing the
    * destination of an archived-container restore initiated elsewhere).
@@ -21005,7 +21014,7 @@ export type AppAdvisorWindowCommand =
    * Open a Bot's settings: those of `botId` (main admitted it), or of the
    * Bot the window shows when absent. The window keeps the Bot it shows.
    */
-  | { type: 'open_settings'; botId?: BotId }
+  | { type: 'open_settings'; botId?: BotId; focus?: BotSettingsFocus }
   | {
       type: 'send_quick_prompt';
       text: string;

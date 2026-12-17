@@ -17,6 +17,7 @@ import {
   createAgentHostOwnerPorts,
   createOwnerHelperPorts,
   type AgentHostOwnerPorts,
+  type OwnerHelperPorts,
 } from '@canopy/core-runtime/node/agent/host-requests';
 import type { DaemonAgentHelperUsage } from '@canopy/core-runtime/node/agent/daemon-host-protocol';
 import {
@@ -176,6 +177,8 @@ export interface DaemonHelperHost {
   readonly module: RuntimeModule;
   /** Portable owner host-request ports (`isPackaged`, wake lock, model routing). */
   readonly owner: AgentHostOwnerPorts;
+  /** Owner-backed stored model-policy port (`helper.policy.check`, CAN-9909 S4-MP). */
+  readonly ownerPorts: Pick<OwnerHelperPorts, 'policy'>;
   /**
    * Gates and raises an agent-host model routing/invocation request over the
    * owner channel, settling to route flags only (CAN-9909 PR 7a).
@@ -283,6 +286,7 @@ export function createDaemonHelperHost(options: {
     queue,
     module,
     owner: hostOwnerPorts,
+    ownerPorts: { policy: ownerPorts.policy },
     raiseModelOwnerRequest: (post, signal) =>
       raiseAgentOwnerRequest(modelOwnerDeps, post, signal),
     ownerSubscribed: () => broker.ownerSubscribed(),

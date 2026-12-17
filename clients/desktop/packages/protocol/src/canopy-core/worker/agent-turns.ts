@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { CODEX_SPEEDS } from '../../automations';
+import { CHAT_STEER_BLOCKED_REASONS } from '../../remote-control/shell/input-delivery';
 import {
   AGENT_DELEGATION_INPUT_LIMITS,
   AGENT_DELEGATION_LINEAGE_DEPTH_LIMIT,
@@ -403,6 +404,17 @@ export const WorkerAgentTurnQuestionSchema = z
 export type WorkerAgentTurnQuestion = z.output<
   typeof WorkerAgentTurnQuestionSchema
 >;
+/** What an `approval` wait asks to run, as text a person reads (CAN-9909 S3-i). */
+export const WorkerAgentTurnApprovalSchema = z.strictObject({
+  title: z.string().min(1).max(512),
+  action: z.enum(['command', 'file-write', 'network', 'tool']),
+  /** The command, path, host or tool the person allows or denies. */
+  target: z.string().min(1).max(8_192),
+  toolUseId: id.optional(),
+});
+export type WorkerAgentTurnApproval = z.output<
+  typeof WorkerAgentTurnApprovalSchema
+>;
 
 const eventBase = { turnRunId: id, sequence: count };
 export const WorkerAgentTurnEventSchema = z.discriminatedUnion('kind', [
@@ -422,6 +434,8 @@ export const WorkerAgentTurnEventSchema = z.discriminatedUnion('kind', [
     waitKind: z.enum(WORKER_AGENT_TURN_WAIT_KINDS),
     /** Only on a `question` wait, and optional there (CAN-9909 S2). */
     question: WorkerAgentTurnQuestionSchema.optional(),
+    /** Only on an `approval` wait (CAN-9909 S3-i). */
+    approval: WorkerAgentTurnApprovalSchema.optional(),
   }),
   z.strictObject({
     ...eventBase,
@@ -433,6 +447,17 @@ export const WorkerAgentTurnEventSchema = z.discriminatedUnion('kind', [
     ...eventBase,
     kind: z.literal('terminal'),
     outcome: z.enum(WORKER_AGENT_TURN_OUTCOMES),
+  }),
+  // What the live turn takes now, on accept and on each change (CAN-9909 S1).
+  z.strictObject({
+    ...eventBase,
+    kind: z.literal('steering'),
+    provider: z.enum(['claude', 'codex']),
+    generation: z.string().min(1).max(256),
+    steer: z.boolean(),
+    withdraw: z.boolean(),
+    interrupt: z.boolean(),
+    steerBlockedReason: z.enum(CHAT_STEER_BLOCKED_REASONS).optional(),
   }),
 ]);
 export type WorkerAgentTurnEvent = z.output<typeof WorkerAgentTurnEventSchema>;
@@ -794,7 +819,7 @@ export const WORKER_AGENT_RUN_STREAM_DEFINITIONS = defineCanopyStreamRegistry(
     'worker.agent.turn.events': defineCanopyStream({
       plane: 'worker',
       domain: 'agent',
-      version: 2,
+      version: 4,
       placement: 'target-selectable',
       idempotency: 'inherent',
       requiredGrants: [WORKER_AGENT_GRANTS.execute],

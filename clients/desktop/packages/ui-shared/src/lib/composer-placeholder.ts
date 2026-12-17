@@ -44,7 +44,7 @@ export function runningTurnPlaceholder(
   isPhone: boolean = false,
 ): string {
   if (mode === 'steer') {
-    return isPhone ? 'Steer the agent…' : 'Type to steer the agent…';
+    return isPhone ? 'Steer this reply…' : 'Type to steer this reply…';
   }
   return isPhone ? 'Queue a follow-up…' : 'Type to queue a follow-up message…';
 }

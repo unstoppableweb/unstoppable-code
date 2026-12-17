@@ -21,6 +21,7 @@ export * from './github-credential-fence-store';
 export * from './legacy-pat-generation';
 export * from './credential-module';
 export * from './execution-read-module';
+export * from './family-seed-module';
 export * from './execution-secret-reader';
 
 export * from './migration-windows-verifier';

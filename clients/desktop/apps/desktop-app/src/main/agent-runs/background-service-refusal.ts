@@ -168,3 +168,20 @@ export async function assertBackgroundServiceReachable(
       );
   }
 }
+
+/**
+ * Whether the background service takes admissions again (CAN-10252): main's
+ * health reports it ok and one live ledger read answers in time, as a send's
+ * check would. Never throws; any failure reads as not ready.
+ */
+export async function backgroundServiceReady(
+  reach: BackgroundServiceReach = DEFAULT_REACH,
+): Promise<boolean> {
+  try {
+    if ((await reach.degraded?.()) === true) return false;
+    await reach.admitting({ live: true });
+    return true;
+  } catch {
+    return false;
+  }
+}

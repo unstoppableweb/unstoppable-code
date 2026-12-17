@@ -10,6 +10,8 @@ import {
 import { TRANSCRIPT_ROW_CARD_BLEED_CLASS } from '@canopy/ui-shared/components/chat';
 import { isBotSilencePrefix } from '@canopy/agent-transcript/lib/bot-silence';
 import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
+import { readBotModeChangeMarker } from '@canopy/desktop-shared/lib/bot-mode-change';
+import { BotModeChangedLine } from '@canopy/ui-app/bots';
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import type { AppliedOrgMemoryTurn, PendingQuestion } from '@/stores/chatStore';
 import { ChatBlockRenderer, ChatVisualResult } from './ChatBlockRenderer';
@@ -102,6 +104,19 @@ export const ChatMessageItem = memo(function ChatMessageItem({
     )
   )
     return null;
+  // A Bot mode change main recorded (CAN-10204); a garbled marker stays text.
+  const modeChange =
+    message.role === 'system' &&
+    message.blocks.length === 1 &&
+    wake?.type === 'text'
+      ? readBotModeChangeMarker(wake.botModeChange)
+      : null;
+  if (modeChange !== null)
+    return (
+      <div className="py-2">
+        <BotModeChangedLine mode={modeChange.mode} />
+      </div>
+    );
   if (message.role === 'system' && wake?.type === 'wake_boundary') {
     const target: SpawningCallTarget = {
       toolUseId: wake.spawningToolUseId,

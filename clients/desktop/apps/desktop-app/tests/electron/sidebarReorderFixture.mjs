@@ -119,13 +119,8 @@ export async function installSidebarReorderBarriers(electronApp) {
     const readGate = new Promise((resolve) => {
       state.releaseReads = resolve;
     });
-    const b2Override = globalThis.__CANOPY_E2E_B2_OVERRIDE__;
-    const useB2 = b2Override && typeof b2Override.overrideInvoke === 'function';
     const restores = [];
     const overrideInvoke = (channel, wrapper) => {
-      if (useB2) {
-        return b2Override.overrideInvoke(channel, wrapper);
-      }
       const original = ipcMain._invokeHandlers?.get(channel);
       if (typeof original !== 'function') {
         throw new Error(`Missing sidebar test handler ${channel}`);

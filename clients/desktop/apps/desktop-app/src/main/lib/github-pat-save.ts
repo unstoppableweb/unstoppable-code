@@ -21,7 +21,7 @@ export async function saveGitHubPat(token: string): Promise<void> {
     } catch (error) {
       if (!isMissingFileError(error)) throw error;
     }
-    void daemonCredentialRoute.writeThrough('');
+    void daemonCredentialRoute.writeThrough('github.pat', '');
     return;
   }
 
@@ -33,5 +33,5 @@ export async function saveGitHubPat(token: string): Promise<void> {
   await rm(getLegacyGitHubPatFilePath(), { force: true }).catch(
     () => undefined,
   );
-  void daemonCredentialRoute.writeThrough(token, generation);
+  void daemonCredentialRoute.writeThrough('github.pat', token, generation);
 }

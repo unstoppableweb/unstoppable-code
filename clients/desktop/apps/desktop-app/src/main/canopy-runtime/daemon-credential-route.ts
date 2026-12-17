@@ -42,7 +42,9 @@ export function createDaemonCredentialRoute(
   observe(session: DaemonCredentialSession): void;
   /** Seeds each kind in the seed table into the daemon; never throws. */
   seed(): Promise<void>;
+  /** An empty secret clears the kind's copy; never throws. */
   writeThrough(
+    credentialKind: CoreIntegrationCredentialSetParams['credentialKind'],
     secret: string,
     expectedLegacyGeneration?: string,
   ): Promise<void>;
@@ -135,7 +137,11 @@ export function createDaemonCredentialRoute(
       queueMicrotask(() => void seed());
     },
     seed,
-    async writeThrough(secret, expectedLegacyGeneration): Promise<void> {
+    async writeThrough(
+      credentialKind,
+      secret,
+      expectedLegacyGeneration,
+    ): Promise<void> {
       try {
         const client = activeClient();
         if (!client) return;
@@ -144,17 +150,13 @@ export function createDaemonCredentialRoute(
           if (!expectedLegacyGeneration) return;
           await client.instruction(
             'core.integration.credential.set',
-            {
-              credentialKind: 'github.pat',
-              secret,
-              expectedLegacyGeneration,
-            },
+            { credentialKind, secret, expectedLegacyGeneration },
             { ...options, metadata: { idempotencyKey: randomUUID() } },
           );
         } else {
           await client.instruction(
             'core.integration.credential.clear',
-            { credentialKind: 'github.pat' },
+            { credentialKind },
             options,
           );
         }

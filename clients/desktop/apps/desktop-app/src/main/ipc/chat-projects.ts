@@ -116,6 +116,7 @@ import {
 import { serializeChatProjectOperation } from '../lib/chat-project-operation-queue';
 import {
   listBlueprintsInDaemon,
+  listSharedTemplatesInDaemon,
   refreshBlueprintsInDaemon,
 } from '../lib/daemon-blueprint-catalog-route';
 import { resolveCuratedBlueprintSeed } from '../lib/curated-blueprint-seed';
@@ -595,7 +596,7 @@ export function registerChatProjectHandlers(runtime: {
     [ListWorkspaceTemplateSharesRequest?],
     ListWorkspaceTemplateSharesResponse
   >(IPC_CHANNELS.chatProjectSharedTemplatesList, async (_event, request) =>
-    listWorkspaceTemplateShares(request),
+    listSharedTemplatesInDaemon(request),
   );
 
   registerIpcHandler<[], DesktopBlueprintCatalogResponse>(

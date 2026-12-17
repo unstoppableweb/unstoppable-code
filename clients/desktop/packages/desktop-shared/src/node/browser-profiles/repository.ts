@@ -1,7 +1,16 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readdir, rm } from 'node:fs/promises';
 import { isDeepStrictEqual } from 'node:util';
-import { basename, dirname, isAbsolute, join, sep } from 'node:path';
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  normalize,
+  parse,
+  resolve,
+  sep,
+} from 'node:path';
 import { StorageOutcomeUnknownError } from '@canopy/core-runtime/storage';
 import {
   browserTaskScopeTuple,
@@ -297,6 +306,18 @@ function validateCatalog(value: unknown): Catalog {
 }
 
 /**
+ * Absolute on its own. A Windows `\Profiles\Partitions\<leaf>` path is absolute
+ * only on the current drive: it resolves onto a drive root and is refused.
+ */
+function isRooted(path: string): boolean {
+  // Normalized first, so `C:/` and `C:\` spell the same root.
+  return (
+    isAbsolute(path) &&
+    parse(resolve(path)).root === parse(normalize(path)).root
+  );
+}
+
+/**
  * The same partition directory name under a different session data root.
  * The roots are compared on disk, so a root linked to the other one is the
  * same root and never re-homed.
@@ -307,8 +328,8 @@ async function isOtherSessionRootLocator(
 ): Promise<boolean> {
   if (
     typeof recorded !== 'string' ||
-    !isAbsolute(recorded) ||
-    !isAbsolute(current) ||
+    !isRooted(recorded) ||
+    !isRooted(current) ||
     basename(recorded) !== basename(current) ||
     dirname(recorded) === dirname(current)
   )

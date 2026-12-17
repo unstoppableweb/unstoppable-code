@@ -1,3 +1,7 @@
+import {
+  CANOPY_CONNECTION_DEFAULTS,
+  CanopyClientError,
+} from '@canopy/core-client';
 import type {
   LedgerContainer,
   LedgerHostChange,
@@ -6,6 +10,10 @@ import type {
   LedgerSourceAvailability,
 } from '@canopy/protocol/canopy-core';
 import type { LedgerSourceAvailabilityRequest } from '@canopy/core-runtime/node/ledger/service';
+import {
+  isDaemonOwnerQuitting,
+  onDaemonOwnerQuit,
+} from '../canopy-runtime/electron-daemon-owner';
 import { readLedgerContainerLiveChats } from './actor-directory';
 import {
   notifyLedgerEntryChanged,
@@ -141,14 +149,72 @@ export function relayLedgerChange(change: LedgerHostChange): void {
   });
 }
 
+const MAX_PIPELINE_RETRIES = 3;
+// As shared delivery (core-client delivery.ts): these end it whatever the
+// directive says.
+const NEVER_RETRIED = new Set([
+  'cancelled',
+  'unauthenticated',
+  'permission_denied',
+]);
 let generation = 0;
-/** Sends the paused agents; a newer generation always wins on the daemon. */
-function pushPipelineAgents(): void {
+let retryTimer: ReturnType<typeof setTimeout> | undefined;
+let watchingQuit = false;
+
+function cancelPipelineRetry(): void {
+  clearTimeout(retryTimer);
+  retryTimer = undefined;
+}
+
+function pipelineRetryDelay(
+  error: unknown,
+  retries: number,
+): number | undefined {
+  if (!(error instanceof CanopyClientError)) return undefined;
+  // Honour the directive for every kind, as shared delivery does.
+  const { kind, retry } = error.payload;
+  if (retry.kind !== 'same_request' || NEVER_RETRIED.has(kind))
+    return undefined;
+  const { retryInitialDelayMs, retryMaxDelayMs } = CANOPY_CONNECTION_DEFAULTS;
+  return Math.max(
+    retry.delayMs ?? 0,
+    Math.min(retryMaxDelayMs, retryInitialDelayMs * 2 ** retries),
+  );
+}
+
+/** A change or reattach supersedes even a send whose reply is still pending. */
+function pushPipelineAgents(active: () => boolean): void {
+  if (!active()) return;
+  cancelPipelineRetry();
   generation = Math.max(generation + 1, Date.now());
-  void replaceLedgerPipelineAgentsOnDaemon(
-    generation,
-    getLedgerPipelineAgentOwners().snapshot(),
-  ).catch(() => undefined);
+  const sentGeneration = generation;
+  // The record replaces its readonly entries. Keep this generation's exact
+  // snapshot, including the empty one when the last paused agent resumes.
+  const agents = Object.freeze(getLedgerPipelineAgentOwners().snapshot());
+  const current = (): boolean => active() && sentGeneration === generation;
+
+  function send(retries: number): void {
+    // Fence every handoff. Once inside the route a call is in flight, even
+    // while acquiring its session. The mirror rejects reordered generations.
+    if (!current()) return;
+    retryTimer = undefined;
+    void replaceLedgerPipelineAgentsOnDaemon(sentGeneration, agents).catch(
+      (error: unknown) => {
+        if (!current() || retries >= MAX_PIPELINE_RETRIES) return;
+        const delay = pipelineRetryDelay(error, retries);
+        if (delay === undefined) return;
+        // The owner retains quit hooks until shutdown. Register once across
+        // responder restarts, without retaining any snapshot or responder.
+        if (!watchingQuit) {
+          onDaemonOwnerQuit(cancelPipelineRetry);
+          watchingQuit = true;
+        }
+        retryTimer = setTimeout(() => send(retries + 1), delay);
+        retryTimer.unref?.();
+      },
+    );
+  }
+  send(0);
 }
 
 let stop: (() => void) | undefined;
@@ -156,14 +222,19 @@ let stop: (() => void) | undefined;
 /** Starts answering the daemon's Ledger; idempotent. Returns the stop. */
 export function startLedgerHostResponder(): () => void {
   if (stop === undefined) {
+    let stopped = false;
+    const active = (): boolean => !stopped && !isDaemonOwnerQuitting();
+    const push = (): void => pushPipelineAgents(active);
     const stopFollow = followLedgerDaemonChannel({
       respond: respondToLedgerHostRequest,
       onChange: relayLedgerChange,
-      onAttached: pushPipelineAgents,
+      onAttached: push,
     });
-    const stopAgents =
-      getLedgerPipelineAgentOwners().onChanged(pushPipelineAgents);
+    const stopAgents = getLedgerPipelineAgentOwners().onChanged(push);
     stop = (): void => {
+      if (stopped) return;
+      stopped = true;
+      cancelPipelineRetry();
       stop = undefined;
       stopFollow();
       stopAgents();

@@ -78,7 +78,7 @@ import type {
 } from '@canopy/protocol/remote-control/shell';
 import type { AgentSentInfo } from '@canopy/protocol/remote-control/shell/external-agent-sender';
 import type { ChatWatcherFiredInfo } from '@canopy/protocol/remote-control/shell/input-delivery';
-import type { RunShareScope } from '@canopy/protocol/runs';
+import type { SharedRunMetadata } from '@canopy/protocol/runs';
 import type { ThinkingLevel } from '@canopy/protocol/thinking';
 import type {
   TurnFeedbackRating,
@@ -119,12 +119,25 @@ import type { MemorySyncMode, MemorySyncScopeState } from './memory-sync';
 import type { ModelHarness } from './model-harnesses';
 import type { PipelinePackageCapabilityOverlay } from './pipeline';
 import type { PrimaryChatRefusal, BotId } from '@canopy/protocol/chat-targets';
+import type {
+  CoworkWorkEntryChatSummary,
+  CoworkWorkEntrySummary,
+  WorktreeChatBadgeChatRef,
+} from '@canopy/protocol/work-entries';
 export type {
   AgentModelConfig,
   AgentProviderType,
   ChatInterfaceMode,
   ChatModel,
   PersistedChatMessage,
+};
+// Moved to `@canopy/protocol` (CAN-9912 L6 W5) so the core-runtime Work Entry
+// codec can name them; re-exported so callers keep importing them from here.
+export type {
+  CoworkWorkEntryChatSummary,
+  CoworkWorkEntrySummary,
+  SharedRunMetadata,
+  WorktreeChatBadgeChatRef,
 };
 
 export type TargetUpdateRelation = 'upgrade' | 'current' | 'downgrade';
@@ -824,44 +837,6 @@ export type ShowFilesPresentationReason =
   | 'automation_turn'
   | 'browser_handoff'
   | 'unknown_turn';
-
-/**
- * Locally-persisted record that a finished chat session has been shared as a
- * private-, team-, or organization-scoped run. Its presence drives the persistent "Shared"
- * indicator and the manage (re-share / unshare) affordance without a cloud
- * round-trip on load; unshare recomputes the deterministic idempotency key from
- * the session identity rather than depending on `externalId` (which may be
- * stale). Cleared when the run is unshared.
- */
-export interface SharedRunMetadata {
-  /** The server-minted `SharedRun.externalId` returned at share time. */
-  externalId: string;
-  /** Target team external id, when shared at team scope. */
-  teamId?: string;
-  /** Display name of the target team, for the "Shared to …" header. */
-  teamName?: string;
-  /** Target organization external id, when shared at organization scope. */
-  organizationId?: string;
-  /** Display name of the target organization, for the "Shared to …" header. */
-  organizationName?: string;
-  /** Scope the shared-run grant was published at. */
-  shareScope: RunShareScope;
-  /** ISO instant the run was (re-)shared. */
-  sharedAt: string;
-  /**
-   * Server `SharedRun.commentRevision` last observed by the main-process
-   * comment poller (CAN-397). Absent until the run has been polled at least
-   * once. Comments themselves are never stored locally — this is only the
-   * cheap "has anything changed" scalar behind the unread badge.
-   */
-  commentRevision?: number;
-  /**
-   * Comments added since the user last opened this run's comments. Absent or
-   * `0` when there is nothing unread. Cleared through
-   * `IPC_CHANNELS.runsCommentsMarkSeen`.
-   */
-  unreadCommentCount?: number;
-}
 
 export interface AppliedOrgMemoryTurn {
   /**
@@ -4907,17 +4882,6 @@ export interface ChatModelChangeNotice {
  */
 export type TaskCreator = { kind: 'bot'; botId: BotId };
 
-/** Compact reference to a chat that contributes to a worktree badge. */
-export interface WorktreeChatBadgeChatRef {
-  chatId: string;
-  title?: string;
-  providerType?: AgentProviderType;
-  /** Short last-agent-response snippet for the unread hover popover. */
-  preview?: string;
-  /** Set when the user marked the chat unread themselves. */
-  markedUnread?: boolean;
-}
-
 // ---------------------------------------------------------------------------
 // Cowork Work Entries
 // ---------------------------------------------------------------------------
@@ -4955,44 +4919,6 @@ export interface CoworkWorkEntryData {
    * every complete transcript. Absent on legacy rows and backfilled lazily.
    */
   summary?: CoworkWorkEntrySummary;
-}
-
-export interface CoworkWorkEntrySummary {
-  version: 1;
-  /** Nanosecond mtime of the chat-tabs file used to derive this projection. */
-  sourceMtimeNs?: string;
-  /** Derived title before applying the registry row's rename override. */
-  title: string;
-  lastMessageAt?: string;
-  providerType?: AgentProviderType;
-  chatCount: number;
-  sharedRun?: SharedRunMetadata;
-  unreadChats?: WorktreeChatBadgeChatRef[];
-  /**
-   * Compact per-chat projection used by desktop/Portal shell snapshots. This
-   * deliberately excludes messages so startup never decodes every transcript.
-   */
-  chats: CoworkWorkEntryChatSummary[];
-}
-
-export interface CoworkWorkEntryChatSummary {
-  claudeConnectorAvailability?: ClaudeConnectorAvailability;
-  id: string;
-  title: string;
-  customTitle?: string;
-  description?: string;
-  createdAt: string;
-  lastMessageAt: string;
-  lastMessageRole?: 'user' | 'assistant';
-  providerType?: AgentProviderType;
-  executionHarness?: ModelHarness;
-  model?: ChatModel;
-  unread?: boolean;
-  /**
-   * The chat's normalized plugin selections, empty when nothing is selected.
-   * Absent on summaries written before selections were projected.
-   */
-  pluginSelections?: ChatTabPluginSelections;
 }
 
 /**

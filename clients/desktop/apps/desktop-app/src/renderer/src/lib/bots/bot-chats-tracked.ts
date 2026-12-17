@@ -7,8 +7,9 @@
  * working but carry no pauses; a turn's open pause, for a question or an
  * approval card, comes with the canonical chat state, which reaches a window
  * only for the scopes it tracks. The window tracks the Orchestrator Work
- * Entries it listed at load (`hydrateForNavigation`), never a Primary or a
- * custom Bot's chat, and releases any once idle. So this also tracks a scope
+ * Entries it listed at load (`hydrateForNavigation`) and, for each custom
+ * Bot, its Primary scope and the Tasks left unread (CAN-10355), and releases
+ * any once idle and read. So this also tracks a scope
  * while a chat in it works. A turn parked before this window loaded sends no
  * chat event, so main names the Bot scopes in a turn as the window loads
  * (`trackBotScopes`, CAN-9962): a list of what to read, while the dot still
@@ -21,6 +22,7 @@
  */
 import { useEffect } from 'react';
 import { useShallow } from 'zustand/shallow';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
   APP_ADVISOR_PROJECT_ID,
   BOT_PRIMARY_SCOPE_ID,
@@ -92,6 +94,42 @@ function trackBotScope(key: string): void {
 /** Tracks each `<projectId>/<worktreeId>` Bot scope main or an event named. */
 export function trackBotScopes(keys: readonly string[]): void {
   for (const key of keys) trackBotScope(key);
+}
+
+/**
+ * Tracks the custom Bot scopes that hold a reply left unread, so each Bot's
+ * row shows the unread its page's Conversations shows, also after a restart
+ * (CAN-10355). The Orchestrator's Work Entries are read as the window loads
+ * (`hydrateForNavigation`); a custom Bot's reach this window only from a
+ * chat event or a turn, so a Task left unread before a restart had no dot.
+ * Its Primary scope, whose chats beside the Primary are no Work Entry, is
+ * read too, as the Orchestrator's is. Reading writes nothing, and an unread
+ * scope stays loaded until it is read. `projectIds` is comma-joined.
+ */
+export function useCustomBotsSavedUnreadTracked(projectIds: string): void {
+  useEffect(() => {
+    if (projectIds === '') return undefined;
+    let cancelled = false;
+    for (const projectId of projectIds.split(',')) {
+      trackBotScope(`${projectId}/${BOT_PRIMARY_SCOPE_ID}`);
+      void window.api.workEntries
+        .list({ projectId })
+        .then((response): void => {
+          if (cancelled) return;
+          trackBotScopes(
+            response.entries
+              .filter((entry) => (entry.unreadChats?.length ?? 0) > 0)
+              .map((entry) => `${projectId}/${entry.id}`),
+          );
+        })
+        .catch((error: unknown) => {
+          reportClientAppError(error);
+        });
+    }
+    return (): void => {
+      cancelled = true;
+    };
+  }, [projectIds]);
 }
 
 /** Call once per window, from its sidebar, which shows the cue. */

@@ -70,6 +70,9 @@ import {
   CORE_RUNTIME_OWNER_INSTRUCTIONS,
   CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
   CORE_TRANSPORT_STREAM_DEFINITIONS,
+  CORE_VAULT_EXECUTION_SECRET_INSTRUCTION_DEFINITIONS,
+  CORE_VAULT_EXECUTION_SECRET_QUERY_DEFINITIONS,
+  CORE_VAULT_FAMILY_SEED_INSTRUCTION_DEFINITIONS,
   CORE_VAULT_INSTRUCTION_DEFINITIONS,
   CORE_VAULT_QUERY_DEFINITIONS,
   WORKER_QUERY_DEFINITIONS,
@@ -89,6 +92,7 @@ import {
   defineCanopyQueryRegistry,
   defineCanopyStream,
   defineCanopyStreamRegistry,
+  VAULT_LEASE_REFUSALS,
   vaultError,
   type CanopyCallerDescriptor,
   type CanopyErrorPayload,
@@ -2163,6 +2167,63 @@ posix('lease-bound operations', () => {
       });
       expect(refusal(await read(first))).toEqual(REQUIRED);
       expect((await read(second)).result).toEqual({ roots: [] });
+    } finally {
+      await daemon.close();
+    }
+  });
+
+  // CAN-10293: vault errors accept only fixed uncoded messages, so the family
+  // seed's lease-bound schema lists these refusals; this guards it on drift.
+  // CAN-10311: so do the execution read's and reject's.
+  it('sends every lease refusal in a form the lease-bound vault schemas accept', async () => {
+    const daemon = await leasedPlane();
+    try {
+      const unleased = await daemon.open();
+      const refusals = [refusal(await read(unleased))];
+      await acquire(unleased, 'released');
+      const releasedHold = daemon.hold();
+      const released = read(unleased);
+      await releasedHold.entered;
+      await release(unleased);
+      refusals.push(refusal(await released));
+      releasedHold.release();
+      await acquire(unleased, 'evicted');
+      const evictedHold = daemon.hold();
+      const evicted = read(unleased);
+      await evictedHold.entered;
+      await daemon.clock.advance(60_000);
+      refusals.push(refusal(await evicted));
+      evictedHold.release();
+      await acquire(unleased, 'moved');
+      const movedHold = daemon.hold();
+      const moved = read(unleased);
+      await movedHold.entered;
+      await acquire(await daemon.open(), 'moved');
+      refusals.push(refusal(await moved));
+      movedHold.release();
+      expect(refusals).toEqual(
+        VAULT_LEASE_REFUSALS.map((sent) => ({
+          ...sent,
+          retry: { kind: 'never' },
+        })),
+      );
+      const leaseBound = [
+        CORE_VAULT_FAMILY_SEED_INSTRUCTION_DEFINITIONS['core.vault.family.seed']
+          .error,
+        CORE_VAULT_EXECUTION_SECRET_QUERY_DEFINITIONS[
+          'core.vault.executionSecret.read'
+        ].error,
+        CORE_VAULT_EXECUTION_SECRET_INSTRUCTION_DEFINITIONS[
+          'core.vault.executionSecret.reject'
+        ].error,
+      ];
+      const unbound =
+        CORE_VAULT_QUERY_DEFINITIONS['core.vault.status.get'].error;
+      for (const sent of refusals) {
+        for (const schema of leaseBound)
+          expect(schema.safeParse(sent).success).toBe(true);
+        expect(unbound.safeParse(sent).success).toBe(false);
+      }
     } finally {
       await daemon.close();
     }

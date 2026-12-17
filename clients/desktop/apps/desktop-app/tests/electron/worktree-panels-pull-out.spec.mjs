@@ -124,14 +124,8 @@ test('history recovery exposes saved sessions without reloading or reopening clo
     await electronApp.evaluate(({ ipcMain }, worktreeId) => {
       const loadChannel = 'terminal:load-worktree-state';
       const attachChannel = 'terminal:attach';
-      const b2Override = globalThis.__CANOPY_E2E_B2_OVERRIDE__;
-      const useB2 =
-        b2Override && typeof b2Override.overrideInvoke === 'function';
       const restores = [];
       const overrideInvoke = (channel, wrapper) => {
-        if (useB2) {
-          return b2Override.overrideInvoke(channel, wrapper);
-        }
         const original = ipcMain._invokeHandlers?.get(channel);
         if (typeof original !== 'function') {
           throw new Error('Expected the terminal history handlers');
@@ -374,14 +368,8 @@ test('history recovery repaints a shown terminal in place (CAN-8024)', async () 
     await electronApp.evaluate(({ ipcMain }, worktreeId) => {
       const loadChannel = 'terminal:load-worktree-state';
       const attachChannel = 'terminal:attach';
-      const b2Override = globalThis.__CANOPY_E2E_B2_OVERRIDE__;
-      const useB2 =
-        b2Override && typeof b2Override.overrideInvoke === 'function';
       const restores = [];
       const overrideInvoke = (channel, wrapper) => {
-        if (useB2) {
-          return b2Override.overrideInvoke(channel, wrapper);
-        }
         const original = ipcMain._invokeHandlers?.get(channel);
         if (typeof original !== 'function') {
           throw new Error('Expected the terminal history handlers');
@@ -585,14 +573,8 @@ test('history recovery repaints a live shell restored without its history (CAN-8
       const loadChannel = 'terminal:load-worktree-state';
       const spawnChannel = 'terminal:spawn';
       const attachChannel = 'terminal:attach';
-      const b2Override = globalThis.__CANOPY_E2E_B2_OVERRIDE__;
-      const useB2 =
-        b2Override && typeof b2Override.overrideInvoke === 'function';
       const restores = [];
       const overrideInvoke = (channel, wrapper) => {
-        if (useB2) {
-          return b2Override.overrideInvoke(channel, wrapper);
-        }
         const original = ipcMain._invokeHandlers?.get(channel);
         if (typeof original !== 'function') {
           throw new Error('Expected the terminal history handlers');
@@ -810,13 +792,8 @@ async function installSpawnRecoveryRace(electronApp, worktreeId) {
     const loadChannel = 'terminal:load-worktree-state';
     const spawnChannel = 'terminal:spawn';
     const killChannel = 'terminal:kill';
-    const b2Override = globalThis.__CANOPY_E2E_B2_OVERRIDE__;
-    const useB2 = b2Override && typeof b2Override.overrideInvoke === 'function';
     const restores = [];
     const overrideInvoke = (channel, wrapper) => {
-      if (useB2) {
-        return b2Override.overrideInvoke(channel, wrapper);
-      }
       const original = ipcMain._invokeHandlers?.get(channel);
       if (typeof original !== 'function') {
         throw new Error('Expected the terminal spawn and history handlers');

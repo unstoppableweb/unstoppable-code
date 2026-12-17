@@ -617,7 +617,9 @@ export function createPluginCacheStore(
 
   return {
     instance,
-    token,
+    // Observe both documents and their revision in one publication slot.
+    // Replies and refusals already hold that slot and call token() directly.
+    token: () => enqueue(token),
     assertCurrent: () => assertCatalogCurrent(false),
     publish: (request) =>
       enqueue(async () => {

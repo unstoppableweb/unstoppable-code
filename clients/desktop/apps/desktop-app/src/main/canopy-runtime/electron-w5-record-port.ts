@@ -38,6 +38,11 @@ export interface ElectronW5RecordPortLease {
   readonly clientInstanceId: string;
   /** Opens no connection until its first call. */
   readonly transport: W5RecordPortTransport;
+  /**
+   * Runs a new setup past a failed one's latch, as Try again does: true once
+   * its lease is active. A launch adopts a daemon still starting (CAN-9855).
+   */
+  reattach(): Promise<boolean>;
   /** Releases the session; later calls are refused `cancelled`. */
   close(): void;
 }
@@ -162,6 +167,7 @@ export function leaseElectronW5RecordPort(): ElectronW5RecordPortLease {
   return {
     clientInstanceId,
     transport: w5RecordPortTransportOver(observed),
+    reattach: retry,
     close: (): void => {
       if (owner.signal.aborted) return;
       owner.abort();

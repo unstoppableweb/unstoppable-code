@@ -42,6 +42,16 @@ export interface WindowlessSessionPolicy {
     args: readonly unknown[],
     hello: HelloResult,
   ) => boolean;
+  /**
+   * The arguments as they may go to this host, given the same hello, before
+   * `allowsInvocation` checks them: what it did not announce is left out
+   * where the call still means the same without it (CAN-10289).
+   */
+  prepareInvocation?: (
+    channel: string,
+    args: readonly unknown[],
+    hello: HelloResult,
+  ) => unknown[];
 }
 
 /** What a paired computer's windowless session reports, tagged with it. */
@@ -303,14 +313,16 @@ export class PairedComputerConnections {
       if (connection.suspensions !== suspensions) throw resumingError();
     }
     const hello = connection.hostInfo;
-    if (!hello || !policy.allowsInvocation(channel, args, hello)) {
+    if (!hello) throw unavailable(channel);
+    const outgoing = policy.prepareInvocation?.(channel, args, hello) ?? args;
+    if (!policy.allowsInvocation(channel, outgoing, hello)) {
       throw unavailable(channel);
     }
     // Dispatched on that session in this turn, with no wait after the checks.
     return connection.invokeOnOpenSession(
       channel,
-      args,
-      pairedInvokeDeadlineMs(channel, args),
+      outgoing,
+      pairedInvokeDeadlineMs(channel, outgoing),
     );
   }
 

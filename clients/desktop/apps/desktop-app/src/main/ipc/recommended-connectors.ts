@@ -251,6 +251,8 @@ export function registerRecommendedConnectorsHandlers(runtime: {
             fallbackAccountKey = direct.accountKey;
             return direct.value;
           },
+          // Only this computer's windows reach this channel (CAN-9913).
+          { failClosed: true },
         );
         return { accountKey: fallbackAccountKey ?? accountKey, value };
       });
@@ -282,6 +284,7 @@ export function registerRecommendedConnectorsHandlers(runtime: {
                   dismissParams,
                   accountId,
                   inProcess,
+                  { failClosed: true },
                 )
               : await inProcess(),
           };

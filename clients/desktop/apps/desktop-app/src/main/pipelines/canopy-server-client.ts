@@ -1,3 +1,4 @@
+import type { PipelineSharedCreateParams } from '@canopy/protocol/canopy-core';
 import { CLOUD_ACCOUNT_AUTHORITY_COMPOSITION_SELECTED as daemonSharing } from '@canopy/core-runtime/node/cloud-account/activation';
 import {
   assertPipelineContext,
@@ -55,6 +56,8 @@ const API_PREFIX = `/api/v1/${BRAND.web.apiNamespace}`;
  * `team`/`organization` ownership scope.
  */
 export interface CreateSharedPipelineRequest {
+  /** Only the share dialog requests a local link in this instruction. */
+  link?: PipelineSharedCreateParams['link'];
   sourcePipeline?: PipelineShareSource;
   sourcePipelineId?: string;
   rawPipeline: string;
@@ -419,9 +422,9 @@ export async function createSharedPipeline(
   }
 
   if (snapshot !== undefined) await assertPipelineContextSnapshot(snapshot);
-  if (daemonSharing)
+  if (daemonSharing || request.link)
     return (await import('./daemon-shared-route')).sharedPipelineDaemon.create(
-      body,
+      request.link ? { ...body, link: request.link } : body,
       snapshot,
     );
   return requestJson<SharedPipelineDetail>(`${API_PREFIX}/pipelines`, {
@@ -771,18 +774,30 @@ export async function updateSharedPipeline(
   );
 }
 
-export async function deleteSharedPipeline(remoteId: string): Promise<void> {
+export async function deleteSharedPipeline(
+  remoteId: string,
+  { clearLinks = false }: { clearLinks?: boolean } = {},
+): Promise<void> {
   const snapshot = pipelineResourceContextEnabled()
     ? await pipelineContextSnapshot()
     : undefined;
+  let missing = false;
   if (snapshot !== undefined) {
-    await getSharedPipeline(remoteId);
+    if (clearLinks)
+      missing =
+        (await deleteSharedPipelineIfPresent(remoteId, getSharedPipeline)) ===
+        'gone';
+    else await getSharedPipeline(remoteId);
     await assertPipelineContextSnapshot(snapshot);
   }
-  if (daemonSharing)
+  if (daemonSharing || clearLinks)
     await (
       await import('./daemon-shared-route')
-    ).sharedPipelineDaemon.delete(remoteId, snapshot);
+    ).sharedPipelineDaemon.delete(
+      remoteId,
+      snapshot,
+      clearLinks ? (missing ? 'ifMissing' : 'afterDelete') : undefined,
+    );
   else
     await requestNoContent(
       `${API_PREFIX}/pipelines/${encodeURIComponent(remoteId)}`,
@@ -808,7 +823,7 @@ const SHARED_WORKFLOW_NOT_FOUND = 'Workflow not found';
  */
 export async function deleteSharedPipelineIfPresent(
   remoteId: string,
-  remove: (remoteId: string) => Promise<void> = deleteSharedPipeline,
+  remove: (remoteId: string) => Promise<unknown> = deleteSharedPipeline,
 ): Promise<'deleted' | 'gone'> {
   try {
     await remove(remoteId);

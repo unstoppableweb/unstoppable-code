@@ -434,6 +434,26 @@ function checkoutsOn(repo: string, branch: string): string[] {
   return checkouts;
 }
 
+/**
+ * CAN-10290: one Bot's rows in the held-start store main wrote in this
+ * case's data dir. Main keeps the saved rows in memory, so rows an earlier
+ * case held (another Bot's) are written along in a later case's dir.
+ */
+async function readHeldStartRows(botId: string): Promise<unknown[]> {
+  try {
+    const rows: unknown = JSON.parse(
+      await readFile(
+        path.join(process.env.CANOPY_DATA_DIR ?? '', 'bot-held-starts.json'),
+        'utf8',
+      ),
+    );
+    const list: readonly unknown[] = Array.isArray(rows) ? rows : [];
+    return list.filter((row) => isRecord(row) && row.botId === botId);
+  } catch {
+    return [];
+  }
+}
+
 describe('worktree create capture (CAN-4097 L5-0, real git and fs)', () => {
   let root: string;
   let originalDataDir: string | undefined;
@@ -1736,7 +1756,7 @@ describe('worktree create capture (CAN-4097 L5-0, real git and fs)', () => {
     }
 
     it(
-      "CAN-10087: a custom Bot's relayed create_from and create_from_link record the Bot from main's relay record; a person's, the Orchestrator's, another window's, a reused, an unknown and another action's relay record none",
+      "CAN-10087: a custom Bot's relayed create_from and create_from_link record the Bot from main's relay record; a person's, the Orchestrator's, another window's, a reused, an unknown and another action's relay record none; at the Bot's limit a create_from is held (CAN-10290 S2a) and a prompted link is refused",
       async () => {
         const botId = 'bot_01m8tdffjbbnz65jchh8st2gth';
         const RELAY_WINDOW = 41;
@@ -1837,13 +1857,36 @@ describe('worktree create capture (CAN-4097 L5-0, real git and fs)', () => {
           });
           // One relay stamps one create.
           expect((await single(byBot)).createdBy).toBeUndefined();
-          // CAN-10092: the Bot now runs its limit of one task, so its next
-          // relayed create is refused in main and creates nothing.
+          // CAN-10290 S2a: the Bot now runs its limit of one task, so its
+          // next relayed create is created and held, not refused: its row,
+          // with no message yet, is on disk before the answer.
+          const heldRow = await single(
+            await relay(
+              'request-bot-held',
+              projectIdForBotId(botId),
+              createFrom,
+            ),
+          );
+          expect(heldRow.createdBy).toEqual({ kind: 'bot', botId });
+          expect(await readHeldStartRows(botId)).toEqual([
+            expect.objectContaining({ v: 2, botId, taskId: heldRow.uuid }),
+          ]);
+          expect(await readHeldStartRows(botId)).not.toContainEqual(
+            expect.objectContaining({ text: expect.anything() as unknown }),
+          );
+          // CAN-10092: a create_from_link with a prompt, whose window sends
+          // the prompt itself, is still refused at the limit until S2b, and
+          // creates nothing.
+          const prompted: AppAdvisorAction = {
+            type: 'worktree.create_from_link',
+            url: 'https://example.com',
+            prompt: 'Brief',
+          };
           const rowsBefore = (await readWorkspaceWorktrees(SINGLE)).length;
           const atLimit = await relay(
             'request-bot-at-limit',
             projectIdForBotId(botId),
-            createFrom,
+            prompted,
           );
           const refused = await single(atLimit).then(
             () => {
@@ -1882,7 +1925,7 @@ describe('worktree create capture (CAN-4097 L5-0, real git and fs)', () => {
               await relay(
                 'request-bot-at-limit-stable',
                 projectIdForBotId(botId),
-                createFrom,
+                prompted,
               ),
             ).then(
               () => {
@@ -1905,6 +1948,7 @@ describe('worktree create capture (CAN-4097 L5-0, real git and fs)', () => {
             mockStableAppErrors = false;
           }
           expect(await readWorkspaceWorktrees(SINGLE)).toHaveLength(rowsBefore);
+          expect(await readHeldStartRows(botId)).toHaveLength(1);
           // CAN-10092: the first Bot is at its limit of one task while its
           // new worktree starts, so a second Bot makes the link create.
           const linkBotId = 'bot_01m8tdffjbbnz65jchh8st2gtj';
@@ -2699,6 +2743,84 @@ describe('worktree create capture (CAN-4097 L5-0, real git and fs)', () => {
           mockBotsEnabled = false;
           mockBotRecords.splice(0);
         }
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      "CAN-10290 S2a: a Bot's worktree.create at its limit is created and held, not refused; its row is on disk before the answer, and a replay writes no second row",
+      async () => {
+        const botId = 'bot_01m8tdffjbbnz65jchh8st2gtm';
+        const host = mainAdvisorWorktreeActionHost({
+          chatProjectId: projectIdForBotId(botId),
+          getMainWindow: () => null,
+          selectWorktree: () => Promise.resolve(),
+        });
+        const action = {
+          type: 'worktree.create',
+          workspaceId: SINGLE,
+          select: false,
+        } as const;
+        // The Bot's first worktree starts and takes its one slot.
+        const first = await dispatchAdvisorWorktreeAction(
+          action,
+          host,
+          call('toolu_limit_1'),
+        );
+        expect(first).toMatchObject({ ok: true });
+        expect(await readHeldStartRows(botId)).toEqual([]);
+        // At its limit, the next one is created and held, not refused.
+        const held = await dispatchAdvisorWorktreeAction(
+          action,
+          host,
+          call('toolu_limit_2'),
+        );
+        expect(held).toMatchObject({
+          ok: true,
+          result: {
+            workspaceId: SINGLE,
+            worktreeId: expect.stringMatching(WORKTREE_UUID_PATTERN) as unknown,
+          },
+        });
+        const heldId =
+          held.ok && isRecord(held.result) ? held.result.worktreeId : undefined;
+        await settleDetachedWork();
+        // Its row, with no message yet, was durable before the answer.
+        expect(await readHeldStartRows(botId)).toEqual([
+          {
+            v: 2,
+            seq: expect.any(Number) as unknown,
+            botId,
+            heldAt: expect.any(Number) as unknown,
+            projectId: SINGLE,
+            taskId: heldId,
+          },
+        ]);
+        const rows = await readWorkspaceWorktrees(SINGLE);
+        expect(rows.find((row) => row.uuid === heldId)?.createdBy).toEqual({
+          kind: 'bot',
+          botId,
+        });
+        // A lost reply's retry answers the same worktree; nothing is decided
+        // again and no second row is written.
+        const replay = await dispatchAdvisorWorktreeAction(
+          action,
+          host,
+          call('toolu_limit_2'),
+        );
+        expect(replay).toEqual(held);
+        expect(await readWorkspaceWorktrees(SINGLE)).toHaveLength(rows.length);
+        expect(await readHeldStartRows(botId)).toHaveLength(1);
+        // R11: the Bot can't start the held worktree with a fix chat.
+        if (typeof heldId !== 'string') throw new Error('Expected an id');
+        await expect(
+          host.launchFixChat('worktree.start_ci_check_fix', {
+            projectId: SINGLE,
+            worktreeId: heldId,
+          }),
+        ).rejects.toThrow(
+          'This task is waiting for a free slot. Start this chat after the task starts.',
+        );
       },
       TEST_TIMEOUT_MS,
     );

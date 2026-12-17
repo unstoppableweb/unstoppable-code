@@ -177,7 +177,7 @@ export function AgentSentSpecimen(): JSX.Element {
                   />
                 </span>
               </SpecimenCell>
-              <SpecimenCell label="Steering">
+              <SpecimenCell label="Steered">
                 <AgentSentTitle
                   agentSent={AGENT_SENT}
                   receivingContext={RECEIVING}

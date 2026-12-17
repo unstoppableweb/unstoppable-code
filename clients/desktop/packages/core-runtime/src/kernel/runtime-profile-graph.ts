@@ -131,6 +131,8 @@ export interface CreateRuntimeProfileGraphOptions {
   modules: readonly RuntimeModule[];
   /** Per shutdown phase; phase 3 must outlast `shutdownTimeoutMs`. */
   phaseDeadlineMs: number;
+  /** A core's service start timings; see `CreateCanopyRuntimeOptions`. */
+  onServiceStart?: (name: string, durationMs: number) => void;
   shutdownTimeoutMs?: number;
   principalFor?: CreateCanopyRuntimeOptions<
     CanopyQueryDefinitionMap,
@@ -834,6 +836,7 @@ export function createRuntimeProfileGraph(
     schemaRevisions: composed.schemaRevisions,
     principalFor: options.principalFor,
     phaseDeadlineMs: options.phaseDeadlineMs,
+    ...(options.onServiceStart && { onServiceStart: options.onServiceStart }),
     // Runs after the operation registry validated the whole graph.
     createDispatcher: (input) => {
       state.daemonEpoch = input.daemonEpoch;

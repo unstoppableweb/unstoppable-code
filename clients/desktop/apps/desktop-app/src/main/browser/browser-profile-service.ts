@@ -6,7 +6,7 @@ import { clearRetiredBrowserSession } from './native-maintenance';
 import { BrowserProfileNetworkPolicy } from './network-policy';
 import { denyPermission } from './permission-denials';
 import { randomUUID } from 'node:crypto';
-import { lstat, rm } from 'node:fs/promises';
+import { lstat, rename, rm } from 'node:fs/promises';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { app, session, type Session } from 'electron';
 import {
@@ -112,24 +112,32 @@ export class BrowserProfileService implements BrowserProfileAuthority {
       const key = (path: string): string =>
         hostOperatingSystem() === 'win32' ? path.toLowerCase() : path;
       const top = key(resolve(this.userDataRoot));
+      // A drive or filesystem root already ends with a separator.
+      const under = top.endsWith(sep) ? top : top + sep;
       for (let dir = resolve(this.sessionRoot); ; dir = dirname(dir)) {
         const entry = await lstat(dir).catch(() => undefined);
         if (entry?.isSymbolicLink()) return false;
-        if (key(dir) === top || !key(dir).startsWith(top + sep)) break;
+        if (key(dir) === top || !key(dir).startsWith(under)) break;
         if (dirname(dir) === dir) break;
       }
       const [actual, sessionRoot] = await Promise.all([
         resolveOnDisk(directory),
         resolveOnDisk(this.sessionRoot),
       ]);
-      return (
-        actual ===
-        join(
-          sessionRoot,
-          basename(nativeBrowserPartitionsDir(this.sessionRoot)),
-          basename(directory),
-        )
+      // Electron opens `partitions` as `Partitions` on a case-insensitive
+      // Windows volume, so the name compares as the volume does.
+      const expected = join(
+        sessionRoot,
+        basename(nativeBrowserPartitionsDir(this.sessionRoot)),
+        basename(directory),
       );
+      if (key(actual) !== key(expected)) return false;
+      // A file there (say, from a failed restore) is not a store to open.
+      const entry = await lstat(actual).catch((error: unknown) => {
+        if (errorCode(error) === 'ENOENT') return undefined;
+        throw error;
+      });
+      return !entry || entry.isDirectory();
     } catch {
       return false;
     }
@@ -150,6 +158,50 @@ export class BrowserProfileService implements BrowserProfileAuthority {
         'recovery_required',
         "Browser storage is not this app's own directory.",
       );
+  }
+
+  /**
+   * Deletes an unloaded retired store with no gap between its check and its
+   * removal. The entry is first moved aside within `Partitions` (a rename
+   * moves the entry itself, never what a link names), then checked where it
+   * now is, and only then deleted. A store an interrupted run moved aside is
+   * finished the same way.
+   */
+  private async removeRetiredStore(partition: string): Promise<void> {
+    const directory = this.nativePath(partition);
+    const aside = join(dirname(directory), `.retired-${basename(directory)}`);
+    await this.assertOwnsOnDisk(partition);
+    try {
+      await rename(directory, aside);
+    } catch (error) {
+      if (errorCode(error) !== 'ENOENT') throw error;
+    }
+    let entry;
+    try {
+      entry = await lstat(aside);
+    } catch (error) {
+      if (errorCode(error) === 'ENOENT') return;
+      throw error;
+    }
+    // A folder relinked before the move took the entry wherever it pointed:
+    // it goes back untouched.
+    if (
+      !entry.isDirectory() ||
+      entry.isSymbolicLink() ||
+      !(await this.ownsOnDisk(partition))
+    ) {
+      await rename(aside, directory).catch(() => undefined);
+      throw new BrowserProfileError(
+        'recovery_required',
+        'Retired browser storage is not an owned directory.',
+      );
+    }
+    await rm(aside, {
+      recursive: true,
+      force: true,
+      maxRetries: 3,
+      retryDelay: 100,
+    });
   }
 
   private nativePath(partition: string): string {
@@ -705,23 +757,7 @@ export class BrowserProfileService implements BrowserProfileAuthority {
               this.cleanupErrors.delete(job.jobId);
               continue;
             }
-            await this.assertOwnsOnDisk(job.partition);
-            try {
-              const entry = await lstat(expected);
-              if (!entry.isDirectory() || entry.isSymbolicLink())
-                throw new BrowserProfileError(
-                  'recovery_required',
-                  'Retired browser storage is not an owned directory.',
-                );
-              await rm(expected, {
-                recursive: true,
-                force: true,
-                maxRetries: 3,
-                retryDelay: 100,
-              });
-            } catch (error) {
-              if (errorCode(error) !== 'ENOENT') throw error;
-            }
+            await this.removeRetiredStore(job.partition);
             await this.repository.completeCleanup(job.jobId);
             this.cleanupErrors.delete(job.jobId);
           } catch (error) {

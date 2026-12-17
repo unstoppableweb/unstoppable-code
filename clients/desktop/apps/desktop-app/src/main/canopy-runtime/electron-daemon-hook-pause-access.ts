@@ -48,8 +48,9 @@ async function session(): Promise<DaemonHookPauseClient> {
 }
 
 /**
- * Registers the production hook pause route (CAN-8885): macOS and Linux send
- * main's unwired hook pauses to the daemon. Registering makes no contact.
+ * Registers the production hook pause route (CAN-8885, CAN-9913): macOS, Linux
+ * and Windows send main's unwired local-window hook pauses to the daemon and
+ * fail closed on pre-send daemon outages. Registering makes no contact.
  */
 export function registerDesktopDaemonHookPauseRoute(): () => void {
   return registerDaemonHookPauseRoute(
@@ -63,6 +64,7 @@ export function registerDesktopDaemonHookPauseRoute(): () => void {
       afterWrite: (workspaceId) =>
         runWorktreeListAfterWriteEffects(workspaceId, [], []),
       track,
+      failClosed: true,
     }),
   );
 }

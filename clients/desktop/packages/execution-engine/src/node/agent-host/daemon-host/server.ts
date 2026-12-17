@@ -37,6 +37,7 @@ import {
   type DaemonAgentHelperUsage,
   type DaemonAgentHostReapRequest,
   type DaemonAgentHostTurnControlRequest,
+  type DaemonAgentHostTurnSteerRequest,
   type DaemonAgentHostReply,
   type DaemonAgentHostServingReply,
   type DaemonAgentTurnSession,
@@ -46,13 +47,26 @@ import {
   WORKER_AGENT_TURN_FAILED_CODE,
   WORKER_AGENT_TURN_PAYLOAD_FORMAT,
   WORKER_AGENT_TURN_QUESTION_LIMITS,
+  WorkerAgentTurnApprovalSchema,
   WorkerAgentTurnQuestionSchema,
   type WorkerAgentSubagentRunParams,
+  type WorkerAgentTurnApproval,
   type WorkerAgentTurnControlResult,
   type WorkerAgentTurnQuestion,
   type WorkerAgentTurnOutcome,
   type WorkerAgentTurnRunParams,
+  type WorkerAgentTurnSteerResult,
 } from '@canopy/protocol/canopy-core';
+import {
+  CHAT_INPUT_DELIVERY_FAILURES,
+  CHAT_INPUT_REFUSALS,
+  chatInputDeliveryFailure,
+  chatInputRefusal,
+  type ChatInputDeliveryFailureCode,
+  type ChatInputRefusalCode,
+  type ChatInputWithdrawal,
+  type ChatSteeringCapabilities,
+} from '@canopy/protocol/remote-control/shell/input-delivery';
 
 /**
  * A PID store over the daemon's slice in memory: the registries read the
@@ -137,12 +151,31 @@ export type DaemonAgentTurnFrame =
         | 'deferred_tools'
         | 'plan_review';
       readonly question?: WorkerAgentTurnQuestion;
+      readonly approval?: WorkerAgentTurnApproval;
     }
   | {
       readonly kind: 'wait_resolved';
       readonly waitId: string;
       readonly resolution: 'answered' | 'cancelled' | 'expired';
-    };
+    }
+  /** What the live turn takes now; the host sends only a change. */
+  | ({ readonly kind: 'steering' } & ChatSteeringCapabilities);
+
+/** How a harness steers its live turn; only fixed text crosses (CAN-9909 S1). */
+export interface DaemonAgentTurnSteering {
+  steer(steer: {
+    readonly text: string;
+    readonly attemptId: string;
+    readonly userMessageId: string;
+    readonly target?: { readonly sessionId: string; readonly turnId?: string };
+  }): Promise<WorkerAgentTurnSteerResult>;
+  /** Absent, a withdrawal answers `unsupported`. */
+  withdraw?(attemptId: string): Promise<ChatInputWithdrawal>;
+  /** Where a steer lands now; a `target` must match it, turn id included. */
+  target():
+    | { readonly sessionId: string; readonly turnId?: string }
+    | undefined;
+}
 
 /** How the person settled a question wait (CAN-9909 S2). */
 export type DaemonAgentQuestionResponse =
@@ -153,8 +186,13 @@ export type DaemonAgentQuestionResponse =
     }
   | { readonly kind: 'dismiss' };
 
+/** How the person settled a wait: a question's answer, or an approval's decision. */
+type DaemonAgentWaitResponse =
+  | DaemonAgentQuestionResponse
+  | { readonly kind: 'decide'; readonly decision: 'allow' | 'deny' };
+
 /**
- * A running turn's question waits (CAN-9909 S2): `openQuestion` opens a
+ * A running turn's waits (CAN-9909 S2, S3-i): `openQuestion` opens a
  * `question` wait and settles with the daemon's `turn.control{answerWait}`.
  * It rejects with no wait when the question cannot cross, and with the wait
  * `cancelled` when `signal` aborts or the turn ends first.
@@ -167,6 +205,15 @@ export interface DaemonAgentTurnWaits {
     },
     signal?: AbortSignal,
   ): Promise<DaemonAgentQuestionResponse>;
+  /**
+   * Opens an `approval` wait (CAN-9909 S3-i): `allow` only on an explicit
+   * allow answered on it; a deny, dismissal, cancel or the turn's end is
+   * `deny`. It rejects with no wait when the approval cannot cross.
+   */
+  openApproval?(
+    approval: WorkerAgentTurnApproval,
+    signal?: AbortSignal,
+  ): Promise<'allow' | 'deny'>;
 }
 
 /** Whether answers name exactly the open questions, each in the answer shape. */
@@ -209,6 +256,70 @@ function jsonCopy(value: unknown, maxBytes: number): unknown {
 type TurnControlReply =
   | { readonly result: WorkerAgentTurnControlResult }
   | { readonly error: 'unavailable' | 'invalid_answers' };
+type TurnSteerReply =
+  | { readonly result: WorkerAgentTurnSteerResult }
+  | { readonly error: 'unavailable' | 'generation_stale' };
+
+const refused = (
+  attemptId: string,
+  code: ChatInputRefusalCode,
+  fallback?: 'ordinary',
+): TurnSteerReply => {
+  const refusal = chatInputRefusal(code);
+  const result = {
+    kind: 'rejected',
+    attemptId,
+    reason: refusal.summary,
+  } as const;
+  return { result: { ...result, refusal, ...(fallback && { fallback }) } };
+};
+const unconfirmed = (
+  attemptId: string,
+  code: ChatInputDeliveryFailureCode,
+): TurnSteerReply => {
+  const failure = chatInputDeliveryFailure(code);
+  return {
+    result: { kind: 'unknown', attemptId, reason: failure.summary, failure },
+  };
+};
+
+/** The provider's answer with only fixed text crossing. */
+function steerReply(
+  attemptId: string,
+  result: WorkerAgentTurnSteerResult,
+): TurnSteerReply {
+  if (result.attemptId !== attemptId)
+    return unconfirmed(attemptId, 'transport-error');
+  if (result.kind === 'accepted') {
+    const { providerTurnId } = result;
+    const accepted = { kind: 'accepted', attemptId } as const;
+    return {
+      result: { ...accepted, ...(providerTurnId && { providerTurnId }) },
+    };
+  }
+  // Only a known refusal with no failure is a rejection; a rejection that
+  // also claims a failure fails closed, with no ordinary fallback.
+  if (result.kind === 'pending')
+    return unconfirmed(attemptId, 'delivery-deadline');
+  const { refusal, failure } = result;
+  if (
+    result.kind === 'rejected' &&
+    refusal &&
+    !failure &&
+    typeof refusal.code === 'string' &&
+    Object.prototype.hasOwnProperty.call(CHAT_INPUT_REFUSALS, refusal.code)
+  )
+    return refused(attemptId, refusal.code, result.fallback);
+  // No known refusal: the provider may still have taken it.
+  const known =
+    failure &&
+    typeof failure.code === 'string' &&
+    Object.prototype.hasOwnProperty.call(
+      CHAT_INPUT_DELIVERY_FAILURES,
+      failure.code,
+    );
+  return unconfirmed(attemptId, known ? failure.code : 'transport-error');
+}
 
 /**
  * What runs a turn inside a serving host (CAN-6995 S5c-1). It receives the
@@ -236,6 +347,8 @@ export interface DaemonAgentTurnHarness {
     readonly sessionEvents?: ReturnType<typeof createTurnSessionEvents>;
     /** The turn's question waits; the host always supplies them. */
     readonly waits?: DaemonAgentTurnWaits;
+    /** Binds the live turn's steering (CAN-9909 S1); the host supplies it. */
+    readonly bindSteering?: (steering: DaemonAgentTurnSteering) => void;
   }): Promise<Exclude<WorkerAgentTurnOutcome, 'cancelled'>>;
 }
 
@@ -276,6 +389,15 @@ export interface DaemonAgentHelperHarness {
 export interface DaemonAgentHostServeOptions {
   /** A projected launch must never fall through to a generic harness. */
   readonly claudeHarness?: {
+    /**
+     * Awaited before the host posts ready (G0-3b-2b): null, or why the
+     * harness refuses the turn. Its wait spends no permission, so the
+     * daemon's acceptance clock starts only once the turn can start.
+     */
+    prepare?(
+      params: WorkerAgentTurnRunParams,
+      signal: AbortSignal,
+    ): Promise<string | null>;
     run(
       input: Parameters<DaemonAgentTurnHarness['run']>[0] & {
         readonly isolation: PluginFreeSessionIsolation;
@@ -428,7 +550,14 @@ function serveTurns(
   // The controls of each started turn (CAN-9909 S2).
   const controls = new Map<
     string,
-    (control: DaemonAgentHostTurnControlRequest['control']) => TurnControlReply
+    (
+      control: DaemonAgentHostTurnControlRequest['control'],
+    ) => TurnControlReply | Promise<TurnControlReply>
+  >();
+  // The steers of each started turn (CAN-9909 S1).
+  const steers = new Map<
+    string,
+    (steer: DaemonAgentHostTurnSteerRequest['steer']) => Promise<TurnSteerReply>
   >();
   const post = (reply: DaemonAgentHostServingReply): void =>
     channel.postMessage(reply);
@@ -463,15 +592,27 @@ function serveTurns(
     }
     if (message.kind === 'turn.control') {
       const { turnRunId, requestId } = message;
-      const reply = controls.get(turnRunId)?.(message.control);
       const base = {
         kind: 'turn.control.result',
         turnRunId,
         requestId,
       } as const;
-      if (!reply) post({ ...base, error: 'run_not_found' });
-      else if ('error' in reply) post({ ...base, error: reply.error });
-      else post({ ...base, result: reply.result });
+      void Promise.resolve(controls.get(turnRunId)?.(message.control)).then(
+        (reply) => {
+          if (!reply) post({ ...base, error: 'run_not_found' });
+          else if ('error' in reply) post({ ...base, error: reply.error });
+          else post({ ...base, result: reply.result });
+        },
+      );
+      return;
+    }
+    if (message.kind === 'turn.steer') {
+      const { turnRunId, requestId } = message;
+      const base = { kind: 'turn.steer.result', turnRunId, requestId } as const;
+      const steer = steers.get(turnRunId);
+      if (!steer) post({ ...base, error: 'run_not_found' });
+      else
+        void steer(message.steer).then((reply) => post({ ...base, ...reply }));
       return;
     }
     if (message.kind === 'turn.consume') {
@@ -519,14 +660,18 @@ function serveTurns(
     // Opened only once a harness takes the turn, so a refused turn never
     // reports session effects.
     let effects: ReturnType<typeof createTurnSessionEvents> | undefined;
-    // Open question waits, each settled once (CAN-9909 S2).
+    // Open waits, each settled once (CAN-9909 S2, S3-i); a question's
+    // answer keys, none on an approval.
     const waits = new Map<
       string,
       {
-        readonly keys: readonly string[];
-        settle(response: DaemonAgentQuestionResponse | null): void;
+        readonly keys?: readonly string[];
+        settle(response: DaemonAgentWaitResponse | null): void;
       }
     >();
+    // The bound steering and what it last said the turn takes (CAN-9909 S1).
+    let steering: DaemonAgentTurnSteering | undefined;
+    let capabilities: ChatSteeringCapabilities | undefined;
     const claude = params.launch?.claude !== undefined;
     const servable = claude
       ? options.claudeHarness !== undefined && isPluginFreeClaudeTurn(params)
@@ -566,6 +711,7 @@ function serveTurns(
       // An open wait ends before the terminal envelope.
       for (const wait of [...waits.values()]) wait.settle(null);
       controls.delete(turnRunId);
+      steers.delete(turnRunId);
       effects?.finish(outcome);
       event({ kind: 'terminal', outcome });
       open = false;
@@ -665,7 +811,7 @@ function serveTurns(
         const settled = new AbortController();
         const wait = {
           keys,
-          settle: (response: DaemonAgentQuestionResponse | null): void => {
+          settle: (response: DaemonAgentWaitResponse | null): void => {
             if (!waits.delete(waitId)) return;
             settled.abort();
             event({
@@ -674,7 +820,8 @@ function serveTurns(
               resolution:
                 response?.kind === 'answer' ? 'answered' : 'cancelled',
             });
-            if (response) resolve(response);
+            // Routing gives a question wait no decision.
+            if (response && response.kind !== 'decide') resolve(response);
             else reject(new Error('The question wait ended.'));
           },
         };
@@ -691,15 +838,107 @@ function serveTurns(
         });
       });
     };
+    const openApproval: NonNullable<DaemonAgentTurnWaits['openApproval']> = (
+      approval,
+      signal,
+    ) => {
+      const body = WorkerAgentTurnApprovalSchema.safeParse(
+        jsonCopy(approval, WORKER_AGENT_TURN_QUESTION_LIMITS.bytes),
+      );
+      if (!open || !accepted || !body.success || signal?.aborted)
+        return Promise.reject(new Error('The approval cannot be asked.'));
+      const waitId = randomUUID();
+      // Only an explicit allow answered on the wait allows; any other
+      // ending, a cancel or the turn's end included, denies.
+      return new Promise((resolve) => {
+        const settled = new AbortController();
+        const wait = {
+          settle: (response: DaemonAgentWaitResponse | null): void => {
+            if (!waits.delete(waitId)) return;
+            settled.abort();
+            const decided = response?.kind === 'decide';
+            event({
+              kind: 'wait_resolved',
+              waitId,
+              resolution: decided ? 'answered' : 'cancelled',
+            });
+            resolve(
+              decided && response.decision === 'allow' ? 'allow' : 'deny',
+            );
+          },
+        };
+        waits.set(waitId, wait);
+        signal?.addEventListener('abort', () => wait.settle(null), {
+          once: true,
+          signal: settled.signal,
+        });
+        event({
+          kind: 'wait_opened',
+          waitId,
+          waitKind: 'approval',
+          approval: body.data,
+        });
+      });
+    };
+    const withdraw = async (attemptId: string): Promise<TurnControlReply> => {
+      if (!steering) return { error: 'unavailable' };
+      const reason = 'The provider could not confirm the withdrawal.';
+      const answer = steering.withdraw
+        ? await Promise.resolve(attemptId)
+            .then(steering.withdraw.bind(steering))
+            .catch(() => null)
+        : ({ kind: 'unsupported', attemptId } as const);
+      // Rebuilt by kind for this attempt only: no other field or text crosses.
+      const own = answer?.attemptId === attemptId ? answer : null;
+      const withdrawal: ChatInputWithdrawal =
+        own?.kind === 'withdrawn'
+          ? { kind: 'withdrawn', attemptId, evidenceId: own.evidenceId }
+          : own?.kind === 'picked-up' || own?.kind === 'unsupported'
+            ? { kind: own.kind, attemptId }
+            : { kind: 'unconfirmed', attemptId, reason };
+      return { result: { kind: 'withdraw', withdrawal } };
+    };
     const start = (): void => {
+      steers.set(turnRunId, async (request) => {
+        const { attemptId, expected } = request;
+        if (!steering || !capabilities) return { error: 'unavailable' };
+        if (expected.generation !== capabilities.generation)
+          return { error: 'generation_stale' };
+        // The host cannot redeem a handoff fence across the process.
+        if (request.handoff) return refused(attemptId, 'steering-unavailable');
+        if (!capabilities.steer) return refused(attemptId, 'not-steerable');
+        const want = expected.target;
+        const live = want && steering.target();
+        if (
+          want &&
+          (want.sessionId !== live?.sessionId ||
+            (want.turnId !== undefined && want.turnId !== live.turnId))
+        )
+          return refused(attemptId, 'turn-id-mismatch');
+        const steer = steering.steer.bind(steering, {
+          text: request.text,
+          attemptId,
+          userMessageId: request.userMessageId,
+          ...(expected.target && { target: expected.target }),
+        });
+        return Promise.resolve()
+          .then(() => steer())
+          .then(
+            (result) => steerReply(attemptId, result),
+            () => unconfirmed(attemptId, 'transport-error'),
+          );
+      });
       controls.set(turnRunId, (control) => {
+        if (control.kind === 'withdraw') return withdraw(control.attemptId);
         if (control.kind !== 'answerWait') return { error: 'unavailable' };
         const wait = waits.get(control.waitId);
         if (!wait)
           return { result: { kind: 'answerWait', outcome: 'not_open' } };
+        // A question takes answers, an approval a decision; both a dismissal.
         if (
-          control.response.kind === 'answer' &&
-          !answersFit(wait.keys, control.response.answers)
+          control.response.kind === (wait.keys ? 'decide' : 'answer') ||
+          (control.response.kind === 'answer' &&
+            !answersFit(wait.keys ?? [], control.response.answers))
         )
           return { error: 'invalid_answers' };
         wait.settle(control.response);
@@ -723,7 +962,10 @@ function serveTurns(
           }),
           signal: controller.signal,
           ...(effects && { sessionEvents: effects }),
-          waits: { openQuestion },
+          waits: { openQuestion, openApproval },
+          bindSteering: (bound) => {
+            steering ??= bound;
+          },
           // Acceptance only when the provider took the prompt (R4:75).
           accepted: () => {
             if (open && !accepted) {
@@ -735,7 +977,23 @@ function serveTurns(
             if (!accepted) return;
             if (open && frame.kind === 'transcript')
               effects?.observe(frame.payload);
-            event(frame);
+            if (frame.kind !== 'steering') return event(frame);
+            // The daemon serves no interrupt control, so none is offered.
+            const next: ChatSteeringCapabilities = {
+              provider: frame.provider,
+              generation: frame.generation,
+              steer: frame.steer,
+              withdraw: frame.withdraw && steering?.withdraw !== undefined,
+              interrupt: false,
+              ...(frame.steerBlockedReason && {
+                steerBlockedReason: frame.steerBlockedReason,
+              }),
+            };
+            // Only a change crosses; the daemon validates the envelope.
+            if (!open || JSON.stringify(next) === JSON.stringify(capabilities))
+              return;
+            capabilities = next;
+            event({ kind: 'steering', ...next });
           },
         };
         outcome = run(input);
@@ -769,7 +1027,22 @@ function serveTurns(
         controller.abort();
       },
     });
-    post({ kind: 'turn.ready', turnRunId });
+    const prepared = claude
+      ? claudeHarness?.prepare?.(params, controller.signal)
+      : undefined;
+    if (!prepared) {
+      post({ kind: 'turn.ready', turnRunId });
+      return;
+    }
+    // A refusal says why and spends nothing; a cancel meanwhile ended it.
+    prepared.then(
+      (refusal) => {
+        if (!open) return;
+        if (refusal) finish('failed', refusal);
+        else post({ kind: 'turn.ready', turnRunId });
+      },
+      () => finish('failed'),
+    );
   });
 }
 

@@ -8121,6 +8121,26 @@ describe('CAN-10174 a Bot or Orchestrator chat resumes on its own after a usage 
     }
     throw new Error('The run did not end.');
   };
+  /**
+   * Every activity as main holds it once main has taken `run`'s end, which
+   * sets the check's `lastRunAt` to the run's `completedAt`. Core-daemon
+   * saves a run's history record, which `endedRun` reads, before the check's
+   * result, and main takes that result from the daemon's answer (CAN-9910
+   * A2-core), so the history can show the end first.
+   */
+  const activitiesAfter = async (
+    service: Service,
+    run: ScheduledActivityRun,
+  ): Promise<ScheduledActivity[]> => {
+    if (run.completedAt === undefined) throw new Error('The run has no end.');
+    for (let attempt = 0; attempt < 300; attempt += 1) {
+      const activities = await service.allActivities();
+      const check = activities.find(({ id }) => id === run.activityId);
+      if (check?.lastRunAt === run.completedAt) return activities;
+      await sleep(10);
+    }
+    throw new Error('Main did not take the run’s end.');
+  };
   const clickRequest = (
     entry: UsageLimitedChatEntry,
   ): AutomationCreateRequest => ({
@@ -8390,7 +8410,8 @@ describe('CAN-10174 a Bot or Orchestrator chat resumes on its own after a usage 
 
       await writeBotSettings(SWITCH_OFF);
       await tick(service, [armed.id]);
-      expect(await endedRun(service, armed.id)).toMatchObject({
+      const refused = await endedRun(service, armed.id);
+      expect(refused).toMatchObject({
         status: 'failure',
         error: USAGE_RESUME_REFUSAL_MESSAGES.turned_off,
       });
@@ -8403,7 +8424,7 @@ describe('CAN-10174 a Bot or Orchestrator chat resumes on its own after a usage 
         await import('../../renderer/src/lib/scheduledUsageLimitResume');
       expect(
         findStoppedUsageLimitCheck(
-          await service.allActivities(),
+          await activitiesAfter(service, refused),
           {
             workspaceId: BOT_CHAT.projectId,
             worktreeId: BOT_CHAT.worktreeId,

@@ -1,6 +1,7 @@
 'use client';
 
 import type { JSX } from 'react';
+import type { BotMode } from '@canopy/protocol/bots/bot-mode';
 import type { BotModeNudgeClass } from '@canopy/protocol/bots/bot-mode-nudge';
 import { Button } from '@canopy/ui-shared/components';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
@@ -105,16 +106,28 @@ export function BotModeNudgeCard({
   );
 }
 
-/** S10 R8: what the card leaves once it switched the Bot to Autopilot. */
-export function BotModeNudgeSwitchedLine(): JSX.Element {
+/**
+ * "Mode changed to … by you." (CAN-10204): the row main records in a Bot's
+ * Primary chat when the person changes its mode, and what the S10 card
+ * leaves in a chat that is not the Primary. `null` is back to the default.
+ */
+export function BotModeChangedLine({
+  mode,
+  announce = false,
+}: {
+  readonly mode: BotMode | null;
+  /** Announce it as it appears: the card's own line, not a stored row. */
+  readonly announce?: boolean;
+}): JSX.Element {
   return (
     <span
-      role="status"
+      {...(announce ? { role: 'status' } : {})}
       className="flex items-center gap-1.5 text-s fg-secondary"
-      data-testid="bot-mode-nudge-switched"
+      data-testid="bot-mode-changed"
     >
-      <BotModeGlyph mode="autopilot" size="sm" />
-      Mode changed to {botModeLabel('autopilot')} by you.
+      {mode === null ? null : <BotModeGlyph mode={mode} size="sm" />}
+      Mode changed to {mode === null ? 'the default' : botModeLabel(mode)} by
+      you.
     </span>
   );
 }

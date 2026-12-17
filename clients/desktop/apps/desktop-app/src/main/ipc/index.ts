@@ -229,8 +229,8 @@ export interface WindowAccessors {
   sendChatWindowCommand: (command: ChatWindowCommand) => boolean;
   /** Backend adapter for app-managed App Advisor settings/instructions. */
   appAdvisorWorkspaceOperations?: AppAdvisorWorkspaceOperations;
-  /** Main-owned revisioned chat service, injected by the backend slice. */
-  chatStatePort?: ChatStateCommandPort;
+  /** Main-owned revisioned chat service; null once the daemon hosts chats. */
+  chatStatePort?: ChatStateCommandPort | null;
   /** Installs main-window interest as an in-memory chat scope pin. */
   installScopePinProvider?: (
     provider: (scope: ChatScopeKey) => boolean,

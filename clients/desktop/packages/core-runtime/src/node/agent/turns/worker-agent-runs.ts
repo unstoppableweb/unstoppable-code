@@ -7,6 +7,8 @@ import type {
   WorkerAgentTurnControlResult,
   WorkerAgentTurnRunParams,
   WorkerAgentTurnRunResult,
+  WorkerAgentTurnSteerParams,
+  WorkerAgentTurnSteerResult,
 } from '@canopy/protocol/canopy-core';
 
 import { CanopyOperationError } from '../../../runtime/errors';
@@ -78,6 +80,11 @@ export interface TurnControlWorker {
     params: WorkerAgentTurnControlParams,
     signal: AbortSignal,
   ): Promise<WorkerAgentTurnControlResult>;
+  /** Absent, every steer is refused as unavailable (CAN-9909 S1). */
+  steer?(
+    params: WorkerAgentTurnSteerParams,
+    signal: AbortSignal,
+  ): Promise<WorkerAgentTurnSteerResult>;
 }
 
 export interface WorkerAgentTurnControlHandlers {
@@ -105,6 +112,15 @@ export function controlRevisionStaleError(): CanopyOperationError {
   });
 }
 
+export function steeringGenerationStaleError(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'conflict',
+    code: 'worker.agent.steeringGenerationStale',
+    message: 'The chat turn changed after this steer was decided.',
+    retry: { kind: 'never' },
+  });
+}
+
 export function steeringUnavailableError(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'failed_precondition',
@@ -115,9 +131,9 @@ export function steeringUnavailableError(): CanopyOperationError {
 }
 
 /**
- * `worker.agent.turn.control` for the runs this worker serves. A steer is
- * refused as unavailable here, so core delivers the input as an ordinary
- * queued message; steering moves onto `turn.steer` separately.
+ * `worker.agent.turn.control` and `worker.agent.turn.steer` for the runs this
+ * worker serves. Without `steer` a steer is refused as unavailable, so core
+ * delivers the input as an ordinary queued message.
  */
 export function createWorkerAgentTurnControlHandlers(options: {
   controls: TurnControlWorker;
@@ -125,10 +141,27 @@ export function createWorkerAgentTurnControlHandlers(options: {
   const controls = new KeyedOutcomes<WorkerAgentTurnControlResult>({
     reusedError: helperIdempotencyKeyReusedError,
   });
+  const steers = new KeyedOutcomes<WorkerAgentTurnSteerResult>({
+    reusedError: helperIdempotencyKeyReusedError,
+  });
+  const steer = options.controls.steer?.bind(options.controls);
   return {
     instructions: {
-      'worker.agent.turn.steer': () =>
-        Promise.reject(steeringUnavailableError()),
+      'worker.agent.turn.steer': (params, context) =>
+        steer
+          ? // Keyed by the attempt: one attempt reaches the provider once.
+            steers.run(
+              {
+                ...context,
+                metadata: {
+                  ...context.metadata,
+                  idempotencyKey: params.attemptId,
+                },
+              },
+              params,
+              () => steer(params, context.signal),
+            )
+          : Promise.reject(steeringUnavailableError()),
       'worker.agent.turn.control': (params, context) =>
         controls.run(context, params, () =>
           options.controls.control(params, context.signal),

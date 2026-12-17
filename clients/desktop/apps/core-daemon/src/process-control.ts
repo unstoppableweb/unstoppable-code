@@ -1,7 +1,11 @@
 import { CanopyEndpointRepairRequiredError } from '@canopy/core-runtime/node';
-import { CANOPY_DAEMON_EXIT_ENDPOINT_REPAIR_REQUIRED } from '@canopy/core-transport/node';
+import {
+  CANOPY_DAEMON_EXIT_ENDPOINT_REPAIR_REQUIRED,
+  canopyDaemonDataFolderExitCode,
+} from '@canopy/core-transport/node';
 import { BuildStorageStartupRefused } from '@canopy/core-runtime/node/build-storage-startup';
 import { W5MaintenanceRefusedError } from '@canopy/core-runtime/node/w5/maintenance-types';
+import { W5DataFolderRefusedError } from '@canopy/core-runtime/node/w5/commit-log-host';
 import { w5RecoveryRefusalExitCode } from '@canopy/core-transport';
 import { LocalAuthorityIdentityError } from '@canopy/core-platform';
 
@@ -63,7 +67,10 @@ export function publicErrorMessage(error: unknown): string {
     : 'Daemon failed.';
 }
 
-/** Recovery refusals have private status codes; other lifecycle failures exit 1. */
+/**
+ * Recovery and data folder refusals have private status codes; other
+ * lifecycle failures exit 1.
+ */
 export function failureOutcome(error: unknown): {
   readonly code: number;
   readonly message: string;
@@ -72,12 +79,15 @@ export function failureOutcome(error: unknown): {
     code:
       error instanceof CanopyEndpointRepairRequiredError
         ? CANOPY_DAEMON_EXIT_ENDPOINT_REPAIR_REQUIRED
-        : error instanceof W5MaintenanceRefusedError
-          ? (w5RecoveryRefusalExitCode(error.reason) ?? 1)
-          : 1,
+        : error instanceof W5DataFolderRefusedError
+          ? canopyDaemonDataFolderExitCode(error.evidence)
+          : error instanceof W5MaintenanceRefusedError
+            ? (w5RecoveryRefusalExitCode(error.reason) ?? 1)
+            : 1,
     message:
       error instanceof LocalAuthorityIdentityError ||
       error instanceof CanopyEndpointRepairRequiredError ||
+      error instanceof W5DataFolderRefusedError ||
       error instanceof BuildStorageStartupRefused
         ? error.message
         : publicErrorMessage(error),

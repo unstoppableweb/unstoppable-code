@@ -39,7 +39,7 @@ interface StoreCreateAuthorization {
   readonly storeId: string;
 }
 
-interface StoreOpenOptions {
+export interface StoreOpenOptions {
   readonly platform: PlatformOperatingSystem | undefined;
   readonly root: CheckedRoot;
   readonly dataRoot: string;
@@ -74,8 +74,9 @@ interface ProtectedStoreConnection {
   readonly close: () => Promise<void>;
 }
 
-type StoreConnection = WritableStoreConnection | ProtectedStoreConnection;
-type ProtectedJournalMode = 'delete' | 'wal';
+export type StoreConnection =
+  | WritableStoreConnection
+  | ProtectedStoreConnection;
 
 type ProtectedCloseFailure =
   | 'pre_close'
@@ -119,9 +120,14 @@ async function statIfPresent(file: string): Promise<BigIntStats | undefined> {
   }
 }
 
+// A WAL, journal or shared-memory file means that the store needs crash
+// recovery. Open refuses it and leaves every file unchanged until the
+// recovery slice lands. Nothing is known to be damaged.
 async function requireAbsentSideFile(path: string): Promise<void> {
   if ((await statIfPresent(path)) !== undefined) {
-    throw new SqliteStoreError('STORE_UNAVAILABLE');
+    throw new SqliteStoreError('STORE_UNAVAILABLE', undefined, {
+      step: 'recovery_not_supported',
+    });
   }
 }
 
@@ -170,38 +176,8 @@ function requireSameFile(before: BigIntStats, after: BigIntStats): void {
   }
 }
 
-function requireTrustedEmptyWal(entry: BigIntStats): void {
-  if (!entry.isFile() || entry.nlink !== 1n || entry.size !== 0n) {
-    throw pathChanged();
-  }
-  assertTrustedFileFacts(entry.uid, entry.mode);
-}
-
-async function checkProtectedSideFiles(
-  file: string,
-  journalMode: ProtectedJournalMode | undefined,
-  previousWal: BigIntStats | undefined,
-): Promise<BigIntStats | undefined> {
-  if (journalMode !== 'wal') {
-    await requireNoSideFiles(file);
-    return undefined;
-  }
-  await requireAbsentSideFile(`${file}-journal`);
-  await requireAbsentSideFile(`${file}-shm`);
-  const path = `${file}-wal`;
-  const observed = await statIfPresent(path);
-  if (observed === undefined) return previousWal;
-  requireTrustedEmptyWal(observed);
-  if ((await losslessRealpath(path)) !== path) throw pathChanged();
-  const confirmed = await lstat(path, { bigint: true });
-  requireTrustedEmptyWal(confirmed);
-  requireSameFile(observed, confirmed);
-  if (previousWal !== undefined) requireSameFile(previousWal, confirmed);
-  return confirmed;
-}
-
 // Handles whose pre-close trust check failed are never closed explicitly and
-// stay referenced so GC cannot run sqlite3WalClose on an untrusted -wal path.
+// stay referenced so GC cannot run native close on an untrusted path.
 const quarantinedProtectedStores = new Set<DatabaseSync>();
 
 async function closeProtectedStore(
@@ -426,8 +402,6 @@ export async function openSqliteStore(
   let chain = plan.existing;
   const checkCleanPath = async (): Promise<void> => {
     await requireSameCheckedChain(root, chain);
-    // Worker composition must qualify trusted crash recovery for leftover
-    // SQLite side files before it connects a product caller to strict open.
     await requireNoSideFiles(file);
   };
   const inspectCleanFile = async (
@@ -438,6 +412,7 @@ export async function openSqliteStore(
     return trustedFile(file, acl);
   };
 
+  let checkBeforeWrite: () => Promise<void>;
   const creation: { unmarkedFile?: BigIntStats } = {};
   let db: DatabaseSync | undefined;
   let closeProtected:
@@ -450,7 +425,6 @@ export async function openSqliteStore(
       !resolved.complete || (await statIfPresent(file)) === undefined;
     let before: BigIntStats;
     let schemaVersion = 0;
-    let readOnly = false;
     if (needsCreation) {
       if (
         createFor?.root !== root ||
@@ -487,6 +461,12 @@ export async function openSqliteStore(
         throw pathChanged();
       }
       before = await inspectCleanFile(verifyAcl);
+    }
+    checkBeforeWrite = async (): Promise<void> => {
+      requireSameFile(before, await inspectCleanFile());
+    };
+
+    if (!needsCreation) {
       const probe = pathToFileURL(file);
       probe.searchParams.set('mode', 'ro');
       probe.searchParams.set('immutable', '1');
@@ -495,96 +475,59 @@ export async function openSqliteStore(
         createStatementCache(db),
         definition,
       );
-      db.close();
-      db = undefined;
-      requireSameFile(before, await inspectCleanFile());
-
       if (metadata.kind === 'newer_foundation') {
         throw new SqliteStoreError('STORE_UNAVAILABLE', undefined, {
           step: 'foundation_version',
         });
       }
       schemaVersion = metadata.schemaVersion;
-      readOnly = metadata.kind === 'newer_schema';
+      if (metadata.kind === 'newer_schema') {
+        const protectedDb = db;
+        const checkIdentity = async (): Promise<void> => {
+          await requireSameCheckedChain(root, chain);
+          requireSameFile(before, await trustedFile(file));
+        };
+        const checkLive = async (): Promise<void> => {
+          try {
+            await checkBeforeWrite();
+          } catch (error) {
+            throw toSqliteStoreError(error, 'STORE_UNAVAILABLE');
+          }
+        };
+        const close = (openRefusal?: SqliteStoreError): Promise<void> =>
+          closeProtectedStore(
+            protectedDb,
+            file,
+            checkLive,
+            checkIdentity,
+            openRefusal,
+          );
+        closeProtected = close;
+        await checkLive();
+        return protectedConnection(
+          schemaVersion,
+          checkLive,
+          (methodName, args): unknown =>
+            executeSqliteStoreRead(protectedDb, definition, methodName, args, {
+              now,
+              readOnly: true,
+              newerSchema: true,
+            }),
+          close,
+        );
+      }
+      db.close();
+      db = undefined;
     }
 
     const url = pathToFileURL(file);
     url.searchParams.set('mode', 'rw');
+    await checkBeforeWrite();
     db = new DatabaseSync(url, {
       readOnly: false,
       enableForeignKeyConstraints: true,
     });
-    if (readOnly) {
-      const protectedDb = db;
-      const journal: { mode?: ProtectedJournalMode } = {};
-      let previousWal: BigIntStats | undefined;
-      const checkIdentity = async (): Promise<void> => {
-        await requireSameCheckedChain(root, chain);
-        requireSameFile(before, await trustedFile(file));
-      };
-      const checkLive = async (): Promise<void> => {
-        try {
-          await checkIdentity();
-          previousWal = await checkProtectedSideFiles(
-            file,
-            journal.mode,
-            previousWal,
-          );
-        } catch (error) {
-          throw toSqliteStoreError(error, 'STORE_UNAVAILABLE');
-        }
-      };
-      const close = (openRefusal?: SqliteStoreError): Promise<void> =>
-        closeProtectedStore(
-          protectedDb,
-          file,
-          checkLive,
-          checkIdentity,
-          openRefusal,
-        );
-      closeProtected = close;
-
-      requireSameFile(before, await inspectCleanFile());
-      requireLockingMode(protectedDb, 'EXCLUSIVE');
-      protectedDb.exec('PRAGMA main.query_only = ON');
-      if (
-        protectedDb.prepare('PRAGMA main.query_only').get()?.['query_only'] !==
-        1
-      ) {
-        throw new SqliteStoreError('STORE_UNAVAILABLE');
-      }
-      const mode = protectedDb.prepare('PRAGMA main.journal_mode').get()?.[
-        'journal_mode'
-      ];
-      if (mode !== 'delete' && mode !== 'wal') {
-        throw new SqliteStoreError('STORE_UNAVAILABLE');
-      }
-      journal.mode = mode;
-      const live = classifyExistingStoreMetadata(
-        createStatementCache(protectedDb),
-        definition,
-      );
-      if (
-        live.kind !== 'newer_schema' ||
-        live.schemaVersion !== schemaVersion
-      ) {
-        throw pathChanged();
-      }
-      await checkLive();
-      return protectedConnection(
-        live.schemaVersion,
-        checkLive,
-        (methodName, args): unknown =>
-          executeSqliteStoreRead(protectedDb, definition, methodName, args, {
-            now,
-            readOnly: true,
-            newerSchema: true,
-          }),
-        close,
-      );
-    }
-
-    requireSameFile(before, await inspectCleanFile());
+    await checkBeforeWrite();
     db.exec('PRAGMA main.synchronous = FULL');
     if (needsCreation) {
       writeOwnershipMark(db, definition);
@@ -644,7 +587,12 @@ export async function openSqliteStore(
   } catch (error) {
     const refusal = toSqliteStoreError(error, 'STORE_UNAVAILABLE');
     if (closeProtected !== undefined) {
-      await closeProtected(refusal);
+      try {
+        await closeProtected(refusal);
+      } catch {
+        // The typed refusal stays the result. A failed protected close keeps
+        // its handle in quarantine.
+      }
       throw refusal;
     }
     try {

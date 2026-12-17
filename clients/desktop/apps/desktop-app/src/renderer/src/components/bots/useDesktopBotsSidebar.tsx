@@ -37,7 +37,9 @@ import type { BotRecord } from '@canopy/protocol/canopy-core/core';
 import {
   APP_ADVISOR_BOT_ID,
   botIdForProjectId,
+  projectIdForBotId,
 } from '@canopy/protocol/chat-targets';
+import { isBotLive } from '@canopy/protocol/bot-liveness';
 import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import {
   BotsSidebarSection,
@@ -71,6 +73,7 @@ import {
 import { useChatStore } from '@/stores/chatStore';
 import { workEntryAwaitsQuestion } from '@/lib/bots/question-waiting';
 import { useSeenBotChatRead } from '@/lib/bots/shown-bot-read';
+import { useCustomBotsSavedUnreadTracked } from '@/lib/bots/bot-chats-tracked';
 import { useBotShareDialogStore } from '@/stores/botShareDialogStore';
 import { useBotUpdatesStore } from '@/stores/botUpdatesStore';
 import { BotShareDialogHost } from './share/BotShareDialogHost';
@@ -226,6 +229,16 @@ export function useDesktopBotsSidebar(
   const shownCustomBotId =
     appAdvisorOpen && shownCustomBot !== null ? shownCustomBot.botId : null;
   useSeenBotChatRead();
+  // Each listed custom Bot's saved unread reaches its row (CAN-10355).
+  useCustomBotsSavedUnreadTracked(
+    visible && snapshot.status === 'ready'
+      ? snapshot.bots
+          .filter((bot) => bot.botId !== APP_ADVISOR_BOT_ID && isBotLive(bot))
+          .map((bot) => projectIdForBotId(bot.botId))
+          .sort()
+          .join(',')
+      : '',
+  );
   const [openedFrom, setOpenedFrom] = useState<{
     readonly botId: string;
     readonly pinnedProjectId: string;

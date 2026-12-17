@@ -9,7 +9,6 @@ import {
   Tooltip,
   TooltipProvider,
   UninstallConfirmDialog,
-  UpdateMarker,
   UsageActionRow,
   UsageExpandableRow,
   UsageLimitNotice,
@@ -503,30 +502,6 @@ export function UninstallSection(): JSX.Element {
           onUninstalled={close}
         />
       )}
-    </SpecimenPanel>
-  );
-}
-
-export function UpdateMarkerSection(): JSX.Element {
-  return (
-    <SpecimenPanel title="UpdateMarker" hint="Hover or focus for the version">
-      <SpecimenGrid min={220}>
-        <SpecimenCell label="version known">
-          <span className="inline-flex items-center gap-1 text-s">
-            Linear 1.2.0 <UpdateMarker latestVersion="1.3.0" />
-          </span>
-        </SpecimenCell>
-        <SpecimenCell label="version unknown">
-          <span className="inline-flex items-center gap-1 text-s">
-            Linear 1.2.0 <UpdateMarker />
-          </span>
-        </SpecimenCell>
-        <SpecimenCell label="version written with a v">
-          <span className="inline-flex items-center gap-1 text-s">
-            Linear <UpdateMarker latestVersion="v2.0.0-beta.1" />
-          </span>
-        </SpecimenCell>
-      </SpecimenGrid>
     </SpecimenPanel>
   );
 }

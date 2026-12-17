@@ -40,7 +40,11 @@ import {
   type WorkerAgentTurnScope,
 } from '@canopy/protocol/canopy-core';
 import type { PreferencesData } from '@canopy/protocol/preferences';
-import type { CanopyToolServerRegistration } from '@canopy/execution-engine/node/canopy-tools/tool-server';
+import type {
+  CanopyToolServerRegistration,
+  CanopyToolUiPort,
+} from '@canopy/execution-engine/node/canopy-tools/tool-server';
+import type { DaemonAgentTurnWaits } from '@canopy/execution-engine/node/agent-host/daemon-host/server';
 import {
   createDaemonClaudeHostPorts,
   DaemonClaudeHostPortRefusedError,
@@ -57,9 +61,11 @@ import {
  * called outside a turn refuses). Every SDK attempt passes the plugin-free
  * isolation last: one toolless, daemon-minted Canopy route, so the worker
  * never holds a route that can write. Approvals are denied and the Bot gate
- * refuses tools; no attempt skips permissions, and a tool check that fails
- * denies the tool. The turn is accepted on the CLI's first turn message
- * (never a setup frame) and ends on the root `result`, an `error` or abort.
+ * refuses tools, except AskUserQuestion on that route while the turn's
+ * question waits are bound (S2b); no attempt skips permissions, and a tool
+ * check that fails denies the tool. The turn is accepted on the CLI's first
+ * turn message (never a setup frame) and ends on the root `result`, an
+ * `error` or abort.
  */
 
 export const DAEMON_CLAUDE_APPROVAL_UNAVAILABLE =
@@ -173,15 +179,81 @@ function untilAborted<T>(
   });
 }
 
-/** How long a turn waits for its chat's previous session to tear down. */
-export const DAEMON_CLAUDE_TEARDOWN_WAIT_MS = 30_000;
+/**
+ * How long a session's teardown may take (G0-3b-2b). Past it the harness
+ * stops: this process runs no more Claude turns.
+ */
+export const DAEMON_CLAUDE_TEARDOWN_DEADLINE_MS = 10_000;
+
+/**
+ * How long a turn waits, before it is ready, for its chat's previous session
+ * to end. Under the worker's ready timer (30 s), so the wait spends no
+ * permission and its refusal is explicit; over the teardown deadline, so a
+ * stalled teardown answers the stop, never a busy chat.
+ */
+export const DAEMON_CLAUDE_TEARDOWN_WAIT_MS = 20_000;
+
+/** Why every Claude turn is refused once a teardown overran its deadline. */
+export const DAEMON_CLAUDE_HOST_STOPPED =
+  'A Claude session did not end in time, so this agent host runs no more Claude turns. Restart the app to run them again.';
+
+/** Why a turn is refused while its chat's previous session has not ended. */
+export const DAEMON_CLAUDE_CHAT_BUSY =
+  "The chat's previous Claude session has not ended yet.";
 
 type ClaudeHarness = NonNullable<DaemonAgentHostServeOptions['claudeHarness']>;
 type Outcome = Awaited<ReturnType<ClaudeHarness['run']>>;
 
-/** How the harness registers a turn's toolless Canopy route. */
+/**
+ * How the harness registers a turn's Canopy route: toolless, or with `ui`
+ * serving AskUserQuestion alone (CAN-9909 S2).
+ */
 export interface DaemonClaudeTurnRoutes {
-  register(signal: AbortSignal): CanopyToolServerRegistration;
+  register(
+    signal: AbortSignal,
+    ui?: Pick<CanopyToolUiPort, 'requestUserAnswers'>,
+  ): CanopyToolServerRegistration;
+}
+
+type RequestUserAnswers = NonNullable<CanopyToolUiPort['requestUserAnswers']>;
+
+/**
+ * AskUserQuestion over the turn's question waits (CAN-9909 S2): the question
+ * crosses to the daemon as a `question` wait, and the person's answers,
+ * keyed by question id or index, come back in the questions' order. A
+ * secret request is never asked here, and a dismissal or an ended wait
+ * rejects, which the tool reports as dismissed.
+ */
+export function questionAnswers(
+  waits: DaemonAgentTurnWaits,
+): RequestUserAnswers {
+  return async (questions, options) => {
+    if (questions.some((question) => question.secretRequest !== undefined))
+      throw new Error('A secret request is not asked on the daemon.');
+    const response = await waits.openQuestion(
+      {
+        questions,
+        ...(options?.toolUseId !== undefined && {
+          toolUseId: options.toolUseId,
+        }),
+      },
+      options?.signal,
+    );
+    if (response.kind !== 'answer') throw new Error('Dismissed.');
+    return questions.map((question, index) => {
+      // The host checked each answer's shape against the open question.
+      const value: unknown = response.answers[question.id || String(index)];
+      const answer = typeof value === 'object' && value !== null ? value : {};
+      const selected: unknown = Reflect.get(answer, 'selectedOptions');
+      const freeform: unknown = Reflect.get(answer, 'freeformText');
+      return {
+        ...(question.id ? { questionId: question.id } : {}),
+        question: question.question,
+        selectedOptions: Array.isArray(selected) ? selected.map(String) : [],
+        ...(typeof freeform === 'string' && { freeformText: freeform }),
+      };
+    });
+  };
 }
 
 export interface DaemonClaudeTurnHarnessOptions {
@@ -195,6 +267,8 @@ export interface DaemonClaudeTurnHarnessOptions {
   readonly routes: DaemonClaudeTurnRoutes;
   /** The daemon's preference document; unreadable, the turn fails. */
   readonly readPreferences: () => Promise<PreferencesData> | undefined;
+  /** Tests only: shorter deadlines than the production ones. */
+  readonly deadlines?: { readonly teardownMs: number; readonly waitMs: number };
 }
 
 interface BoundTurn {
@@ -203,7 +277,15 @@ interface BoundTurn {
   readonly preferences: PreferencesData;
   readonly route: PluginFreeCanopyRoute;
   readonly isolate: (options: QueryOptions) => QueryOptions;
+  /**
+   * The route's server while the turn's question waits are bound and the
+   * turn runs (S2b); a callback that outlives the turn reads none.
+   */
+  readonly asks: () => string | undefined;
 }
+
+/** The one tool a turn with bound question waits may call (S2b I1). */
+const ASK_TOOL = 'AskUserQuestion';
 
 let bound:
   | { readonly dataDir: string; readonly turns: AsyncLocalStorage<BoundTurn> }
@@ -255,6 +337,7 @@ function installOnce(
     },
     // The gate admitted only turns with every secret fact absent.
     ambientSecretDenyRules: () => [],
+    stopped: harnessStopped,
     // The isolation replaces every MCP server with this turn's route.
     mcpHttpProxy: narrow<ClaudeMcpHttpProxyService>('mcpHttpProxy', {
       registerCanopyWorktreeSessionRoute: () =>
@@ -285,6 +368,10 @@ function installOnce(
   installHostedClaudeSdkAttempt((options) => {
     const turn = turns.getStore();
     if (!turn) throw new DaemonClaudeHostPortRefusedError('sdkAttempt');
+    // The SDK spawns the CLI synchronously from here, after its start-up
+    // awaits: a deadline that passed during them stops this CLI too.
+    if (harnessStopped())
+      throw new DaemonClaudeHostPortRefusedError('sdkAttempt.stopped');
     return failClosedSdkOptions(turn.isolate(options));
   });
   bound = { dataDir, turns };
@@ -295,13 +382,25 @@ type ApprovalSession = ReturnType<
   AgentInterfacePort['broker']['createApprovalSession']
 >;
 
-/** Denies every approval; any other member refuses. */
+/**
+ * Denies every approval but the bound turn's AskUserQuestion on its own
+ * route (S2b); any other member refuses.
+ */
 const denyAll = narrow<ApprovalSession>('approvalSession', {
-  check: () =>
-    Promise.resolve({
-      decision: 'deny' as const,
-      message: DAEMON_CLAUDE_APPROVAL_UNAVAILABLE,
-    }),
+  check: (check) => {
+    const asks = bound?.turns.getStore()?.asks();
+    return Promise.resolve(
+      asks !== undefined &&
+        check.kind === 'mcp' &&
+        check.server === asks &&
+        check.tool === ASK_TOOL
+        ? { decision: 'allow' as const }
+        : {
+            decision: 'deny' as const,
+            message: DAEMON_CLAUDE_APPROVAL_UNAVAILABLE,
+          },
+    );
+  },
   setMode: () => undefined,
   reevaluatePendingApprovals: () => Promise.resolve(),
   invalidatePending: () => undefined,
@@ -310,10 +409,71 @@ const denyAll = narrow<ApprovalSession>('approvalSession', {
 });
 
 /**
- * Each chat's slot, held until its session's teardown ends (a second session
- * would displace the first one's); the chat's next turn waits for it.
+ * Each chat's slot, taken when a turn is prepared and held until its
+ * session's teardown ends (a second session would displace the first one's),
+ * or until the teardown overran its deadline: true only when it ended. The
+ * chat's next turn waits for it before it is ready.
  */
-const chatSlots = new Map<string, Promise<void>>();
+const chatSlots = new Map<string, Promise<boolean>>();
+
+/** The slot each prepared turn holds until it runs or ends unspent. */
+const preparedSlots = new Map<string, (tornDown: boolean) => void>();
+
+/** Set once a teardown overran its deadline: no Claude turn runs after it. */
+let harnessStopFlag = false;
+
+/**
+ * Each pending teardown's deadline, on the monotonic clock: wall time can
+ * jump either way, `performance.now()` cannot.
+ */
+const teardownDeadlines = new Set<{ readonly at: number }>();
+
+/**
+ * True once a teardown overran its deadline, including one whose timer has
+ * not fired yet (a busy event loop runs it late). The stop then holds.
+ */
+function harnessStopped(): boolean {
+  const now = performance.now();
+  for (const deadline of teardownDeadlines)
+    if (now >= deadline.at) harnessStopFlag = true;
+  return harnessStopFlag;
+}
+
+/**
+ * True once the teardown settles in time. Past the deadline, false, and the
+ * harness stops: the slot is freed, so a stalled session never holds the
+ * chat.
+ */
+function tornDownBy(
+  teardown: Promise<void> | undefined,
+  deadlineMs: number,
+): Promise<boolean> {
+  if (!teardown) return Promise.resolve(true);
+  const deadline = { at: performance.now() + deadlineMs };
+  teardownDeadlines.add(deadline);
+  return new Promise((resolve) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const end = (inTime: boolean): void => {
+      clearTimeout(timer);
+      teardownDeadlines.delete(deadline);
+      if (!inTime) harnessStopFlag = true;
+      resolve(inTime);
+    };
+    // Node can run a timer about 1 ms early: only a passed deadline stops
+    // the harness. Before it, the timer waits out the rest.
+    const expire = (ms: number): void => {
+      timer = setTimeout(() => {
+        const left = deadline.at - performance.now();
+        if (left > 0) expire(Math.ceil(left));
+        else end(false);
+      }, ms);
+      timer.unref?.();
+    };
+    expire(deadlineMs);
+    // Settled after the deadline, before its timer ran: still overran.
+    void teardown.then(() => end(performance.now() < deadline.at));
+  });
+}
 
 const interfacePort = narrow<AgentInterfacePort>('interfacePort', {
   broker: narrow<AgentInterfacePort['broker']>('broker', {
@@ -361,7 +521,56 @@ function terminalPayload(data: unknown): unknown {
 export function createDaemonClaudeTurnHarness(
   options: DaemonClaudeTurnHarnessOptions,
 ): ClaudeHarness {
+  const teardownMs =
+    options.deadlines?.teardownMs ?? DAEMON_CLAUDE_TEARDOWN_DEADLINE_MS;
+  const waitMs = options.deadlines?.waitMs ?? DAEMON_CLAUDE_TEARDOWN_WAIT_MS;
   return {
+    /**
+     * Before the turn is ready: waits (bounded) for the chat's previous
+     * session to end, then takes the chat's slot. The daemon's acceptance
+     * clock starts only after this, so a slow teardown never spends it.
+     */
+    async prepare(params, signal) {
+      if (harnessStopped()) return DAEMON_CLAUDE_HOST_STOPPED;
+      const { turnRunId } = params;
+      const chatKey = JSON.stringify(params.scope);
+      const previous = chatSlots.get(chatKey);
+      const tornDown = previous
+        ? await untilAborted(() => previous, signal, waitMs)
+        : true;
+      if (harnessStopped() || tornDown === false)
+        return DAEMON_CLAUDE_HOST_STOPPED;
+      // Still running, cancelled, or another turn took the chat meanwhile.
+      const current = chatSlots.get(chatKey);
+      if (
+        tornDown === null ||
+        signal.aborted ||
+        (current !== undefined && current !== previous) ||
+        preparedSlots.has(turnRunId)
+      )
+        return DAEMON_CLAUDE_CHAT_BUSY;
+      let free: (torn: boolean) => void = () => undefined;
+      const slot = new Promise<boolean>((done) => {
+        free = done;
+      });
+      chatSlots.set(chatKey, slot);
+      void slot.then(() => {
+        if (chatSlots.get(chatKey) === slot) chatSlots.delete(chatKey);
+      });
+      preparedSlots.set(turnRunId, free);
+      // A turn that ends before it runs (revoked, cancelled or the host's
+      // end) frees the chat at once: it started no session.
+      signal.addEventListener(
+        'abort',
+        () => {
+          if (preparedSlots.get(turnRunId) !== free) return;
+          preparedSlots.delete(turnRunId);
+          free(true);
+        },
+        { once: true },
+      );
+      return null;
+    },
     async run({
       params,
       session,
@@ -370,8 +579,15 @@ export function createDaemonClaudeTurnHarness(
       signal,
       emit,
       accepted,
+      bindSteering,
+      waits,
     }) {
       const { launch } = params;
+      // Only a prepared turn runs: it holds its chat's slot.
+      const free = preparedSlots.get(params.turnRunId);
+      if (!free) return 'failed';
+      preparedSlots.delete(params.turnRunId);
+      let teardown: Promise<void> | undefined;
       // The host's own check of the gate's narrow shape: never widen it here.
       if (
         !launch ||
@@ -383,40 +599,21 @@ export function createDaemonClaudeTurnHarness(
         launch.session.fork !== null ||
         launch.mode.planMode === true ||
         launch.prompt.blocks.some((block) => block.type !== 'text')
-      )
+      ) {
+        free(true);
         return 'failed';
-      // The outcome is reported once it settles; the chat's slot is freed
-      // only after the session's teardown. Slots chain, so the chat's next
-      // turn waits (bounded) for it instead of failing on a busy chat.
-      const chatKey = JSON.stringify(params.scope);
-      const previous = chatSlots.get(chatKey);
-      let release = (): void => undefined;
-      const mine = new Promise<void>((done) => {
-        release = done;
-      });
-      const slot = Promise.all([previous, mine]).then(() => undefined);
-      chatSlots.set(chatKey, slot);
-      void slot.then(() => {
-        if (chatSlots.get(chatKey) === slot) chatSlots.delete(chatKey);
-      });
-      let teardown: Promise<void> | undefined;
+      }
+      // The outcome is reported once it settles. The chat's slot is freed
+      // once the session's teardown ends, or at its deadline, which stops
+      // the harness.
       try {
-        if (
-          previous &&
-          !(await untilAborted(
-            () => previous.then(() => true),
-            signal,
-            DAEMON_CLAUDE_TEARDOWN_WAIT_MS,
-          ))
-        )
-          return 'failed';
         return await runTurn((pending) => {
           teardown = pending;
         });
       } catch {
         return 'failed';
       } finally {
-        void (teardown ?? Promise.resolve()).finally(release);
+        void tornDownBy(teardown, teardownMs).then(free);
       }
       async function runTurn(
         tearingDown: (pending: Promise<void>) => void,
@@ -440,6 +637,7 @@ export function createDaemonClaudeTurnHarness(
         const ended = new AbortController();
         const registration = options.routes.register(
           AbortSignal.any([signal, ended.signal]),
+          ...(waits ? [{ requestUserAnswers: questionAnswers(waits) }] : []),
         );
         const route: PluginFreeCanopyRoute = {
           serverName: options.toolsNamespace,
@@ -447,6 +645,10 @@ export function createDaemonClaudeTurnHarness(
           url: registration.url,
           headers: { Authorization: registration.authorization },
         };
+        const asks = (): string | undefined =>
+          waits && !signal.aborted && !ended.signal.aborted
+            ? route.serverName
+            : undefined;
         const turn: BoundTurn = {
           route,
           // No composer shows a prompt suggestion here: none is asked for.
@@ -459,14 +661,22 @@ export function createDaemonClaudeTurnHarness(
             nativeAuthenticated: true,
             modelPermitted: true,
             localMemoryEnabled: false,
-            botModeToolRefusal: () =>
-              Promise.resolve(DAEMON_CLAUDE_BOT_TOOLS_UNAVAILABLE),
+            botModeToolRefusal: (_chat, toolName) => {
+              const server = asks();
+              return Promise.resolve(
+                server !== undefined &&
+                  toolName === `mcp__${server}__${ASK_TOOL}`
+                  ? null
+                  : DAEMON_CLAUDE_BOT_TOOLS_UNAVAILABLE,
+              );
+            },
           },
           // Every field the isolation owns is taken from it.
           isolate: (sdk) => ({
             ...sdk,
             ...isolation.tools.isolateSdkOptions(sdk, route),
           }),
+          asks,
         };
         const model = params.model ?? launch.model.selectedModelId;
         const instructions = launch.instructions;
@@ -504,6 +714,20 @@ export function createDaemonClaudeTurnHarness(
         };
         let agent: ReturnType<AgentProvider['createSession']> | undefined;
         let unlisten: (() => void) | undefined;
+        // The live session's steering (CAN-9909 S1); the host offers a steer
+        // only once a `steering` frame said the session takes one.
+        bindSteering?.({
+          // Claude names no turn, so a steer naming one is refused.
+          target: () => agent?.getSteeringTarget?.(),
+          steer: ({ text, attemptId, userMessageId, target }) => {
+            const submit = agent?.submitSteeringInput?.bind(agent);
+            if (!submit) return Promise.reject(new Error('No session.'));
+            return submit(text, attemptId, userMessageId, target);
+          },
+          withdraw: (attemptId) =>
+            agent?.withdrawSteeringInput?.(attemptId) ??
+            Promise.resolve({ kind: 'unsupported', attemptId }),
+        });
         const text = launch.prompt.blocks
           .flatMap((block) => (block.type === 'text' ? [block.text] : []))
           .join('\n\n');
@@ -549,27 +773,36 @@ export function createDaemonClaudeTurnHarness(
                         payload: terminal ? terminalPayload(data) : data,
                       });
                     }
+                    // What the session takes now; the host sends a change only.
+                    const steering = taken
+                      ? agent?.getSteeringCapabilities?.()
+                      : undefined;
+                    if (steering) emit({ kind: 'steering', ...steering });
                     // An error the session reports ends the turn, failed.
                     if (type === 'error') settle('failed');
                     else if (terminal)
                       settle(completed ? 'completed' : 'failed');
                   };
+                  // The last check before a CLI starts: none after a stop.
+                  if (harnessStopped()) return settle('failed');
                   const created = new ClaudeCodeProvider().createSession(
                     sessionOptions,
                     onEvent,
                     interfacePort,
                   );
                   agent = created;
-                  const stop = (): void => {
+                  const cancelSession = (): void => {
                     settle('failed');
                     void Promise.resolve()
                       .then(() => created.cancel())
                       .catch(() => undefined);
                   };
-                  if (signal.aborted) return stop();
-                  signal.addEventListener('abort', stop, { once: true });
+                  if (signal.aborted) return cancelSession();
+                  signal.addEventListener('abort', cancelSession, {
+                    once: true,
+                  });
                   unlisten = (): void =>
-                    signal.removeEventListener('abort', stop);
+                    signal.removeEventListener('abort', cancelSession);
                   created.sendMessage(text, {
                     userMessageId: launch.prompt.messageId,
                     userInitiatedTurn: true,

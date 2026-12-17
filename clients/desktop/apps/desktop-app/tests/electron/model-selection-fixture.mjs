@@ -61,32 +61,24 @@ export async function launchPendingModelFixture({ reject = false } = {}) {
         return forward(event, request);
       };
 
-      const b2Override = globalThis.__CANOPY_E2E_B2_OVERRIDE__;
-      let restore;
-      if (b2Override && typeof b2Override.overrideInvoke === 'function') {
-        restore = b2Override.overrideInvoke(channel, handler);
-      } else {
-        const original = ipcMain._invokeHandlers.get(channel);
-        if (typeof original !== 'function') {
-          throw new Error(
-            'Expected chat:model-change handler to be registered',
-          );
-        }
-        const forward = async (event, ...args) => original(event, ...args);
-        const wrapped = (event, ...args) => handler(forward, event, ...args);
-        ipcMain.removeHandler(channel);
-        ipcMain.handle(channel, wrapped);
-        const installed = ipcMain._invokeHandlers.get(channel);
-        let restored = false;
-        restore = () => {
-          if (restored) return;
-          restored = true;
-          if (ipcMain._invokeHandlers.get(channel) === installed) {
-            ipcMain.removeHandler(channel);
-            ipcMain.handle(channel, original);
-          }
-        };
+      const original = ipcMain._invokeHandlers.get(channel);
+      if (typeof original !== 'function') {
+        throw new Error('Expected chat:model-change handler to be registered');
       }
+      const forward = async (event, ...args) => original(event, ...args);
+      const wrapped = (event, ...args) => handler(forward, event, ...args);
+      ipcMain.removeHandler(channel);
+      ipcMain.handle(channel, wrapped);
+      const installed = ipcMain._invokeHandlers.get(channel);
+      let restored = false;
+      const restore = () => {
+        if (restored) return;
+        restored = true;
+        if (ipcMain._invokeHandlers.get(channel) === installed) {
+          ipcMain.removeHandler(channel);
+          ipcMain.handle(channel, original);
+        }
+      };
 
       globalThis.__restorePendingModelOverride = () => {
         restore();

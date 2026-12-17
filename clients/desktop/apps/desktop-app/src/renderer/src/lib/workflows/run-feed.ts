@@ -377,6 +377,8 @@ const FAILURE_REASON_DETAIL: Readonly<
 > = {
   workflow_limit: "Couldn't start: too many workflows were running at once",
   memory_pressure: "Couldn't start: memory was low",
+  service_unavailable:
+    "Couldn't start: the app's background service wasn't running",
 };
 
 function describeMissed(run: ScheduledActivityRun): string {

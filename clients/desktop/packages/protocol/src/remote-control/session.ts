@@ -343,6 +343,48 @@ export function chatStateUsesCodex(state: unknown, chatId: string): boolean {
   );
 }
 
+const SEND_STEER_INTENT_FIELDS: ReadonlySet<string> = new Set([
+  'sendWhileRunning',
+  'steerTurnId',
+]);
+
+function withoutSteerIntentFields(
+  value: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  const keys = Object.keys(value);
+  if (!keys.some((key) => SEND_STEER_INTENT_FIELDS.has(key))) return undefined;
+  return Object.fromEntries(
+    keys
+      .filter((key) => !SEND_STEER_INTENT_FIELDS.has(key))
+      .map((key) => [key, value[key]]),
+  );
+}
+
+/**
+ * A send's arguments without its steer request (`sendWhileRunning` and
+ * `steerTurnId`, CAN-10289), for a host that did not announce it: the
+ * message then goes as a plain send, which queues behind the running turn.
+ * Anything else is returned unchanged.
+ */
+export function withoutSendSteerIntent(
+  channel: string,
+  args: readonly unknown[],
+): readonly unknown[] {
+  const request = record(args[0]);
+  if (!request) return args;
+  if (channel === 'chat:send-message') {
+    const stripped = withoutSteerIntentFields(request);
+    return stripped === undefined ? args : [stripped, ...args.slice(1)];
+  }
+  const command = record(request.command);
+  if (channel !== 'chat:command' || command?.type !== 'chat.send_message')
+    return args;
+  const stripped = withoutSteerIntentFields(command);
+  return stripped === undefined
+    ? args
+    : [{ ...request, command: stripped }, ...args.slice(1)];
+}
+
 /** Detect Persistent settings or a known Codex send before crossing a legacy wire. */
 export function requestsCodexPersistentEffort(
   channel: string,

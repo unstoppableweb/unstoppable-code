@@ -937,6 +937,25 @@ function updatingThroughRestart(deviceId: string): boolean {
   );
 }
 
+/**
+ * Whether a paired computer's last snapshot lists `workspaceLocalId` as a
+ * Cowork project there; false until its first snapshot arrives.
+ */
+export function isPairedCoworkWorkspace(
+  deviceId: string,
+  workspaceLocalId: string,
+): boolean {
+  return (
+    pairedSidebarStore
+      .getState()
+      .computers.get(deviceId)
+      ?.structure?.workspaces.some(
+        (workspace) =>
+          workspace.localId === workspaceLocalId && workspace.type === 'cowork',
+      ) === true
+  );
+}
+
 export class PairedComputersSidebarFollower {
   private readonly followed = new Map<string, Followed>();
   private disposed = false;

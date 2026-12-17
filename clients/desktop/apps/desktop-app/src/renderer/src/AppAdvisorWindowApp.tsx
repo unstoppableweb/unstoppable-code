@@ -31,7 +31,10 @@ import { ResumeQueueModal } from '@/components/usage-limit/ResumeQueueModal';
  * on the next show/reload.
  */
 import { AppAdvisorWindowRuntimeBridge } from '@/components/app-advisor/AppAdvisorRuntimeBridge';
-import { AppAdvisorWindowSettings } from '@/components/app-advisor/AppAdvisorWindowSettings';
+import {
+  AppAdvisorWindowSettings,
+  type BotSettingsFocusRequest,
+} from '@/components/app-advisor/AppAdvisorWindowSettings';
 import { AppAdvisorWorkspaceSurface } from '@/components/app-advisor/AppAdvisorWorkspaceSurface';
 import { startAppAdvisorNewEntry } from '@/components/app-advisor/appAdvisorNewEntry';
 import { OverlayLayerSlot } from '@/components/overlay-layer/OverlayLayerSlot';
@@ -126,7 +129,7 @@ import {
   getInAppNotificationContainerClasses,
 } from '@canopy/ui-shared';
 import { ClientBotIdentityDirectoryProvider } from '@canopy/ui-app/bot-identity';
-import { useEffect, useLayoutEffect, useState, type JSX } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type JSX } from 'react';
 
 // The Orchestrator page lands on the Orchestrator's Primary chat only while
 // main lists one and it is in its scope (BOTS-20 slice 2). Both reads stay in
@@ -175,9 +178,12 @@ function resolveAppAdvisorFindFallback(): FindTarget | null {
 
 export function AppAdvisorWindowApp(): JSX.Element {
   // The open settings: of the Bot a request named, or of the shown Bot.
-  const [settings, setSettings] = useState<{ readonly botId?: BotId } | null>(
-    null,
-  );
+  const [settings, setSettings] = useState<{
+    readonly botId?: BotId;
+    readonly focus?: BotSettingsFocusRequest;
+  } | null>(null);
+  // Each settings focus ask is new, so the control is focused again.
+  const focusRequests = useRef(0);
 
   // Floating (early access), the page sits in a transparent view and the
   // panel rounds its own corners, so nothing behind it may paint.
@@ -657,9 +663,17 @@ export function AppAdvisorWindowApp(): JSX.Element {
         return;
       }
       if (command.type === 'open_settings') {
-        setSettings(
-          command.botId === undefined ? {} : { botId: command.botId },
-        );
+        setSettings({
+          ...(command.botId === undefined ? {} : { botId: command.botId }),
+          ...(command.focus === undefined
+            ? {}
+            : {
+                focus: {
+                  control: command.focus,
+                  request: (focusRequests.current += 1),
+                },
+              }),
+        });
         return;
       }
       if (command.type === 'focus_composer') {

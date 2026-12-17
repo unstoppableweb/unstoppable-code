@@ -33,6 +33,7 @@ import {
   writeMemoryFileAtomicallyUnlocked,
   writeNewMemoryFile,
   assertMemoryAccessContained,
+  runWithMemoryWriteAdmission,
 } from './memory-files';
 import {
   memoryNoteCreatedMs,
@@ -174,6 +175,11 @@ export interface SaveInboxNoteOptions {
    * waits for {@link routingSettled} and resolves its folder again.
    */
   readonly routingPending?: () => boolean;
+  /**
+   * Admits a user or project save at the scope lock and at each write it
+   * makes (outbox, inbox file), as `maySave` does for a Bot (CAN-9910).
+   */
+  readonly writeAdmission?: () => boolean | Promise<boolean>;
 }
 
 type MemoryStoreReplicaSaveOptionsProvider = () => SaveInboxNoteOptions | null;
@@ -372,7 +378,10 @@ async function writeNewInboxNote(
       return fileKey;
     } catch (error) {
       if (synced) {
-        await options?.replicaHooks?.()?.dropNoteChange(scopeDir, noteId);
+        // Undoing the queued note is admitted even when the write was not.
+        await runWithMemoryWriteAdmission(undefined, async () =>
+          options?.replicaHooks?.()?.dropNoteChange(scopeDir, noteId),
+        );
       }
       if (!isNodeError(error, 'EEXIST')) throw error;
     }
@@ -579,7 +588,7 @@ export async function savePreparedInboxNote(
         },
         // For a Bot, the lock checks admission before it prepares the
         // scope's manifest as well.
-        botScope ? maySave : undefined,
+        botScope ? maySave : effectiveOptions?.writeAdmission,
       );
       if (outcome === undefined) return '';
       if ('routing' in outcome) {

@@ -129,11 +129,15 @@ export interface DaemonCanopyToolRoutes {
 }
 
 /**
- * Routes that serve no family, so every tool call fails closed (CAN-9909
- * G0-3b-2): the worker's Claude turns never hold a route that can write.
+ * Routes that serve no family that can write (CAN-9909 G0-3b-2): with no
+ * `ui` every tool call fails closed; with one, AskUserQuestion alone is
+ * served, as a question wait of the turn (S2b).
  */
 export interface DaemonCanopyToollessRoutes {
-  register(signal: AbortSignal): CanopyToolServerRegistration;
+  register(
+    signal: AbortSignal,
+    ui?: Pick<CanopyToolUiPort, 'requestUserAnswers'>,
+  ): CanopyToolServerRegistration;
 }
 
 export interface DaemonCanopyToolServer {
@@ -214,12 +218,16 @@ export function createDaemonCanopyToolServer(options: {
       },
     },
     toolless: {
-      register: (signal) =>
+      register: (signal, ui) =>
         server.register({
           serverName: options.serverName,
-          served: new Set(),
+          served: new Set<CanopyToolKey>(
+            ui?.requestUserAnswers ? ['ask_user_question'] : [],
+          ),
           signal,
-          runtime: {},
+          runtime: ui?.requestUserAnswers
+            ? { requestUserAnswers: ui.requestUserAnswers }
+            : {},
         }),
     },
   };

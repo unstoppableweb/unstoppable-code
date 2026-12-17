@@ -255,7 +255,7 @@ export async function probeHostPaths() {
     streamV3Service: '../../src/main/services/chat-state-service.ts',
     streamV3Repository: '../../src/main/services/chat-state-v2-repository.ts',
     streamV3Port:
-      '../../src/main/agents/delegation/repository-transcript-port.ts',
+      '../../../../packages/core-runtime/src/node/chat/delegation/repository-transcript-port.ts',
   };
   const probes = {};
   for (const [name, entrypoint] of Object.entries(paths)) {
@@ -474,7 +474,7 @@ async function createStreamBacking(directory) {
     '../../src/main/services/chat-state-service.ts',
   );
   const { RepositoryDelegationTranscriptPort } = await load(
-    '../../src/main/agents/delegation/repository-transcript-port.ts',
+    '../../../../packages/core-runtime/src/node/chat/delegation/repository-transcript-port.ts',
   );
   const { readMetadataOfRecord } = await load(`${SHARED}record-v3.ts`);
   const store = new ChatStorageV2(directory, SCOPE.worktreeId, undefined, {

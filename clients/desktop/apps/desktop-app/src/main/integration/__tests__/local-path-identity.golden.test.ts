@@ -27,26 +27,49 @@ import { withDaemonSkillReads } from '../../lib/daemon-skill-catalog-route';
 import { getDataDir } from '../../lib/paths';
 import { getSkillDir } from '../../skills/paths';
 import { ensureClaudeWorkspaceTrust } from '../claude-workspace-trust';
+import type * as SkillRouteModule from '../../lib/daemon-skill-catalog-route';
+import type * as ClientModule from '@canopy/core-client';
+import type * as ConnectionModule from '../../canopy-runtime/electron-daemon-connection';
 
 // Only host configuration and unrelated cloud/install dependencies are inert.
 // Listing, path parsing, confinement, canonicalization and file reads are real.
 jest.mock('../../plugins/invocable-inventory-service', () => ({}));
 jest.mock('../../mcp/connection-status', () => ({}));
-jest.mock('../../canopy-runtime/electron-daemon-access', () => ({}));
+// The CAN-9913 skill list block drives these through `mockDaemon`; every
+// other test sees a latched daemon.
+const mockDaemon = {
+  latched: true,
+  gate: false,
+  get: jest.fn<Promise<{ client: unknown }>, []>(),
+  filesContext: jest.fn<Promise<unknown>, []>(),
+};
+jest.mock('../../canopy-runtime/electron-daemon-access', () => ({
+  getElectronDaemonConnections: (): unknown => ({
+    get: (): Promise<unknown> => mockDaemon.get(),
+  }),
+  getElectronDaemonFilesContext: (): Promise<unknown> =>
+    mockDaemon.filesContext(),
+}));
 jest.mock('../../canopy-runtime/electron-daemon-health', () => ({
-  getElectronDaemonHealth: (): { isLatched: () => boolean } => ({
-    isLatched: (): boolean => true,
+  getElectronDaemonHealth: (): unknown => ({
+    isLatched: (): boolean => mockDaemon.latched,
+    setConsumerEnabled: (): void => undefined,
+    noteFallback: (): void => undefined,
   }),
 }));
 jest.mock('../../lib/paths', () => ({ getDataDir: jest.fn() }));
 jest.mock('../../skills/skill-install-context', () => ({
   assertStoredSkillContext: jest.fn(async () => {}),
 }));
-jest.mock('../../skills/resource-lanes', () => ({}));
+jest.mock('../../skills/resource-lanes', () => ({
+  skillResourceContextEnabled: (): boolean => mockDaemon.gate,
+}));
 jest.mock('../../canopy-cloud/shared-item-subscriptions', () => ({}));
 jest.mock('../../skills/skill-discovery', () => ({}));
 jest.mock('../../skills/risk', () => ({}));
-jest.mock('../../skills/lock-file', () => ({}));
+jest.mock('../../skills/lock-file', () => ({
+  skillLockMigrationSettled: (): Promise<void> => Promise.resolve(),
+}));
 jest.mock('../../pipelines/config-paths', () => ({}));
 
 function supportsCaseNeighbors(): boolean {
@@ -333,4 +356,252 @@ it('core skill reads refuse traversal, NUL and symlink escapes', async () => {
     files: ['SKILL.md', 'safe.txt'],
     truncated: false,
   });
+});
+
+// CAN-9913: the skill list fails closed for main's own window on an outage.
+describe('core.catalog.skill.list outage for a window caller (CAN-9913)', () => {
+  type Caller = CanopyCallerDescriptor;
+  const state = mockDaemon;
+  let pending = false;
+  const inProcess = jest.fn(
+    (): Promise<{ skills: [] }> => Promise.resolve({ skills: [] }),
+  );
+  let route: typeof SkillRouteModule;
+  let ClientError: typeof ClientModule.CanopyClientError;
+  let unreachable: typeof ConnectionModule.markUnreachable;
+  let LEASE: string;
+  let window: Caller;
+  let relay: (surface: string) => Caller;
+  let bridge: Caller;
+
+  beforeAll(async () => {
+    await jest.isolateModulesAsync(async () => {
+      jest.doMock('../../lib/main-process-logging', () => ({
+        logMainProcessWarn: (): void => undefined,
+      }));
+      jest.doMock('../../skills/skill-mutations', () => ({
+        skillMutationPending: (): boolean => pending,
+      }));
+      jest.doMock('../../skills/skill-link-log', () => ({
+        skillLinkGeneration: (): number => 0,
+      }));
+      route = await import('../../lib/daemon-skill-catalog-route');
+      ({ CanopyClientError: ClientError } =
+        await import('@canopy/core-client'));
+      ({ markUnreachable: unreachable } =
+        await import('../../canopy-runtime/electron-daemon-connection'));
+      ({ DAEMON_LEASE_REQUIRED_MESSAGE: LEASE } =
+        await import('@canopy/core-runtime'));
+      const { LOCAL_DESKTOP_AUTHORITY_ID } =
+        await import('../../canopy-runtime/desktop-runtime-identity');
+      const { remoteBridgeCaller } =
+        await import('../../canopy-runtime/desktop-ipc-caller');
+      window = {
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'electron-web-contents:7',
+        authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+        interfaceKind: 'desktop',
+        grants: ['core.catalog.read'],
+      };
+      relay = (surface): Caller => ({
+        ...window,
+        principalId: `local-desktop-renderer:${surface}`,
+        clientInstanceId: 'renderer-relay:1',
+      });
+      bridge = remoteBridgeCaller(
+        { controllerDeviceId: 'phone-1', bridgeId: 7 },
+        ['core.catalog.read'],
+      );
+    });
+  }, 60_000);
+
+  afterAll(() => {
+    state.latched = true;
+    state.gate = false;
+  });
+
+  const daemon = (answer: () => Promise<unknown>): jest.Mock => {
+    const query = jest.fn(answer);
+    state.get.mockResolvedValue({
+      client: { query, signal: new AbortController().signal },
+    });
+    return query;
+  };
+  const refuse = (payload: Record<string, unknown>) => (): Promise<never> =>
+    Promise.reject(
+      new ClientError({
+        message: 'refused',
+        retry: { kind: 'never' },
+        ...payload,
+      } as never),
+    );
+
+  beforeEach(() => {
+    state.latched = false;
+    state.gate = false;
+    pending = false;
+    jest.mocked(getDataDir).mockReturnValue('/data');
+    state.get.mockReset();
+    state.filesContext.mockReset();
+    state.filesContext.mockResolvedValue({
+      authorityId: 'local',
+      canonicalDataRoot: '/data',
+    });
+    inProcess.mockClear();
+  });
+
+  const list = (caller: Caller): Promise<unknown> =>
+    Promise.resolve(
+      route.withDaemonSkillCatalogList(inProcess as never)(
+        {},
+        {
+          requestId: 'skill-list-outage',
+          metadata: {},
+          signal: new AbortController().signal,
+          caller,
+        },
+      ),
+    );
+
+  const outages: [string, () => void][] = [
+    ['a latched daemon', () => (state.latched = true)],
+    [
+      'an unreachable host',
+      () => state.filesContext.mockRejectedValue(new Error('no host')),
+    ],
+    [
+      'a dial failure',
+      () =>
+        state.get.mockRejectedValue(
+          unreachable(new Error('refused'), 'connect_timeout'),
+        ),
+    ],
+    [
+      'another data root spelling',
+      () => jest.mocked(getDataDir).mockReturnValue('/other/data'),
+    ],
+    [
+      'a lapsed lease',
+      () => daemon(refuse({ kind: 'not_found', message: LEASE })),
+    ],
+    [
+      'a lease that expired under the read',
+      () =>
+        daemon(
+          refuse({ kind: 'not_found', message: 'The client lease expired.' }),
+        ),
+    ],
+  ];
+
+  it.each(['window IPC', 'main relay'])(
+    'routes a served %s read to the daemon',
+    async (kind) => {
+      const query = daemon(() => Promise.resolve({ skills: [] }));
+      await expect(
+        list(kind === 'window IPC' ? window : relay('main')),
+      ).resolves.toEqual({ skills: [] });
+      expect(query).toHaveBeenCalledWith('core.catalog.skill.list', {});
+      expect(inProcess).not.toHaveBeenCalled();
+    },
+  );
+
+  describe.each(['window IPC', 'main relay'])('%s caller', (kind) => {
+    it.each(outages)(
+      'refuses as unavailable on %s, never reading in process',
+      async (_name, arrange) => {
+        arrange();
+        await expect(
+          list(kind === 'window IPC' ? window : relay('main')),
+        ).rejects.toMatchObject({
+          payload: {
+            kind: 'unavailable',
+            message: 'Skills cannot be read right now.',
+            retry: { kind: 'same_request' },
+          },
+        });
+        expect(inProcess).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  it.each(outages)(
+    "App Advisor's relay still reads in process on %s",
+    async (_name, arrange) => {
+      arrange();
+      await expect(list(relay('app-advisor'))).resolves.toEqual({
+        skills: [],
+      });
+      expect(inProcess).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(outages)(
+    'a direct read without the option keeps the in-process fallback on %s',
+    async (_name, arrange) => {
+      arrange();
+      await expect(
+        route.listSkillsInDaemon({}, inProcess as never),
+      ).resolves.toEqual({ skills: [] });
+      expect(inProcess).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('a Remote Control bridge and an agent caller read in process while latched', async () => {
+    state.latched = true;
+    for (const caller of [
+      bridge,
+      { ...window, interfaceKind: 'mcp' as const },
+    ]) {
+      await expect(list(caller)).resolves.toEqual({ skills: [] });
+    }
+    expect(inProcess).toHaveBeenCalledTimes(2);
+    expect(state.get).not.toHaveBeenCalled();
+  });
+
+  const keeps: [string, () => void][] = [
+    ['the workspace-context gate is on', () => (state.gate = true)],
+    ['a skill change is pending', () => (pending = true)],
+    [
+      'the gate is on while latched',
+      () => Object.assign(state, { gate: true, latched: true }),
+    ],
+    [
+      'a skill change is pending while latched',
+      (): void => {
+        pending = true;
+        state.latched = true;
+      },
+    ],
+    [
+      'permission_denied carries the lease message',
+      () => daemon(refuse({ kind: 'permission_denied', message: LEASE })),
+    ],
+    [
+      'the daemon declines with capability_unavailable',
+      () => daemon(refuse({ kind: 'capability_unavailable' })),
+    ],
+    [
+      'the daemon lacks the operation',
+      () => daemon(refuse({ kind: 'not_found' })),
+    ],
+    [
+      "the daemon's own skillsUnavailable refusal",
+      () =>
+        daemon(
+          refuse({
+            kind: 'unavailable',
+            code: 'core.catalog.skillsUnavailable',
+            details: { reason: 'lock_not_current' },
+          }),
+        ),
+    ],
+  ];
+  it.each(keeps)(
+    'a window still reads in process when %s',
+    async (_name, arrange) => {
+      arrange();
+      await expect(list(window)).resolves.toEqual({ skills: [] });
+      expect(inProcess).toHaveBeenCalledTimes(1);
+    },
+  );
 });

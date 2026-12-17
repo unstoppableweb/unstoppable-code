@@ -33,8 +33,8 @@ const RELEASE_DEADLINE_MS = 10_000;
 const RELEASE_RETRIES = 1;
 const RELEASE_RETRY_DELAY_MS = 1_000;
 /**
- * How long a policy check may wait for the owner. The port takes no signal:
- * a helper's cancel and deadline start only after the policy passes.
+ * How long a policy check may wait for the owner; combined with any caller
+ * signal when supplied (helpers pass no signal and start deadlines after).
  */
 const POLICY_DEADLINE_MS = 30_000;
 
@@ -118,7 +118,8 @@ export function createOwnerHelperPorts(
       },
     },
     policy: {
-      async isBlocked(request): Promise<boolean> {
+      async isBlocked(request, signal): Promise<boolean> {
+        const timeout = AbortSignal.timeout(POLICY_DEADLINE_MS);
         const result = await broker.raise(
           {
             kind: 'helper.policy.check',
@@ -128,7 +129,7 @@ export function createOwnerHelperPorts(
               : {}),
             ...ownerFields(request),
           },
-          AbortSignal.timeout(POLICY_DEADLINE_MS),
+          signal ? AbortSignal.any([timeout, signal]) : timeout,
         );
         if (result.status === 'failure')
           throw new AgentHostRequestRefusedError(result.message);

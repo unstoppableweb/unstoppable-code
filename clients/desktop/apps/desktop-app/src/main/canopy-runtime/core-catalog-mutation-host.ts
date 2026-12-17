@@ -181,6 +181,28 @@ function mayHaveCompleted(error: unknown): boolean {
   return payload?.retry?.kind === 'same_idempotency_key';
 }
 
+/** A window caller's write refuses a pre-send daemon outage (CAN-9913). */
+function failClosedOn<T>(
+  failClosed: boolean | undefined,
+  run: () => Promise<T>,
+): (fallback?: InProcessFallback) => Promise<T> {
+  return async (fallback) => {
+    if (failClosed !== true || fallback?.outage === undefined) return run();
+    // Another data folder doesn't clear on its own, so a retry can't help.
+    const otherRoot = fallback.outage === 'data_root_mismatch';
+    throw new CanopyOperationError({
+      kind: 'unavailable',
+      message: otherRoot
+        ? "The background service uses another data folder, so this change can't be made now."
+        : 'The background service is unavailable. Try again.',
+      details: { reason: fallback.outage },
+      retry: otherRoot
+        ? { kind: 'never' }
+        : { kind: 'after_refresh', resource: 'core.catalog.source' },
+    });
+  };
+}
+
 function codeOf(error: unknown): string | undefined {
   return typeof error === 'object' &&
     error !== null &&
@@ -238,9 +260,11 @@ export function createDesktopCatalogMutationHost(
       inProcess: (fallback?: InProcessFallback) => Promise<IPCResult<T>>,
     ) => Promise<{ result: IPCResult<T> }>,
     inProcess: () => Promise<IPCResult<T>>,
+    failClosed?: boolean,
   ): Promise<IPCResult<T>> =>
     settle(async () => {
-      const sent = await send(inProcess).catch((error: unknown) => {
+      const first = failClosedOn(failClosed, inProcess);
+      const sent = await send(first).catch((error: unknown) => {
         if (!mayHaveCompleted(error)) throw error;
         return send(async (f) => {
           if (f?.daemonDeclined) return inProcess();
@@ -252,6 +276,7 @@ export function createDesktopCatalogMutationHost(
   const refresh = (
     providerUpdates: 'always' | 'if-stale',
     idempotencyKey: string,
+    failClosed?: boolean,
   ): Promise<IPCResult<{ marketplaces: RefreshRow[] }>> =>
     routed<{ marketplaces: RefreshRow[] }>(
       (fallback) =>
@@ -260,6 +285,7 @@ export function createDesktopCatalogMutationHost(
           fallback,
         ),
       () => deps.service.refreshMarketplaces(undefined, { providerUpdates }),
+      failClosed,
     );
   const sort = (
     ids: readonly string[],
@@ -364,7 +390,9 @@ export function createDesktopCatalogMutationHost(
         const outcome = await deps.route
           .addMarketplace(
             input,
-            options?.reconcile === true ? afterUnknown : inProcess,
+            options?.reconcile === true
+              ? afterUnknown
+              : failClosedOn(options?.failClosed, inProcess),
           )
           .catch((error: unknown) => {
             if (key === undefined || !mayHaveCompleted(error)) throw error;
@@ -395,7 +423,7 @@ export function createDesktopCatalogMutationHost(
       if (!added) throw new Error('The added source is not in the catalog.');
       return added;
     },
-    deleteSource: ({ sourceId, providers, guard }) =>
+    deleteSource: ({ sourceId, providers, guard, failClosed }) =>
       deps.runSerialized(async () => {
         const current =
           (await base.listSources()).find(
@@ -431,7 +459,7 @@ export function createDesktopCatalogMutationHost(
           const outcome = await deps.removeRoute
             .removeMarketplace(
               { id: sourceId, providers: [...providers] },
-              inProcess,
+              failClosedOn(failClosed, inProcess),
             )
             .catch((error: unknown) => {
               if (!mayHaveCompleted(error)) throw error;
@@ -501,7 +529,8 @@ export function createDesktopCatalogMutationHost(
       const outcome: RefreshSorting = { refreshed: [], failed: [] };
       try {
         if (plan.all && plan.mode === 'update_then_scan') {
-          const result = await refresh('always', `${plan.operationId}:always`);
+          const key = `${plan.operationId}:always`;
+          const result = await refresh('always', key, plan.failClosed);
           sort(ids, result, outcome);
         } else {
           for (const id of plan.updateSourceIds) {
@@ -519,6 +548,7 @@ export function createDesktopCatalogMutationHost(
                     fallback,
                   ),
                 () => deps.service.updateMarketplace(id),
+                plan.failClosed,
               );
               return (
                 result.success &&
@@ -532,6 +562,7 @@ export function createDesktopCatalogMutationHost(
             const result = await refresh(
               'if-stale',
               `${plan.operationId}:if-stale`,
+              plan.failClosed,
             );
             sort(plan.scanOnlySourceIds, result, outcome);
           }

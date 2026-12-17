@@ -1852,21 +1852,27 @@ export function createAppAdvisorToolRuntime(
             watcherChatTurn: ADVISOR_CHAT_TURN.chatTurn,
             toolUseId: requestId,
             surfaces,
+            // CAN-10290 R13: a first message into a held task is held.
+            acceptsHeld: true,
           });
           if (!legacy) return { requestId, ok: true, result: { ...receipt } };
-          // Legacy callers keep their old result plus inline watcher feedback.
-          const inlineWatcherSetup: AppAdvisorJson | undefined = action.watchers
-            ?.length
-            ? {
-                ok: true,
-                watcherReceipts: receipt.watcherReceipts.map((entry) => ({
-                  ...entry,
-                })),
-              }
-            : undefined;
+          // Legacy callers keep their old result plus inline watcher feedback;
+          // a held message (never with watchers) says it was held.
+          const legacyHeld: AppAdvisorJson | undefined =
+            receipt.disposition === 'held' ? { ...receipt.held } : undefined;
+          const inlineWatcherSetup: AppAdvisorJson | undefined =
+            receipt.disposition !== 'held' && action.watchers?.length
+              ? {
+                  ok: true,
+                  watcherReceipts: receipt.watcherReceipts.map((entry) => ({
+                    ...entry,
+                  })),
+                }
+              : undefined;
           const legacyResult = {
             ...(isRecord(legacySettings) ? legacySettings : {}),
             ...(inlineWatcherSetup ? { inlineWatcherSetup } : {}),
+            ...(legacyHeld ? { held: legacyHeld } : {}),
           };
           return Object.keys(legacyResult).length > 0
             ? { requestId, ok: true, result: legacyResult }

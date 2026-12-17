@@ -18,6 +18,11 @@ export interface TabBarItem<T extends string> {
   readonly icon?: ReactNode;
   /** Shown after the label, in the current context. Zero shows none. */
   readonly count?: number;
+  /**
+   * The count is still being read: its space is kept, so the tabs after it
+   * do not move when the number lands.
+   */
+  readonly countLoading?: boolean;
   /** `destructive` for a tab whose view holds a destructive action. */
   readonly tone?: 'default' | 'destructive';
   readonly dataTestId?: string;
@@ -313,6 +318,9 @@ export function TabBar<T extends string>({
             <span>{item.label}</span>
             {count !== undefined && count > 0 ? (
               <Count value={count} data-testid={item.countTestId} />
+            ) : item.countLoading ? (
+              // Two digits' room: most counts fit, and a third adds 6px once.
+              <Count value={88} aria-hidden className="invisible" />
             ) : null}
           </button>
         );

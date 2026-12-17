@@ -12,6 +12,7 @@ import {
   useRef,
   useState,
   type JSX,
+  type ReactNode,
 } from 'react';
 import {
   BotsWriteRefusedError,
@@ -39,6 +40,7 @@ import {
 } from '@canopy/ui-app/bots';
 import type { AccountOrganizationSettingsClient } from '@canopy/app-core/settings';
 import type { ChatTabPluginSelections } from '@canopy/desktop-shared/types';
+import type { BotSettingsFocusRequest } from '@/components/app-advisor/AppAdvisorWindowSettings';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
   ORCHESTRATOR_PLUGINS_SELECTION_COPY,
@@ -74,6 +76,11 @@ export interface DesktopBotSettingsModalProps {
   readonly onClose: () => void;
   /** After the Bot was deleted. */
   readonly onDeleted?: (bot: BotRecord) => void;
+  /**
+   * The control to scroll to and focus once it shows, again for each new
+   * request (CAN-10290).
+   */
+  readonly focus?: BotSettingsFocusRequest;
 }
 
 const BOT_PLUGINS_LABEL = 'Plugins';
@@ -148,8 +155,10 @@ function BotPluginsPicker({ botId }: { readonly botId: string }): JSX.Element {
  */
 function BotWorkAtOncePicker({
   botId,
+  focusRequest,
 }: {
   readonly botId: string;
+  readonly focusRequest: number | undefined;
 }): JSX.Element {
   const [value, setValue] = useState<BotWorkAtOnceValue | null>(null);
   const [saving, setSaving] = useState(false);
@@ -174,6 +183,7 @@ function BotWorkAtOncePicker({
   }, [botId, loadAttempt]);
   return (
     <BotWorkAtOnceSetting
+      {...(focusRequest === undefined ? {} : { focusRequest })}
       value={value}
       saving={saving}
       failure={failure}
@@ -269,11 +279,14 @@ function BotTriggersTab({
   botName,
   hasPinnedProjects,
   repositories,
+  slack,
 }: {
   readonly botId: string;
   readonly botName: string;
   readonly hasPinnedProjects: boolean;
   readonly repositories: readonly string[];
+  /** The Bot's Slack settings, Triggers' first tab (CAN-10305). */
+  readonly slack: ReactNode | null;
 }): JSX.Element {
   const state = useDesktopBotTriggers(botId);
   const webhook = useDesktopBotWebhook(
@@ -311,6 +324,7 @@ function BotTriggersTab({
       linearAppUser={BRAND.shortName}
       linear={linear}
       webhook={webhook}
+      slack={slack}
       testIdPrefix="bot-settings"
     />
   );
@@ -464,6 +478,7 @@ export function DesktopBotSettingsModal({
   botId,
   onClose,
   onDeleted,
+  focus,
 }: DesktopBotSettingsModalProps): JSX.Element | null {
   const client = useOptionalCanopyClient();
   const bots = client?.capabilities.bots === true ? client.bots : undefined;
@@ -500,7 +515,12 @@ export function DesktopBotSettingsModal({
       plugins={
         dialog.editable ? (
           <>
-            <BotWorkAtOncePicker botId={botId} />
+            <BotWorkAtOncePicker
+              botId={botId}
+              focusRequest={
+                focus?.control === 'workAtOnce' ? focus.request : undefined
+              }
+            />
             <BotResumeAfterUsageLimitsPicker botId={botId} />
             <BotPluginsPicker botId={botId} />
           </>
@@ -508,13 +528,14 @@ export function DesktopBotSettingsModal({
       }
       {...(triggersEnabled && dialog.editable && bot !== null
         ? {
-            triggers: (
+            triggers: (slack: ReactNode | null): JSX.Element => (
               <BotTriggersTab
                 key={botId}
                 botId={botId}
                 botName={bot.name}
                 hasPinnedProjects={bot.pins.length > 0}
                 repositories={repositories}
+                slack={slack}
               />
             ),
           }

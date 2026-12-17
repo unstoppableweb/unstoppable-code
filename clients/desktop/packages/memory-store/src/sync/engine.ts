@@ -2175,6 +2175,14 @@ export class MemorySyncEngine {
           },
         );
       },
+      recordUsageAdmitted: (counts, usedAt, shouldContinue) =>
+        recordMemoryUsageDeltas(
+          dir,
+          state.binding,
+          counts,
+          usedAt,
+          shouldContinue,
+        ),
       runConsolidation: (reason, run, signal) =>
         this.runLeasedConsolidation(scope, reason, run, signal),
     });

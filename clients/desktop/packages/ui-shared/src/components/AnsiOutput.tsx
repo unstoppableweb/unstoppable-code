@@ -12,6 +12,7 @@ import { AnsiUp } from 'ansi_up';
 import { ansiLineHtml } from './ansi-line-html';
 import { highlightAnsiHtml } from './ansi-search-highlight';
 import { REPLAY_BLOCK_CLASS } from '../lib/replay-privacy';
+import { OverlayScrollArea } from '../primitives/OverlayScrollArea';
 
 const NEAR_BOTTOM_THRESHOLD = 80;
 
@@ -53,15 +54,33 @@ export type AnsiOutputVariant = 'panel' | 'tail' | 'reader';
 
 /**
  * One surface for every log: the code-block fill with no outline. The host
- * chooses the panel's height; the panel always scrolls itself.
+ * chooses the panel's height; the panel always scrolls itself, in an overlay
+ * scroll region whose thumbs float over the lines.
  */
-const SURFACE_CLASS_NAME = 'overflow-auto bg-secondary font-mono fg-secondary';
+const SURFACE_CLASS_NAME = 'bg-secondary';
 
-const VARIANT_CLASS_NAMES: Record<AnsiOutputVariant, string> = {
-  panel: 'rounded-md p-3 text-2xs leading-5',
-  tail: 'rounded-sm p-3 text-2xs',
-  reader: 'px-5 py-4 text-xs',
+/** The lines' type and ink, on the scrolling text inside the surface. */
+const TEXT_CLASS_NAME = 'font-mono fg-secondary';
+
+/**
+ * Each variant's surface corner and its text inset and type. The inset sits
+ * on the text, so it scrolls with the lines while the corners stay put.
+ */
+const VARIANT_CLASS_NAMES: Record<
+  AnsiOutputVariant,
+  { readonly surface: string; readonly text: string }
+> = {
+  panel: { surface: 'rounded-md', text: 'p-3 text-2xs leading-5' },
+  tail: { surface: 'rounded-sm', text: 'p-3 text-2xs' },
+  reader: { surface: '', text: 'px-5 py-4 text-xs' },
 };
+
+/**
+ * The scroll thumb's distance from each end of its track: the 8px the native
+ * scrollbar track kept (`--canopy-scrollbar-track-end-inset`), which clears
+ * the panel's rounded corners.
+ */
+const THUMB_END_INSET_PX = 8;
 
 /** The 2xs line height and the tail's vertical padding (`p-3`, twice). */
 const TAIL_LINE_HEIGHT_REM = 0.75;
@@ -429,14 +448,15 @@ export function AnsiOutput({
     element.scrollTop = element.scrollHeight;
   }, [htmlLines, autoScroll]);
 
-  const surfaceClassName = `${SURFACE_CLASS_NAME} ${VARIANT_CLASS_NAMES[variant]}`;
+  const variantClassNames = VARIANT_CLASS_NAMES[variant];
+  const surfaceClassName = `${SURFACE_CLASS_NAME} ${variantClassNames.surface}`;
 
   if (lines.length === 0) {
     if (placeholder == null) return null;
     return (
       <div
         data-testid="ansi-output-empty"
-        className={`flex items-center justify-center ${surfaceClassName} ${className}`}
+        className={`flex items-center justify-center ${surfaceClassName} ${TEXT_CLASS_NAME} ${variantClassNames.text} ${className}`}
         style={style}
       >
         {placeholder}
@@ -450,15 +470,28 @@ export function AnsiOutput({
       ? { maxHeight: tailMaxHeight(maxRenderLines), ...style }
       : style;
 
+  // The panel draws its surface and takes the host's placement and height;
+  // the scroll region fills it. `min-w-0`: a scrolling panel could shrink in
+  // a flex row or grid below its longest line, and the surface keeps that.
   return (
     <div
-      ref={scrollRef}
-      onScroll={handleScroll}
-      data-testid="ansi-output"
-      className={`${REPLAY_BLOCK_CLASS} ${truncateLines ? 'whitespace-nowrap' : 'whitespace-pre-wrap break-words'} ${surfaceClassName} ${className}`}
+      className={`flex min-w-0 flex-col ${surfaceClassName} ${className}`}
       style={rootStyle}
     >
-      {renderedLines}
+      <OverlayScrollArea
+        className="min-h-0 flex-1"
+        horizontalScroll
+        viewportRef={scrollRef}
+        viewportProps={{ onScroll: handleScroll }}
+        thumbEndInset={THUMB_END_INSET_PX}
+      >
+        <div
+          data-testid="ansi-output"
+          className={`${REPLAY_BLOCK_CLASS} ${truncateLines ? 'whitespace-nowrap' : 'whitespace-pre-wrap break-words'} ${TEXT_CLASS_NAME} ${variantClassNames.text}`}
+        >
+          {renderedLines}
+        </div>
+      </OverlayScrollArea>
     </div>
   );
 }

@@ -1262,6 +1262,13 @@ jest.mock('../services/chat-state-service', () => ({
       return mockRunWithScopeActivity;
     },
   }),
+  // Today's rows admit main's service, so registration gets the same fake.
+  getAdmittedChatStateService: (): unknown =>
+    jest
+      .requireMock<{
+        getChatStateService: () => unknown;
+      }>('../services/chat-state-service')
+      .getChatStateService(),
 }));
 
 // Typed so specs can inspect the transition input without `any`.
@@ -1808,6 +1815,49 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
     userMessageId: 'composer-message',
     text: 'Run the checks',
   };
+
+  // CAN-10287: a worktree send records the turn a typed steer reads, as a
+  // Cowork send does: its request, with the instructions the session used
+  // rather than the renderer's copy.
+  it('records the turn a typed steer reads, with the session instructions (CAN-10287)', async () => {
+    const sessions = await import('@canopy/core-runtime/node/agent/session');
+    const capture = jest.spyOn(sessions, 'captureTypedSteerTurnModelConfig');
+    const sendMessage = jest.fn();
+    const session = { ...makeMockSession(), sendMessage };
+    mockedGetOrCreateSession.mockResolvedValue(session);
+    jest
+      .mocked(sessions.getSessionGlobalInstructionsSnapshot)
+      .mockReturnValue('Host-built instructions');
+    try {
+      await getHandler(IPC_CHANNELS.chatSendMessage)(
+        { sender: { id: 1 } },
+        {
+          ...send,
+          userMessageId: 'typed-steer-record',
+          model: 'claude-sonnet-4-6',
+          providerType: 'claude',
+          globalInstructionsSnapshot: 'Stale renderer copy',
+        },
+      );
+      expect(sendMessage).toHaveBeenCalled();
+      expect(capture).toHaveBeenCalledTimes(1);
+      expect(capture).toHaveBeenCalledWith(
+        session,
+        'typed-steer-record',
+        expect.anything(),
+        expect.objectContaining({
+          userMessageId: 'typed-steer-record',
+          model: 'claude-sonnet-4-6',
+          globalInstructionsSnapshot: 'Host-built instructions',
+        }),
+      );
+    } finally {
+      capture.mockRestore();
+      jest
+        .mocked(sessions.getSessionGlobalInstructionsSnapshot)
+        .mockReturnValue(undefined);
+    }
+  });
 
   // CAN-6986: a send the background service can't admit is refused before
   // anything about it is saved, so the composer takes the draft back.
@@ -9511,6 +9561,39 @@ describe('the portable launch of a worktree-path turn (CAN-8929)', () => {
       )
       .map(([, details]) => (isRecord(details) ? details.members : undefined));
   }
+
+  // CAN-10287: a dispatch that is not a desktop send (a hook) and a hidden
+  // continuation record their turn with no request, so a typed send never
+  // steers them.
+  it.each<[string, object]>([
+    ['a hook turn', { initiationSource: 'hook' }],
+    [
+      'a hidden continuation',
+      {
+        hiddenDeferredContinuation: true,
+        typedSteerRequest: {
+          projectId: 'proj',
+          worktreeId: 'worktree',
+          chatId: 'chat',
+          userMessageId: 'launch-message',
+          text: 'hello',
+          model: 'claude-sonnet-4-6',
+          providerType: 'claude',
+        },
+      },
+    ],
+  ])('%s records its turn without a request', async (_label, markers) => {
+    const sessions = await import('@canopy/core-runtime/node/agent/session');
+    const capture = jest.spyOn(sessions, 'captureTypedSteerTurnModelConfig');
+    try {
+      await launchOf(markers);
+      expect(capture).toHaveBeenCalledTimes(1);
+      expect(capture.mock.calls[0]?.[1]).toBe('launch-message');
+      expect(capture.mock.calls[0]?.[3]).toBeUndefined();
+    } finally {
+      capture.mockRestore();
+    }
+  });
 
   it.each([
     ['a worktree chat', {}, 'worktree'],

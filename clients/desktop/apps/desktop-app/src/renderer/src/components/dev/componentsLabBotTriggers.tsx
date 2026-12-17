@@ -1,4 +1,6 @@
-import { useMemo, useRef, useState, type JSX } from 'react';
+import { useMemo, useRef, useState, type JSX, type ReactNode } from 'react';
+import type { SlackInterestListedTerm } from '@canopy/protocol/remote-control/slack-interest-terms';
+import { SlackInterestTermsPanel } from '@canopy/ui-app/orchestrator/SlackInterestTermsPanel';
 import type {
   AccountLinearLabels,
   AccountLinearLinks,
@@ -173,6 +175,55 @@ function useLabLinearConnection(
   };
 }
 
+/** A Bot's Slack terms, every origin, enough to wrap (CAN-10305). */
+const LAB_SLACK_TERMS: readonly SlackInterestListedTerm[] = [
+  { text: 'Design Review', kind: 'name', origin: 'botName' },
+  {
+    text: 'Mockups and visual design reviews.',
+    kind: 'phrase',
+    origin: 'botDescription',
+  },
+  { text: 'canopy', kind: 'name', origin: 'project' },
+  { text: 'canopy-docs', kind: 'name', origin: 'repo' },
+  { text: '#14112', kind: 'id', origin: 'pullRequest' },
+  { text: 'CAN-10305', kind: 'id', origin: 'issue' },
+  { text: 'Polish the settings dialog', kind: 'phrase', origin: 'pullRequest' },
+  { text: 'Slack as the first Triggers tab', kind: 'phrase', origin: 'issue' },
+  { text: 'design-system', kind: 'name', origin: 'repo' },
+];
+
+/** The Bot's Slack settings over in-memory terms; Remove takes a moment. */
+function LabSlackTerms({
+  id,
+  initial,
+}: {
+  readonly id: string;
+  readonly initial: readonly SlackInterestListedTerm[];
+}): JSX.Element {
+  const [terms, setTerms] = useState(initial);
+  const [removing, setRemoving] = useState<string | null>(null);
+  return (
+    <SlackInterestTermsPanel
+      agent={{ kind: 'bot', botId: 'bot_01jabcdefghjkmnpqrstvwxyz9' }}
+      controls={{
+        view: { status: 'terms', terms },
+        loading: false,
+        removing,
+        removeFailure: null,
+        remove: (text): void => {
+          setRemoving(text);
+          window.setTimeout(() => {
+            setTerms((current) => current.filter((t) => t.text !== text));
+            setRemoving(null);
+          }, 400);
+        },
+        retry: (): void => setTerms(initial),
+      }}
+      testIdPrefix={`lab-${id}`}
+    />
+  );
+}
+
 function TriggersSample({
   botId,
   initial,
@@ -182,6 +233,7 @@ function TriggersSample({
   linearState,
   refusal = null,
   botName = BOT_NAME,
+  slack = null,
 }: {
   readonly botId: string;
   readonly initial: BotTriggerSettings | null;
@@ -191,6 +243,7 @@ function TriggersSample({
   readonly linearState?: LinearConnectionState;
   readonly refusal?: LinearConnectRefusal | null;
   readonly botName?: string;
+  readonly slack?: ReactNode;
 }): JSX.Element {
   const [triggers, setTriggers] = useState(initial);
   const { linear, ensured } = useLabLinearConnection(linearState, refusal);
@@ -238,6 +291,7 @@ function TriggersSample({
           ? { linearLabels: ['design', 'needs-design-review'] }
           : { linear })}
         webhook={webhook}
+        slack={slack}
         testIdPrefix={`lab-${botId}`}
       />
     </div>
@@ -378,6 +432,23 @@ export function BotTriggersSpecimen(): JSX.Element {
       </SpecimenCell>
       <SpecimenCell label="Every source set up">
         <TriggersSample botId="lab-triggers-all" initial={ALL_SET_UP} />
+      </SpecimenCell>
+      <SpecimenCell label="Slack first, then every source">
+        <TriggersSample
+          botId="lab-triggers-slack"
+          initial={ALL_SET_UP}
+          slack={<LabSlackTerms id="slack-first" initial={LAB_SLACK_TERMS} />}
+        />
+      </SpecimenCell>
+      <SpecimenCell label="Slack alone (release flag off)">
+        <div className="w-full max-w-xl">
+          <LabSlackTerms id="slack-alone" initial={LAB_SLACK_TERMS} />
+        </div>
+      </SpecimenCell>
+      <SpecimenCell label="Slack: no terms">
+        <div className="w-full max-w-xl">
+          <LabSlackTerms id="slack-empty" initial={[]} />
+        </div>
       </SpecimenCell>
       <SpecimenCell label="A save failed">
         <TriggersSample

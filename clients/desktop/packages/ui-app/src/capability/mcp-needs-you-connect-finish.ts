@@ -5,7 +5,7 @@ import type { McpNeedsYouAccount } from './mcp-needs-you-model';
 import type {
   McpNeedsYouHost,
   McpNeedsYouUseHereResult,
-} from './McpNeedsYouSection';
+} from './mcp-needs-you-host';
 
 /** How long a Connect waits for its sign-in: the OAuth flow's window. */
 export const CONNECT_FINISH_WINDOW_MS = 10 * 60_000;

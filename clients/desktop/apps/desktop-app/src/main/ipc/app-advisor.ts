@@ -335,11 +335,15 @@ const creatorClaimedRelays = new WeakSet<AppAdvisorRendererToolRequest>();
  * is the only authority: it must still be pending (or fenced after a timeout,
  * as it may still be running), be a Bot-attributed create delivered to that
  * same window, and not have stamped a creator yet. Anything else gives none.
+ * CAN-10290 S2a: `botHoldable` says, from the same record, whether the
+ * create waits at the Bot's work limit instead of being refused: every
+ * relayed create but `create_from_link` with a `prompt`, whose window sends
+ * the prompt itself (S2b).
  */
 export function relayedActionCreator(
   reference: unknown,
   senderId: number,
-): TaskCreator | undefined {
+): { createdBy: TaskCreator; botHoldable?: true } | undefined {
   if (
     !isRecord(reference) ||
     typeof reference.requestId !== 'string' ||
@@ -367,7 +371,14 @@ export function relayedActionCreator(
   )
     return undefined;
   creatorClaimedRelays.add(request);
-  return creatingBot(request.originProjectId);
+  const createdBy = creatingBot(request.originProjectId);
+  if (!createdBy) return undefined;
+  const action = request.action;
+  const prompted =
+    action.type === 'worktree.create_from_link' &&
+    'prompt' in action &&
+    action.prompt !== undefined;
+  return prompted ? { createdBy } : { createdBy, botHoldable: true };
 }
 
 let latestUiState: AppAdvisorUiStateEnvelope | null = null;

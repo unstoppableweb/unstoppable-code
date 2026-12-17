@@ -1,4 +1,6 @@
+import { foregroundTurnUserMessageId } from '@canopy/agent-transcript/turn';
 import { recordStaleWork } from '@canopy/desktop-shared/node/work-counters';
+import type { ChatTurnStateChange } from './chat-turn-state-handoff';
 
 const INVALIDATION_DELAY_MS = 50;
 
@@ -30,6 +32,7 @@ const STALE_REQUEST_KEYS = {
   'structural.space-notification-policy':
     'request.structural.space-notification-policy',
   'chat.session-activity': 'request.chat.session-activity',
+  'chat.running-turn': 'request.chat.running-turn',
   'chat.input-delivery': 'request.chat.input-delivery',
   'chat.plan-revision-ready': 'request.chat.plan-revision-ready',
   'pipeline.lifecycle': 'request.pipeline.lifecycle',
@@ -109,4 +112,26 @@ export function cancelDesktopSessionSnapshotInvalidation(): void {
     staleTimer = null;
   }
   staleListeners.clear();
+}
+
+/**
+ * Stales the snapshot when a chat's foreground turn starts, gets its user
+ * message bound, or ends (CAN-10289). A Cowork chat's summary names that
+ * message so another device's typed send can steer the turn, and session
+ * activity alone can rebuild the snapshot before the turn state names it.
+ */
+export function staleSnapshotOnRunningTurnChange(chatState: {
+  onTurnStateChange(
+    listener: (change: ChatTurnStateChange) => void,
+  ): () => void;
+}): () => void {
+  const running = new Map<string, string>();
+  return chatState.onTurnStateChange(({ scope, state }) => {
+    const key = `${scope.projectId}/${scope.worktreeId}/${scope.chatId}`;
+    const turnId = foregroundTurnUserMessageId(state);
+    if (running.get(key) === turnId) return;
+    if (turnId === undefined) running.delete(key);
+    else running.set(key, turnId);
+    requestDesktopSessionSnapshotInvalidation('chat.running-turn');
+  });
 }

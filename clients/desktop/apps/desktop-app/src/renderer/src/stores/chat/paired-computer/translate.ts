@@ -11,6 +11,7 @@ import {
   isDeliveryEditToken,
   isQueuedMessageSteerRefusal,
   type RemoteControlChatTabPluginSelections,
+  type SendWhileRunning,
 } from '@canopy/protocol/remote-control/shell';
 import {
   CardStateV2Schema,
@@ -112,6 +113,8 @@ export type PairedSendCommandEnvelope = ChatCommandEnvelope<{
   chatId: string;
   userMessageId: string;
   text: string;
+  sendWhileRunning?: 'steer';
+  steerTurnId?: string;
 }>;
 
 export interface PairedExactCancelRequest {
@@ -3000,13 +3003,18 @@ export function generateOneWindowId(): string {
 
 /**
  * Builds the exact `chat:command` envelope allowed by `ONE_WINDOW_CHAT_COMMAND_FIELDS`
- * (`chat.send_message` with text only; no origin, no revision guards, no settings).
+ * (`chat.send_message` with text only; no origin, no revision guards, no settings),
+ * plus a request to steer the running turn when the send asked for one
+ * (CAN-10289). Main leaves that out toward a computer that did not announce
+ * `steerIntent`.
  */
 export function buildOneWindowSendCommandEnvelope(input: {
   readonly target: PairedDeviceTarget;
   readonly text: string;
   readonly userMessageId?: string;
   readonly commandId?: string;
+  readonly sendWhileRunning?: SendWhileRunning;
+  readonly steerTurnId?: string;
 }): PairedSendCommandEnvelope {
   const { target, text } = input;
   if (text.length === 0 || text.length > MAX_ONE_WINDOW_SEND_TEXT_LENGTH) {
@@ -3030,6 +3038,12 @@ export function buildOneWindowSendCommandEnvelope(input: {
       chatId: target.chatId,
       userMessageId,
       text,
+      // The one-window shape: an ID-sized turn id, or no request at all.
+      ...(input.sendWhileRunning === 'steer' &&
+      typeof input.steerTurnId === 'string' &&
+      isHostedId(input.steerTurnId)
+        ? { sendWhileRunning: 'steer', steerTurnId: input.steerTurnId }
+        : {}),
     },
   };
 }

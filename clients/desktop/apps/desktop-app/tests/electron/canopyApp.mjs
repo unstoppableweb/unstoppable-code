@@ -353,18 +353,6 @@ export class CanopyAppDriver {
     await this.expectPluginsPage();
   }
 
-  /** Open combined Workflows and reveal the viewer's actual shared rows. */
-  async openSharedByMeAutomations() {
-    await this.openPluginsPage();
-    await this.window.getByTestId('plugins-type-tab-workflow').click();
-    await expect(
-      this.window.getByTestId('plugins-type-tab-workflow'),
-    ).toHaveAttribute('aria-selected', 'true');
-    await this.window
-      .getByTestId('customize-section-shared-by-me')
-      .scrollIntoViewIfNeeded();
-  }
-
   async openAuditPage() {
     await this.window.getByTestId('sidebar-nav-audit').click();
     await this.expectAuditPage();
@@ -395,20 +383,6 @@ export class CanopyAppDriver {
     await this.openWorkflowsTab('workflows');
   }
 
-  /**
-   * Opens Marketplace › Agents (CAN-4266: local agents moved here when the
-   * Agents page retired).
-   * From an open detail too: the current Customize row returns to its root.
-   */
-  async openMarketplaceAgents() {
-    await this.openPluginsPage();
-    await expect(
-      this.window.getByTestId('plugins-entry-detail-page'),
-    ).toHaveCount(0);
-    await this.window.getByTestId('plugins-type-tab-agent').click();
-    await this.expectMarketplaceAgents();
-  }
-
   async createMarketplaceAgent() {
     await this.window.getByTestId('plugins-add-custom-menu').click();
     await this.window.getByTestId('plugins-add-custom-agent').click();
@@ -430,7 +404,7 @@ export class CanopyAppDriver {
     await this.window.getByTestId('local-agent-detail-delete').click();
   }
 
-  /** An agent created from Add custom lands on its own detail. */
+  /** An agent created from the Add menu lands on its own detail. */
   async expectCreatedLocalAgentDetail(agentId) {
     const detail = this.window.getByTestId('local-agent-marketplace-detail');
     await expect(detail).toContainText(agentId);
@@ -438,7 +412,7 @@ export class CanopyAppDriver {
   }
 
   /**
-   * Any item created from Add custom (skill, collection, MCP server) lands on
+   * Any item created from the Add menu (skill, collection, MCP server) lands on
    * its own Customize detail, the page a click on its row opens.
    */
   async expectCreatedCustomizeDetail(name) {
@@ -749,14 +723,6 @@ export class CanopyAppDriver {
     ).toBeVisible();
   }
 
-  /** Assert the Marketplace is open on its Agents tab. */
-  async expectMarketplaceAgents() {
-    await this.expectPluginsPage();
-    await expect(
-      this.window.getByTestId('plugins-type-tab-agent'),
-    ).toHaveAttribute('aria-selected', 'true');
-  }
-
   async expectRemoteControlModal() {
     await expect(this.window.getByTestId('remote-control-modal')).toBeVisible();
     await expect(
@@ -767,30 +733,24 @@ export class CanopyAppDriver {
     ).toBeVisible();
   }
 
-  /** Legacy type names normalize to Customize tabs and their Installed section. */
+  /**
+   * Legacy names open Marketplaces or Customize's Installed tab; an item
+   * type is a tick in the Filter menu now, not a tab.
+   */
   async expectPluginsTab(tab) {
-    const targets = {
-      installed: 'all',
-      marketplace: 'sources',
-      marketplaces: 'sources',
-      skills: 'skill',
-      mcp: 'app',
-      collections: 'collection',
-      bundles: 'collection',
-    };
-    const target = targets[tab];
-    if (!target) throw new Error(`Unknown Customize tab: ${tab}`);
+    const sources = tab === 'marketplace' || tab === 'marketplaces';
     await this.expectPluginsPage();
+    if (sources) {
+      await expect(
+        this.window.getByTestId('marketplace-sources'),
+      ).toBeVisible();
+      return;
+    }
     await expect(
-      this.window.getByTestId(`plugins-type-tab-${target}`),
+      this.window
+        .getByTestId('customize-mode-tabs')
+        .getByRole('tab', { name: /^Installed/ }),
     ).toHaveAttribute('aria-selected', 'true');
-    await expect(
-      this.window.getByTestId(
-        target === 'sources'
-          ? 'marketplace-sources'
-          : 'customize-section-installed',
-      ),
-    ).toBeVisible();
   }
 
   async expectSettingsSection(section) {

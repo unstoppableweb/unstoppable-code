@@ -2,9 +2,14 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import { join } from 'node:path';
 import type { ChatSendMessageRequest } from '@canopy/desktop-shared/types';
-import { STANDALONE_CHAT_PROJECT_ID } from '@canopy/protocol/chat-targets';
+import {
+  APP_ADVISOR_PROJECT_ID,
+  BOT_PROJECT_ID_PREFIX,
+  STANDALONE_CHAT_PROJECT_ID,
+} from '@canopy/protocol/chat-targets';
 import { scanInterruptedWork } from '../lib/interrupted-work-scan-worker';
 import { createWorkspaceStartupBarrier } from '../lib/workspace-startup';
+import { registerWorkspaceTypes } from '../lib/workspace-registry';
 import {
   createQueueHarness,
   queuedRequest,
@@ -261,6 +266,8 @@ describe('queued chats recover at startup (CAN-4112)', () => {
   });
 });
 
+const CUSTOM_BOT = `${BOT_PROJECT_ID_PREFIX}01hzzzzzzzzzzzzzzzzzzzzzzz`;
+
 describe('steer by default for typed Cowork sends (CAN-8967)', () => {
   const cowork = {
     projectId: STANDALONE_CHAT_PROJECT_ID,
@@ -475,16 +482,134 @@ describe('steer by default for typed Cowork sends (CAN-8967)', () => {
     expect(composer).toEqual([cowork.chatId, cowork.chatId, cowork.chatId]);
   });
 
-  it('R1 admission: a Worktree chat stays queued', async () => {
-    const harness = createQueueHarness({ typedSteeringEnabled: () => true });
-    const steer = jest.spyOn(harness.service, 'steer');
-    await harness.service.submit(queuedRequest(target, 'turn-1'), 'desktop');
-    await harness.flush();
-    await harness.service.submit({ ...typed('typed'), ...target }, 'desktop');
-    await harness.flush();
-    expect(steer).not.toHaveBeenCalled();
-    expect(rowsOf(harness, 'ws-1')).toEqual([['typed', undefined]]);
+  // CAN-10287: a worktree chat of a registered Code project asks to steer
+  // like a Cowork chat; a project the sidebar never registered stays queued.
+  it.each<{
+    name: string;
+    type?: 'single-repo' | 'multi-repo';
+    expected: unknown[][];
+    steers: number;
+  }>([
+    {
+      name: 'a single-repo worktree chat asks to steer',
+      type: 'single-repo',
+      expected: [['typed', 'steer_unavailable']],
+      steers: 1,
+    },
+    {
+      name: 'a multi-repo worktree chat asks to steer',
+      type: 'multi-repo',
+      expected: [['typed', 'steer_unavailable']],
+      steers: 1,
+    },
+    {
+      name: 'an unregistered project stays queued',
+      expected: [['typed', undefined]],
+      steers: 0,
+    },
+  ])('R1 admission: $name', async (row) => {
+    registerWorkspaceTypes(
+      new Map(row.type ? [[target.projectId, row.type]] : []),
+    );
+    try {
+      const harness = createQueueHarness({ typedSteeringEnabled: () => true });
+      const steer = jest
+        .spyOn(harness.service, 'steer')
+        .mockResolvedValue('applied');
+      await harness.service.submit(queuedRequest(target, 'turn-1'), 'desktop');
+      await harness.flush();
+      await harness.service.submit({ ...typed('typed'), ...target }, 'desktop');
+      await harness.flush();
+      expect(steer).toHaveBeenCalledTimes(row.steers);
+      if (row.steers)
+        expect(steer.mock.calls[0]?.[5]?.steerTurnId).toBe('turn-1');
+      expect(rowsOf(harness, target.projectId)).toEqual(row.expected);
+    } finally {
+      registerWorkspaceTypes(new Map());
+    }
   });
+
+  // CAN-8542, CAN-10288: every Bot's chats take the typed path; another
+  // Bot's message to a Bot chat stays queued.
+  it.each<{
+    name: string;
+    projectId: string;
+    sent?: Partial<ChatSendMessageRequest>;
+    expected: unknown[];
+    steers: number;
+  }>([
+    {
+      name: "an Orchestrator chat's typed send asks to steer",
+      projectId: APP_ADVISOR_PROJECT_ID,
+      expected: [['typed', 'steer_unavailable']],
+      steers: 1,
+    },
+    {
+      name: "a custom Bot chat's typed send asks to steer",
+      projectId: CUSTOM_BOT,
+      expected: [['typed', 'steer_unavailable']],
+      steers: 1,
+    },
+    {
+      name: "another Bot's message to a custom Bot chat stays queued",
+      projectId: CUSTOM_BOT,
+      sent: {
+        agentSent: {
+          kind: 'external_agent',
+          connectionId: '123e4567-e89b-42d3-a456-426614174000',
+          clientName: 'Another Bot',
+          verified: true,
+          userId: '123e4567-e89b-42d3-a456-426614174001',
+        },
+      },
+      expected: [['typed', undefined]],
+      steers: 0,
+    },
+  ])('R1 admission: $name', async ({ projectId, sent, expected, steers }) => {
+    const harness = createQueueHarness({ typedSteeringEnabled: () => true });
+    const steer = jest
+      .spyOn(harness.service, 'steer')
+      .mockResolvedValue('applied');
+    const bot = { ...cowork, projectId };
+    await harness.service.submit(queuedRequest(bot, 'turn-1'), 'desktop');
+    await harness.flush();
+    await harness.service.submit(
+      { ...typed('typed'), ...bot, ...sent },
+      'desktop',
+    );
+    await harness.flush();
+    expect(steer).toHaveBeenCalledTimes(steers);
+    expect(rowsOf(harness, projectId)).toEqual(expected);
+  });
+
+  // CAN-10289: a send from another computer or the web, held to its pairing
+  // check, takes the same admission as one typed here: it steers once while
+  // the check holds, and stays queued when it names another turn.
+  it.each([
+    { name: 'it names the running turn', turn: 'turn-1', steers: 1 },
+    { name: 'it names another turn', turn: 'turn-0', steers: 0 },
+  ])(
+    'R1 admission: a paired send steers as a local one: $name',
+    async (row) => {
+      const harness = createQueueHarness({ typedSteeringEnabled: () => true });
+      const steer = jest
+        .spyOn(harness.service, 'steer')
+        .mockResolvedValue('applied');
+      await harness.service.submit(queuedRequest(cowork, 'turn-1'), 'desktop');
+      await harness.flush();
+      await harness.service.submit(
+        typed('typed', { remoteInput: true, steerTurnId: row.turn }),
+        'desktop',
+        undefined,
+        { canCommit: () => true },
+      );
+      await harness.flush();
+      expect(steer).toHaveBeenCalledTimes(row.steers);
+      expect(rowsOf(harness, STANDALONE_CHAT_PROJECT_ID)).toEqual([
+        ['typed', 'steer_unavailable'],
+      ]);
+    },
+  );
 
   // R4: the typed row stays in every queue save until the claim that creates
   // its delivery attempt takes it out. A send saved during the steer's checks

@@ -4,7 +4,7 @@ import { botModeNudgeFor } from '@canopy/protocol/bots/bot-mode-nudge';
 import {
   BotModeDialog,
   BotModeNudgeCard,
-  BotModeNudgeSwitchedLine,
+  BotModeChangedLine,
 } from '@canopy/ui-app/bots';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { useCustomBotForProject } from '@/components/bots/useBotWorkspace';
@@ -31,12 +31,17 @@ import { saveDesktopBotMode } from '@/lib/bots/desktop-bots-client';
  * rows' list (the strip beside it keeps that list read); `botModeNudgeFor`
  * decides the card from them, the badge's own mode read and the Not now
  * marks. Nothing shows where the rows don't (Labs Bots and Bot modes on,
- * this computer's own window).
+ * this computer's own window). CAN-10204: once it switched the Bot, main
+ * has recorded "Mode changed to Autopilot by you." in the Bot's Primary chat,
+ * so the card leaves nothing there and a line of its own in any other chat.
  */
 export const DesktopBotModeNudge = memo(function DesktopBotModeNudge({
   chat,
+  isPrimary,
 }: {
   readonly chat: BotApprovalChat;
+  /** Whether this chat is the Bot's Primary, where the row is recorded. */
+  readonly isPrimary: boolean;
 }): JSX.Element | null {
   const enabled =
     useBotApprovalRowsEnabled() &&
@@ -50,6 +55,7 @@ export const DesktopBotModeNudge = memo(function DesktopBotModeNudge({
       chatId={chat.chatId}
       botId={bot.botId}
       botName={bot.name}
+      isPrimary={isPrimary}
     />
   );
 });
@@ -58,10 +64,12 @@ function DesktopBotModeNudgeBody({
   chatId,
   botId,
   botName,
+  isPrimary,
 }: {
   readonly chatId: string;
   readonly botId: string;
   readonly botName: string;
+  readonly isPrimary: boolean;
 }): JSX.Element | null {
   const mode = useDesktopBotMode(botId, true);
   const rows = useBotApprovalChatRows(chatId);
@@ -132,10 +140,12 @@ function DesktopBotModeNudgeBody({
   ) : null;
 
   if (rows.nudgeSwitched)
-    return (
+    return isPrimary ? (
+      dialog
+    ) : (
       <>
         <div className="py-2">
-          <BotModeNudgeSwitchedLine />
+          <BotModeChangedLine mode="autopilot" announce />
         </div>
         {dialog}
       </>

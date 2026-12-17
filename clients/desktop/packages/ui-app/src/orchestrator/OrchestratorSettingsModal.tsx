@@ -46,8 +46,19 @@ export interface OrchestratorSettingsModalProps {
   readonly defaultsLabel?: string;
   /** An action above the instructions editor ("Insert orchestration guidance"). */
   readonly instructionsAction?: ReactNode;
-  /** A custom Bot's Triggers tab (CAN-10216); absent, no Triggers tab. */
-  readonly triggers?: ReactNode;
+  /**
+   * A custom Bot's Triggers tab (CAN-10216), given the Slack settings to
+   * show as its first tab, or `null` when there are none (CAN-10305).
+   * Absent, Triggers shows only Slack, and only with `slackPlacement`
+   * `'triggers'`.
+   */
+  readonly triggers?: (slack: ReactNode | null) => ReactNode;
+  /**
+   * Where the Slack settings show: their own tab (the Orchestrator, and a
+   * Bot without a Triggers tab), or inside Triggers (a custom Bot's
+   * editable settings, CAN-10305). Their own tab when absent.
+   */
+  readonly slackPlacement?: 'tab' | 'triggers';
   /** More under Advanced, after retention (a custom Bot's Delete). */
   readonly advancedExtra?: ReactNode;
   /**
@@ -104,6 +115,7 @@ export function OrchestratorSettingsModal({
   defaultsLabel,
   instructionsAction,
   triggers,
+  slackPlacement = 'tab',
   advancedExtra,
   slackAgent,
   testIdPrefix: prefix,
@@ -142,13 +154,18 @@ export function OrchestratorSettingsModal({
   // Not yet listening, the tab is only its connection row: without a host
   // that supplies one, it would be a dead end.
   const connectionSlot = useSlackConnectionSlot();
+  const slackShown =
+    slack.view.status !== 'hidden' &&
+    (slack.view.status !== 'notListening' || connectionSlot !== null);
+  // The one place Slack's placement is decided (CAN-10305): its own tab, or
+  // inside Triggers, which then shows even without trigger sources (the
+  // release flag off) so Slack is never lost.
+  const slackInTriggers = slackPlacement === 'triggers' && slackShown;
   const tabs = TABS.filter(
     (tab) =>
       (sections === undefined || sections.includes(tab.id)) &&
-      (tab.id !== 'triggers' || triggers !== undefined) &&
-      (tab.id !== 'slack' ||
-        (slack.view.status !== 'hidden' &&
-          (slack.view.status !== 'notListening' || connectionSlot !== null))),
+      (tab.id !== 'triggers' || triggers !== undefined || slackInTriggers) &&
+      (tab.id !== 'slack' || (slackPlacement === 'tab' && slackShown)),
   ).map((tab) =>
     tab.id === 'defaults' && defaultsLabel !== undefined
       ? { ...tab, label: defaultsLabel }
@@ -160,6 +177,14 @@ export function OrchestratorSettingsModal({
   const activeTab = tabs.some((tab) => tab.id === chosenTab)
     ? chosenTab
     : (tabs[0]?.id ?? 'defaults');
+  const slackPanel =
+    slackAgent === undefined ? null : (
+      <SlackInterestTermsPanel
+        agent={slackAgent}
+        controls={slack}
+        testIdPrefix={prefix}
+      />
+    );
   const workflows =
     workflowCount > 0 ? (
       <p
@@ -232,14 +257,12 @@ export function OrchestratorSettingsModal({
               />
             ))
           : null}
-        {contentReady && activeTab === 'slack' && slackAgent !== undefined ? (
-          <SlackInterestTermsPanel
-            agent={slackAgent}
-            controls={slack}
-            testIdPrefix={prefix}
-          />
-        ) : null}
-        {contentReady && activeTab === 'triggers' ? triggers : null}
+        {contentReady && activeTab === 'slack' ? slackPanel : null}
+        {contentReady && activeTab === 'triggers'
+          ? triggers === undefined
+            ? slackPanel
+            : triggers(slackInTriggers ? slackPanel : null)
+          : null}
         {contentReady && activeTab === 'advanced' ? (
           <Stack gap="group">
             <OrchestratorRetentionCard

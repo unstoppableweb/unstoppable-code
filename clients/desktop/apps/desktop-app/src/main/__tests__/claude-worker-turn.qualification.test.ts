@@ -1346,6 +1346,52 @@ describe('claude sessions on the local worker', () => {
     }
   });
 
+  // CAN-10286: a typed steer joins a Claude turn only on the settings that
+  // turn applies. The session reports them for its running user turn alone,
+  // live (Claude applies a thinking change to the running query at once), and
+  // nothing once the turn has ended.
+  it('reports the running user turn its live settings, and nothing for another turn or after it ends', async () => {
+    const finishQuery = createGate();
+    scriptQuery(async function* (input) {
+      const prompt = await input.next();
+      if (prompt.done) return;
+      yield initFrame('applied', prompt.value);
+      await finishQuery.promise;
+      yield {
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        result: 'done',
+        user_message_uuid: readString(prompt.value, 'uuid'),
+      };
+    });
+    const log = eventLog();
+    const session = await openSession('claude', 'applied', log.onEvent, {
+      thinkingLevel: 'medium',
+    });
+    try {
+      expect(session.getTypedSteerAppliedSettings?.('root-1')).toBeUndefined();
+      sendInTurn(session, 'Start a long turn', 'root-1');
+      await flushUntil(() => log.seen(isType('system')));
+      expect(session.getTypedSteerAppliedSettings?.('root-1')).toEqual({
+        provider: 'claude',
+        thinkingLevel: 'medium',
+        aiCreditsRouted: false,
+      });
+      expect(session.getTypedSteerAppliedSettings?.('root-2')).toBeUndefined();
+      await session.setThinkingLevel('low');
+      expect(
+        session.getTypedSteerAppliedSettings?.('root-1')?.thinkingLevel,
+      ).toBe('low');
+      finishQuery.release();
+      await flushUntil(() => log.seen(isType('result')));
+      expect(session.getTypedSteerAppliedSettings?.('root-1')).toBeUndefined();
+    } finally {
+      finishQuery.release();
+      await session.destroy();
+    }
+  });
+
   it('a Stop interrupts the Claude query once and the turn settles cancelled', async () => {
     const initAdmitted = createGate();
     const interrupted = createGate();

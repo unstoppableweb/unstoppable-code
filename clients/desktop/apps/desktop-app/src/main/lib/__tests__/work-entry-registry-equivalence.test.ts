@@ -62,12 +62,18 @@ import {
   type WorkEntryRegistryReconciliation,
   type WorkEntryReorderOutcome,
   type WorkEntryRepository,
+  withWorkEntryRegistryLock,
 } from '@canopy/core-runtime/node/work-entries';
+import {
+  removeWorkspaceDirectoryAfterRecordRemoval,
+  removeWorkspaceNonW5Children,
+} from '../w5-workspace-directory-removal';
 import type * as CorePlatform from '@canopy/core-platform';
 import * as DaemonAccess from '../../canopy-runtime/electron-daemon-access';
 import * as DaemonHealth from '../../canopy-runtime/electron-daemon-health';
 import * as AgentHostRoute from '@canopy/desktop-shared/node/agent-host-route/selector';
 import * as AtomicFile from '../atomic-file';
+import * as BotEntryGuard from '../../bots/bot-entry-guard';
 import * as SidebarItemGroups from '../sidebar-item-groups';
 import {
   beginWorkspaceRegistryRead,
@@ -5847,4 +5853,74 @@ describe('standalone-chat archive reads stay in process (CAN-9199 S37, CAN-8398)
       expect(filesContext).not.toHaveBeenCalled();
     },
   );
+});
+
+describe('the cross-process registry lock in Electron main (CAN-9912)', () => {
+  const LOCK = '.work-entries.json.lock';
+  const deadOwner = JSON.stringify({
+    pid: 2 ** 22 + 7,
+    token: 'x',
+    createdAt: 0,
+  });
+
+  test('main waits for another holder of the lockfile, then writes and releases it', async () => {
+    const ws = workspace('cowork');
+    const rows = ['a', 'b'].map((id) => ({ id, createdAt: T0 }));
+    await seed(ws, bytes(rows));
+    let release = (): void => undefined;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let entered = (): void => undefined;
+    const holding = new Promise<void>((resolve) => (entered = resolve));
+    // core-daemon's registry writer: a second taker of the same lockfile.
+    const peer = withWorkEntryRegistryLock(registryPath(ws), async (held) => {
+      expect(held).toBe(true);
+      entered();
+      await gate;
+    });
+    await holding;
+    const reorder = reorderWorkEntries(ws.id, ['b', 'a']);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(await raw(ws)).toBe(bytes(rows));
+    release();
+    await peer;
+    await reorder;
+    expect(await raw(ws)).toBe(bytes([rows[1], rows[0]]));
+    expect(await readdir(ws.root)).toEqual(['work-entries.json']);
+  });
+
+  test('a refused Bot store still answers a transaction that writes nothing, and refuses its first write', async () => {
+    const ws = workspace('cowork');
+    const a = { id: 'a', createdAt: T0 };
+    await seed(ws, bytes([a]));
+    jest
+      .spyOn(BotEntryGuard, 'guardBotStorageFile')
+      .mockRejectedValue(new Error('Bot storage refused'));
+    await appendWorkEntryRows(ws.id, [a]);
+    expect(
+      await rejection(appendWorkEntryRows(ws.id, [{ id: 'b', createdAt: T1 }])),
+    ).toBe('Bot storage refused');
+    expect(await raw(ws)).toBe(bytes([a]));
+    expect(await readdir(ws.root)).toEqual(['work-entries.json']);
+  });
+
+  test('workspace purge keeps the lock until the index removal commits; the folder stage then drops it under the lock', async () => {
+    const ws = workspace('cowork');
+    await seed(ws, bytes([{ id: 'a', createdAt: T0 }]));
+    const staged = `${LOCK}-${randomUUID()}.tmp`;
+    await writeFile(join(ws.root, LOCK), deadOwner);
+    await writeFile(join(ws.root, staged), deadOwner);
+    await writeFile(join(ws.root, 'notes.txt'), 'x');
+    await removeWorkspaceNonW5Children(ws.id);
+    // A peer's lock is never pulled out from under its transaction.
+    expect((await readdir(ws.root)).sort()).toEqual([LOCK, staged].sort());
+    // A crashed owner's staged record is its own leak; the dead lock is not.
+    await rm(join(ws.root, staged));
+    await removeWorkspaceDirectoryAfterRecordRemoval(ws.id);
+    expect(
+      await access(ws.root).then(
+        () => true,
+        () => false,
+      ),
+    ).toBe(false);
+  });
 });

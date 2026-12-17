@@ -9,7 +9,7 @@ import {
 } from './unifiedPluginEntries';
 
 /**
- * An item the user just created from Customize > Add custom, named by what
+ * An item the user just created from Customize's Add menu, named by what
  * its create dialog learns on success.
  */
 export type CreatedCustomItem =
@@ -71,7 +71,7 @@ export function findCreatedCustomEntry(
 }
 
 /**
- * After a successful create from Customize > Add custom, opens the new item's
+ * After a successful create from Customize's Add menu, opens the new item's
  * detail the way clicking its row does, so the user
  * sees where it went. The host passes its row-click handler; the item opens
  * as soon as the host's list includes it, once, and never after

@@ -40,9 +40,12 @@ import { daemonName } from '@canopy/protocol/brand';
 
 declare const __CANOPY_SIGNING_TEAM_ID__: string | undefined;
 
+// CAN-9055 B3: off again while internal build 642's boot failures are
+// diagnosed. With the role off no launch passes the channel, so the daemon's
+// copy never runs.
 export const ELECTRON_MIGRATION_ROLE = Object.freeze({
-  enabled: true,
-  reason: 'device-key-copy',
+  enabled: false,
+  reason: 'device-key-copy-paused',
 } as const);
 
 /** This build's compiled product flavor; none when it can't be read. */
@@ -93,6 +96,41 @@ async function realPath(path: string): Promise<string | undefined> {
   }
 }
 
+/**
+ * Why packagedDaemonMigration answered as it did, closed codes only
+ * (CAN-9055, after internal build 642's launches failed unexplained).
+ */
+export type PackagedDaemonMigrationOutcome =
+  | {
+      readonly outcome:
+        | 'role-off'
+        | 'flavor'
+        | 'platform'
+        | 'unpackaged'
+        | 'no-team'
+        | 'bundle-layout'
+        | 'bin-override'
+        | 'seal-no-answer'
+        | 'ready';
+    }
+  | {
+      readonly outcome: 'seal-refused';
+      readonly reason: 'seal' | 'requirement' | 'unavailable' | 'unknown';
+    };
+
+const SEAL_REFUSALS = ['seal', 'requirement', 'unavailable'] as const;
+
+/** A refused sealed read's closed reason. */
+function sealRefusal(
+  read: object,
+): Extract<PackagedDaemonMigrationOutcome, { outcome: 'seal-refused' }> {
+  const reason: unknown = 'reason' in read ? read.reason : undefined;
+  return {
+    outcome: 'seal-refused',
+    reason: SEAL_REFUSALS.find((each) => each === reason) ?? 'unknown',
+  };
+}
+
 /** What a migration launch authenticates the daemon by (CAN-9055). */
 export interface ElectronMigrationDaemonFacts {
   readonly peerIdentity: PeerIdentityServices;
@@ -118,6 +156,7 @@ export async function packagedDaemonMigration({
   flavor = compiledFlavor(),
   readSealed = readSealedOffThread,
   sealReadTimeoutMs = SEAL_READ_TIMEOUT_MS,
+  report,
 }: {
   readonly role?: { readonly enabled: boolean };
   readonly teamId?: string;
@@ -125,15 +164,20 @@ export async function packagedDaemonMigration({
   /** The addon's readSealedDaemonCdhash result, read off main's thread. */
   readonly readSealed?: typeof readSealedOffThread;
   readonly sealReadTimeoutMs?: number;
+  /** Told why the answer is what it is, once per read. */
+  readonly report?: (outcome: PackagedDaemonMigrationOutcome) => void;
 } = {}): Promise<ElectronMigrationDaemonFacts | undefined> {
-  if (
-    !role.enabled ||
-    !MIGRATION_RELEASE_FLAVORS.includes(flavor) ||
-    hostPlatformOperatingSystem() !== 'darwin' ||
-    !app.isPackaged ||
-    teamId === ''
-  )
+  const none = (outcome: PackagedDaemonMigrationOutcome): undefined => {
+    report?.(outcome);
     return undefined;
+  };
+  if (!role.enabled) return none({ outcome: 'role-off' });
+  if (!MIGRATION_RELEASE_FLAVORS.includes(flavor))
+    return none({ outcome: 'flavor' });
+  if (hostPlatformOperatingSystem() !== 'darwin')
+    return none({ outcome: 'platform' });
+  if (!app.isPackaged) return none({ outcome: 'unpackaged' });
+  if (teamId === '') return none({ outcome: 'no-team' });
   const resources = process.resourcesPath;
   const bundle = dirname(dirname(resources));
   // Only an app's own Contents/Resources: its seal covers nothing else.
@@ -141,13 +185,13 @@ export async function packagedDaemonMigration({
     !bundle.endsWith('.app') ||
     join(bundle, 'Contents', 'Resources') !== resources
   )
-    return undefined;
+    return none({ outcome: 'bundle-layout' });
   // The host launches getBundledBinDir()'s daemon: an override picks one this
   // seal doesn't cover, which launches the ordinary way. Either side unresolved
   // is no facts.
   const bin = await realPath(join(resources, 'bin'));
   if (bin === undefined || (await realPath(getBundledBinDir())) !== bin)
-    return undefined;
+    return none({ outcome: 'bin-override' });
   const identifier = daemonName(BRAND);
   const nativePath = join(resources, 'bin', PEER_IDENTITY_FILE);
   let read: unknown;
@@ -159,18 +203,19 @@ export async function packagedDaemonMigration({
       sealReadTimeoutMs,
     );
   } catch {
-    return undefined;
+    return none({ outcome: 'seal-no-answer' });
   }
   // Across the thread boundary: only a satisfied read with its cdhash counts.
+  if (typeof read !== 'object' || read === null)
+    return none({ outcome: 'seal-no-answer' });
   if (
-    typeof read !== 'object' ||
-    read === null ||
     !('ok' in read) ||
     read.ok !== true ||
     !('cdhash' in read) ||
     typeof read.cdhash !== 'string'
   )
-    return undefined;
+    return none(sealRefusal(read));
+  report?.({ outcome: 'ready' });
   return {
     peerIdentity: createPeerIdentityServices({ os: 'darwin', nativePath }),
     expected: {
@@ -260,6 +305,25 @@ async function importDeviceKey(
   }
 }
 
+/**
+ * How one migration launch ended, closed codes only (CAN-9055, after
+ * internal build 642's launches failed unexplained). `stage` is the step
+ * that ended it; `reason` names a peer or authentication refusal.
+ */
+export type ElectronMigrationLaunchOutcome =
+  | { readonly stage: 'declined' | 'done'; readonly ms: number }
+  | {
+      readonly stage:
+        | 'prelude'
+        | 'peer'
+        | 'authenticate'
+        | 'handshake'
+        | 'client'
+        | 'aborted';
+      readonly reason: string;
+      readonly ms: number;
+    };
+
 /** Electron main only. The native channel and authenticated client never leave this closure. */
 export function createElectronMigrationLaunch(
   options:
@@ -274,6 +338,8 @@ export function createElectronMigrationLaunch(
         readonly peerIdentity: PeerIdentityServices;
         readonly expected: MigrationDaemonExpectation;
         readonly deviceKey?: ElectronMigrationDeviceKey;
+        /** Told how each launch's migration ended. */
+        readonly report?: (outcome: ElectronMigrationLaunchOutcome) => void;
       },
 ): CanopyDaemonMigrationLaunch | undefined {
   if (!options.enabled) return undefined;
@@ -306,6 +372,14 @@ export function createElectronMigrationLaunch(
     async spawn(request, auth, signal): Promise<CanopyOwnedDaemonChild> {
       signal.throwIfAborted();
       const { child, channel } = await spawnWithChannel(request);
+      const started = performance.now();
+      const ms = (): number => Math.round(performance.now() - started);
+      // The step in flight, and a refusal's closed reason, for the report.
+      let stage: Exclude<
+        ElectronMigrationLaunchOutcome['stage'],
+        'declined' | 'done' | 'aborted'
+      > = 'prelude';
+      let reason = 'error';
       let transport: MigrationByteChannel = channel;
       const close = (): void => transport.close();
       signal.addEventListener('abort', close, { once: true });
@@ -316,23 +390,33 @@ export function createElectronMigrationLaunch(
           channel,
           'launcher',
           () => {
-            if (
-              !options.peerIdentity.captureDaemonEvidence(channel, required).ok
-            )
+            stage = 'peer';
+            const captured = options.peerIdentity.captureDaemonEvidence(
+              channel,
+              required,
+            );
+            if (!captured.ok) {
+              reason = captured.reason;
               return false;
-            return authenticateMigrationDestination(peerCaptureFor(channel), {
-              os: 'darwin',
-              expected: options.expected,
-            }).authenticated;
+            }
+            stage = 'authenticate';
+            const authenticated = authenticateMigrationDestination(
+              peerCaptureFor(channel),
+              { os: 'darwin', expected: options.expected },
+            );
+            if (!authenticated.authenticated) reason = authenticated.reason;
+            return authenticated.authenticated;
           },
           signal,
         );
+        stage = 'handshake';
         const duplex = migrationChannelDuplex(transport);
         const connection = await createCanopyFramedConnection(duplex, {
           role: 'client',
           auth,
           handshakeTimeoutMs: 2000,
         });
+        stage = 'client';
         // The removable channel listener owns startup cancellation, not the client.
         const client = await createCanopyClient({
           connection,
@@ -366,6 +450,7 @@ export function createElectronMigrationLaunch(
           );
           if (held) deviceKey = undefined;
         }
+        options.report?.({ stage: 'done', ms: ms() });
         void child.exited
           .then(
             () => client.close(),
@@ -392,8 +477,21 @@ export function createElectronMigrationLaunch(
       } catch (error) {
         close();
         signal.removeEventListener('abort', close);
+        const declined =
+          Reflect.get(Object(error), 'declined') === true && !signal.aborted;
+        options.report?.(
+          declined
+            ? { stage: 'declined', ms: ms() }
+            : signal.aborted
+              ? { stage: 'aborted', reason: stage, ms: ms() }
+              : { stage, reason, ms: ms() },
+        );
         // CAN-9055 B3-pre: a declined copy is an owned launch with no migration.
-        if (Reflect.get(Object(error), 'declined') === true && !signal.aborted)
+        // B3 (reversed Dec 16 with Val's sign-off, after internal 642): so is
+        // a channel that fails its prelude, peer check, handshake or client.
+        // No key was sent, and the daemon declines its side too. Only the
+        // launch's own deadline or cancellation still ends it.
+        if (!signal.aborted)
           return {
             pid: child.pid,
             exited: child.exited,

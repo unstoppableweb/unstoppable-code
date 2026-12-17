@@ -52,7 +52,6 @@ import {
 import {
   TooltipHandoffSection,
   UninstallSection,
-  UpdateMarkerSection,
   UsageActionsSection,
   UsageLimitSection,
   UsageMeterSection,
@@ -169,7 +168,6 @@ function CustomizeStatusSpecimen(): JSX.Element {
       <OrchestratorPluginsSheet />
       <SkillUpdateSection />
       <UninstallSection />
-      <UpdateMarkerSection />
     </Panels>
   );
 }
@@ -312,8 +310,8 @@ export const REGROUPED_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     id: 'customize-status',
     name: 'Active items, plugins and updates',
     group: 'Unified',
-    note: 'The Settings summary of what loads into every new chat, the plugin selection, skill update notices, the uninstall confirmation and the update marker.',
-    source: `${SRC}/{ActiveItemsSummary,SkillUpdateNotice,UninstallConfirmDialog,UpdateMarker}.tsx`,
+    note: 'The Settings summary of what loads into every new chat, the plugin selection, skill update notices and the uninstall confirmation.',
+    source: `${SRC}/{ActiveItemsSummary,SkillUpdateNotice,UninstallConfirmDialog}.tsx`,
     prs: [],
     View: CustomizeStatusSpecimen,
   },

@@ -4,7 +4,7 @@ import type {
   DelegationRecordReader,
   DelegationRecordReadInput,
 } from '@canopy/desktop-shared/node/agent/delegation/record-reader-contract';
-import type { DelegationRecordReadPort } from './repository-transcript-port';
+import type { DelegationRecordReadPort } from '@canopy/core-runtime/node/chat/delegation/repository-transcript-port';
 
 export { readMetadataOfRecord };
 

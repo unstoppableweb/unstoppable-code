@@ -33,6 +33,7 @@ import {
   getTurnOutcomeSteps,
   getTurnSafetyDeniedToolUseIds,
   splitFinalMessages,
+  turnReplyText,
 } from '@canopy/desktop-shared/lib/turn-utils';
 import type {
   TurnOutcomeCounts,
@@ -1690,20 +1691,13 @@ const TurnGroupContent = memo(function TurnGroupContent({
   // may be gone by the time it closes, so focus returns here.
   const memoryTriggerRef = useRef<HTMLButtonElement>(null);
   // The reply's Copy button copies the turn's answer, the final messages'
-  // text, or every reply text when there is no final one (CAN-4704).
-  const replyCopyText = useMemo((): string => {
-    const textOf = (messages: readonly DisplayMessage[]): string =>
-      messages
-        .flatMap((message) =>
-          message.blocks.flatMap((block) =>
-            block.type === 'text' && block.text.trim() !== ''
-              ? [block.text]
-              : [],
-          ),
-        )
-        .join('\n\n');
-    return textOf(finalMessages) || textOf(group.assistantMessages);
-  }, [finalMessages, group.assistantMessages]);
+  // text, or every reply text when there is no final one (CAN-4704). A
+  // person's steer shown among them is never part of it (CAN-10308).
+  const replyCopyText = useMemo(
+    (): string =>
+      turnReplyText(finalMessages) || turnReplyText(group.assistantMessages),
+    [finalMessages, group.assistantMessages],
+  );
   // A finished plan turn copies its plan, not its prose, through the same
   // policy as the web transcript; only reading these blocks is desktop's
   // (CAN-5354). Each call counts once, in the order the agent made it.

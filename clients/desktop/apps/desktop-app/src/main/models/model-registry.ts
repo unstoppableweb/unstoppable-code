@@ -238,12 +238,20 @@ function syncModelHarnessAssignments(force = false): Promise<void> {
 }
 
 /**
- * Once a read reached the daemon, every reconnect publishes main's catalog
- * again: a daemon that restarted has none until main publishes it.
+ * Every reconnect publishes main's catalog again, since a daemon that
+ * restarted has none until main publishes it. After a failed or file read it
+ * reads through the daemon at once instead of waiting out the retry backoff.
  */
 function followAssignments(): void {
   stopFollowingAssignments ??= onElectronDaemonLeaseActive(() => {
-    if (assignmentsRead && !assignmentsFromFile)
+    // A read that started before this lease may still fall back or fail:
+    // read again once it settles. One that succeeded leaves nothing to retry.
+    void assignmentInitialization?.then(
+      retryFailedAssignmentsRead,
+      retryFailedAssignmentsRead,
+    );
+    if (assignmentReadFailed) retryFailedAssignmentsRead();
+    else if (assignmentsRead && !assignmentsFromFile)
       void syncModelHarnessAssignments(true);
   });
 }
@@ -325,10 +333,11 @@ export function refreshModelHarnessAssignments(
  * Main's startup step, after all source catalogs are initialized. Startup
  * never fails on it and never waits past the read's deadline: when the
  * daemon cannot answer, main reads the file read-only, and reads through the
- * daemon again on its own, on the next model-registry:get, or on the next
- * load or change.
+ * daemon again on its own, on reconnect, on the next model-registry:get, or
+ * on the next load or change.
  */
 export async function initializeModelHarnessRegistry(): Promise<void> {
+  followAssignments();
   try {
     await ensureAssignmentsRead();
   } catch (error) {
@@ -435,14 +444,23 @@ function readSavedAssignments(): Promise<{
 }> {
   return (async (): Promise<{ fromDaemon: boolean; changed: boolean }> => {
     const epoch = assignmentChangeEpoch;
-    const read = await readSavedOverrides();
-    const { fromDaemon } = read;
-    const overrides = read.fromDaemon ? read.result.overrides : read.overrides;
-    if (Object.values(overrides).includes('opencode')) {
+    const sentCatalog = JSON.stringify(hostCatalogFacts());
+    let read = await readSavedOverrides();
+    if (
+      Object.values(
+        read.fromDaemon ? read.result.overrides : read.overrides,
+      ).includes('opencode')
+    ) {
       const { isOpenCodeRuntimeAvailable } =
         await import('../opencode/runtime-availability');
       await isOpenCodeRuntimeAvailable();
+      // The probe can list OpenCode gateway routes. Read over that catalog,
+      // or a pin before the next publish lands takes the pre-probe default.
+      if (read.fromDaemon && JSON.stringify(hostCatalogFacts()) !== sentCatalog)
+        read = await readSavedOverrides();
     }
+    const { fromDaemon } = read;
+    const overrides = read.fromDaemon ? read.result.overrides : read.overrides;
     // Checked after the last await, so the copy is taken and applied in one
     // step and a change confirmed during the probe is never undone.
     if (epoch !== assignmentChangeEpoch) return { fromDaemon, changed: false };

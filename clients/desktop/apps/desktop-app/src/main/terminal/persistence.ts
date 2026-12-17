@@ -5574,6 +5574,9 @@ export class TerminalPersistenceStore implements TerminalPersistencePort {
       if (this.hasUnwitnessedCustody(scope)) this.ensureReplayWitness(scope);
     }
     this.sealed = signal;
+    // A sealed run retries nothing: stop the drain timer now rather than on
+    // its next tick.
+    this.reconcileRetries();
     this.dropEmptyScopes();
     if (
       this.outboxState.scopes.length > 0 ||

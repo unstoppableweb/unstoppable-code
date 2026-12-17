@@ -124,10 +124,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /** The provider call identity, when the Claude CLI sends one. */
-function invocationIdFrom(meta: unknown): string | undefined {
+function toolUseIdFrom(meta: unknown): string | undefined {
   const toolUseId = isRecord(meta) ? meta['claudecode/toolUseId'] : undefined;
   return typeof toolUseId === 'string' && toolUseId.length > 0
-    ? `claude:${toolUseId}`
+    ? toolUseId
     : undefined;
 }
 
@@ -244,12 +244,16 @@ export function createCanopyToolServer(
         const definition = DEFINITIONS_BY_NAME.get(name);
         if (!definition)
           return jsonRpcError(id, -32602, `Unknown tool: ${name}`);
-        const invocationId = invocationIdFrom(params._meta);
+        // Claude's tool-use id pairs a question wait with its tool call.
+        const toolUseId = toolUseIdFrom(params._meta);
         const context: CanopyToolExecutorContext = {
           signal: route.signal
             ? AbortSignal.any([route.signal, signal])
             : signal,
-          ...(invocationId !== undefined && { invocationId }),
+          ...(toolUseId !== undefined && {
+            toolUseId,
+            invocationId: `claude:${toolUseId}`,
+          }),
         };
         const result = route.served.has(definition.key)
           ? await executeCanopyToolCall(

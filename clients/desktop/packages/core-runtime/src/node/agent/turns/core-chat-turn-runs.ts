@@ -7,19 +7,27 @@ import {
   type OperationFailure,
   type OperationOrigin,
   type OperationOwner,
+  type WorkerAgentTurnApproval,
   type WorkerAgentTurnControlParams,
   type WorkerAgentTurnEvent,
   type WorkerAgentTurnOutcome,
   type WorkerAgentTurnQuestion,
   type WorkerAgentTurnRunParams,
   type WorkerAgentTurnScope,
+  safeParseCanopySchema,
+  WorkerAgentTurnSteerParamsSchema,
+  type WorkerAgentTurnSteerParams,
   type WorkerAgentTurnWaitKind,
   type WorkerAgentTurnWaitResolution,
 } from '@canopy/protocol/canopy-core';
+import type { ChatSteeringCapabilities } from '@canopy/protocol/remote-control/shell/input-delivery';
+import { stableStringify } from '@canopy/protocol/plans';
+import { createHash } from 'node:crypto';
 
 import {
   CanopyOperationError,
   canopyCancelledError,
+  canopyInvalidArgumentError,
 } from '../../../runtime/errors';
 import type { AdmittedTurnApprovals } from './admitted-turn-approvals';
 import type {
@@ -27,10 +35,13 @@ import type {
   LocalWorkerExecution,
 } from '../../operations/local-worker';
 import type { OperationServicePort } from '../../operations/service';
+import { MAX_KEYED_OUTCOMES } from '../../operations/keyed-outcomes';
+import { helperIdempotencyKeyReusedError } from '../helpers';
 
 export const CORE_CHAT_TURN_RUN_KIND = 'core.chat.turn.run';
 export const WORKER_AGENT_TURN_RUN = 'worker.agent.turn.run';
 export const WORKER_AGENT_TURN_CONTROL = 'worker.agent.turn.control';
+export const WORKER_AGENT_TURN_STEER = 'worker.agent.turn.steer';
 
 export interface TurnEventLocal {
   /** In-process only: the router's persistence acknowledgement for this frame. */
@@ -60,12 +71,16 @@ export interface ChatTurnWaitObserver {
       waitKind: WorkerAgentTurnWaitKind;
       /** What a `question` wait asks, when its worker sent it (CAN-9909 S2). */
       question?: WorkerAgentTurnQuestion;
+      /** What an `approval` wait asks to run (CAN-9909 S3-i). */
+      approval?: WorkerAgentTurnApproval;
     },
   ): void;
   resolved(
     run: ChatTurnRunRef,
     wait: { waitId: string; resolution: WorkerAgentTurnWaitResolution },
   ): void;
+  /** What the live turn takes now, on each change (CAN-9909 S1). */
+  steering?(run: ChatTurnRunRef, capabilities: ChatSteeringCapabilities): void;
 }
 /** The approval a turn with a launch was admitted against. */
 export interface CoreChatTurnApproval<Admitted> {
@@ -247,6 +262,8 @@ interface LiveTurnRun {
   nextSequence: number;
   terminalOutcome: WorkerAgentTurnOutcome | null;
   readonly openWaits: Set<string>;
+  /** The latest `steering` envelope (CAN-9909 S1). */
+  steering?: ChatSteeringCapabilities;
   settled: boolean;
   /** A served run's marker writer; a staged run has none, so its host writes. */
   readonly writeMarker: ChatTurnAcceptedWriter | null;
@@ -258,6 +275,29 @@ interface LiveTurnRun {
   readonly accept: (
     outcome: 'accepted' | CoreChatTurnRunResult | CoreChatTurnAcceptFailure,
   ) => void;
+}
+
+/** An attached run's steer: the worker's answer, or its typed refusal. */
+export type ChatTurnAttachedSteer = (
+  params: WorkerAgentTurnSteerParams,
+) => Promise<unknown>;
+
+interface AttachedTurnRun {
+  readonly steer: ChatTurnAttachedSteer;
+  /**
+   * One outcome per steer attempt while attached, as the worker keeps them:
+   * other params under the same attempt are refused.
+   */
+  readonly sent: Map<
+    string,
+    {
+      /** The params' sha256, never their text. */
+      readonly params: string;
+      readonly outcome: Promise<{ result: unknown }>;
+      settled: boolean;
+    }
+  >;
+  steering?: ChatSteeringCapabilities;
 }
 
 /**
@@ -277,6 +317,8 @@ export class CoreChatTurnRuns<Admitted = never> {
     string,
     { readonly scope: WorkerAgentTurnScope; readonly turnKey: string }
   >();
+  /** Runs started outside `begin`, attached for steering (CAN-9909). */
+  private readonly attached = new Map<string, AttachedTurnRun>();
   private readonly waitObservers = new Set<ChatTurnWaitObserver>();
   private readonly admitting = new Set<Promise<void>>();
   private admissionClosed = false;
@@ -583,8 +625,8 @@ export class CoreChatTurnRuns<Admitted = never> {
   }
 
   /**
-   * Answers or dismisses one open question wait of a live run (CAN-9909
-   * S2): a `worker.agent.turn.control{answerWait}` child of the run. Its
+   * Answers, decides or dismisses one open question or approval wait of a
+   * live run (CAN-9909 S2, S3-i): a `worker.agent.turn.control{answerWait}` child of the run. Its
    * result is `{ kind: 'answerWait', outcome: 'settled' | 'not_open' }`.
    * Null when the run is unknown or settled.
    */
@@ -602,6 +644,115 @@ export class CoreChatTurnRuns<Admitted = never> {
       { kind: 'answerWait', waitId, response },
       idempotencyKey,
     );
+  }
+
+  /**
+   * A keyed `worker.agent.turn.steer` child of a live run, else null (CAN-9909
+   * S1). An attached run has no operation: its steer goes to its own port
+   * keyed by the attempt, as the worker keys a dispatched one, so one
+   * attempt reaches the provider once whatever the key.
+   */
+  steer(
+    turnRunId: string,
+    steer: Omit<WorkerAgentTurnSteerParams, 'turnRunId'>,
+    idempotencyKey: string,
+  ): Promise<Pick<LocalWorkerDispatchResult, 'result'>> | null {
+    const live = this.byRunId.get(turnRunId);
+    if (!live || live.settled) {
+      const attached = live ? undefined : this.attached.get(turnRunId);
+      if (!attached) return null;
+      return this.steerAttached(attached, { ...steer, turnRunId });
+    }
+    return this.options.localWorker.dispatch({
+      parentOperationId: live.ref.operationId,
+      operation: WORKER_AGENT_TURN_STEER,
+      params: { ...steer, turnRunId },
+      idempotencyKey,
+    });
+  }
+
+  private steerAttached(
+    attached: AttachedTurnRun,
+    params: WorkerAgentTurnSteerParams,
+  ): Promise<{ result: unknown }> {
+    // Checked as a dispatched steer is: invalid params are neither kept nor sent.
+    const parsed = safeParseCanopySchema(
+      WorkerAgentTurnSteerParamsSchema,
+      params,
+    );
+    if (!parsed.success)
+      return Promise.reject(
+        canopyInvalidArgumentError('Invalid operation parameters.'),
+      );
+    const fingerprint = createHash('sha256')
+      .update(stableStringify(parsed.data) ?? 'null')
+      .digest('hex');
+    const { attemptId } = parsed.data;
+    const sent = attached.sent.get(attemptId);
+    if (sent)
+      return sent.params === fingerprint
+        ? sent.outcome
+        : Promise.reject(helperIdempotencyKeyReusedError());
+    const outcome = attached.steer(parsed.data).then((result) => ({ result }));
+    const entry = { params: fingerprint, outcome, settled: false };
+    attached.sent.set(attemptId, entry);
+    // Bounded as the worker's: the oldest settled outcomes go first, on
+    // each add and each settle.
+    const trim = (): void => {
+      for (const [id, kept] of attached.sent) {
+        if (attached.sent.size <= MAX_KEYED_OUTCOMES) return;
+        if (kept.settled) attached.sent.delete(id);
+      }
+    };
+    const settle = (): void => {
+      entry.settled = true;
+      trim();
+    };
+    outcome.then(settle, settle);
+    trim();
+    return outcome;
+  }
+
+  /** A live run's latest `steering`: the provider and generation to steer at. */
+  steeringOf(turnRunId: string): ChatSteeringCapabilities | undefined {
+    const live = this.byRunId.get(turnRunId);
+    if (!live) return this.attached.get(turnRunId)?.steering;
+    return live.settled ? undefined : live.steering;
+  }
+
+  /**
+   * CAN-9909: registers a run started outside `begin` (the daemon's chat
+   * turn hand-off) for steering only. Its sink reads the run's `steering`
+   * envelopes and drops every other frame; `steer` reaches the run through
+   * `steer` here. Null when a run of this id is live or attached already.
+   * The caller detaches once the run ends; nothing else removes it.
+   */
+  attach(
+    turnRunId: string,
+    steer: ChatTurnAttachedSteer,
+  ): { readonly sink: TurnEventSink; detach(): void } | null {
+    if (this.byRunId.has(turnRunId) || this.attached.has(turnRunId))
+      return null;
+    const entry: AttachedTurnRun = { steer, sent: new Map() };
+    this.attached.set(turnRunId, entry);
+    return {
+      sink: (event) => {
+        if (
+          event.kind === 'steering' &&
+          event.turnRunId === turnRunId &&
+          this.attached.get(turnRunId) === entry
+        ) {
+          const { turnRunId: _run, sequence, kind, ...caps } = event;
+          void [_run, sequence, kind];
+          entry.steering = caps;
+        }
+        return Promise.resolve();
+      },
+      detach: (): void => {
+        if (this.attached.get(turnRunId) === entry)
+          this.attached.delete(turnRunId);
+      },
+    };
   }
 
   observeWaits(observer: ChatTurnWaitObserver): () => void {
@@ -701,6 +852,7 @@ export class CoreChatTurnRuns<Admitted = never> {
               waitId: event.waitId,
               waitKind: event.waitKind,
               ...(event.question && { question: event.question }),
+              ...(event.approval && { approval: event.approval }),
             }),
           );
         }
@@ -714,6 +866,15 @@ export class CoreChatTurnRuns<Admitted = never> {
             }),
           );
         return Promise.resolve();
+      case 'steering': {
+        const { turnRunId, sequence, kind, ...caps } = event;
+        void [turnRunId, sequence, kind];
+        if (!live.settled) {
+          live.steering = caps;
+          this.notifyWaits((observer) => observer.steering?.(live.ref, caps));
+        }
+        return Promise.resolve();
+      }
       case 'terminal':
         if (!live.settled && live.terminalOutcome === null)
           live.terminalOutcome = event.outcome;

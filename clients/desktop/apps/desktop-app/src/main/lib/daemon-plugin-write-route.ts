@@ -39,7 +39,7 @@ import {
   logMainProcessDebug,
   logMainProcessWarn,
 } from './main-process-logging';
-import { getDataDir } from './paths';
+import { getDataDir, isSameDataRoot } from './paths';
 import { syncDaemonCatalogToken } from '../plugins/plugin-catalog-store';
 
 /**
@@ -78,7 +78,7 @@ export interface DaemonPluginWriteClient {
 export interface DaemonPluginWriteRouteOptions {
   readonly platform?: PlatformOperatingSystem | null;
   readonly reachable?: () => boolean;
-  readonly session?: () => Promise<DaemonPluginWriteClient | typeof IN_PROCESS>;
+  readonly session?: () => Promise<DaemonPluginWriteClient | InProcessSession>;
   readonly unreachableReason?: (
     error: unknown,
   ) => BackgroundServiceUnreachableReason | null;
@@ -118,10 +118,16 @@ type StripMeta<T> = Omit<T, '_meta'> & { readonly idempotencyKey?: string };
  */
 export interface InProcessFallback {
   readonly daemonDeclined: boolean;
+  /** CAN-9913: the pre-send outage that sent it here, if any. */
+  readonly outage?: string;
 }
 
 const NOT_DECLINED: InProcessFallback = { daemonDeclined: false };
 const DAEMON_DECLINED: InProcessFallback = { daemonDeclined: true };
+const outage = (reason: string): InProcessFallback => ({
+  daemonDeclined: false,
+  outage: reason,
+});
 
 export type RoutedOutcome<TDaemon, TInProcess> =
   | { readonly routed: true; readonly result: TDaemon }
@@ -153,6 +159,9 @@ export interface DaemonPluginWriteRoute {
 
 const owner = new AbortController();
 const IN_PROCESS = Symbol('in process');
+/** CAN-9913: the daemon serves another folder, not this data dir. */
+const OTHER_DATA_ROOT = Symbol('other data root');
+type InProcessSession = typeof IN_PROCESS | typeof OTHER_DATA_ROOT;
 const PROGRESS_STREAM = 'core.catalog.pluginMarketplace.progress';
 /** One relay for every routed add and refresh: main reads its refresh state. */
 export const marketplaceProgressRelay = new MarketplaceProgressRelay();
@@ -204,7 +213,7 @@ function defaultNoteFallback(
 }
 
 async function defaultAskSession(): Promise<
-  DaemonPluginWriteClient | typeof IN_PROCESS
+  DaemonPluginWriteClient | InProcessSession
 > {
   getElectronDaemonHealth().setConsumerEnabled('catalog_plugin_writes', true);
   let context: { authorityId: string; canonicalDataRoot: string };
@@ -213,9 +222,16 @@ async function defaultAskSession(): Promise<
   } catch (error) {
     throw markUnreachable(error, 'host_unavailable');
   }
-  if (context.canonicalDataRoot !== getDataDir()) {
-    defaultNoteFallback('data_root_mismatch', 'another data root spelling');
-    return IN_PROCESS;
+  const dataDir = getDataDir();
+  if (context.canonicalDataRoot !== dataDir) {
+    // CAN-9913: only another folder is an outage; another spelling of this
+    // one stays the untagged hand-back it was for every caller.
+    const same = await isSameDataRoot(context.canonicalDataRoot, dataDir);
+    defaultNoteFallback(
+      'data_root_mismatch',
+      same ? 'another data root spelling' : 'another data folder',
+    );
+    return same ? IN_PROCESS : OTHER_DATA_ROOT;
   }
   const caller: CanopyCallerDescriptor = {
     principalId: 'local-desktop-user',
@@ -325,32 +341,36 @@ export function createDaemonPluginWriteRoute(
     operation: string,
     minimumRevision = CORE_CATALOG_PLUGIN_WRITE_REQUIRED_REVISIONS[operation] ??
       1,
-  ): Promise<DaemonPluginWriteClient | null> {
+  ): Promise<DaemonPluginWriteClient | InProcessFallback> {
     const platform = resolvePlatform();
     if (
       platform === null ||
       DAEMON_PLUGIN_WRITE_PLATFORMS[platform] !== true ||
       !isReachable()
     ) {
-      return null;
+      // A selected host gets here only when the daemon is latched.
+      return platform !== null && DAEMON_PLUGIN_WRITE_PLATFORMS[platform]
+        ? outage('latched')
+        : NOT_DECLINED;
     }
-    let client: DaemonPluginWriteClient | typeof IN_PROCESS;
+    let client: DaemonPluginWriteClient | InProcessSession;
     try {
       client = await getSession();
     } catch (error) {
       const reason = getUnreachableReason(error);
       if (reason === null) throw error;
       noteFallback('daemon_unreachable', reason, reason);
-      return null;
+      return outage(reason);
     }
-    if (client === IN_PROCESS) return null;
+    if (client === IN_PROCESS) return NOT_DECLINED;
+    if (client === OTHER_DATA_ROOT) return outage('data_root_mismatch');
     // A daemon before CAN-9911 refuses `origin`: those stay in process.
     if (
       !client.manifest.has('operations', operation) ||
       (client.manifest.schemaRevisions?.get(operation) ?? 1) < minimumRevision
     ) {
       noteFallback('daemon_declined', 'not_advertised');
-      return null;
+      return NOT_DECLINED;
     }
     return client;
   }
@@ -367,8 +387,8 @@ export function createDaemonPluginWriteRoute(
     onProgress?: ProgressSink,
   ): Promise<RoutedOutcome<OpResult<K>, TInProcess>> {
     const client = await acquireSession(operation, prepared.minimumRevision);
-    if (client === null)
-      return { routed: false, result: await inProcess(NOT_DECLINED) };
+    if (!('instruction' in client))
+      return { routed: false, result: await inProcess(client) };
     // CAN-9911 T07: rows past 32 KiB only from a daemon that advertises them.
     const params = withPluginMarketplaceRowRevision(
       operation,
@@ -424,7 +444,11 @@ export function createDaemonPluginWriteRoute(
           return {
             routed: false,
             result: await inProcess(
-              unattached ? DAEMON_DECLINED : NOT_DECLINED,
+              unattached
+                ? DAEMON_DECLINED
+                : declined === 'not_found'
+                  ? outage('lease_lapsed')
+                  : NOT_DECLINED,
             ),
           };
         }

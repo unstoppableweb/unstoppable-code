@@ -6,7 +6,10 @@ export function legacyPatCiphertextGeneration(ciphertext: Uint8Array): string {
   return createHash('sha256').update(ciphertext).digest('hex');
 }
 
-/** Never decrypts or mutates the source. Read errors stop lookup, not fall through. */
+/**
+ * Any family row's legacy ciphertext (the PAT's, Linear's), despite the name.
+ * Never decrypts or mutates the source. Read errors stop lookup, not fall through.
+ */
 export function createLegacyPatGenerationReader(options: {
   readonly identity: GitHubCredentialIdentity;
   readonly paths: readonly string[];

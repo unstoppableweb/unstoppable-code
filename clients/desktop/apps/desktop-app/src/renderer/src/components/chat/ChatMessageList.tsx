@@ -202,6 +202,7 @@ import {
   QUEUED_MESSAGE_SENDING_TOOLTIP,
   resolveTurnStartingStatus,
   useCompactQueue,
+  type InputDeliverySteeringStatusProps,
   type TurnStartingSetup,
 } from '@canopy/ui-shared/components';
 import {
@@ -234,6 +235,8 @@ import {
   cloudChatFileTarget,
 } from '@/cloud-chats/cloud-chat-file-target';
 import { ChatMessageAttachmentInteractionProvider } from '@canopy/ui-app';
+import { FirstSteerNoteOr } from '@canopy/ui-app/onboarding-tips';
+import { SendWhileRunningTipToggle } from '@/components/settings/SendWhileRunningSettingsRow';
 import { useReadAloudActiveKey, useVoiceFeatures } from '@canopy/ui-app/voice';
 import { useCloudChatAttachmentInteraction } from '@/cloud-chats/cloud-message-attachments';
 import {
@@ -351,6 +354,27 @@ interface TranscriptMessageAnchor {
   offset: number;
   scrollTarget: ChatScrollPositionTarget;
   scrollVersion: number;
+}
+
+/**
+ * A waiting steer's status line: the first-steer note on that one message
+ * (CAN-10306), else the list's own label.
+ */
+function FirstSteerStatus({
+  rowId,
+  label,
+}: InputDeliverySteeringStatusProps): JSX.Element {
+  return (
+    <FirstSteerNoteOr
+      messageId={rowId}
+      placement="pending-row"
+      toggle={<SendWhileRunningTipToggle />}
+    >
+      <span role="status" aria-live="polite">
+        {label}
+      </span>
+    </FirstSteerNoteOr>
+  );
 }
 
 function stickySectionContainsMessage(
@@ -4525,6 +4549,7 @@ export function ChatMessageList({
                       worktreeId: worktreeTarget.worktreeId,
                       chatId,
                     }}
+                    isPrimary={chatIsPrimary}
                   />
                 ) : null}
                 {inputDelivery?.version === 1 && worktreeTarget && (
@@ -4553,6 +4578,7 @@ export function ChatMessageList({
                           editTokens: chatDeliveryEditTokens === true,
                         }
                       : {})}
+                    steeringStatus={FirstSteerStatus}
                     onFocusedRowRemoved={() => {
                       document.dispatchEvent(
                         new CustomEvent('canopy:focus-chat-input'),

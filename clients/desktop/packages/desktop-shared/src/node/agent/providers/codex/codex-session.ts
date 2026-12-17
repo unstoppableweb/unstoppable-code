@@ -2,6 +2,7 @@ import { createOwnedTurnState } from '../../session/owned-turn-state';
 import type { AgentInterfacePort } from './host-bridge';
 import { isWatchDelegatesCompatibilityName } from '@canopy/desktop-shared/node/delegation/watch-delegates-tombstone';
 import {
+  appliedCodexTurnSettings,
   artifactRepublishRuntimeFields,
   unattendedPluginOptions,
 } from '@canopy/core-runtime/node/agent/session';
@@ -1564,6 +1565,14 @@ export class CodexProvider implements AgentProvider<
     let destroyRequested = false;
     let runPromise: Promise<void> = Promise.resolve();
     let destroyPromise: Promise<void> | undefined;
+    const readAppliedContextWindow = ():
+      | CodexContextWindowSetting
+      | undefined => {
+      const live = client;
+      return live?.getSteeringTarget()
+        ? appliedCodexContextWindows.get(live)?.effectiveSetting
+        : undefined;
+    };
     const session: AgentSession = {
       sendMessage(text: string, sendOptions?: AgentSessionSendOptions): void {
         // Refused before anything is queued: the turn names files it must read.
@@ -1637,18 +1646,20 @@ export class CodexProvider implements AgentProvider<
           withdraw: false,
           interrupt: false,
         },
-      getAppliedCodexContextWindow: () => {
-        const live = client;
-        return live?.getSteeringTarget()
-          ? appliedCodexContextWindows.get(live)?.effectiveSetting
-          : undefined;
-      },
+      getAppliedCodexContextWindow: () => readAppliedContextWindow(),
       getAppliedCodexThinkingLevel: (turnId) =>
         client?.getAppliedThinkingLevel(turnId),
       getAppliedCodexAiCreditsRouted: (turnId) =>
         client?.getAppliedAiCreditsRouted(turnId),
       getAppliedCodexServiceTier: (turnId) =>
         client?.getAppliedServiceTier(turnId),
+      getTypedSteerAppliedSettings: (turnId) =>
+        appliedCodexTurnSettings({
+          thinkingLevel: client?.getAppliedThinkingLevel(turnId),
+          aiCreditsRouted: client?.getAppliedAiCreditsRouted(turnId),
+          serviceTier: client?.getAppliedServiceTier(turnId),
+          contextWindow: readAppliedContextWindow(),
+        }),
       getSteeringTarget: () => client?.getSteeringTarget(),
       getSteeringWorkingDirectory: () => opts.cwd,
       submitSteeringInput: (text, attemptId, userMessageId, target, handoff) =>

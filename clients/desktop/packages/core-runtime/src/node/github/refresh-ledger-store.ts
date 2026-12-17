@@ -1,5 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import {
+  lstat,
+  mkdir,
+  readFile,
+  rename as fsRename,
+  unlink,
+  writeFile,
+} from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   CORE_PULL_REQUEST_WATCH_LEDGER_INSTRUCTION_DEFINITIONS,
@@ -18,8 +25,12 @@ import {
   STORAGE_OWNERSHIP,
   type StorageOwnershipRow,
 } from '../../storage';
-import { renameReplacing } from '../rename-replacing';
 import {
+  renameReplacing,
+  type RenameReplacingOptions,
+} from '../rename-replacing';
+import {
+  unlistedWorktreeIds,
   worktreeRowFor,
   worktreeSavedReferences,
 } from '../w5/worktree-storage-keys';
@@ -62,7 +73,13 @@ export interface RefreshLedgerStoreOptions {
   readonly ownership?: readonly StorageOwnershipRow[];
   /** The host operating system, for Windows rename retries. */
   readonly platform: string | null;
+  /** Rename and backoff seams for tests; default to `node:fs` and timers. */
+  readonly rename?: RenameReplacingOptions['rename'];
+  readonly sleep?: RenameReplacingOptions['sleep'];
 }
+
+/** A removal's W5 recheck refused a rename attempt; nothing was replaced. */
+class RemovalRecheckRefused extends Error {}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -147,8 +164,9 @@ function findKey(
 }
 
 /**
- * Every stored key for a worktree, in the order of its saved forms. A legacy
- * key that is another listed worktree's own ID names that worktree's entry.
+ * Every stored key for a worktree, in the order of its saved forms, for read
+ * and record. A legacy key that is another listed worktree's own ID names
+ * that worktree's entry.
  */
 function savedKeys(
   entries: Record<string, Entry>,
@@ -156,11 +174,33 @@ function savedKeys(
   worktreeId: string,
 ): string[] {
   return worktreeSavedReferences(projectId, worktreeId)
+    .map((saved) => ({ saved, key: ledgerKey(projectId, saved) }))
     .filter(
-      (saved) => saved === worktreeId || !worktreeRowFor(projectId, saved),
+      ({ saved, key }) =>
+        entries[key] !== undefined &&
+        (saved === worktreeId || !worktreeRowFor(projectId, saved)),
     )
-    .map((saved) => ledgerKey(projectId, saved))
-    .filter((key) => entries[key] !== undefined);
+    .map(({ key }) => key);
+}
+
+/**
+ * Saved worktree references eligible for removal: checked together against a
+ * single fresh, fully decoded `worktrees.json` snapshot. Any `/` segment is
+ * refused so a removal can never cross the `${projectId}/${worktreeId}` key
+ * boundary into another workspace.
+ */
+function removableSavedReferences(
+  entries: Record<string, Entry>,
+  projectId: string,
+  worktreeId: string,
+): readonly string[] {
+  if (projectId.includes('/')) return [];
+  const present = worktreeSavedReferences(projectId, worktreeId).filter(
+    (saved) =>
+      !saved.includes('/') &&
+      entries[ledgerKey(projectId, saved)] !== undefined,
+  );
+  return present.length === 0 ? [] : unlistedWorktreeIds(projectId, present);
 }
 
 function iso(ms: number): string {
@@ -233,7 +273,13 @@ export function createRefreshLedgerStore(
     return next;
   };
 
-  const persist = async (entries: Record<string, Entry>): Promise<void> => {
+  const persist = async (
+    entries: Record<string, Entry>,
+    persistOptions: {
+      readonly prune: boolean;
+      readonly beforeRename?: () => boolean;
+    },
+  ): Promise<boolean> => {
     assertStorageWriteAllowed('github_refresh_ledger', 'daemon', rows);
     try {
       if (!(await lstat(file)).isFile())
@@ -241,7 +287,7 @@ export function createRefreshLedgerStore(
     } catch (error) {
       if (!isRecord(error) || error.code !== 'ENOENT') throw error;
     }
-    pruneEntries(entries);
+    if (persistOptions.prune) pruneEntries(entries);
     await mkdir(options.dataRoot, { recursive: true });
     const temp = join(
       options.dataRoot,
@@ -253,9 +299,23 @@ export function createRefreshLedgerStore(
         `${JSON.stringify({ version: LEDGER_VERSION, entries }, null, 2)}\n`,
         { encoding: 'utf8', mode: 0o600 },
       );
-      await renameReplacing(temp, file, { platform: options.platform });
+      const { beforeRename } = persistOptions;
+      const rename = options.rename ?? fsRename;
+      // The guard runs before every attempt, Windows sharing-violation
+      // retries included, so a worktree restored during backoff still wins.
+      await renameReplacing(temp, file, {
+        platform: options.platform,
+        ...(options.sleep && { sleep: options.sleep }),
+        rename: async (from, to) => {
+          if (beforeRename && !beforeRename())
+            throw new RemovalRecheckRefused();
+          await rename(from, to);
+        },
+      });
+      return true;
     } catch (error) {
       await unlink(temp).catch(() => undefined);
+      if (error instanceof RemovalRecheckRefused) return false;
       throw error;
     }
   };
@@ -297,20 +357,30 @@ export function createRefreshLedgerStore(
           outcome,
         );
         const updated = { ...entries, [key]: next };
-        await persist(updated);
+        await persist(updated, { prune: true });
         loaded = updated;
         return { ...next };
       }),
     remove: (projectId, worktreeId) =>
       serial(async () => {
         const entries = await load();
-        // Every saved form goes, so a caller naming only the uuid also drops
-        // the legacy storage-key row.
-        const keys = savedKeys(entries, projectId, worktreeId);
-        if (keys.length === 0) return false;
+        // Every saved form goes only when a fresh, complete W5 list confirms
+        // no live worktree owns it; re-checked right before the atomic rename.
+        const removable = removableSavedReferences(
+          entries,
+          projectId,
+          worktreeId,
+        );
+        if (removable.length === 0) return false;
         const rest = { ...entries };
-        for (const key of keys) delete rest[key];
-        await persist(rest);
+        for (const saved of removable) delete rest[ledgerKey(projectId, saved)];
+        const committed = await persist(rest, {
+          prune: false,
+          beforeRename: () =>
+            unlistedWorktreeIds(projectId, removable).length ===
+            removable.length,
+        });
+        if (!committed) return false;
         loaded = rest;
         return true;
       }),

@@ -85,6 +85,19 @@ export function recommendedConnectorsToConnect(
 }
 
 /**
+ * Every recommendation still waiting for a connection, as Customize's
+ * Recommended tab lists and counts them. A scope set aside earlier counts
+ * too: the tab offers no way to set one aside, or to bring one back.
+ */
+export function recommendedConnectorsOpen(
+  read: CatalogRecommendedConnectorsListResult,
+): RecommendedConnectorToConnect[] {
+  return read.items.filter(
+    (item) => !item.hasUsableAccount && item.scopes.length > 0,
+  );
+}
+
+/**
  * Who recommends `items`: the organization's name when they all come from one
  * organization whose name the read carries, otherwise null with whether more
  * than one organization is involved.

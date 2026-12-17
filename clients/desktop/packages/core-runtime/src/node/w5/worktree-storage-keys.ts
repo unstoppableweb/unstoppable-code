@@ -247,13 +247,9 @@ export function worktreeRowsForWorkspace(
   }
 }
 
-/**
- * Every row of the workspace's list, read now and past the cache, for a check
- * that must not miss one: none when no list file exists; undefined when there
- * is no list to consult, it can't be read, or a row of it doesn't decode.
- */
-export function readEveryWorktreeRow(
+function readDecodedWorktreeRows(
   workspaceId: string,
+  missingAsEmpty: boolean,
 ): readonly WorktreeRow[] | undefined {
   const source = currentRowSource;
   if (!source || !isW5CaptureWorkspaceId(workspaceId)) return undefined;
@@ -263,7 +259,7 @@ export function readEveryWorktreeRow(
     const stat = (source.statSync ?? statSyncFromDisk)(path, {
       throwIfNoEntry: false,
     });
-    if (!stat) return [];
+    if (!stat) return missingAsEmpty ? [] : undefined;
     const list = readWorktreeList(
       {
         state: 'present',
@@ -277,6 +273,65 @@ export function readEveryWorktreeRow(
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Every row of the workspace's list, read now and past the cache, for a check
+ * that must not miss one: none when no list file exists; undefined when there
+ * is no list to consult, it can't be read, or a row of it doesn't decode.
+ */
+export function readEveryWorktreeRow(
+  workspaceId: string,
+): readonly WorktreeRow[] | undefined {
+  return readDecodedWorktreeRows(workspaceId, true);
+}
+
+function isIdUnlistedInRows(
+  rows: readonly WorktreeRow[] | undefined,
+  worktreeId: string,
+): boolean {
+  return (
+    rows !== undefined &&
+    !worktreeId.includes('/') &&
+    !rows.some(
+      (row) =>
+        worktreeIdOfRow(row) === worktreeId ||
+        worktreeStorageKeyOfRow(row) === worktreeId,
+    )
+  );
+}
+
+/**
+ * Subset of `worktreeIds` confirmed absent from a single fresh, fully decoded
+ * read of the workspace's `worktrees.json`. Returns empty when the list is
+ * missing, unreadable, corrupt, incomplete, or has no installed row source,
+ * and excludes any ID containing `/`.
+ */
+export function unlistedWorktreeIds(
+  workspaceId: string,
+  worktreeIds: readonly string[],
+): readonly string[] {
+  if (worktreeIds.length === 0) return [];
+  const rows = readDecodedWorktreeRows(workspaceId, false);
+  if (rows === undefined) return [];
+  return worktreeIds.filter((worktreeId) =>
+    isIdUnlistedInRows(rows, worktreeId),
+  );
+}
+
+/**
+ * Whether the workspace's list exists, was read in full and no row has this
+ * ID as its worktree ID or storage key. A missing, unreadable or corrupt list
+ * answers false, so a caller keeps what may be a live entry.
+ */
+export function isUnlistedWorktreeId(
+  workspaceId: string,
+  worktreeId: string,
+): boolean {
+  return isIdUnlistedInRows(
+    readDecodedWorktreeRows(workspaceId, false),
+    worktreeId,
+  );
 }
 
 /** Captured worktree ID for an owned-storage key, when cleanup is in scope. */

@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { CanopyClientError } from '@canopy/core-client';
-import { hostPlatformOperatingSystem } from '@canopy/core-platform';
-import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import {
+  CanopyOperationError,
+  DAEMON_LEASE_REQUIRED_MESSAGE,
+} from '@canopy/core-runtime/runtime/errors';
 import { type PlatformOperatingSystem } from '@canopy/core-runtime';
 import type { WorktreeHooksSetPausedRequest } from '@canopy/core-runtime/node/w5/workspace-metadata/hook-pause';
 import {
@@ -20,20 +21,28 @@ import {
   type CoreWorktreeHooksSetPausedParams,
 } from '@canopy/protocol/canopy-core';
 import type { BackgroundServiceUnreachableReason } from '@canopy/desktop-shared/lib/background-service-status';
-import { remoteBridgeOfCaller } from '../canopy-runtime/desktop-ipc-caller';
-import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
+import { isDaemonRoutableWindowCaller } from '../canopy-runtime/daemon-routable-caller';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
+import {
+  acquireDaemonSession,
+  hostPlatform,
+  payloadOf,
+} from './daemon-workspace-metadata-route';
 import { isWritableScope } from './read-only-scope';
 
 /**
- * `core.worktree.hooks.setPaused` from Electron main to the daemon
- * (CAN-8885). The daemon serves it to this app's own proven peer only, never
- * a window. On a selected host, main sends each unwired change on its own
- * session; a host that isn't selected, a daemon found unreachable before the
- * send, or one that doesn't offer the operation keeps the change in process.
- * Nothing falls back after the send: a lost answer is refused as "may have
- * completed". Main runs its list effects itself when a routed change lands
- * or its outcome is unknown, and never after no change or a refusal.
+ * `core.worktree.hooks.setPaused` from Electron main to the daemon (CAN-8885,
+ * CAN-9913). The daemon serves it to this app's own proven peer only, never a
+ * window. On a selected host, main sends each unwired local-window change on
+ * its own session; a host that isn't selected, or a daemon that doesn't offer
+ * the operation to this peer, keeps the change in process. When `failClosed`
+ * is enabled (production), a pre-send daemon outage (latched, host setup or
+ * dial/connection failure, pre-send session abort, or a pre-dispatch lapsed
+ * lease) refuses as `unavailable` with the same idempotency key and zero local
+ * write or `afterWrite`. Nothing falls back after the send: a lost answer is
+ * refused as "may have completed". Main runs its list effects itself when a
+ * routed change lands or its outcome is unknown, and never after no change or
+ * a refusal.
  */
 
 /** Which hosts send hook pauses to the daemon. */
@@ -86,6 +95,13 @@ export interface DaemonHookPauseRouteOptions {
   readonly afterWrite: (workspaceId: string) => Promise<void>;
   /** Called with each routed change's settlement, so shutdown can wait for it. */
   readonly track?: (pending: Promise<unknown>) => void;
+  /**
+   * When true, pre-send daemon outages (latched, host setup or dial/connection
+   * failure, pre-send session abort, or pre-dispatch lapsed lease) refuse as
+   * `unavailable` with the same idempotency key and zero `afterWrite` rather
+   * than falling back in process. Defaults to false.
+   */
+  readonly failClosed?: boolean;
 }
 
 export interface DaemonHookPauseRoute {
@@ -95,27 +111,18 @@ export interface DaemonHookPauseRoute {
   ): Promise<W5WorktreeHooksPausedOutcome | undefined>;
 }
 
-function hostPlatform(): PlatformOperatingSystem | null {
-  try {
-    return hostPlatformOperatingSystem();
-  } catch {
-    return null;
-  }
-}
-
-function payloadOf(error: unknown): CanopyErrorPayload | null {
-  return error instanceof CanopyClientError ||
-    error instanceof CanopyOperationError
-    ? error.payload
-    : null;
-}
-
-function mayHaveCompleted(idempotencyKey: string): CanopyOperationError {
+function hookPauseUnavailable(
+  idempotencyKey: string,
+  reason?: 'lease_lapsed' | 'connection_lost',
+): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'unavailable',
     message:
-      "The hook change may have completed. Check this worktree's hooks before trying again.",
-    details: { idempotencyKey },
+      reason !== undefined
+        ? 'The background service is unavailable. Try again.'
+        : "The hook change may have completed. Check this worktree's hooks before trying again.",
+    details:
+      reason !== undefined ? { idempotencyKey, reason } : { idempotencyKey },
     retry: { kind: 'same_idempotency_key' },
   });
 }
@@ -149,22 +156,20 @@ export function createDaemonHookPauseRoute(
     options.platform === undefined ? hostPlatform() : options.platform;
   const selected =
     platform !== null && DAEMON_HOOK_PAUSE_PLATFORMS[platform] === true;
+  const failClosed = Boolean(options.failClosed);
   return {
     async run(params) {
-      if (!selected || options.reachable?.() === false) return undefined;
-      let client: DaemonHookPauseClient;
-      try {
-        client = await options.session();
-      } catch (error) {
-        const reason = options.unreachableReason(error);
-        if (reason === null) throw error;
-        // Nothing was sent: an unreachable daemon keeps the in-process path.
-        options.onFallback?.(reason);
+      if (!selected || (!failClosed && options.reachable?.() === false))
         return undefined;
-      }
-      // A daemon that grants this peer no hook pause advertises none.
-      if (!client.manifest.has('operations', SET_PAUSED)) return undefined;
       const key = params._meta.idempotencyKey;
+      const client = await acquireDaemonSession(options, failClosed, key);
+      // A daemon that grants this peer no hook pause advertises none.
+      if (!client || !client.manifest.has('operations', SET_PAUSED))
+        return undefined;
+      if (failClosed && client.signal.aborted) {
+        options.onFallback?.('connection_lost');
+        throw hookPauseUnavailable(key, 'connection_lost');
+      }
       const pending = (async (): Promise<W5WorktreeHooksPausedOutcome> => {
         let answer: unknown;
         try {
@@ -173,6 +178,15 @@ export function createDaemonHookPauseRoute(
           });
         } catch (error) {
           const payload = payloadOf(error);
+          if (
+            failClosed &&
+            payload !== null &&
+            payload.kind === 'not_found' &&
+            payload.code === undefined &&
+            payload.message === DAEMON_LEASE_REQUIRED_MESSAGE &&
+            payload.retry.kind !== 'same_idempotency_key'
+          )
+            throw hookPauseUnavailable(key, 'lease_lapsed');
           const refused = payload && settingsRefusal(payload);
           if (refused) throw refused;
           if (
@@ -181,7 +195,7 @@ export function createDaemonHookPauseRoute(
             client.signal.aborted
           ) {
             await options.afterWrite(params.workspaceId);
-            throw mayHaveCompleted(key);
+            throw hookPauseUnavailable(key);
           }
           throw new CanopyOperationError(payload);
         }
@@ -211,22 +225,6 @@ export function registerDaemonHookPauseRoute(
 export type HookPauseRouteCaller = CanopyCallerDescriptor;
 
 /**
- * The local desktop window's own IPC caller, the only caller whose change may
- * take the daemon route; every other caller stays in process. It is the
- * shared window check's rule, part by part and in its order, and moves to the
- * shared guard in CAN-8983.
- */
-function isLocalWindowIpcCaller(caller: CanopyCallerDescriptor): boolean {
-  return (
-    caller.interfaceKind === 'desktop' &&
-    caller.authorityId === LOCAL_DESKTOP_AUTHORITY_ID &&
-    caller.clientInstanceId.startsWith('electron-web-contents:') &&
-    caller.principalId === 'local-desktop-user' &&
-    remoteBridgeOfCaller(caller) === null
-  );
-}
-
-/**
  * An unwired change on the registered route: the daemon's outcome, or
  * undefined to run it in process. Only the local window's own IPC change is
  * sent. A read-only scope and a request the wire can't carry stay in
@@ -239,8 +237,7 @@ export function routeWorktreeHookPause(
 ): Promise<W5WorktreeHooksPausedOutcome | undefined> {
   if (
     !active ||
-    routeCaller === undefined ||
-    !isLocalWindowIpcCaller(routeCaller) ||
+    !isDaemonRoutableWindowCaller(routeCaller) ||
     !isWritableScope(request.workspaceId) ||
     MUTATION_FENCE_RESERVED_WORKSPACE_IDS.has(request.workspaceId)
   )

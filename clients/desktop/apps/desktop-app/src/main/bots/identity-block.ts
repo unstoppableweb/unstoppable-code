@@ -195,6 +195,11 @@ export interface BotTurnIdentity {
   systemPrompt: string;
   /** Prepended to this turn's message to the provider. */
   turnBlock: string;
+  /**
+   * The mode `turnBlock` states: null when it states none (Bot modes off or
+   * an ambient turn), `unknown` when the mode could not be read.
+   */
+  shownMode: BotMode | 'unknown' | null;
 }
 
 export interface BotTurnIdentityDependencies {
@@ -274,13 +279,18 @@ async function turnModeLines(
   botId: BotId,
   ambientTurn: boolean,
   dependencies: BotTurnIdentityDependencies,
-): Promise<readonly string[]> {
-  if (ambientTurn || !dependencies.isModesEnabled()) return [];
+): Promise<{
+  readonly lines: readonly string[];
+  readonly shownMode: BotTurnIdentity['shownMode'];
+}> {
+  if (ambientTurn || !dependencies.isModesEnabled())
+    return { lines: [], shownMode: null };
   try {
-    return botModeBlockLines(await dependencies.readEffectiveMode(botId));
+    const mode = await dependencies.readEffectiveMode(botId);
+    return { lines: botModeBlockLines(mode), shownMode: mode };
   } catch {
     warn("The Bot's mode could not be resolved for the identity block.");
-    return [];
+    return { lines: [], shownMode: 'unknown' };
   }
 }
 
@@ -297,7 +307,7 @@ export async function resolveBotTurnIdentity(
   if (!dependencies.isEnabled()) return null;
   // Read at the start of every turn, so a mode changed between turns is in
   // the next turn's block.
-  const modeLines = await turnModeLines(
+  const { lines: modeLines, shownMode } = await turnModeLines(
     botId,
     turn.ambientTurn === true,
     dependencies,
@@ -310,6 +320,7 @@ export async function resolveBotTurnIdentity(
     return {
       systemPrompt: BOT_IDENTITY_SYSTEM_PROMPT,
       turnBlock: unreadableBlock(botId, turn.contextProjectId, modeLines),
+      shownMode,
     };
   }
   let projects: readonly BotIdentityProject[] | null;
@@ -330,6 +341,7 @@ export async function resolveBotTurnIdentity(
         : { contextProjectId: turn.contextProjectId }),
       ...(modeLines.length === 0 ? {} : { modeLines }),
     }),
+    shownMode,
   };
 }
 

@@ -142,6 +142,13 @@ export function startInProcessDaemonAgentHost(
   const claude = options.claudeHarness;
   const claudeHarness: DaemonAgentHostServeOptions['claudeHarness'] =
     claude && {
+      ...(claude.prepare && {
+        prepare: (params, signal) =>
+          claude.prepare?.(
+            params,
+            AbortSignal.any([signal, lifetime.signal]),
+          ) ?? Promise.resolve(null),
+      }),
       run: (input) => track(input, (tracked) => claude.run(tracked)),
     };
 

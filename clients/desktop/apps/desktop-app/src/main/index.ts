@@ -27,7 +27,10 @@ import type {
   AppAdvisorBrowserAction,
   AppAdvisorWatcherDestination,
 } from '@canopy/desktop-shared/types';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import {
+  APP_ADVISOR_BOT_ID,
+  isBotProjectId,
+} from '@canopy/protocol/chat-targets';
 import { electronApp, is } from '@electron-toolkit/utils';
 import {
   BrowserWindow,
@@ -51,7 +54,6 @@ import { randomUUID } from 'node:crypto';
 import { dirname, join, resolve } from 'path';
 import { advertiseWindowsDefaultBrowserCapabilities } from './browser/windows-default-browser-capabilities';
 import { reportShareHandoffEvent } from './canopy-cloud/share-handoff-events';
-import { drainChatStateBeforeRuntimeShutdown } from './canopy-runtime/chat-state-shutdown';
 import { installCoreChatProjections } from './canopy-runtime/core-chat-projections';
 import {
   allowsRendererClipboardWrite,
@@ -66,6 +68,7 @@ import { isBotsExperimentEnabled } from './bots/gate';
 import { isBotModesEnabled } from './bots/bot-modes-rollout';
 import { isBotTriggersEnabled } from './bots/bot-triggers-rollout';
 import { startBotTriggerDelivery } from './bots/bot-trigger-delivery';
+import { startBotHeldStarts } from './bots/bot-work-limit';
 import { startBotTriggerReplies } from './bots/bot-trigger-reply';
 import { registerBotDecisionOverrideHandler } from './ipc/bot-decision-override';
 import { registerBotApprovalHandlers } from './ipc/bot-approvals';
@@ -89,6 +92,7 @@ import {
 } from './ipc/bot-create';
 import { registerLegacyTaskMigrationHandler } from './ipc/bot-legacy-task-migration';
 import { registerBotSettingsHandlers } from './ipc/bot-settings';
+import { createMainBotModeChangeRecorder } from './bots/bot-mode-change-row';
 import { registerBotAvatarGenerationHandlers } from './ipc/bot-avatar-generation';
 import { registerBotShareFixHandler } from './ipc/bot-share-fix';
 import {
@@ -743,6 +747,7 @@ import {
   shouldQuitOnAllWindowsClosed,
   syncActivationTray,
 } from './lifecycle/background-presence';
+import { drainChatStateThenShutdown } from './lifecycle/chat-state-quit-drain';
 import { maybeDiscloseCloseToTray } from './lifecycle/close-to-tray-disclosure';
 import {
   disposeGlobalFocusShortcutService,
@@ -816,7 +821,10 @@ import {
 } from './resource-monitor';
 import { getAttentionTracker } from './services/attention-tracker';
 import { getBackgroundExecutionContextRebinder } from './services/background-execution-rebinding';
-import { getChatStateService } from './services/chat-state-service';
+import {
+  getAdmittedChatStateService,
+  getChatStateService,
+} from './services/chat-state-service';
 import { getDesktopInventorySyncService } from './services/desktop-inventory-sync-service';
 import { startOnboardingProfileSync } from './services/onboarding-profile-sync-service';
 import {
@@ -933,8 +941,10 @@ if (hasSingleInstanceLock) {
 
   installCoreChatProjections({
     search: () => getChatSearchService(),
+    // The daemon's chat host owns child search dirtiness once it hosts chats.
     subscribeChildSearchDirty: (listener) =>
-      getChatStateService().subscribeChildSearchDirty(listener),
+      getAdmittedChatStateService()?.subscribeChildSearchDirty(listener) ??
+      ((): void => undefined),
     // A canonical chat command holds the target reservation until this durable
     // watermark completes, so Auto Delete cannot enter between the journal
     // commit and its activity update.
@@ -1109,6 +1119,7 @@ let disposeNativeAccountChangeTracking: (() => void) | null = null;
 let disposeProviderUsageLock: (() => void) | null = null;
 let disposeBotRunUsageResume: (() => void) | null = null;
 let disposeBotTriggerDelivery: (() => void) | null = null;
+let disposeBotHeldStarts: (() => void) | null = null;
 let disposeBotTriggerReplies: (() => void) | null = null;
 let disposeProviderAccountConnectTelemetry: (() => void) | null = null;
 let aiGatewayModelCatalogService: AiGatewayModelCatalogFollower | null = null;
@@ -2312,6 +2323,8 @@ function unlockStartupWork(): void {
   // Bot trigger events waiting on a usage limit or a restart are sent once
   // it clears and once the lock has started (CAN-10217).
   disposeBotTriggerDelivery ??= startBotTriggerDelivery();
+  // Bot tasks whose first message waits for a free slot (CAN-10290).
+  disposeBotHeldStarts ??= startBotHeldStarts();
   // Linear answers still to post back after a restart (CAN-10221).
   disposeBotTriggerReplies ??= startBotTriggerReplies();
 }
@@ -2530,6 +2543,8 @@ async function cleanupRuntimeResources(
     disposeBotRunUsageResume = null;
     disposeBotTriggerDelivery?.();
     disposeBotTriggerDelivery = null;
+    disposeBotHeldStarts?.();
+    disposeBotHeldStarts = null;
     disposeBotTriggerReplies?.();
     disposeBotTriggerReplies = null;
     disposeProviderUsageLock?.();
@@ -2802,18 +2817,15 @@ async function cleanupRuntimeResources(
     );
     childToolsSettlement = null;
     try {
-      await drainChatStateBeforeRuntimeShutdown(
-        () => stages.run('chat-state', () => getChatStateService().drain()),
-        async () => {
-          closeChatStatePush?.();
-          closeChatStatePush = null;
-          closeCanopyCloudSessionStatusPush?.();
-          closeCanopyCloudSessionStatusPush = null;
-          await stages.run('core-runtime', () =>
-            desktopCanopyRuntime?.shutdown(),
-          );
-        },
-      );
+      await drainChatStateThenShutdown(stages, async () => {
+        closeChatStatePush?.();
+        closeChatStatePush = null;
+        closeCanopyCloudSessionStatusPush?.();
+        closeCanopyCloudSessionStatusPush = null;
+        await stages.run('core-runtime', () =>
+          desktopCanopyRuntime?.shutdown(),
+        );
+      });
     } finally {
       exitGuard.markDrained();
     }
@@ -3546,6 +3558,12 @@ async function sendAppAdvisorWindowRequestCommands(
     send({
       type: 'open_settings',
       ...(botTarget === null ? {} : { botId: botTarget.botId }),
+      // CAN-10290: one allowed control, for a custom Bot's settings only.
+      ...(botTarget !== null &&
+      botTarget.botId !== APP_ADVISOR_BOT_ID &&
+      request?.settingsFocus === 'workAtOnce'
+        ? { focus: 'workAtOnce' as const }
+        : {}),
     });
   }
   if (request?.quickPrompt?.trim()) {
@@ -5824,14 +5842,17 @@ void app.whenReady().then(async (): Promise<void> => {
   subscribeHostAuthority(applyHostAuthorityGates);
   applyHostAuthorityGates();
   setCodeGraphPreferences(preferences.codeGraph);
-  // Canonical turn state decides the audit entries of turns no dispatcher started.
-  installTurnStateAudit(getObservabilityService(), getChatStateService());
-  // Committed turn state and its timer rows must agree (turn-state phase 43c).
-  installTurnStateInvariantGuard(
-    (diagnostic) =>
-      getObservabilityService().recordSessionDiagnostic(diagnostic),
-    getChatStateService(),
-  );
+  const admittedChatState = getAdmittedChatStateService();
+  if (admittedChatState) {
+    // Canonical turn state decides the audit entries of turns no dispatcher started.
+    installTurnStateAudit(getObservabilityService(), admittedChatState);
+    // Committed turn state and its timer rows must agree (turn-state phase 43c).
+    installTurnStateInvariantGuard(
+      (diagnostic) =>
+        getObservabilityService().recordSessionDiagnostic(diagnostic),
+      admittedChatState,
+    );
+  }
   getFeatureFlagService().onSnapshotChanged((snapshot) => {
     refreshModelsForFeatureFlags(snapshot.values);
     refreshModelHarnessAssignments();
@@ -5899,7 +5920,7 @@ void app.whenReady().then(async (): Promise<void> => {
     },
   });
   desktopCanopyRuntime = createDesktopRuntime({
-    getChatStatePort: getChatStateService,
+    getChatStatePort: getAdmittedChatStateService,
     shutdownTimeoutMs: DESKTOP_CANOPY_RUNTIME_SHUTDOWN_TIMEOUT_MS,
     daemonFilesRoute: getDesktopDaemonFilesRoute,
     daemonEntryRoute: getDesktopDaemonEntryRoute,
@@ -5986,9 +6007,13 @@ void app.whenReady().then(async (): Promise<void> => {
     await seedDelegationLifetimeLimitFixture();
   }
   if (__CANOPY_E2E__ && process.env.CANOPY_E2E_SEED_STREAM_FIXTURE) {
-    const { seedDelegationStreamFixture } =
-      await import('./e2e-fixtures/delegation-stream-fixture');
-    await seedDelegationStreamFixture(getChatStateService());
+    // The fixture seeds main's own chat store, so a flipped build skips it.
+    const seedChatState = getAdmittedChatStateService();
+    if (seedChatState) {
+      const { seedDelegationStreamFixture } =
+        await import('./e2e-fixtures/delegation-stream-fixture');
+      await seedDelegationStreamFixture(seedChatState);
+    }
   }
   startPipelineTransientRetries(activeDesktopCanopyRuntime, getMainWindow);
   closeCanopyCloudSessionStatusPush = subscribeCanopyCloudSessionStatus(
@@ -6030,9 +6055,10 @@ void app.whenReady().then(async (): Promise<void> => {
         loadClaudeMd: readAppAdvisorClaudeMd,
         saveClaudeMd: saveAppAdvisorClaudeMd,
       },
-      chatStatePort: getChatStateService(),
+      chatStatePort: getAdmittedChatStateService(),
       installScopePinProvider: (provider): (() => void) =>
-        getChatStateService().setScopePinProvider(provider),
+        getAdmittedChatStateService()?.setScopePinProvider(provider) ??
+        ((): void => undefined),
       isMainWindowRendererReady: (): boolean => mainWindowRendererReady,
       // Browser views < overlay layers < floating App Advisor.
       onBrowserViewAttached: (window: BrowserWindow): void => {
@@ -6245,6 +6271,9 @@ void app.whenReady().then(async (): Promise<void> => {
     isTriggersEnabled: isBotTriggersEnabled,
     readAlwaysAllow: readBotAlwaysAllow,
     setAlwaysAllow: setBotAlwaysAllow,
+    // CAN-10204: a mode save leaves its row in the Bot's Primary chat.
+    isBotModesEnabled,
+    recordBotModeChange: createMainBotModeChangeRecorder(),
   });
   registerBotAvatarGenerationHandlers({
     isTrustedSender: isOwnAppWindowSender,

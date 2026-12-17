@@ -14,6 +14,18 @@ function findWriterImports(
   src: string,
   runtime: string,
   ts: typeof TypeScript,
+  /**
+   * CAN-9911 B' PR3a: the unrouted daemon binding, which may reach the
+   * writer. Any other file importing it is reported, so nothing the daemon
+   * composes (main.ts, daemon.ts) loads it.
+   */
+  inert: ReadonlySet<string> = new Set(),
+  /**
+   * The binding's own suite, by the one file that may register it. The
+   * suite is not scanned, so it may import the binding; any other importer
+   * of the suite is reported.
+   */
+  suites: ReadonlyMap<string, string> = new Map(),
 ): string[] {
   const imports: string[] = [];
   const visited = new Set<string>();
@@ -51,6 +63,14 @@ function findWriterImports(
       );
       if (!resolvedModule) continue;
       const target = resolve(resolvedModule.resolvedFileName);
+      const registrar = suites.get(target);
+      if (
+        inert.has(target) ||
+        (registrar !== undefined && registrar !== file)
+      ) {
+        imports.push(`${chain} imports ${fileName}`);
+        continue;
+      }
       if (!target.startsWith(runtime + sep)) continue;
       if (target.startsWith(writer + sep)) {
         imports.push(`${chain} imports ${fileName}`);
@@ -61,7 +81,9 @@ function findWriterImports(
   }
 
   for (const file of readdirSync(src, { recursive: true, encoding: 'utf8' })) {
-    if (/\.[cm]?[jt]sx?$/.test(file)) visit(join(src, file), file);
+    const path = join(src, file);
+    if (/\.[cm]?[jt]sx?$/.test(file) && !inert.has(path) && !suites.has(path))
+      visit(path, file);
   }
   return imports;
 }
@@ -74,15 +96,81 @@ function findWriterImports(
  */
 export function registerSkillStoreHostSuite(): void {
   describe("skills write core host ports (CAN-10017 B' PR2)", () => {
-    test('core-daemon does not import the main-only skill writer', async () => {
-      const src = join(__dirname, '../../../../../core-daemon/src');
-      const runtime = join(
+    // CAN-9911 B' PR3a re-scopes this pin and makes it the chain's inert
+    // proof: only the unrouted binding and its suite reach the writer, and no
+    // other daemon file, composed or test, imports the binding.
+    test('core-daemon reaches the skill writer only from its unrouted binding', async () => {
+      const src = resolve(__dirname, '../../../../../core-daemon/src');
+      const runtime = resolve(
         __dirname,
         '../../../../../../packages/core-runtime/src',
       );
       expect(
-        findWriterImports(src, runtime, await import('typescript')),
+        findWriterImports(
+          src,
+          runtime,
+          await import('typescript'),
+          new Set([join(src, 'skill-store-host.ts')]),
+          new Map([
+            [
+              join(src, '__tests__/catalog-skill-store-writes-suite.ts'),
+              join(src, '__tests__/catalog-marketplace-suite.ts'),
+            ],
+          ]),
+        ),
       ).toEqual([]);
+    });
+
+    test('a daemon file importing the unrouted binding is reported', async () => {
+      const ts = await import('typescript');
+      const root = mkdtempSync(join(tmpdir(), 'skill-store-inert-'));
+      try {
+        const src = join(root, 'daemon');
+        const runtime = join(root, 'runtime');
+        mkdirSync(join(runtime, 'node/catalog/skill-store'), {
+          recursive: true,
+        });
+        mkdirSync(src);
+        const binding = join(src, 'binding.ts');
+        writeFileSync(
+          binding,
+          "import '@canopy/core-runtime/node/catalog/skill-store/host';",
+        );
+        writeFileSync(join(src, 'daemon.ts'), 'export const daemon = 1;');
+        expect(findWriterImports(src, runtime, ts, new Set([binding]))).toEqual(
+          [],
+        );
+        writeFileSync(
+          join(src, 'daemon.ts'),
+          "export const load = () => import('./binding');",
+        );
+        expect(findWriterImports(src, runtime, ts, new Set([binding]))).toEqual(
+          ['daemon.ts imports ./binding'],
+        );
+        // Its suite may be registered by one file only.
+        const suite = join(src, 'suite.ts');
+        writeFileSync(suite, "import './binding';");
+        writeFileSync(join(src, 'daemon.ts'), "import './suite';");
+        writeFileSync(join(src, 'other.ts'), "export * from './suite';");
+        expect(
+          findWriterImports(
+            src,
+            runtime,
+            ts,
+            new Set([binding]),
+            new Map([[suite, join(src, 'daemon.ts')]]),
+          ),
+        ).toEqual(['other.ts imports ./suite']);
+        rmSync(suite);
+        rmSync(join(src, 'other.ts'));
+        writeFileSync(join(src, 'daemon.ts'), 'export const daemon = 1;');
+        // Unexempted, the binding itself is the writer import.
+        expect(findWriterImports(src, runtime, ts)).toEqual([
+          'binding.ts imports @canopy/core-runtime/node/catalog/skill-store/host',
+        ]);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
     });
 
     test('a core-runtime barrel can expose reads but cannot forward the writer', async () => {

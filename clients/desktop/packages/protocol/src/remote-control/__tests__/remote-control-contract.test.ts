@@ -47,6 +47,7 @@ import {
   PairRequestParamsSchema,
   REMOTE_PROTOCOL_VERSION,
   WEB_CONTROLLER_MIN_PROTOCOL_VERSION,
+  withoutSendSteerIntent,
 } from '../session';
 
 const key = Buffer.alloc(32).toString('base64url');
@@ -100,6 +101,56 @@ it('preserves the optional typed-steer feature in a host hello (CAN-7350)', () =
   expect(
     HelloResultSchema.parse({ ...hello, features: withSteer }).features,
   ).toEqual(withSteer);
+});
+
+it("leaves a send's steer request out for a host that did not announce it, and nothing else (CAN-10289)", () => {
+  const command = {
+    type: 'chat.send_message',
+    chatId: 'chat-1',
+    userMessageId: 'message-1',
+    text: 'Also check the tests',
+  };
+  const envelope = {
+    schemaVersion: 1,
+    commandId: 'command-1',
+    projectId: 'project',
+    worktreeId: 'worktree',
+  };
+  const steered = [
+    {
+      ...envelope,
+      command: { ...command, sendWhileRunning: 'steer', steerTurnId: 't-1' },
+    },
+  ];
+  const before = structuredClone(steered);
+  expect(withoutSendSteerIntent('chat:command', steered)).toEqual([
+    { ...envelope, command },
+  ]);
+  // The caller's arguments are not changed.
+  expect(steered).toEqual(before);
+  // Either field alone, and the direct send channel.
+  expect(
+    withoutSendSteerIntent('chat:command', [
+      { ...envelope, command: { ...command, steerTurnId: 't-1' } },
+    ]),
+  ).toEqual([{ ...envelope, command }]);
+  expect(
+    withoutSendSteerIntent('chat:send-message', [
+      { ...command, sendWhileRunning: 'queue' },
+    ]),
+  ).toEqual([command]);
+  // A plain send, another command and another channel are returned as is.
+  const plain = [{ ...envelope, command }];
+  expect(withoutSendSteerIntent('chat:command', plain)).toBe(plain);
+  const steerRow = [
+    {
+      ...envelope,
+      command: { type: 'chat.steer_queued_message', steerTurnId: 't-1' },
+    },
+  ];
+  expect(withoutSendSteerIntent('chat:command', steerRow)).toBe(steerRow);
+  const other = [{ sendWhileRunning: 'steer' }];
+  expect(withoutSendSteerIntent('chat:get-state', other)).toBe(other);
 });
 
 it('holds web controllers to their own host floor, not the current protocol', () => {

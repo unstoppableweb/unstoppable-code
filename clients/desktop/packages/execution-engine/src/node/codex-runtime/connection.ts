@@ -1350,6 +1350,10 @@ export class CodexAppServerConnection {
     threadId: string,
     owner: CodexAppServerConnectionOwner,
   ): void {
+    // A stopping owner keeps its routes, like unregisterOwner: the stopped
+    // turn's frames must reach its quarantine or disposal interrupt, which
+    // clears the routes once the turn is terminal.
+    if (this.isOwnerCancelling(owner)) return;
     if (this.threadOwners.get(threadId) === owner) {
       this.disposedThreadTombstones.add(threadId);
       this.threadOwners.delete(threadId);
@@ -1397,8 +1401,22 @@ export class CodexAppServerConnection {
       ) ||
       this.pendingResponses.size > 0 ||
       this.pendingSharedRestartOwner !== null ||
+      this.quarantinedOwners.size > 0 ||
+      this.pendingDisposedTurnInterrupts.size > 0 ||
       this.hasPendingServerRequests()
     );
+  }
+
+  /**
+   * Whether a stopped turn on `threadId` may still be running: its owner is
+   * quarantined or waiting on a disposal interrupt. The connection
+   * unsubscribes the thread once that turn is terminal.
+   */
+  isThreadCancelling(threadId: string): boolean {
+    return [
+      ...Array.from(this.quarantinedOwners.values()),
+      ...Array.from(this.pendingDisposedTurnInterrupts.values()),
+    ].some((stopping) => stopping.threadId === threadId);
   }
 
   unsubscribeThreadBestEffort(
@@ -1426,7 +1444,9 @@ export class CodexAppServerConnection {
           this.idleRetainedThreads.add(threadId);
         }
       })
-      .catch(() => {});
+      .catch(() => {})
+      // A settling stop holds the release's budget recycle off; re-run it.
+      .finally(() => this.scheduleThreadBudgetRecycle());
   }
 
   private isThreadClaimed(threadId: string): boolean {
@@ -2809,6 +2829,7 @@ export class CodexAppServerConnection {
       .catch((): void => {
         if (this.pendingDisposedTurnInterrupts.get(owner) === pending) {
           this.pendingDisposedTurnInterrupts.delete(owner);
+          this.clearReleasedOwnerRouting(owner);
         }
         // The shared process is the only enforceable execution boundary. Once
         // a bounded interrupt fails, stop it immediately even if a peer is
@@ -3041,6 +3062,7 @@ export class CodexAppServerConnection {
           quarantine.retryTimer = null;
         }
         this.quarantinedOwners.delete(owner);
+        this.clearReleasedOwnerRouting(owner);
         // A failed interrupt must not leave a dangerFullAccess turn running
         // indefinitely. Once the deadline expires, process-level recovery
         // takes precedence over preserving a busy peer on the shared
@@ -3098,6 +3120,7 @@ export class CodexAppServerConnection {
   }
 
   private clearQuarantinedOwners(): void {
+    const owners = Array.from(this.quarantinedOwners.keys());
     for (const quarantine of Array.from(this.quarantinedOwners.values())) {
       if (quarantine.retryTimer !== null) {
         clearTimeout(quarantine.retryTimer);
@@ -3105,15 +3128,27 @@ export class CodexAppServerConnection {
       quarantine.cancelDeadline?.();
     }
     this.quarantinedOwners.clear();
+    owners.forEach((owner) => this.clearReleasedOwnerRouting(owner));
   }
 
   private clearPendingDisposedTurnInterrupts(): void {
+    const owners = Array.from(this.pendingDisposedTurnInterrupts.keys());
     for (const pending of Array.from(
       this.pendingDisposedTurnInterrupts.values(),
     )) {
       pending.cancelTerminalDeadline?.();
     }
     this.pendingDisposedTurnInterrupts.clear();
+    owners.forEach((owner) => this.clearReleasedOwnerRouting(owner));
+  }
+
+  /** A released owner keeps its routes only while it is stopping a turn. */
+  private clearReleasedOwnerRouting(
+    owner: CodexAppServerConnectionOwner,
+  ): void {
+    if (!this.clients.has(owner) && !this.isOwnerCancelling(owner)) {
+      this.clearOwnerRouting(owner);
+    }
   }
 
   private clearOwnerRouting(owner: CodexAppServerConnectionOwner): void {

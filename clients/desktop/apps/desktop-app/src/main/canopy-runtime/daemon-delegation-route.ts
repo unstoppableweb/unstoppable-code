@@ -126,10 +126,11 @@ function selectDaemonDelegationWorktreeReadHost(): boolean {
  * The host gate alone, for the reads that fail closed on an outage
  * (CAN-9913 PR 7.11d, CAN-9911): roots, tree, transcript, transcript page,
  * lifetime status, model policy catalog, and dispatcher-served get, list,
- * and lifetime.get. On a selected host a latched or unreachable daemon, or a
- * lapsed lease, throws `unavailable` and reads nothing in process. App-managed
- * chat workspaces, scopes with live in-process delegates and
- * `capability_unavailable` refusals still read in process.
+ * lifetime.get, models.list, and output.read. On a selected host a latched or
+ * unreachable daemon, or a lapsed lease, throws `unavailable` and reads nothing
+ * in process. App-managed chat workspaces, scopes with live in-process
+ * delegates and `capability_unavailable` storage refusals still read in process
+ * where a local reader exists.
  */
 function selectDaemonDelegationReadHost(): boolean {
   const platform = hostPlatform();
@@ -149,8 +150,8 @@ function delegationReadUnavailable(): CanopyOperationError {
 
 /**
  * Schema-valid outage error for dispatcher-served `core.managedDelegation`
- * queries (`get`, `list`, `lifetime.get`), whose `ManagedDelegationQueryErrorSchema`
- * rejects undeclared operation codes.
+ * queries (`get`, `list`, `lifetime.get`, `models.list`, `output.read`), whose
+ * `ManagedDelegationQueryErrorSchema` rejects undeclared operation codes.
  */
 function managedDelegationQueryUnavailable(): CanopyOperationError {
   return new CanopyOperationError({
@@ -245,12 +246,24 @@ function isCapabilityUnavailable(error: unknown): boolean {
 
 /**
  * For the reads that fail closed: an unreachable daemon or a lapsed lease
- * throws `unavailable`, a `capability_unavailable` refusal reads in process,
- * and `null` leaves any other failure to the caller.
+ * throws `unavailable`, a `capability_unavailable` refusal reads in process
+ * when a local reader is supplied (otherwise returns `null` so the caller
+ * propagates the daemon's typed refusal), and `null` leaves any other failure
+ * to the caller.
  */
+function failClosedOrInProcess(
+  error: unknown,
+  inProcess: null,
+  unavailable?: () => CanopyOperationError,
+): null;
 function failClosedOrInProcess<T>(
   error: unknown,
   inProcess: () => Promise<T>,
+  unavailable?: () => CanopyOperationError,
+): Promise<T> | null;
+function failClosedOrInProcess<T>(
+  error: unknown,
+  inProcess: (() => Promise<T>) | null,
   unavailable: () => CanopyOperationError = delegationReadUnavailable,
 ): Promise<T> | null {
   const reason = daemonUnreachableReason(error);
@@ -258,8 +271,8 @@ function failClosedOrInProcess<T>(
     getElectronDaemonHealth().noteFallback('delegation_reads', reason);
     throw unavailable();
   }
-  if (isCapabilityUnavailable(error)) return inProcess();
-  if (fallsBackInProcess(error)) throw unavailable();
+  if (isCapabilityUnavailable(error)) return inProcess ? inProcess() : null;
+  if (isLapsedLease(error)) throw unavailable();
   return null;
 }
 
@@ -685,21 +698,17 @@ export async function readDelegationModelsListInDaemon(
     z.output<typeof ManagedDelegationModelsListResultSchema>
   >,
 ): Promise<z.output<typeof ManagedDelegationModelsListResultSchema>> {
-  if (!selectDaemonDelegationReads()) return inProcess();
+  if (!selectDaemonDelegationReadHost()) return inProcess();
+  assertDelegationDaemonNotLatched(managedDelegationQueryUnavailable);
   try {
     return await onSession((client) =>
       client.query('core.managedDelegation.models.list', params),
     );
   } catch (error) {
-    const reason = daemonUnreachableReason(error);
-    if (reason !== null) {
-      getElectronDaemonHealth().noteFallback('delegation_reads', reason);
-      return inProcess();
-    }
-    if (error instanceof CanopyClientError) {
-      throw new CanopyOperationError(error.payload, error);
-    }
-    throw error;
+    failClosedOrInProcess(error, null, managedDelegationQueryUnavailable);
+    throw error instanceof CanopyClientError
+      ? new CanopyOperationError(error.payload, error)
+      : error;
   }
 }
 
@@ -707,21 +716,17 @@ export async function readDelegationOutputInDaemon(
   params: z.input<typeof ManagedDelegationOutputReadParamsSchema>,
   inProcess: () => Promise<ManagedDelegationOutputReadResult>,
 ): Promise<ManagedDelegationOutputReadResult> {
-  if (!selectDaemonDelegationReads()) return inProcess();
+  if (!selectDaemonDelegationReadHost()) return inProcess();
+  assertDelegationDaemonNotLatched(managedDelegationQueryUnavailable);
   try {
     return await onSession((client) =>
       client.query('core.managedDelegation.output.read', params),
     );
   } catch (error) {
-    const reason = daemonUnreachableReason(error);
-    if (reason !== null) {
-      getElectronDaemonHealth().noteFallback('delegation_reads', reason);
-      return inProcess();
-    }
-    if (error instanceof CanopyClientError) {
-      throw new CanopyOperationError(error.payload, error);
-    }
-    throw error;
+    failClosedOrInProcess(error, null, managedDelegationQueryUnavailable);
+    throw error instanceof CanopyClientError
+      ? new CanopyOperationError(error.payload, error)
+      : error;
   }
 }
 

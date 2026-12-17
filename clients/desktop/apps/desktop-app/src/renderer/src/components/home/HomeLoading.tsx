@@ -3,6 +3,8 @@ import { COMPOSER_DENSITY_CLASS_NAMES } from '@canopy/ui-rich/editor';
 import {
   ChatComposerShell,
   ComposerDrawer,
+  ComposerIconButton,
+  ComposerSendButton,
   ComposerHeroFrame,
   Heading,
   HomeSection,
@@ -11,7 +13,9 @@ import {
   SuggestionRow,
   Surface,
 } from '@canopy/ui-shared/components';
+import { PlusIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
+  defaultChatPlaceholder,
   PlaceholderVisibilityContext,
   SLOW_LOAD_NOTE_DELAY_MS,
   useDelayedFlag,
@@ -20,6 +24,8 @@ import { GENERIC_FALLBACK_PROMPTS } from '@canopy/ui-shared/lib/mcp-prompt-index
 import { HomeComposerContextRow } from './HomeComposerContextRow';
 import { homeHeadingComposerGap } from './homeGating';
 import { HOME_HEADINGS } from './homeHeadings';
+
+const noop = (): void => undefined;
 
 /** Home's display components without a live editor, project reads or requests. */
 export function HomeLoading(): JSX.Element | null {
@@ -55,9 +61,15 @@ export function HomeLoading(): JSX.Element | null {
                 <div className="overflow-hidden">
                   <ComposerDrawer edge="top">
                     <HomeComposerContextRow visible>
-                      <span className="flex h-8 items-center px-2">
-                        Current project and working branch
-                      </span>
+                      {/* The project and branch pickers, as two bars. */}
+                      <div className="flex gap-3">
+                        <span className="flex h-8 items-center px-2">
+                          Project
+                        </span>
+                        <span className="flex h-8 items-center px-2">
+                          Working branch
+                        </span>
+                      </div>
                     </HomeComposerContextRow>
                   </ComposerDrawer>
                 </div>
@@ -68,8 +80,34 @@ export function HomeLoading(): JSX.Element | null {
                     className={
                       COMPOSER_DENSITY_CLASS_NAMES.comfortable.container
                     }
-                  />
-                  <div className="h-12" />
+                  >
+                    <p
+                      className={
+                        COMPOSER_DENSITY_CLASS_NAMES.comfortable.editable
+                      }
+                    >
+                      {defaultChatPlaceholder(true, true)}
+                    </p>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 p-2">
+                    {/* Active gives the + a fill, so it draws as a circle
+                        like send; the skeleton leaves out an unfilled icon. */}
+                    <ComposerIconButton
+                      capsule
+                      active
+                      disabled
+                      aria-label="Add"
+                    >
+                      <PlusIcon size="sm" />
+                    </ComposerIconButton>
+                    <span className="min-w-0 flex-1 px-2 text-xs">Model</span>
+                    <ComposerSendButton
+                      kind="send"
+                      onSend={noop}
+                      disabled
+                      pending={false}
+                    />
+                  </div>
                 </ChatComposerShell>
               }
               below={

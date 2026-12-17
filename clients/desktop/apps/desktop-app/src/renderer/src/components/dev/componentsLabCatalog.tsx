@@ -57,6 +57,7 @@ import { CreditsNoticesSpecimen } from './componentsLabCredits';
 import { BotProposalCardSpecimen } from './componentsLabBotProposalCard';
 import { WorkCardSpecimen } from './componentsLabWorkCard';
 import { BotCreatorMarkSpecimen } from './componentsLabBotCreatorMark';
+import { BotHeldTaskSpecimen } from './componentsLabBotHeldTask';
 import { BotDecisionLineSpecimen } from './componentsLabBotDecisionLine';
 import { BotApprovalLineSpecimen } from './componentsLabBotApprovalLine';
 import { BotModeNudgeSpecimen } from './componentsLabBotModeNudge';
@@ -100,6 +101,7 @@ import {
 import { TablesSpecimen } from './componentsLabTables';
 import { DetailHeaderSpecimen } from './componentsLabDetail';
 import { CustomizeDetailPagesSpecimen } from './componentsLabCustomizeDetail';
+import { CustomizeSourcesPrototypeSpecimen } from './componentsLabCustomizeSources';
 import { FilesAndDiffsSpecimen } from './componentsLabFilesAndDiffs';
 import { DrawerAndEntriesSpecimen } from './componentsLabDrawerAndEntries';
 import { PendingSpecimen } from './componentsLabPending';
@@ -405,6 +407,16 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     View: DialogsSpecimen,
   },
   {
+    id: 'customize-sources-prototype',
+    name: 'Customize tabs (prototype)',
+    group: 'Unified',
+    note: 'Prototype with made-up entries: Customize as Installed, Recommended and Available, each one flat list with the item’s source on its second line. The tabs, search, filters, project switch, status menus and Log in work; nothing is saved.',
+    source:
+      'apps/desktop-app/src/renderer/src/components/dev/componentsLabCustomizeSources.tsx',
+    prs: [],
+    View: CustomizeSourcesPrototypeSpecimen,
+  },
+  {
     id: 'customize-parts',
     name: 'Customize page parts',
     group: 'Unified',
@@ -542,6 +554,15 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     source: 'packages/ui-shared/src/components/bots/BotCreatorMark.tsx',
     prs: [11314],
     View: BotCreatorMarkSpecimen,
+  },
+  {
+    id: 'bot-held-task',
+    name: 'Held Bot task',
+    group: 'Unified',
+    note: 'A Bot task waiting for a free slot: the line in its chat for 1, 2 and 3 tasks at once, its Change to Work at once, and the quiet Waiting row status.',
+    source: 'packages/ui-app/src/bots/BotHeldTaskNotice.tsx',
+    prs: [],
+    View: BotHeldTaskSpecimen,
   },
   {
     id: 'bot-silent-turn-note',
@@ -805,9 +826,9 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     id: 'installed-status',
     name: 'Installed item status',
     group: 'Unified',
-    note: 'The Active / Available / Disabled picker and its icon, the card control, the detail Status row with configurations and notices, and the Customize status filter.',
+    note: 'The Active / Available / Disabled picker and its icon, the card control, and the detail Status row with configurations and notices.',
     source:
-      'packages/ui-shared/src/components/{InstalledItemStatusPicker,InstalledItemStatusRow,InstalledStatusFilterDropdown}.tsx',
+      'packages/ui-shared/src/components/{InstalledItemStatusPicker,InstalledItemStatusRow}.tsx',
     prs: [],
     View: InstalledStatusSpecimen,
   },

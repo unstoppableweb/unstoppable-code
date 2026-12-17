@@ -868,8 +868,9 @@ export function createOrgProjectCatalogService(
 /** `core.orgProject.catalog.*` over one daemon-owned catalog service. */
 export function createCoreOrgProjectCatalogModule(
   deps: OrgProjectCatalogDeps,
+  /** Shared with the daemon's org project links (CAN-10302), which peek it. */
+  service: OrgProjectCatalogService = createOrgProjectCatalogService(deps),
 ): RuntimeModule {
-  const service = createOrgProjectCatalogService(deps);
   return defineRuntimeModule({
     name: 'core.orgProject.catalog',
     plane: 'core',

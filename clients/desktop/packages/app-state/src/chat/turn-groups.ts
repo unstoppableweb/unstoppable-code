@@ -648,7 +648,7 @@ function splitFinal(assistant: readonly RemoteControlChatMessage[]): {
       break;
     }
   }
-  if (!hasNotices)
+  if (!hasNotices && !assistant.some(isPersonSteerMessage))
     return {
       intermediate: [
         ...assistant.slice(0, finalStart),
@@ -656,17 +656,53 @@ function splitFinal(assistant: readonly RemoteControlChatMessage[]): {
       ],
       final: assistant.slice(finalStart, finalEnd),
     };
+  // Notices and the person's steers stay beside the answer, in order.
+  const staysInCollapsedTurn = (message: RemoteControlChatMessage): boolean =>
+    isSystemTextMessage(message) || isPersonSteerMessage(message);
   return {
     intermediate: [
       ...assistant.slice(0, finalStart),
       ...assistant.slice(finalEnd),
-    ].filter((message) => !isSystemTextMessage(message)),
+    ].filter((message) => !staysInCollapsedTurn(message)),
     final: assistant.filter(
       (message, index) =>
-        isSystemTextMessage(message) ||
+        staysInCollapsedTurn(message) ||
         (index >= finalStart && index < finalEnd),
     ),
   };
+}
+
+/**
+ * A message the person sent into the running turn (a steer). It is their own
+ * words, so it stays beside the answer when the turn collapses, also when a
+ * thinking row sits between them. Mirrors desktop's `splitFinalMessages`
+ * (CAN-10308); an agent's or a watcher's message, or an answer to a
+ * question, keeps its fold.
+ */
+function isPersonSteerMessage(message: RemoteControlChatMessage): boolean {
+  return (
+    message.role === 'user' &&
+    message.continuesTurn === true &&
+    message.agentSent === undefined &&
+    message.watcherFired === undefined &&
+    (message.parts ?? []).some(
+      (part) =>
+        part.kind === 'steering' &&
+        !(
+          isRecord(part.data) &&
+          (part.data['startsTurn'] === true ||
+            part.data['answersQuestion'] === true)
+        ),
+    )
+  );
+}
+
+/**
+ * Whether a turn row's text is part of its reply, for Copy and Read aloud: a
+ * person's own row (a steer among the final messages) never is.
+ */
+export function isTurnReplyMessage(message: RemoteControlChatMessage): boolean {
+  return message.role !== 'user';
 }
 
 /**

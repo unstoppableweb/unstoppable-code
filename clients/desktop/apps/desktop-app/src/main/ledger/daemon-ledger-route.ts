@@ -407,6 +407,30 @@ function followLedgerDaemonStream<Item>(
   };
 }
 
+const hostChannelAttachedListeners = new Set<() => void>();
+
+/**
+ * Hears each time main's Ledger host channel (re)attaches, as after a
+ * core-daemon restart, which forgets what main told it. Returns the stop.
+ */
+export function onLedgerHostChannelAttached(listener: () => void): () => void {
+  const entry = (): void => listener();
+  hostChannelAttachedListeners.add(entry);
+  return (): void => {
+    hostChannelAttachedListeners.delete(entry);
+  };
+}
+
+function noteLedgerHostChannelAttached(): void {
+  for (const listener of [...hostChannelAttachedListeners]) {
+    try {
+      listener();
+    } catch (error) {
+      logMainProcessWarn('[ledger] host channel attach listener threw', error);
+    }
+  }
+}
+
 export interface LedgerDaemonChannelHandlers {
   /** Answers one host request; a throw answers `failed`. */
   readonly respond: (request: LedgerHostRequest) => Promise<unknown>;
@@ -422,7 +446,13 @@ export function followLedgerDaemonChannel(
   const stopRequests = followLedgerDaemonStream<LedgerHostRequest>(
     'core.ledger.hostRequests',
     (request, session) => void answer(session, request, handlers.respond),
-    handlers.onAttached,
+    () => {
+      try {
+        handlers.onAttached();
+      } finally {
+        noteLedgerHostChannelAttached();
+      }
+    },
   );
   const stopChanges = followLedgerDaemonStream<LedgerHostChange>(
     'core.ledger.changes',

@@ -10,6 +10,7 @@ import {
   BACKGROUND_SERVICE_SECURITY_POLICY_MESSAGE,
   BackgroundServiceRefusedBeforeSaveError,
   assertBackgroundServiceReachable,
+  backgroundServiceReady,
   isBackgroundServiceNotRunning,
   isRefusedBeforeSave,
 } from '../background-service-refusal';
@@ -259,5 +260,44 @@ describe('a send checks the background service before saving (CAN-6986)', () => 
         admitting: () => Promise.reject(new Error('Not the owner.')),
       }),
     ).resolves.toBeUndefined();
+  });
+});
+
+describe('a scheduled run waits for the background service to take admissions (CAN-10252)', () => {
+  it('is ready only while health is ok and a live ledger read answers', async () => {
+    const live: boolean[] = [];
+    const admitting = (options: { readonly live: boolean }): Promise<void> => {
+      live.push(options.live);
+      return Promise.resolve();
+    };
+    expect(
+      await backgroundServiceReady({
+        degraded: () => Promise.resolve(true),
+        admitting,
+      }),
+    ).toBe(false);
+    expect(live).toEqual([]);
+    expect(
+      await backgroundServiceReady({
+        degraded: () => Promise.resolve(false),
+        admitting,
+      }),
+    ).toBe(true);
+    expect(live).toEqual([true]);
+    // The reconnect window: the ledger's own refusal reads as not ready.
+    const refusal = await lateAdmission();
+    if (!(refusal instanceof Error)) throw new Error('The ledger admitted.');
+    expect(
+      await backgroundServiceReady({
+        degraded: () => Promise.resolve(false),
+        admitting: () => Promise.reject(refusal),
+      }),
+    ).toBe(false);
+    expect(
+      await backgroundServiceReady({
+        degraded: () => Promise.reject(new Error('Health is unreadable.')),
+        admitting,
+      }),
+    ).toBe(false);
   });
 });

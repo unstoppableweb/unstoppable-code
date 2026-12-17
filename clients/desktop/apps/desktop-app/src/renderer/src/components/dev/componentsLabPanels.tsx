@@ -11,7 +11,10 @@ import type {
   OpenCodeAccountSnapshot,
   SendWhileRunning,
 } from '@canopy/protocol/remote-control/shell';
-import { SteerByDefaultTipView } from '@canopy/ui-app/onboarding-tips';
+import {
+  FirstSteerNoteView,
+  type FirstSteerNotePlacement,
+} from '@canopy/ui-app/onboarding-tips';
 import {
   MenuSurface,
   Button,
@@ -219,6 +222,13 @@ export function CodeBlockSpecimen(): JSX.Element {
             </CodeBlock>
           </div>
         </SpecimenCell>
+        <SpecimenCell label="Capped and unwrapped: a thumb on each axis">
+          <div className="w-72">
+            <CodeBlock variant="tint" wrap="none" className="max-h-32">
+              {`${LONG_CODE_LINE}\n${TALL_CODE}`}
+            </CodeBlock>
+          </div>
+        </SpecimenCell>
         <SpecimenCell label="Collapsed: clipped, no scrollbar">
           <div className="w-full">
             <CodeBlock variant="tint" overflow="hidden" className="max-h-16">
@@ -259,6 +269,16 @@ export function CodeBlockSpecimen(): JSX.Element {
         <SpecimenCell label="Reader: the whole log, in a dialog">
           <OnPageFill>
             <CodeBlock format="ansi" lines={ANSI_LINES} variant="reader" />
+          </OnPageFill>
+        </SpecimenCell>
+        <SpecimenCell label="Capped by the host: scrolls inside">
+          <OnPageFill>
+            <CodeBlock
+              format="ansi"
+              lines={[...ANSI_LINES, ...ANSI_LINES, ...ANSI_LINES]}
+              autoScroll={false}
+              className="max-h-24"
+            />
           </OnPageFill>
         </SpecimenCell>
         <SpecimenCell label="Long line: wraps">
@@ -498,36 +518,32 @@ export function OnboardingTipSpecimen(): JSX.Element {
         </SpecimenCell>
       </SpecimenPanel>
       <SpecimenPanel
-        title="Steer by default heads-up"
-        hint="The first send while a turn runs; the picker is the Settings one"
+        title="First-steer note"
+        hint="The first steered message's badge; Change opens the Settings picker"
       >
-        <SpecimenCell label="Drawer section" wide>
-          <div className="w-full max-w-2xl">
-            <ComposerDrawer edge="top">
-              <SteerTipSpecimen appearance="drawer" />
-            </ComposerDrawer>
-          </div>
+        <SpecimenCell label="Waiting row status line" wide>
+          <SteerNoteSpecimen placement="pending-row" />
         </SpecimenCell>
-        <SpecimenCell label="Notice appearance" wide>
-          <div className="w-full max-w-2xl">
-            <SteerTipSpecimen appearance="notice" />
-          </div>
+        <SpecimenCell label="Picked-up message title" wide>
+          <SteerNoteSpecimen placement="title" />
         </SpecimenCell>
       </SpecimenPanel>
     </div>
   );
 }
 
-function SteerTipSpecimen({
-  appearance,
+function SteerNoteSpecimen({
+  placement,
 }: {
-  readonly appearance: 'drawer' | 'notice';
+  readonly placement: FirstSteerNotePlacement;
 }): JSX.Element {
   const [choice, setChoice] = useState<SendWhileRunning | null>(null);
+  const [choosing, setChoosing] = useState(false);
   return (
-    <SteerByDefaultTipView
-      appearance={appearance}
-      onDismiss={noop}
+    <FirstSteerNoteView
+      placement={placement}
+      choosing={choosing}
+      onChange={() => setChoosing(true)}
       toggle={
         <SendWhileRunningControl
           value={choice}

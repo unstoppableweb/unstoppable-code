@@ -1,5 +1,6 @@
 import type { CoreIntegrationCredentialSetParams } from '@canopy/protocol/canopy-core';
 import { readGitHubPatSeed } from './github-pat-seed';
+import { readLinearTokenSeed } from './linear-token-seed';
 
 /** A stored credential and the generation of the exact ciphertext it was decrypted from. */
 export interface DaemonCredentialSeed {
@@ -20,4 +21,8 @@ export type DesktopCredentialSeeds = readonly {
  */
 export const DESKTOP_CREDENTIAL_SEEDS: DesktopCredentialSeeds = Object.freeze([
   Object.freeze({ credentialKind: 'github.pat', read: readGitHubPatSeed }),
+  Object.freeze({
+    credentialKind: 'linear.apiToken',
+    read: readLinearTokenSeed,
+  }),
 ]);

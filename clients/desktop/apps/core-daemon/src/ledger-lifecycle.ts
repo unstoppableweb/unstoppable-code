@@ -1,4 +1,8 @@
-import { defineRuntimeModule, type RuntimeModule } from '@canopy/core-runtime';
+import {
+  CanopyOperationError,
+  defineRuntimeModule,
+  type RuntimeModule,
+} from '@canopy/core-runtime';
 import type { CloudAccountAuthority } from '@canopy/core-runtime/node/cloud-account/authority';
 import type { CloudAccountRequestPort } from '@canopy/core-runtime/node/cloud-account/request-port';
 import {
@@ -43,7 +47,10 @@ import type { LedgerWorkspaceOwner } from '@canopy/core-runtime/node/ledger/sync
 import {
   LEDGER_LIFECYCLE_INSTRUCTION_DEFINITIONS,
   LEDGER_LIFECYCLE_QUERY_DEFINITIONS,
+  LEDGER_LIFECYCLE_SCHEMA_REVISIONS,
   type LedgerHostPort,
+  type LedgerSyncControl,
+  type LedgerSyncControlOrder,
   type LedgerSyncFacts,
 } from '@canopy/protocol/canopy-core';
 import type { DaemonLedgerHost } from './ledger-host';
@@ -149,6 +156,46 @@ export interface DaemonLedgerLifecycle {
   close(): Promise<void>;
 }
 
+/**
+ * Admits main's sync on/off controls in main's own order (CAN-9905, Ruling
+ * 07:35 UK Dec 16). Only `enable` and `stop` set whether sync runs, so only
+ * they are ordered: the last admitted `(epoch, seq)` among them is kept, and
+ * a lower `seq` in the same epoch is refused before anything is applied, so a
+ * late On cannot undo a newer Off. Another epoch (main restarted) is never
+ * refused and becomes current; the same `seq` again is a retry and is
+ * admitted. `facts`, `request` and `rebindGuest`, and any control without
+ * `order`, are admitted whatever their place and leave the record alone, so a
+ * newer one of them never refuses an older On or Off. The check and the
+ * record run before the handler's first await: arrival order is admission
+ * order. Admission is not completion; a `stop` still running may finish
+ * after a newer control is applied.
+ */
+export function createLedgerSyncControlOrder(
+  log: DaemonLedgerLifecycleOptions['log'],
+): {
+  admit(
+    action: LedgerSyncControl['action'],
+    order: LedgerSyncControlOrder | undefined,
+  ): void;
+} {
+  let last: LedgerSyncControlOrder | undefined;
+  return {
+    admit(action, order): void {
+      if (order === undefined || (action !== 'enable' && action !== 'stop'))
+        return;
+      if (last?.epoch === order.epoch && order.seq < last.seq) {
+        log('ledgerSyncControl', 'stale_refused');
+        throw new CanopyOperationError({
+          kind: 'conflict',
+          message: 'A newer sync on/off control was already admitted.',
+          retry: { kind: 'never' },
+        });
+      }
+      last = order;
+    },
+  };
+}
+
 function mainOnly(): never {
   throw new LedgerHostPortsUnavailableError();
 }
@@ -240,11 +287,13 @@ export function createDaemonLedgerLifecycle(
       ),
   );
   const facts = configureDaemonLedgerSync(options);
+  const syncOrder = createLedgerSyncControlOrder(options.log);
 
   const accepted = { accepted: true as const };
   const module = defineRuntimeModule({
     name: 'core.ledger.lifecycle',
     plane: 'core',
+    schemaRevisions: LEDGER_LIFECYCLE_SCHEMA_REVISIONS,
     definitions: {
       queries: LEDGER_LIFECYCLE_QUERY_DEFINITIONS,
       instructions: LEDGER_LIFECYCLE_INSTRUCTION_DEFINITIONS,
@@ -314,7 +363,8 @@ export function createDaemonLedgerLifecycle(
         'core.ledger.session.ended': async ({ transition }) => ({
           outcome: await notifyLedgerSessionEnded(transition),
         }),
-        'core.ledger.sync.control': async ({ control }) => {
+        'core.ledger.sync.control': async ({ control, order }) => {
+          syncOrder.admit(control.action, order);
           switch (control.action) {
             case 'enable':
               if (control.facts !== undefined) facts.set(control.facts);

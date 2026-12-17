@@ -1,16 +1,41 @@
-import type { PlatformOperatingSystem } from '@canopy/core-runtime';
+import { setTimeout as delay } from 'node:timers/promises';
+import { classifyError } from '@canopy/protocol/app-errors/classification';
+import { retryAtFromDelay } from '@canopy/desktop-shared/node/lib/app-error-classification';
+import type { CloudAccountDaemonRoute } from '../canopy-runtime/daemon-cloud-account-cutover';
+import {
+  DAEMON_DOMAIN_IDS,
+  getDaemonDomainRoute,
+} from '../canopy-runtime/electron-daemon-runtime-client';
+import { CanopyClientError } from '@canopy/core-client';
+import {
+  CanopyOperationError,
+  type PlatformOperatingSystem,
+} from '@canopy/core-runtime';
+import type {
+  ListWorkspaceTemplateSharesRequest,
+  ListWorkspaceTemplateSharesResponse,
+} from '@canopy/protocol';
+import { isCanopyCloudSessionExpired } from '../canopy-cloud/session-status';
+import {
+  loadCanopyCloudAccountPublicState,
+  peekCanopyCloudAccount,
+  peekCanopyCloudAccountId,
+  subscribeCanopyCloudAccountChanges,
+} from './canopy-cloud-account-store';
 import type {
   DesktopBlueprintCatalogEntry,
   DesktopBlueprintCatalogResponse,
 } from '@canopy/desktop-shared/types';
 import {
   CATALOG_GRANTS,
+  SHARED_BLUEPRINT_READ_GRANT,
   type CanopyCallerDescriptor,
   type CatalogBlueprintListParams,
   type CatalogBlueprintListResult,
 } from '@canopy/protocol/canopy-core';
 import {
   daemonUnreachableReason,
+  isElectronDaemonRefusal,
   markUnreachable,
 } from '../canopy-runtime/electron-daemon-connection';
 import {
@@ -19,7 +44,11 @@ import {
 } from '../canopy-runtime/electron-daemon-access';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
-import { daemonHostPlatform, declinedKind } from './daemon-mcp-curated-route';
+import {
+  daemonHostPlatform,
+  daemonUnavailableError,
+  declinedKind,
+} from './daemon-mcp-curated-route';
 import { logMainProcessWarn } from './main-process-logging';
 import { getDataDir, isSameDataRoot } from './paths';
 
@@ -147,6 +176,176 @@ async function callDaemonBlueprintCatalog(
     }
     noteUnavailable('daemon_declined', 'unexpected_error');
     return UNAVAILABLE_RESPONSE;
+  }
+}
+
+function sharedOutage(): CanopyOperationError {
+  return classifyError(
+    daemonUnavailableError(),
+    'external.service_unavailable',
+  );
+}
+
+// Account shares fail closed. An outage must not look like a verified empty list.
+export async function listSharedTemplatesInDaemon(
+  request: ListWorkspaceTemplateSharesRequest = {},
+): Promise<ListWorkspaceTemplateSharesResponse> {
+  if (!selectDaemonBlueprintCatalog()) throw sharedOutage();
+  let expectedCloudAccountId = peekCanopyCloudAccountId();
+  if (expectedCloudAccountId === undefined) {
+    const state = await loadCanopyCloudAccountPublicState().catch(() => null);
+    if (!state || (state.read && state.read !== 'ok')) throw sharedOutage();
+    expectedCloudAccountId = state.account?.id;
+  }
+  const signIn = (): CanopyOperationError =>
+    classifyError(
+      new CanopyOperationError({
+        kind: 'unauthenticated',
+        message: 'Sign in to load shared project templates.',
+        retry: { kind: 'never' },
+      }),
+      'external.sign_in_required',
+    );
+  if (!expectedCloudAccountId) throw signIn();
+  const changed = new AbortController();
+  // The credential held when an attempt's admission began. A replacement
+  // saved since, even unprovisioned, means admission and any expiry answer
+  // may concern the old key: admit again before sending, or report an outage.
+  let armed: { key: string | undefined } | undefined;
+  let replaced = false;
+  const arm = (): void => {
+    armed = { key: peekCanopyCloudAccount()?.apiKey };
+    replaced = false;
+  };
+  const unsubscribe = subscribeCanopyCloudAccountChanges((entry) => {
+    if (entry?.account?.id !== expectedCloudAccountId) changed.abort();
+    else if (armed && entry.apiKey !== armed.key) replaced = true;
+  });
+  const checkAccount = (admitted = expectedCloudAccountId): void => {
+    const current = peekCanopyCloudAccountId();
+    if (
+      admitted !== expectedCloudAccountId ||
+      changed.signal.aborted ||
+      (current !== undefined && current !== expectedCloudAccountId)
+    )
+      throw new CanopyOperationError({
+        kind: 'failed_precondition',
+        message: 'The signed-in account changed. Try again.',
+        retry: { kind: 'never' },
+      });
+  };
+  try {
+    const result = await onDaemonSession(
+      async (session) => {
+        const accountRoute = getDaemonDomainRoute<CloudAccountDaemonRoute>(
+          DAEMON_DOMAIN_IDS.cloudAccount,
+        );
+        // Wait for this session's provisioning, including same-account key
+        // rotation. False: reconciled custody refused this sign-in (CAN-6997).
+        const confirm = async (): Promise<boolean> => {
+          const admitted = await accountRoute?.admissionIdentity(session);
+          if (session.signal.aborted) throw sharedOutage();
+          if (admitted) {
+            checkAccount(admitted);
+            return true;
+          }
+          // Unsettled admission stays the retryable outage.
+          if (!accountRoute?.admissionRefused(session)) throw sharedOutage();
+          const entry = peekCanopyCloudAccount();
+          if (
+            entry?.account?.id === expectedCloudAccountId &&
+            isCanopyCloudSessionExpired(entry)
+          )
+            throw signIn();
+          return false;
+        };
+        const signal = AbortSignal.any([changed.signal, session.signal]);
+        const list = (
+          custodyOnly?: true,
+        ): Promise<ListWorkspaceTemplateSharesResponse> =>
+          session.query(
+            'core.catalog.blueprint.shared.list',
+            custodyOnly
+              ? { custodyOnly }
+              : { createdBy: request.createdBy, query: request.query },
+            {
+              signal,
+              metadata: {
+                expectedCloudAccountId,
+                deadlineAt: new Date(Date.now() + 60000).toISOString(),
+              },
+            },
+          );
+        // Transient outages retry here, not in the daemon: every attempt is
+        // admitted again, and a sign-out or switch ends the wait at once.
+        const waits = [400, 1500];
+        for (let attempt = 0; ; attempt++) {
+          arm();
+          if (!(await confirm())) {
+            // Custody refused a session Electron has not seen expire: ask
+            // the daemon's custody alone, which never calls Cloud. Only its
+            // expiry or sign-out answer asks for sign-in.
+            const expired = await list(true).then(
+              () => false,
+              (error: unknown) =>
+                error instanceof CanopyClientError &&
+                error.payload.kind === 'unauthenticated',
+            );
+            throw expired && !replaced ? signIn() : sharedOutage();
+          }
+          if (replaced) {
+            if (attempt >= waits.length) throw sharedOutage();
+            continue;
+          }
+          try {
+            const shares = await list();
+            if (!(await confirm())) throw sharedOutage();
+            return shares;
+          } catch (error) {
+            const wait = waits[attempt];
+            if (
+              wait === undefined ||
+              !(error instanceof CanopyClientError) ||
+              error.payload.kind !== 'unavailable' ||
+              error.payload.retry.kind !== 'same_request'
+            )
+              throw error;
+            const delayMs = error.payload.retry.delayMs ?? wait;
+            await delay(Math.min(delayMs, 5000), undefined, { signal });
+          }
+        }
+      },
+      [SHARED_BLUEPRINT_READ_GRANT],
+    );
+    checkAccount();
+    if (result === UNAVAILABLE) throw sharedOutage();
+    return result;
+  } catch (error) {
+    checkAccount();
+    const reason = daemonUnreachableReason(error);
+    if (reason)
+      getElectronDaemonHealth().noteFallback('catalog_mcp_curated', reason);
+    if (reason || isElectronDaemonRefusal(error) || declinedKind(error))
+      throw sharedOutage();
+    if (error instanceof CanopyOperationError) throw error;
+    if (!(error instanceof CanopyClientError)) throw sharedOutage();
+    const failure = new CanopyOperationError(error.payload, error);
+    const { kind, retry } = failure.payload;
+    if (kind === 'unauthenticated')
+      throw replaced
+        ? sharedOutage()
+        : classifyError(failure, 'external.sign_in_required');
+    if (kind === 'unavailable' || kind === 'deadline_exceeded')
+      throw classifyError(failure, 'external.service_unavailable');
+    if (kind === 'resource_exhausted')
+      throw classifyError(failure, 'external.rate_limited', {
+        retryAt: retryAtFromDelay(
+          retry.kind === 'same_request' ? retry.delayMs : undefined,
+        ),
+      });
+    throw failure;
+  } finally {
+    unsubscribe();
   }
 }
 

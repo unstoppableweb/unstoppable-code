@@ -31,11 +31,14 @@ import {
   type CatalogRecommendedConnectorsListResult,
   type CatalogSuggestedBotsHideParams,
   type CatalogSuggestedBotsHideResult,
+  VAULT_LEASE_REFUSALS,
 } from '@canopy/protocol/canopy-core';
 import type { z } from 'zod';
 import {
   daemonUnreachableReason,
   isDaemonCloudAccountMismatch,
+  isElectronDaemonPreForwardRefusal,
+  isElectronDaemonRefusal,
   markUnreachable,
   type ElectronDaemonSession,
 } from '../canopy-runtime/electron-daemon-connection';
@@ -79,7 +82,13 @@ import { getDataDir, isSameDataRoot } from './paths';
  * an explicit pre-effect decline: a `*.hostUnattached` code, a lapsed lease,
  * or `*.accountMismatch` (the daemon's cloud account is not main's). Any other
  * daemon error is surfaced, and an instruction whose session drops mid-call
- * answers typed `unavailable` instead of running again in process.
+ * answers typed `unavailable` instead of running again in process. With
+ * `failClosed` (this computer's own windows, CAN-9913) a daemon outage runs
+ * nothing in process: a latched or unreachable daemon, a read's dropped
+ * session, a lapsed lease or another data root answer a code-free
+ * `unavailable` (`curatedOutageError`). The hand-backs (unselected host,
+ * unadvertised operation, `*.hostUnattached`, `*.accountMismatch`) still run
+ * in process.
  */
 
 type RemovalCandidatesHandler = CanopyDispatcherHandlerMap<
@@ -191,6 +200,7 @@ export async function onDaemonSession<T>(
   try {
     return await run(session);
   } catch (error) {
+    if (isElectronDaemonPreForwardRefusal(error)) throw error;
     throw session.signal.aborted && !owner.signal.aborted
       ? markUnreachable(error, 'connection_lost')
       : error;
@@ -205,13 +215,62 @@ export async function onDaemonSession<T>(
  */
 function isPreEffectDecline(error: unknown): error is CanopyClientError {
   if (!(error instanceof CanopyClientError)) return false;
-  const { kind, code, message } = error.payload;
   return (
     isDaemonCloudAccountMismatch(error) ||
-    (code?.endsWith('.hostUnattached') ?? false) ||
-    (kind === 'not_found' &&
-      code === undefined &&
-      message === DAEMON_LEASE_REQUIRED_MESSAGE)
+    (error.payload.code?.endsWith('.hostUnattached') ?? false) ||
+    isLapsedLease(error)
+  );
+}
+
+/** The daemon's code-free lapsed-lease refusal, answered before dispatch. */
+function isLapsedLease(error: CanopyClientError): boolean {
+  const { kind, code, message } = error.payload;
+  return (
+    kind === 'not_found' &&
+    code === undefined &&
+    message === DAEMON_LEASE_REQUIRED_MESSAGE
+  );
+}
+
+/**
+ * Relayed write schema revision advertising that core-daemon neutralizes
+ * spoofed control-plane lease refusals, forged pre-effect codes, and untrusted
+ * `not_sent` outcome claims from hosted replies (CAN-9913).
+ */
+const RELAYED_WRITE_LEASE_PROOF_REVISION = 2;
+
+/**
+ * Any control-plane lease refusal message (with or without a code). After
+ * dispatch, a genuine daemon fence or a spoofed hosted reply matching these
+ * strings must never surface as a definite 404/409 on a write.
+ */
+function isControlPlaneLeaseRefusal(error: CanopyClientError): boolean {
+  const { kind, message } = error.payload;
+  return VAULT_LEASE_REFUSALS.some(
+    (refusal) => refusal.kind === kind && refusal.message === message,
+  );
+}
+
+/**
+ * Uncoded error kinds a stale daemon (schemaRevision < 2) can emit after
+ * stripping a forged pre-effect code from a hosted reply, or without
+ * neutralizing a hosted spoof; documented domain 404/409 errors carry codes.
+ */
+const STALE_DAEMON_AMBIGUOUS_WRITE_KINDS = new Set<string>([
+  'failed_precondition',
+  'not_found',
+  'conflict',
+]);
+
+/** Untrusted `details.outcome: 'not_sent'` carried on a wire error payload. */
+function hasUntrustedNotSentOutcome(error: CanopyClientError): boolean {
+  const { details } = error.payload;
+  return (
+    typeof details === 'object' &&
+    details !== null &&
+    !Array.isArray(details) &&
+    'outcome' in details &&
+    details.outcome === 'not_sent'
   );
 }
 
@@ -323,6 +382,51 @@ export function daemonNotOfferedError(): CanopyOperationError {
   });
 }
 
+const curatedPreSendOutageErrors = new WeakSet<object>();
+
+/**
+ * True only for errors minted locally by Electron main's fail-closed pre-send
+ * refusal (`curatedOutageError`). A hosted or remote `unavailable` error
+ * carrying `details.outcome: 'not_sent'` is never in this set.
+ */
+export function isCuratedPreSendOutageError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    curatedPreSendOutageErrors.has(error)
+  );
+}
+
+/**
+ * A fail-closed caller's daemon outage (CAN-9913): code free, so the
+ * operation's error schema passes it through. A read retries the same
+ * request; a keyed write nothing has sent retries with its own key.
+ */
+function curatedOutageError(
+  effect: 'read' | 'write' | 'keyedWrite',
+  idempotencyKey: string | undefined,
+): CanopyOperationError {
+  const error =
+    effect !== 'keyedWrite' || idempotencyKey === undefined
+      ? daemonUnavailableError(effect === 'read' ? 'same_request' : 'never')
+      : new CanopyOperationError({
+          kind: 'unavailable',
+          message:
+            "The app's background service is unavailable. Try again in a moment.",
+          details: { idempotencyKey, outcome: 'not_sent' },
+          retry: { kind: 'same_idempotency_key' },
+        });
+  curatedPreSendOutageErrors.add(error);
+  return error;
+}
+
+/** A window caller's daemon outage refuses instead of running in process. */
+export interface CuratedFailClosedOptions {
+  readonly failClosed?: boolean;
+}
+
+const NOT_OFFERED = Symbol('not offered');
+
 type CuratedFallbackOperation =
   | 'core.catalog.mcpServer.curated.refresh'
   | 'core.catalog.recommendedConnectors.list'
@@ -341,36 +445,108 @@ async function callDaemonOrFallback<T>(
   run: (session: ElectronDaemonClient) => Promise<T>,
   inProcess: () => Promise<T>,
   effect: 'read' | 'write' | 'keyedWrite',
+  options: CuratedFailClosedOptions & { readonly idempotencyKey?: string } = {},
 ): Promise<T> {
-  if (!selectDaemonMcpCuratedPeer()) return inProcess();
+  const refuse = (reason: string): CanopyOperationError => {
+    logMainProcessWarn('MCP curated catalog operation refused', {
+      operation,
+      reason,
+    });
+    return curatedOutageError(effect, options.idempotencyKey);
+  };
+  if (!selectDaemonMcpCuratedPeer()) {
+    // A selected host that isn't served is a latched daemon: an outage.
+    const platform = daemonHostPlatform();
+    if (
+      options.failClosed === true &&
+      platform !== null &&
+      DAEMON_MCP_CURATED_PEER_PLATFORMS[platform]
+    )
+      throw refuse('latched');
+    return inProcess();
+  }
   let sent = false;
-  let answer: T | typeof IN_PROCESS;
+  let leaseRefusalNeutralized = false;
+  let answer: T | typeof IN_PROCESS | typeof NOT_OFFERED;
   try {
     answer = await onDaemonSession(async (session) => {
       // A non-proven peer is not served the peer operations: run in process
       // before sending anything.
-      if (!session.manifest.has('operations', operation)) return IN_PROCESS;
+      if (!session.manifest.has('operations', operation)) return NOT_OFFERED;
+      leaseRefusalNeutralized =
+        (session.manifest.schemaRevisions?.get(operation) ?? 1) >=
+        RELAYED_WRITE_LEASE_PROOF_REVISION;
       sent = true;
       return run(session);
     }, grants);
   } catch (error) {
+    // The session proxy rejected the outbound call before `Reflect.apply`
+    // (closed lifetime or W5 recovery hold): nothing was forwarded on the wire.
+    if (isElectronDaemonPreForwardRefusal(error)) {
+      const reason = daemonUnreachableReason(error);
+      if (reason !== null) {
+        getElectronDaemonHealth().noteFallback('catalog_mcp_curated', reason);
+        if (options.failClosed === true) throw refuse(reason);
+        noteFallback('daemon_unreachable', reason);
+        return inProcess();
+      }
+      if (options.failClosed === true) throw refuse('daemon_refused');
+      throw error instanceof CanopyClientError
+        ? new CanopyOperationError(error.payload, error)
+        : error;
+    }
     const reason = daemonUnreachableReason(error);
     if (reason !== null) {
       getElectronDaemonHealth().noteFallback('catalog_mcp_curated', reason);
       if (sent && effect !== 'read')
         throw uncertainCuratedWriteError(effect === 'keyedWrite');
+      if (options.failClosed === true) throw refuse(reason);
       noteFallback('daemon_unreachable', reason);
       return inProcess();
     }
+    // `electronDaemonRefusal()` before `sent` (acquisition budget/hold/backoff).
+    if (!sent && isElectronDaemonRefusal(error)) {
+      if (options.failClosed === true) throw refuse('daemon_refused');
+      throw error instanceof CanopyClientError
+        ? new CanopyOperationError(error.payload, error)
+        : error;
+    }
     if (isPreEffectDecline(error)) {
+      if (options.failClosed === true && isLapsedLease(error)) {
+        // Only a daemon advertising schemaRevision >= 2 proves hosted
+        // control-plane/outcome spoofs are neutralized; any stale daemon
+        // (even with the same buildVersion) stays uncertain on writes.
+        if (effect !== 'read' && !leaseRefusalNeutralized)
+          throw uncertainCuratedWriteError(effect === 'keyedWrite');
+        throw refuse('lease_lapsed');
+      }
       noteFallback('daemon_declined', String(error.payload.code));
       return inProcess();
+    }
+    if (sent && error instanceof CanopyClientError) {
+      const ambiguousReply =
+        isControlPlaneLeaseRefusal(error) ||
+        hasUntrustedNotSentOutcome(error) ||
+        (effect !== 'read' &&
+          !leaseRefusalNeutralized &&
+          error.payload.code === undefined &&
+          STALE_DAEMON_AMBIGUOUS_WRITE_KINDS.has(error.payload.kind));
+      if (ambiguousReply) {
+        if (effect !== 'read')
+          throw uncertainCuratedWriteError(effect === 'keyedWrite');
+        if (options.failClosed === true) throw refuse('lease_fenced');
+        throw daemonUnavailableError('same_request');
+      }
     }
     throw error instanceof CanopyClientError
       ? new CanopyOperationError(error.payload, error)
       : error;
   }
-  if (answer === IN_PROCESS) return inProcess();
+  if (answer === NOT_OFFERED) return inProcess();
+  if (answer === IN_PROCESS) {
+    if (options.failClosed === true) throw refuse('data_root_mismatch');
+    return inProcess();
+  }
   return answer;
 }
 
@@ -453,6 +629,7 @@ export function listRecommendedConnectorsInDaemon(
   params: RecommendedListParams,
   expectedCloudAccountId: string,
   inProcess: () => Promise<CatalogRecommendedConnectorsListResult>,
+  options: CuratedFailClosedOptions = {},
 ): Promise<CatalogRecommendedConnectorsListResult> {
   return callDaemonOrFallback(
     'core.catalog.recommendedConnectors.list',
@@ -463,6 +640,7 @@ export function listRecommendedConnectorsInDaemon(
       }),
     inProcess,
     'read',
+    options,
   );
 }
 
@@ -471,6 +649,7 @@ export function dismissRecommendedConnectorInDaemon(
   params: RecommendedDismissParams,
   expectedCloudAccountId: string,
   inProcess: () => Promise<CatalogRecommendedConnectorsDismissResult>,
+  options: CuratedFailClosedOptions = {},
 ): Promise<CatalogRecommendedConnectorsDismissResult> {
   return callDaemonOrFallback(
     'core.catalog.recommendedConnectors.dismiss',
@@ -482,6 +661,7 @@ export function dismissRecommendedConnectorInDaemon(
       }),
     inProcess,
     'keyedWrite',
+    { ...options, idempotencyKey: params._meta.idempotencyKey },
   );
 }
 
@@ -495,6 +675,7 @@ export function dismissRecommendedConnectorInDaemon(
 export async function hideSuggestedBotInDaemon(
   params: CatalogSuggestedBotsHideParams & { expectedAccountId: string },
   inProcess: () => Promise<CatalogSuggestedBotsHideResult>,
+  options: CuratedFailClosedOptions = {},
 ): Promise<CatalogSuggestedBotsHideResult> {
   try {
     return await callDaemonOrFallback(
@@ -510,6 +691,7 @@ export async function hideSuggestedBotInDaemon(
         }),
       inProcess,
       'keyedWrite',
+      { ...options, idempotencyKey: params._meta.idempotencyKey },
     );
   } catch (error) {
     // The Hide's error schema has no curated-route code: keep the kind,
@@ -539,9 +721,11 @@ export type CapabilitySetupReadParams<O extends CapabilitySetupReadOperation> =
 
 /** A daemon refusal as the callers' own web core `CanopyClientError`. */
 function asClientError(error: unknown): unknown {
-  return error instanceof CanopyOperationError
-    ? new CanopyClientError(error.payload)
-    : error;
+  if (!(error instanceof CanopyOperationError)) return error;
+  const clientError = new CanopyClientError(error.payload);
+  if (curatedPreSendOutageErrors.has(error))
+    curatedPreSendOutageErrors.add(clientError);
+  return clientError;
 }
 
 /**
@@ -558,6 +742,7 @@ export async function readCapabilitySetupInDaemon<
   params: CapabilitySetupReadParams<O>,
   expectedCloudAccountId: string,
   inProcess: () => Promise<unknown>,
+  options: CuratedFailClosedOptions = {},
 ): Promise<unknown> {
   try {
     return await callDaemonOrFallback<unknown>(
@@ -569,6 +754,7 @@ export async function readCapabilitySetupInDaemon<
         }),
       inProcess,
       'read',
+      options,
     );
   } catch (error) {
     throw asClientError(error);
@@ -601,6 +787,7 @@ export async function writeCapabilitySetupInDaemon<
   },
   expectedCloudAccountId: string,
   inProcess: () => Promise<unknown>,
+  options: CuratedFailClosedOptions = {},
 ): Promise<unknown> {
   try {
     return await callDaemonOrFallback<unknown>(
@@ -613,6 +800,7 @@ export async function writeCapabilitySetupInDaemon<
         }),
       inProcess,
       'keyedWrite',
+      { ...options, idempotencyKey: params._meta.idempotencyKey },
     );
   } catch (error) {
     throw asClientError(error);

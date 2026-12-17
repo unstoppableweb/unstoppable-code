@@ -104,6 +104,7 @@ import {
 } from '@canopy/execution-engine/lib/app-advisor-tools';
 import type { PersistedChatMessage } from '@canopy/agent-transcript/types';
 import type {
+  ChatRuntimeState,
   ChatSendMessageRequest,
   PersistedChatTab,
 } from '@canopy/agent-transcript/chat-state/types';
@@ -163,8 +164,10 @@ import {
 import {
   OTHER,
   PROJECT,
+  automationsServiceFake,
   botHomeMockFactory,
   botSettingsMockFactory,
+  botSettingsRead,
   botVisibilityMockFactory,
   chat,
   daemonBotsRouteMockFactory,
@@ -213,8 +216,8 @@ import {
 } from '@canopy/ui-shared/components/bots';
 import {
   BOT_APPROVAL_LINE_IDLE,
+  BotModeChangedLine,
   BotModeNudgeCard,
-  BotModeNudgeSwitchedLine,
   deriveBotApprovalLineModel,
   type BotApprovalLineView,
   type BotModeNudgeCardProps,
@@ -278,6 +281,27 @@ import {
   createBotSettingsHandlers,
   type BotSettingsHandlers,
 } from '../../ipc/bot-settings';
+import {
+  createBotModeChangeRecorder,
+  nextBotModeChangeRow,
+} from '../bot-mode-change-row';
+import { BotSettingsUnreadableError } from '../bot-settings';
+import {
+  botSettingsForWrite,
+  normalizeBotSettings,
+  type BotSettingsFile,
+} from '@canopy/core-runtime/node/bots/bot-home';
+import {
+  chatQueuedInputs,
+  projectChatRuntimeEvidence,
+  projectChatTabFacts,
+} from '@canopy/core-runtime/node/chat/state/services/chat-event-projection';
+import type * as BotWorkLimitModule from '../bot-work-limit';
+import type * as BotHeldStartsModule from '../bot-held-starts';
+import type * as ScheduleOrchestrationModule from '../../agent-messaging/schedule-orchestration';
+import type * as ChatTabsReaderModule from '../../lib/chat-tabs-reader';
+import { readBotModeChangeMarker } from '@canopy/desktop-shared/lib/bot-mode-change';
+import { blockFingerprint } from '@canopy/agent-transcript/lib/transcript-fingerprint';
 import { botProposalWaitsForAnswer } from '../../../renderer/src/components/chat/bot-proposal-rows';
 import { botDecisionKeepsOwnRow } from '../../../renderer/src/components/chat/bot-decision-rows';
 import {
@@ -6229,6 +6253,144 @@ describe("an organization's suggested Bots in the member's Bots list (CAN-9818)"
     expect(refreshed).toHaveBeenCalled();
   });
 
+  it("CAN-9913: the main window's Hide fails closed during a daemon outage; a Remote Control bridge or agent caller keeps today's path", async () => {
+    const callers = [
+      // The Bots list in the main window, on its renderer relay surface.
+      [
+        {
+          principalId: 'local-desktop-renderer:main',
+          clientInstanceId: 'renderer-relay:1',
+        },
+        true,
+      ],
+      // One of main's windows over IPC.
+      [
+        {
+          principalId: 'local-desktop-user',
+          clientInstanceId: 'electron-web-contents:7',
+        },
+        true,
+      ],
+      // A Remote Control bridge, and main's own agent messaging
+      // (agent-messaging/send-orchestration.ts).
+      [
+        {
+          principalId: 'remote-device:device-1',
+          clientInstanceId: 'remote-bridge:3',
+        },
+        false,
+      ],
+      [
+        {
+          principalId: 'local-desktop-user',
+          clientInstanceId: 'agent-chat-send',
+          interfaceKind: 'mcp',
+        },
+        false,
+      ],
+    ] as const;
+    const forwarded = jest.fn(() => Promise.resolve({ hidden: true }));
+    const request = {
+      organizationId: ORG_ID,
+      botId: DESIGN,
+      hidden: true,
+      expectedAccountId: 'account-1',
+      _meta: { idempotencyKey: 'hide-window' },
+    };
+    const hostPath = '../../organization-capabilities/suggested-bots-host';
+    try {
+      await jest.isolateModulesAsync(async () => {
+        jest.doMock(hostPath, () => ({
+          hideOrganizationSuggestedBot: forwarded,
+        }));
+        const { createCoreSuggestedBotsAdapter: adapter } = jest.requireActual<{
+          createCoreSuggestedBotsAdapter: typeof createCoreSuggestedBotsAdapter;
+        }>('../../canopy-runtime/core-suggested-bots-adapter');
+        const handler =
+          adapter().instructions?.['core.catalog.suggestedBots.hide'];
+        for (const [caller, failClosed] of callers) {
+          forwarded.mockClear();
+          // Only the caller is read from the dispatcher's context.
+          const context = {
+            caller: {
+              authorityId: 'local-desktop',
+              interfaceKind: 'desktop',
+              grants: [],
+              ...caller,
+            },
+          } as never;
+          await expect(handler?.(request, context)).resolves.toEqual({
+            hidden: true,
+          });
+          expect(forwarded).toHaveBeenCalledWith(request, { failClosed });
+        }
+      });
+    } finally {
+      forgetDoMock(hostPath);
+    }
+
+    // The host hands the option to the daemon route, which refuses the
+    // outage; main sends nothing itself and still reads the list again.
+    const inProcessHide = jest.fn();
+    const outage = new CanopyOperationError({
+      kind: 'unavailable',
+      message:
+        "The app's background service is unavailable. Try again in a moment.",
+      details: { idempotencyKey: 'hide-window', outcome: 'not_sent' },
+      retry: { kind: 'same_idempotency_key' },
+    });
+    const daemonHide = jest.fn(() => Promise.reject(outage));
+    const refreshed = jest.fn(() =>
+      Promise.resolve({ kind: 'ok', value: { organizationId: ORG_ID } }),
+    );
+    const host = loadHost({
+      '../share/main-bot-share-import': (): object => ({
+        listInstalledFrom: (): Promise<[]> => Promise.resolve([]),
+      }),
+      '../../lib/workspace-context-service': (): object => ({
+        getWorkspaceScopingContext: (): object => ({
+          kind: 'organization',
+          organizationId: ORG_ID,
+        }),
+      }),
+      '../../lib/canopy-cloud-account-store': (): object => ({
+        readCanopyCloudAccountWithStatus: (): Promise<object> =>
+          Promise.resolve({
+            status: 'ok',
+            entry: {
+              account: { id: 'account-1' },
+              organizations: [{ id: ORG_ID, name: 'Acme' }],
+            },
+          }),
+      }),
+      '../../lib/daemon-mcp-curated-route': (): object => ({
+        hideSuggestedBotInDaemon: daemonHide,
+      }),
+      '../../organization-capabilities/web-core-calls': (): object => ({
+        hideSuggestedBot: inProcessHide,
+        createWebCoreOrganizationCapabilityCalls: (): object => ({
+          organizationDefaults: refreshed,
+        }),
+      }),
+    });
+    await expect(
+      host.hideOrganizationSuggestedBot(request, { failClosed: true }),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        retry: { kind: 'same_idempotency_key' },
+        details: { idempotencyKey: 'hide-window', outcome: 'not_sent' },
+      },
+    });
+    expect(daemonHide).toHaveBeenCalledWith(request, expect.any(Function), {
+      failClosed: true,
+    });
+    expect(inProcessHide).not.toHaveBeenCalled();
+    for (let tick = 0; tick < 50 && refreshed.mock.calls.length === 0; tick++)
+      await new Promise((resolve) => setImmediate(resolve));
+    expect(refreshed).toHaveBeenCalled();
+  });
+
   it('bots:share:import tells main to send the suggestions again once each Add has answered', async () => {
     const { ipcMain } = jest.requireMock<{
       ipcMain: {
@@ -7980,6 +8142,9 @@ describe('daemon bots route seam (CAN-9910)', () => {
         } finally {
           latched.mockRestore();
           noted.mockRestore();
+          // Bot owner registration queued a Labs gate mirror write it does not
+          // await; drain it so this isolated route graph is released.
+          await route.syncEffectiveBotsGateForDaemon();
           route.resetDaemonBotsRouteForTesting();
         }
       });
@@ -8123,6 +8288,7 @@ describe('daemon bots route seam (CAN-9910)', () => {
           const created = { bot: { botId, name: 'In process' } };
           const settings = { botId, settings: {} };
           const startDeliveries = async (): Promise<void> => {
+            await route.disposeDaemonBotsRoute();
             route.resetDaemonBotsRouteForTesting();
             route.registerDaemonBotOwnerHandler();
             route.notifyBotDeliveriesStartupUnlocked();
@@ -8219,6 +8385,7 @@ describe('daemon bots route seam (CAN-9910)', () => {
             ).rejects.toMatchObject(storageFailed);
             expect(refused).not.toHaveBeenCalled();
           } finally {
+            await route.disposeDaemonBotsRoute();
             route.resetDaemonBotsRouteForTesting();
           }
         });
@@ -8458,6 +8625,7 @@ describe('daemon bots route seam (CAN-9910)', () => {
               route.registerDaemonBotOwnerHandler();
               route.notifyBotDeliveriesStartupUnlocked();
               await settle();
+              await route.disposeDaemonBotsRoute();
               route.resetDaemonBotsRouteForTesting();
             }
           }
@@ -8469,6 +8637,7 @@ describe('daemon bots route seam (CAN-9910)', () => {
           expect(existsSync(join(dir, 'bot-task-results.json'))).toBe(false);
         } finally {
           latched.mockRestore();
+          await route.disposeDaemonBotsRoute();
           route.resetDaemonBotsRouteForTesting();
         }
       });
@@ -8678,6 +8847,7 @@ describe('daemon bots route seam (CAN-9910)', () => {
               route.registerDaemonBotOwnerHandler();
               route.notifyBotDeliveriesStartupUnlocked();
               await settle();
+              await route.disposeDaemonBotsRoute();
               route.resetDaemonBotsRouteForTesting();
             }
           }
@@ -8687,6 +8857,7 @@ describe('daemon bots route seam (CAN-9910)', () => {
           expect(existsSync(join(dir, 'bot-proposals.json'))).toBe(false);
         } finally {
           latched.mockRestore();
+          await route.disposeDaemonBotsRoute();
           route.resetDaemonBotsRouteForTesting();
         }
       });
@@ -9020,6 +9191,9 @@ describe('daemon bots route seam (CAN-9910)', () => {
         } finally {
           onStatus.mockRestore();
           latched.mockRestore();
+          // The reset does not await its dispose; drain it so this isolated
+          // route graph is released.
+          await route.disposeDaemonBotsRoute();
           route.resetDaemonBotsRouteForTesting();
         }
       });
@@ -9360,6 +9534,7 @@ describe('daemon bots route seam (CAN-9910)', () => {
             // write under the Bot file lock in `dir`. The reset does not
             // await its dispose, so drain those writes before `dir` goes.
             await route.disposeDaemonBotsRoute();
+            await settle();
             route.resetDaemonBotsRouteForTesting();
           }
         });
@@ -9921,6 +10096,9 @@ describe('daemon bots route seam (CAN-9910)', () => {
             pending: [],
           });
         } finally {
+          // Bot owner registration queued a Labs gate mirror write it does not
+          // await; drain it so this isolated route graph is released.
+          await route.syncEffectiveBotsGateForDaemon();
           route.resetDaemonBotsRouteForTesting();
         }
       });
@@ -10078,6 +10256,9 @@ describe('daemon bots route seam (CAN-9910)', () => {
           await dropOwner();
           expect(calls).toEqual(['commit:queued_messages', 'commit:turns']);
         } finally {
+          // Bot owner registration queued a Labs gate mirror write it does not
+          // await; drain it so this isolated route graph is released.
+          await route.syncEffectiveBotsGateForDaemon();
           route.resetDaemonBotsRouteForTesting();
         }
       });
@@ -11577,6 +11758,34 @@ describe('App Advisor legacy project chat actions read the agent target (CAN-101
     }
   });
 
+  it("passes a Bot's held first message back as held, and only its own send asks for one (CAN-10290 S2a)", async () => {
+    const spy = await spies();
+    try {
+      const held = {
+        address,
+        disposition: 'held',
+        held: { reason: 'bot_work_limit', message: 'Held.' },
+      } as const;
+      spy.sent.mockResolvedValue(held);
+      await expect(
+        runtime().dispatchRendererAction(
+          { type: 'projects.send_message', ...address, text: 'Brief' },
+          undefined,
+          'req-held',
+        ),
+      ).resolves.toEqual({ requestId: 'req-held', ok: true, result: held });
+      expect(spy.sent).toHaveBeenLastCalledWith(
+        { type: 'projects.send_message', ...address, text: 'Brief' },
+        expect.objectContaining({
+          caller: { kind: 'app_advisor', source: destination },
+          acceptsHeld: true,
+        }),
+      );
+    } finally {
+      spy.restore();
+    }
+  });
+
   it('steers through the address the target read returns', async () => {
     const spy = await spies();
     try {
@@ -12076,6 +12285,334 @@ describe('Override on a Decided row over bots:decision-override (IPC_CHANNELS.bo
       { ...decision, undoable: 'no' },
     ])
       expect(parseBotDecision(value)).toBeNull();
+  });
+});
+
+// CAN-10204: a Bot mode save leaves one durable "Mode changed to … by you"
+// row in the Bot's Primary chat, written by main before it is acknowledged.
+describe('A Bot mode change leaves one row in its Primary chat over bots:settings:save (CAN-10204)', () => {
+  const BOT = 'bot_01aaaaaaaaaaaaaaaaaaaaaaaa';
+  const PRIMARY = {
+    projectId: 'bot-project',
+    worktreeId: 'home',
+    chatId: 'primary',
+  };
+  const event = {} as IpcMainInvokeEvent;
+  const tick = (): Promise<void> =>
+    new Promise((resolve) => setTimeout(resolve, 1));
+
+  // The settings file and the chat, each one write at a time with I/O waits
+  // inside, as production's settings lock and chat-state transactions run.
+  interface World {
+    stored: BotMode | null;
+    messages: PersistedChatMessage[] | null;
+    failRow: boolean;
+    refuseSave: boolean;
+  }
+
+  function route(
+    world: World,
+    options: {
+      modesOn?: boolean;
+      recorded?: () => void;
+      /** How long a row waits before its write, per saved mode. */
+      rowDelayMs?: (saved: BotMode | null) => number;
+    } = {},
+  ): BotSettingsHandlers {
+    let chatQueue: Promise<unknown> = Promise.resolve();
+    const recorder = createBotModeChangeRecorder({
+      readPrimary: () => Promise.resolve(PRIMARY),
+      now: () => 9,
+      updateChat: (_chat, update) => {
+        const run = chatQueue.then(async () => {
+          await tick();
+          if (world.failRow) throw new Error('disk full');
+          if (world.messages === null) return { chatFound: false };
+          const next = update(world.messages);
+          if (next) world.messages = [...world.messages, next];
+          return { chatFound: true };
+        });
+        chatQueue = run.catch(() => undefined);
+        return run;
+      },
+    });
+    return createBotSettingsHandlers({
+      isTrustedSender: () => true,
+      isEnabled: () => true,
+      isBotModesEnabled: () => options.modesOn ?? true,
+      recordBotModeChange: async (botId, before, saved) => {
+        options.recorded?.();
+        const delay = options.rowDelayMs?.(saved) ?? 0;
+        if (delay > 0)
+          await new Promise((resolve) => setTimeout(resolve, delay));
+        return recorder(botId, before, saved);
+      },
+      runtime: () => {
+        throw new Error('not used');
+      },
+      readSettings: async () => {
+        await tick();
+        return { ...normalizeBotSettings(undefined), botMode: world.stored };
+      },
+      updateSettings: async (_botId, patch) => {
+        await tick();
+        if (world.refuseSave) throw new BotSettingsUnreadableError();
+        if (patch.botMode !== undefined) world.stored = patch.botMode;
+        return { ...normalizeBotSettings(undefined), botMode: world.stored };
+      },
+      readAlwaysAllow: () => Promise.resolve(false),
+      setAlwaysAllow: () => Promise.resolve(),
+    });
+  }
+
+  function world(stored: BotMode | null = 'asks-first'): World {
+    return { stored, messages: [], failRow: false, refuseSave: false };
+  }
+  const save = (
+    handlers: BotSettingsHandlers,
+    botMode: BotMode | null,
+  ): Promise<unknown> =>
+    handlers.save(event, { botId: BOT, kind: 'botMode', botMode });
+  const rows = (w: World): PersistedChatMessage['blocks'] =>
+    (w.messages ?? [])
+      .filter((message) => message.role === 'system')
+      .flatMap((message) => message.blocks);
+  /** A stored row, as main would have written it earlier. */
+  const storedRow = (
+    messages: readonly PersistedChatMessage[],
+    before: BotMode | null,
+    saved: BotMode | null,
+  ): PersistedChatMessage => {
+    const row = nextBotModeChangeRow(messages, before, saved, 1);
+    if (row === null) throw new Error('No row');
+    return row;
+  };
+
+  it('each save that changes the mode leaves one row, in the order the modes were saved, and a retry or same-mode window none', async () => {
+    const w = world();
+    // The dialog (or the S10 card, or the intro card): one save, one row.
+    await expect(save(route(w), 'autopilot')).resolves.toEqual({
+      kind: 'botMode',
+      botMode: 'autopilot',
+    });
+    expect(w.messages).toEqual([
+      {
+        id: 'bot-mode-change:1',
+        role: 'system',
+        timestamp: 9,
+        blocks: [
+          {
+            type: 'text',
+            text: 'Mode changed to Autopilot by you.',
+            verbatim: true,
+            botModeChange: { mode: 'autopilot', sequence: 1 },
+          },
+        ],
+      },
+    ]);
+    // A retry after a lost reply, and two windows choosing the same mode.
+    const handlers = route(w);
+    await Promise.all([
+      save(handlers, 'autopilot'),
+      save(handlers, 'autopilot'),
+      save(route(w), 'autopilot'),
+    ]);
+    expect(rows(w)).toHaveLength(1);
+    // Two windows, two modes: rows land in settings order; the latest
+    // names the stored mode. Back to the default is a row too.
+    await Promise.all([
+      save(handlers, 'read-only'),
+      save(handlers, 'decides-small-things'),
+      save(handlers, null),
+    ]);
+    expect(w.stored).toBeNull();
+    expect(rows(w)).toEqual([
+      expect.objectContaining({
+        botModeChange: { mode: 'autopilot', sequence: 1 },
+      }),
+      expect.objectContaining({
+        botModeChange: { mode: 'read-only', sequence: 2 },
+      }),
+      expect.objectContaining({
+        botModeChange: { mode: 'decides-small-things', sequence: 3 },
+      }),
+      {
+        type: 'text',
+        text: 'Mode changed to the default by you.',
+        verbatim: true,
+        botModeChange: { mode: null, sequence: 4 },
+      },
+    ]);
+    // Two rows with the same words never fold into one.
+    const first = storedRow([], 'read-only', 'autopilot');
+    const again = storedRow([first], 'read-only', 'autopilot');
+    expect(again.blocks[0]).toMatchObject({
+      text: 'Mode changed to Autopilot by you.',
+      botModeChange: { sequence: 2 },
+    });
+    expect(blockFingerprint(again.blocks[0])).not.toBe(
+      blockFingerprint(first.blocks[0]),
+    );
+  });
+
+  it('lands rows in the order the modes were saved even when the first row is slower', async () => {
+    const w = world();
+    const handlers = route(w, {
+      rowDelayMs: (saved) => (saved === 'read-only' ? 25 : 0),
+    });
+    await Promise.all([
+      save(handlers, 'read-only'),
+      save(handlers, 'autopilot'),
+    ]);
+    expect(w.stored).toBe('autopilot');
+    expect(rows(w)).toEqual([
+      expect.objectContaining({
+        botModeChange: { mode: 'read-only', sequence: 1 },
+      }),
+      expect.objectContaining({
+        botModeChange: { mode: 'autopilot', sequence: 2 },
+      }),
+    ]);
+  });
+
+  it('keeps its rows through a restart, and the next change continues their sequence', async () => {
+    const w = world();
+    await save(route(w), 'read-only');
+    // Restart: new handlers over the persisted chat and settings.
+    const restarted = { ...w, messages: [...(w.messages ?? [])] };
+    await save(route(restarted), 'read-only');
+    expect(rows(restarted)).toHaveLength(1);
+    await save(route(restarted), 'autopilot');
+    expect(rows(restarted)).toEqual([
+      expect.objectContaining({
+        botModeChange: { mode: 'read-only', sequence: 1 },
+      }),
+      expect.objectContaining({
+        botModeChange: { mode: 'autopilot', sequence: 2 },
+      }),
+    ]);
+  });
+
+  it('repairs a row lost after an unknown outcome, and writes none for a save that changed nothing', async () => {
+    // The mode was saved as Asks first, its row never landed: the latest row
+    // still says Autopilot, so the same save again records Asks first.
+    const lost = world('asks-first');
+    lost.messages = [storedRow([], 'asks-first', 'autopilot')];
+    await save(route(lost), 'asks-first');
+    expect(rows(lost)).toEqual([
+      expect.objectContaining({
+        botModeChange: { mode: 'autopilot', sequence: 1 },
+      }),
+      expect.objectContaining({
+        botModeChange: { mode: 'asks-first', sequence: 2 },
+      }),
+    ]);
+    // No row yet and nothing changed: nothing is claimed.
+    const same = world('asks-first');
+    await save(route(same), 'asks-first');
+    expect(same.messages).toEqual([]);
+    // A change made outside this route left the latest row stale; a real
+    // change back is still recorded.
+    const stale = world('asks-first');
+    stale.messages = [storedRow([], 'asks-first', 'autopilot')];
+    await save(route(stale), 'autopilot');
+    expect(rows(stale)).toHaveLength(2);
+  });
+
+  it('writes nothing with Bot modes off, for a refused save, or without the chat; a failed row still acknowledges the saved mode', async () => {
+    const off = world();
+    let recorded = 0;
+    await expect(
+      save(
+        route(off, { modesOn: false, recorded: () => (recorded += 1) }),
+        'autopilot',
+      ),
+    ).resolves.toEqual({ kind: 'botMode', botMode: 'autopilot' });
+    expect(recorded).toBe(0);
+    expect(off.messages).toEqual([]);
+
+    const refused = world();
+    refused.refuseSave = true;
+    await expect(save(route(refused), 'autopilot')).resolves.toEqual({
+      kind: 'refused',
+      reason: 'settings_unreadable',
+    });
+    expect(refused.messages).toEqual([]);
+
+    const missing = world();
+    missing.messages = null;
+    await expect(save(route(missing), 'autopilot')).resolves.toEqual({
+      kind: 'botMode',
+      botMode: 'autopilot',
+    });
+
+    const failing = world();
+    failing.failRow = true;
+    const handlers = route(failing);
+    await expect(save(handlers, 'autopilot')).resolves.toEqual({
+      kind: 'botMode',
+      botMode: 'autopilot',
+    });
+    // The failure blocks no later save of this Bot.
+    failing.failRow = false;
+    await save(handlers, 'read-only');
+    expect(rows(failing)).toEqual([
+      expect.objectContaining({
+        botModeChange: { mode: 'read-only', sequence: 1 },
+      }),
+    ]);
+  });
+
+  it('reads a row only from a valid marker, and draws it from the marker', () => {
+    expect(readBotModeChangeMarker({ mode: 'autopilot', sequence: 2 })).toEqual(
+      {
+        mode: 'autopilot',
+        sequence: 2,
+      },
+    );
+    expect(readBotModeChangeMarker({ mode: null, sequence: 1 })).toEqual({
+      mode: null,
+      sequence: 1,
+    });
+    for (const garbled of [
+      { mode: 'turbo', sequence: 1 },
+      { mode: 'autopilot', sequence: 0 },
+      { mode: 'autopilot', sequence: 1.5 },
+      { mode: 'autopilot' },
+      'autopilot',
+      null,
+    ])
+      expect(readBotModeChangeMarker(garbled)).toBeNull();
+    // A garbled stored row is not a mode row: the next change is sequence 1.
+    expect(
+      nextBotModeChangeRow(
+        [
+          {
+            id: 'x',
+            role: 'system',
+            timestamp: 1,
+            blocks: [
+              {
+                type: 'text',
+                text: 'Mode changed to Autopilot by you.',
+                botModeChange: { mode: 'turbo', sequence: 7 },
+              },
+            ],
+          },
+        ],
+        'asks-first',
+        'autopilot',
+        2,
+      )?.id,
+    ).toBe('bot-mode-change:1');
+    expect(
+      renderToStaticMarkup(
+        createElement(BotModeChangedLine, { mode: 'read-only' }),
+      ),
+    ).toContain('Mode changed to Read-only by you.');
+    expect(
+      renderToStaticMarkup(createElement(BotModeChangedLine, { mode: null })),
+    ).toContain('Mode changed to the default by you.');
   });
 });
 
@@ -20667,7 +21204,9 @@ describe('CAN-10160 Bot mode approval-streak card (S10)', () => {
       'Let it share, change settings and delete on its own?',
     );
     expect(
-      renderToStaticMarkup(createElement(BotModeNudgeSwitchedLine)),
+      renderToStaticMarkup(
+        createElement(BotModeChangedLine, { mode: 'autopilot' }),
+      ),
     ).toContain('Mode changed to Autopilot by you.');
   });
 });
@@ -20877,5 +21416,1211 @@ describe('Bot mode step port (CAN-10162 C2b)', () => {
       }),
     ).toBeNull();
     expect(off.reads).toEqual([]);
+  });
+});
+
+/**
+ * CAN-10290 golden: a Bot's start at its Work at once limit is held, not
+ * refused. The task exists with a never-run chat, its first message waits on
+ * disk, and main sends it as the Bot's own turn when a slot frees: in the
+ * order the starts were held, never into a chat a person started, dropping a
+ * task that was deleted or whose Bot chat is gone, keeping one that fails for
+ * now without holding the next, across a restart, and only once when a send
+ * was accepted but its reply was lost.
+ *
+ * Main's real admission, held-start store and pass run over a fake data
+ * directory that outlives a relaunch, with the task and chat state fakes of
+ * the work-limit goldens in orchestrator-primary-golden.test.ts. The send and
+ * its acceptance readback are fakes that answer as production does. Each
+ * case runs the pass with `kickBotHeldStarts` instead of waiting for the
+ * pass's retry `setTimeout`, which `stop()` clears.
+ */
+describe("A Bot's start at its limit is held, then started when a slot frees (CAN-10290)", () => {
+  // Main's persisted state, read fresh at every admission: the project list,
+  // each project's worktrees, each task's chat runtime and the active runs.
+  const BOT = 'bot_01jabcdefghjkmnpqrstvwxyc3' as const;
+  const PROJECT = 'project-code';
+  const OLD = '2026-01-01T00:00:00.000Z';
+  // Each Bot's settings file as raw text, read through the production
+  // normalizer and written through the production writer.
+  const settingsFiles = new Map<BotId, string>();
+  // `tab` and `runtime` override the persisted chat a row reads.
+  type Chat = {
+    status: ChatRuntimeState['status'];
+    lastActivityAt?: number;
+    tab?: Partial<PersistedChatTab>;
+    runtime?: Partial<ChatRuntimeState>;
+  };
+  type Task = {
+    taskId: string;
+    botId?: BotId;
+    createdAt: string;
+    chats: Record<string, Chat>;
+  };
+  type Run = { status: string; project_id: string; worktree_id: string };
+  // Every status the registry's load read returns, with the record fields
+  // R15 reads; the lifecycle is read by the production function.
+  type RegistryRead = {
+    status: 'loaded' | 'healthy-absent' | 'unreadable' | 'unsupported';
+    record: {
+      deletedAt: string | null;
+      archive?: { state: 'archiving' | 'archived' };
+    } | null;
+  };
+  const state: {
+    tasks: Task[];
+    runs: Run[];
+    // Which host serves chat state alternates per read, so the count never
+    // depends on one route's answer shape.
+    chatReads: number;
+    // Held first messages sent, and inputs the chats accepted (what
+    // production's readback finds); a reply lost after acceptance.
+    sends: Array<{ taskId: string; origins: unknown }>;
+    accepted: Set<string>;
+    lostReplies: number;
+    // Bot chats that are gone, and tasks whose chats refuse input for now.
+    goneSources: Set<string>;
+    notReady: Set<string>;
+    // The held-start store's disk: unreadable, or refusing writes.
+    storeReadFails: boolean;
+    storeWriteFails: boolean;
+    // S2c: what the Bot registry read returns per Bot (default: a live
+    // Bot's record, loaded); `throws` rejects the read.
+    registry: Map<BotId, RegistryRead | 'throws'>;
+    // S2c: the schedules the automations service saved.
+    schedules: Array<{ worktreeId: string }>;
+  } = {
+    tasks: [],
+    runs: [],
+    chatReads: 0,
+    sends: [],
+    accepted: new Set(),
+    lostReplies: 0,
+    goneSources: new Set(),
+    notReady: new Set(),
+    storeReadFails: false,
+    storeWriteFails: false,
+    registry: new Map(),
+    schedules: [],
+  };
+  // The data dir's files; they outlive a relaunch, as disk does.
+  const dataFiles = new Map<string, string>();
+  // The persisted chat both hosts project; the row facts go through the
+  // production reducers, so this fake changes when they do.
+  const legacyTab = (chatId: string, chat?: Chat): PersistedChatTab => ({
+    id: chatId,
+    title: chatId,
+    messages: [],
+    createdAt: OLD,
+    ...chat?.tab,
+  });
+  const legacyRuntime = (chat?: Chat): ChatRuntimeState => ({
+    status: chat?.status ?? 'idle',
+    queuedMessageIds: [],
+    ...(chat?.lastActivityAt === undefined
+      ? {}
+      : { lastActivityAt: chat.lastActivityAt }),
+    ...chat?.runtime,
+  });
+  const servingRoute = (): 'in_process' | 'daemon' => {
+    state.chatReads += 1;
+    return state.chatReads % 2 === 0 ? 'daemon' : 'in_process';
+  };
+  // `core.chat.snapshot.get` as the dispatcher serves it on each route.
+  const chatSnapshotRead = (
+    operation: string,
+    scope: { workspaceId: string; worktreeId: string },
+  ): Promise<unknown> => {
+    if (operation !== 'core.chat.snapshot.get')
+      return Promise.reject(new Error(`Unexpected ${operation}.`));
+    servingRoute();
+    const chats =
+      state.tasks.find((task) => task.taskId === scope.worktreeId)?.chats ?? {};
+    const ids = Object.keys(chats);
+    return Promise.resolve({
+      workspaceId: scope.workspaceId,
+      worktreeId: scope.worktreeId,
+      revision: 1,
+      tabs: {
+        activeTabId: ids[0] ?? '',
+        items: ids.map((chatId) => {
+          const tab = legacyTab(chatId, chats[chatId]);
+          const kind = tab.kind ?? 'chat';
+          return {
+            chatId,
+            title: tab.customTitle ?? tab.title,
+            kind,
+            createdAt: tab.createdAt,
+            ...(tab.readOnly === undefined ? {} : { readOnly: tab.readOnly }),
+            settings: {
+              model: tab.model ?? null,
+              providerId: tab.providerType ?? null,
+              executionHarness: tab.executionHarness ?? null,
+              modelSelectionMode: 'manual',
+              thinkingLevel: null,
+              speed: null,
+              planMode: false,
+              approvalMode: null,
+              interfaceMode: tab.interfaceMode ?? null,
+              customTitle: tab.customTitle ?? null,
+            },
+            storedTitle: tab.title,
+            // Both hosts send facts on chat tabs only.
+            ...(kind === 'file' ? {} : { facts: projectChatTabFacts(tab) }),
+          };
+        }),
+      },
+      archives: [],
+      runtimeByChatId: Object.fromEntries(
+        ids.map((chatId) => [
+          chatId,
+          {
+            status: chats[chatId]?.status,
+            queuedMessageIds: [],
+            queuedInputs: chatQueuedInputs(legacyRuntime(chats[chatId])),
+            ...(chats[chatId]?.lastActivityAt === undefined
+              ? {}
+              : { lastActivityAt: chats[chatId]?.lastActivityAt }),
+            evidence: projectChatRuntimeEvidence(legacyRuntime(chats[chatId])),
+          },
+        ]),
+      ),
+      queue: [],
+    });
+  };
+  const taskSnapshot = (
+    projectId: string,
+    taskId: string,
+  ): Record<string, unknown> => {
+    const chats =
+      state.tasks.find((entry) => entry.taskId === taskId)?.chats ?? {};
+    return {
+      projectId,
+      worktreeId: taskId,
+      tabsFile: {
+        tabs: Object.entries(chats).map(([id, chat]) => legacyTab(id, chat)),
+      },
+      runtimeByChatId: Object.fromEntries(
+        Object.entries(chats).map(([id, chat]) => [id, legacyRuntime(chat)]),
+      ),
+    };
+  };
+  const MOCKED = [
+    '../../project-discovery/sources',
+    '../../canopy-runtime/desktop-runtime-access',
+    '../../lib/terminal-driven-chat',
+    '../../lib/cowork-migration-map',
+    '../../pipelines/pipeline-execution-registry',
+    '@canopy/desktop-shared/node/agent-host-route/selector',
+    '../../canopy-runtime/daemon-chat-scope-route',
+    '../../lib/chat-tabs-reader',
+    '../../lib/paths',
+    '../../lib/atomic-file',
+    'node:fs/promises',
+    '../../lib/main-process-logging',
+    '../../agent-messaging/send-orchestration',
+    '../../agent-messaging/sender-context',
+    '../store-runtime',
+    '../../lib/workflow-provenance-author',
+    '../../project-discovery/chat-target',
+    '../../automations/schedule-mutation-policy',
+  ];
+  const mockState = (): void => {
+    // Main's settings read goes through the shared fixtures' settings mock,
+    // which an isolated registry reuses, so it reads these files from there.
+    botSettingsRead.read = (botId: BotId): Promise<BotSettingsFile> => {
+      const raw = settingsFiles.get(botId);
+      return Promise.resolve(
+        normalizeBotSettings(raw === undefined ? undefined : JSON.parse(raw)),
+      );
+    };
+    jest.doMock('../../project-discovery/sources', () => ({
+      readProjectInventory: (): Promise<unknown> =>
+        Promise.resolve({
+          items: [{ id: PROJECT, type: 'single-repo' }],
+        }),
+      readProjectWorktrees: (): Promise<unknown[]> =>
+        Promise.resolve(
+          state.tasks.map((task) => ({
+            uuid: task.taskId,
+            branchName: task.taskId,
+            createdAt: task.createdAt,
+            ...(task.botId
+              ? { createdBy: { kind: 'bot', botId: task.botId } }
+              : {}),
+          })),
+        ),
+      // The held starts' task rows, read back before a send.
+      readProjectEntries: (projectId: string): Promise<unknown> =>
+        Promise.resolve({
+          entries:
+            projectId === PROJECT
+              ? state.tasks.map((task) => ({
+                  id: task.taskId,
+                  createdAt: task.createdAt,
+                  createdBy: task.botId && { kind: 'bot', botId: task.botId },
+                }))
+              : [],
+        }),
+      readOptions: (): unknown => ({ caller: { principalId: 'reader' } }),
+      readCommittedTaskSnapshot: (
+        projectId: string,
+        taskId: string,
+      ): Promise<unknown> => Promise.resolve(taskSnapshot(projectId, taskId)),
+      readTaskSnapshot: (projectId: string, taskId: string): Promise<unknown> =>
+        Promise.resolve({ ...taskSnapshot(projectId, taskId), queue: [] }),
+    }));
+    jest.doMock('../../canopy-runtime/desktop-runtime-access', () => ({
+      getDesktopCanopyRuntime: (): unknown => ({
+        query: (
+          operation: string,
+          params: { scope: { workspaceId: string; worktreeId: string } },
+        ): Promise<unknown> => chatSnapshotRead(operation, params.scope),
+      }),
+    }));
+    jest.doMock(
+      '@canopy/desktop-shared/node/agent-host-route/selector',
+      () => ({
+        selectAgentHostRoute: (): string => 'in_process',
+      }),
+    );
+    jest.doMock('../../canopy-runtime/daemon-chat-scope-route', () => ({
+      ...jest.requireActual<object>(
+        '../../canopy-runtime/daemon-chat-scope-route',
+      ),
+      daemonServesChatScope: (): boolean => true,
+      daemonChatScopeDecided: (): boolean => true,
+    }));
+    // Main's tabs file, serving the same rows as the snapshot fake.
+    jest.doMock('../../lib/chat-tabs-reader', () => ({
+      ...jest.requireActual<typeof ChatTabsReaderModule>(
+        '../../lib/chat-tabs-reader',
+      ),
+      readChatTabsFile: (
+        _projectId: string,
+        taskId: string,
+      ): Promise<unknown> => {
+        const chats =
+          state.tasks.find((entry) => entry.taskId === taskId)?.chats ?? {};
+        return Promise.resolve({
+          tabs: Object.entries(chats).map(([id, chat]) => legacyTab(id, chat)),
+        });
+      },
+    }));
+    jest.doMock('../../lib/terminal-driven-chat', () => ({
+      claudeTerminalTurnStates: (): Promise<() => undefined> =>
+        Promise.resolve(() => undefined),
+    }));
+    jest.doMock('../../lib/cowork-migration-map', () => ({
+      resolveCoworkWorkspaceId: (id: string): string => id,
+    }));
+    jest.doMock('../../pipelines/pipeline-execution-registry', () => ({
+      getActivePipelineExecutionHandles: (): unknown[] =>
+        state.runs.map((run) => ({
+          id: run.worktree_id,
+          getState: (): Run => run,
+        })),
+    }));
+  };
+  // The held starts' disk, logging and send path.
+  const mockHeldStarts = (): void => {
+    // Other paths stay real: the automations service the schedule path
+    // loads (S2c) resolves its own at import.
+    jest.doMock('../../lib/paths', () => ({
+      ...jest.requireActual<object>('../../lib/paths'),
+      getDataDir: (): string => '/data',
+    }));
+    jest.doMock('../../lib/atomic-file', () => ({
+      writeFileAtomically: (path: string, text: string): Promise<void> => {
+        if (state.storeWriteFails)
+          return Promise.reject(new Error('The disk is full.'));
+        dataFiles.set(path, text);
+        return Promise.resolve();
+      },
+    }));
+    jest.doMock('node:fs/promises', () => {
+      const actual: typeof NodeFsPromises =
+        jest.requireActual('node:fs/promises');
+      return {
+        ...actual,
+        readFile: (path: string, ...rest: never[]): Promise<unknown> => {
+          if (!path.startsWith('/data/')) return actual.readFile(path, ...rest);
+          if (state.storeReadFails)
+            return Promise.reject(
+              Object.assign(new Error('unreadable'), { code: 'EIO' }),
+            );
+          const text = dataFiles.get(path);
+          return text === undefined
+            ? Promise.reject(
+                Object.assign(new Error('missing'), { code: 'ENOENT' }),
+              )
+            : Promise.resolve(text);
+        },
+      };
+    });
+    jest.doMock('../../lib/main-process-logging', () => ({
+      logMainProcessWarn: (): undefined => undefined,
+    }));
+    // The send path's acceptance and readback: accepting starts the chat.
+    class AgentChatSendError extends Error {
+      constructor(
+        readonly code: string,
+        message: string,
+      ) {
+        super(message);
+      }
+    }
+    jest.doMock('../../agent-messaging/send-orchestration', () => ({
+      AgentChatSendError,
+      canonicalSource: <T>(source: T): Promise<T> => Promise.resolve(source),
+      isAgentChatSendError: (error: unknown): boolean =>
+        error instanceof AgentChatSendError,
+      dispatchAgentChatSend: (
+        action: { taskId: string; chatId: string },
+        context: {
+          caller: { source: { chatId: string } };
+          fixedIds: { userMessageId: string };
+          heldBotModeOrigins: unknown;
+          heldStartCommit: (tab: object) => string | undefined;
+        },
+      ): Promise<unknown> => {
+        // As production's sender check: a Bot chat that is gone is refused.
+        if (state.goneSources.has(context.caller.source.chatId))
+          return Promise.reject(
+            new AgentChatSendError(
+              'not_found',
+              'The sender chat is not available.',
+            ),
+          );
+        if (state.notReady.has(action.taskId))
+          return Promise.reject(
+            new AgentChatSendError('target_not_ready', 'Not ready yet.'),
+          );
+        // The commit runs the held send's check on the chat as it is then.
+        const chat = state.tasks.find((entry) => entry.taskId === action.taskId)
+          ?.chats[action.chatId];
+        const refusal = context.heldStartCommit(legacyTab(action.chatId, chat));
+        if (refusal !== undefined) return Promise.reject(new Error(refusal));
+        state.sends.push({
+          taskId: action.taskId,
+          origins: context.heldBotModeOrigins,
+        });
+        state.accepted.add(context.fixedIds.userMessageId);
+        const task = state.tasks.find(
+          (entry) => entry.taskId === action.taskId,
+        );
+        if (task) task.chats[action.chatId] = { status: 'streaming' };
+        if (state.lostReplies > 0) {
+          state.lostReplies -= 1;
+          return Promise.reject(new Error('The reply was lost.'));
+        }
+        return Promise.resolve({});
+      },
+      agentSendHeld: (
+        _target: unknown,
+        ids: { userMessageId: string },
+      ): Promise<boolean> =>
+        Promise.resolve(state.accepted.has(ids.userMessageId)),
+    }));
+    jest.doMock('../../agent-messaging/sender-context', () => ({
+      storedWorkBotModeOrigins: (value: unknown): unknown => value,
+      sendingTurnBotModeOrigins: (): Promise<unknown> => Promise.resolve([BOT]),
+      buildAgentSenderRequest: (): Promise<unknown> =>
+        Promise.resolve({ agentSent: {}, agentSenderProvenance: {} }),
+      isAgentSenderContextError: (): boolean => false,
+    }));
+    // S2c R15: the Bot registry's load read, as main reads it.
+    jest.doMock('../store-runtime', () => ({
+      botArchiveLifecycle: jest.requireActual<{
+        botArchiveLifecycle: (record: object) => string;
+      }>('@canopy/core-runtime/node/bots/registry-store').botArchiveLifecycle,
+      getBotRegistryStore: (): object => ({}),
+      readBotRegistryLoadState: (
+        _store: object,
+        botId: BotId,
+        options?: { readOnly: true },
+      ): Promise<RegistryRead> => {
+        if (options?.readOnly !== true)
+          return Promise.reject(
+            new Error('Main reads the registry read-only.'),
+          );
+        const read = state.registry.get(botId);
+        if (read === 'throws')
+          return Promise.reject(new Error('The registry read failed.'));
+        return Promise.resolve(
+          read ?? { status: 'loaded', record: { deletedAt: null } },
+        );
+      },
+    }));
+  };
+  // S2c R11s: the schedule path's neighbours. The target resolves to the
+  // named task's chat; the automations service records what it saves.
+  const mockSchedule = (): void => {
+    automationsServiceFake.service = {
+      create: (input: { action: { worktreeId: string } }): Promise<unknown> => {
+        state.schedules.push({ worktreeId: input.action.worktreeId });
+        return Promise.resolve({
+          ok: true,
+          activity: {
+            id: `schedule-${state.schedules.length}`,
+            name: 'Scheduled message',
+            createdAt: new Date().toISOString(),
+          },
+        });
+      },
+    };
+    jest.doMock('../../lib/workflow-provenance-author', () => ({
+      workflowAuthorForAgentChat: (): object => ({}),
+    }));
+    jest.doMock('../../project-discovery/chat-target', () => ({
+      resolveAuthorizedChatTarget: (address: {
+        projectId: string;
+        taskId: string;
+        chatId: string;
+      }): Promise<unknown> =>
+        Promise.resolve({
+          address,
+          projectType: 'code',
+          scope: {
+            workspaceId: address.projectId,
+            worktreeId: address.taskId,
+            chatId: address.chatId,
+          },
+          title: address.chatId,
+          acceptsInput: true,
+        }),
+    }));
+    jest.doMock('../../automations/schedule-mutation-policy', () => ({
+      AUTOMATION_TURN_SCHEDULE_ERROR: {
+        code: 'unsupported_action',
+        message: 'x',
+      },
+      BOT_SCHEDULE_LIMIT_ERROR: { code: 'quota_exceeded', message: 'y' },
+      SCHEDULE_CHANGE_STOPPED_ERROR: {
+        code: 'unsupported_action',
+        message: 'z',
+      },
+      refusesAutomationTurnScheduleMutation: (): Promise<boolean> =>
+        Promise.resolve(false),
+    }));
+  };
+  // A fresh main process: module state (locks, reservations) starts empty.
+  const launchHeld = async (): Promise<typeof BotWorkLimitModule> => {
+    let loaded: typeof BotWorkLimitModule | undefined;
+    await jest.isolateModulesAsync(async () => {
+      mockState();
+      mockHeldStarts();
+      loaded = await import('../bot-work-limit');
+    });
+    if (!loaded) throw new Error('bot-work-limit did not load.');
+    return loaded;
+  };
+  const bot = (botId: BotId): { kind: 'bot'; botId: BotId } => ({
+    kind: 'bot',
+    botId,
+  });
+
+  beforeEach(() => {
+    state.tasks = [];
+    state.runs = [];
+    state.chatReads = 0;
+    state.sends = [];
+    state.accepted = new Set();
+    state.lostReplies = 0;
+    state.goneSources = new Set();
+    state.notReady = new Set();
+    state.storeReadFails = false;
+    state.storeWriteFails = false;
+    state.registry = new Map();
+    state.schedules = [];
+    dataFiles.clear();
+    settingsFiles.clear();
+  });
+  afterAll(() => {
+    for (const path of MOCKED) jest.dontMock(path);
+    botSettingsRead.read = null;
+    automationsServiceFake.service = null;
+  });
+  // Bot settings' save route in main, writing the Bot's settings file.
+  const settingsRoute = createBotSettingsHandlers({
+    isTrustedSender: () => true,
+    isEnabled: () => true,
+    runtime: () => {
+      throw new Error('not used');
+    },
+    readInstructions: () => Promise.resolve({ content: '', revision: 'r0' }),
+    readSettings: (botId) =>
+      Promise.resolve(
+        normalizeBotSettings(
+          settingsFiles.has(botId)
+            ? JSON.parse(settingsFiles.get(botId) ?? '')
+            : undefined,
+        ),
+      ),
+    updateSettings: (botId, patch) => {
+      const write = botSettingsForWrite(
+        settingsFiles.get(botId) ?? null,
+        patch,
+      );
+      settingsFiles.set(botId, write.text);
+      return Promise.resolve(write.settings);
+    },
+    readAlwaysAllow: () => Promise.resolve(false),
+    setAlwaysAllow: () => Promise.resolve(),
+  });
+  const ipcEvent = {} as IpcMainInvokeEvent;
+  const setWorkAtOnce = (value: unknown): Promise<unknown> =>
+    settingsRoute.save(ipcEvent, {
+      botId: BOT,
+      kind: 'workAtOnce',
+      workAtOnce: value,
+    });
+  const working = (taskId: string): Task => ({
+    taskId,
+    botId: BOT,
+    createdAt: OLD,
+    chats: { c1: { status: 'streaming' } },
+  });
+  const created = (): Promise<string> => Promise.resolve('created');
+
+  // A start at the limit is held, not refused. Its task exists with a
+  // never-run chat, and its first message waits on disk.
+  const SOURCE = {
+    projectId: projectIdForBotId(BOT),
+    worktreeId: 'primary',
+    chatId: 'bot-chat',
+  };
+  const holdOrStart = async (
+    limit: typeof BotWorkLimitModule,
+    taskId: string,
+    source = SOURCE,
+  ): Promise<boolean> => {
+    const hold = { projectId: PROJECT, taskId, held: false };
+    await limit.admitBotStart(
+      bot(BOT),
+      () => {
+        state.tasks.push({
+          taskId,
+          botId: BOT,
+          createdAt: new Date().toISOString(),
+          chats: { [`chat-${taskId}`]: { status: 'idle' } },
+        });
+        return created();
+      },
+      hold,
+    );
+    if (hold.held)
+      await limit.holdBotSend(hold, {
+        source,
+        projectId: PROJECT,
+        taskId,
+        chatId: `chat-${taskId}`,
+        text: `Brief for ${taskId}`,
+        botModeOrigins: [BOT],
+      });
+    // The pass the hold started settles before the test moves on.
+    await limit.kickBotHeldStarts();
+    return hold.held;
+  };
+  // Every chat of the task settles and stays open, with its messages.
+  const finish = (taskId: string): void => {
+    const task = state.tasks.find((entry) => entry.taskId === taskId);
+    if (task)
+      for (const [chatId, chat] of Object.entries(task.chats))
+        task.chats[chatId] = {
+          ...chat,
+          status: 'completed',
+          lastActivityAt: Date.now(),
+        };
+  };
+  const sentTasks = (): string[] => state.sends.map((send) => send.taskId);
+
+  it('holds a start at the limit, then sends its first message when a slot frees (CAN-10290)', async () => {
+    const limit = await launchHeld();
+    const stop = limit.startBotHeldStarts();
+    state.tasks.push(working('task-1'));
+    await expect(holdOrStart(limit, 'task-2')).resolves.toBe(true);
+    // Held: the task exists, nothing was sent, and the held task's unsent
+    // chat is not counted, so the Bot's one slot is still task-1's.
+    await limit.kickBotHeldStarts();
+    expect(sentTasks()).toEqual([]);
+    expect(await limit.activeBotTaskCount(BOT, 5)).toBe(1);
+    finish('task-1');
+    await limit.kickBotHeldStarts();
+    // Sent as the Bot's own turn, with the origins captured when held.
+    expect(state.sends).toEqual([{ taskId: 'task-2', origins: [BOT] }]);
+    expect(await limit.activeBotTaskCount(BOT, 5)).toBe(1);
+    // Nothing is left on disk to send again.
+    await limit.kickBotHeldStarts();
+    expect(sentTasks()).toEqual(['task-2']);
+    stop();
+  });
+
+  it('starts held tasks in the order they were held, a new one waiting behind them (CAN-10290)', async () => {
+    const limit = await launchHeld();
+    const stop = limit.startBotHeldStarts();
+    state.tasks.push(working('task-1'));
+    for (const taskId of ['task-2', 'task-3', 'task-4'])
+      await expect(holdOrStart(limit, taskId)).resolves.toBe(true);
+    finish('task-1');
+    await limit.kickBotHeldStarts();
+    expect(sentTasks()).toEqual(['task-2']);
+    finish('task-2');
+    // A free slot does not let a new start pass the held ones.
+    await expect(holdOrStart(limit, 'task-5')).resolves.toBe(true);
+    await limit.kickBotHeldStarts();
+    expect(sentTasks()).toEqual(['task-2', 'task-3']);
+    for (const taskId of ['task-3', 'task-4']) {
+      finish(taskId);
+      await limit.kickBotHeldStarts();
+    }
+    expect(sentTasks()).toEqual(['task-2', 'task-3', 'task-4', 'task-5']);
+    stop();
+  });
+
+  it('drops a held task deleted before it starts, or one a person started, and starts the next (CAN-10290)', async () => {
+    const limit = await launchHeld();
+    const stop = limit.startBotHeldStarts();
+    state.tasks.push(working('task-1'));
+    for (const taskId of ['task-2', 'task-3', 'task-4'])
+      await holdOrStart(limit, taskId);
+    state.tasks = state.tasks.filter((task) => task.taskId !== 'task-2');
+    const typed = state.tasks.find((task) => task.taskId === 'task-3');
+    if (typed)
+      typed.chats['chat-task-3'] = {
+        status: 'streaming',
+        tab: {
+          messages: [
+            {
+              id: 'person',
+              role: 'user',
+              timestamp: 1,
+              blocks: [{ type: 'text', text: 'Hi' }],
+            },
+          ],
+        },
+      };
+    finish('task-1');
+    await limit.kickBotHeldStarts();
+    // task-2 is dropped; the person's running chat holds the slot (R4).
+    expect(sentTasks()).toEqual([]);
+    // Settled and still open with the person's message: nothing is sent
+    // into it, and the next held task starts instead.
+    finish('task-3');
+    await limit.kickBotHeldStarts();
+    expect(sentTasks()).toEqual(['task-4']);
+    stop();
+  });
+
+  it("drops a held task whose Bot chat is gone; one that fails doesn't hold the next (CAN-10290)", async () => {
+    const limit = await launchHeld();
+    const stop = limit.startBotHeldStarts();
+    state.tasks.push(working('task-1'));
+    await holdOrStart(limit, 'task-2', { ...SOURCE, chatId: 'gone-chat' });
+    for (const taskId of ['task-3', 'task-4']) await holdOrStart(limit, taskId);
+    state.goneSources.add('gone-chat');
+    state.notReady.add('task-3');
+    finish('task-1');
+    await limit.kickBotHeldStarts();
+    // task-2 can never send and is dropped; task-3 waits for a later pass.
+    expect(sentTasks()).toEqual(['task-4']);
+    await expect(limit.isHeldBotTask(PROJECT, 'task-2')).resolves.toBe(false);
+    await expect(limit.isHeldBotTask(PROJECT, 'task-3')).resolves.toBe(true);
+    state.notReady.clear();
+    finish('task-4');
+    await limit.kickBotHeldStarts();
+    expect(sentTasks()).toEqual(['task-4', 'task-3']);
+    stop();
+  });
+
+  it('starts more held tasks once Work at once is raised (CAN-10290)', async () => {
+    const limit = await launchHeld();
+    const stop = limit.startBotHeldStarts();
+    state.tasks.push(working('task-1'));
+    for (const taskId of ['task-2', 'task-3', 'task-4'])
+      await holdOrStart(limit, taskId);
+    await setWorkAtOnce(3);
+    await limit.kickBotHeldStarts();
+    expect(sentTasks()).toEqual(['task-2', 'task-3']);
+    stop();
+  });
+
+  it('lists the held tasks that still wait with their Work at once, and tells every window when they change (CAN-10290 S3)', async () => {
+    let limit: typeof BotWorkLimitModule | undefined;
+    let store: typeof BotHeldStartsModule | undefined;
+    await jest.isolateModulesAsync(async () => {
+      mockState();
+      mockHeldStarts();
+      limit = await import('../bot-work-limit');
+      store = await import('../bot-held-starts');
+    });
+    const held = limit;
+    if (!held || !store)
+      throw new Error('The held-start modules did not load.');
+    let changes = 0;
+    const unsubscribe = store.onHeldStartsChanged(() => {
+      changes += 1;
+    });
+    const stop = held.startBotHeldStarts();
+    const waiting = async (): Promise<[string, number][]> =>
+      (await held.listWaitingHeldTasks()).map((task) => [
+        task.taskId,
+        task.workAtOnce,
+      ]);
+    state.tasks.push(working('task-1'));
+    for (const taskId of ['task-2', 'task-3', 'task-4'])
+      await holdOrStart(held, taskId);
+    // Each hold told the windows once it was on disk.
+    expect(changes).toBe(3);
+    await expect(waiting()).resolves.toEqual([
+      ['task-2', 1],
+      ['task-3', 1],
+      ['task-4', 1],
+    ]);
+    // A person types into task-3: it runs, so it no longer waits, even
+    // though main keeps its row until a slot frees.
+    const typed = state.tasks.find((task) => task.taskId === 'task-3');
+    if (typed)
+      typed.chats['chat-task-3'] = {
+        status: 'streaming',
+        tab: {
+          messages: [
+            {
+              id: 'person',
+              role: 'user',
+              timestamp: 1,
+              blocks: [{ type: 'text', text: 'Hi' }],
+            },
+          ],
+        },
+      };
+    await expect(waiting()).resolves.toEqual([
+      ['task-2', 1],
+      ['task-4', 1],
+    ]);
+    // The number follows the Bot's Work at once as admission reads it.
+    await setWorkAtOnce(2);
+    await expect(waiting()).resolves.toEqual([
+      ['task-2', 2],
+      ['task-4', 2],
+    ]);
+    // Sent tasks leave the list, and the store edit tells the windows.
+    const before = changes;
+    finish('task-1');
+    finish('task-3');
+    await held.kickBotHeldStarts();
+    expect(sentTasks()).toEqual(['task-2', 'task-4']);
+    await expect(waiting()).resolves.toEqual([]);
+    expect(changes).toBeGreaterThan(before);
+    unsubscribe();
+    stop();
+  });
+
+  it('keeps held tasks across a restart and sends a lost-reply message only once (CAN-10290)', async () => {
+    const before = await launchHeld();
+    state.tasks.push(working('task-1'));
+    for (const taskId of ['task-2', 'task-3'])
+      await holdOrStart(before, taskId);
+    // A fresh main process reads the held messages from disk.
+    const after = await launchHeld();
+    const stop = after.startBotHeldStarts();
+    await after.kickBotHeldStarts();
+    expect(sentTasks()).toEqual([]);
+    finish('task-1');
+    // The send was accepted but its reply was lost: the next pass finds it
+    // accepted and sends nothing again.
+    state.lostReplies = 1;
+    await after.kickBotHeldStarts();
+    finish('task-2');
+    await after.kickBotHeldStarts();
+    expect(sentTasks()).toEqual(['task-2', 'task-3']);
+    stop();
+  });
+  // CAN-10290 S2a: a Bot's worktree create at its limit, as
+  // `createAdmittedWorktree` runs it: admitted with a hold under the claimed
+  // id, then its row, with no message yet, written once the worktree exists.
+  const holdTask = async (
+    limit: typeof BotWorkLimitModule,
+    taskId: string,
+  ): Promise<boolean> => {
+    const hold = limit.worktreeStartHold(PROJECT, taskId);
+    await limit.admitBotStart(
+      bot(BOT),
+      async () => {
+        state.tasks.push({
+          taskId,
+          botId: BOT,
+          createdAt: new Date().toISOString(),
+          chats: { [`chat-${taskId}`]: { status: 'idle' } },
+        });
+        if (hold.held) await limit.holdBotTask(hold, taskId);
+        return created();
+      },
+      hold,
+    );
+    await limit.kickBotHeldStarts();
+    return hold.held;
+  };
+  // The Bot's send into its task, as `send()` hands it over: a brief (no
+  // watchers, from its own chat), or a send that can't be one.
+  const brief = (
+    limit: typeof BotWorkLimitModule,
+    taskId: string,
+    asBrief = true,
+  ): ReturnType<typeof limit.holdBotTaskMessage> =>
+    limit.holdBotTaskMessage(
+      PROJECT,
+      taskId,
+      asBrief
+        ? () =>
+            Promise.resolve({
+              source: SOURCE,
+              chatId: `chat-${taskId}`,
+              text: `Brief for ${taskId}`,
+              commandId: `command-${taskId}`,
+              userMessageId: `message-${taskId}`,
+              botModeOrigins: [BOT],
+            })
+        : undefined,
+    );
+
+  it("holds a Bot's worktree at its limit; its brief is held once, then starts when a slot frees (CAN-10290 S2a)", async () => {
+    const limit = await launchHeld();
+    const stop = limit.startBotHeldStarts();
+    state.tasks.push(working('task-1'));
+    await expect(holdTask(limit, 'wt-2')).resolves.toBe(true);
+    await expect(limit.isHeldBotTask(PROJECT, 'wt-2')).resolves.toBe(true);
+    // A send that can't be the first message (watchers, another caller) is
+    // refused with what to do instead; nothing is held or sent.
+    await expect(brief(limit, 'wt-2', false)).resolves.toEqual({
+      refused: limit.BOT_HELD_TASK_BRIEF_MESSAGE,
+    });
+    await expect(brief(limit, 'wt-2')).resolves.toBe('held');
+    // A second brief (a retry after a lost reply, a second window) loses.
+    await expect(brief(limit, 'wt-2')).resolves.toEqual({
+      refused: limit.BOT_HELD_TASK_SEND_MESSAGE,
+    });
+    await limit.kickBotHeldStarts();
+    expect(sentTasks()).toEqual([]);
+    finish('task-1');
+    await limit.kickBotHeldStarts();
+    expect(state.sends).toEqual([{ taskId: 'wt-2', origins: [BOT] }]);
+    // Started: the next send goes straight through.
+    await expect(brief(limit, 'wt-2')).resolves.toBe('send');
+    await limit.kickBotHeldStarts();
+    expect(sentTasks()).toEqual(['wt-2']);
+    stop();
+  });
+
+  it('releases a held worktree with no brief at a free slot, and sends one whose brief came first (CAN-10290 S2a)', async () => {
+    const limit = await launchHeld();
+    const stop = limit.startBotHeldStarts();
+    state.tasks.push(working('task-1'));
+    for (const taskId of ['wt-2', 'wt-3'])
+      await expect(holdTask(limit, taskId)).resolves.toBe(true);
+    await expect(brief(limit, 'wt-3')).resolves.toBe('held');
+    finish('task-1');
+    await limit.kickBotHeldStarts();
+    // wt-2 had no brief: released, and its grace holds the Bot's one slot
+    // from now, so wt-3 waits and nothing is sent.
+    expect(sentTasks()).toEqual([]);
+    await expect(limit.isHeldBotTask(PROJECT, 'wt-2')).resolves.toBe(false);
+    expect(await limit.activeBotTaskCount(BOT, 5)).toBe(1);
+    // Its brief, after the release, is an ordinary send.
+    await expect(brief(limit, 'wt-2')).resolves.toBe('send');
+    finish('wt-2');
+    await limit.kickBotHeldStarts();
+    expect(sentTasks()).toEqual(['wt-3']);
+    stop();
+  });
+
+  it('drops a held worktree a person started, or one that was deleted, before its brief (CAN-10290 S2a)', async () => {
+    const limit = await launchHeld();
+    const stop = limit.startBotHeldStarts();
+    state.tasks.push(working('task-1'));
+    for (const taskId of ['wt-2', 'wt-3', 'wt-4'])
+      await holdTask(limit, taskId);
+    const typed = state.tasks.find((task) => task.taskId === 'wt-2');
+    if (typed)
+      typed.chats['chat-wt-2'] = {
+        status: 'completed',
+        lastActivityAt: Date.now(),
+        tab: {
+          messages: [
+            {
+              id: 'person',
+              role: 'user',
+              timestamp: 1,
+              blocks: [{ type: 'text', text: 'Hi' }],
+            },
+          ],
+        },
+      };
+    state.tasks = state.tasks.filter((task) => task.taskId !== 'wt-3');
+    // The person's chat isn't empty, so it takes no held brief either.
+    await expect(brief(limit, 'wt-2')).resolves.toEqual({
+      refused: limit.BOT_HELD_TASK_BRIEF_MESSAGE,
+    });
+    finish('task-1');
+    await limit.kickBotHeldStarts();
+    for (const taskId of ['wt-2', 'wt-3', 'wt-4'])
+      await expect(limit.isHeldBotTask(PROJECT, taskId)).resolves.toBe(false);
+    expect(sentTasks()).toEqual([]);
+    // Rollback: a held create that fails before its worktree exists ends
+    // its hold and writes no row.
+    const hold = limit.worktreeStartHold(PROJECT, 'wt-5');
+    await expect(
+      limit.admitBotStart(
+        bot(BOT),
+        () => Promise.reject(new Error('Git failed.')),
+        hold,
+      ),
+    ).rejects.toThrow('Git failed.');
+    expect(hold.held).toBe(true);
+    await expect(limit.isHeldBotTask(PROJECT, 'wt-5')).resolves.toBe(false);
+    stop();
+  });
+
+  it("counts a holdable start as before when the store can't be read; a row that can't be written leaves the worktree running unheld (CAN-10290 S2a)", async () => {
+    state.storeReadFails = true;
+    const unreadable = await launchHeld();
+    // A held cowork start (S1) is still refused before anything is created.
+    await expect(
+      unreadable.admitBotStart(bot(BOT), created, {
+        projectId: PROJECT,
+        taskId: 'cowork-0',
+        held: false,
+      }),
+    ).rejects.toThrow('unreadable');
+    // A worktree under the limit starts; at the limit it is refused, never held.
+    await expect(holdTask(unreadable, 'wt-1')).resolves.toBe(false);
+    await expect(holdTask(unreadable, 'wt-2')).rejects.toThrow('unreadable');
+    expect(state.tasks.map((task) => task.taskId)).toEqual(['wt-1']);
+    state.storeReadFails = false;
+    state.storeWriteFails = true;
+    const unwritable = await launchHeld();
+    // Held at the limit, but its row isn't written: the create still
+    // succeeds, and the task counts in its start grace.
+    await expect(holdTask(unwritable, 'wt-3')).resolves.toBe(true);
+    expect(state.tasks.map((task) => task.taskId)).toEqual(['wt-1', 'wt-3']);
+    await expect(unwritable.isHeldBotTask(PROJECT, 'wt-3')).resolves.toBe(
+      false,
+    );
+    expect(await unwritable.activeBotTaskCount(BOT, 5)).toBe(2);
+  });
+
+  // S2c: a held start of any Bot, its first message from that Bot's chat.
+  const OTHER_BOT = 'bot_01jabcdefghjkmnpqrstvwxyd4' as const;
+  const holdFor = async (
+    limit: typeof BotWorkLimitModule,
+    botId: BotId,
+    taskId: string,
+  ): Promise<boolean> => {
+    const hold = { projectId: PROJECT, taskId, held: false };
+    await limit.admitBotStart(
+      bot(botId),
+      () => {
+        state.tasks.push({
+          taskId,
+          botId,
+          createdAt: new Date().toISOString(),
+          chats: { [`chat-${taskId}`]: { status: 'idle' } },
+        });
+        return created();
+      },
+      hold,
+    );
+    if (hold.held)
+      await limit.holdBotSend(hold, {
+        source: { ...SOURCE, projectId: projectIdForBotId(botId) },
+        projectId: PROJECT,
+        taskId,
+        chatId: `chat-${taskId}`,
+        text: `Brief for ${taskId}`,
+        botModeOrigins: [botId],
+      });
+    await limit.kickBotHeldStarts();
+    return hold.held;
+  };
+  const isHeld = (
+    limit: typeof BotWorkLimitModule,
+    taskIds: string[],
+  ): Promise<boolean[]> =>
+    Promise.all(taskIds.map((taskId) => limit.isHeldBotTask(PROJECT, taskId)));
+
+  it("drops a deleted or archived Bot's held starts, keeps them while its record can't be trusted, and never stops another Bot (CAN-10290 S2c)", async () => {
+    const limit = await launchHeld();
+    const stop = limit.startBotHeldStarts();
+    state.tasks.push(working('task-1'), {
+      ...working('other-1'),
+      botId: OTHER_BOT,
+    });
+    for (const taskId of ['task-2', 'task-3'])
+      await expect(holdFor(limit, BOT, taskId)).resolves.toBe(true);
+    for (const taskId of ['other-2', 'other-3'])
+      await expect(holdFor(limit, OTHER_BOT, taskId)).resolves.toBe(true);
+    // Both Bots have a free slot from here on.
+    finish('task-1');
+    finish('other-1');
+    // Reads that prove nothing keep the rows, and the Bot's queue runs as
+    // before: unreadable, unsupported, no record (a failed reload leaves
+    // only the default Bot), a read that fails, an archive in progress.
+    const untrusted: Array<RegistryRead | 'throws'> = [
+      { status: 'unreadable', record: null },
+      { status: 'unsupported', record: null },
+      { status: 'loaded', record: null },
+      'throws',
+      {
+        status: 'loaded',
+        record: { deletedAt: null, archive: { state: 'archiving' } },
+      },
+    ];
+    const deleted: RegistryRead = {
+      status: 'loaded',
+      record: { deletedAt: '2026-12-16T00:00:00.000Z' },
+    };
+    for (const read of untrusted) {
+      state.registry.set(BOT, read);
+      // A read that fails ends this pass's registry reads: the Bot after it
+      // keeps its rows this pass, though it reads as deleted.
+      if (read === 'throws') state.registry.set(OTHER_BOT, deleted);
+      await limit.kickBotHeldStarts();
+      if (read === 'throws') {
+        expect(await isHeld(limit, ['other-3'])).toEqual([true]);
+        state.registry.delete(OTHER_BOT);
+      }
+    }
+    expect(sentTasks()).toEqual(['task-2', 'other-2']);
+    expect(await isHeld(limit, ['task-2', 'task-3'])).toEqual([false, true]);
+    finish('task-2');
+    finish('other-2');
+    // Deleted: its rows go, nothing more is sent for it, even with a free
+    // slot. A drop that can't be written waits for the next pass, and the
+    // Bot after it (sorted) still starts its row in the same pass.
+    state.registry.set(BOT, deleted);
+    state.storeWriteFails = true;
+    await limit.kickBotHeldStarts();
+    expect(sentTasks()).toEqual(['task-2', 'other-2', 'other-3']);
+    expect(await isHeld(limit, ['task-3'])).toEqual([true]);
+    state.storeWriteFails = false;
+    await limit.kickBotHeldStarts();
+    expect(await isHeld(limit, ['task-3'])).toEqual([false]);
+    expect(sentTasks()).toEqual(['task-2', 'other-2', 'other-3']);
+    // Archived: the same, read afresh on every pass. other-3 was sent, but
+    // its row stayed (the write failed) while its own task held the slot.
+    state.tasks.push({ ...working('other-4'), botId: OTHER_BOT });
+    await expect(holdFor(limit, OTHER_BOT, 'other-5')).resolves.toBe(true);
+    state.registry.set(OTHER_BOT, {
+      status: 'healthy-absent',
+      record: { deletedAt: null, archive: { state: 'archived' } },
+    });
+    finish('other-3');
+    finish('other-4');
+    await limit.kickBotHeldStarts();
+    expect(await isHeld(limit, ['other-3', 'other-5'])).toEqual([false, false]);
+    expect(sentTasks()).toEqual(['task-2', 'other-2', 'other-3']);
+    stop();
+  });
+
+  // S2c: a fresh main process with the schedule path loaded beside the
+  // held starts, and a Bot's schedule into one of the task's chats.
+  const scheduling: { limit: typeof BotWorkLimitModule | null } = {
+    limit: null,
+  };
+  const currentScheduling = (): typeof BotWorkLimitModule => {
+    if (!scheduling.limit) throw new Error('No main process is loaded.');
+    return scheduling.limit;
+  };
+  const launchScheduling = async (): Promise<{
+    limit: typeof BotWorkLimitModule;
+    scheduleInto: (taskId: string) => Promise<unknown>;
+  }> => {
+    let limit: typeof BotWorkLimitModule | undefined;
+    let schedule: typeof ScheduleOrchestrationModule | undefined;
+    jest.dontMock('../bot-work-limit');
+    await jest.isolateModulesAsync(async () => {
+      mockState();
+      mockHeldStarts();
+      mockSchedule();
+      // The automations service's import cycle loads from this side first,
+      // as the fixtures load it.
+      await import('../../lib/worktree-service');
+      limit = await import('../bot-work-limit');
+      schedule = await import('../../agent-messaging/schedule-orchestration');
+    });
+    if (!limit || !schedule) throw new Error('The modules did not load.');
+    // The schedule path imports the held starts when it runs, after the
+    // isolated load: it gets this process's one instance, as in main. Jest
+    // keeps the first mock it made, so the mock reads the current instance.
+    scheduling.limit = limit;
+    jest.doMock('../bot-work-limit', () => ({
+      get BOT_HELD_TASK_SCHEDULE_MESSAGE(): string {
+        return currentScheduling().BOT_HELD_TASK_SCHEDULE_MESSAGE;
+      },
+      isHeldBotTask: (projectId: string, taskId: string): Promise<boolean> =>
+        currentScheduling().isHeldBotTask(projectId, taskId),
+    }));
+    const { dispatchAgentChatSchedule } = schedule;
+    return {
+      limit,
+      scheduleInto: (taskId) =>
+        dispatchAgentChatSchedule(
+          {
+            type: 'projects.schedule_message',
+            projectId: PROJECT,
+            taskId,
+            chatId: `chat-${taskId}`,
+            text: 'Check in later',
+            runAt: new Date(Date.now() + 3_600_000).toISOString(),
+          },
+          { caller: { kind: 'app_advisor', source: SOURCE } },
+        ).then(
+          () => 'scheduled',
+          (error: unknown) =>
+            error instanceof Error && 'code' in error
+              ? { code: error.code, message: error.message }
+              : error,
+        ),
+    };
+  };
+
+  it("refuses a Bot's scheduled message into its held task, and schedules once the task has started (CAN-10290 S2c)", async () => {
+    const { limit, scheduleInto } = await launchScheduling();
+    const stop = limit.startBotHeldStarts();
+    try {
+      state.tasks.push(working('task-1'));
+      await expect(holdFor(limit, BOT, 'task-2')).resolves.toBe(true);
+      // Into a task that isn't held, as before.
+      await expect(scheduleInto('task-1')).resolves.toBe('scheduled');
+      // Into the held task: refused with fixed text, nothing saved.
+      await expect(scheduleInto('task-2')).resolves.toEqual({
+        code: 'target_not_ready',
+        message: limit.BOT_HELD_TASK_SCHEDULE_MESSAGE,
+      });
+      expect(state.schedules).toEqual([{ worktreeId: 'task-1' }]);
+      // Started by its held message: scheduling into it is allowed.
+      finish('task-1');
+      await limit.kickBotHeldStarts();
+      expect(sentTasks()).toEqual(['task-2']);
+      await expect(scheduleInto('task-2')).resolves.toBe('scheduled');
+      expect(state.schedules).toEqual([
+        { worktreeId: 'task-1' },
+        { worktreeId: 'task-2' },
+      ]);
+      // After a relaunch whose held store can't be read, a Bot's schedule is
+      // refused with fixed text and nothing is saved.
+      state.storeReadFails = true;
+      const unreadable = await launchScheduling();
+      await expect(unreadable.scheduleInto('task-1')).resolves.toEqual({
+        code: 'target_not_ready',
+        message:
+          "Whether this task is waiting for a free slot couldn't be read. Try again shortly.",
+      });
+      expect(state.schedules).toHaveLength(2);
+    } finally {
+      stop();
+      jest.dontMock('../bot-work-limit');
+      scheduling.limit = null;
+    }
   });
 });

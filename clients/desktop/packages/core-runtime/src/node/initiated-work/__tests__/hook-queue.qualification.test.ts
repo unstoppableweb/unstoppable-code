@@ -1690,8 +1690,10 @@ describe('daemon hookRun.start firing (CAN-9909 H1)', () => {
     },
   } as unknown as CanopyHandlerContext;
 
+  /** The services a test built, drained before its data root goes. */
+  const services: DaemonHookRunsService[] = [];
   function service(hostActions?: DaemonHookHostActions): DaemonHookRunsService {
-    return createDaemonHookRunsService({
+    const built = createDaemonHookRunsService({
       ...(hostActions && { hostActions }),
       dataRoot,
       canopyJson: {} as never,
@@ -1703,6 +1705,8 @@ describe('daemon hookRun.start firing (CAN-9909 H1)', () => {
       processHost: {} as never,
       environment: {},
     });
+    services.push(built);
+    return built;
   }
 
   function worktreeDataDir(): string {
@@ -1767,7 +1771,19 @@ describe('daemon hookRun.start firing (CAN-9909 H1)', () => {
   });
 
   afterEach(async () => {
-    await rm(dataRoot, { recursive: true, force: true });
+    const root = dataRoot;
+    // A command's output chunk is logged fire-and-forget, so its meta
+    // rewrite (tmp file + rename) can land after `start` settles and race
+    // the `rm` below (ENOTEMPTY). `list` waits for the writes already queued
+    // for each hook key it finds on disk, which covers that rewrite.
+    const drained = await Promise.allSettled(
+      services
+        .splice(0)
+        .map((built) => built.list({ workspaceId, worktreeId })),
+    );
+    await rm(root, { recursive: true, force: true });
+    const failed = drained.find((result) => result.status === 'rejected');
+    if (failed) throw failed.reason;
   });
 
   it('advertises the firing revision on hookRun.start', () => {

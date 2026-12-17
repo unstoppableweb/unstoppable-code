@@ -102,7 +102,7 @@ export const GITHUB_PAT_READ_PURPOSES = Object.freeze([
 
 /**
  * The in-daemon execution read (r6 §7.1 part 1): a row that lists it may
- * serve `createVaultFamilyExecutionSecretReader`. Nothing crosses the wire.
+ * serve `createDaemonExecutionSecretReader`. Nothing crosses the wire.
  */
 export const VAULT_FAMILY_EXECUTION_PURPOSE = 'execution-secret';
 
@@ -155,6 +155,31 @@ export const GITHUB_PAT_OWNED_FAMILY_ROW: DaemonVaultFamilyRow = Object.freeze({
 } as const);
 
 /**
+ * The Linear API token (CAN-10292): a mirror of main's legacy file, seeded
+ * over `credential.set` and fenced by its custody journal (q-15 C′), never a
+ * sidecar. `executionRead: 'debt'` stays inert under mirror custody (CF-0r
+ * answers `custodyLegacy`).
+ */
+export const LINEAR_TOKEN_FAMILY_ROW: DaemonVaultFamilyRow = Object.freeze({
+  family: 'linear-token',
+  state: 'active',
+  owner: 'CAN-4178',
+  wire: Object.freeze({ op: 'credential.set', kind: 'linear.apiToken' }),
+  custody: 'mirror',
+  seed: 'converge',
+  clear: 'allowed',
+  codec: 'secret',
+  label: 'Linear',
+  legacy: Object.freeze({ fileName: 'linear-token.enc' }),
+  readPurposes: Object.freeze([VAULT_FAMILY_EXECUTION_PURPOSE]),
+  epoch: false,
+  selection: null,
+  executionRead: 'debt',
+  maxBytes: VAULT_SECRET_MAX_BYTES,
+  journalSlot: 'linear-token',
+} as const);
+
+/**
  * Closed custody table; reserving a family does not move its legacy writer.
  * `cloud-account` stays reserved unless trusted CAN-6997 composition selects
  * the daemon's independent login record. No client writer is transferred.
@@ -163,24 +188,7 @@ export const DAEMON_VAULT_FAMILY_ROWS: readonly DaemonVaultFamilyRow[] =
   Object.freeze([
     GITHUB_PAT_FAMILY_ROW,
     GITHUB_PAT_OWNED_FAMILY_ROW,
-    Object.freeze({
-      family: 'linear-token',
-      state: 'reserved',
-      owner: 'CAN-4178',
-      wire: Object.freeze({ op: 'credential.set', kind: 'linear.apiToken' }),
-      custody: 'mirror',
-      seed: 'converge',
-      clear: 'allowed',
-      codec: 'secret',
-      label: 'Linear',
-      legacy: Object.freeze({ fileName: 'linear-token.enc' }),
-      readPurposes: Object.freeze([]),
-      epoch: false,
-      selection: null,
-      executionRead: 'debt',
-      maxBytes: VAULT_SECRET_MAX_BYTES,
-      journalSlot: null,
-    } as const),
+    LINEAR_TOKEN_FAMILY_ROW,
     Object.freeze({
       family: 'copilot-account',
       state: 'reserved',

@@ -78,6 +78,34 @@ export async function dispatchAgentChatSchedule(
   }
 }
 
+/**
+ * CAN-10290 R11s: a Bot may not schedule a message into a held task. Its
+ * scheduled send is delivered on the native automation path, past `send()`'s
+ * R11 check, so it is refused here, before anything is saved. A held store
+ * that can't be read refuses too. Fixed text; nothing from the request.
+ */
+async function refuseBotScheduleToHeldTask(scope: {
+  workspaceId: string;
+  worktreeId: string;
+}): Promise<void> {
+  const { BOT_HELD_TASK_SCHEDULE_MESSAGE, isHeldBotTask } =
+    await import('../bots/bot-work-limit');
+  let held: boolean;
+  try {
+    held = await isHeldBotTask(scope.workspaceId, scope.worktreeId);
+  } catch {
+    throw new AgentChatSendError(
+      'target_not_ready',
+      "Whether this task is waiting for a free slot couldn't be read. Try again shortly.",
+    );
+  }
+  if (held)
+    throw new AgentChatSendError(
+      'target_not_ready',
+      BOT_HELD_TASK_SCHEDULE_MESSAGE,
+    );
+}
+
 async function scheduleMessage(
   input: ProjectsScheduleMessageAction,
   context: AgentChatScheduleContext,
@@ -139,6 +167,8 @@ async function scheduleMessage(
       'A chat cannot schedule a message to itself.',
     );
   await context.admission?.(target.scope);
+  if (trustedCaller.kind === 'app_advisor')
+    await refuseBotScheduleToHeldTask(target.scope);
   const trigger: AutomationTrigger = {
     kind: 'one_time',
     runAt: action.runAt,

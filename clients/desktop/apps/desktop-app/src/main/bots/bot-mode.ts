@@ -90,14 +90,21 @@ export async function getEffectiveBotMode(
   botId: BotId,
   context: WorkspaceContext,
   readers: BotModeReaders = DEFAULT_READERS,
+  /**
+   * Rejects when the organization's policy can't be read, instead of capping
+   * at the unknown policy: for a caller that must not act on a guess.
+   */
+  options: { readonly strictOrgPolicy?: boolean } = {},
 ): Promise<EffectiveBotMode> {
   const [botMode, personalDefault, orgPolicy] = await Promise.all([
     readOrNotSet(() => readers.readBotMode(botId)),
     readOrNotSet(() => readers.readPersonalDefault()),
     context.kind === 'organization'
-      ? readOrgPolicyOrUnknown(() =>
-          readers.readOrgPolicy(context.organizationId),
-        )
+      ? options.strictOrgPolicy === true
+        ? readers.readOrgPolicy(context.organizationId)
+        : readOrgPolicyOrUnknown(() =>
+            readers.readOrgPolicy(context.organizationId),
+          )
       : Promise.resolve(undefined),
   ]);
   return resolveBotMode({ context, botMode, personalDefault, orgPolicy });

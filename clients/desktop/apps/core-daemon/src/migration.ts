@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { closeSync, fstatSync, readFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import {
   createRuntimeProfileGraph,
@@ -174,6 +174,9 @@ async function startMigrationChannel(
     admission.close();
     transport.close();
   };
+  // The closed reason a refusal is logged by (CAN-9055 incident 642).
+  let refusal = 'prelude:refused';
+  const prelude = AbortSignal.timeout(2000);
   try {
     const expected = options.admission.expected;
     const required = launcherRequirement(
@@ -192,15 +195,20 @@ async function startMigrationChannel(
           channel,
           required,
         );
-        if (!capture.ok) return false;
+        if (!capture.ok) {
+          refusal = `peer:${capture.reason}`;
+          return false;
+        }
         handle = evidence.attach(peerCaptureFor(channel));
         return true;
       },
-      AbortSignal.timeout(2000),
+      prelude,
     );
+    refusal = 'peer:evidence';
     if (!handle) throw new Error('Migration evidence unavailable.');
     const channelHandle = handle;
     const admitted = admission.admitMigrationConnection(channelHandle);
+    refusal = admitted.admitted ? 'setup' : `admission:${admitted.reason}`;
     if (!admitted.admitted) throw new Error('Migration admission refused.');
     qualified = options.qualificationHandoff?.({
       channel: channelHandle,
@@ -372,7 +380,17 @@ async function startMigrationChannel(
   } catch (error) {
     await control?.close();
     closeChannel();
-    throw error;
+    throw Object.assign(
+      error instanceof Error ? error : new Error(String(error)),
+      {
+        reason:
+          Reflect.get(Object(error), 'declined') === true
+            ? 'prelude:declined'
+            : prelude.aborted && refusal === 'prelude:refused'
+              ? 'prelude:timeout'
+              : refusal,
+      },
+    );
   }
 }
 
@@ -400,7 +418,13 @@ export function prepareDaemonMigration(options: {
   if (!options.requested) return { kind: 'not_launcher', reason: 'no-channel' };
   if (options.os !== 'darwin')
     return { kind: 'unavailable', reason: 'no-launch-primitive' };
-  const claimed = options.peerIdentity.claimLauncherChannel();
+  let claimed: ReturnType<PeerIdentityServices['claimLauncherChannel']>;
+  try {
+    claimed = options.peerIdentity.claimLauncherChannel();
+  } catch {
+    // CAN-9055 B3: no peer identity addon is no launcher; startup goes on.
+    return { kind: 'not_launcher', reason: 'claim-unavailable' };
+  }
   if (!claimed.ok) return { kind: 'not_launcher', reason: claimed.reason };
   const release =
     options.build.buildId !== '' && options.build.flavor !== 'development';
@@ -417,6 +441,30 @@ export function prepareDaemonMigration(options: {
         ? 'flavor-not-enabled'
         : 'release-gate-and-v5-ports',
   };
+}
+
+/** The launcher channel's inherited descriptor (the native claim's CHANNEL_FD). */
+const LAUNCHER_CHANNEL_FD = 3;
+
+/**
+ * CAN-9055 B3: a requested channel the daemon couldn't claim declines the
+ * copy. Its inherited end is closed, so the launcher reads the channel's end
+ * before any prelude and keeps its launch, instead of waiting out its
+ * deadline. Only a socket is closed: without an inherited channel the
+ * descriptor may be the runtime's own.
+ */
+export function releaseUnclaimedLauncherChannel(
+  io: {
+    readonly fstatSync: (fd: number) => { isSocket(): boolean };
+    readonly closeSync: (fd: number) => void;
+  } = { fstatSync, closeSync },
+): void {
+  try {
+    if (io.fstatSync(LAUNCHER_CHANNEL_FD).isSocket())
+      io.closeSync(LAUNCHER_CHANNEL_FD);
+  } catch {
+    // Nothing inherited to release.
+  }
 }
 
 /**
@@ -549,9 +597,50 @@ export type DaemonMigrationHook = (
 ) => Promise<CanopyControlStreamSession>;
 
 /**
+ * One line per migration outcome, with closed reasons only: never a key,
+ * token, path or error text (CAN-9055, after internal build 642's launches
+ * failed with no reason recorded).
+ */
+export type DaemonMigrationLog = (
+  level: 'info' | 'warn',
+  message: string,
+  details: Readonly<Record<string, string>>,
+) => void;
+
+/** One JSON line on stderr, which the launcher's start diagnostics keep. */
+export const DAEMON_MIGRATION_LOG: DaemonMigrationLog = (
+  level,
+  message,
+  details,
+) => {
+  process.stderr.write(`${JSON.stringify({ level, message, details })}\n`);
+};
+
+/** A requested channel that isn't ready, by kind and reason; nothing otherwise. */
+export function logPreparedMigration(
+  requested: boolean,
+  prepared: ReturnType<typeof prepareDaemonMigration>,
+  log: DaemonMigrationLog = DAEMON_MIGRATION_LOG,
+): void {
+  if (!requested || prepared.kind === 'ready') return;
+  const reason = `${prepared.kind}:${prepared.reason}`;
+  if (prepared.kind === 'disabled')
+    log('info', 'Migration channel declined.', { reason });
+  else log('warn', 'Migration channel unavailable.', { reason });
+}
+
+/** A refusal's closed reason, as serveMigrationChannel tags it. */
+function refusalReason(error: unknown): string {
+  const reason: unknown = Reflect.get(Object(error), 'reason');
+  return typeof reason === 'string' ? reason : 'unknown';
+}
+
+/**
  * The device key's copy over the launcher channel (CAN-8407 5w-3). Nothing
- * for a channel that isn't ready; a ready one without its per-spawn auth is
- * closed and refuses startup. No facts, or a slot that cannot open, declines.
+ * for a channel that isn't ready. No per-spawn auth, no facts, a slot that
+ * cannot open, or a channel that fails its prelude, peer check or admission
+ * declines: the channel is closed, no key is copied, and startup goes on
+ * (CAN-9055 B3, reversed Dec 16 after internal build 642's boot failures).
  */
 export function daemonDeviceKeyMigration(options: {
   readonly prepared: ReturnType<typeof prepareDaemonMigration>;
@@ -564,21 +653,27 @@ export function daemonDeviceKeyMigration(options: {
   readonly buildVersion: string;
   /** Tests only; production offers MIGRATION_ENABLED_SLOTS. */
   readonly slots?: readonly MigrationSlotDefinition[];
+  /** DAEMON_MIGRATION_LOG in production. */
+  readonly log?: DaemonMigrationLog;
 }): DaemonMigrationHook | undefined {
   const { prepared, migrationAuth, facts } = options;
+  const log = options.log ?? DAEMON_MIGRATION_LOG;
   if (prepared.kind !== 'ready') return undefined;
   const { channel } = prepared;
   // CAN-9055 Q9a: no facts (a called run compiles no build number) declines
   // as a locked slot does; the launcher reads the end and keeps its launch.
   if (!facts) {
     channel.close();
+    log('info', 'Migration channel declined.', { reason: 'no-facts' });
     return undefined;
   }
   if (!migrationAuth) {
     channel.close();
-    throw new Error('Migration channel unavailable.');
+    log('warn', 'Migration channel declined.', { reason: 'no-auth' });
+    return undefined;
   }
   return async ({ obligations, migrationSlot, identity }) => {
+    log('info', 'Migration channel: waiting for the launcher.', {});
     let slot: Awaited<ReturnType<DaemonVault['migrationSlot']>>;
     try {
       slot = await migrationSlot('remote-control-device-key');
@@ -587,9 +682,12 @@ export function daemonDeviceKeyMigration(options: {
       // the copy. The launcher reads the channel's end before any prelude and
       // keeps its owned launch, so startup goes on.
       channel.close();
-      return { done: Promise.resolve(), close: () => Promise.resolve() };
+      log('warn', 'Migration channel declined.', {
+        reason: 'slot-unavailable',
+      });
+      return declined();
     }
-    return serveMigrationChannel({
+    const serving = serveMigrationChannel({
       channel,
       peerIdentity: options.peerIdentity,
       admission: {
@@ -626,5 +724,27 @@ export function daemonDeviceKeyMigration(options: {
       auth: migrationAuth,
       obligations,
     });
+    return serving.then(
+      (session) => {
+        log('info', 'Migration channel admitted.', {});
+        return session;
+      },
+      // CAN-9055 B3 (reversed Dec 16 with Val's sign-off, after internal
+      // 642): a launcher that fails its prelude, peer check or admission gets
+      // no key and startup goes on, as a non-migrating launch does. Closing
+      // again is a no-op.
+      (error: unknown) => {
+        channel.close();
+        log('warn', 'Migration channel declined.', {
+          reason: refusalReason(error),
+        });
+        return declined();
+      },
+    );
   };
+}
+
+/** A declined copy: no session, nothing to close. */
+function declined(): CanopyControlStreamSession {
+  return { done: Promise.resolve(), close: () => Promise.resolve() };
 }

@@ -89,7 +89,7 @@ export function createCodexTurnHarness(
       const refusal = hostedCodexTurnRefusal(params);
       return refusal && `${DAEMON_CODEX_TURN_REFUSED_MESSAGE} (${refusal})`;
     },
-    async run({ params, session, signal, emit, accepted }) {
+    async run({ params, session, signal, emit, accepted, bindSteering }) {
       const { launch, model } = params;
       // New threads only: the resolved session must agree with the launch.
       if (
@@ -159,6 +159,14 @@ export function createCodexTurnHarness(
       });
       const { threadId } = handle;
       let taken = false;
+      // The running turn's id is its steering generation (CAN-9909 S1). The
+      // thread has no withdrawal, so a withdraw answers unsupported.
+      let turnId: string | undefined;
+      bindSteering?.({
+        target: () => ({ sessionId: threadId, ...(turnId && { turnId }) }),
+        steer: ({ text, attemptId, target }) =>
+          handle.submitSteeringInput(text, attemptId, target?.turnId ?? turnId),
+      });
       const onEvent = ({ method, params: body }: CodexRuntimeEvent): void => {
         if (body.threadId !== threadId) return;
         if (!taken && method === 'turn/started') {
@@ -169,6 +177,16 @@ export function createCodexTurnHarness(
             terminal: false,
             payload: { type: 'thread.started', thread_id: threadId },
           });
+          const id: unknown = Reflect.get(Object(body.turn), 'id');
+          turnId = typeof id === 'string' && id.length > 0 ? id : undefined;
+          const caps = { steer: true, withdraw: false, interrupt: false };
+          if (turnId)
+            emit({
+              kind: 'steering',
+              provider: 'codex',
+              generation: turnId,
+              ...caps,
+            });
         }
         if (!taken) return;
         const payload = projectCodexRuntimeEvent({ method, params: body });

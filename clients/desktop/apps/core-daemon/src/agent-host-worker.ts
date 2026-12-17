@@ -52,6 +52,7 @@ import {
   NO_TURN_LAUNCH_REFERENCES,
   resolveSubagentLaunchReferences,
   resolveTurnLaunchReferences,
+  steeringGenerationStaleError,
   steeringUnavailableError,
   turnRunNotFoundError,
   type SubagentExecutionWorker,
@@ -78,7 +79,10 @@ import {
   WorkerAgentTurnRunParamsSchema,
   type WorkerAgentTurnRunParams,
   type WorkerAgentTurnRunResult,
+  type WorkerAgentTurnSteerParams,
+  type WorkerAgentTurnSteerResult,
 } from '@canopy/protocol/canopy-core';
+import { chatInputDeliveryFailure } from '@canopy/protocol/remote-control/shell/input-delivery';
 import { createDaemonPreferenceModelFacts } from './preference-model-facts';
 import { DAEMON_PREFERENCE_MODEL_PINS } from './preference-model-pins.generated';
 
@@ -129,9 +133,9 @@ export const DAEMON_AGENT_HOST_HELPER_CANCEL_GRACE_MS = 5_000;
 /** How long a turn control may wait for the host's answer (CAN-9909 S2). */
 export const DAEMON_AGENT_HOST_CONTROL_TIMEOUT_MS = 10_000;
 
-/** The answers do not name exactly the open questions in the answer shape. */
+/** The response does not fit the open wait (S2 answers, S3-i decisions). */
 export const DAEMON_AGENT_QUESTION_ANSWERS_MESSAGE =
-  'Send an answer for each open question, keyed by its ID or index, or a dismiss.';
+  'Send what the open wait takes: an answer for each open question, keyed by its ID or index, a decision for an approval, or a dismiss.';
 
 /** The host never answered a control: it may still have been applied. */
 const CONTROL_UNANSWERED =
@@ -461,10 +465,10 @@ interface RunningTurn {
   delivered: Promise<void>;
 }
 
-/** A host's answer to one turn control. */
+/** A host's answer to one turn control or steer (CAN-9909 S1). */
 type ControlReply = Extract<
   NonNullable<ReturnType<typeof parseDaemonAgentHostServingReply>>,
-  { kind: 'turn.control.result' }
+  { kind: 'turn.control.result' | 'turn.steer.result' }
 >;
 
 function lostResult(
@@ -538,7 +542,8 @@ class ServingAgentHost {
     {
       readonly host: ExecutionHostProcess;
       readonly turnRunId: string;
-      readonly settle: (reply: ControlReply | null) => void;
+      /** No reply: unanswered in time, or `lost` with its host. */
+      readonly settle: (reply: ControlReply | null, lost?: boolean) => void;
     }
   >();
   private idle: ReturnType<typeof setTimeout> | null = null;
@@ -643,7 +648,7 @@ class ServingAgentHost {
   }
 
   /**
-   * One control for a running turn (CAN-9909 S2): only `answerWait` is
+   * One control for a running turn (CAN-9909 S2): `answerWait` and `withdraw` are
    * served; it reaches the host the turn runs on and answers with the
    * host's result. A run this worker does not hold running, or whose host
    * ends first, answers `runNotFound`; a silent host times out unavailable.
@@ -655,19 +660,40 @@ class ServingAgentHost {
     const turn = this.running.get(turnRunId);
     if (!turn || turn.terminal || turn.phase !== 'consumed')
       return Promise.reject(turnRunNotFoundError());
-    if (control.kind !== 'answerWait')
+    if (control.kind !== 'answerWait' && control.kind !== 'withdraw')
       return Promise.reject(steeringUnavailableError());
     const requestId = randomUUID();
     return new Promise((resolve, reject) => {
       const entry = {
         host: turn.host,
         turnRunId,
-        settle: (reply: ControlReply | null): void => {
-          if (reply && 'result' in reply && reply.result.kind !== control.kind)
+        settle: (reply: ControlReply | null, lost = false): void => {
+          if (
+            reply &&
+            (reply.kind !== 'turn.control.result' ||
+              ('result' in reply && reply.result.kind !== control.kind))
+          )
             return;
           if (!this.controls.delete(requestId)) return;
           clearTimeout(timer);
-          if (!reply) reject(canopyUnavailableError(CONTROL_UNANSWERED, KEYED));
+          const answer = reply && 'result' in reply ? reply.result : null;
+          const taken = answer?.kind === 'withdraw' ? answer.withdrawal : null;
+          if (lost) reject(turnRunNotFoundError());
+          // Only this attempt's withdrawal crosses; any other text is fixed.
+          else if (
+            control.kind === 'withdraw' &&
+            (!reply || answer) &&
+            (taken?.attemptId !== control.attemptId ||
+              taken.kind === 'unconfirmed')
+          ) {
+            const { attemptId } = control;
+            const withdrawal = { kind: 'unconfirmed', attemptId } as const;
+            resolve({
+              kind: 'withdraw',
+              withdrawal: { ...withdrawal, reason: CONTROL_UNANSWERED },
+            });
+          } else if (!reply)
+            reject(canopyUnavailableError(CONTROL_UNANSWERED, KEYED));
           else if ('result' in reply) resolve(reply.result);
           else if (reply.error === 'invalid_answers')
             reject(
@@ -696,6 +722,78 @@ class ServingAgentHost {
       )
         entry.settle({
           kind: 'turn.control.result',
+          turnRunId,
+          requestId,
+          error: 'run_not_found',
+        });
+    });
+  }
+
+  /** One steer on its turn's host (CAN-9909 S1); never `pending`. */
+  steer(
+    params: WorkerAgentTurnSteerParams,
+  ): Promise<WorkerAgentTurnSteerResult> {
+    const { turnRunId, ...steer } = params;
+    const turn = this.running.get(turnRunId);
+    if (!turn || turn.terminal || turn.phase !== 'consumed')
+      return Promise.reject(turnRunNotFoundError());
+    const unknown = (
+      code: 'steer-timeout' | 'host-restart' | 'transport-error',
+    ): WorkerAgentTurnSteerResult => {
+      const failure = chatInputDeliveryFailure(code);
+      const { attemptId } = steer;
+      return { kind: 'unknown', attemptId, reason: failure.summary, failure };
+    };
+    // Only this attempt's fixed answer is taken, never `pending`.
+    // A rejection carries only its refusal, an unknown only its failure.
+    const fits = (r: WorkerAgentTurnSteerResult): boolean =>
+      r.attemptId === steer.attemptId &&
+      (r.kind === 'accepted' ||
+        (r.kind === 'rejected'
+          ? !!r.refusal && !r.failure && r.reason === r.refusal.summary
+          : r.kind === 'unknown' &&
+            !!r.failure &&
+            !r.refusal &&
+            !r.fallback &&
+            r.reason === r.failure.summary));
+    const requestId = randomUUID();
+    return new Promise((resolve, reject) => {
+      const entry = {
+        host: turn.host,
+        turnRunId,
+        settle: (reply: ControlReply | null, lost = false): void => {
+          if (reply && reply.kind !== 'turn.steer.result') return;
+          if (!this.controls.delete(requestId)) return;
+          clearTimeout(timer);
+          if (!reply) resolve(unknown(lost ? 'host-restart' : 'steer-timeout'));
+          else if ('result' in reply)
+            resolve(
+              fits(reply.result) ? reply.result : unknown('transport-error'),
+            );
+          else if (reply.error === 'generation_stale')
+            reject(steeringGenerationStaleError());
+          else if (reply.error === 'unavailable')
+            reject(steeringUnavailableError());
+          else reject(turnRunNotFoundError());
+        },
+      };
+      this.controls.set(requestId, entry);
+      const timer = setTimeout(
+        () => entry.settle(null),
+        this.options.controlTimeoutMs ?? DAEMON_AGENT_HOST_CONTROL_TIMEOUT_MS,
+      );
+      timer.unref?.();
+      const message = { protocol: DAEMON_AGENT_HOST_PROTOCOL, turnRunId };
+      if (
+        !this.post(turn.host, {
+          ...message,
+          kind: 'turn.steer',
+          requestId,
+          steer,
+        })
+      )
+        entry.settle({
+          kind: 'turn.steer.result',
           turnRunId,
           requestId,
           error: 'run_not_found',
@@ -732,10 +830,15 @@ class ServingAgentHost {
       () => ready(true),
       attempt,
     );
-    void result.then(() => ready(false));
+    // A turn the host ends before ready keeps its reason (G0-3b-2b).
+    let refusal: string | undefined;
+    void result.then((ended) => {
+      if (ended.status === 'failed') refusal = ended.error.message;
+      ready(false);
+    });
     if (!turn || !(await prepared))
       throw canopyCapabilityUnavailableError(
-        'The agent host refused the turn.',
+        refusal ?? 'The agent host refused the turn.',
       );
     return {
       consume: () => this.consume(turn, input, attempt),
@@ -1256,7 +1359,8 @@ class ServingAgentHost {
         )
           return;
         this.refuse(host);
-        if (Reflect.get(Object(message), 'kind') === 'turn.control.result')
+        const kind: unknown = Reflect.get(Object(message), 'kind');
+        if (kind === 'turn.control.result' || kind === 'turn.steer.result')
           return; // A control's answer, late or malformed, fails no run.
         // A reply that names a running turn but breaks its order fails that
         // turn typed; the host keeps serving the others.
@@ -1309,15 +1413,9 @@ class ServingAgentHost {
         for (const [subagentRunId, entry] of [...this.subagents])
           if (entry.host === host)
             entry.settle(lostSubagentResult(subagentRunId));
-        // A control the lost host never answered finds no run.
-        for (const [requestId, entry] of [...this.controls])
-          if (entry.host === host)
-            entry.settle({
-              kind: 'turn.control.result',
-              turnRunId: entry.turnRunId,
-              requestId,
-              error: 'run_not_found',
-            });
+        // A control or steer the lost host never answered.
+        for (const entry of [...this.controls.values()])
+          if (entry.host === host) entry.settle(null, true);
         for (const entry of [...this.helpers.values()])
           if (entry.host === host) entry.settle(LOST_HELPER_RESULT);
       });
@@ -1358,7 +1456,8 @@ class ServingAgentHost {
       entry.settle(reply.result);
       return true;
     }
-    if (reply.kind === 'turn.control.result') {
+    // A control's or a steer's answer (CAN-9909 S2, S1).
+    if ('requestId' in reply) {
       const entry = this.controls.get(reply.requestId);
       if (entry?.host === host && entry.turnRunId === reply.turnRunId)
         entry.settle(reply);
@@ -1491,6 +1590,7 @@ export function createDaemonAgentWorker(
     turns: {
       run: (params, signal, sink) => serving.run(params, signal, sink),
       control: (params) => serving.control(params),
+      steer: (params) => serving.steer(params),
     },
     bindTurn: (params, attempt, signal, sink) =>
       serving.bind(params, attempt, signal, sink),

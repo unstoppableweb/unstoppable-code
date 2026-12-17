@@ -25,6 +25,8 @@ import {
   type AgentSentReceivingContext,
 } from '@canopy/ui-shared';
 import { AgentSentRunFrame } from '@canopy/ui-app';
+import { FirstSteerNoteOr } from '@canopy/ui-app/onboarding-tips';
+import { SendWhileRunningTipToggle } from '@/components/settings/SendWhileRunningSettingsRow';
 import {
   memo,
   useCallback,
@@ -210,7 +212,14 @@ export const UserBubble = memo(function UserBubble({
   ) : steeringRequest ? (
     steeringRequest.title
   ) : isSteering ? (
-    <SteeringTitle />
+    // The first steered message wears the first-steer note (CAN-10306).
+    <FirstSteerNoteOr
+      messageId={message.id}
+      placement="title"
+      toggle={<SendWhileRunningTipToggle />}
+    >
+      <SteeringTitle />
+    </FirstSteerNoteOr>
   ) : undefined;
   const watcher = message.agentSent ? undefined : message.watcherFired;
   // An agent-sent message's title row is its run's (`AgentSentRunFrame`).

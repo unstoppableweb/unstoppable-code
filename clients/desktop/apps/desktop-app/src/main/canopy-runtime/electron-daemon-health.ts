@@ -202,11 +202,18 @@ export function createElectronDaemonHealth(
     reason?: BackgroundServiceUnreachableReason,
   ): void => {
     if (state !== 'reconnecting') hiddenReason = undefined;
+    const held = state === 'unavailable' && restartRequired;
+    // A restart refuses a copied or moved data folder again (CAN-10339), so
+    // no screen offers one; diagnostics still name the handoff's failure.
     const recovery =
-      state === 'unavailable' && restartRequired ? 'restart_app' : undefined;
-    const handoff = recovery ? handoffFailure : undefined;
+      held &&
+      reason !== 'data_folder_mismatch' &&
+      handoffFailure !== 'data_folder_mismatch'
+        ? 'restart_app'
+        : undefined;
+    const handoff = held ? handoffFailure : undefined;
     const launch = handoff ? handoffLaunch : undefined;
-    const first = recovery ? firstReason : undefined;
+    const first = held ? firstReason : undefined;
     const settingsHeld =
       settingsKept && consumers.has('preferences') ? true : undefined;
     const operationTrackingLost = trackingLost ? true : undefined;
@@ -281,7 +288,8 @@ export function createElectronDaemonHealth(
       status.reason && DIAGNOSED_UNREACHABLE_REASONS.has(status.reason)
         ? status.reason
         : handoffFailure === 'data_folder_shared' ||
-            handoffFailure === 'security_policy_blocked'
+            handoffFailure === 'security_policy_blocked' ||
+            handoffFailure === 'data_folder_mismatch'
           ? handoffFailure
           : 'start_failed';
     update('unavailable', 'idle', heldReason);

@@ -61,6 +61,18 @@ export interface BrowserBarActions {
   readonly isLoading: boolean;
 }
 
+/** Whether the tab shows as failed, so its view may be gone in main. */
+function isFailedTab(
+  projectId: string,
+  worktreeId: string,
+  browserId: string,
+): boolean {
+  return (
+    useBrowserStore.getState().worktrees[`${projectId}/${worktreeId}`]
+      ?.browsers[browserId]?.status === 'failed'
+  );
+}
+
 /**
  * Everything a browser bar does, independent of how it is drawn: the address
  * draft and its validation, navigation, and the page tools. Both the classic
@@ -180,7 +192,12 @@ export function useBrowserBarActions(
       // once its session exists. A tab that could not be opened shows that
       // failure with Retry instead.
       const pending = store.startPendingNavigation(browserId, url);
-      await store.ensureLiveView(projectId, worktreeId, browserId);
+      // A failed tab may be marked live although main already retired it:
+      // it opens again on the typed address, loaded once by its new view.
+      if (isFailedTab(projectId, worktreeId, browserId)) {
+        if (await store.reopenLiveView(projectId, worktreeId, browserId, url))
+          return;
+      } else await store.ensureLiveView(projectId, worktreeId, browserId);
       if (
         !useBrowserStore
           .getState()
@@ -232,9 +249,13 @@ export function useBrowserBarActions(
     externalOpenAttemptRef.current += 1;
     setExternalOpenFailure(null);
     void (async (): Promise<void> => {
-      await useBrowserStore
-        .getState()
-        .ensureLiveView(projectId, worktreeId, browserId);
+      const store = useBrowserStore.getState();
+      // A failed tab may be marked live although main already retired it; a
+      // view opened again already loads its URL.
+      if (isFailedTab(projectId, worktreeId, browserId)) {
+        if (await store.reopenLiveView(projectId, worktreeId, browserId))
+          return;
+      } else await store.ensureLiveView(projectId, worktreeId, browserId);
       const worktree =
         useBrowserStore.getState().worktrees[`${projectId}/${worktreeId}`];
       if (!worktree?.live.has(browserId)) {

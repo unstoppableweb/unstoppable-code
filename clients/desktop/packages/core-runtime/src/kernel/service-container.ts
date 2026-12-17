@@ -39,6 +39,11 @@ export interface ServiceContainerOptions {
   profile: CanopyRuntimeProfile;
   services: readonly RuntimeService[];
   onChange?: (health: RuntimeHealth) => void;
+  /**
+   * Observes how long each attempted service took to run its migrations and
+   * start hook, started or not (CAN-9855). Its throws are ignored.
+   */
+  onServiceStart?: (name: string, durationMs: number) => void;
 }
 
 export interface ServiceContainer {
@@ -276,6 +281,7 @@ export function createServiceContainer(
           });
         } else {
           attempted.add(name);
+          const startedAt = performance.now();
           try {
             await startService(entry);
             status.set(name, 'started');
@@ -283,6 +289,12 @@ export function createServiceContainer(
             if (stopping.signal.aborted) throw new Error(STOPPED_EARLY);
             cause = error;
             status.set(name, { unavailable: describe(error) });
+          } finally {
+            try {
+              options.onServiceStart?.(name, performance.now() - startedAt);
+            } catch {
+              // An observer failure must not alter container lifecycle.
+            }
           }
         }
         changed();

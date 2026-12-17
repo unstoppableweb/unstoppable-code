@@ -34,6 +34,9 @@ import { createWorkerLedgerStoreClient } from '@canopy/core-runtime/node/ledger/
 import { LedgerStorageHost } from '@canopy/core-runtime/node/ledger/storage-host';
 import { TSX_EXEC_ARGV, startedWorkers } from './fixtures/tsx-worker-threads';
 import { registerLedgerDaemonWriterSuite } from './ledger-daemon-writer-suite';
+import type * as LifecycleRouteModule from '../daemon-ledger-lifecycle-route';
+import type * as RouteModule from '../daemon-ledger-route';
+import type * as SyncHostModule from '../sync-host';
 
 jest.setTimeout(60_000);
 
@@ -462,6 +465,231 @@ describe('Agent Ledger quit order (CAN-9905)', () => {
       expect(at).toBeGreaterThan(-1);
       expect(unbind).toBeLessThan(at);
     }
+  });
+});
+
+describe("Agent Ledger sync after a core-daemon restart: main turns the daemon's sync back on (CAN-9905)", () => {
+  const MOCKED = [
+    '../../canopy-runtime/electron-daemon-access',
+    '../../canopy-runtime/electron-daemon-health',
+    '../../lib/install-identity',
+    '../../lib/installation-generation',
+    '../../lib/canopy-cloud-account-store',
+    '../../services/telemetry-sync-service',
+  ];
+  /** One daemon process as main's connection sees it. */
+  type FakeDaemon = {
+    readonly controls: unknown[];
+    readonly connection: AbortController;
+  };
+  let mockDaemon: FakeDaemon | null = null;
+  let mockDeviceId = 'device-a';
+  /** Facts reads: each enable or facts send main attempts starts with one. */
+  let factsReads = 0;
+  let route: typeof RouteModule;
+  let lifecycleRoute: typeof LifecycleRouteModule;
+  let sync: typeof SyncHostModule;
+  /** How often main's Ledger host channel has attached. */
+  let attaches = 0;
+  let stopChannel: () => void = () => undefined;
+
+  /** A daemon starts with sync off; main's next calls reach it. */
+  const startDaemon = (): FakeDaemon => {
+    const daemon = { controls: [], connection: new AbortController() };
+    mockDaemon = daemon;
+    return daemon;
+  };
+  /** The daemon exits: main's connection to it drops. */
+  const crashDaemon = (): void => {
+    mockDaemon?.connection.abort();
+    mockDaemon = null;
+  };
+  const enablesOn = (daemon: FakeDaemon): unknown[] =>
+    daemon.controls.filter(
+      (control) =>
+        (control as { action: string }).action === 'enable' &&
+        (control as { enabled: boolean }).enabled,
+    );
+  const settle = async (): Promise<void> => {
+    for (let turn = 0; turn < 5; turn += 1)
+      await new Promise((done) => setImmediate(done));
+  };
+  /** Polls past the channel's re-attach delay (500 ms, then backoff). */
+  const until = async (done: () => boolean): Promise<void> => {
+    for (let waited = 0; waited < 5_000 && !done(); waited += 25)
+      await new Promise((resume) => setTimeout(resume, 25));
+    await settle();
+  };
+  /** Main follows the daemon's Ledger channel, as its startup does. */
+  const followChannel = (): void => {
+    stopChannel = route.followLedgerDaemonChannel({
+      respond: () => Promise.resolve(null),
+      onChange: () => undefined,
+      onAttached: () => {
+        attaches += 1;
+      },
+    });
+  };
+
+  beforeAll(() => {
+    jest.doMock('../../canopy-runtime/electron-daemon-access', () => ({
+      getElectronDaemonConnections: (): unknown => ({
+        get: (): Promise<unknown> => {
+          const daemon = mockDaemon;
+          if (daemon === null)
+            return Promise.reject(new Error('daemon not running'));
+          const client = {
+            manifest: { has: (): boolean => true },
+            signal: daemon.connection.signal,
+            openStream: (): Promise<unknown> =>
+              Promise.resolve({
+                onFrame: (): (() => void) => () => undefined,
+                close: (): void => undefined,
+              }),
+            instruction: (
+              operation: string,
+              params: { control?: unknown },
+            ): Promise<unknown> => {
+              if (daemon.connection.signal.aborted)
+                return Promise.reject(new Error('connection lost'));
+              if (operation === 'core.ledger.sync.control')
+                daemon.controls.push(params.control);
+              return Promise.resolve({ accepted: true });
+            },
+          };
+          return Promise.resolve({ client });
+        },
+      }),
+      getElectronDaemonFilesContext: (): Promise<unknown> =>
+        Promise.resolve({ authorityId: 'local' }),
+      onElectronDaemonConnectionsDisposed: (): (() => void) => () => undefined,
+    }));
+    jest.doMock('../../canopy-runtime/electron-daemon-health', () => ({
+      getElectronDaemonHealth: (): unknown => ({
+        setConsumerEnabled: (): void => undefined,
+        isLatched: (): boolean => false,
+        noteFallback: (): void => undefined,
+      }),
+    }));
+    jest.doMock('../../lib/install-identity', () => ({
+      getInstallId: (): Promise<string> => {
+        factsReads += 1;
+        return Promise.resolve(mockDeviceId);
+      },
+    }));
+    jest.doMock('../../lib/installation-generation', () => ({
+      readInstallationGeneration: (): Promise<number> => Promise.resolve(1),
+    }));
+    jest.doMock('../../lib/canopy-cloud-account-store', () => ({
+      readCanopyCloudAccountWithStatus: (): Promise<null> =>
+        Promise.resolve(null),
+      subscribeCanopyCloudAccountChanges: (): (() => void) => () => undefined,
+    }));
+    jest.doMock('../../services/telemetry-sync-service', () => ({
+      getTelemetrySyncService: (): unknown => ({
+        getSummariesSharing: () => ({ visibility: 'off', prohibited: false }),
+        subscribeSummariesSharing: (): (() => void) => () => undefined,
+      }),
+    }));
+  });
+
+  afterAll(() => {
+    for (const name of MOCKED) jest.dontMock(name);
+  });
+
+  beforeEach(async () => {
+    mockDaemon = null;
+    mockDeviceId = 'device-a';
+    factsReads = 0;
+    attaches = 0;
+    await jest.isolateModulesAsync(async () => {
+      route = await import('../daemon-ledger-route');
+      lifecycleRoute = await import('../daemon-ledger-lifecycle-route');
+      sync = await import('../sync-host');
+    });
+  });
+
+  afterEach(async () => {
+    stopChannel();
+    stopChannel = (): void => undefined;
+    await sync.stopLedgerSync();
+  });
+
+  it('a restarted daemon gets the enable again, with the facts main reads now, once main re-attaches', async () => {
+    const first = startDaemon();
+    followChannel();
+    await until(() => attaches === 1);
+    sync.setLedgerSyncEnabled(true);
+    await until(() => enablesOn(first).length > 0);
+    expect(enablesOn(first)).toHaveLength(1);
+
+    crashDaemon();
+    mockDeviceId = 'device-b';
+    const second = startDaemon();
+    await until(() => attaches === 2);
+    expect(attaches).toBe(2);
+    await until(() => enablesOn(second).length > 0);
+    expect(enablesOn(second)).toHaveLength(1);
+    expect(enablesOn(second)[0]).toMatchObject({
+      action: 'enable',
+      enabled: true,
+      facts: { deviceId: 'device-b' },
+    });
+    // The first daemon heard nothing more.
+    expect(enablesOn(first)).toHaveLength(1);
+  });
+
+  it('an enable the daemon could not take before it was up goes out once main attaches to it', async () => {
+    const control = jest.spyOn(lifecycleRoute, 'controlLedgerSyncOnDaemon');
+    followChannel();
+    sync.setLedgerSyncEnabled(true);
+    await settle();
+    expect(attaches).toBe(0);
+    // Main tried the enable once, and the route refused it: no daemon yet.
+    expect(factsReads).toBe(1);
+    expect(control).toHaveBeenCalledTimes(1);
+    expect(control.mock.calls[0]?.[0]).toMatchObject({
+      action: 'enable',
+      enabled: true,
+    });
+    await expect(control.mock.results[0]?.value).rejects.toThrow();
+    const daemon = startDaemon();
+    await until(() => attaches === 1);
+    expect(attaches).toBe(1);
+    await until(() => enablesOn(daemon).length > 0);
+    expect(enablesOn(daemon)).toHaveLength(1);
+    expect(enablesOn(daemon)[0]).toMatchObject({
+      action: 'enable',
+      enabled: true,
+      facts: { deviceId: 'device-a', installationGeneration: 1 },
+    });
+  });
+
+  it('a restarted daemon gets no enable while sync is off, nor after it stopped', async () => {
+    const first = startDaemon();
+    followChannel();
+    await until(() => attaches === 1);
+    sync.setLedgerSyncEnabled(true);
+    await until(() => enablesOn(first).length > 0);
+    sync.setLedgerSyncEnabled(false);
+    await settle();
+    expect(first.controls.at(-1)).toEqual({ action: 'enable', enabled: false });
+
+    crashDaemon();
+    const second = startDaemon();
+    await until(() => attaches === 2);
+    expect(attaches).toBe(2);
+    expect(second.controls).toEqual([]);
+
+    sync.setLedgerSyncEnabled(true);
+    await until(() => enablesOn(second).length > 0);
+    expect(enablesOn(second)).toHaveLength(1);
+    await sync.stopLedgerSync();
+    crashDaemon();
+    const third = startDaemon();
+    await until(() => attaches === 3);
+    expect(attaches).toBe(3);
+    expect(third.controls).toEqual([]);
   });
 });
 

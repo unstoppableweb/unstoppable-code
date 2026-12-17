@@ -47,6 +47,7 @@ import type {
   PersistedChatTab,
   PersistedChatMessage,
 } from '@canopy/desktop-shared/types';
+import type { BotStartHold } from '../bots/bot-work-limit';
 import type { DeltaJournalCheckpointRotation } from '../services/chat-state-v2-backend';
 import { readWorkspaceDefaultLayoutMode } from '@canopy/desktop-shared/node/lib/panel-layout-mode';
 import {
@@ -1057,6 +1058,8 @@ interface CreateWorkEntryOptions {
   botAdmission?: BotEffectAdmission;
   /** BOTS-21: the creating Bot, from the trusted caller only. */
   createdBy?: TaskCreator;
+  /** CAN-10290: at the Bot's work limit, create and hold instead of refusing. */
+  botHold?: BotStartHold;
 }
 
 interface CreatedWorkEntry {
@@ -1106,7 +1109,11 @@ export async function createWorkEntry(
     }
   }
   const { admitBotStart } = await import('../bots/bot-work-limit');
-  return admitBotStart(createdBy, () => createWorkEntryNow(projectId, options));
+  return admitBotStart(
+    createdBy,
+    () => createWorkEntryNow(projectId, options),
+    options?.botHold,
+  );
 }
 
 /** The planned entry a replay expected was removed before its transaction. */

@@ -133,6 +133,12 @@ function handle(command: VoiceMediaCommand): void {
     case 'listen':
       engine?.setListening(command.on);
       return;
+    case 'hold':
+      audioEngine().hold();
+      return;
+    case 'release':
+      engine?.release();
+      return;
     // Desktop voice mode never reaches the phone's media window.
     case 'local-start':
     case 'local-stop':

@@ -22,6 +22,7 @@ import {
   OPERATION_TRACKING_LOST_NOTICE_TITLE,
   backgroundServiceCopyAction,
   backgroundServiceDiagnostics,
+  backgroundServiceRetryHelps,
   backgroundServiceUnavailableCopy,
 } from '../lib/background-service-copy';
 import { REPLAY_BLOCK_CLASS } from '../lib/replay-privacy';
@@ -252,6 +253,7 @@ function BackgroundServiceUnavailableNotice({
   const action = restartApp ? onRestart : onRetry;
   const elsewhere = action === undefined;
   const dataFolderShared = status.reason === 'data_folder_shared';
+  const retryable = backgroundServiceRetryHelps(status);
   const securityPolicyBlocked = status.reason === 'security_policy_blocked';
   const includesRepairCommand =
     status.reason === 'endpoint_repair_required' && repairCommand !== undefined;
@@ -321,7 +323,7 @@ function BackgroundServiceUnavailableNotice({
               {BACKGROUND_SERVICE_RESTART_LABEL}
             </Button>
           ) : null}
-          {!restartApp && onRetry ? (
+          {!restartApp && retryable && onRetry ? (
             <Button
               variant="primary"
               size="sm"

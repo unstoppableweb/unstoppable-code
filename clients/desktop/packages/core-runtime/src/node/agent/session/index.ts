@@ -91,9 +91,11 @@ export {
   type TurnLifecycleSink,
   type TurnRouteLifecycle,
   type TurnStartedFields,
+  type TypedSteerAppliedSettings,
   type TypedSteeringHandoff,
   type UsageLimitedChatEntry,
 } from './types';
+export { appliedCodexTurnSettings } from './typed-steer-applied-settings';
 export {
   AgentSessionHostPortAlreadyConfiguredError,
   AgentSessionHostPortNotConfiguredError,

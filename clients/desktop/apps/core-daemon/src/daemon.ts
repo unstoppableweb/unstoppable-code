@@ -18,7 +18,11 @@ import {
   createLegacyPatGenerationReader,
   createIntegrationCredentialFamiliesModule,
   createVaultExecutionReadModule,
+  createVaultFamilyAuthority,
+  createVaultFamilySeedModule,
   GITHUB_PAT_FAMILY_ROW,
+  LINEAR_TOKEN_FAMILY_ROW,
+  type VaultFamilyExecutionSource,
 } from '@canopy/core-runtime/node/vault';
 import {
   acquireW5RootPresence,
@@ -195,6 +199,7 @@ import {
 } from '@canopy/core-runtime/node/workspace/reference-repo-module';
 import { isW5DaemonHostingRequired } from '@canopy/core-runtime/node/w5/storage-binding';
 import { W5CommitLogError } from '@canopy/core-runtime/node/w5/commit-log/errors';
+import { W5DataFolderRefusedError } from '@canopy/core-runtime/node/w5/commit-log-host';
 import {
   createCleanedWorktreeData,
   createDaemonDetectedPlansRename,
@@ -271,7 +276,9 @@ import {
   CORE_AUTOMATION_SHARED_READ_GRANT,
   CORE_AUTOMATION_SHARED_WRITE_GRANT,
   CORE_CATALOG_PLUGIN_SHARED_READ_GRANT,
+  SHARED_BLUEPRINT_READ_GRANT,
   CORE_ORG_PROJECT_CATALOG_GRANTS,
+  CORE_ORG_PROJECT_LINKS_GRANTS,
   CORE_SHARE_GRANTS,
   CORE_CATALOG_PLUGIN_SHARED_WRITE_GRANT,
   CORE_CATALOG_MCP_HARNESS_INSTALL_OPERATIONS,
@@ -381,6 +388,13 @@ import {
 } from './bundled-graph';
 import { WORKER_CATALOG_CACHE_CALLER_GRANTS } from '@canopy/protocol/canopy-core';
 import {
+  CORE_VAULT_EXECUTION_SECRET_INSTRUCTION_DEFINITIONS,
+  CORE_VAULT_EXECUTION_SECRET_QUERY_DEFINITIONS,
+  CORE_VAULT_FAMILY_SEED_INSTRUCTION_DEFINITIONS,
+  VAULT_EXECUTION_READ_GRANT,
+  VAULT_SEED_GRANT,
+} from '@canopy/protocol/canopy-core';
+import {
   CORE_LEDGER_CALLER_GRANTS,
   CORE_LEDGER_STORE_CALLER_GRANTS,
   createDaemonLedgerHost,
@@ -457,6 +471,7 @@ import {
   type DaemonDelegationReadsOverrides,
 } from './delegation-reads';
 import { daemonSocketPeerAddon, loadDaemonSocketPeer } from './socket-peer';
+import type { DaemonStartupTiming } from './startup-timing';
 import { createDaemonScriptProcessServices } from './script-processes';
 import {
   createDaemonScriptModule,
@@ -577,6 +592,7 @@ import {
 } from './plugin-shared';
 import { createDaemonCatalogPluginPublish } from './catalog-plugin-publish';
 import { createDaemonOrgProjectCatalogModule } from './org-project-catalog';
+import { createDaemonOrgProjectLinksModule } from './org-project-links';
 import { createDaemonShareModule } from './share-resolve';
 import { createDaemonExternalProviderPresenceModule } from './external-provider-presence';
 import { createDaemonCoworkFolderCheckModule } from './cowork-folder-check';
@@ -883,6 +899,10 @@ import {
 } from './chat-turn-frame-reads';
 import { AgentSessionEventHub } from '@canopy/core-runtime/node/agent/session-events';
 import {
+  createTurnModelPolicyCheck,
+  toIsModelBlocked,
+} from '@canopy/core-runtime/node/agent/turn-model-policy';
+import {
   LIVE_SHARE_COMMENT_GRANTS,
   LIVE_SHARE_HOST_GRANTS,
   SESSION_EVENTS_OWNER,
@@ -1082,10 +1102,16 @@ export function connectionCaller(
   } = { read: [], desktop: [] },
   /**
    * CAN-10238 CF-0r: `core.vault.executionRead`, the q-10 (a) execution
-   * read, for the launching desktop's proven peer only. No composition passes
-   * it yet: the operations are inert until a family's custody switch.
+   * read, for the launching desktop's proven peer only. Production composes
+   * it with the execution read module (CAN-9910); every call stays lease-bound
+   * (CAN-10311) and answers custodyLegacy until a family's custody switch.
    */
   executionReadGrants: Readonly<CanopyCallerDescriptor['grants']> = [],
+  /**
+   * CAN-10293: `core.vault.seed`, the generic family seed, where this daemon
+   * composes it. No family row qualifies yet, so every seed is refused.
+   */
+  vaultSeedGrants: Readonly<CanopyCallerDescriptor['grants']> = [],
 ): CanopyCallerDescriptor {
   return {
     principalId: CANOPY_DAEMON_LEASED_PRINCIPAL_ID,
@@ -1338,6 +1364,10 @@ export function connectionCaller(
       // launching desktop's proven peer may ever hold it; windows, the CLI,
       // the bridge, Portal and ordinary peers never do.
       ...(peer && window === null ? executionReadGrants : []),
+      // CAN-10293: a seed carries a family's secret material, so only the
+      // launching desktop's proven peer, the one sender, may hold it; windows,
+      // the CLI, the bridge, Portal and ordinary peers never do.
+      ...(peer && window === null ? vaultSeedGrants : []),
       // CAN-9911 T02: the local Collection store, only for the launching
       // desktop's proven peer, which keeps every authorization decision and
       // routes it; windows, the CLI, the bridge and other peers never get it.
@@ -2132,6 +2162,8 @@ function daemonW5Modules(
 
 export interface StartCanopyDaemonOptions extends CanopyDaemonArguments {
   readonly buildVersion: string;
+  /** Per-step start timing (CAN-9855); only the packaged entrypoint passes one. */
+  readonly startupTiming?: DaemonStartupTiming;
   /**
    * Trusted composition only: the device key's copy (CAN-9055) or a
    * qualification. Passing it opens the vault's migration slot for it.
@@ -2218,6 +2250,12 @@ export interface StartCanopyDaemonOptions extends CanopyDaemonArguments {
   /** Trusted composition only; CAN-5783 supplies the compiled identity later. */
   readonly githubCredentialIdentity?: GitHubCredentialIdentity;
   readonly legacyPatPaths?: readonly string[];
+  /** The Linear family's legacy `linear-token.enc` paths (CAN-10292). */
+  readonly legacyLinearPaths?: readonly string[];
+  /** Test seam: the composed Linear family, as Lane 3 receives it. */
+  readonly linearCredentials?: {
+    readonly composed?: (source: VaultFamilyExecutionSource) => void;
+  };
   /** A1 test seam; A2 supplies the real generation reader, never a peer. */
   readonly githubCredentials?: {
     readonly legacyGeneration?: (
@@ -2667,12 +2705,13 @@ async function openW5Host(
     )
       return 'writer_unavailable';
     const message = error instanceof Error ? error.message : String(error);
-    throw Object.assign(
-      new Error(
-        `Service ${DAEMON_W5_HOST_SERVICE} failed to start: ${message}`,
-      ),
-      { cause: error },
-    );
+    const text = `Service ${DAEMON_W5_HOST_SERVICE} failed to start: ${message}`;
+    // Keeps its closed evidence so the exit code names it (CAN-10339).
+    if (error instanceof W5DataFolderRefusedError)
+      throw Object.assign(new W5DataFolderRefusedError(error.evidence, text), {
+        cause: error,
+      });
+    throw Object.assign(new Error(text), { cause: error });
   }
 }
 
@@ -2793,6 +2832,8 @@ async function startOwnedDaemon(
   checkStartup();
   // First: a W5 host that fails to load starts no helper and writes nothing.
   const createW5Host = await selectW5Host(options);
+  const timing = options.startupTiming;
+  timing?.mark('w5_host_selected');
   checkStartup();
   // The endpoint family verifies claims the port below issues.
   const claimPort: { current?: CanopyStartupClaimPort } = {};
@@ -2852,6 +2893,8 @@ async function startOwnedDaemon(
   let vault: DaemonVault | undefined;
   let cloudAccount: DaemonCloudAccountServices | undefined;
   let cloudAccountModule: RuntimeModule | undefined;
+  let familySeedModule: RuntimeModule | undefined;
+  let executionReadModule: RuntimeModule | undefined;
   let native: NativeSecretProtectionOwner | undefined;
   let directory: DaemonDirectoryInputs | undefined;
   let w5: DaemonW5Host | undefined;
@@ -2937,6 +2980,7 @@ async function startOwnedDaemon(
         { brandId: options.brandId, dataRoot: options.dataRoot },
         hostLocalAuthorityObservation(windowsPrincipal),
       );
+    timing?.mark('authority_identity');
     checkStartup();
     if (canonicalDataRoot !== options.dataRoot)
       throw new LocalAuthorityIdentityError('invalid_root');
@@ -3123,6 +3167,7 @@ async function startOwnedDaemon(
     };
     checkStartup();
     await prepareCanopyDaemonRuntimeDirectory(canonicalDataRoot, platform);
+    timing?.mark('runtime_directory');
     checkStartup();
     rootPresence = await acquireW5RootPresence(
       canonicalDataRoot,
@@ -3130,6 +3175,10 @@ async function startOwnedDaemon(
       'daemon',
       () => platform.supervision.inspectProcess({ pid: process.pid }),
     );
+    timing?.mark('w5_root_presence');
+    // Only the daemon that holds the root writes the log: a refused or
+    // losing start leaves nothing in the data root.
+    timing?.open(canonicalDataRoot);
     checkStartup();
     const identityContext = {
       authorityId,
@@ -3145,6 +3194,7 @@ async function startOwnedDaemon(
       : ((await options.secretProtectionFor?.(platform, identityContext)) ??
         null);
     const loadFailure = native ? await native.failure : null;
+    timing?.mark('native_services');
     checkStartup();
     vault = createDaemonVault({
       cloudAccountSelected:
@@ -3192,6 +3242,7 @@ async function startOwnedDaemon(
       signal: ownedVault.signal,
     });
     await options.githubCredentials?.seed?.(githubCredentials, githubLeases);
+    timing?.mark('vault_ready');
     checkStartup();
     if (
       options.cloudAccount &&
@@ -3209,10 +3260,28 @@ async function startOwnedDaemon(
       // constructs daemon custody and serves the account operations.
       cloudAccountModule = composed.module;
     }
+    const linearGeneration = createLegacyPatGenerationReader({
+      identity: credentialIdentity,
+      paths: options.legacyLinearPaths ?? [],
+    });
+    const linearCredentials = createVaultFamilyAuthority({
+      row: LINEAR_TOKEN_FAMILY_ROW,
+      identity: credentialIdentity,
+      repository: () => ownedVault.repository(),
+      probeKeyIfDue: () => ownedVault.probeKeyIfDue(),
+      writer: () => ownedVault.writer(LINEAR_TOKEN_FAMILY_ROW.family),
+      journal: () => ownedVault.familyJournal(LINEAR_TOKEN_FAMILY_ROW.family),
+      legacyGeneration: linearGeneration,
+    });
+    // CAN-10292: Lane 3 composes this into its in-daemon execution reader.
+    const linearExecutionSource: VaultFamilyExecutionSource = {
+      row: LINEAR_TOKEN_FAMILY_ROW,
+      authority: linearCredentials,
+    };
+    options.linearCredentials?.composed?.(linearExecutionSource);
     const vaultModule = createVaultModule(vault);
-    // CAN-10238: one entry per served `credential.set` family. Only the PAT
-    // row is active; another family joins with its row, legacy paths and
-    // fence storage (q-15 decides where that lives), never bespoke code.
+    // CAN-10238: one entry per served `credential.set` family; a family joins
+    // with its row, legacy paths and fence (q-15), never bespoke code.
     const credentialsModule = createIntegrationCredentialFamiliesModule({
       identity: credentialIdentity,
       families: [
@@ -3221,10 +3290,24 @@ async function startOwnedDaemon(
           authority: githubCredentialEpoch.authority,
           legacyGeneration,
         },
+        {
+          row: LINEAR_TOKEN_FAMILY_ROW,
+          authority: linearCredentials,
+          legacyGeneration: linearGeneration,
+        },
       ],
     });
-    // CAN-10238 CF-0r: inert; every call is refused (no grant, no owned row).
+    // CAN-10238 CF-0r: lease-bound; answers custodyLegacy until a row is owned.
     const executionSecretsModule = createVaultExecutionReadModule();
+    executionReadModule = executionSecretsModule;
+    // CAN-10293: the generic family seed. A family joins with its active
+    // `wire.op: 'family'` row, authority and legacy generation (plan 2c);
+    // none does yet, so every seed answers `core.vault.family.notServed`.
+    const familySeed = createVaultFamilySeedModule({
+      identity: credentialIdentity,
+      families: [],
+    });
+    familySeedModule = familySeed;
     const hostCaller: CanopyCallerDescriptor = {
       principalId: 'core',
       clientInstanceId: 'daemon-host',
@@ -3272,12 +3355,17 @@ async function startOwnedDaemon(
       checkStartup();
       const startup = options.claimHandle
         ? await claims.adopt(options.claimHandle)
-        : await claims.tryAcquire(undefined, {
-            recoverDeparted:
-              platform.endpoints.semantics === 'filesystem-socket',
-          });
+        : await claims.tryAcquire(undefined, { recoverDeparted: true });
       if (startup.kind !== 'acquired')
         throw new Error('Startup claim unavailable.');
+      // CAN-7672: reports a stranded claim this start recovered (an adopted
+      // claim's recovery was the launcher's). Windows owned-child launches send
+      // stderr to NUL until CAN-7669; POSIX, direct launches and tests keep it.
+      if (startup.recovered && !options.claimHandle)
+        process.stderr.write(
+          `${JSON.stringify({ level: 'warn', message: 'Recovered a startup claim left by a stopped process', details: startup.recovered })}\n`,
+        );
+      timing?.mark('startup_claim');
       const claim: CanopyDaemonHeldClaim = {
         current: startup.handle,
         released: false,
@@ -3316,6 +3404,7 @@ async function startOwnedDaemon(
         },
       });
       w5Unavailable = await openW5Host(w5);
+      timing?.mark('w5_opened');
       // Degraded: no W5 host, so no record port, events or their grants.
       if (w5Unavailable) w5 = undefined;
     }
@@ -3552,6 +3641,7 @@ async function startOwnedDaemon(
         ? createDaemonPipelineSharedModule(
             cloudAccount,
             options.cloudAccount.cloud,
+            () => runtime.dispatcher,
           )
         : undefined;
     const automationShared =
@@ -3614,6 +3704,7 @@ async function startOwnedDaemon(
     });
     // CAN-9199 S38: curated Cowork blueprint catalog (public, credential-free).
     const catalogBlueprints = createDaemonCatalogBlueprints({
+      ...(cloudAccount && { requests: cloudAccount.requests }),
       dataRoot: canonicalDataRoot,
       cloud: options.cloudAccount?.cloud ?? null,
     });
@@ -3913,13 +4004,28 @@ async function startOwnedDaemon(
     });
     // CAN-9912 L6 A1: the org project catalog owner, with active Cloud custody.
     const workspaceContextStore = workspaceContextStoreOf(workspaceContext);
-    const orgProjectCatalog =
+    const orgProjectCatalogOwner =
       cloudAccount && options.cloudAccount?.cloud && workspaceContextStore
         ? createDaemonOrgProjectCatalogModule({
             cloudAccount,
             workspaceContext: workspaceContextStore,
             dataRoot: canonicalDataRoot,
             os: platform.os,
+          })
+        : undefined;
+    const orgProjectCatalog = orgProjectCatalogOwner?.module;
+    // CAN-10302: the org project links over that catalog; the one writer of
+    // `org-project-links.json`. Git reads need the bundled composition's
+    // reader, assigned below; split mode answers `remote-unavailable`.
+    const orgProjectLinks =
+      orgProjectCatalogOwner && workspaceContextStore
+        ? createDaemonOrgProjectLinksModule({
+            catalog: orgProjectCatalogOwner.service,
+            workspaceContext: workspaceContextStore,
+            dataRoot: canonicalDataRoot,
+            os: platform.os,
+            git: () => directory?.git,
+            gitTimeoutMs: GIT_PROBE_TIMEOUT_MS,
           })
         : undefined;
     // CAN-9913 L7: the deep-link landing's share read, with active custody.
@@ -4081,10 +4187,15 @@ async function startOwnedDaemon(
       const memoryRuns = daemonMemoryConsolidationShared(memorySync.replicas);
       runtime = createCanopyDaemonSplitGraph({
         identity,
+        ...(timing && {
+          onServiceStart: (name: string, durationMs: number): void =>
+            timing.service(name, durationMs),
+        }),
         worker: route,
         vault: vaultModule,
         credentials: credentialsModule,
         executionSecrets: executionSecretsModule,
+        familySeed,
         mutationFence: mutationFenceModule,
         destructiveJournal: destructiveJournalModule,
         windowAdmission: windowAdmission.module,
@@ -4253,6 +4364,7 @@ async function startOwnedDaemon(
         ...(pluginShared && { pluginShared }),
         ...(skillShared && { skillShared }),
         ...(orgProjectCatalog && { orgProjectCatalog }),
+        ...(orgProjectLinks && { orgProjectLinks }),
         ...(share && { share }),
         ...(pipelineShared && { pipelineShared }),
         ...(automationShared && { automationShared }),
@@ -4841,22 +4953,28 @@ async function startOwnedDaemon(
         // host's start, after the worker below exists.
         // CAN-9199 B2-B: file tabs resolve against the filesystem roots.
         const fileRoots = daemonChatFileRoots(resolveScope);
+        const turnModelPolicy = createTurnModelPolicyCheck(
+          () => helperHost?.ownerPorts,
+        );
         const create =
           agentHostSelection.create ??
           createDaemonChatHostFactory({
             ...DAEMON_CHAT_HOST_SEAMS,
             fileRoots,
+            isModelBlocked: toIsModelBlocked(turnModelPolicy),
             // CAN-9909 8-C D5a (Ruling 16:34): the turn attempts, composed
             // only here, behind every agent namespace row.
             // D3 wiring: a claim parks behind the host's own waking turn.
             turnAttemptsFrom: ({
               getRepository,
               ownership,
+              getTurns,
             }): DaemonChatTurnAttempts =>
               createDaemonChatTurnAttempts({
                 getRepository,
                 fileRoots,
                 liveShareQuotes,
+                modelPolicy: turnModelPolicy,
                 // CAN-9909 G0-1: gates 5-7 from the daemon's own reads.
                 facts: createDaemonChatTurnFacts({
                   dataRoot: canonicalDataRoot,
@@ -4866,7 +4984,11 @@ async function startOwnedDaemon(
                   providerAuth: () => providerAuthState.snapshot(),
                 }),
                 ...daemonChatTurnParking(ownership),
-                handoff: chatTurns.handoff({ getRepository, ownership }),
+                handoff: chatTurns.handoff({
+                  getRepository,
+                  ownership,
+                  getTurns,
+                }),
                 // CAN-9199 L2-1': an accepted run's Stop reaches its provider.
                 providerStop: {
                   held: (turnRunId): boolean => chatTurns.holdsRun(turnRunId),
@@ -5251,10 +5373,15 @@ async function startOwnedDaemon(
       });
       runtime = await createCanopyDaemonGraph({
         identity,
+        ...(timing && {
+          onServiceStart: (name: string, durationMs: number): void =>
+            timing.service(name, durationMs),
+        }),
         catalogCache,
         vault: vaultModule,
         credentials: credentialsModule,
         executionSecrets: executionSecretsModule,
+        familySeed,
         mutationFence: mutationFenceModule,
         destructiveJournal: destructiveJournalModule,
         windowAdmission: windowAdmission.module,
@@ -5355,6 +5482,7 @@ async function startOwnedDaemon(
         ...(pluginShared && { pluginShared }),
         ...(skillShared && { skillShared }),
         ...(orgProjectCatalog && { orgProjectCatalog }),
+        ...(orgProjectLinks && { orgProjectLinks }),
         ...(share && { share }),
         ...(pipelineShared && { pipelineShared }),
         ...(automationShared && { automationShared }),
@@ -5718,9 +5846,11 @@ async function startOwnedDaemon(
         approvalPending: createDaemonApprovalPendingModule(),
       });
     }
+    timing?.mark('graph_composed');
     undo.push(() => runtime.shutdown('startup failed'));
     checkStartup();
     await runtime.start(options.startupSignal);
+    timing?.mark('services_started');
     checkStartup();
     const health = CORE_TRANSPORT_QUERY_DEFINITIONS[HEALTH].result.parse(
       await runtime.dispatcher.query(HEALTH, {}, { caller: hostCaller }),
@@ -5746,6 +5876,7 @@ async function startOwnedDaemon(
       buildVersion: options.buildVersion,
       protocolRange: { min: Math.min(...versions), max: Math.max(...versions) },
     });
+    timing?.mark('published');
 
     // publication.close() needs the startup claim and stays retryable when it is held.
     const closePublication = async (): Promise<void> => {
@@ -5818,6 +5949,7 @@ async function startOwnedDaemon(
         options.startupSignal,
         PREFERENCE_ACTIVATION_READINESS_MS,
       );
+    timing?.mark('preferences_ready');
     // CAN-4735 7b-2: as the preferences activation (CAN-8592), only the
     // daemon that published flips file_annotations; one that lost the
     // endpoint threw above. Writes are refused until it opens them, and past
@@ -5911,6 +6043,7 @@ async function startOwnedDaemon(
         options.annotations?.readinessMs ?? PREFERENCE_ACTIVATION_READINESS_MS,
       );
     }
+    timing?.mark('annotations_ready');
     checkStartup();
     let requestStop: (reason: string) => void = () => undefined;
     const idle = new Promise<string>((resolve) => {
@@ -5937,6 +6070,7 @@ async function startOwnedDaemon(
               : loadWindowsPipeSecurity(file),
         )
       : undefined;
+    timing?.mark('socket_peer_loaded');
     const socketPeer =
       peerAddon && 'read' in peerAddon ? peerAddon.read : undefined;
     const pipePeer =
@@ -6049,6 +6183,9 @@ async function startOwnedDaemon(
             ? []
             : CORE_WORKSPACE_INSTRUCTIONS_WRITE_CALLER_GRANTS,
           [
+            ...(cloudAccount && options.cloudAccount?.cloud
+              ? [SHARED_BLUEPRINT_READ_GRANT]
+              : []),
             ...(pluginShared
               ? [
                   CORE_CATALOG_PLUGIN_SHARED_READ_GRANT.read,
@@ -6065,6 +6202,12 @@ async function startOwnedDaemon(
               ? [
                   CORE_ORG_PROJECT_CATALOG_GRANTS.read,
                   CORE_ORG_PROJECT_CATALOG_GRANTS.write,
+                ]
+              : []),
+            ...(orgProjectLinks
+              ? [
+                  CORE_ORG_PROJECT_LINKS_GRANTS.read,
+                  CORE_ORG_PROJECT_LINKS_GRANTS.write,
                 ]
               : []),
             ...(share ? [CORE_SHARE_GRANTS.read] : []),
@@ -6137,6 +6280,11 @@ async function startOwnedDaemon(
             read: DAEMON_FEATURE_FLAG_READ_GRANTS,
             desktop: DAEMON_FEATURE_FLAG_CALLER_GRANTS,
           },
+          // CAN-9910: the execution read (CF-0r) for the launching desktop's
+          // proven peer only (connectionCaller never gives it to windows), and
+          // each call still needs that connection's live lease (CAN-10311).
+          executionReadModule ? [VAULT_EXECUTION_READ_GRANT] : [],
+          familySeedModule ? [VAULT_SEED_GRANT] : [],
         );
         return identity.window
           ? windowConnectionCaller(caller, identity.window)
@@ -6237,6 +6385,7 @@ async function startOwnedDaemon(
             name.startsWith('core.featureFlag.labs.') ||
             name.startsWith('core.notification.') ||
             CORE_CATALOG_COLLECTION_STORE_OPERATIONS.includes(name) ||
+            name === 'core.catalog.collection.duplicate' ||
             CORE_CATALOG_COLLECTION_SHARED_OPERATIONS.includes(name) ||
             CORE_PROVIDER_AUTH_OPERATIONS.includes(name) ||
             name.startsWith('core.automation.') ||
@@ -6270,6 +6419,8 @@ async function startOwnedDaemon(
             CORE_PIPELINE_SHARED_OPERATIONS.some((op) => op === name) ||
             // CAN-9912 L6 A1: the org project catalog acts under the cloud credential.
             name.startsWith('core.orgProject.catalog.') ||
+            // CAN-10302: the org project links write the dismissals and select a context.
+            name.startsWith('core.orgProject.links.') ||
             name === 'core.plan.detected.list' ||
             CORE_PLAN_DETECTED_WRITE_OPERATIONS.includes(name) ||
             name === 'core.plan.list' ||
@@ -6374,6 +6525,21 @@ async function startOwnedDaemon(
             CORE_PIPELINE_DEFINITION_OPERATIONS.includes(name) ||
             // CAN-9910 S1: project discovery and share links, peer-only.
             CORE_PIPELINE_PROJECT_OPERATIONS.includes(name) ||
+            // CAN-10293: a family seed writes vault material under a live lease only.
+            Object.prototype.hasOwnProperty.call(
+              CORE_VAULT_FAMILY_SEED_INSTRUCTION_DEFINITIONS,
+              name,
+            ) ||
+            // CAN-10311: an execution read returns, and a reject invalidates,
+            // vault material under a live lease only.
+            Object.prototype.hasOwnProperty.call(
+              CORE_VAULT_EXECUTION_SECRET_QUERY_DEFINITIONS,
+              name,
+            ) ||
+            Object.prototype.hasOwnProperty.call(
+              CORE_VAULT_EXECUTION_SECRET_INSTRUCTION_DEFINITIONS,
+              name,
+            ) ||
             // CAN-9199 S27a: a scope fence belongs to the lease it was begun
             // under and ends with it.
             (DAEMON_CHAT_SCOPE_OPERATIONS as readonly string[]).includes(name),
@@ -6422,6 +6588,7 @@ async function startOwnedDaemon(
       onIdle: () => requestStop('idle'),
       onAcceptFailed: () => requestStop('accept loop failed'),
     });
+    timing?.mark('serving');
     pipelineObligations.current = controlPlane.obligations;
     let migration: CanopyControlStreamSession | undefined;
     undo.push(() => controlPlane.close());
@@ -6518,6 +6685,7 @@ async function startOwnedDaemon(
       running.stop('startup stop after publication admission');
     checkStartup();
     startupComplete = true;
+    timing?.mark('ready');
     startupQuiet();
     // Custody reads and the first refresh are not readiness dependencies. The
     // account authority still fences every use; start() checks disposal too.

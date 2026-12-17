@@ -10,6 +10,7 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { createRefreshLedgerStore } from '@canopy/core-runtime/node/github/refresh-ledger-store';
+import { installWorktreeRowSource } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { join, relative } from 'node:path';
 import type * as Ledger from '../lib/github-refresh-ledger';
 import type * as Poller from '../lib/github-poller';
@@ -27,6 +28,7 @@ interface Call {
 
 interface Harness {
   readonly recover: () => void;
+  readonly uninstall: () => void;
   readonly ledger: typeof Ledger;
   readonly calls: Call[];
   readonly callers: unknown[];
@@ -81,6 +83,7 @@ async function harness(options: HarnessOptions = {}): Promise<Harness> {
     },
   };
   let loaded: typeof Ledger | undefined;
+  let uninstall: () => void = () => undefined;
   await jest.isolateModulesAsync(async () => {
     const actualPlatform: Record<string, unknown> = jest.requireActual(
       '@canopy/core-platform',
@@ -134,14 +137,14 @@ async function harness(options: HarnessOptions = {}): Promise<Harness> {
     if (options.worktreeListPath) {
       const keys =
         await import('@canopy/core-runtime/node/w5/worktree-storage-keys');
-      keys.installWorktreeRowSource({
+      uninstall = keys.installWorktreeRowSource({
         worktreeListPath: options.worktreeListPath,
       });
     }
     loaded = await import('../lib/github-refresh-ledger');
   });
   if (!loaded) throw new Error('the ledger client did not load');
-  return { ledger: loaded, calls, callers, recover };
+  return { ledger: loaded, calls, callers, recover, uninstall };
 }
 
 async function everyCall(ledger: typeof Ledger): Promise<unknown[]> {
@@ -278,7 +281,23 @@ export function registerPrWatchLedgerRouteSuite(): void {
         };
         const target = { projectId, worktreeId: row.storageKey };
         await open().record(target, { kind: 'attempt', at: 1 });
-        const { ledger, calls, recover } = await harness({ latched: true });
+        // Main reads its worktree list in full and finds the row gone.
+        const listPath = (workspaceId: string): string =>
+          join(dataRoot, 'rows', workspaceId, 'worktrees.json');
+        await mkdir(join(dataRoot, 'rows', projectId), { recursive: true });
+        await writeFile(
+          listPath(projectId),
+          JSON.stringify({ version: 2, worktrees: [] }),
+        );
+        const {
+          ledger,
+          calls,
+          recover,
+          uninstall: uninstallHarness,
+        } = await harness({
+          latched: true,
+          worktreeListPath: listPath,
+        });
         jest.dontMock('@canopy/core-platform');
         jest.dontMock('../canopy-runtime/electron-daemon-access');
         jest.dontMock('../canopy-runtime/electron-daemon-health');
@@ -297,14 +316,23 @@ export function registerPrWatchLedgerRouteSuite(): void {
             await new Promise<void>((resolve) => setImmediate(resolve));
           });
         } finally {
+          uninstallHarness();
           jest.dontMock('../lib/github-refresh-ledger');
         }
-        // A fresh daemon has neither the W5 row nor a captured key scope.
+        // A fresh daemon has neither the W5 row nor a captured key scope,
+        // and reads the same decoded worktree list before deleting.
         const store = open();
-        for (const { name, params } of calls) {
-          expect(name).toBe('core.pullRequest.watchLedger.remove');
-          expect(params.projectId).toBe(projectId);
-          await store.remove(projectId, String(params.worktreeId));
+        const uninstall = installWorktreeRowSource({
+          worktreeListPath: listPath,
+        });
+        try {
+          for (const { name, params } of calls) {
+            expect(name).toBe('core.pullRequest.watchLedger.remove');
+            expect(params.projectId).toBe(projectId);
+            await store.remove(projectId, String(params.worktreeId));
+          }
+        } finally {
+          uninstall();
         }
         expect(await open().read(target)).toBeNull();
       } finally {
@@ -345,18 +373,37 @@ export function registerPrWatchLedgerRouteSuite(): void {
             { projectId, worktreeId },
             { kind: 'attempt', at: 1 },
           );
-        const { ledger, calls } = await harness({
+        const {
+          ledger,
+          calls,
+          uninstall: uninstallHarness,
+        } = await harness({
           worktreeListPath: listPath,
         });
         // Damaged metadata gave the retired row the neighbor's ID as its key.
-        await ledger.removeGitHubRefreshLedgerEntry(
-          projectId,
-          retired,
-          neighbor,
-        );
+        try {
+          await ledger.removeGitHubRefreshLedgerEntry(
+            projectId,
+            retired,
+            neighbor,
+          );
+        } finally {
+          uninstallHarness();
+        }
         expect(calls.map(({ params }) => params.worktreeId)).toEqual([retired]);
-        for (const { params } of calls)
-          await store.remove(projectId, String(params.worktreeId));
+        const uninstall = installWorktreeRowSource({
+          worktreeListPath: listPath,
+        });
+        try {
+          for (const { params } of calls)
+            await store.remove(projectId, String(params.worktreeId));
+          await expect(store.remove(projectId, neighbor)).resolves.toBe(false);
+          await expect(store.remove(projectId, 'neighbor-old')).resolves.toBe(
+            false,
+          );
+        } finally {
+          uninstall();
+        }
         await expect(
           store.read({ projectId, worktreeId: retired }),
         ).resolves.toBeNull();
@@ -364,6 +411,309 @@ export function registerPrWatchLedgerRouteSuite(): void {
           await expect(
             store.read({ projectId, worktreeId }),
           ).resolves.not.toBeNull();
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+
+    it('sends only the retiring UUID when worktrees.json is missing, unreadable, corrupt or uninstalled', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'ledger-unknown-list-'));
+      try {
+        const projectId = 'unknown-list-workspace';
+        const retired = 'a7777777-7777-4777-8777-777777777777';
+        const legacyKey = 'legacy-alias';
+        const listPath = (workspaceId: string): string =>
+          join(root, 'rows', workspaceId, 'worktrees.json');
+        const removedIds = async (
+          options: HarnessOptions,
+        ): Promise<unknown[]> => {
+          const { ledger, calls, uninstall } = await harness(options);
+          try {
+            await ledger.removeGitHubRefreshLedgerEntry(
+              projectId,
+              retired,
+              legacyKey,
+            );
+            return calls.map(({ params }) => params.worktreeId);
+          } finally {
+            uninstall();
+          }
+        };
+
+        // 1. No installed worktree row source.
+        expect(await removedIds({})).toEqual([retired]);
+
+        // 2. Installed source pointing to a missing worktrees.json.
+        expect(await removedIds({ worktreeListPath: listPath })).toEqual([
+          retired,
+        ]);
+
+        // 3. Unreadable worktrees.json (directory at the list path).
+        await mkdir(listPath(projectId), { recursive: true });
+        expect(await removedIds({ worktreeListPath: listPath })).toEqual([
+          retired,
+        ]);
+        await rm(listPath(projectId), { recursive: true, force: true });
+
+        // 4. Corrupt JSON and partially undecodable worktrees.json.
+        await mkdir(join(root, 'rows', projectId), { recursive: true });
+        for (const damaged of [
+          '{not json',
+          JSON.stringify({
+            version: 2,
+            worktrees: [
+              {
+                uuid: 'b8888888-8888-4888-8888-888888888888',
+                displayName: 'broken',
+              },
+            ],
+          }),
+        ]) {
+          await writeFile(listPath(projectId), damaged);
+          expect(await removedIds({ worktreeListPath: listPath })).toEqual([
+            retired,
+          ]);
+        }
+
+        // 5. Readable list where another live row owns `legacyKey` as its storage key.
+        await writeFile(
+          listPath(projectId),
+          JSON.stringify({
+            version: 2,
+            worktrees: [
+              {
+                uuid: 'b8888888-8888-4888-8888-888888888888',
+                storageKey: legacyKey,
+                displayName: 'neighbor',
+                branchName: 'main',
+                createdAt: '2026-12-01T00:00:00Z',
+              },
+            ],
+          }),
+        );
+        expect(await removedIds({ worktreeListPath: listPath })).toEqual([
+          retired,
+        ]);
+
+        // 6. Real decoded list without the alias allows normal cleanup.
+        await writeFile(
+          listPath(projectId),
+          JSON.stringify({ version: 2, worktrees: [] }),
+        );
+        expect(await removedIds({ worktreeListPath: listPath })).toEqual([
+          retired,
+          legacyKey,
+        ]);
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+
+    it('waits for pending worktree removal to settle before sending ledger cleanup', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'ledger-removal-order-'));
+      try {
+        const projectId = 'archive-order-workspace';
+        const row = {
+          uuid: 'c9999999-9999-4999-8999-999999999999',
+          storageKey: 'archive-old-key',
+          displayName: 'archive-target',
+          branchName: 'feature/archive',
+          createdAt: '2026-12-01T00:00:00Z',
+        };
+        const listPath = (workspaceId: string): string =>
+          join(root, 'rows', workspaceId, 'worktrees.json');
+        await mkdir(join(root, 'rows', projectId), { recursive: true });
+        await writeFile(
+          listPath(projectId),
+          JSON.stringify({ version: 2, worktrees: [row] }),
+        );
+        const store = createRefreshLedgerStore({
+          dataRoot: join(root, 'data'),
+          platform: process.platform,
+        });
+        for (const worktreeId of [row.uuid, row.storageKey])
+          await store.record(
+            { projectId, worktreeId },
+            { kind: 'attempt', at: 1 },
+          );
+
+        const {
+          ledger,
+          calls,
+          uninstall: uninstallHarness,
+        } = await harness({ worktreeListPath: listPath });
+        jest.dontMock('@canopy/core-platform');
+        jest.dontMock('../canopy-runtime/electron-daemon-access');
+        jest.dontMock('../canopy-runtime/electron-daemon-health');
+        jest.dontMock('../lib/paths');
+        jest.doMock('../lib/github-refresh-ledger', () => ledger);
+        const uninstallStore = installWorktreeRowSource({
+          worktreeListPath: listPath,
+        });
+        const flush = (): Promise<void> =>
+          new Promise<void>((resolve) => setImmediate(resolve));
+        try {
+          await jest.isolateModulesAsync(async () => {
+            const poller = jest.requireActual<typeof Poller>(
+              '../lib/github-poller',
+            );
+            const exclusion = jest.requireActual<{
+              markWorkspaceTargetRemovalPending: (
+                workspaceId: string,
+                worktreeId: string,
+              ) => () => void;
+            }>('../lib/workspace-target-exclusion');
+
+            // 1. Rolled-back archive: nothing fires while pending, and once
+            // released with the row still listed, both entries remain intact.
+            poller.reconcileTrackedWorkspaceWorktrees(projectId, [row]);
+            const releaseRollback = exclusion.markWorkspaceTargetRemovalPending(
+              projectId,
+              row.uuid,
+            );
+            await flush();
+            expect(calls).toEqual([]);
+            releaseRollback();
+            await flush();
+            expect(calls.map(({ params }) => params.worktreeId)).toEqual([
+              row.uuid,
+            ]);
+            for (const { params } of calls)
+              await store.remove(projectId, String(params.worktreeId));
+            for (const worktreeId of [row.uuid, row.storageKey])
+              await expect(
+                store.read({ projectId, worktreeId }),
+              ).resolves.not.toBeNull();
+
+            // 2. Committed archive: nothing fires while pending; once W5 drops
+            // the row and the removal settles, both UUID and legacy key drop.
+            calls.length = 0;
+            poller.reconcileTrackedWorkspaceWorktrees(projectId, [row]);
+            const releaseCommit = exclusion.markWorkspaceTargetRemovalPending(
+              projectId,
+              row.uuid,
+            );
+            await flush();
+            expect(calls).toEqual([]);
+            await writeFile(
+              listPath(projectId),
+              JSON.stringify({ version: 2, worktrees: [] }),
+            );
+            releaseCommit();
+            await flush();
+            expect(calls.map(({ params }) => params.worktreeId)).toEqual([
+              row.uuid,
+              row.storageKey,
+            ]);
+            for (const { params } of calls)
+              await store.remove(projectId, String(params.worktreeId));
+            for (const worktreeId of [row.uuid, row.storageKey])
+              await expect(
+                store.read({ projectId, worktreeId }),
+              ).resolves.toBeNull();
+          });
+        } finally {
+          uninstallStore();
+          uninstallHarness();
+          jest.dontMock('../lib/github-refresh-ledger');
+        }
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+
+    it('drops the legacy key when a worktree the poller never tracked is archived', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'ledger-untracked-removal-'));
+      try {
+        const projectId = 'untracked-archive-workspace';
+        const row = {
+          uuid: 'd1111111-1111-4111-8111-111111111111',
+          storageKey: 'untracked-old-key',
+          displayName: 'untracked-target',
+          branchName: 'feature/untracked',
+          createdAt: '2026-12-01T00:00:00Z',
+        };
+        const listPath = (workspaceId: string): string =>
+          join(root, 'rows', workspaceId, 'worktrees.json');
+        await mkdir(join(root, 'rows', projectId), { recursive: true });
+        await writeFile(
+          listPath(projectId),
+          JSON.stringify({ version: 2, worktrees: [row] }),
+        );
+        const store = createRefreshLedgerStore({
+          dataRoot: join(root, 'data'),
+          platform: process.platform,
+        });
+        for (const worktreeId of [row.uuid, row.storageKey])
+          await store.record(
+            { projectId, worktreeId },
+            { kind: 'attempt', at: 1 },
+          );
+
+        const {
+          ledger,
+          calls,
+          uninstall: uninstallHarness,
+        } = await harness({ worktreeListPath: listPath });
+        jest.dontMock('@canopy/core-platform');
+        jest.dontMock('../canopy-runtime/electron-daemon-access');
+        jest.dontMock('../canopy-runtime/electron-daemon-health');
+        jest.dontMock('../lib/paths');
+        jest.doMock('../lib/github-refresh-ledger', () => ledger);
+        const uninstallStore = installWorktreeRowSource({
+          worktreeListPath: listPath,
+        });
+        const flush = (): Promise<void> =>
+          new Promise<void>((resolve) => setImmediate(resolve));
+        const cleanups: Array<() => void> = [];
+        try {
+          await jest.isolateModulesAsync(async () => {
+            jest.requireActual<typeof Poller>('../lib/github-poller');
+            // Main's own W5 row source, as `paths.ts` installs it in the app.
+            const uninstallMain = jest
+              .requireActual<{
+                installWorktreeRowSource: typeof installWorktreeRowSource;
+              }>('@canopy/core-runtime/node/w5/worktree-storage-keys')
+              .installWorktreeRowSource({ worktreeListPath: listPath });
+            cleanups.push(uninstallMain);
+            const exclusion = jest.requireActual<{
+              markWorkspaceTargetRemovalPending: (
+                workspaceId: string,
+                worktreeId: string,
+              ) => () => void;
+            }>('../lib/workspace-target-exclusion');
+
+            // Never reconciled: the poller learns the row only from W5 while
+            // the removal is pending, before the archive drops it.
+            const release = exclusion.markWorkspaceTargetRemovalPending(
+              projectId,
+              row.uuid,
+            );
+            await flush();
+            expect(calls).toEqual([]);
+            await writeFile(
+              listPath(projectId),
+              JSON.stringify({ version: 2, worktrees: [] }),
+            );
+            release();
+            await flush();
+            expect(calls.map(({ params }) => params.worktreeId)).toEqual([
+              row.uuid,
+              row.storageKey,
+            ]);
+            for (const { params } of calls)
+              await store.remove(projectId, String(params.worktreeId));
+            for (const worktreeId of [row.uuid, row.storageKey])
+              await expect(
+                store.read({ projectId, worktreeId }),
+              ).resolves.toBeNull();
+          });
+        } finally {
+          for (const cleanup of cleanups) cleanup();
+          uninstallStore();
+          uninstallHarness();
+          jest.dontMock('../lib/github-refresh-ledger');
+        }
       } finally {
         await rm(root, { recursive: true, force: true });
       }

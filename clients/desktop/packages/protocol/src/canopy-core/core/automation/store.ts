@@ -203,7 +203,8 @@ export const CORE_AUTOMATION_STORE_QUERY_DEFINITIONS =
       plane: 'core',
       domain: 'automation',
       // 2: `host_unavailable` skip reason (CAN-9910 A1).
-      version: 2,
+      // 3: `service_unavailable` failure reason (CAN-10252).
+      version: 3,
       placement: 'core-only',
       requiredGrants: [AUTOMATION_STORE_GRANT],
       params: AutomationRunFindSchema,
@@ -269,7 +270,8 @@ export const CORE_AUTOMATION_STORE_INSTRUCTION_DEFINITIONS =
       ...mutation,
       plane: 'core',
       domain: 'automation',
-      version: 1,
+      // 2: `service_unavailable` failure reason (CAN-10252).
+      version: 2,
       placement: 'core-only',
       requiredGrants: [AUTOMATION_STORE_GRANT],
       params: AutomationRunSettleSchema,

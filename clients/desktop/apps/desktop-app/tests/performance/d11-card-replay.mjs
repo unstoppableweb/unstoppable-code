@@ -136,7 +136,7 @@ export async function createD11Replay(plan, root) {
     ...(await load('../../src/main/services/chat-state-v2-repository.ts')),
     ...(await load('../../src/main/services/chat-state-v2-backend.ts')),
     ...(await load(
-      '../../src/main/agents/delegation/repository-transcript-port.ts',
+      '../../../../packages/core-runtime/src/node/chat/delegation/repository-transcript-port.ts',
     )),
     ...(await load('../../src/main/lib/chat-delta-journal/writer.ts')),
     ...(await load('../../src/main/lib/chat-turn-stop.ts')),
@@ -1208,7 +1208,7 @@ export async function runD11FeasibilityScenario(root) {
     '../../src/main/services/chat-state-v2-backend.ts',
   );
   const { RepositoryDelegationTranscriptPort } = await load(
-    '../../src/main/agents/delegation/repository-transcript-port.ts',
+    '../../../../packages/core-runtime/src/node/chat/delegation/repository-transcript-port.ts',
   );
   const { AgentDelegationBroker } = await load(
     '../../../../packages/desktop-shared/src/node/delegation/broker.ts',

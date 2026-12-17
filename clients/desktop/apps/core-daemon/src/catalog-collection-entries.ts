@@ -27,6 +27,7 @@ import { ResourceContextRefusal } from '@canopy/core-runtime/node/workspace/reso
 import {
   CATALOG_COLLECTION_ERROR_CODES,
   CATALOG_COLLECTION_STORE_GRANT,
+  CORE_CATALOG_COLLECTION_DUPLICATE_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_COLLECTION_QUERY_DEFINITIONS,
   CatalogCollectionRevisionSchema,
@@ -36,6 +37,7 @@ import {
   type CatalogPluginCatalogListResult,
   type CatalogSelectionRefs,
 } from '@canopy/protocol/canopy-core';
+import { isLocalCollectionConfig } from '@canopy/protocol/collections';
 import { createDaemonCollectionResourceContextGuard } from './resource-context-ports';
 
 /*
@@ -55,11 +57,15 @@ import { createDaemonCollectionResourceContextGuard } from './resource-context-p
  * filters) under enforcement, an installed Collection, and any member the
  * daemon can't resolve (main's hosted account connections and managed
  * plugins may).
+ *
+ * CAN-9911 L5: core.catalog.collection.duplicate behind the same guard and
+ * fence; a shared source under enforcement is declined to main.
  */
 
 const DELETE = 'core.catalog.entry.delete' as const;
 const GET = 'core.catalog.entry.get' as const;
 const UPSERT = 'core.catalog.entry.upsert' as const;
+const DUPLICATE = 'core.catalog.collection.duplicate' as const;
 /** A stored config that can't be read, never confused with a revision. */
 const UNREADABLE = Symbol('unreadable');
 
@@ -403,6 +409,7 @@ export function createDaemonCatalogCollectionEntries(options: {
       instructions: {
         [DELETE]: CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS[DELETE],
         [UPSERT]: CORE_CATALOG_COLLECTION_INSTRUCTION_DEFINITIONS[UPSERT],
+        ...CORE_CATALOG_COLLECTION_DUPLICATE_INSTRUCTION_DEFINITIONS,
       },
       streams: {},
     },
@@ -472,6 +479,43 @@ export function createDaemonCatalogCollectionEntries(options: {
           return entryHandlers(refs, fence, id, {
             status: 'missing',
           }).instructions[UPSERT](params, context);
+        },
+        [DUPLICATE]: async ({ id }, context) => {
+          assertPeer(context);
+          const { enforced, fence } = await entryGuarded(id, context.signal);
+          const stored = await readStored(options.store, id);
+          if (stored === null)
+            throw new CanopyOperationError({
+              kind: 'not_found',
+              code: 'core.catalog.collectionStore.notFound',
+              message: 'Collection not found.',
+              retry: { kind: 'never' },
+            });
+          if (stored === UNREADABLE || !isLocalCollectionConfig(stored))
+            throw new CanopyOperationError({
+              kind: 'invalid_argument',
+              code: 'core.catalog.collectionStore.invalid',
+              message: 'A complete local Collection snapshot is required.',
+              retry: { kind: 'never' },
+            });
+          if (enforced && stored.sharedSource) return notHere();
+          const now = new Date().toISOString();
+          await fence();
+          return options.store.write(
+            {
+              revision: randomUUID(),
+              id: randomUUID(),
+              name: `${stored.name} copy`.trim(),
+              description: stored.description,
+              skills: stored.skills,
+              plugins: stored.plugins,
+              mcpServers: stored.mcpServers,
+              createdAt: now,
+              updatedAt: now,
+            },
+            { kind: 'absent' },
+            context.signal,
+          );
         },
       },
       streams: {},

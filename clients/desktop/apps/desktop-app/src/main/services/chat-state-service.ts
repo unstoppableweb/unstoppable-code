@@ -564,6 +564,10 @@ import {
 } from '@canopy/desktop-shared/lib/chat-address-prompt';
 import { agentChatAddress } from '../lib/agent-chat-address';
 import {
+  assertChatStateConstructionAllowed,
+  isChatStateConstructionAdmitted,
+} from './chat-state-construction-gate';
+import {
   buildTabMetadataPatch,
   eventMutationId,
   isFreshArchivedStart,
@@ -2521,7 +2525,8 @@ function admittedSendRequest(
       ? { attachmentPromptContexts: command.attachmentPromptContexts }
       : {}),
     ...(command.inputMode ? { inputMode: command.inputMode } : {}),
-    // Carried untouched; no host reads them yet (CAN-7349).
+    // Carried untouched to the queue, which decides whether a typed send
+    // steers (CAN-8967), for this window's sends and other devices' alike.
     ...(command.sendWhileRunning !== undefined
       ? { sendWhileRunning: command.sendWhileRunning }
       : {}),
@@ -21217,6 +21222,8 @@ function replaceChatStateService(next: ChatStateService | undefined): void {
 
 export function getChatStateService(): ChatStateService {
   if (!chatStateService) {
+    // Never built once the compiled rows hand chats to the daemon (CAN-9909).
+    assertChatStateConstructionAllowed();
     const service = new ChatStateService({
       claudeToolNames: new Set([
         CANOPY_INJECTED_TOOL_REGISTRY.show_visual.claudeToolName,
@@ -21249,6 +21256,11 @@ export function getChatStateService(): ChatStateService {
     return service;
   }
   return chatStateService;
+}
+
+/** Main's chat state service while chats stay in process, else null. */
+export function getAdmittedChatStateService(): ChatStateService | null {
+  return isChatStateConstructionAdmitted() ? getChatStateService() : null;
 }
 
 /**

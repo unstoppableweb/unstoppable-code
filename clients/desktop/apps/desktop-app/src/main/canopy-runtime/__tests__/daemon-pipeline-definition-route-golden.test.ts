@@ -1939,11 +1939,11 @@ posix('daemon pipeline definition route (CAN-5092 S1b)', () => {
     });
     await startDaemon(true);
     const fromDaemon = await route.list({});
-    // Project and curated sources stay with Electron main. Shared ones go
-    // through the daemon's own Cloud account once CAN-6997 selects custody,
-    // so Electron main no longer lists them in process.
+    // Project sources stay with Electron main. Shared and (CAN-9910)
+    // curated ones go through the daemon's own Cloud account once CAN-6997
+    // selects custody, so Electron main no longer reads them from the Cloud.
     expect(new Set(fromElectron.items.map((item) => item.source))).toEqual(
-      new Set(['bundled', 'user', 'project', 'curated']),
+      new Set(['bundled', 'user', 'project']),
     );
     expect(new Set(fromDaemon.items.map((item) => item.source))).toEqual(
       new Set(['bundled', 'user']),
@@ -4258,21 +4258,37 @@ posix('CAN-9055 Electron migration launch', () => {
   });
 
   // CAN-9055 B1: the expected cdhash is what admits the daemon (migration-admission code:binding).
-  // B3: an uncaptured peer is unproven too, so the launch fails closed, not declined.
+  // B3: an uncaptured peer is unproven too, and so is a daemon that refuses
+  // the launcher after the preludes. None gets a key, and (reversed Dec 16 with
+  // Val's sign-off, after internal 642 killed every such daemon) each keeps its
+  // owned launch with no migration, as a declined copy does. Each reports its
+  // step and closed reason.
   it.each([
     [
       'whose captured cdhash is not the expected one',
       'b'.repeat(40),
       { ok: true, evidence: { role: 'daemon', ...token } } as const,
+      true,
+      { stage: 'authenticate', reason: 'code:binding' },
     ],
     [
       'whose peer evidence cannot be captured',
       'a'.repeat(40),
       { ok: false, reason: 'not_running' } as const,
+      true,
+      { stage: 'peer', reason: 'not_running' },
+    ],
+    [
+      'that refuses the launcher after the preludes',
+      'a'.repeat(40),
+      { ok: true, evidence: { role: 'daemon', ...token } } as const,
+      false,
+      { stage: 'handshake', reason: 'error' },
     ],
   ])(
-    'refuses a daemon %s, and reads no key',
-    async (_label, cdhash, evidence) => {
+    'keeps the launch without migration from a daemon %s, reads no key and reports why',
+    async (_label, cdhash, evidence, daemonAdmits, outcome) => {
+      const report = jest.fn();
       const capture = jest
         .spyOn(platform, 'peerCaptureFor')
         .mockReturnValue(daemonCapture(cdhash));
@@ -4301,28 +4317,33 @@ posix('CAN-9055 Electron migration launch', () => {
         },
         expected,
         deviceKey: { read },
+        report,
       });
       if (!launch) throw new Error('No launch.');
       const prelude = migrationFirstFrame(
         daemon,
         'daemon',
-        () => true,
+        () => daemonAdmits,
         AbortSignal.timeout(2000),
       ).catch(() => undefined);
       try {
-        await expect(
-          launch.spawn(
-            {
-              executable: '/test/daemon',
-              args: ['--migration-channel'],
-              environment: {},
-            },
-            auth,
-            new AbortController().signal,
-          ),
-        ).rejects.toThrow('Migration peer refused.');
+        const spawned = await launch.spawn(
+          {
+            executable: '/test/daemon',
+            args: ['--migration-channel'],
+            environment: {},
+          },
+          auth,
+          new AbortController().signal,
+        );
+        expect(spawned.pid).toBe(token.pid);
         expect(read).not.toHaveBeenCalled();
-        expect(child.terminate).toHaveBeenCalledTimes(1);
+        expect(child.terminate).not.toHaveBeenCalled();
+        const ms: unknown = expect.any(Number);
+        expect(report.mock.calls).toEqual([[{ ...outcome, ms }]]);
+        const commitSignal = new AbortController().signal;
+        spawned.commit(commitSignal);
+        expect(child.commit).toHaveBeenCalledWith(commitSignal);
       } finally {
         daemon.close();
         await prelude;
@@ -4335,6 +4356,7 @@ posix('CAN-9055 Electron migration launch', () => {
   // any prelude; the launch goes on owned, with no migration and no key read.
   it('keeps a declined launch, reading no key, when the daemon ends the channel before its prelude', async () => {
     const read = savedKey();
+    const report = jest.fn();
     const [daemon, launcher] = bytePair();
     const child = {
       pid: token.pid,
@@ -4359,6 +4381,7 @@ posix('CAN-9055 Electron migration launch', () => {
       },
       expected,
       deviceKey: { read },
+      report,
     });
     if (!launch) throw new Error('No launch.');
     daemon.close();
@@ -4374,6 +4397,8 @@ posix('CAN-9055 Electron migration launch', () => {
     expect(spawned.pid).toBe(token.pid);
     expect(read).not.toHaveBeenCalled();
     expect(child.terminate).not.toHaveBeenCalled();
+    const ms: unknown = expect.any(Number);
+    expect(report.mock.calls).toEqual([[{ stage: 'declined', ms }]]);
     const commitSignal = new AbortController().signal;
     spawned.commit(commitSignal);
     expect(child.commit).toHaveBeenCalledWith(commitSignal);
@@ -4421,19 +4446,28 @@ posix('CAN-9055 Electron migration launch', () => {
     return { launch, mint };
   }
 
-  // CAN-9055 B3: the shipped role is on; facts exist only where it migrates.
-  it('composes the launch and mints its key source with the shipped role, given facts', async () => {
-    expect(ELECTRON_MIGRATION_ROLE.enabled).toBe(true);
-    const { launch, mint } = await composeHost({
-      peerIdentity: {
-        claimLauncherChannel: jest.fn(),
-        captureLauncherEvidence: jest.fn(),
-        captureDaemonEvidence: jest.fn(),
-        readStaticCdhash: jest.fn(),
-        readSealedDaemonCdhash: jest.fn(),
-      },
-      expected,
-    });
+  const hostFacts = (): HostMigration => ({
+    peerIdentity: {
+      claimLauncherChannel: jest.fn(),
+      captureLauncherEvidence: jest.fn(),
+      captureDaemonEvidence: jest.fn(),
+      readStaticCdhash: jest.fn(),
+      readSealedDaemonCdhash: jest.fn(),
+    },
+    expected,
+  });
+
+  // CAN-9055 B3: the shipped role is off while build 642's boot failures are
+  // diagnosed, so even given facts no launch is composed and no key is read.
+  it('composes no launch and reads no key with the shipped role, even given facts', async () => {
+    expect(ELECTRON_MIGRATION_ROLE.enabled).toBe(false);
+    const { launch, mint } = await composeHost(hostFacts());
+    expect(launch.mock.calls).toEqual([[{ enabled: false }]]);
+    expect(mint).not.toHaveBeenCalled();
+  });
+
+  it('composes the launch and mints its key source with the role on, given facts', async () => {
+    const { launch, mint } = await composeHost(hostFacts(), true);
     expect(launch.mock.calls).toEqual([
       [expect.objectContaining({ enabled: true, expected })],
     ]);
@@ -4520,6 +4554,8 @@ posix('CAN-9055 Electron migration launch', () => {
     >(() => Promise.resolve(child));
     jest.doMock('../migration-channel', () => ({
       ...jest.requireActual<object>('../migration-channel'),
+      // The shipped role is off (CAN-9055 B3); this case is the launch's own.
+      ELECTRON_MIGRATION_ROLE: { enabled: true, reason: 'test' },
       createElectronMigrationLaunch: (options: {
         readonly enabled: boolean;
       }): { spawn: typeof spawn } | undefined =>
@@ -4601,6 +4637,8 @@ posix('CAN-9055 Electron migration launch', () => {
     }));
     jest.doMock('../migration-channel', () => ({
       ...jest.requireActual<object>('../migration-channel'),
+      // The shipped role is off (CAN-9055 B3); this case is the launch's own.
+      ELECTRON_MIGRATION_ROLE: { enabled: true, reason: 'test' },
       createElectronMigrationLaunch: (
         options: Parameters<typeof createElectronMigrationLaunch>[0],
       ): undefined => {
@@ -4679,6 +4717,134 @@ posix('CAN-9055 Electron migration launch', () => {
     }
   });
 
+  // CAN-9055 (internal 642): a kept launch's daemon names its side of a
+  // decline only on stderr, just after it closes the channel. The start
+  // diagnostics keep that tail past commit and record it with the launch's
+  // closed stage, instead of dropping it with the committed child's buffer.
+  it('records a kept launch whose daemon declines the migration, with its stderr reason, in the start diagnostics', async () => {
+    const fs = jest.requireActual<typeof MigrationLaunchNodeFs>('node:fs');
+    const { Readable } =
+      jest.requireActual<typeof MigrationLaunchNodeStream>('node:stream');
+    const [daemonEnd, launcherEnd] = bytePair();
+    const stderr = new Readable({ read: (): void => undefined });
+    const commit = jest.fn();
+    const spawnWithChannel = jest.fn(() =>
+      Promise.resolve({
+        child: {
+          pid: 4343,
+          // Still running: the fallback keeps it.
+          exited: new Promise<{ code: number | null; signal: string | null }>(
+            () => undefined,
+          ),
+          stderr,
+          commit,
+          terminate: jest.fn((): Promise<void> => Promise.resolve()),
+        },
+        channel: launcherEnd,
+      }),
+    );
+    const services = { spawn: jest.fn(), spawnWithChannel };
+    let captured:
+      | Parameters<typeof createElectronMigrationLaunch>[0]
+      | undefined;
+    jest.doMock('@canopy/core-platform', () => ({
+      ...jest.requireActual<object>('@canopy/core-platform'),
+      createOwnedChildServices: (): typeof services => services,
+    }));
+    jest.doMock('../migration-channel', () => ({
+      ...jest.requireActual<object>('../migration-channel'),
+      // The shipped role is off (CAN-9055 B3); this case is the launch's own.
+      ELECTRON_MIGRATION_ROLE: { enabled: true, reason: 'test' },
+      createElectronMigrationLaunch: (
+        options: Parameters<typeof createElectronMigrationLaunch>[0],
+      ): undefined => {
+        captured = options;
+        return undefined;
+      },
+    }));
+    jest.doMock('../../remote-control/remote-access-store', () => ({
+      ...jest.requireActual<object>('../../remote-control/remote-access-store'),
+      createMigrationDeviceKeySource: jest.fn(() => ({ read: jest.fn() })),
+    }));
+    const dataRoot = mkdtempSync(join(tmpdir(), 'can-9055-kept-'));
+    const logs = join(dataRoot, 'logs');
+    try {
+      await jest.isolateModulesAsync(async () => {
+        const { createElectronDaemonHost } =
+          await import('../electron-daemon-host');
+        await createElectronDaemonHost({
+          dataRoot,
+          executable: '/usr/bin/false',
+          diagnosticsDirectory: logs,
+          migration: {
+            peerIdentity: {
+              claimLauncherChannel: jest.fn(),
+              captureLauncherEvidence: jest.fn(),
+              captureDaemonEvidence: jest.fn(),
+              readStaticCdhash: jest.fn(),
+              readSealedDaemonCdhash: jest.fn(),
+            },
+            expected,
+          },
+        });
+      });
+      const launch = captured && createElectronMigrationLaunch(captured);
+      if (!launch) throw new Error('No migration launch.');
+      // The daemon closes its end, then logs why.
+      daemonEnd.close();
+      setTimeout(() => {
+        stderr.push(
+          Buffer.from(
+            '{"level":"warn","message":"Migration channel declined.","details":{"reason":"slot-unavailable"}}\n',
+          ),
+        );
+      }, 50);
+      const spawned = await launch.spawn(
+        {
+          executable: '/test/daemon',
+          args: ['--migration-channel'],
+          environment: {},
+        },
+        auth,
+        new AbortController().signal,
+      );
+      expect(spawned.pid).toBe(4343);
+      spawned.commit(new AbortController().signal);
+      expect(commit).toHaveBeenCalledTimes(1);
+      const log = join(logs, 'background-service.log');
+      let lines: unknown[] = [];
+      for (let tries = 0; tries < 400 && lines.length === 0; tries++) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        const text = fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : '';
+        if (text.endsWith('\n'))
+          lines = text
+            .trim()
+            .split('\n')
+            .map((line): unknown => JSON.parse(line));
+      }
+      const tail: unknown = expect.stringContaining(
+        '"reason":"slot-unavailable"',
+      );
+      expect(lines).toEqual([
+        expect.objectContaining({
+          kind: 'attempt',
+          daemonPid: 4343,
+          migrationStage: 'declined',
+          stderrEnd: 'migration_declined',
+          stderrTail: tail,
+        }),
+      ]);
+      // Recorded once, and its stderr read stops there.
+      expect(stderr.destroyed).toBe(true);
+    } finally {
+      stderr.destroy();
+      jest.dontMock('@canopy/core-platform');
+      jest.dontMock('../migration-channel');
+      jest.dontMock('../../remote-control/remote-access-store');
+      rmSync(dataRoot, { recursive: true, force: true });
+    }
+  });
+
   /** CAN-9055 B1: the real builder over a stand-in sealed read, as a packaged darwin main. */
   async function packagedMigration(
     read: (...args: unknown[]) => unknown,
@@ -4693,7 +4859,7 @@ posix('CAN-9055 Electron migration launch', () => {
       binDirFor,
       sealReadTimeoutMs,
     }: {
-      /** Undefined uses the shipped role. */
+      /** The role on by default; the shipped role is off (CAN-9055 B3). */
       role?: { enabled: boolean };
       /** The compiled product flavor (CAN-9055 B3). */
       flavor?: string;
@@ -4716,6 +4882,8 @@ posix('CAN-9055 Electron migration launch', () => {
     resources: string;
     services: jest.Mock;
     readStatic: jest.Mock;
+    /** What packagedDaemonMigration reported, in order (CAN-9055). */
+    outcomes: unknown[];
     natives: string[];
     workers: unknown[][];
     terminated: number;
@@ -4769,13 +4937,15 @@ posix('CAN-9055 Electron migration launch', () => {
       configurable: true,
     });
     let migration: HostMigration;
+    const outcomes: unknown[] = [];
     try {
       await jest.isolateModulesAsync(async () => {
         const electron = await import('electron');
         Reflect.set(electron.app, 'isPackaged', packaged);
         const channel = await import('../migration-channel');
         migration = await channel.packagedDaemonMigration({
-          ...(role && { role }),
+          report: (outcome) => outcomes.push(outcome),
+          role: role ?? { enabled: true },
           ...(teamId !== null && { teamId }),
           flavor,
           ...(sealReadTimeoutMs !== undefined && { sealReadTimeoutMs }),
@@ -4807,13 +4977,22 @@ posix('CAN-9055 Electron migration launch', () => {
       natives,
       workers,
       terminated,
+      outcomes,
     };
   }
 
   it('expects the packaged daemon by the cdhash its app bundle seals, read from that bundle only (CAN-9055 B1, CAN-9921)', async () => {
     const cdhash = 'c'.repeat(40);
-    const { migration, root, resources, services, readStatic, natives } =
-      await packagedMigration(() => ({ ok: true, cdhash }));
+    const {
+      migration,
+      root,
+      resources,
+      services,
+      readStatic,
+      natives,
+      outcomes,
+    } = await packagedMigration(() => ({ ok: true, cdhash }));
+    expect(outcomes).toEqual([{ outcome: 'ready' }]);
     expect(natives).toEqual([
       join(resources, 'bin', 'core-peer-identity.node'),
     ]);
@@ -4852,21 +5031,45 @@ posix('CAN-9055 Electron migration launch', () => {
     }
   });
 
+  // Each answer reports why, by closed code (CAN-9055, internal 642).
   it('has no packaged daemon expectation on a refused or failed sealed read, unpackaged, or with the shipped role (CAN-9055 B1, CAN-9921)', async () => {
-    for (const read of [
+    for (const [read, outcome] of [
       // A swapped daemon or a broken app seal.
-      (): unknown => ({ ok: false, reason: 'seal' }),
-      (): unknown => ({ ok: false, reason: 'requirement' }),
-      (): unknown => ({ ok: false, reason: 'unavailable' }),
-      (): unknown => {
-        throw new Error('addon missing');
-      },
-    ])
-      expect((await packagedMigration(read)).migration).toBeUndefined();
+      [
+        (): unknown => ({ ok: false, reason: 'seal' }),
+        { outcome: 'seal-refused', reason: 'seal' },
+      ],
+      [
+        (): unknown => ({ ok: false, reason: 'requirement' }),
+        { outcome: 'seal-refused', reason: 'requirement' },
+      ],
+      [
+        (): unknown => ({ ok: false, reason: 'unavailable' }),
+        { outcome: 'seal-refused', reason: 'unavailable' },
+      ],
+      [
+        (): unknown => {
+          throw new Error('addon missing');
+        },
+        { outcome: 'seal-no-answer' },
+      ],
+    ] as const) {
+      const answered = await packagedMigration(read);
+      expect(answered.migration).toBeUndefined();
+      expect(answered.outcomes).toEqual([outcome]);
+    }
     const ok = (): unknown => ({ ok: true, cdhash: 'c'.repeat(40) });
-    for (const options of [{ packaged: false }, { role: { enabled: false } }]) {
-      const { migration, readStatic } = await packagedMigration(ok, options);
+    for (const [options, outcome] of [
+      [{ packaged: false }, 'unpackaged'],
+      [{ role: { enabled: false } }, 'role-off'],
+      [{ role: ELECTRON_MIGRATION_ROLE }, 'role-off'],
+    ] as const) {
+      const { migration, readStatic, outcomes } = await packagedMigration(
+        ok,
+        options,
+      );
       expect(migration).toBeUndefined();
+      expect(outcomes).toEqual([{ outcome }]);
       // Inert: the strict check hashes the whole daemon, so none runs.
       expect(readStatic).not.toHaveBeenCalled();
     }
@@ -4876,10 +5079,10 @@ posix('CAN-9055 Electron migration launch', () => {
     const ok = (): unknown => ({ ok: true, cdhash: 'c'.repeat(40) });
     // No team define, as in a development build, or an empty one.
     for (const teamId of [null, '']) {
-      const { migration, services, readStatic } = await packagedMigration(ok, {
-        teamId,
-      });
+      const { migration, services, readStatic, outcomes } =
+        await packagedMigration(ok, { teamId });
       expect(migration).toBeUndefined();
+      expect(outcomes).toEqual([{ outcome: 'no-team' }]);
       expect(services).not.toHaveBeenCalled();
       expect(readStatic).not.toHaveBeenCalled();
     }
@@ -4890,10 +5093,10 @@ posix('CAN-9055 Electron migration launch', () => {
     'reads nothing and has no packaged daemon expectation in a %p build',
     async (flavor) => {
       const ok = (): unknown => ({ ok: true, cdhash: 'c'.repeat(40) });
-      const { migration, services, readStatic } = await packagedMigration(ok, {
-        flavor,
-      });
+      const { migration, services, readStatic, outcomes } =
+        await packagedMigration(ok, { flavor });
       expect(migration).toBeUndefined();
+      expect(outcomes).toEqual([{ outcome: 'flavor' }]);
       expect(services).not.toHaveBeenCalled();
       expect(readStatic).not.toHaveBeenCalled();
     },

@@ -1089,15 +1089,17 @@ export async function readQueuedMemoryNoteOps(
 /**
  * Adds uses to the scope's usage deltas (design §15), kept until the cloud
  * acknowledges them. Pushes are at-least-once: a retried delta can only
- * over-count, which makes pruning less likely.
+ * over-count, which makes pruning less likely. `shouldContinue` admits it at
+ * the lock, scope preparation and rename; false when it refused.
  */
-export function recordMemoryUsageDeltas(
+export async function recordMemoryUsageDeltas(
   scopeDir: string,
   binding: MemoryReplicaBinding,
   counts: ReadonlyMap<string, number>,
   usedAt: string,
-): Promise<void> {
-  return withMemoryWriteLock(scopeDir, async () => {
+  shouldContinue?: () => boolean | Promise<boolean>,
+): Promise<boolean> {
+  const write = async (): Promise<true> => {
     const outbox = await readOutbox(scopeDir, binding);
     const { usage } = outbox.file;
     for (const [fileKey, uses] of counts) {
@@ -1113,7 +1115,9 @@ export function recordMemoryUsageDeltas(
       };
     }
     await writeOutbox(scopeDir, outbox);
-  });
+    return true;
+  };
+  return (await withMemoryWriteLock(scopeDir, write, shouldContinue)) ?? false;
 }
 
 function isUsageFileKey(fileKey: string): boolean {

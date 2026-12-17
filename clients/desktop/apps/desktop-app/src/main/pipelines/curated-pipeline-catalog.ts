@@ -63,6 +63,9 @@ import {
   curatedCatalogCredentialIdentity as credentialIdentity,
   CuratedCatalogPageCache,
 } from '../canopy-cloud/curated-catalog-cache';
+import { CLOUD_ACCOUNT_AUTHORITY_COMPOSITION_SELECTED as daemonCloudAccount } from '@canopy/core-runtime/node/cloud-account/activation';
+import { sharedPipelineDaemon } from './daemon-shared-route';
+import { cloudAccountCredentialDigest } from '../canopy-cloud/daemon-account-route';
 import {
   getCuratedPipelinesCatalogFilePath,
   getPipelinePackageInstallStorePath,
@@ -181,11 +184,52 @@ const catalogCache = new CuratedCatalogPageCache<CuratedPipelineListResponse>({
   }),
 });
 
+/**
+ * One catalog page from the Cloud. CAN-9910: with the daemon's cloud account
+ * selected (every production build) the daemon reads it and nothing is
+ * fetched here, so a daemon that can't serve leaves only the cached page.
+ * An invalid page is invalid on either path: no cached or remembered
+ * fallback. Unselected E2E builds keep the hosted client, as the shared lists do.
+ */
+async function readCuratedPage(
+  input: ListCuratedPipelinesRequest,
+  query: string,
+  context: CanopyCloudCredentialContext,
+): Promise<CuratedPipelineListResponse> {
+  const list = daemonCloudAccount
+    ? await sharedPipelineDaemon.curatedList(
+        {
+          limit: input.limit ?? 25,
+          ...(input.q && { q: input.q }),
+          ...(input.category && { category: input.category }),
+          ...(input.cursor && { cursor: input.cursor }),
+          ...(input.triggerType && { triggerType: input.triggerType }),
+          ...(input.scope && { scope: input.scope }),
+        },
+        {
+          digest: cloudAccountCredentialDigest(context.apiKey),
+          ...(context.account && { accountId: context.account.id }),
+        },
+      )
+    : readCuratedPipelineListResponse(
+        await requestCanopyCloudJson(`${PREFIX}?${query}`, {
+          credentialContext: context,
+        }),
+      );
+  if (!list)
+    throw new InvalidCatalogResponseError(
+      'Invalid curated workflow catalog response.',
+    );
+  return list;
+}
+
 export async function listCuratedPipelines(
   input: ListCuratedPipelinesRequest = {},
+  // CAN-9910: a multi-page read keeps its first credential on every page.
+  captured?: CanopyCloudCredentialContext,
 ): Promise<ListCuratedPipelinesResult> {
   const query = queryString(input);
-  const context = await resolveCanopyCloudCredentialContext();
+  const context = captured ?? (await resolveCanopyCloudCredentialContext());
   const cacheKey = `${credentialIdentity(context)}:${query}`;
   const cached = (await catalogCache.read()).find(
     (page) => page.query === cacheKey,
@@ -199,14 +243,7 @@ export async function listCuratedPipelines(
     return { ...cached.response, stale: false };
   }
   try {
-    const raw: unknown = await requestCanopyCloudJson(`${PREFIX}?${query}`, {
-      credentialContext: context,
-    });
-    const list = readCuratedPipelineListResponse(raw);
-    if (!list)
-      throw new InvalidCatalogResponseError(
-        'Invalid curated workflow catalog response.',
-      );
+    const list = await readCuratedPage(input, query, context);
     const response: CuratedPipelineListResponse = {
       version: 1,
       data: list.data.map(summary),
@@ -715,7 +752,7 @@ export async function listManagedCuratedPipelines(): Promise<PipelineInfo[]> {
   let cursor: string | undefined;
   try {
     do {
-      const page = await listCuratedPipelines({ limit: 100, cursor });
+      const page = await listCuratedPipelines({ limit: 100, cursor }, context);
       await assertCurrentCredentials(context);
       for (const row of page.data) {
         if (
@@ -860,12 +897,10 @@ async function currentSummary(
     let cursor: string | undefined;
     const cursors = new Set<string>();
     do {
-      const page = await listCuratedPipelines({
-        q: key,
-        limit: 100,
-        cursor,
-        forceRefresh: true,
-      });
+      const page = await listCuratedPipelines(
+        { q: key, limit: 100, cursor, forceRefresh: true },
+        context,
+      );
       receivedMetadata = true;
       await assertCurrentCredentials(context);
       if (

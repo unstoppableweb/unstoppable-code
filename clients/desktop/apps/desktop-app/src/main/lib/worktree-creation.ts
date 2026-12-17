@@ -80,6 +80,12 @@ export interface WorktreeCreationRequest<
    * Never part of the service request or the fingerprint.
    */
   onKeyedReplay?: () => void;
+  /**
+   * CAN-10290 S2a: a Bot's create that is held at its work limit instead of
+   * refused. Set only by App Advisor's `worktree.create` and by a relayed
+   * create main's own relay record allows. Never part of the fingerprint.
+   */
+  botHoldable?: true;
   /** The workspace kind the caller resolved; a mismatch is refused. */
   workspaceKind: Kind;
   branch: WorktreeBranchSelection;
@@ -285,6 +291,7 @@ function admitCreation(
   delete lifecycle.callerSource;
   delete lifecycle.receiptCaller;
   delete lifecycle.onKeyedReplay;
+  delete lifecycle.botHoldable;
   validateId(workspaceId, 'workspaceId');
   // A claim becomes a directory name: malformed is an input error, while a
   // well-formed claim that is taken or misshapen falls back in the service.
@@ -388,7 +395,11 @@ export async function createWorktreeFromSelection(
           },
         };
         const outcome = worktreeReceiptSchema.parse(
-          await createAdmittedWorktree(keyedOptions, request.workspaceKind),
+          await createAdmittedWorktree(
+            keyedOptions,
+            request.workspaceKind,
+            request.botHoldable,
+          ),
         );
         // Repair retains its recovery row and records the outcome in one decision.
         // Success is decided only after the service has built its final response;
@@ -440,28 +451,53 @@ export async function createWorktreeFromSelection(
       },
     );
   }
-  return createAdmittedWorktree(options, request.workspaceKind);
+  return createAdmittedWorktree(
+    options,
+    request.workspaceKind,
+    request.botHoldable,
+  );
 }
 
 /**
  * CAN-10092: a Bot's create is admitted against its work limit here, inside a
  * keyed attempt, so a replay of a created key is never refused and a refusal
- * is pre-effect (the key is released).
+ * is pre-effect (the key is released). A holdable create (CAN-10290 S2a)
+ * at the limit runs without a slot, and its held row is written before it
+ * returns, so a keyed receipt commits after the row.
  */
 async function createAdmittedWorktree(
   options: CreateWorktreeServiceOptions,
   workspaceKind: WorktreeCreationWorkspaceKind,
+  botHoldable: true | undefined,
 ): Promise<WorktreeCreationOutcome> {
   if (options.createdBy === undefined)
     return createWorktreeNow(options, workspaceKind);
-  const { admitBotStart, BotWorkLimitError } =
-    await import('../bots/bot-work-limit');
+  const {
+    admitBotStart,
+    BotWorkLimitError,
+    endPendingHold,
+    holdBotTask,
+    worktreeStartHold,
+  } = await import('../bots/bot-work-limit');
+  const hold = botHoldable
+    ? worktreeStartHold(options.workspaceId, options.claimedWorktreeId)
+    : undefined;
   let started = false;
   try {
-    return await admitBotStart(options.createdBy, () => {
-      started = true;
-      return createWorktreeNow(options, workspaceKind);
-    });
+    return await admitBotStart(
+      options.createdBy,
+      async () => {
+        started = true;
+        const outcome = await createWorktreeNow(options, workspaceKind);
+        if (hold?.held) {
+          if (outcome.status === 'created')
+            await holdBotTask(hold, outcome.record.worktreeId);
+          else endPendingHold(hold);
+        }
+        return outcome;
+      },
+      hold,
+    );
   } catch (error) {
     if (error instanceof BotWorkLimitError)
       refuseWorktreeCreation('bot-work-limit', error.message);

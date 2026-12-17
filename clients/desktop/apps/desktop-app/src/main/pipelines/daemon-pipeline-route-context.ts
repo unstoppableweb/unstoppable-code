@@ -18,6 +18,15 @@ import type {
  * context, never the mark.
  */
 
+/**
+ * Main refuses a local start when the daemon or its required owner is
+ * unavailable (CAN-9910). This code stays local and the IPC boundary
+ * presents it as `external.background_service_unavailable`. Kept here, out
+ * of the lazily loaded route, so the start's error mapping reads it.
+ */
+export const PIPELINE_DAEMON_UNAVAILABLE_CODE =
+  'worker.pipeline.daemonUnavailable';
+
 /** Set only by the `pipelines:execute` IPC handler, from the trusted event. */
 export interface DaemonPipelineRouteContext {
   /** The sender is the remote-control bridge (CAN-8398), not a local surface. */

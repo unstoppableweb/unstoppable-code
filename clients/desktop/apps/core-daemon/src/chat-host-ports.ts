@@ -90,6 +90,9 @@ import { createDaemonWorkspacePortS2Members } from './chat-workspace-port-s2';
 // The daemon installs the delegation host ports through this installer
 // (CAN-9909: delegation control storage runs without a chat host too).
 export { DelegationHostPortsConflictError, installDelegationHostPorts };
+// CAN-9909 B1: the transcript port's stopped-host refusal is the same class
+// the delegation routes recognize, reached through this installer.
+export { DelegationRegistryOperationError };
 // CAN-9199 S31a: the messaging module's retired-scope refusal reaches the
 // moved store only through this installer, like every daemon chat module.
 export { retiredChatScopeReason } from '@canopy/core-runtime/node/chat/storage/retired-chat-scope-guard';

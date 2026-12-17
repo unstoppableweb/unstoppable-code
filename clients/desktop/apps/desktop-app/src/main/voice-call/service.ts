@@ -125,15 +125,21 @@ export class VoiceCallService {
           request.callId,
           request.offer.sdp,
           request.target,
+          // Only a call this computer offered answerOnReady to holds a
+          // greeting; a browser's opens quietly whatever it sends.
+          owner.greets ? request.greeting : undefined,
         );
       case 'ice':
         this.owned(owner, request.callId).addRemoteCandidates(
           request.candidates,
         );
         return { ok: true };
-      case 'control':
-        this.owned(owner, request.callId).control(request.action);
+      case 'control': {
+        const call = this.owned(owner, request.callId);
+        if (request.action === 'begin') call.begin();
+        else call.control(request.action);
         return { ok: true };
+      }
       case 'handoff':
         this.owned(owner, request.callId).handoff(
           request.handoffId,
@@ -290,6 +296,12 @@ export class VoiceCallService {
       // Forcing relays was a development setting; a phone can still force
       // them on its side.
       relayOnly: false,
+      // A phone's call can ring until its greeting is ready to play. Not a
+      // browser's: it opens quietly, and an older web client refuses
+      // fields it doesn't know.
+      ...(mode === 'phone' && owner.greets
+        ? { answerOnReady: true as const }
+        : {}),
     };
   }
 
@@ -298,6 +310,7 @@ export class VoiceCallService {
     callId: string,
     offerSdp: string,
     target: VoiceChatTarget,
+    greeting: string | undefined,
   ): Promise<VoiceCallStartResult> {
     const config = await this.deps.readConfig();
     const configReason = voiceCallUnavailableReason(config);
@@ -329,6 +342,7 @@ export class VoiceCallService {
       offerSdp,
       await this.deps.iceServers(),
       false,
+      greeting,
     );
     return {
       callId,

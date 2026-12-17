@@ -92,18 +92,15 @@ export interface DaemonChatLocalWorker {
   close(): Promise<void>;
 }
 
-/** The runs, and their controls for the core's `answerWait` (CAN-9909 S2). */
+/** The runs, their controls (CAN-9909 S2) and their steers (S1). */
 const CHAT_HOST_WORKER_INSTRUCTIONS = {
   ...WORKER_AGENT_RUN_INSTRUCTION_DEFINITIONS,
-  'worker.agent.turn.control':
-    WORKER_AGENT_TURN_CONTROL_INSTRUCTION_DEFINITIONS[
-      'worker.agent.turn.control'
-    ],
+  ...WORKER_AGENT_TURN_CONTROL_INSTRUCTION_DEFINITIONS,
 };
 
 /**
  * The chat host's builtin local worker: `worker.agent.turn.run`,
- * `worker.agent.subagent.run` and `worker.agent.turn.control` on a private
+ * `worker.agent.subagent.run`, `worker.agent.turn.control` and `.steer` on a private
  * in-process dispatcher, wrapped in executor receipts so a reply the
  * core never received resolves by key and keyed retries replay. Its
  * `LocalWorkerExecution` registers the `core.delegation` domain for those two
@@ -128,6 +125,7 @@ export function createDaemonChatLocalWorker(options: {
       control: (params, signal) =>
         turns.control?.(params, signal) ??
         Promise.reject(canopyCapabilityUnavailableError()),
+      ...(turns.steer && { steer: turns.steer.bind(turns) }),
     },
   });
   const dispatcher = createCanopyDispatcher({
@@ -140,8 +138,7 @@ export function createDaemonChatLocalWorker(options: {
       queries: {},
       instructions: receipts.wrap({
         ...handlers.instructions,
-        'worker.agent.turn.control':
-          controls.instructions['worker.agent.turn.control'],
+        ...controls.instructions,
       }),
       streams: {},
     },

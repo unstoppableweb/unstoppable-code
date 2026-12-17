@@ -98,10 +98,12 @@ const SURFACE_NARROWING: Readonly<
     // Memory section asks which Bots main lists (CAN-8681); main refuses that
     // read to agents and lists no Bot with Bots off in Labs. A shared Bot's
     // copy shows Update available, Review update, Not now and Update
-    // (CAN-9529). The flags core owns or shares are read from core, as in the
-    // main window (CAN-4181).
+    // (CAN-9529). A held Bot task's chat and rows read Waiting (CAN-10290).
+    // The flags core owns or shares are read from core, as in the main
+    // window (CAN-4181).
     query: [
       'core.bots.get',
+      'core.bots.heldTasks.list',
       'core.bots.list',
       'core.bots.monitors.list',
       'core.bots.sharedUpdates.check',

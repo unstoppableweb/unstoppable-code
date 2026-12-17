@@ -30,6 +30,13 @@ export type VoiceMediaCommand =
   /** Stops sending the microphone's audio to recognition (mute). */
   | { type: 'listen'; on: boolean }
   /**
+   * Holds speech that arrives from now on instead of playing it, reporting
+   * `held` as each phrase is complete, until `release` plays it all in
+   * order. A phone's greeting waits here until the phone answers.
+   */
+  | { type: 'hold' }
+  | { type: 'release' }
+  /**
    * Desktop voice mode: open this computer's microphone (echo cancellation
    * on) and play speech on its speakers, with no peer connection.
    */
@@ -45,6 +52,8 @@ export type VoiceMediaEvent =
       state: 'connected' | 'disconnected' | 'failed' | 'closed';
     }
   | { type: 'utterance-done'; id: string }
+  /** A held phrase's audio is all here, ready to play on `release`. */
+  | { type: 'held'; id: string }
   /** Desktop voice mode: the microphone is open and speech can play. */
   | { type: 'local-started' }
   | { type: 'failed'; stage: 'negotiation' | 'media' | 'microphone' };
@@ -92,6 +101,7 @@ export function isVoiceMediaEvent(value: unknown): value is VoiceMediaEvent {
         value.state === 'closed'
       );
     case 'utterance-done':
+    case 'held':
       return typeof value.id === 'string' && value.id.length <= 128;
     case 'local-started':
       return true;
@@ -125,6 +135,8 @@ export function isVoiceMediaCommand(
       return typeof value.epoch === 'number';
     case 'listen':
       return typeof value.on === 'boolean';
+    case 'hold':
+    case 'release':
     case 'local-start':
     case 'local-stop':
       return true;

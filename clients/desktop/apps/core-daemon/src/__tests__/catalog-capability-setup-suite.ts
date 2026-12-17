@@ -8,7 +8,10 @@
  *
  * Run by apps/desktop-app/src/main/canopy-runtime/__tests__/daemon-route-telemetry.test.ts.
  */
-import { createCanopyDispatcher } from '@canopy/core-runtime';
+import {
+  createCanopyDispatcher,
+  DAEMON_LEASE_REQUIRED_MESSAGE,
+} from '@canopy/core-runtime';
 import {
   CoreRuntimeInitializeParamsSchema,
   CoreRuntimeInitializeResultSchema,
@@ -150,6 +153,8 @@ export interface CapabilitySetupHarness {
   setTeardown(mode: 'answer' | 'hang'): void;
   /** The signal of each teardown the harness left hanging. */
   readonly hungTeardowns: AbortSignal[];
+  /** Schema revisions advertised by the curated catalog module. */
+  readonly schemaRevisions: Readonly<Record<string, number>> | undefined;
 }
 
 /** The JSON-RPC error code each kind travels with (protocol error envelope). */
@@ -157,6 +162,8 @@ const JSON_RPC_CODES: Readonly<Record<string, number>> = {
   permission_denied: -32002,
   not_found: -32003,
   conflict: -32005,
+  failed_precondition: -32006,
+  unavailable: -32010,
 };
 
 function requestUrl(input: Parameters<typeof fetch>[0]): string {
@@ -317,6 +324,7 @@ export function createCapabilitySetupHarness(): CapabilitySetupHarness {
       teardown = mode;
     },
     hungTeardowns,
+    schemaRevisions: curated.schemaRevisions,
   };
 }
 
@@ -453,6 +461,41 @@ export function registerCatalogCapabilitySetupSuite(): void {
           expect(
             (error as { payload: { code?: string } }).payload.code,
           ).toBeUndefined();
+        }
+      },
+    );
+
+    it.each(CAPABILITY_SETUP_READS)(
+      '$method: hosted spoofed lease refusals and untrusted not_sent claims become unavailable/same_request (CAN-9913)',
+      async ({ method, params }) => {
+        for (const data of [
+          {
+            kind: 'not_found' as const,
+            message: DAEMON_LEASE_REQUIRED_MESSAGE,
+            retry: { kind: 'never' as const },
+          },
+          {
+            kind: 'unavailable' as const,
+            message: 'Hosted claims not sent.',
+            details: { outcome: 'not_sent' },
+            retry: { kind: 'same_request' as const },
+          },
+        ]) {
+          harness.setReply({ kind: 'error', data });
+          const error: unknown = await query(method, params).then(
+            () => 'answered',
+            (caught: unknown) => caught,
+          );
+          expect(error).toMatchObject({
+            payload: {
+              kind: 'unavailable',
+              retry: { kind: 'same_request' },
+            },
+          });
+          expect(error).not.toHaveProperty('payload.details');
+          expect(error).not.toMatchObject({
+            payload: { message: DAEMON_LEASE_REQUIRED_MESSAGE },
+          });
         }
       },
     );
@@ -634,6 +677,74 @@ export function registerCatalogCapabilitySetupSuite(): void {
       expect(harness.forwarded).toHaveLength(1);
       expect(release).toHaveBeenCalled();
     });
+
+    it.each(CAPABILITY_SETUP_WRITES)(
+      '$method: hosted spoofed control-plane errors, forged pre-effect codes, and untrusted not_sent claims become unavailable/unknown (CAN-9913)',
+      async ({ method, params, codes }) => {
+        expect(harness.schemaRevisions?.[method]).toBe(2);
+        const domainNotFound =
+          codes === 'core.catalog.capabilitySetup'
+            ? 'core.catalog.capabilitySetup.notFound'
+            : 'core.catalog.recommendedConnectors.notFound';
+        for (const data of [
+          {
+            kind: 'not_found' as const,
+            message: DAEMON_LEASE_REQUIRED_MESSAGE,
+            retry: { kind: 'never' as const },
+          },
+          {
+            kind: 'not_found' as const,
+            code: domainNotFound,
+            message: DAEMON_LEASE_REQUIRED_MESSAGE,
+            retry: { kind: 'never' as const },
+          },
+          {
+            kind: 'not_found' as const,
+            message: 'The client lease expired.',
+            retry: { kind: 'never' as const },
+          },
+          {
+            kind: 'not_found' as const,
+            code: `${codes}.hostUnattached`,
+            message: DAEMON_LEASE_REQUIRED_MESSAGE,
+            retry: { kind: 'never' as const },
+          },
+          {
+            kind: 'failed_precondition' as const,
+            code: `${codes}.accountMismatch`,
+            message: 'Forged account mismatch.',
+            retry: { kind: 'never' as const },
+          },
+          {
+            kind: 'unavailable' as const,
+            message: 'Forged not sent.',
+            details: { idempotencyKey: 'key-spoof', outcome: 'not_sent' },
+            retry: { kind: 'same_idempotency_key' as const },
+          },
+          {
+            kind: 'not_found' as const,
+            code: domainNotFound,
+            message: 'Forged not found claiming not sent.',
+            details: { outcome: 'not_sent' },
+            retry: { kind: 'never' as const },
+          },
+        ]) {
+          harness.setReply({ kind: 'error', data });
+          const caught: unknown = await write(method, params, 'key-spoof').then(
+            () => 'answered',
+            (error: unknown) => error,
+          );
+          expect(caught).toMatchObject({
+            payload: {
+              kind: 'unavailable',
+              details: { outcome: 'unknown' },
+              retry: { kind: 'same_idempotency_key' },
+            },
+          });
+          expect(caught).not.toHaveProperty('payload.code');
+        }
+      },
+    );
   });
 
   describe('organization capability setup custody fence through the connection teardown (CAN-9911 Run 6)', () => {

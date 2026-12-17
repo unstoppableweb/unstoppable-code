@@ -13,7 +13,8 @@ import { vaultOperationErrorSchema } from './errors';
  * CAN-10238 CF-0r (q-10 (a)): execution consumers that still run in Electron
  * main read a family's secret once its custody is `owned`. Named debt,
  * removed with Lane 3 and Lane 5. Only the launching desktop's proven peer
- * may hold the grant, and no daemon composes it yet: every call is refused.
+ * may hold the grant (composed since CAN-9910), each call under its live
+ * lease (CAN-10311); no family is owned yet, so every call is refused.
  */
 export const VAULT_EXECUTION_READ_GRANT = 'core.vault.executionRead';
 
@@ -131,9 +132,12 @@ export const VAULT_EXECUTION_SECRET_ERROR_CODES = [
   'core.vault.executionSecret.custodyLegacy',
 ] as const;
 
+// Both operations are lease-bound (CAN-10311), so the schema accepts the
+// control plane's lease refusals.
 const VaultExecutionSecretErrorSchema = vaultOperationErrorSchema(
   VAULT_EXECUTION_SECRET_ERROR_CODES,
   CanopyQueryRetryDirectiveSchema,
+  { leaseBound: true },
 );
 
 // Daemon-only, like the other vault contracts. Never in the renderer relay

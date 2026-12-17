@@ -112,6 +112,11 @@ import { createAppAdvisorToolRuntime } from './runtime';
 import type { AppAdvisorToolRuntimeSurfaces } from './runtime';
 import { messagingTurnGuidanceFor } from './messaging-turn-guidance';
 import {
+  orchestratorTypedSteerAdmission,
+  readBotRecordRevision,
+  readOrchestratorSessionFlags,
+} from './typed-steer-admission';
+import {
   APP_ADVISOR_SYSTEM_PROMPT,
   SLACK_AMBIENT_TURN_GUIDANCE,
 } from './system-prompt';
@@ -382,6 +387,9 @@ export async function dispatchAppAdvisorChatMessage(
     throw new Error('App Advisor chat must use a Bot project id.');
   }
   const turnBotId = await assertBotTurnHomeAvailable(request.projectId);
+  // Before the chat scope check and every other read of the Bot: a typed
+  // steer may join this turn only while the record is unchanged (CAN-10288).
+  const botRecordRevision = await readBotRecordRevision(turnBotId);
   if (request.worktreeId === APP_ADVISOR_WORKTREE_ID) {
     throw new Error('App Advisor legacy global chats are read-only.');
   }
@@ -453,6 +461,9 @@ export async function dispatchAppAdvisorChatMessage(
     const deferredToolsReloadEnabledResources =
       request.deferredToolsReloadEnabledResources;
     const preferences = await readPreferencesFile();
+    // Before anything shapes the session: a typed steer may join this turn
+    // only while these still hold (CAN-8542).
+    const sessionFlagsAtStart = readOrchestratorSessionFlags();
     const persistedDispatchMetadata = await readPersistedChatDispatchMetadata(
       request.projectId,
       request.worktreeId,
@@ -1998,10 +2009,29 @@ export async function dispatchAppAdvisorChatMessage(
               : {}),
           }),
         );
+        // A person's typed follow-up may join this turn only under the
+        // rules its request and this dispatch record (CAN-8542).
         captureTypedSteerTurnModelConfig(
           session,
           executionUserMessageId,
           modelConfig,
+          {
+            ...request,
+            globalInstructionsSnapshot: authoritativeGlobalInstructionsSnapshot,
+          },
+          orchestratorTypedSteerAdmission({
+            flagsAtStart: sessionFlagsAtStart,
+            preferences,
+            messagingGuidance: slackTurnGuidance,
+            executionHarness,
+            botId: turnBotId,
+            shownMode: botIdentity?.shownMode ?? null,
+            botPluginsRead:
+              request.pluginSelections === undefined
+                ? selectedPluginSelections
+                : undefined,
+            recordRevision: botRecordRevision,
+          }),
         );
       });
       turnRun.accepted();

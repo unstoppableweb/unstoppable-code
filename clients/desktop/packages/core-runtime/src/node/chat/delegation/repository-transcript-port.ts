@@ -1,15 +1,15 @@
-import { DelegationRegistryOperationError } from '../../lib/chat-delta-journal/delegation-registry-error';
-import type { DelegationRegistryOperations } from '../../lib/chat-delta-journal/delegation-registry-api';
+import { DelegationRegistryOperationError } from '../storage/chat-delta-journal/delegation-registry-error';
+import type { DelegationRegistryOperations } from '../storage/chat-delta-journal/delegation-registry-api';
 import {
   ChatDeltaJournalIntegrityError,
   ChatStorageNewerFormatError,
-} from '../../lib/chat-delta-journal/format';
+} from '../storage/chat-delta-journal/format';
 import type {
   ChatScopeKey,
   ChildStreamWritePreparation,
   PreparedChildStreamCommit,
-} from '../../services/chat-state-contracts';
-import { decodeChatTranscriptReadCursor } from '../../lib/chat-transcript-read-cursor';
+} from '../state/services/chat-state-contracts';
+import { decodeChatTranscriptReadCursor } from '../storage/chat-transcript-read-cursor';
 import type {
   DelegationChildRow,
   PersistedChatMessage,
@@ -53,7 +53,7 @@ import {
   type DelegationTranscriptRowsPage,
   type DelegationTranscriptStreamState,
   type DelegationTranscriptTarget,
-} from '@canopy/desktop-shared/node/delegation/transcript-port';
+} from './transcript-port';
 
 /**
  * B2's metadata-only reader seam. Parent cards come from the stored point-row

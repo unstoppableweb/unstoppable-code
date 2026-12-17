@@ -94,6 +94,8 @@ export interface DaemonClaudeHostPortsOptions {
   readonly mcpHttpProxy?: ClaudeMcpHttpProxyService;
   readonly spawn?: typeof spawnChild;
   readonly platform?: NodeJS.Platform;
+  /** True once the harness stopped (a teardown overran): no CLI spawns. */
+  readonly stopped?: () => boolean;
 }
 
 export type ClaudeMcpHttpProxyService = ReturnType<
@@ -345,8 +347,16 @@ export function createDaemonClaudeHostPorts(
     addSessionSlashCommands: () => Promise.resolve(),
   });
 
+  const refuseIfStopped = (): void => {
+    if (options.stopped?.())
+      throw new DaemonClaudeHostPortRefusedError('process.stopped');
+  };
   const hostProcess = narrow<ClaudeSessionHostProcessPort>('process', {
     spawnClaudeCodeProcessOffMain: (spawnOptions, owner) => {
+      // The SDK builds its arguments synchronously after the attempt hook's
+      // check: a deadline that passed meanwhile stops the CLI, before any
+      // other refusal and again right before the spawn.
+      refuseIfStopped();
       // Fail closed on Windows: without the owned-tree adapter (a
       // kill-on-close job, G0-3b-2b) a CLI's tools could outlive it.
       if ((options.platform ?? process.platform) === 'win32')
@@ -365,6 +375,7 @@ export function createDaemonClaudeHostPorts(
       // reaches the tools it started too. Windows tree ownership (job
       // object) comes with the daemon's owned-child spawn in G0-3b-2b.
       const group = (options.platform ?? process.platform) !== 'win32';
+      refuseIfStopped();
       const child = (options.spawn ?? spawnChild)(
         spawnOptions.command,
         spawnOptions.args,

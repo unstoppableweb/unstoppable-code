@@ -8,6 +8,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type ComponentType,
   type JSX,
 } from 'react';
 import {
@@ -136,6 +137,17 @@ export interface InputDeliveryListProps {
    * token, so its draft saves while typing; a reopen elsewhere ends it.
    */
   editTokens?: boolean;
+  /**
+   * A host's status line for a typed steer the running turn hasn't taken
+   * yet, in place of `label` ("Steering…"), such as the first-steer note
+   * (CAN-10306). It owns its live region, so its controls stay out of it.
+   */
+  steeringStatus?: ComponentType<InputDeliverySteeringStatusProps>;
+}
+
+export interface InputDeliverySteeringStatusProps {
+  readonly rowId: string;
+  readonly label: string;
 }
 
 interface InputDeliveryRowProps {
@@ -148,6 +160,7 @@ interface InputDeliveryRowProps {
   actions?: ReadonlySet<ChatInputDeliveryAction>;
   requireLocalEdit: boolean;
   editTokens: boolean;
+  steeringStatus?: ComponentType<InputDeliverySteeringStatusProps>;
 }
 
 const InputDeliveryRow = memo(function InputDeliveryRow({
@@ -159,6 +172,7 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
   actions,
   requireLocalEdit,
   editTokens,
+  steeringStatus: SteeringStatus,
 }: InputDeliveryRowProps): JSX.Element {
   const offers = (action: ChatInputDeliveryAction): boolean =>
     actions === undefined || actions.has(action);
@@ -861,13 +875,20 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
                 </div>
               )}
               <Stack gap="tight">
-                <div
-                  className="text-3xs fg-secondary"
-                  role="status"
-                  aria-live="polite"
-                >
-                  {statusLabel}
-                </div>
+                {SteeringStatus !== undefined &&
+                (row.state === 'sending' || row.state === 'pending') ? (
+                  <div className="text-3xs fg-secondary">
+                    <SteeringStatus rowId={row.id} label={statusLabel} />
+                  </div>
+                ) : (
+                  <div
+                    className="text-3xs fg-secondary"
+                    role="status"
+                    aria-live="polite"
+                  >
+                    {statusLabel}
+                  </div>
+                )}
                 {/* The title controls keep their own spacing above the text. */}
                 <div>
                   {agentTitle}
@@ -916,6 +937,7 @@ export const InputDeliveryList = memo(function InputDeliveryList({
   actions,
   requireLocalEdit = false,
   editTokens = false,
+  steeringStatus,
 }: InputDeliveryListProps): JSX.Element {
   const focusedRow = useRef<{ id: string; document: Document } | null>(null);
   const [failure, setFailure] = useState<{
@@ -988,6 +1010,7 @@ export const InputDeliveryList = memo(function InputDeliveryList({
           actions={typeof actions === 'function' ? actions(row) : actions}
           requireLocalEdit={requireLocalEdit}
           editTokens={editTokens}
+          steeringStatus={steeringStatus}
         />
       ))}
     </Stack>

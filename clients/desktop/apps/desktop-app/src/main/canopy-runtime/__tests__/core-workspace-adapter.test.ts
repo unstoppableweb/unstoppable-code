@@ -3876,9 +3876,30 @@ import {
 import * as w5CommitLogFileStore from '../../lib/w5-commit-log-file-store';
 import {
   ScriptHookSettingsRefusedError,
+  setWorktreeHooksPaused,
+  updateWorkspaceHooks,
   updateWorkspaceScripts,
+  type WorkspaceHooksUpdateRequest,
   type WorkspaceScriptsUpdateRequest,
+  type WorktreeHooksSetPausedRequest,
 } from '../../lib/workspace-script-hook-settings';
+import {
+  createDaemonHookPauseRoute,
+  DAEMON_HOOK_PAUSE_PLATFORMS,
+  routeWorktreeHookPause,
+  type DaemonHookPauseClient,
+} from '../../lib/daemon-hook-pause-route';
+import {
+  createDaemonHookSettingsRoute,
+  DAEMON_HOOK_SETTINGS_PLATFORMS,
+  routeWorkspaceHooksUpdate,
+  type DaemonHookSettingsClient,
+} from '../../lib/daemon-hook-settings-route';
+import * as workspacePersistence from '../../lib/workspace-persistence';
+import * as worktreeListAfterWriteEffects from '../../lib/worktree-list-after-write-effects';
+import * as backgroundExecutionContext from '../../services/background-execution-context';
+import { registerDesktopDaemonHookPauseRoute } from '../electron-daemon-hook-pause-access';
+import { registerDesktopDaemonHookSettingsRoute } from '../electron-daemon-hook-settings-access';
 import { registerDesktopDaemonWorkspaceScriptsRoute } from '../electron-daemon-workspace-scripts-access';
 import * as w5ReadCacheServer from '../w5-read-cache-server';
 
@@ -4370,6 +4391,1187 @@ describe('workspace project-target script saves fail closed on pre-send daemon o
         { kind: 'manifest', workspaceId: WORKSPACE_ID },
       ]);
       expect(localCommit).not.toHaveBeenCalled();
+    });
+  });
+});
+
+describe('workspace hook settings saves fail closed on pre-send daemon outage (CAN-9913)', () => {
+  const WORKSPACE_ID = 'hooks-fail-closed-ws';
+  const KEY = 'can9913-hook-save-key';
+  const HOOKS_CHANGE = {
+    kind: 'replace' as const,
+    hooks: {
+      onWorktreeCreate: [{ type: 'command' as const, command: 'echo hi' }],
+    },
+  };
+  const PARAMS = {
+    workspaceId: WORKSPACE_ID,
+    change: HOOKS_CHANGE,
+    _meta: { idempotencyKey: KEY },
+  };
+  const REQUEST: WorkspaceHooksUpdateRequest = {
+    workspaceId: WORKSPACE_ID,
+    change: HOOKS_CHANGE,
+    source: 'desktop',
+    idempotencyKey: KEY,
+  };
+  const WINDOW: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-web-contents:19',
+    authorityId: 'local-desktop',
+    interfaceKind: 'desktop',
+    grants: ['core.workspace.write', 'core.workspace.hooks.write'],
+  };
+
+  function makeDirectClient(
+    instruction: jest.Mock,
+    options: { offered?: boolean; peerOffered?: boolean } = {},
+  ): { client: DaemonHookSettingsClient; signal: AbortController } {
+    const offered = options.offered ?? true;
+    const peerOffered = options.peerOffered ?? true;
+    const signal = new AbortController();
+    const client = {
+      instruction,
+      signal: signal.signal,
+      manifest: {
+        has: (kind: string, name: string): boolean =>
+          kind === 'operations' &&
+          ((offered && name === 'core.workspace.hooks.update') ||
+            (peerOffered && name === 'core.worktree.hooks.setPaused')),
+      },
+    } as unknown as DaemonHookSettingsClient;
+    return { client, signal };
+  }
+
+  describe('direct route (createDaemonHookSettingsRoute)', () => {
+    it('keeps win32 selected and preserves default failClosed=false fallback for pre-send outages', async () => {
+      expect(DAEMON_HOOK_SETTINGS_PLATFORMS).toEqual({
+        darwin: true,
+        linux: true,
+        win32: true,
+      });
+      const session = jest.fn(() => Promise.reject(new Error('unreachable')));
+      const onFallback = jest.fn();
+      const captureExecutionContext = jest.fn(() =>
+        Promise.resolve('org:ctx-1'),
+      );
+      const latchedRoute = createDaemonHookSettingsRoute({
+        platform: 'linux',
+        reachable: () => false,
+        session,
+        unreachableReason: () => 'connection_lost',
+        onFallback,
+        captureExecutionContext,
+      });
+      await expect(latchedRoute.run(PARAMS)).resolves.toBe(false);
+      expect(session).not.toHaveBeenCalled();
+
+      const unreachableRoute = createDaemonHookSettingsRoute({
+        platform: 'linux',
+        session,
+        unreachableReason: () => 'connection_lost',
+        onFallback,
+        captureExecutionContext,
+      });
+      await expect(unreachableRoute.run(PARAMS)).resolves.toBe(false);
+      expect(onFallback).toHaveBeenCalledWith('connection_lost');
+      expect(captureExecutionContext).not.toHaveBeenCalled();
+    });
+
+    it.each(['darwin', 'linux', 'win32'] as const)(
+      'failClosed=true on %s rejects latch, host_unavailable, start_failed, connection_lost and lapsed lease with unavailable',
+      async (platform) => {
+        for (const outage of [
+          'latched',
+          'host_unavailable',
+          'start_failed',
+          'connection_lost',
+          'lease_lapsed',
+        ] as const) {
+          const instruction = jest.fn(() =>
+            outage === 'lease_lapsed'
+              ? Promise.reject(
+                  new CanopyClientError({
+                    kind: 'not_found',
+                    message: DAEMON_LEASE_REQUIRED_MESSAGE,
+                    retry: { kind: 'never' },
+                  }),
+                )
+              : Promise.resolve({}),
+          );
+          const { client } = makeDirectClient(instruction);
+          const sessionError = new Error(outage);
+          const session = jest.fn(() =>
+            outage === 'host_unavailable' ||
+            outage === 'start_failed' ||
+            outage === 'connection_lost'
+              ? Promise.reject(sessionError)
+              : Promise.resolve(client),
+          );
+          const onFallback = jest.fn();
+          const captureExecutionContext = jest.fn(() =>
+            Promise.resolve('org:ctx-1'),
+          );
+          const route = createDaemonHookSettingsRoute({
+            platform,
+            failClosed: true,
+            reachable: () => outage !== 'latched',
+            session,
+            unreachableReason: (error) =>
+              error === sessionError &&
+              (outage === 'host_unavailable' ||
+                outage === 'start_failed' ||
+                outage === 'connection_lost')
+                ? outage
+                : null,
+            onFallback,
+            captureExecutionContext,
+          });
+          const caught = await route
+            .run(PARAMS)
+            .then(() => null)
+            .catch((error: unknown) => error);
+          expect(caught).toBeInstanceOf(CanopyOperationError);
+          if (!(caught instanceof CanopyOperationError)) {
+            throw new Error('Expected CanopyOperationError');
+          }
+          expect(caught.payload).toMatchObject({
+            kind: 'unavailable',
+            details: { idempotencyKey: KEY, reason: outage },
+            retry: { kind: 'same_idempotency_key' },
+          });
+          expect(caught.payload.code).toBeUndefined();
+          expect(session).toHaveBeenCalledTimes(outage === 'latched' ? 0 : 1);
+          expect(captureExecutionContext).toHaveBeenCalledTimes(
+            outage === 'lease_lapsed' ? 1 : 0,
+          );
+          expect(instruction).toHaveBeenCalledTimes(
+            outage === 'lease_lapsed' ? 1 : 0,
+          );
+          expect(onFallback.mock.calls).toEqual(
+            outage === 'latched' || outage === 'lease_lapsed' ? [] : [[outage]],
+          );
+        }
+      },
+    );
+
+    it('failClosed=true refuses a session aborted before or during captureExecutionContext with zero instruction send', async () => {
+      // Already aborted on acquisition: no context capture, no send.
+      const instructionA = jest.fn();
+      const { client: clientA, signal: signalA } =
+        makeDirectClient(instructionA);
+      signalA.abort();
+      const captureA = jest.fn(() => Promise.resolve('org:ctx-1'));
+      const onFallbackA = jest.fn();
+      const routeA = createDaemonHookSettingsRoute({
+        platform: 'win32',
+        failClosed: true,
+        session: () => Promise.resolve(clientA),
+        unreachableReason: () => null,
+        onFallback: onFallbackA,
+        captureExecutionContext: captureA,
+      });
+      await expect(routeA.run(PARAMS)).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          details: { idempotencyKey: KEY, reason: 'connection_lost' },
+          retry: { kind: 'same_idempotency_key' },
+        },
+      });
+      expect(captureA).not.toHaveBeenCalled();
+      expect(instructionA).not.toHaveBeenCalled();
+      expect(onFallbackA).toHaveBeenCalledWith('connection_lost');
+
+      // Aborted while awaiting captureExecutionContext: refuses pre-send without may-have-completed.
+      const instructionB = jest.fn();
+      const { client: clientB, signal: signalB } =
+        makeDirectClient(instructionB);
+      const captureB = jest.fn(() => {
+        signalB.abort();
+        return Promise.resolve('org:ctx-1');
+      });
+      const onFallbackB = jest.fn();
+      const routeB = createDaemonHookSettingsRoute({
+        platform: 'darwin',
+        failClosed: true,
+        session: () => Promise.resolve(clientB),
+        unreachableReason: () => null,
+        onFallback: onFallbackB,
+        captureExecutionContext: captureB,
+      });
+      const caught = await routeB
+        .run(PARAMS)
+        .then(() => null)
+        .catch((error: unknown) => error);
+      expect(caught).toBeInstanceOf(CanopyOperationError);
+      if (!(caught instanceof CanopyOperationError)) {
+        throw new Error('Expected CanopyOperationError');
+      }
+      expect(caught.payload).toMatchObject({
+        kind: 'unavailable',
+        details: { idempotencyKey: KEY, reason: 'connection_lost' },
+        retry: { kind: 'same_idempotency_key' },
+      });
+      expect(caught.payload.code).toBeUndefined();
+      expect(captureB).toHaveBeenCalledTimes(1);
+      expect(instructionB).not.toHaveBeenCalled();
+      expect(onFallbackB).toHaveBeenCalledWith('connection_lost');
+    });
+
+    it('failClosed=true preserves unselected OS, unadvertised/non-peer daemon, unclassified session errors and post-send outcomes', async () => {
+      const instruction = jest.fn();
+      const captureExecutionContext = jest.fn(() => Promise.resolve(undefined));
+      const onFallback = jest.fn();
+
+      // Unselected OS stays in process without dialing.
+      const session = jest.fn();
+      const unselected = createDaemonHookSettingsRoute({
+        platform: null,
+        failClosed: true,
+        reachable: () => false,
+        session,
+        unreachableReason: () => null,
+        onFallback,
+        captureExecutionContext,
+      });
+      await expect(unselected.run(PARAMS)).resolves.toBe(false);
+      expect(session).not.toHaveBeenCalled();
+
+      // Unadvertised hooks.update stays in process.
+      const unadvertised = createDaemonHookSettingsRoute({
+        platform: 'linux',
+        failClosed: true,
+        session: () =>
+          Promise.resolve(
+            makeDirectClient(instruction, { offered: false }).client,
+          ),
+        unreachableReason: () => null,
+        onFallback,
+        captureExecutionContext,
+      });
+      await expect(unadvertised.run(PARAMS)).resolves.toBe(false);
+
+      // Attached non-peer daemon (lacks peer-only core.worktree.hooks.setPaused) stays in process.
+      const nonPeer = createDaemonHookSettingsRoute({
+        platform: 'win32',
+        failClosed: true,
+        session: () =>
+          Promise.resolve(
+            makeDirectClient(instruction, { peerOffered: false }).client,
+          ),
+        unreachableReason: () => null,
+        onFallback,
+        captureExecutionContext,
+      });
+      await expect(nonPeer.run(PARAMS)).resolves.toBe(false);
+      expect(captureExecutionContext).not.toHaveBeenCalled();
+      expect(instruction).not.toHaveBeenCalled();
+
+      // Unclassified session error propagates unchanged without onFallback.
+      const unexpected = new Error('unclassified-hook-settings-boom');
+      const unclassified = createDaemonHookSettingsRoute({
+        platform: 'linux',
+        failClosed: true,
+        session: () => Promise.reject(unexpected),
+        unreachableReason: () => null,
+        onFallback,
+        captureExecutionContext,
+      });
+      await expect(unclassified.run(PARAMS)).rejects.toBe(unexpected);
+      expect(onFallback).not.toHaveBeenCalled();
+
+      // Post-send fenced lease reports may-have-completed with idempotencyKey only.
+      const fencedInstruction = jest.fn(() =>
+        Promise.reject(
+          new CanopyClientError({
+            kind: 'not_found',
+            message: 'The client lease expired.',
+            retry: { kind: 'same_idempotency_key' },
+          }),
+        ),
+      );
+      const fenced = createDaemonHookSettingsRoute({
+        platform: 'linux',
+        failClosed: true,
+        session: () =>
+          Promise.resolve(makeDirectClient(fencedInstruction).client),
+        unreachableReason: () => null,
+        captureExecutionContext,
+      });
+      const fencedErr = await fenced
+        .run(PARAMS)
+        .catch((error: unknown) => error);
+      expect(fencedErr).toBeInstanceOf(CanopyOperationError);
+      if (!(fencedErr instanceof CanopyOperationError)) {
+        throw new Error('Expected CanopyOperationError');
+      }
+      expect(fencedErr.payload).toMatchObject({
+        kind: 'unavailable',
+        details: { idempotencyKey: KEY },
+        retry: { kind: 'same_idempotency_key' },
+      });
+      expect(fencedErr.payload.details).toEqual({ idempotencyKey: KEY });
+
+      // Post-send typed refusal maps to ScriptHookSettingsRefusedError.
+      const refusedInstruction = jest.fn(() =>
+        Promise.reject(
+          new CanopyClientError({
+            kind: 'not_found',
+            code: 'core.workspace.repositoryNotFound',
+            message: 'Repo missing',
+            details: { reason: 'not-found' },
+            retry: { kind: 'never' },
+          }),
+        ),
+      );
+      const refusedRoute = createDaemonHookSettingsRoute({
+        platform: 'linux',
+        failClosed: true,
+        session: () =>
+          Promise.resolve(makeDirectClient(refusedInstruction).client),
+        unreachableReason: () => null,
+        captureExecutionContext,
+      });
+      await expect(refusedRoute.run(PARAMS)).rejects.toBeInstanceOf(
+        ScriptHookSettingsRefusedError,
+      );
+    });
+  });
+
+  describe('production registration (registerDesktopDaemonHookSettingsRoute)', () => {
+    const instruction = jest.fn();
+    const connect = jest.fn();
+    const noteFallback = jest.fn();
+    const isLatched = jest.fn<boolean, []>();
+    const captureContext = jest.fn<Promise<string | undefined>, []>();
+    const localCommit = jest.fn();
+    let offered = true;
+    let peerOffered = true;
+    let unregister: (() => void) | undefined;
+
+    function registerForPlatform(
+      platform: 'darwin' | 'linux' | 'win32' | 'unsupported',
+    ): void {
+      unregister?.();
+      if (platform === 'unsupported') {
+        jest.mocked(hostPlatformOperatingSystem).mockImplementationOnce(() => {
+          throw new Error('Unsupported host');
+        });
+      } else {
+        jest.mocked(hostPlatformOperatingSystem).mockReturnValueOnce(platform);
+      }
+      unregister = registerDesktopDaemonHookSettingsRoute();
+    }
+
+    beforeEach(() => {
+      offered = true;
+      peerOffered = true;
+      instruction.mockReset().mockResolvedValue({});
+      const signal = new AbortController().signal;
+      connect.mockReset().mockResolvedValue({
+        client: {
+          instruction,
+          signal,
+          manifest: {
+            has: (kind: string, name: string): boolean =>
+              kind === 'operations' &&
+              ((offered && name === 'core.workspace.hooks.update') ||
+                (peerOffered && name === 'core.worktree.hooks.setPaused')),
+          },
+        },
+      });
+      noteFallback.mockClear();
+      isLatched.mockReset().mockReturnValue(false);
+      captureContext.mockReset().mockResolvedValue('org:ctx-prod');
+      localCommit.mockReset().mockRejectedValue(new Error('local-write-ran'));
+
+      jest
+        .spyOn(daemonAccess, 'getElectronDaemonFilesContext')
+        .mockResolvedValue({
+          authorityId: WINDOW.authorityId,
+          canonicalDataRoot: '/data',
+        });
+      jest
+        .spyOn(daemonAccess, 'getElectronDaemonConnections')
+        .mockImplementation(jest.fn().mockReturnValue({ get: connect }));
+      const health = getElectronDaemonHealth();
+      jest.spyOn(health, 'isLatched').mockImplementation(isLatched);
+      jest.spyOn(health, 'noteFallback').mockImplementation(noteFallback);
+      jest
+        .spyOn(health, 'setConsumerEnabled')
+        .mockImplementation(() => undefined);
+      jest
+        .spyOn(backgroundExecutionContext, 'captureBackgroundExecutionContext')
+        .mockImplementation(captureContext);
+      jest
+        .spyOn(w5CommitLogFileStore, 'withW5Commit')
+        .mockImplementation(localCommit);
+    });
+
+    afterEach(() => {
+      unregister?.();
+      unregister = undefined;
+      jest.restoreAllMocks();
+      jest
+        .mocked(hostPlatformOperatingSystem)
+        .mockImplementation(
+          jest.requireActual<typeof CorePlatform>('@canopy/core-platform')
+            .hostPlatformOperatingSystem,
+        );
+    });
+
+    test.each(['darwin', 'linux', 'win32'] as const)(
+      'updateWorkspaceHooks on %s fails closed on latched, host_unavailable, start_failed, connection_lost and lapsed lease with zero local write',
+      async (platform) => {
+        registerForPlatform(platform);
+
+        for (const outage of [
+          'latched',
+          'host_unavailable',
+          'start_failed',
+          'connection_lost',
+          'lease_lapsed',
+        ] as const) {
+          noteFallback.mockClear();
+          captureContext.mockClear();
+          localCommit.mockClear();
+          connect.mockClear();
+          instruction.mockClear();
+          jest.mocked(daemonAccess.getElectronDaemonFilesContext).mockClear();
+          isLatched.mockReturnValue(outage === 'latched');
+
+          if (outage === 'host_unavailable') {
+            jest
+              .mocked(daemonAccess.getElectronDaemonFilesContext)
+              .mockRejectedValueOnce(new Error('host unavailable'));
+          } else if (
+            outage === 'start_failed' ||
+            outage === 'connection_lost'
+          ) {
+            connect.mockRejectedValueOnce(
+              markUnreachable(new Error(outage), outage),
+            );
+          } else if (outage === 'lease_lapsed') {
+            instruction.mockRejectedValueOnce(
+              new CanopyClientError({
+                kind: 'not_found',
+                message: DAEMON_LEASE_REQUIRED_MESSAGE,
+                retry: { kind: 'never' },
+              }),
+            );
+          }
+
+          const caught = await updateWorkspaceHooks(REQUEST, undefined, WINDOW)
+            .then(() => null)
+            .catch((error: unknown) => error);
+          expect(caught).toBeInstanceOf(CanopyOperationError);
+          if (!(caught instanceof CanopyOperationError)) {
+            throw new Error('Expected CanopyOperationError');
+          }
+          expect(caught.payload).toMatchObject({
+            kind: 'unavailable',
+            details: { idempotencyKey: KEY, reason: outage },
+            retry: { kind: 'same_idempotency_key' },
+          });
+          expect(caught.payload.code).toBeUndefined();
+          expect(
+            daemonAccess.getElectronDaemonFilesContext,
+          ).toHaveBeenCalledTimes(outage === 'latched' ? 0 : 1);
+          expect(connect).toHaveBeenCalledTimes(
+            outage === 'latched' || outage === 'host_unavailable' ? 0 : 1,
+          );
+          expect(captureContext).toHaveBeenCalledTimes(
+            outage === 'lease_lapsed' ? 1 : 0,
+          );
+          expect(instruction).toHaveBeenCalledTimes(
+            outage === 'lease_lapsed' ? 1 : 0,
+          );
+          expect(noteFallback.mock.calls).toEqual(
+            outage === 'latched' || outage === 'lease_lapsed'
+              ? []
+              : [['workspace_hook_settings', outage]],
+          );
+          expect(localCommit).not.toHaveBeenCalled();
+        }
+      },
+    );
+
+    test('preserves RC bridge, non-window callers, unselected OS, non-peer daemon and healthy/post-send saves', async () => {
+      registerForPlatform('linux');
+      isLatched.mockReturnValue(true);
+
+      const remote = remoteBridgeCaller(
+        { controllerDeviceId: 'phone', bridgeId: 7 },
+        WINDOW.grants,
+      );
+      for (const caller of [
+        undefined,
+        remote,
+        { ...WINDOW, interfaceKind: 'portal' as const },
+        {
+          ...WINDOW,
+          interfaceKind: 'mcp' as const,
+          clientInstanceId: 'agent-action:chat',
+        },
+      ]) {
+        await expect(routeWorkspaceHooksUpdate(REQUEST, caller)).resolves.toBe(
+          false,
+        );
+      }
+      for (const reservedId of MUTATION_FENCE_RESERVED_WORKSPACE_IDS) {
+        await expect(
+          routeWorkspaceHooksUpdate(
+            { ...REQUEST, workspaceId: reservedId },
+            WINDOW,
+          ),
+        ).resolves.toBe(false);
+      }
+      expect(daemonAccess.getElectronDaemonFilesContext).not.toHaveBeenCalled();
+
+      // Unselected OS stays in process with zero daemon contact.
+      registerForPlatform('unsupported');
+      await expect(routeWorkspaceHooksUpdate(REQUEST, WINDOW)).resolves.toBe(
+        false,
+      );
+      expect(daemonAccess.getElectronDaemonFilesContext).not.toHaveBeenCalled();
+
+      // Attached non-peer daemon stays in process with no send.
+      registerForPlatform('win32');
+      isLatched.mockReturnValue(false);
+      peerOffered = false;
+      await expect(routeWorkspaceHooksUpdate(REQUEST, WINDOW)).resolves.toBe(
+        false,
+      );
+      expect(instruction).not.toHaveBeenCalled();
+
+      // Healthy daemon save sends once with captured hookExecutionContext and zero local write.
+      peerOffered = true;
+      await expect(
+        updateWorkspaceHooks(REQUEST, undefined, WINDOW),
+      ).resolves.toBeUndefined();
+      expect(instruction).toHaveBeenCalledTimes(1);
+      expect(instruction).toHaveBeenCalledWith(
+        'core.workspace.hooks.update',
+        expect.objectContaining({
+          workspaceId: WORKSPACE_ID,
+          _meta: {
+            idempotencyKey: KEY,
+            hookExecutionContext: 'org:ctx-prod',
+          },
+        }),
+        expect.anything(),
+      );
+      expect(localCommit).not.toHaveBeenCalled();
+
+      // Post-send lost answer refuses as may-have-completed with zero local write.
+      instruction.mockRejectedValueOnce(new Error('socket closed'));
+      await expect(
+        updateWorkspaceHooks(REQUEST, undefined, WINDOW),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          details: { idempotencyKey: KEY },
+          retry: { kind: 'same_idempotency_key' },
+        },
+      });
+      expect(localCommit).not.toHaveBeenCalled();
+
+      // Pre-send session abort during captureBackgroundExecutionContext refuses with zero send and zero local write.
+      instruction.mockClear();
+      noteFallback.mockClear();
+      const abortController = new AbortController();
+      connect.mockResolvedValueOnce({
+        client: {
+          instruction,
+          signal: abortController.signal,
+          manifest: {
+            has: (kind: string, name: string): boolean =>
+              kind === 'operations' &&
+              (name === 'core.workspace.hooks.update' ||
+                name === 'core.worktree.hooks.setPaused'),
+          },
+        },
+      });
+      captureContext.mockImplementationOnce(() => {
+        abortController.abort();
+        return Promise.resolve('org:ctx-aborted');
+      });
+      await expect(
+        updateWorkspaceHooks(REQUEST, undefined, WINDOW),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          details: { idempotencyKey: KEY, reason: 'connection_lost' },
+          retry: { kind: 'same_idempotency_key' },
+        },
+      });
+      expect(instruction).not.toHaveBeenCalled();
+      expect(noteFallback).toHaveBeenCalledWith(
+        'workspace_hook_settings',
+        'connection_lost',
+      );
+      expect(localCommit).not.toHaveBeenCalled();
+    });
+  });
+});
+
+describe('worktree hook pauses fail closed on pre-send daemon outage (CAN-9913)', () => {
+  const WORKSPACE_ID = 'hook-pause-fail-closed-ws';
+  const WORKTREE_ID = 'wt-hook-pause-1';
+  const KEY = 'can9913-hook-pause-key';
+  const PAUSE_CHANGE = {
+    kind: 'pause' as const,
+    hookKeys: ['onWorktreeCreate:h-1'],
+  };
+  const PARAMS = {
+    workspaceId: WORKSPACE_ID,
+    worktreeId: WORKTREE_ID,
+    change: PAUSE_CHANGE,
+    _meta: { idempotencyKey: KEY },
+  };
+  const REQUEST: WorktreeHooksSetPausedRequest = {
+    workspaceId: WORKSPACE_ID,
+    worktreeId: WORKTREE_ID,
+    change: PAUSE_CHANGE,
+    source: 'desktop',
+    idempotencyKey: KEY,
+  };
+  const DAEMON_OUTCOME = {
+    worktree: {
+      id: WORKTREE_ID,
+      branchName: 'feature/hooks',
+      createdAt: '2026-12-16T00:00:00.000Z',
+      pausedHookKeys: ['onWorktreeCreate:h-1'],
+    },
+    pausedHookKeys: ['onWorktreeCreate:h-1'],
+    changed: true,
+  };
+  const WINDOW: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-web-contents:23',
+    authorityId: 'local-desktop',
+    interfaceKind: 'desktop',
+    grants: ['core.worktree.write'],
+  };
+
+  function makeDirectClient(
+    instruction: jest.Mock,
+    offered = true,
+  ): { client: DaemonHookPauseClient; signal: AbortController } {
+    const signal = new AbortController();
+    const client = {
+      instruction,
+      signal: signal.signal,
+      manifest: {
+        has: (kind: string, name: string): boolean =>
+          kind === 'operations' &&
+          offered &&
+          name === 'core.worktree.hooks.setPaused',
+      },
+    } as unknown as DaemonHookPauseClient;
+    return { client, signal };
+  }
+
+  describe('direct route (createDaemonHookPauseRoute)', () => {
+    it('keeps win32 selected and preserves default failClosed=false fallback for pre-send outages', async () => {
+      expect(DAEMON_HOOK_PAUSE_PLATFORMS).toEqual({
+        darwin: true,
+        linux: true,
+        win32: true,
+      });
+      const session = jest.fn(() => Promise.reject(new Error('unreachable')));
+      const onFallback = jest.fn();
+      const afterWrite = jest.fn(() => Promise.resolve());
+      const latchedRoute = createDaemonHookPauseRoute({
+        platform: 'linux',
+        reachable: () => false,
+        session,
+        unreachableReason: () => 'connection_lost',
+        onFallback,
+        afterWrite,
+      });
+      await expect(latchedRoute.run(PARAMS)).resolves.toBeUndefined();
+      expect(session).not.toHaveBeenCalled();
+
+      const unreachableRoute = createDaemonHookPauseRoute({
+        platform: 'linux',
+        session,
+        unreachableReason: () => 'connection_lost',
+        onFallback,
+        afterWrite,
+      });
+      await expect(unreachableRoute.run(PARAMS)).resolves.toBeUndefined();
+      expect(onFallback).toHaveBeenCalledWith('connection_lost');
+      expect(afterWrite).not.toHaveBeenCalled();
+    });
+
+    it.each(['darwin', 'linux', 'win32'] as const)(
+      'failClosed=true on %s rejects latch, host_unavailable, start_failed, connection_lost, pre-send abort and lapsed lease with unavailable and zero afterWrite',
+      async (platform) => {
+        for (const outage of [
+          'latched',
+          'host_unavailable',
+          'start_failed',
+          'connection_lost',
+          'aborted_pre_send',
+          'lease_lapsed',
+        ] as const) {
+          const instruction = jest.fn(() =>
+            outage === 'lease_lapsed'
+              ? Promise.reject(
+                  new CanopyClientError({
+                    kind: 'not_found',
+                    message: DAEMON_LEASE_REQUIRED_MESSAGE,
+                    retry: { kind: 'never' },
+                  }),
+                )
+              : Promise.resolve(DAEMON_OUTCOME),
+          );
+          const { client, signal } = makeDirectClient(instruction);
+          if (outage === 'aborted_pre_send') signal.abort();
+          const sessionError = new Error(outage);
+          const session = jest.fn(() =>
+            outage === 'host_unavailable' ||
+            outage === 'start_failed' ||
+            outage === 'connection_lost'
+              ? Promise.reject(sessionError)
+              : Promise.resolve(client),
+          );
+          const onFallback = jest.fn();
+          const afterWrite = jest.fn(() => Promise.resolve());
+          const route = createDaemonHookPauseRoute({
+            platform,
+            failClosed: true,
+            reachable: () => outage !== 'latched',
+            session,
+            unreachableReason: (error) =>
+              error === sessionError &&
+              (outage === 'host_unavailable' ||
+                outage === 'start_failed' ||
+                outage === 'connection_lost')
+                ? outage
+                : null,
+            onFallback,
+            afterWrite,
+          });
+          const caught = await route
+            .run(PARAMS)
+            .then(() => null)
+            .catch((error: unknown) => error);
+          expect(caught).toBeInstanceOf(CanopyOperationError);
+          if (!(caught instanceof CanopyOperationError)) {
+            throw new Error('Expected CanopyOperationError');
+          }
+          const expectedReason =
+            outage === 'aborted_pre_send' ? 'connection_lost' : outage;
+          expect(caught.payload).toMatchObject({
+            kind: 'unavailable',
+            details: { idempotencyKey: KEY, reason: expectedReason },
+            retry: { kind: 'same_idempotency_key' },
+          });
+          expect(caught.payload.code).toBeUndefined();
+          expect(session).toHaveBeenCalledTimes(outage === 'latched' ? 0 : 1);
+          expect(instruction).toHaveBeenCalledTimes(
+            outage === 'lease_lapsed' ? 1 : 0,
+          );
+          expect(onFallback.mock.calls).toEqual(
+            outage === 'latched' || outage === 'lease_lapsed'
+              ? []
+              : [[expectedReason]],
+          );
+          expect(afterWrite).not.toHaveBeenCalled();
+        }
+      },
+    );
+
+    it('failClosed=true preserves unselected OS, unadvertised op, unclassified session errors and post-send outcomes', async () => {
+      const instruction = jest.fn();
+      const { client } = makeDirectClient(instruction, false);
+      const session = jest.fn(() => Promise.resolve(client));
+      const afterWrite = jest.fn(() => Promise.resolve());
+      const onFallback = jest.fn();
+
+      // Unselected OS stays in process without dialing.
+      const unselected = createDaemonHookPauseRoute({
+        platform: null,
+        failClosed: true,
+        reachable: () => false,
+        session,
+        unreachableReason: () => null,
+        onFallback,
+        afterWrite,
+      });
+      await expect(unselected.run(PARAMS)).resolves.toBeUndefined();
+      expect(session).not.toHaveBeenCalled();
+
+      // Unadvertised op stays in process without sending or running afterWrite.
+      const unadvertised = createDaemonHookPauseRoute({
+        platform: 'win32',
+        failClosed: true,
+        session,
+        unreachableReason: () => null,
+        onFallback,
+        afterWrite,
+      });
+      await expect(unadvertised.run(PARAMS)).resolves.toBeUndefined();
+      expect(instruction).not.toHaveBeenCalled();
+      expect(afterWrite).not.toHaveBeenCalled();
+
+      // Unclassified session error propagates unchanged without onFallback or afterWrite.
+      const unexpected = new Error('unclassified-hook-pause-boom');
+      const unclassified = createDaemonHookPauseRoute({
+        platform: 'linux',
+        failClosed: true,
+        session: () => Promise.reject(unexpected),
+        unreachableReason: () => null,
+        onFallback,
+        afterWrite,
+      });
+      await expect(unclassified.run(PARAMS)).rejects.toBe(unexpected);
+      expect(onFallback).not.toHaveBeenCalled();
+      expect(afterWrite).not.toHaveBeenCalled();
+
+      // Post-send fenced lease runs afterWrite and reports may-have-completed.
+      const fencedInstruction = jest.fn(() =>
+        Promise.reject(
+          new CanopyClientError({
+            kind: 'not_found',
+            message: 'The client lease expired.',
+            retry: { kind: 'same_idempotency_key' },
+          }),
+        ),
+      );
+      const fenced = createDaemonHookPauseRoute({
+        platform: 'linux',
+        failClosed: true,
+        session: () =>
+          Promise.resolve(makeDirectClient(fencedInstruction).client),
+        unreachableReason: () => null,
+        afterWrite,
+      });
+      const fencedErr = await fenced
+        .run(PARAMS)
+        .catch((error: unknown) => error);
+      expect(fencedErr).toBeInstanceOf(CanopyOperationError);
+      if (!(fencedErr instanceof CanopyOperationError)) {
+        throw new Error('Expected CanopyOperationError');
+      }
+      expect(fencedErr.payload).toMatchObject({
+        kind: 'unavailable',
+        details: { idempotencyKey: KEY },
+        retry: { kind: 'same_idempotency_key' },
+      });
+      expect(fencedErr.payload.details).toEqual({ idempotencyKey: KEY });
+      expect(afterWrite).toHaveBeenCalledWith(WORKSPACE_ID);
+
+      // Post-send typed refusal maps to ScriptHookSettingsRefusedError without afterWrite.
+      afterWrite.mockClear();
+      const refusedInstruction = jest.fn(() =>
+        Promise.reject(
+          new CanopyClientError({
+            kind: 'not_found',
+            code: 'core.worktree.notFound',
+            message: 'Worktree missing',
+            details: { reason: 'not-found' },
+            retry: { kind: 'never' },
+          }),
+        ),
+      );
+      const refusedRoute = createDaemonHookPauseRoute({
+        platform: 'linux',
+        failClosed: true,
+        session: () =>
+          Promise.resolve(makeDirectClient(refusedInstruction).client),
+        unreachableReason: () => null,
+        afterWrite,
+      });
+      await expect(refusedRoute.run(PARAMS)).rejects.toBeInstanceOf(
+        ScriptHookSettingsRefusedError,
+      );
+      expect(afterWrite).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('production registration (registerDesktopDaemonHookPauseRoute)', () => {
+    const instruction = jest.fn();
+    const connect = jest.fn();
+    const noteFallback = jest.fn();
+    const isLatched = jest.fn<boolean, []>();
+    const afterWriteEffects = jest.fn(() => Promise.resolve());
+    const localCommit = jest.fn();
+    const localWorktreesUpdate = jest.fn();
+    let offered = true;
+    let unregister: (() => void) | undefined;
+
+    function registerForPlatform(
+      platform: 'darwin' | 'linux' | 'win32' | 'unsupported',
+    ): void {
+      unregister?.();
+      if (platform === 'unsupported') {
+        jest.mocked(hostPlatformOperatingSystem).mockImplementationOnce(() => {
+          throw new Error('Unsupported host');
+        });
+      } else {
+        jest.mocked(hostPlatformOperatingSystem).mockReturnValueOnce(platform);
+      }
+      unregister = registerDesktopDaemonHookPauseRoute();
+    }
+
+    beforeEach(() => {
+      offered = true;
+      instruction.mockReset().mockResolvedValue(DAEMON_OUTCOME);
+      const signal = new AbortController().signal;
+      connect.mockReset().mockResolvedValue({
+        client: {
+          instruction,
+          signal,
+          manifest: {
+            has: (kind: string, name: string): boolean =>
+              kind === 'operations' &&
+              offered &&
+              name === 'core.worktree.hooks.setPaused',
+          },
+        },
+      });
+      noteFallback.mockClear();
+      isLatched.mockReset().mockReturnValue(false);
+      afterWriteEffects.mockReset().mockResolvedValue(undefined);
+      localCommit.mockReset().mockRejectedValue(new Error('local-write-ran'));
+      localWorktreesUpdate
+        .mockReset()
+        .mockRejectedValue(new Error('local-worktrees-update-ran'));
+
+      jest
+        .spyOn(daemonAccess, 'getElectronDaemonFilesContext')
+        .mockResolvedValue({
+          authorityId: WINDOW.authorityId,
+          canonicalDataRoot: '/data',
+        });
+      jest
+        .spyOn(daemonAccess, 'getElectronDaemonConnections')
+        .mockImplementation(jest.fn().mockReturnValue({ get: connect }));
+      const health = getElectronDaemonHealth();
+      jest.spyOn(health, 'isLatched').mockImplementation(isLatched);
+      jest.spyOn(health, 'noteFallback').mockImplementation(noteFallback);
+      jest
+        .spyOn(health, 'setConsumerEnabled')
+        .mockImplementation(() => undefined);
+      jest
+        .spyOn(
+          worktreeListAfterWriteEffects,
+          'runWorktreeListAfterWriteEffects',
+        )
+        .mockImplementation(afterWriteEffects);
+      jest
+        .spyOn(w5CommitLogFileStore, 'withW5Commit')
+        .mockImplementation(localCommit);
+      jest
+        .spyOn(workspacePersistence, 'updateWorkspaceWorktrees')
+        .mockImplementation(localWorktreesUpdate);
+    });
+
+    afterEach(() => {
+      unregister?.();
+      unregister = undefined;
+      jest.restoreAllMocks();
+      jest
+        .mocked(hostPlatformOperatingSystem)
+        .mockImplementation(
+          jest.requireActual<typeof CorePlatform>('@canopy/core-platform')
+            .hostPlatformOperatingSystem,
+        );
+    });
+
+    test.each(['darwin', 'linux', 'win32'] as const)(
+      'setWorktreeHooksPaused on %s fails closed on latched, host_unavailable, start_failed, connection_lost and lapsed lease with zero local write and no afterWrite',
+      async (platform) => {
+        registerForPlatform(platform);
+
+        for (const outage of [
+          'latched',
+          'host_unavailable',
+          'start_failed',
+          'connection_lost',
+          'lease_lapsed',
+        ] as const) {
+          noteFallback.mockClear();
+          afterWriteEffects.mockClear();
+          localCommit.mockClear();
+          localWorktreesUpdate.mockClear();
+          connect.mockClear();
+          instruction.mockClear();
+          jest.mocked(daemonAccess.getElectronDaemonFilesContext).mockClear();
+          isLatched.mockReturnValue(outage === 'latched');
+
+          if (outage === 'host_unavailable') {
+            jest
+              .mocked(daemonAccess.getElectronDaemonFilesContext)
+              .mockRejectedValueOnce(new Error('host unavailable'));
+          } else if (
+            outage === 'start_failed' ||
+            outage === 'connection_lost'
+          ) {
+            connect.mockRejectedValueOnce(
+              markUnreachable(new Error(outage), outage),
+            );
+          } else if (outage === 'lease_lapsed') {
+            instruction.mockRejectedValueOnce(
+              new CanopyClientError({
+                kind: 'not_found',
+                message: DAEMON_LEASE_REQUIRED_MESSAGE,
+                retry: { kind: 'never' },
+              }),
+            );
+          }
+
+          const caught = await setWorktreeHooksPaused(
+            REQUEST,
+            undefined,
+            WINDOW,
+          )
+            .then(() => null)
+            .catch((error: unknown) => error);
+          expect(caught).toBeInstanceOf(CanopyOperationError);
+          if (!(caught instanceof CanopyOperationError)) {
+            throw new Error('Expected CanopyOperationError');
+          }
+          expect(caught.payload).toMatchObject({
+            kind: 'unavailable',
+            details: { idempotencyKey: KEY, reason: outage },
+            retry: { kind: 'same_idempotency_key' },
+          });
+          expect(caught.payload.code).toBeUndefined();
+          expect(
+            daemonAccess.getElectronDaemonFilesContext,
+          ).toHaveBeenCalledTimes(outage === 'latched' ? 0 : 1);
+          expect(connect).toHaveBeenCalledTimes(
+            outage === 'latched' || outage === 'host_unavailable' ? 0 : 1,
+          );
+          expect(instruction).toHaveBeenCalledTimes(
+            outage === 'lease_lapsed' ? 1 : 0,
+          );
+          expect(noteFallback.mock.calls).toEqual(
+            outage === 'latched' || outage === 'lease_lapsed'
+              ? []
+              : [['worktree_hook_pauses', outage]],
+          );
+          expect(afterWriteEffects).not.toHaveBeenCalled();
+          expect(localCommit).not.toHaveBeenCalled();
+          expect(localWorktreesUpdate).not.toHaveBeenCalled();
+        }
+      },
+    );
+
+    test('preserves RC bridge, non-window callers via shared window guard, unselected OS, unadvertised daemon and healthy/post-send pauses', async () => {
+      registerForPlatform('linux');
+      isLatched.mockReturnValue(true);
+
+      const remote = remoteBridgeCaller(
+        { controllerDeviceId: 'phone', bridgeId: 7 },
+        WINDOW.grants,
+      );
+      for (const caller of [
+        undefined,
+        remote,
+        { ...WINDOW, interfaceKind: 'portal' as const },
+        {
+          ...WINDOW,
+          interfaceKind: 'mcp' as const,
+          clientInstanceId: 'agent-action:chat',
+        },
+        { ...WINDOW, principalId: 'renderer-window' },
+        { ...WINDOW, authorityId: 'remote-authority' },
+      ]) {
+        await expect(
+          routeWorktreeHookPause(REQUEST, caller),
+        ).resolves.toBeUndefined();
+      }
+      for (const reservedId of MUTATION_FENCE_RESERVED_WORKSPACE_IDS) {
+        await expect(
+          routeWorktreeHookPause(
+            { ...REQUEST, workspaceId: reservedId },
+            WINDOW,
+          ),
+        ).resolves.toBeUndefined();
+      }
+      expect(daemonAccess.getElectronDaemonFilesContext).not.toHaveBeenCalled();
+
+      // Unselected OS stays in process with zero daemon contact.
+      registerForPlatform('unsupported');
+      await expect(
+        routeWorktreeHookPause(REQUEST, WINDOW),
+      ).resolves.toBeUndefined();
+      expect(daemonAccess.getElectronDaemonFilesContext).not.toHaveBeenCalled();
+
+      // Unadvertised daemon stays in process with no send and no afterWrite.
+      registerForPlatform('win32');
+      isLatched.mockReturnValue(false);
+      offered = false;
+      await expect(
+        routeWorktreeHookPause(REQUEST, WINDOW),
+      ).resolves.toBeUndefined();
+      expect(instruction).not.toHaveBeenCalled();
+      expect(afterWriteEffects).not.toHaveBeenCalled();
+
+      // Healthy daemon pause sends once, runs list effects, and runs zero local write.
+      offered = true;
+      const result = await setWorktreeHooksPaused(REQUEST, undefined, WINDOW);
+      expect(result.changed).toBe(true);
+      expect(result.pausedHookKeys).toEqual(['onWorktreeCreate:h-1']);
+      expect(instruction).toHaveBeenCalledTimes(1);
+      expect(afterWriteEffects).toHaveBeenCalledWith(WORKSPACE_ID, [], []);
+      expect(localCommit).not.toHaveBeenCalled();
+      expect(localWorktreesUpdate).not.toHaveBeenCalled();
+
+      // Post-send lost answer runs list effects, refuses as may-have-completed, and runs zero local write.
+      afterWriteEffects.mockClear();
+      instruction.mockRejectedValueOnce(new Error('socket closed'));
+      await expect(
+        setWorktreeHooksPaused(REQUEST, undefined, WINDOW),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          details: { idempotencyKey: KEY },
+          retry: { kind: 'same_idempotency_key' },
+        },
+      });
+      expect(afterWriteEffects).toHaveBeenCalledWith(WORKSPACE_ID, [], []);
+      expect(localCommit).not.toHaveBeenCalled();
+      expect(localWorktreesUpdate).not.toHaveBeenCalled();
+
+      // Pre-send aborted session refuses as connection_lost with zero send, zero afterWrite and zero local write.
+      instruction.mockClear();
+      afterWriteEffects.mockClear();
+      noteFallback.mockClear();
+      const abortController = new AbortController();
+      abortController.abort();
+      connect.mockResolvedValueOnce({
+        client: {
+          instruction,
+          signal: abortController.signal,
+          manifest: {
+            has: (kind: string, name: string): boolean =>
+              kind === 'operations' && name === 'core.worktree.hooks.setPaused',
+          },
+        },
+      });
+      await expect(
+        setWorktreeHooksPaused(REQUEST, undefined, WINDOW),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          details: { idempotencyKey: KEY, reason: 'connection_lost' },
+          retry: { kind: 'same_idempotency_key' },
+        },
+      });
+      expect(instruction).not.toHaveBeenCalled();
+      expect(noteFallback).toHaveBeenCalledWith(
+        'worktree_hook_pauses',
+        'connection_lost',
+      );
+      expect(afterWriteEffects).not.toHaveBeenCalled();
+      expect(localCommit).not.toHaveBeenCalled();
+      expect(localWorktreesUpdate).not.toHaveBeenCalled();
     });
   });
 });

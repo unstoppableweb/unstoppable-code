@@ -242,6 +242,7 @@ const DETAIL_STEPS: ReadonlySet<string> = new Set([
   'platform_unsupported',
   'receipt',
   'receipt_result',
+  'recovery_not_supported',
   'recovery_shape_refused',
   'result_clone',
   'rollback',

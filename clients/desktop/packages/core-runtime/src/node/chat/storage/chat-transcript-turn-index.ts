@@ -35,7 +35,7 @@ import { collectTurnFiles } from './transcript-projection';
 import { isTurnFileRecord } from '@canopy/protocol/turn-files';
 
 export interface IndexedTurn extends Omit<TranscriptTurnSummary, 'before'> {
-  /** Required in persisted version-11 projections, including all-zero turns. */
+  /** Required in persisted version-12 projections, including all-zero turns. */
   outcomes: TurnOutcomeCounts;
   /** Internal receipt correlation, including calls still in the active overlay. */
   deniedToolUseIds: string[];
@@ -46,7 +46,7 @@ export interface IndexedTurn extends Omit<TranscriptTurnSummary, 'before'> {
 }
 
 export interface TranscriptTurnIndex {
-  version: 11;
+  version: 12;
   committedByteLength: number;
   committedMessageCount: number;
   /** Ended-turn projections use exactly the same display helpers as the UI. */
@@ -398,7 +398,7 @@ export function isTranscriptTurnIndex(
 ): value is TranscriptTurnIndex {
   if (
     !isRecord(value) ||
-    value.version !== 11 ||
+    value.version !== 12 ||
     !Number.isSafeInteger(value.committedByteLength) ||
     !Number.isSafeInteger(value.committedMessageCount) ||
     !Array.isArray(value.turns)

@@ -17,13 +17,14 @@ import type { CodeGraphDaemonRoute } from './daemon-code-graph-route';
  * the route.
  */
 export interface DaemonCodeGraphRoute {
+  readonly failClosed?: boolean;
   /** Takes the route for this operation; false once one has taken it. */
   claim(): boolean;
   /** The operation the route took went to the daemon, not in process. */
   servedByDaemon(): void;
   /** A reached daemon refused the operation; its refusal is the answer. */
   refusedByDaemon?(): void;
-  /** The daemon could not be reached, so the operation ran in process. */
+  /** The daemon could not be reached, even if the caller forbids fallback. */
   fellBack?(): void;
 }
 
@@ -66,6 +67,7 @@ export async function withDaemonCodeGraphRoute<T>(
   selected: boolean,
   work: () => Promise<T>,
   settled?: (outcome: DaemonCodeGraphRouteOutcome) => void,
+  options?: { failClosed?: boolean },
 ): Promise<{ value: T; daemon: boolean }> {
   if (!selected) return { value: await work(), daemon: false };
   let claimed = false;
@@ -75,6 +77,7 @@ export async function withDaemonCodeGraphRoute<T>(
   try {
     const value = await routes.run(
       {
+        failClosed: options?.failClosed ?? false,
         claim: () => {
           if (claimed) return false;
           claimed = true;
@@ -115,8 +118,8 @@ export async function daemonCodeGraphRoute(): Promise<CodeGraphDaemonRoute> {
 
 /**
  * A dispatcher handler's daemon branch: an operation the open route may take
- * goes to the daemon, and runs in process only when the daemon can't be
- * reached; any refusal from a reached daemon is the operation's answer.
+ * goes to the daemon. Only an unreachable daemon permits an in-process
+ * retry, and a fail-closed route forbids even that retry.
  * Without `inProcess` (worktree builds, CAN-9905) the operation goes to the
  * daemon with or without a route, and an unreachable daemon is refused as
  * unavailable: it fails closed.
@@ -142,6 +145,7 @@ export async function onDaemonCodeGraphRoute<T>(
     }
   }
   if (claimed) route?.fellBack?.();
-  if (!inProcess) throw codeGraphUnavailableError();
+  if (!inProcess || (claimed && route?.failClosed))
+    throw codeGraphUnavailableError();
   return inProcess();
 }

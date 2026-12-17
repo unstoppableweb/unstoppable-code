@@ -17,6 +17,7 @@ import {
   computeRemoteControlTurnOutcomes,
   countRemoteControlRecoveredFailures,
   getRemoteControlTurnOutcomeSteps,
+  isTurnReplyMessage,
 } from '@canopy/app-state';
 import type { AgentArtifactReceiptV1 } from '@canopy/protocol/agent-artifacts';
 import { AgentSentRunsProvider } from '@canopy/ui-shared';
@@ -564,8 +565,10 @@ function TurnGroupViewImpl({
   const timer = readTurnHeaderTimer(timerData);
   // The reply's Copy button copies the answer, or every reply text when the
   // turn has no final message, under either chat look (CAN-4704).
+  // A person's steer shown among the finals is never reply text (CAN-10308).
   const textOf = (messages: readonly RemoteControlChatMessage[]): string =>
     messages
+      .filter(isTurnReplyMessage)
       .map(replyTextOf)
       .filter((text) => text.trim() !== '')
       .join('\n\n');

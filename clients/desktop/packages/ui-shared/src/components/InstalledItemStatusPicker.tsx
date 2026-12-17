@@ -1,23 +1,18 @@
 'use client';
 
-import { Button } from '../primitives/Button';
-import { useId, useRef, useState, type JSX } from 'react';
+import { useRef, useState, type JSX } from 'react';
 import type {
   InstalledItemStatus,
   InstalledItemTarget,
 } from '@canopy/protocol/installed-items';
-import { CheckIcon, ChevronDownIcon } from '../icons/AppIcons';
 import { InstalledItemStatusGlyphIcon } from '../icons/InstalledItemStatusGlyphIcon';
 import { ItemStateMark, useItemStateMarks } from './ItemStateMark';
 import {
   INSTALLED_ITEM_STATUS_COPY,
   INSTALLED_ITEM_STATUS_ORDER,
-  installedItemStatusDescription,
   type InstalledItemMutationOutcome,
 } from '../lib/installed-item-status';
-import { MenuItem, MenuItemIcon } from '../primitives/MenuItem';
-import { Menu } from '../primitives/Menu';
-import { LoadingSpinner } from '../primitives/LoadingSpinner';
+import { SettingsSelect } from '../primitives/SettingsSelect';
 import { Tooltip } from '../primitives/Tooltip';
 
 /**
@@ -134,83 +129,72 @@ export interface InstalledItemStatusPickerProps {
   /** Why the status cannot change here; shown on hover and focus. */
   readonly disabledReason?: string;
   readonly testId?: string;
-  /** Where the menu opens; a control leading its row opens to the right. */
-  readonly menuPlacement?: 'bottom-right' | 'bottom-left';
-  /** The item's kind, when known, for kind-specific status descriptions. */
+  /** The item's kind: a plugin has no On demand. */
   readonly targetKind?: InstalledItemTarget['kind'];
+  /** Names the listing when one row holds several statuses. */
+  readonly prefix?: string;
 }
 
-/**
- * The picker's trigger shape for a status that cannot change here: no menu
- * and no chevron, and the reason on hover and keyboard focus and as the
- * button's accessible description. The label keeps secondary ink, so it
- * reads at AA contrast (CAN-5309); the control stays inert.
- */
-function DisabledStatusTrigger({
+/** The standard quiet dropdown, off, with its reason on hover and focus. */
+function LockedStatus({
   label,
   ariaLabel,
-  icon,
   reason,
-  status,
   testId,
 }: {
   readonly label: string;
   readonly ariaLabel: string;
-  readonly icon: InstalledItemStatusGlyph;
-  readonly reason: string;
-  readonly status?: InstalledItemStatus;
+  readonly reason?: string;
   readonly testId: string;
 }): JSX.Element {
-  const reasonId = useId();
   return (
-    <Tooltip label={reason} clamp={false}>
-      <Button
-        variant="ghost"
-        size="compact"
-        touchArea="contained"
-        readOnlyAppearance
-        data-testid={testId}
-        data-status={status}
-        aria-label={ariaLabel}
-        aria-disabled="true"
-        aria-describedby={reasonId}
-      >
-        <InstalledItemStatusIndicator status={icon} />
-        <span className="fg-secondary">{label}</span>
-        {/* Holds the chevron's place, so labels line up with live pickers. */}
-        <span className="w-3 shrink-0" aria-hidden />
-        <span id={reasonId} className="sr-only">
-          {reason}
-        </span>
-      </Button>
+    <Tooltip label={reason} clamp={false} disabled={!reason}>
+      <span className="flex shrink-0">
+        <SettingsSelect<string>
+          appearance="quiet"
+          // The tooltip describes the trigger, so the reason is read on focus.
+          aria-label={ariaLabel}
+          data-testid={testId}
+          readOnly
+          value={label}
+          options={[{ value: label, label }]}
+          onValueChange={(): void => undefined}
+        />
+      </span>
     </Tooltip>
   );
 }
 
 /**
- * A row whose status cannot be read: the same control shape as the picker,
- * disabled, with the reason in its tooltip.
+ * A row whose status cannot be read, or has none to set: the same dropdown
+ * as the picker, off, with the reason in its tooltip.
  */
 export function InstalledItemStatusUnavailable({
   itemName,
   reason,
+  label = 'Unavailable',
   testId = 'installed-item-status-unavailable',
 }: {
   readonly itemName: string;
-  readonly reason: string;
+  readonly reason?: string;
+  readonly label?: string;
   readonly testId?: string;
 }): JSX.Element {
   return (
-    <DisabledStatusTrigger
-      label="Unavailable"
-      ariaLabel={`Status for ${itemName}: Unavailable`}
-      icon="unavailable"
+    <LockedStatus
+      label={label}
+      ariaLabel={`Status for ${itemName}: ${label}`}
       reason={reason}
       testId={testId}
     />
   );
 }
 
+/**
+ * Always on / On demand / Disabled for one installed item (CAN-4255): the
+ * standard quiet dropdown. Pure display: the host owns the status and the
+ * write. A status that cannot change keeps the control, off, with its reason.
+ */
 export function InstalledItemStatusPicker({
   itemName,
   status,
@@ -218,115 +202,48 @@ export function InstalledItemStatusPicker({
   busy = false,
   disabledReason,
   testId = 'installed-item-status-picker',
-  menuPlacement = 'bottom-right',
   targetKind,
+  prefix,
 }: InstalledItemStatusPickerProps): JSX.Element {
-  const [open, setOpen] = useState(false);
   const feedback = useInstalledItemStatusFeedback(() => status);
-  const triggerRef = useRef<HTMLButtonElement>(null);
   const copy = INSTALLED_ITEM_STATUS_COPY[status];
-  const interactive = onChange !== undefined && disabledReason === undefined;
   const label = `Status for ${itemName}: ${copy.label}`;
-
-  if (disabledReason !== undefined)
+  if (disabledReason !== undefined || onChange === undefined)
     return (
-      <DisabledStatusTrigger
+      <LockedStatus
         label={copy.label}
         ariaLabel={label}
-        icon={status}
-        status={status}
         reason={disabledReason}
         testId={testId}
       />
     );
-  if (!interactive) {
-    return (
-      <Button
-        variant="ghost"
-        size="compact"
-        touchArea="contained"
-        readOnlyAppearance
-        data-testid={testId}
-        data-status={status}
-        aria-label={label}
-        aria-disabled="true"
-      >
-        <InstalledItemStatusIndicator status={status} />
-        {copy.label}
-      </Button>
-    );
-  }
-
   return (
     <>
-      <Button
-        variant="ghost"
-        size="compact"
-        touchArea="contained"
-        ref={triggerRef}
-        data-testid={testId}
-        data-status={status}
+      <SettingsSelect<InstalledItemStatus>
+        appearance="quiet"
         aria-label={label}
-        aria-haspopup="menu"
-        aria-expanded={open}
-        aria-busy={busy || undefined}
-        // `aria-disabled`, not `disabled`: focus returns here after a pick,
-        // and a disabled button would drop it to the page.
-        aria-disabled={busy || undefined}
-        onClick={(): void => setOpen((value) => !value)}
-      >
-        {busy ? (
-          <LoadingSpinner sizePx={14} decorative />
-        ) : (
-          <InstalledItemStatusIndicator status={status} />
-        )}
-        {copy.label}
-        <ChevronDownIcon size="sm" aria-hidden className="fg-tertiary" />
-      </Button>
-      <Menu
-        open={open}
-        onOpenChange={setOpen}
-        anchorRef={triggerRef}
-        placement={menuPlacement}
-        data-testid={`${testId}-menu`}
-        aria-label={`Status for ${itemName}`}
-        className="w-64"
-      >
-        {INSTALLED_ITEM_STATUS_ORDER.map((option) => {
-          const optionCopy = INSTALLED_ITEM_STATUS_COPY[option];
-          const selected = option === status;
-          return (
-            <MenuItem
-              key={option}
-              role="menuitemradio"
-              aria-checked={selected}
-              multiline
-              data-testid={`${testId}-option-${option}`}
-              onClick={(): void => {
-                setOpen(false);
-                // Display is scope-effective; the same choice can still save
-                // a different global intent than the project it inherits.
-                feedback.choose('item', targetKind, option, onChange);
-              }}
-            >
-              <MenuItemIcon>
-                <InstalledItemStatusIndicator status={option} />
-              </MenuItemIcon>
-              <span className="min-w-0 flex-1">
-                <span className="block font-medium fg-primary">
-                  {optionCopy.label}
-                </span>
-                <span className="block text-xs fg-tertiary">
-                  {installedItemStatusDescription(option, targetKind)}
-                </span>
-              </span>
-              <MenuItemIcon>
-                {selected && <CheckIcon size="sm" aria-hidden />}
-              </MenuItemIcon>
-            </MenuItem>
-          );
-        })}
-      </Menu>
+        data-testid={testId}
+        prefix={prefix}
+        busy={busy}
+        value={status}
+        options={INSTALLED_ITEM_STATUS_ORDER.filter(
+          // A harness loads every enabled plugin, so a plugin has no On
+          // demand; one already set that way keeps showing it.
+          (option) =>
+            option !== 'available' ||
+            targetKind !== 'plugin' ||
+            status === 'available',
+        ).map((option) => ({
+          value: option,
+          ...INSTALLED_ITEM_STATUS_COPY[option],
+        }))}
+        // Display is scope-effective; the same choice can still save a
+        // different global intent than the project it inherits.
+        reportSameValue
+        onValueChange={(next): void =>
+          feedback.choose('item', targetKind, next, onChange)
+        }
+      />
       {feedback.message !== null && (
         <span
           role="status"

@@ -147,12 +147,6 @@ export const DAEMON_CHAT_SCOPE_MAX_FENCES = 256;
 /** How many keyed results, and ended fence ids, the module remembers. */
 const MAX_REMEMBERED = 4_096;
 
-/** The chat storage a wipe or flush writes. */
-const CHAT_WRITE_NAMESPACES = [
-  'chat_storage_v2',
-  'chat_storage_manifests',
-] as const;
-
 type ScopeKey = { readonly projectId: string; readonly worktreeId: string };
 type FenceKind = 'service' | 'storage';
 
@@ -1103,20 +1097,44 @@ export class ChatScopeFenceRegistry {
   }
 }
 
-/** Refuses unless the ownership rows let the daemon write chat storage. */
+/**
+ * Refuses unless the ownership rows let the daemon write the chat storage a
+ * wipe or flush writes. Each row is named by literal, so the agent host
+ * namespace scan sees this writer's guards (CAN-9909 S4-I).
+ */
 function requireDaemonChatWriter(
   ownership: readonly StorageOwnershipRow[],
 ): void {
-  for (const namespace of CHAT_WRITE_NAMESPACES)
-    requireDaemonNamespaceWriter(ownership, namespace);
+  refuseUnlessAllowed(
+    evaluateStorageWrite('chat_storage_v2', 'daemon', ownership),
+    'chat_storage_v2',
+  );
+  refuseUnlessAllowed(
+    evaluateStorageWrite('chat_storage_manifests', 'daemon', ownership),
+    'chat_storage_manifests',
+  );
 }
 
-/** Refuses unless the ownership rows let the daemon write `namespace`. */
+/**
+ * Refuses unless the ownership rows let the daemon write `namespace`, one of
+ * the unserved locations' rows only: an agent host row is checked by literal.
+ */
 function requireDaemonNamespaceWriter(
   ownership: readonly StorageOwnershipRow[],
+  namespace: UnservedLocationNamespace,
+): void {
+  refuseUnlessAllowed(
+    evaluateStorageWrite(namespace, 'daemon', ownership),
+    namespace,
+  );
+}
+
+/** The ownership refusal, for a write decision the rows did not allow. */
+function refuseUnlessAllowed(
+  decision: { readonly allowed: boolean },
   namespace: string,
 ): void {
-  if (!evaluateStorageWrite(namespace, 'daemon', ownership).allowed)
+  if (!decision.allowed)
     throw unavailable(
       'ownership',
       'The daemon does not write chat storage under the current ownership rows.',
@@ -1166,12 +1184,45 @@ function assertLocationProject(
     );
 }
 
-const LOCATION_NAMESPACES: Record<CoreChatStorageLocation['kind'], string> = {
+/** The rows of the locations the daemon does not serve. */
+const UNSERVED_LOCATION_NAMESPACES = {
   archivedContainer: 'archived_containers',
   splitRecovery: 'split_recovery',
-  staging: 'chat_import_staging',
   standaloneHistory: 'standalone_chat_legacy',
-};
+} as const satisfies Record<
+  Exclude<CoreChatStorageLocation['kind'], 'staging'>,
+  string
+>;
+type UnservedLocationNamespace =
+  (typeof UNSERVED_LOCATION_NAMESPACES)[keyof typeof UNSERVED_LOCATION_NAMESPACES];
+
+/**
+ * Refuses unless `location` is host-owned staging and the ownership rows let
+ * the daemon write it, before any staging directory is made or removed. The
+ * staging row is named by literal, so the agent host namespace scan sees this
+ * writer (CAN-9909 S4-I). Any other location still refuses on its own row
+ * first, then as unserved.
+ */
+function requireDaemonStagingWriter<
+  L extends { readonly kind: CoreChatStorageLocation['kind'] },
+>(
+  ownership: readonly StorageOwnershipRow[],
+  location: L,
+): asserts location is Extract<L, { readonly kind: 'staging' }> {
+  const kind: CoreChatStorageLocation['kind'] = location.kind;
+  if (kind === 'staging') {
+    refuseUnlessAllowed(
+      evaluateStorageWrite('chat_import_staging', 'daemon', ownership),
+      'chat_import_staging',
+    );
+    return;
+  }
+  requireDaemonNamespaceWriter(ownership, UNSERVED_LOCATION_NAMESPACES[kind]);
+  throw unavailable(
+    'location_unserved',
+    'The daemon does not serve this storage location.',
+  );
+}
 
 function isInside(root: string, candidate: string): boolean {
   const rel = relative(root, candidate);
@@ -1193,6 +1244,59 @@ async function assertNoLinks(directory: string, depth: number): Promise<void> {
       await assertNoLinks(path, depth - 1);
     } else if (!stats.isFile()) throw importInvalid();
   }
+}
+
+/**
+ * Makes the chat import staging parent (`workspaces/<projectId>` under the
+ * data root) one real directory at a time, and refuses before any staging
+ * directory is made if a part of it is a link or not a directory, or if it
+ * resolves outside the data root. A scope's own confinement checks that
+ * scope's storage root, which for an app-managed scope (`app-workspaces`) is
+ * not this parent (CAN-9909 S4-I).
+ */
+export async function confineDaemonChatStagingParent(
+  dataRoot: string,
+  projectId: string,
+): Promise<string> {
+  const unconfined = (cause?: unknown): CanopyOperationError =>
+    new CanopyOperationError(
+      {
+        kind: 'failed_precondition',
+        message: 'The staging location is not confined to the data root.',
+        details: { reason: 'staging_unconfined' },
+        retry: { kind: 'never' },
+      },
+      cause,
+    );
+  const root = resolve(dataRoot);
+  let parent = root;
+  for (const part of ['workspaces', projectId]) {
+    parent = join(parent, part);
+    let stats: Awaited<ReturnType<typeof lstat>> | undefined;
+    try {
+      stats = await lstat(parent);
+    } catch (error) {
+      if (Reflect.get(Object(error), 'code') !== 'ENOENT')
+        throw unconfined(error);
+    }
+    if (stats === undefined) {
+      try {
+        // Not recursive: each part is made, then checked, on its own.
+        await mkdir(parent);
+      } catch (error) {
+        if (Reflect.get(Object(error), 'code') !== 'EEXIST')
+          throw unconfined(error);
+      }
+      stats = await lstat(parent);
+    }
+    if (stats.isSymbolicLink() || !stats.isDirectory()) throw unconfined();
+  }
+  const [realParent, realData] = await Promise.all([
+    realpath(parent),
+    realpath(root),
+  ]);
+  if (!isInside(realData, realParent)) throw unconfined();
+  return parent;
 }
 
 /** The repository's refusals, as their typed operation errors. */
@@ -1479,15 +1583,7 @@ export function createDaemonChatScopeModule(
 
   /** A location this host resolves: host-owned staging only. */
   const resolveLocation = (location: CoreChatStorageLocation): string => {
-    requireDaemonNamespaceWriter(
-      options.ownership,
-      LOCATION_NAMESPACES[location.kind],
-    );
-    if (location.kind !== 'staging')
-      throw unavailable(
-        'location_unserved',
-        'The daemon does not serve this storage location.',
-      );
+    requireDaemonStagingWriter(options.ownership, location);
     return stagingRoot(location.projectId, location.stagingId);
   };
 
@@ -1808,15 +1904,7 @@ export function createDaemonChatScopeModule(
       try {
         assertLocationProject(params.scope, params.destination);
         requireDaemonWriter();
-        requireDaemonNamespaceWriter(
-          options.ownership,
-          LOCATION_NAMESPACES[params.destination.kind],
-        );
-        if (params.destination.kind !== 'staging')
-          throw unavailable(
-            'location_unserved',
-            'The daemon does not serve this storage location.',
-          );
+        requireDaemonStagingWriter(options.ownership, params.destination);
         const { repository, fences } = requireHost();
         await confine(params.scope);
         const { projectId } = params.destination;
@@ -1833,8 +1921,11 @@ export function createDaemonChatScopeModule(
             )
               throw tooLarge();
             const stagingId = randomUUID();
+            await confineDaemonChatStagingParent(options.dataRoot, projectId);
             const root = stagingRoot(projectId, stagingId);
-            await mkdir(root, { recursive: true });
+            // Not recursive: the parent was just confined, and a fresh id
+            // never names an existing entry.
+            await mkdir(root);
             let captured: ReturnType<typeof idsOf>;
             try {
               captured = idsOf(

@@ -1,7 +1,12 @@
 import { join } from 'node:path';
 import type { RuntimeModule } from '@canopy/core-runtime';
 import type { DaemonCloudAccountServices } from '@canopy/core-runtime/node/cloud-account/daemon';
-import { createCoreOrgProjectCatalogModule } from '@canopy/core-runtime/node/org-projects/catalog-service';
+import {
+  createCoreOrgProjectCatalogModule,
+  createOrgProjectCatalogService,
+  type OrgProjectCatalogDeps,
+  type OrgProjectCatalogService,
+} from '@canopy/core-runtime/node/org-projects/catalog-service';
 import type { DaemonWorkspaceContextStore } from '@canopy/core-runtime/node/workspace/daemon-workspace-context';
 
 /*
@@ -14,9 +19,13 @@ export function createDaemonOrgProjectCatalogModule(options: {
   readonly workspaceContext: DaemonWorkspaceContextStore;
   readonly dataRoot: string;
   readonly os: string | null;
-}): RuntimeModule {
+}): {
+  readonly module: RuntimeModule;
+  /** The catalog the daemon's org project links read (CAN-10302). */
+  readonly service: Pick<OrgProjectCatalogService, 'peek'>;
+} {
   const { cloudAccount, workspaceContext } = options;
-  return createCoreOrgProjectCatalogModule({
+  const deps: OrgProjectCatalogDeps = {
     root: join(options.dataRoot, 'org-project-catalog'),
     requests: cloudAccount.requests,
     capabilities: async () => {
@@ -36,5 +45,7 @@ export function createDaemonOrgProjectCatalogModule(options: {
         listener(event.context);
       }),
     rename: { platform: options.os },
-  });
+  };
+  const service = createOrgProjectCatalogService(deps);
+  return { module: createCoreOrgProjectCatalogModule(deps, service), service };
 }

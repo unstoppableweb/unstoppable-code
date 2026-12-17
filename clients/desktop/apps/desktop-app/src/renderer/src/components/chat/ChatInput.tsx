@@ -337,11 +337,9 @@ import {
 import { useTerminalComposerMode } from '@canopy/ui-app/code/composer/terminal-mode';
 import {
   OnboardingTipSlot,
-  SteerByDefaultTip,
-  useSteerByDefaultTipLatch,
+  useFirstSteerNoteArming,
   type OnboardingTipContext,
 } from '@canopy/ui-app/onboarding-tips';
-import { SendWhileRunningTipToggle } from '@/components/settings/SendWhileRunningSettingsRow';
 import type { OnboardingTipId } from '@canopy/protocol/onboarding-tips';
 import { runCommandInTerminal } from '@canopy/ui-app/script-actions/run-command-in-terminal';
 import {
@@ -4417,6 +4415,9 @@ function ChatInputContent({
   // Whether a send now asks to steer the running turn or waits in the queue
   // (CAN-7353). Only this composer's own native send carries the request.
   const runningTurnSendChoice = useRunningTurnSendChoice();
+  const noteSteeredSend = useFirstSteerNoteArming(
+    runningTurnSendChoice.steerByDefaultEnabled,
+  );
   const runningTurnSendMode = useChatTabRenderState(
     composerChatTarget,
     (entry) =>
@@ -7666,6 +7667,9 @@ function ChatInputContent({
       !onSendMessage && !editingState && !isTerminalMode && attachmentTarget
         ? composerSteerIntent(useChatStore.getState(), attachmentTarget, way)
         : undefined;
+    // Only Enter follows the person's choice, so only its steer is "steered
+    // by default" and may carry the first-steer note (CAN-10306).
+    const steersByDefault = steerIntent !== undefined && way === 'enter';
 
     const submission = pendingSendRef.current.then(async (): Promise<void> => {
       // A paired send pressed before an account switch or an unpair touches
@@ -7945,6 +7949,7 @@ function ChatInputContent({
         // refusal, so a no-billing abort can hand this submission back
         // (CAN-5348). The newest user message now predates this turn.
         const recoveryUserMessageId = crypto.randomUUID();
+        if (steersByDefault) noteSteeredSend(recoveryUserMessageId);
         const recoveryGeneration =
           recoveryKey && attachmentTarget
             ? composerRecoveryStore.record(
@@ -8109,6 +8114,7 @@ function ChatInputContent({
     );
   }, [
     showDraftPromotionProblem,
+    noteSteeredSend,
     botsEnabled,
     billingSendBlocked,
     cloudUploading,
@@ -9904,24 +9910,6 @@ function ChatInputContent({
     composerRootRef,
     composerShortcutsEnabled && !isEditingQueued && !readOnly,
   );
-  // The one-time heads-up that this send steers the running turn, with the
-  // same "When a turn is running" picker Settings shows (CAN-7355).
-  const steerByDefaultTipLatch = useSteerByDefaultTipLatch();
-  const renderSteerByDefaultTip = (
-    appearance: 'drawer' | 'notice',
-  ): JSX.Element | null =>
-    composerChatTarget === null ? null : (
-      <SteerByDefaultTip
-        chatTargetKey={`${composerChatTarget.projectId}/${composerChatTarget.worktreeId}/${composerChatTarget.chatId}`}
-        latch={steerByDefaultTipLatch}
-        runningTurnSendMode={runningTurnSendMode}
-        steerByDefaultEnabled={runningTurnSendChoice.steerByDefaultEnabled}
-        canSend={draftHasSendableContent}
-        active={hintActivity.active}
-        toggle={<SendWhileRunningTipToggle />}
-        appearance={appearance}
-      />
-    );
   const hint = usePlanModeSuggestion({
     suggestionsClaimApi: useSuggestionsClaimApi(),
     text: serializedDraft.text,
@@ -11401,7 +11389,6 @@ function ChatInputContent({
                   it shows. */}
               <ComposerNoticeClaimed>
                 <PlanModeHint hint={hint} appearance="notice" />
-                {renderSteerByDefaultTip('notice')}
                 <GitHubStarPrompt
                   prompt={starPrompt}
                   appName={brandText.appName}
@@ -11475,7 +11462,6 @@ function ChatInputContent({
       {!compactQueue && !isEditingQueued && (
         <ComposerDrawer edge="top" data-testid="chat-input-composer-drawer">
           <PlanModeHint hint={hint} />
-          {renderSteerByDefaultTip('drawer')}
           <GitHubStarPrompt
             prompt={starPrompt}
             appName={brandText.appName}

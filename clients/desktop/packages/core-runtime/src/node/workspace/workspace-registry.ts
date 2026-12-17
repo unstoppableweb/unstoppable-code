@@ -224,6 +224,27 @@ export function isCoworkWorkspace(id: string): boolean {
   );
 }
 
+const TYPED_STEER_WORKSPACE_TYPES: ReadonlySet<WorkspaceType> = new Set([
+  'cowork',
+  'single-repo',
+  'multi-repo',
+]);
+
+/**
+ * Whether a person's typed send in `id`'s chats may steer a running turn
+ * (CAN-10287): a Cowork chat or a worktree chat of a Code project. An
+ * allow-list of registered types, so Bot, App Advisor, Code Review, plan and
+ * other sentinel scopes, which are never registered, are not admitted here;
+ * the queue service admits the Orchestrator on its own (CAN-8542).
+ */
+export function isTypedSteerWorkspace(id: string): boolean {
+  const type = workspaceTypes.get(id);
+  return (
+    id === STANDALONE_CHAT_PROJECT_ID ||
+    (type !== undefined && TYPED_STEER_WORKSPACE_TYPES.has(type))
+  );
+}
+
 /**
  * Whether an id addresses a workspace whose chats are grouped into Work
  * Entries. Bots are intentionally not treated as cowork: they share the entry

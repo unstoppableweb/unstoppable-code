@@ -63,6 +63,10 @@ export interface WorkEntryRegistryCodec<Row extends WorkEntryRegistryRow> {
   serialize(file: WorkEntryRegistryFile<Row>): string;
 }
 
+type PrepareRegistryWrite = (
+  createParent?: () => Promise<void>,
+) => Promise<void>;
+
 export interface WorkEntryRepositoryPorts<Row extends WorkEntryRegistryRow> {
   registryPath(workspaceId: string): string;
   io: WorkEntryRegistryIo;
@@ -73,6 +77,15 @@ export interface WorkEntryRepositoryPorts<Row extends WorkEntryRegistryRow> {
   onListChanged?(workspaceId: string): void;
   /** Runs before every install; throws to refuse the writer. */
   assertWriter(): void;
+  /**
+   * The cross-process registry lock (CAN-9912 P0): runs each transaction in
+   * its queue slot holding it. `prepareWrite` throws before an install
+   * or a removal the lock's state refuses (a folder that is gone).
+   */
+  lock?<T>(
+    workspaceId: string,
+    work: (prepareWrite: PrepareRegistryWrite) => Promise<T>,
+  ): Promise<T>;
 }
 
 export interface WorkEntryRegistryTransaction<
@@ -220,6 +233,7 @@ export function createWorkEntryRepository<Row extends WorkEntryRegistryRow>(
     serialize: () => string | Uint8Array,
     reconciliation: WorkEntryRegistryReconciliation<Row> | undefined,
     assertCanCommit: (() => void) | undefined,
+    prepareWrite: PrepareRegistryWrite,
     onInstalled?: () => void,
   ): Promise<void> {
     const path = ports.registryPath(workspaceId);
@@ -230,7 +244,8 @@ export function createWorkEntryRepository<Row extends WorkEntryRegistryRow>(
       await reconciliation?.beforeWrite?.();
       prepared = true;
       assertAdmitted(workspaceId);
-      await io.mkdirParent(path);
+      await prepareWrite(() => io.mkdirParent(path));
+      assertAdmitted(workspaceId);
       await io.writeFile(tempPath, serialize());
       const assertCanInstall = (): void => {
         assertAdmitted(workspaceId);
@@ -261,7 +276,8 @@ export function createWorkEntryRepository<Row extends WorkEntryRegistryRow>(
   async function write(
     workspaceId: string,
     data: WorkEntryRegistryFile<Row>,
-    options?: WorkEntryRegistryWriteOptions,
+    options: WorkEntryRegistryWriteOptions | undefined,
+    prepareWrite: PrepareRegistryWrite,
   ): Promise<void> {
     assertAdmitted(workspaceId);
     ports.assertWriter();
@@ -280,6 +296,7 @@ export function createWorkEntryRepository<Row extends WorkEntryRegistryRow>(
       () => codec.serialize(file),
       reconciliation,
       options?.assertCanCommit,
+      prepareWrite,
       onInstalled && ((): void => onInstalled(file.entries)),
     );
     try {
@@ -300,14 +317,17 @@ export function createWorkEntryRepository<Row extends WorkEntryRegistryRow>(
     }
   }
 
-  function transact<T>(
+  function transactInSlot<T>(
     workspaceId: string,
-    fn: (tx: WorkEntryRegistryTransaction<Row>) => Promise<T>,
+    fn: (
+      tx: WorkEntryRegistryTransaction<Row>,
+      prepareWrite: PrepareRegistryWrite,
+    ) => Promise<T>,
     options?: WorkEntryRevisionGuard,
   ): Promise<T> {
     if (retired.has(workspaceId))
       return Promise.reject(workEntryProjectDeletedError(workspaceId));
-    const run = async (): Promise<T> => {
+    const run = async (prepareWrite: PrepareRegistryWrite): Promise<T> => {
       let primed: WorkEntryRegistryFile<Row> | undefined;
       const expected = options?.expectedRevision;
       if (expected !== undefined) {
@@ -321,26 +341,40 @@ export function createWorkEntryRepository<Row extends WorkEntryRegistryRow>(
           );
         primed = current.file;
       }
-      return fn({
-        read: async () => {
-          const file = primed ?? (await readStrict(workspaceId));
-          primed = undefined;
-          return file;
+      return fn(
+        {
+          read: async () => {
+            const file = primed ?? (await readStrict(workspaceId));
+            primed = undefined;
+            return file;
+          },
+          write: (file, writeOptions) =>
+            write(workspaceId, file, writeOptions, prepareWrite),
+          assertAdmitted: () => assertAdmitted(workspaceId),
+          removeRegistry: async () => {
+            assertAdmitted(workspaceId);
+            await prepareWrite();
+            assertAdmitted(workspaceId);
+            ports.assertWriter();
+            await io.unlink(ports.registryPath(workspaceId));
+          },
+          invalidateOnSettle: () => {
+            failedWriteInvalidations.add(workspaceId);
+          },
         },
-        write: (file, writeOptions) => write(workspaceId, file, writeOptions),
-        assertAdmitted: () => assertAdmitted(workspaceId),
-        removeRegistry: async () => {
-          assertAdmitted(workspaceId);
-          ports.assertWriter();
-          await io.unlink(ports.registryPath(workspaceId));
-        },
-        invalidateOnSettle: () => {
-          failedWriteInvalidations.add(workspaceId);
-        },
-      });
+        prepareWrite,
+      );
     };
+    // Queue slot first, then the cross-process lock, so this process's own
+    // writers never contend for the lockfile.
+    const locked = (): Promise<T> =>
+      ports.lock
+        ? ports.lock(workspaceId, run)
+        : run(async (createParent) => {
+            await createParent?.();
+          });
     const previous = queues.get(workspaceId) ?? Promise.resolve();
-    const next = previous.then(run, run).finally(() => {
+    const next = previous.then(locked, locked).finally(() => {
       if (
         failedWriteInvalidations.delete(workspaceId) &&
         !retired.has(workspaceId)
@@ -355,6 +389,14 @@ export function createWorkEntryRepository<Row extends WorkEntryRegistryRow>(
       });
     queues.set(workspaceId, settled);
     return next;
+  }
+
+  function transact<T>(
+    workspaceId: string,
+    fn: (tx: WorkEntryRegistryTransaction<Row>) => Promise<T>,
+    options?: WorkEntryRevisionGuard,
+  ): Promise<T> {
+    return transactInSlot(workspaceId, (tx) => fn(tx), options);
   }
 
   async function reorderInSlot(
@@ -478,7 +520,7 @@ export function createWorkEntryRepository<Row extends WorkEntryRegistryRow>(
         return true;
       }),
     installRaw: (workspaceId, bytes, options) =>
-      transact(workspaceId, async () => {
+      transactInSlot(workspaceId, async (_tx, prepareWrite) => {
         // Decoded as readFile(path, 'utf8') does; the bytes install as given.
         codec.parse(
           new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes),
@@ -486,7 +528,13 @@ export function createWorkEntryRepository<Row extends WorkEntryRegistryRow>(
         assertAdmitted(workspaceId);
         ports.assertWriter();
         await options?.beforeInstall?.();
-        await install(workspaceId, () => bytes, undefined, undefined);
+        await install(
+          workspaceId,
+          () => bytes,
+          undefined,
+          undefined,
+          prepareWrite,
+        );
       }),
     retire(workspaceId) {
       retired.add(workspaceId);

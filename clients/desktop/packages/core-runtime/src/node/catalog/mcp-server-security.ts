@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import {
   isMcpServerCommandAllowed,
   mcpServerCommandRefusal,
@@ -8,6 +7,7 @@ import {
   type McpServerDefinitionData,
 } from '@canopy/protocol/mcp-servers';
 import type { CatalogMcpServerFileView } from '@canopy/protocol/canopy-core';
+import { storedSecretRef } from '../execution-secrets/stored-secret-ref';
 
 export const SAFE_MCP_SERVER_ID_RE = /^[a-f0-9-]+$/;
 
@@ -219,10 +219,6 @@ export class McpStoredSecretError extends Error {
   }
 }
 
-const REF_PREFIX = 'ssr1_';
-const STORED_SECRET_DOMAIN = 'canopy.stored-secret.v1';
-const MCP_SERVER_SECRET_FAMILY = 'mcp.server';
-
 function isStoredSecretValue(value: unknown): value is McpStoredSecretValue {
   return (
     typeof value === 'object' &&
@@ -234,24 +230,16 @@ function isStoredSecretValue(value: unknown): value is McpStoredSecretValue {
   );
 }
 
-export function mcpStoredSecretRef(serverId: string, slot: string): string {
-  const digest = createHash('sha256')
-    .update(
-      [STORED_SECRET_DOMAIN, MCP_SERVER_SECRET_FAMILY, serverId, slot].join(
-        '\0',
-      ),
-    )
-    .digest('base64url');
-  return `${REF_PREFIX}${digest}`;
-}
-
 function toStoredSecretValue(
   serverId: string,
   slot: string,
   value: string,
 ): McpSecretValueInput {
   if (value.length === 0) return '';
-  return { kind: 'stored-secret', ref: mcpStoredSecretRef(serverId, slot) };
+  return {
+    kind: 'stored-secret',
+    ref: storedSecretRef('mcp.server', serverId, slot),
+  };
 }
 
 function urlOrigin(url: string | undefined): string | null {
@@ -293,9 +281,12 @@ function configDestination<S>(
     : httpDestination(definition);
 }
 
+/** The OAuth client secret's slot; it stays with the OAuth client and is never an execution secret (CAN-4125). */
+export const MCP_OAUTH_CLIENT_SECRET_SLOT = 'definition/oauth/clientSecret';
+
 const SECRET_SLOTS = {
   header: (name: string): string => `definition/headers/${name}`,
-  clientSecret: 'definition/oauth/clientSecret',
+  clientSecret: MCP_OAUTH_CLIENT_SECRET_SLOT,
   envVar: (configId: string, key: string): string =>
     `config/${configId}/envVars/${key}`,
   extraHeader: (configId: string, name: string): string =>
@@ -489,6 +480,13 @@ function collectStoredSlots(server: McpServerData): StoredSecretSlot[] {
   return result;
 }
 
+/** Every stored-secret slot the server holds, with its value, as main's `mcpServerStoredSecretSlots`. */
+export function mcpServerStoredSecretSlots(
+  server: McpServerData,
+): readonly { readonly slot: string; readonly value: string }[] {
+  return collectStoredSlots(server);
+}
+
 export function resolveMcpServerSecretInputs(
   serverId: string,
   next: McpServerDataView,
@@ -501,7 +499,7 @@ export function resolveMcpServerSecretInputs(
   if (current) {
     for (const stored of collectStoredSlots(current)) {
       if (stored.value.length > 0) {
-        byRef.set(mcpStoredSecretRef(serverId, stored.slot), stored);
+        byRef.set(storedSecretRef('mcp.server', serverId, stored.slot), stored);
       }
     }
   }

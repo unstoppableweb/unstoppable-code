@@ -5,7 +5,10 @@ import {
 } from './electron-daemon-runtime-client';
 import type { CloudAccountDaemonRoute } from './daemon-cloud-account-cutover';
 import { CLOUD_ACCOUNT_AUTHORITY_COMPOSITION_SELECTED } from '@canopy/core-runtime/node/cloud-account/activation';
-import { logMainProcessError } from '../lib/main-process-logging';
+import {
+  logMainProcessError,
+  logMainProcessInfo,
+} from '../lib/main-process-logging';
 import {
   createCloudAccountOwnerClaim,
   ensureCloudAccountPeerSession,
@@ -255,10 +258,12 @@ async function launchTrusted(
   signal: AbortSignal,
   opened?: (connection: ElectronDaemonTransport) => void,
   beforeDial?: (signal: AbortSignal) => Promise<void>,
+  spawned?: () => void,
 ): Promise<ElectronDaemonClient> {
   const pending = attachOrStartCanopyDaemon({
     ...trusted.launch,
     signal,
+    ...(spawned && { onSpawn: spawned }),
     attach: (endpoint, setup) =>
       connectTrusted(trusted, endpoint, setup, opened, beforeDial),
     dispose: (connected) => connected.close(),
@@ -271,6 +276,32 @@ async function launchTrusted(
   } finally {
     launches.delete(pending);
   }
+}
+
+/**
+ * CAN-9855: whether a daemon this process spawned is still starting after its
+ * launch ran out of time, within the host's bound. The next launch adopts it
+ * instead of spawning; past the bound it is replaced by a prepared spawn.
+ */
+export function isElectronDaemonStarting(): boolean {
+  return (
+    resolvedHost?.launch.ports.supervisor.retainedDaemon?.()?.expired === false
+  );
+}
+
+/** Stops a retained, still-starting daemon (quit, W5 recovery); never a committed one. */
+async function stopRetainedDaemon(): Promise<void> {
+  const supervisor = resolvedHost?.launch.ports.supervisor;
+  const starting = supervisor?.retainedDaemon?.();
+  if (!supervisor || !starting) return;
+  await supervisor
+    .terminateDaemon(starting.daemon, AbortSignal.timeout(5_000))
+    .catch((error: unknown) =>
+      logMainProcessError(
+        '[electron-daemon-access] retained daemon stop failed',
+        error,
+      ),
+    );
 }
 
 /** Settles when every launch settles, or rejects when `signal` aborts. */
@@ -362,13 +393,28 @@ function getHost(): Promise<ElectronDaemonHost> {
   if (host) return host;
   const inputs = w5LaunchInputs();
   // Off main's thread; no migration facts never stops the launch.
-  const pending = packagedDaemonMigration()
+  const pending = packagedDaemonMigration({
+    // CAN-9055: why this launch does or doesn't migrate, closed codes only.
+    report: (outcome) =>
+      logMainProcessInfo('Background service migration facts', outcome),
+  })
     .catch(() => undefined)
     .then((migration) => createElectronDaemonHost({ ...inputs, migration }));
   host = pending;
   void pending.then(
     (resolved) => {
-      if (host === pending) resolvedHost = resolved;
+      if (host !== pending) return;
+      resolvedHost = resolved;
+      // W5 recovery owns the data root: no starting daemon may keep it. A
+      // health without a recovery signal (as connection options allow) has
+      // none to wait for.
+      const recovery: AbortSignal | undefined =
+        getElectronDaemonHealth().recovery;
+      if (recovery?.aborted) void stopRetainedDaemon();
+      else
+        recovery?.addEventListener('abort', () => void stopRetainedDaemon(), {
+          once: true,
+        });
     },
     (error: unknown) => {
       if (host === pending) host = undefined;
@@ -437,11 +483,15 @@ export function getElectronDaemonConnections(): ElectronDaemonConnectionService<
     // A flip setup can include the pre-spawn step on top of the launch.
     ...(flip && { setupTimeoutMs: 30_000 + W5_FLIP_STEP_TIMEOUT_MS }),
     attach: settlingFirstAttach(
-      async (signal, connected, opened, beforeDial) => {
+      async (signal, connected, opened, beforeDial, spawned) => {
         const trusted = await getHost();
         let client: ElectronDaemonClient;
         const windows = isWindowsDaemonAttach();
-        if (flip && (windows || !w5SpawnAllowed())) {
+        // CAN-9855: a daemon still starting from an earlier attempt already
+        // had its spawn prepared. The launch adopts it, never spawning beside
+        // it, and a probe would only time out on it again.
+        const starting = isElectronDaemonStarting();
+        if (flip && !starting && (windows || !w5SpawnAllowed())) {
           // Attachment cannot create a writer and needs no capture permission.
           const probe = (
             timeoutMs?: number,
@@ -458,6 +508,29 @@ export function getElectronDaemonConnections(): ElectronDaemonConnectionService<
               dispose: (late) => late.close(),
             });
           let found = await probe();
+          // CAN-9855: a kept child past its bound is committed when the
+          // probe reached it serving; otherwise it is stopped before any
+          // withdrawal wait, backup or spawn, never left beside them.
+          const { supervisor } = trusted.launch.ports;
+          const expired = supervisor.retainedDaemon?.();
+          if (expired) {
+            const { daemon } = expired;
+            const reached = found.kind === 'live' ? found : undefined;
+            try {
+              if (reached && reached.descriptor.pid === daemon.pid) {
+                supervisor.commitDaemon?.(daemon, signal);
+                ownDaemons.add(daemonInstance(reached.value.identity));
+              } else
+                await supervisor.terminateDaemon(
+                  daemon,
+                  AbortSignal.any([signal, AbortSignal.timeout(5_000)]),
+                );
+            } catch (error) {
+              await reached?.value.close();
+              throw error;
+            }
+            if (!reached) found = await probe();
+          }
           // CAN-8196: on Windows, wait for a withdrawing daemon (a live
           // descriptor whose endpoint or token is gone) to stop publishing,
           // then probe again, up to the bound. Only a fresh probe may spawn.
@@ -489,10 +562,22 @@ export function getElectronDaemonConnections(): ElectronDaemonConnectionService<
             requireW5SpawnAllowed(signal);
             if (windows) await prepareWindowsW5Spawn(trusted);
             requireW5SpawnAllowed(signal);
-            client = await launchTrusted(trusted, signal, opened, beforeDial);
+            client = await launchTrusted(
+              trusted,
+              signal,
+              opened,
+              beforeDial,
+              spawned,
+            );
           }
         } else
-          client = await launchTrusted(trusted, signal, opened, beforeDial);
+          client = await launchTrusted(
+            trusted,
+            signal,
+            opened,
+            beforeDial,
+            spawned,
+          );
         // A setup timeout from here on means the daemon took the connection,
         // then these checks didn't finish: its build and W5 capability answers
         // or, in a flip build, stopping the in-process W5 host (CAN-10106).
@@ -620,7 +705,8 @@ export function getElectronDaemonConnections(): ElectronDaemonConnectionService<
       return (
         refusal !== null &&
         refusal !== 'exited_before_ready' &&
-        refusal !== 'endpoint_repair_required'
+        refusal !== 'endpoint_repair_required' &&
+        refusal !== 'data_folder_mismatch'
       );
     },
   });
@@ -721,8 +807,10 @@ export function onElectronDaemonLeaseActive(listener: () => void): () => void {
 function settlingFirstAttach(
   attach: ElectronDaemonConnectionOptions<ElectronDaemonClient>['attach'],
 ): ElectronDaemonConnectionOptions<ElectronDaemonClient>['attach'] {
-  return (signal, connected, opened, beforeDial) =>
-    attach(signal, connected, opened, beforeDial).finally(settleFirstAttach);
+  return (signal, connected, opened, beforeDial, spawned) =>
+    attach(signal, connected, opened, beforeDial, spawned).finally(
+      settleFirstAttach,
+    );
 }
 
 /**
@@ -1214,5 +1302,11 @@ export async function disposeElectronDaemonConnections(): Promise<void> {
       // One teardown listener never blocks sibling cleanup.
     }
   }
-  await connections?.dispose();
+  try {
+    await connections?.dispose();
+  } finally {
+    // A daemon still starting is never left behind uncommitted (CAN-9855),
+    // even when a session's cleanup timed out.
+    await stopRetainedDaemon();
+  }
 }

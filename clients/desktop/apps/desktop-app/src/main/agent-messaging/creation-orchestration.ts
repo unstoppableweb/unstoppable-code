@@ -57,7 +57,9 @@ import {
   isAgentSenderContextError,
   resolveAgentSenderIdentity,
   revalidatePipelineAgentOrigin,
+  sendingTurnBotModeOrigins,
 } from './sender-context';
+import type { BotStartHold } from '../bots/bot-work-limit';
 import type { ProjectDiscoveryCaller } from '../project-discovery';
 import { requireAuthorizedProject } from '../project-discovery/owner-policy';
 import { listDiscoverableTaskIds } from '../project-discovery/chats-list';
@@ -756,6 +758,15 @@ async function create(
   let allocatedEntry = false;
   let allocatedEntryCreatedAt: string | undefined;
   let ambiguousInput = false;
+  // CAN-10290: a Bot's own cowork task with a first message waits at the
+  // Bot's work limit instead of being refused; its message is then held.
+  const botHold: BotStartHold | undefined =
+    createdBy !== undefined &&
+    trusted.kind === 'app_advisor' &&
+    action.initialMessage !== undefined &&
+    !projectCreation?.watchers?.length
+      ? { projectId, taskId, held: false }
+      : undefined;
   // Main-owned chat commands on the task, under the creation's own client
   // identity: the tab creation, a starter replacement and the harness pin.
   const dispatchCreationCommand = async (
@@ -1021,6 +1032,7 @@ async function create(
               createdAt: new Date().toISOString(),
               ...(title ? { title } : {}),
               ...(createdBy ? { createdBy } : {}),
+              ...(botHold ? { botHold } : {}),
               ...(botAdmission
                 ? { assertCanCommit: assertCurrent, botAdmission }
                 : {}),
@@ -1147,6 +1159,44 @@ async function create(
     );
     // Readback of an explicit selection: the stored model and any Agent.
     const selected = selection ?? {};
+    if (botHold?.held && action.initialMessage !== undefined && source) {
+      // CAN-10290: held durably before the receipt, then sent in order.
+      const { BOT_HELD_START_MESSAGE, holdBotSend } =
+        await import('../bots/bot-work-limit');
+      const botModeOrigins = await sendingTurnBotModeOrigins(source);
+      // Checked before the hold is written: a written hold always returns.
+      const receipt = await runResolvedBotEffect(
+        effectTarget,
+        botAdmission,
+        () => ({
+          address,
+          taskCreated,
+          chatCreated,
+          ...selected,
+          held: {
+            reason: 'bot_work_limit' as const,
+            message: BOT_HELD_START_MESSAGE,
+          },
+        }),
+      );
+      try {
+        await holdBotSend(botHold, {
+          source,
+          projectId,
+          taskId,
+          chatId,
+          text: action.initialMessage,
+          botModeOrigins,
+        });
+      } catch (error) {
+        throw new AgentChatSendError(
+          'target_not_ready',
+          "The task was created, but its first message couldn't be held. Send it with projects.send_message.",
+          error instanceof Error ? error : undefined,
+        );
+      }
+      return receipt;
+    }
     if (action.initialMessage !== undefined) {
       const sendAction = projectAction
         ? {
@@ -1181,9 +1231,11 @@ async function create(
               // started chat, against its carried root; one elsewhere takes
               // the ordinary send admission, which its start admission
               // matched. A pipeline step carries no agent admission.
+              // CAN-10290 R13: a Bot's first message into its own held
+              // task is held, and the receipt says so.
               codeTask && source?.projectId === projectId
-                ? { ...context, startedChat: true }
-                : context,
+                ? { ...context, startedChat: true, acceptsHeld: true }
+                : { ...context, acceptsHeld: true },
             ),
         );
         return await runResolvedBotEffect(effectTarget, botAdmission, () => ({
@@ -1191,7 +1243,9 @@ async function create(
           taskCreated,
           chatCreated,
           ...selected,
-          input: accepted,
+          ...(accepted.disposition === 'held'
+            ? { held: accepted.held }
+            : { input: accepted }),
         }));
       } catch (error) {
         // Typed send refusals precede acceptance. An unconfirmed provider or
@@ -1207,6 +1261,10 @@ async function create(
       ...selected,
     }));
   } catch (error) {
+    if (botHold?.held) {
+      const { endPendingHold } = await import('../bots/bot-work-limit');
+      endPendingHold(botHold);
+    }
     const missingFolder = readCoworkFolderMissing(error);
     if (missingFolder) {
       try {

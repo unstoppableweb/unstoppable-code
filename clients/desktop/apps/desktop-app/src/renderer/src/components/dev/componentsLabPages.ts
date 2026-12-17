@@ -275,6 +275,12 @@ const PAGE_SPECS: Readonly<
       ],
     },
     {
+      id: 'customize-prototype',
+      name: 'Customize (prototype)',
+      note: 'A proposed Customize: Installed, Recommended and Available.',
+      entries: ['customize-sources-prototype'],
+    },
+    {
       id: 'customize',
       name: 'Customize',
       note: 'Installed items, their status, MCP servers and curated workflows.',

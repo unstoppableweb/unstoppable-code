@@ -118,12 +118,22 @@ export interface OverlayScrollAreaProps {
    * each streamed token.
    */
   readonly observeMutations?: boolean;
+  /**
+   * Whether the viewport also scrolls sideways, with a horizontal thumb along
+   * its bottom edge that looks and behaves like the vertical one. Off by
+   * default: content that should not scroll sideways (a menu, a list) keeps
+   * today's viewport and draws no second rail.
+   */
+  readonly horizontalScroll?: boolean;
 }
 
+type ScrollAxis = 'x' | 'y';
+
 interface DragState {
+  readonly axis: ScrollAxis;
   readonly pointerId: number;
-  readonly startClientY: number;
-  readonly startScrollTop: number;
+  readonly startClient: number;
+  readonly startScroll: number;
 }
 
 const EDGE_TOLERANCE_PX = 1;
@@ -141,6 +151,65 @@ const THUMB_END_INSET_PX = 2;
  */
 export const OVERLAY_SCROLLBAR_HIDE_DELAY_MS = 600;
 
+export interface OverlayThumbGeometryInput {
+  /** The viewport's painted length on this axis (may be fractional). */
+  readonly paintedLength: number;
+  /** The content's scroll length on this axis (`scrollHeight`/`scrollWidth`). */
+  readonly scrollLength: number;
+  /** The current scroll offset (`scrollTop`/`scrollLeft`). */
+  readonly scrollOffset: number;
+  /** The maximum scroll offset, from the rounded client length. */
+  readonly maxScrollOffset: number;
+  /** Space kept at both ends of the track. */
+  readonly endInset: number;
+  /**
+   * Extra space kept at the track's far end, where the other axis's rail
+   * meets this one in the corner. 0 unless both axes overflow.
+   */
+  readonly cornerReserve: number;
+}
+
+export interface OverlayThumbGeometry {
+  /** The thumb's length along the track. */
+  readonly size: number;
+  /** The thumb's offset from the viewport's start edge. */
+  readonly offset: number;
+  /** How far the thumb can travel; drag maps this onto `maxScrollOffset`. */
+  readonly travel: number;
+}
+
+/**
+ * Thumb length and position on one axis. Both rails use it, so the
+ * horizontal thumb keeps the vertical one's proportions, minimum length,
+ * end insets and clamping.
+ */
+export function overlayThumbGeometry({
+  paintedLength,
+  scrollLength,
+  scrollOffset,
+  maxScrollOffset,
+  endInset,
+  cornerReserve,
+}: OverlayThumbGeometryInput): OverlayThumbGeometry {
+  const trackLength = Math.max(0, paintedLength - endInset * 2 - cornerReserve);
+  const size = Math.min(
+    trackLength,
+    Math.max(
+      MIN_THUMB_HEIGHT_PX,
+      scrollLength > 0 ? (paintedLength / scrollLength) * trackLength : 0,
+    ),
+  );
+  const travel = trackLength - size;
+  // Clamp: `maxScrollOffset` derives from the rounded client length, so a
+  // fractional viewport lets the offset run slightly past it at the extreme,
+  // which would otherwise push the thumb past its inset.
+  const progress =
+    maxScrollOffset > 0
+      ? Math.min(1, Math.max(0, scrollOffset / maxScrollOffset))
+      : 0;
+  return { size, offset: endInset + progress * travel, travel };
+}
+
 /**
  * Scroll viewport with an absolutely positioned overlay scrollbar (the
  * desktop sidebar's convention, shared so menus/pickers can reuse it): the
@@ -148,7 +217,9 @@ export const OVERLAY_SCROLLBAR_HIDE_DELAY_MS = 600;
  * keeps symmetric insets; the custom 6px thumb rides 2px in from the right
  * edge, revealed by direct wheel/trackpad scrolling and pinned while hovered
  * or dragged, then fades after the idle delay. Programmatic scrolls
- * (scrollIntoView, keyboard-driven repositioning) stay silent.
+ * (scrollIntoView, keyboard-driven repositioning) stay silent. With
+ * `horizontalScroll`, a second thumb rides 2px up from the bottom edge for
+ * sideways scrolling and shares the first one's reveal.
  */
 export function OverlayScrollArea({
   children,
@@ -168,25 +239,31 @@ export function OverlayScrollArea({
   edgeFadeBottomInset = 0,
   edgeFadeTopInset = 0,
   observeMutations = true,
+  horizontalScroll = false,
 }: OverlayScrollAreaProps): JSX.Element {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const railRef = useRef<HTMLDivElement>(null);
   const thumbRef = useRef<HTMLDivElement>(null);
+  const xRailRef = useRef<HTMLDivElement>(null);
+  const xThumbRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<DragState | null>(null);
   const railHoverRef = useRef(false);
   const hideTimerRef = useRef<number | null>(null);
   const isRevealedRef = useRef(false);
   const [hasOverflow, setHasOverflow] = useState(false);
-  const focusableViewport = hasOverflow && keyboardScrollLabel !== undefined;
+  const [hasXOverflow, setHasXOverflow] = useState(false);
+  const focusableViewport =
+    (hasOverflow || hasXOverflow) && keyboardScrollLabel !== undefined;
   const [isRevealed, setIsRevealed] = useState(false);
   const [isHovered, setIsHovered] = useState(false);
   const scrollbarBehavior = useScrollbarBehavior(viewportRef);
-  const isVisible =
-    hasOverflow &&
-    (scrollbarBehavior === 'always' ||
-      (scrollbarBehavior === 'scroll' && isRevealed) ||
-      (scrollbarBehavior === 'hover' && isHovered));
+  const isShown =
+    scrollbarBehavior === 'always' ||
+    (scrollbarBehavior === 'scroll' && isRevealed) ||
+    (scrollbarBehavior === 'hover' && isHovered);
+  const isVisible = hasOverflow && isShown;
+  const isXVisible = horizontalScroll && hasXOverflow && isShown;
 
   const attachViewport = useCallback(
     (node: HTMLDivElement | null): void => {
@@ -237,7 +314,10 @@ export function OverlayScrollArea({
 
       const maxScrollTop = viewport.scrollHeight - viewport.clientHeight;
       const overflow = maxScrollTop > EDGE_TOLERANCE_PX;
+      const maxScrollLeft = viewport.scrollWidth - viewport.clientWidth;
+      const xOverflow = horizontalScroll && maxScrollLeft > EDGE_TOLERANCE_PX;
       setHasOverflow(overflow);
+      setHasXOverflow(xOverflow);
       if (edgeFadeSize > 0) {
         const top =
           edgeFadeEdges === 'both' &&
@@ -259,7 +339,7 @@ export function OverlayScrollArea({
           paintedMask = mask;
         }
       }
-      if (!overflow) {
+      if (!overflow && !xOverflow) {
         clearHideTimer();
         isRevealedRef.current = false;
         setIsRevealed(false);
@@ -270,27 +350,35 @@ export function OverlayScrollArea({
       // the latter is rounded to an integer, and on a fractional layout
       // (a 1098.5px viewport reporting 1099) that rounding ate ~1px of the
       // bottom inset at full scroll.
-      const paintedHeight = viewport.getBoundingClientRect().height;
-      const trackHeight = Math.max(0, paintedHeight - thumbEndInset * 2);
-      const thumbHeight = Math.min(
-        trackHeight,
-        Math.max(
-          MIN_THUMB_HEIGHT_PX,
-          (paintedHeight / viewport.scrollHeight) * trackHeight,
-        ),
-      );
-      const maxThumbTop = trackHeight - thumbHeight;
-      // Clamp: `maxScrollTop` derives from the rounded `clientHeight`, so a
-      // fractional viewport lets `scrollTop` run slightly past it at the
-      // extreme, which would otherwise push the thumb past its inset.
-      const scrollProgress =
-        maxScrollTop > 0
-          ? Math.min(1, Math.max(0, viewport.scrollTop / maxScrollTop))
-          : 0;
-      const thumbTop = thumbEndInset + scrollProgress * maxThumbTop;
-
-      thumb.style.height = `${thumbHeight}px`;
-      thumb.style.transform = `translateY(${thumbTop}px)`;
+      const painted = viewport.getBoundingClientRect();
+      // Where both thumbs show, each track stops one rail short of the
+      // shared corner so the thumbs never cross there.
+      const bothAxes = overflow && xOverflow;
+      if (overflow) {
+        const geometry = overlayThumbGeometry({
+          paintedLength: painted.height,
+          scrollLength: viewport.scrollHeight,
+          scrollOffset: viewport.scrollTop,
+          maxScrollOffset: maxScrollTop,
+          endInset: thumbEndInset,
+          cornerReserve: bothAxes ? (xRailRef.current?.offsetHeight ?? 0) : 0,
+        });
+        thumb.style.height = `${geometry.size}px`;
+        thumb.style.transform = `translateY(${geometry.offset}px)`;
+      }
+      const xThumb = xThumbRef.current;
+      if (xOverflow && xThumb) {
+        const geometry = overlayThumbGeometry({
+          paintedLength: painted.width,
+          scrollLength: viewport.scrollWidth,
+          scrollOffset: viewport.scrollLeft,
+          maxScrollOffset: maxScrollLeft,
+          endInset: thumbEndInset,
+          cornerReserve: bothAxes ? (railRef.current?.offsetWidth ?? 0) : 0,
+        });
+        xThumb.style.width = `${geometry.size}px`;
+        xThumb.style.transform = `translateX(${geometry.offset}px)`;
+      }
     };
     // A caller may own a custom mask when the shared edge fade is disabled.
     // Only clear a mask we painted, including when edgeFadeSize becomes zero.
@@ -306,6 +394,7 @@ export function OverlayScrollArea({
     edgeFadeTopSize,
     edgeFadeBottomInset,
     edgeFadeTopInset,
+    horizontalScroll,
   ]);
 
   useEffect(() => {
@@ -346,12 +435,18 @@ export function OverlayScrollArea({
     });
 
     const handleWheel = (): void => {
-      if (viewport.scrollHeight - viewport.clientHeight > EDGE_TOLERANCE_PX) {
+      if (
+        viewport.scrollHeight - viewport.clientHeight > EDGE_TOLERANCE_PX ||
+        (horizontalScroll &&
+          viewport.scrollWidth - viewport.clientWidth > EDGE_TOLERANCE_PX)
+      ) {
         reveal();
       }
     };
     viewport.addEventListener('wheel', handleWheel, { passive: true });
-    const rail = railRef.current;
+    const rails = [railRef.current, xRailRef.current].filter(
+      (rail): rail is HTMLDivElement => rail !== null,
+    );
     const handleRailPointerEnter = (): void => {
       railHoverRef.current = true;
       if (isRevealedRef.current) {
@@ -364,15 +459,19 @@ export function OverlayScrollArea({
         scheduleHide();
       }
     };
-    rail?.addEventListener('pointerenter', handleRailPointerEnter);
-    rail?.addEventListener('pointerleave', handleRailPointerLeave);
+    for (const rail of rails) {
+      rail.addEventListener('pointerenter', handleRailPointerEnter);
+      rail.addEventListener('pointerleave', handleRailPointerLeave);
+    }
     updateRef.current();
     scheduleLayout();
 
     return (): void => {
       viewport.removeEventListener('wheel', handleWheel);
-      rail?.removeEventListener('pointerenter', handleRailPointerEnter);
-      rail?.removeEventListener('pointerleave', handleRailPointerLeave);
+      for (const rail of rails) {
+        rail.removeEventListener('pointerenter', handleRailPointerEnter);
+        rail.removeEventListener('pointerleave', handleRailPointerLeave);
+      }
       clearHideTimer();
       if (layoutFrameId !== null && view) {
         view.cancelAnimationFrame(layoutFrameId);
@@ -380,9 +479,16 @@ export function OverlayScrollArea({
       resizeObserver?.disconnect();
       mutationObserver?.disconnect();
     };
-  }, [clearHideTimer, observeMutations, reveal, scheduleHide]);
+  }, [
+    clearHideTimer,
+    horizontalScroll,
+    observeMutations,
+    reveal,
+    scheduleHide,
+  ]);
 
-  const handleThumbPointerDown = (
+  const startThumbDrag = (
+    axis: ScrollAxis,
     event: ReactPointerEvent<HTMLDivElement>,
   ): void => {
     const viewport = viewportRef.current;
@@ -392,9 +498,10 @@ export function OverlayScrollArea({
     event.stopPropagation();
     event.currentTarget.setPointerCapture(event.pointerId);
     dragRef.current = {
+      axis,
       pointerId: event.pointerId,
-      startClientY: event.clientY,
-      startScrollTop: viewport.scrollTop,
+      startClient: axis === 'y' ? event.clientY : event.clientX,
+      startScroll: axis === 'y' ? viewport.scrollTop : viewport.scrollLeft,
     };
     reveal();
   };
@@ -406,15 +513,33 @@ export function OverlayScrollArea({
     const drag = dragRef.current;
     if (!viewport || !drag || drag.pointerId !== event.pointerId) return;
 
-    const maxScrollTop = viewport.scrollHeight - viewport.clientHeight;
-    const thumbHeight = thumbRef.current?.offsetHeight ?? 0;
+    // The same track the thumb was laid out on: painted length less both end
+    // insets, the corner reserve while both thumbs show, and the thumb.
+    const painted = viewport.getBoundingClientRect();
+    const bothAxes = hasOverflow && hasXOverflow;
+    if (drag.axis === 'y') {
+      const maxScrollTop = viewport.scrollHeight - viewport.clientHeight;
+      const thumbHeight = thumbRef.current?.offsetHeight ?? 0;
+      const cornerReserve = bothAxes
+        ? (xRailRef.current?.offsetHeight ?? 0)
+        : 0;
+      const availableTrack =
+        painted.height - thumbEndInset * 2 - cornerReserve - thumbHeight;
+      if (availableTrack <= 0) return;
+      viewport.scrollTop =
+        drag.startScroll +
+        ((event.clientY - drag.startClient) / availableTrack) * maxScrollTop;
+      return;
+    }
+    const maxScrollLeft = viewport.scrollWidth - viewport.clientWidth;
+    const thumbWidth = xThumbRef.current?.offsetWidth ?? 0;
+    const cornerReserve = bothAxes ? (railRef.current?.offsetWidth ?? 0) : 0;
     const availableTrack =
-      viewport.getBoundingClientRect().height - thumbEndInset * 2 - thumbHeight;
+      painted.width - thumbEndInset * 2 - cornerReserve - thumbWidth;
     if (availableTrack <= 0) return;
-
-    viewport.scrollTop =
-      drag.startScrollTop +
-      ((event.clientY - drag.startClientY) / availableTrack) * maxScrollTop;
+    viewport.scrollLeft =
+      drag.startScroll +
+      ((event.clientX - drag.startClient) / availableTrack) * maxScrollLeft;
   };
 
   const endThumbDrag = (event: ReactPointerEvent<HTMLDivElement>): void => {
@@ -456,7 +581,7 @@ export function OverlayScrollArea({
         tabIndex={focusableViewport ? 0 : undefined}
         {...viewportProps}
         ref={attachViewport}
-        className={`scrollbar-hide min-h-0 flex-1 overflow-y-auto${viewportRoleClassName} ${focusableViewport ? 'focus-ring focus-ring-inset' : ''} ${viewportClassName}`}
+        className={`scrollbar-hide min-h-0 flex-1 overflow-y-auto${horizontalScroll ? ' overflow-x-auto' : ''}${viewportRoleClassName} ${focusableViewport ? 'focus-ring focus-ring-inset' : ''} ${viewportClassName}`}
         onScroll={(event) => {
           updateRef.current();
           viewportProps?.onScroll?.(event);
@@ -488,13 +613,39 @@ export function OverlayScrollArea({
             isVisible ? 'pointer-events-auto' : 'pointer-events-none'
           }`}
           data-overlay-scrollbar-thumb=""
-          onPointerDown={handleThumbPointerDown}
+          onPointerDown={(event) => startThumbDrag('y', event)}
           onPointerMove={handleThumbPointerMove}
           onPointerUp={endThumbDrag}
           onPointerCancel={endThumbDrag}
           onLostPointerCapture={endThumbDrag}
         />
       </div>
+      {horizontalScroll ? (
+        <div
+          ref={xRailRef}
+          aria-hidden="true"
+          className={`absolute inset-x-0 bottom-0 z-10 overflow-hidden ${
+            isXVisible
+              ? 'pointer-events-auto opacity-100'
+              : 'pointer-events-none opacity-0'
+          }`}
+          data-overlay-scrollbar=""
+          data-overlay-scrollbar-axis="x"
+        >
+          <div
+            ref={xThumbRef}
+            className={`absolute left-0 touch-none rounded-full bg-fg-quaternary/50 ${
+              isXVisible ? 'pointer-events-auto' : 'pointer-events-none'
+            }`}
+            data-overlay-scrollbar-thumb=""
+            onPointerDown={(event) => startThumbDrag('x', event)}
+            onPointerMove={handleThumbPointerMove}
+            onPointerUp={endThumbDrag}
+            onPointerCancel={endThumbDrag}
+            onLostPointerCapture={endThumbDrag}
+          />
+        </div>
+      ) : null}
     </div>
   );
 }

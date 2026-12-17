@@ -107,10 +107,14 @@ type ResumeResult = CanopyInstructionResult<'core.chat.turn.resume'>;
  * The question waits of daemon-hosted turns (CAN-9909 8-C binds `session.ui`).
  * `isOpen` says whether a provider still waits on a synchronous question;
  * `settle` commits an answer or dismissal and wakes the wait. Until 8-C binds
- * it, nothing is open and nothing settles.
+ * it or L2-Q1 binds a host's own runs, nothing is open or settles.
  */
 export interface DaemonChatQuestionWaits {
   isOpen(questionId: string): boolean;
+  /** A live wait's scope, read before the (maybe cold) chat index (L2-Q1). */
+  liveScope?(
+    questionId: string,
+  ): { readonly scope: ScopeKey; readonly chatId: string } | undefined;
   readonly settle?: (request: {
     readonly scope: ScopeKey;
     readonly chatId: string;
@@ -307,11 +311,13 @@ export function createDaemonChatLiveTurnModule(
         retry: { kind: 'same_request', delayMs: 1_000 },
       });
     let readFailed = false;
+    const live = waits.liveScope?.(questionId);
     let found: { scope: ScopeKey; question: PendingQuestion } | undefined;
-    for (const scope of await search.scopesForChat(
-      chatId,
-      QUESTION_LOOKUP_LIMIT,
-    )) {
+    const candidates =
+      live?.chatId === chatId
+        ? [live.scope]
+        : await search.scopesForChat(chatId, QUESTION_LOOKUP_LIMIT);
+    for (const scope of candidates) {
       let state: ChatState;
       try {
         state = await readScope(repository, scope, chatId);
@@ -342,7 +348,8 @@ export function createDaemonChatLiveTurnModule(
       );
     }
     const { question } = found;
-    if (question.questions.some((entry) => entry.secretRequest !== undefined))
+    // CAN-9055: a secret prompt or request settles only through its own form.
+    if (question.questions.some((q) => q.secret || 'secretRequest' in q))
       throw canopyInvalidArgumentError(SECRET_REQUEST_MESSAGE);
     if (question.answeredAt !== undefined)
       throw questionError(
@@ -360,6 +367,10 @@ export function createDaemonChatLiveTurnModule(
         'failed_precondition',
         'core.chat.question.invalidState',
         'The question is already settled.',
+      );
+    if (dismissed !== true && question.delivery === 'async')
+      throw executionUncomposed(
+        'Answering an async question sends a message, which this daemon does not do yet.',
       );
     if (!waits.settle)
       throw executionUncomposed(

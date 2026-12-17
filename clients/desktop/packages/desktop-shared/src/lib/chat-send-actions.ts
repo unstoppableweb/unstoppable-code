@@ -38,6 +38,7 @@ export {
 export type {
   AcceptedInputReceipt,
   CreatedTaskChatReceipt,
+  HeldInputReceipt,
   SteeredInputReceipt,
   WatcherReceipt,
 } from '@canopy/agent-actions/families/projects/receipts';

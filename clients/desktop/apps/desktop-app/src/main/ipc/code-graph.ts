@@ -11,7 +11,9 @@ import type {
   SidebarItem,
 } from '@canopy/desktop-shared/types';
 import {
+  CODE_REVIEW_CHAT_PROJECT_ID,
   IPC_CHANNELS,
+  PLAN_EXPLORE_CHAT_PROJECT_ID,
   WORKSPACE_ROOT_REPO_ID,
 } from '@canopy/desktop-shared/types';
 import type { CodeGraphSummaryProjectionV1 } from '@canopy/code-graph/summary-projection';
@@ -45,7 +47,6 @@ import { recordCodeGraphSummaryFanoutDiagnostic } from '../lib/code-graph-teleme
 import {
   readWorkspaceBaseCodeGraphSummaries,
   readWorktreeCodeGraph,
-  type CodeGraphReadAnswer,
 } from '../code-graph/graph-reads';
 import { repairWorkspaceBaseCodeGraphSummary } from '../code-graph/graph-builds';
 import {
@@ -57,7 +58,7 @@ import {
 import {
   combinedCodeGraphBuildState,
   noteDaemonCodeGraphBuildSettled,
-  selectDaemonCodeGraph,
+  selectDaemonCodeGraphExclusion,
   type DaemonCodeGraphRouteContext,
 } from '../code-graph/daemon-code-graph-route';
 import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window';
@@ -446,35 +447,34 @@ function completeRequiredRepositorySummary(
   };
 }
 
-/**
- * The summary read, from the daemon when the renderer request is routed
- * there (CAN-5089), or in process. An unreachable daemon reads in process.
- */
-async function readWorktreeSummary(
-  request: CodeGraphWorktreeSummaryRequest,
-  routed: boolean,
-): Promise<{ answer: CodeGraphReadAnswer; daemon: boolean }> {
-  // The dispatcher's read takes the daemon route when it is selected.
-  const { value, daemon } = await withDaemonCodeGraphRoute(routed, () =>
-    readWorktreeCodeGraph(
-      { projectId: request.workspaceId, worktreeId: request.worktreeId },
-      'ui-summary',
-      { kind: 'summary' },
-    ),
-  );
-  return { answer: value, daemon };
+function unavailableWorktreeSummary(): CodeGraphIpcError {
+  recordCodeGraphReadRoute('query', 'daemon.fallback');
+  return ipcError('unavailable', CODE_GRAPH_UNAVAILABLE_MESSAGE);
 }
 
 async function loadWorktreeSummary(
   request: CodeGraphWorktreeSummaryRequest,
-  routed = false,
+  route: { routed: boolean; failClosed?: boolean },
   workspaceRead?: WorkspaceReadIpcOptions,
 ): Promise<CodeGraphUiSummaryResponse> {
   const { item } = await resolveWorkspace(request.workspaceId, workspaceRead);
   if (!item.worktrees.some((worktree) => worktree.uuid === request.worktreeId))
     throw new Error('worktree-not-found');
+  let fallback = false;
   try {
-    const { answer, daemon } = await readWorktreeSummary(request, routed);
+    const { value: answer, daemon } = await withDaemonCodeGraphRoute(
+      route.routed,
+      () =>
+        readWorktreeCodeGraph(
+          { projectId: request.workspaceId, worktreeId: request.worktreeId },
+          'ui-summary',
+          { kind: 'summary' },
+        ),
+      (outcome) => {
+        fallback = outcome === 'fallback';
+      },
+      route,
+    );
     if (answer.result.kind !== 'readonly-summary')
       throw new CodeGraphReadFailureError('invalid-response');
     const read = answer.result.value;
@@ -549,6 +549,7 @@ async function loadWorktreeSummary(
       state,
     );
   } catch (error) {
+    if (route.failClosed && fallback) return unavailableWorktreeSummary();
     return unavailableSummary(
       'read-error',
       worktreeCodeGraphBuildState(request.workspaceId, request.worktreeId),
@@ -786,13 +787,22 @@ export function registerCodeGraphHandlers(
       dispatcher: runtime.dispatcher,
       caller,
     };
-    return safeSummaryRequest(() =>
-      loadWorktreeSummary(
-        validateWorktreeRequest(raw),
-        selectDaemonCodeGraph(routeContext(event)),
+    return safeSummaryRequest(async () => {
+      const request = validateWorktreeRequest(raw);
+      const context = routeContext(event);
+      const exclusion = selectDaemonCodeGraphExclusion(context);
+      const failClosed =
+        context.localWindow &&
+        request.workspaceId !== PLAN_EXPLORE_CHAT_PROJECT_ID &&
+        request.workspaceId !== CODE_REVIEW_CHAT_PROJECT_ID;
+      if (failClosed && exclusion === 'latched')
+        return unavailableWorktreeSummary();
+      return loadWorktreeSummary(
+        request,
+        { routed: exclusion === null, failClosed },
         workspaceRead,
-      ),
-    );
+      );
+    });
   });
   registerIpcHandler(
     IPC_CHANNELS.codeGraphBuildWorktree,
@@ -841,7 +851,11 @@ export function registerCodeGraphHandlers(
             buildCodeGraphThroughWorker(runtime.dispatcher, caller, graphScope),
           noteDaemonCodeGraphBuildSettled,
         );
-        return await loadWorktreeSummary(request, daemon, workspaceRead);
+        return await loadWorktreeSummary(
+          request,
+          { routed: daemon },
+          workspaceRead,
+        );
       } catch (error) {
         const code = workerBuildRefusal(error);
         if (

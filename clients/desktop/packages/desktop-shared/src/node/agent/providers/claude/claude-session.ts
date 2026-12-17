@@ -1436,6 +1436,14 @@ export class ClaudeCodeProvider implements AgentProvider {
     let planModeEnabled = opts.planMode === true;
     let currentAiCreditsRouted = false;
     let currentHostedAiCreditsRouted = false;
+    // The model a user message was sent on, so a typed steer reads its turn's
+    // settings only while that model is still the live one (CAN-10286).
+    let typedSteerDispatch:
+      | {
+          readonly userMessageId: string;
+          readonly model: ChatModel | undefined;
+        }
+      | undefined;
     let currentNativeAuthFallback = false;
     let currentGatewayRoute: ClaudeGatewayRouteIdentity | undefined;
     let gatewayTurns: ClaudeGatewayTurnTracker<QueuedClaudeMessage> | undefined;
@@ -2001,6 +2009,9 @@ export class ClaudeCodeProvider implements AgentProvider {
         sendOptions?.inMemoryAttachments,
       );
       advanceTurnEpoch(true);
+      typedSteerDispatch = sendOptions?.userMessageId
+        ? { userMessageId: sendOptions.userMessageId, model: currentModel }
+        : undefined;
       const queuedMessage: QueuedClaudeMessage = {
         text,
         submissionId: randomUUID(),
@@ -2996,6 +3007,26 @@ export class ClaudeCodeProvider implements AgentProvider {
         };
       },
       getSteeringWorkingDirectory: () => opts.cwd,
+      // The settings the running user turn applies right now: Claude applies
+      // thinking changes to the live query at once, so the live values are
+      // the turn's. The typed steer compares them with the turn's dispatch.
+      getTypedSteerAppliedSettings(turnId) {
+        const turn = runningTurn;
+        if (
+          turn?.origin !== 'user' ||
+          turn.userMessageId !== turnId ||
+          runningTurnTerminalReceived ||
+          typedSteerDispatch?.userMessageId !== turnId ||
+          typedSteerDispatch.model !== currentModel
+        )
+          return undefined;
+        return {
+          provider: 'claude',
+          thinkingLevel: currentThinkingLevel,
+          aiCreditsRouted:
+            currentAiCreditsRouted || currentHostedAiCreditsRouted,
+        };
+      },
       getSteeringTarget() {
         if (currentProviderSessionId === undefined) return undefined;
         return { sessionId: currentProviderSessionId };
@@ -3217,6 +3248,7 @@ export class ClaudeCodeProvider implements AgentProvider {
     if (this.providerType !== 'claude') {
       delete session.getSteeringCapabilities;
       delete session.getSteeringWorkingDirectory;
+      delete session.getTypedSteerAppliedSettings;
       delete session.hasPendingSteeringInput;
       delete session.submitSteeringInput;
       delete session.withdrawSteeringInput;

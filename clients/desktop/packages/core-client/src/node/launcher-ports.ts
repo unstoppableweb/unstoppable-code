@@ -58,6 +58,26 @@ export interface CanopyDaemonSupervisor extends CanopyDaemonProcessInspector {
   spawnDaemon(command: CanopyDaemonSpawnCommand): Promise<CanopySpawnedDaemon>;
   /** Atomically disowns an authenticated serving child; retained adapters need no commit hook. */
   commitDaemon?(daemon: CanopySpawnedDaemon, signal: AbortSignal): void;
+  /**
+   * CAN-9855: keeps a spawned, uncommitted child that is still running when
+   * its launch ran out of time, instead of stopping it, so a later launch can
+   * adopt it. `releaseClaim` frees the startup claim it was spawned with: the
+   * host runs it once the child's exit is confirmed, and never after a
+   * commit. Throws when another child is already kept; the launcher then
+   * stops this one. Hosts without this stop such a child, as before.
+   */
+  retainDaemon?(
+    daemon: CanopySpawnedDaemon,
+    releaseClaim?: () => Promise<void>,
+  ): void;
+  /**
+   * The kept child while it runs uncommitted. A launch adopts it instead of
+   * spawning another and commits it once attached; an `expired` one, kept
+   * past the host's bound, is stopped and replaced by a fresh spawn.
+   */
+  retainedDaemon?():
+    | { readonly daemon: CanopySpawnedDaemon; readonly expired: boolean }
+    | undefined;
   /** Stops the entire owned group, including descendants after root exit. */
   terminateDaemon(
     daemon: CanopySpawnedDaemon,

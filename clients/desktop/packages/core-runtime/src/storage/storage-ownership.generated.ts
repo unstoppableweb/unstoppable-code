@@ -367,6 +367,15 @@ export const STORAGE_OWNERSHIP = [
     "workPackage": "W2"
   },
   {
+    "id": "daemon_startup_timing",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none"
+  },
+  {
     "id": "daemon_vault_store",
     "transitionOwner": "daemon",
     "currentWriters": [
@@ -645,6 +654,15 @@ export const STORAGE_OWNERSHIP = [
     "backupPolicy": "required_before_flip",
     "workPackage": "W6",
     "backupShape": "namespace_backup"
+  },
+  {
+    "id": "org_project_links",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none"
   },
   {
     "id": "panel_layout_mode_outbox",

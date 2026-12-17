@@ -1832,6 +1832,165 @@ describe('delegation reads daemon route (CAN-3166)', () => {
     });
   });
 
+  describe.each([
+    'readDelegationModelsListInDaemon',
+    'readDelegationOutputInDaemon',
+  ] as const)('%s (CAN-9913)', (method) => {
+    const scope = { workspaceId: 'proj-1', worktreeId: 'wt-1' };
+    const chatId = 'chat-1';
+    const modelsLocalResult = { models: [], truncated: false };
+    const outputLocalResult = {
+      delegationId: 'del-1',
+      currentRunGeneration: 1,
+      currentStatus: 'completed' as const,
+      latestResultIndex: null,
+      result: null,
+    };
+    const localResult =
+      method === 'readDelegationModelsListInDaemon'
+        ? modelsLocalResult
+        : outputLocalResult;
+    const makeLocal = (): jest.Mock<Promise<typeof localResult>> =>
+      jest.fn(() => Promise.resolve(localResult));
+    const read = (
+      local: jest.Mock<Promise<typeof localResult>>,
+    ): Promise<unknown> =>
+      method === 'readDelegationModelsListInDaemon'
+        ? route.readDelegationModelsListInDaemon({ scope, chatId }, () =>
+            local().then(() => modelsLocalResult),
+          )
+        : route.readDelegationOutputInDaemon(
+            { scope, chatId, delegationId: 'del-1' },
+            () => local().then(() => outputLocalResult),
+          );
+
+    it.each(['darwin', 'linux', 'win32'] as const)(
+      'fails closed on outages on %s without reading in process',
+      async (platform) => {
+        for (const outage of [
+          'latched',
+          'host_unavailable',
+          'start_failed',
+          'connection_lost',
+          'lapsed',
+          'expired_in_flight',
+        ] as const) {
+          const local = makeLocal();
+          configureRoute({ platform, latched: outage === 'latched' });
+          if (outage === 'host_unavailable') {
+            getContext.mockRejectedValueOnce(new Error('no host'));
+          } else if (outage === 'start_failed') {
+            dial.mockRejectedValueOnce(
+              markUnreachable(new Error('dial'), 'start_failed'),
+            );
+          } else if (outage === 'connection_lost') {
+            const session = new AbortController();
+            dial.mockResolvedValueOnce({
+              client: { ...fakeClient, signal: session.signal },
+            });
+            query.mockImplementationOnce(() => {
+              session.abort();
+              return Promise.reject(new Error('disconnected'));
+            });
+          } else if (outage === 'lapsed') {
+            query.mockRejectedValueOnce(
+              new IsolatedClientError({
+                kind: 'not_found',
+                message:
+                  'This operation requires a live client lease on this connection.',
+                retry: { kind: 'never' },
+              }),
+            );
+          } else if (outage === 'expired_in_flight') {
+            query.mockRejectedValueOnce(
+              new IsolatedClientError({
+                kind: 'not_found',
+                message: 'The client lease expired.',
+                retry: { kind: 'never' },
+              }),
+            );
+          }
+          try {
+            await read(local);
+            throw new Error(`expected ${outage} to fail closed`);
+          } catch (error) {
+            expect(
+              typeof error === 'object' && error !== null && 'payload' in error,
+            ).toBe(true);
+            if (
+              typeof error === 'object' &&
+              error !== null &&
+              'payload' in error
+            ) {
+              expect(error.payload).toEqual({
+                kind: 'unavailable',
+                message:
+                  "The app's background service is unavailable. Try again in a moment.",
+                retry: { kind: 'same_request' },
+              });
+            }
+          }
+          expect(local).not.toHaveBeenCalled();
+          expect(getContext).toHaveBeenCalledTimes(
+            outage === 'latched' ? 0 : 1,
+          );
+          expect(dial).toHaveBeenCalledTimes(
+            outage === 'latched' || outage === 'host_unavailable' ? 0 : 1,
+          );
+          expect(query).toHaveBeenCalledTimes(
+            outage === 'connection_lost' ||
+              outage === 'lapsed' ||
+              outage === 'expired_in_flight'
+              ? 1
+              : 0,
+          );
+          expect(noteFallback.mock.calls).toEqual(
+            outage === 'latched' ||
+              outage === 'lapsed' ||
+              outage === 'expired_in_flight'
+              ? []
+              : [['delegation_reads', outage]],
+          );
+        }
+      },
+    );
+
+    it('keeps unselected hosts local and surfaces daemon capability_unavailable and non-lease not_found without falling back', async () => {
+      const local = makeLocal();
+      configureRoute({ platform: 'freebsd', latched: true });
+      await expect(read(local)).resolves.toEqual(localResult);
+      expect(local).toHaveBeenCalledTimes(1);
+      expect(getContext).not.toHaveBeenCalled();
+
+      local.mockClear();
+      configureRoute();
+      const payloads: Array<ConstructorParameters<ClientErrorCtor>[0]> = [
+        {
+          kind: 'capability_unavailable' as const,
+          message: `${method} unavailable on daemon`,
+          retry: { kind: 'never' as const },
+        },
+        {
+          kind: 'not_found' as const,
+          code: 'core.managedDelegation.notFound',
+          message: 'The delegation was not found in this chat.',
+          retry: { kind: 'never' as const },
+        },
+        {
+          kind: 'not_found' as const,
+          message: 'The worktree is not available.',
+          retry: { kind: 'never' as const },
+        },
+      ];
+      for (const payload of payloads) {
+        query.mockRejectedValueOnce(new IsolatedClientError(payload));
+        await expect(read(local)).rejects.toMatchObject({ payload });
+        expect(local).not.toHaveBeenCalled();
+        expect(noteFallback).not.toHaveBeenCalled();
+      }
+    });
+  });
+
   it('throws unavailable on a latched daemon without reading in process (CAN-9913 PR 7.11d)', async () => {
     configureRoute({ latched: true });
     const local = jest.fn(() => Promise.resolve([]));
@@ -6190,7 +6349,7 @@ describe('core.managedDelegation 8-op vertical slice on core-daemon (CAN-9911)',
     }
   });
 
-  it('preserves schema-valid retryable unavailable outages and missing-worktree not_found through createCanopyDispatcher for get, list, and lifetime.get', async () => {
+  it('preserves schema-valid retryable unavailable outages and missing-worktree not_found through createCanopyDispatcher for get, list, lifetime.get, models.list, and output.read', async () => {
     const coreRuntime = jest.requireActual<typeof DelegationControlCoreRuntime>(
       '@canopy/core-runtime',
     );
@@ -6237,8 +6396,10 @@ describe('core.managedDelegation 8-op vertical slice on core-daemon (CAN-9911)',
     jest.doMock('@canopy/core-runtime/runtime/errors', () => coreRuntimeErrors);
     jest.doMock('@canopy/core-client', () => coreClient);
     jest.doMock('@canopy/protocol/canopy-core', () => protocol);
+    let currentPlatform: 'darwin' | 'linux' | 'win32' = 'darwin';
     jest.doMock('@canopy/core-platform', () => ({
-      hostPlatformOperatingSystem: (): 'darwin' => 'darwin',
+      hostPlatformOperatingSystem: (): 'darwin' | 'linux' | 'win32' =>
+        currentPlatform,
     }));
     jest.doMock('@canopy/core-runtime/node/agent/session', () => ({
       worktreeHasLiveDelegations: (): boolean => false,
@@ -6428,6 +6589,7 @@ describe('core.managedDelegation 8-op vertical slice on core-daemon (CAN-9911)',
         ];
 
         for (const outage of outageCases) {
+          currentPlatform = 'darwin';
           mockNoteFallback.mockClear();
           outage.setup();
           await expectSchemaValidUnavailable(
@@ -6451,8 +6613,26 @@ describe('core.managedDelegation 8-op vertical slice on core-daemon (CAN-9911)',
               { caller },
             ),
           );
+          for (const platform of ['darwin', 'linux', 'win32'] as const) {
+            currentPlatform = platform;
+            await expectSchemaValidUnavailable(
+              dispatcher.query(
+                'core.managedDelegation.models.list',
+                { scope, chatId },
+                { caller },
+              ),
+            );
+            await expectSchemaValidUnavailable(
+              dispatcher.query(
+                'core.managedDelegation.output.read',
+                { scope, chatId, delegationId },
+                { caller },
+              ),
+            );
+          }
+          currentPlatform = 'darwin';
           if (outage.name === 'unreachable') {
-            expect(mockNoteFallback).toHaveBeenCalledTimes(3);
+            expect(mockNoteFallback).toHaveBeenCalledTimes(9);
           }
         }
 

@@ -986,6 +986,50 @@ function isSystemTextMessage(message: TurnMessage): boolean {
   );
 }
 
+/**
+ * A message the person sent into the running turn (a steer). It is their own
+ * words, so it stays beside the final answer when the turn collapses, also
+ * when steps such as a thinking row sit between it and that answer. An answer
+ * to a question draws as that question's card, so it is not one.
+ */
+function isPersonSteerMessage(message: TurnMessage): boolean {
+  return (
+    message.role === 'user' &&
+    message.agentSent === undefined &&
+    message.watcherFired === undefined &&
+    message.blocks.some(
+      (block) =>
+        block.type === 'text' &&
+        block.asyncQuestionAnswer === undefined &&
+        block.steering !== undefined &&
+        block.steering.startsTurn !== true,
+    )
+  );
+}
+
+/** Stays visible when the turn collapses, wherever it sits in the turn. */
+function staysInCollapsedTurn(message: TurnMessage): boolean {
+  return isSystemTextMessage(message) || isPersonSteerMessage(message);
+}
+
+/**
+ * The text a turn's reply Copy and Read aloud use: the messages' text, never
+ * a person's own row (a steer shown among the final messages).
+ */
+export function turnReplyText(messages: readonly TurnMessage[]): string {
+  return messages
+    .flatMap((message) =>
+      message.role === 'user'
+        ? []
+        : message.blocks.flatMap((block) =>
+            block.type === 'text' && block.text.trim() !== ''
+              ? [block.text]
+              : [],
+          ),
+    )
+    .join('\n\n');
+}
+
 export function splitFinalMessages(messages: TurnMessage[]): {
   intermediateMessages: TurnMessage[];
   finalMessages: TurnMessage[];
@@ -1058,28 +1102,30 @@ export function splitFinalMessages(messages: TurnMessage[]): {
     break;
   }
 
-  // Keep the existing allocation path for ordinary turns. Notice promotion
-  // is uncommon and should not filter every array on each transcript render.
-  if (!hasNotices)
+  // Keep the existing allocation path for ordinary turns. Notice and steer
+  // promotion is uncommon and should not filter every array on each
+  // transcript render.
+  if (!hasNotices && !messages.some(isPersonSteerMessage))
     return {
       intermediateMessages: splitIndex > 0 ? messages.slice(0, splitIndex) : [],
       finalMessages: messages.slice(splitIndex, lastAnchorIndex + 1),
       trailingToolMessages: messages.slice(lastAnchorIndex + 1),
     };
 
-  // Host notices and error guidance remain visible when activity collapses.
-  // Preserve their transcript order without promoting assistant commentary.
+  // Host notices, error guidance and the person's steers remain visible when
+  // activity collapses. Preserve their transcript order without promoting
+  // assistant commentary.
   return {
     intermediateMessages: messages
       .slice(0, splitIndex)
-      .filter((message) => !isSystemTextMessage(message)),
+      .filter((message) => !staysInCollapsedTurn(message)),
     finalMessages: messages.filter(
       (message, index) =>
-        isSystemTextMessage(message) ||
+        staysInCollapsedTurn(message) ||
         (index >= splitIndex && index <= lastAnchorIndex),
     ),
     trailingToolMessages: messages
       .slice(lastAnchorIndex + 1)
-      .filter((message) => !isSystemTextMessage(message)),
+      .filter((message) => !staysInCollapsedTurn(message)),
   };
 }

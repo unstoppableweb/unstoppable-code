@@ -29,6 +29,7 @@ import { runVaultRepositoryConformance } from '../../../../vault/testing';
 import { createDurableVaultSubject } from './durable-subject';
 import {
   GITHUB_PAT_OWNED_FAMILY_ROW,
+  LINEAR_TOKEN_FAMILY_ROW,
   type DaemonVaultFamilyRow,
 } from '../../families';
 import {
@@ -1344,6 +1345,108 @@ describe('family custody journal (CF-0b)', () => {
       }
     },
   );
+
+  // CAN-10292: the production Linear row, a journaled mirror (q-15 C′).
+  it('converges the Linear mirror on its journal: written when absent, unchanged when fenced, refused when stale, and a fenced clear (q-6)', async () => {
+    const row = LINEAR_TOKEN_FAMILY_ROW;
+    expect(row).toMatchObject({
+      state: 'active',
+      custody: 'mirror',
+      seed: 'converge',
+      journalSlot: 'linear-token',
+    });
+    let race: (() => Promise<void>) | null = null;
+    const target = await subject(row);
+    try {
+      await expect(write(target, 'seeded', true)).resolves.toEqual(committed);
+      const [entry] = await target.reader.repository.list();
+      expect(entry).toMatchObject({
+        family: 'linear-token',
+        label: 'Linear',
+        revision: 0,
+      });
+      expect(target.journal.read()).toMatchObject({
+        kind: 'read',
+        record: {
+          family: 'linear-token',
+          revision: 1,
+          custody: 'mirror',
+          by: 'seed',
+          fence: {
+            source: identity,
+            pin: { ref: entry?.ref, revision: 0 },
+            legacyGeneration: generation('ciphertext one'),
+          },
+        },
+      });
+      const fenced = target.journal.readStored();
+      await expect(write(target, 'other', true)).resolves.toEqual(unchanged);
+      expect(await target.reader.repository.list()).toEqual([entry]);
+      expect(target.journal.readStored()).toBe(fenced);
+      expect(await target.stored()).toBe('seeded');
+      // Bytes read before a re-save: the seed and the set are both stale.
+      const late = (): Parameters<VaultFamilyAuthority['set']>[0] => ({
+        source: identity,
+        legacyGeneration: generation('ciphertext zero'),
+        material: Buffer.from('late'),
+      });
+      await expect(target.authority.importIfAbsent(late())).resolves.toEqual(
+        stale,
+      );
+      await expect(target.authority.set(late())).resolves.toEqual(stale);
+      expect(target.journal.readStored()).toBe(fenced);
+      expect(await target.stored()).toBe('seeded');
+      // A re-save the copy missed: the seed rewrites it.
+      target.legacy.current = 'ciphertext two';
+      await expect(write(target, 'rotated', true)).resolves.toEqual(committed);
+      expect(await target.stored()).toBe('rotated');
+
+      // The clear reads the record, then the entries; a save committed
+      // between the two moves the record, so its delete is refused.
+      const repository = target.reader.repository;
+      const raced: VaultRepository = {
+        get: (ref) => repository.get(ref),
+        list: async () => {
+          const run = race;
+          race = null;
+          await run?.();
+          return repository.list();
+        },
+        admit: (pin) => repository.admit(pin),
+        status: () => repository.status(),
+      };
+      const clearing = createVaultFamilyAuthority({
+        row,
+        identity,
+        repository: () => Promise.resolve(raced),
+        probeKeyIfDue: () => target.reader.probeKeyIfDue(),
+        writer: () => Promise.resolve(target.writer),
+        journal: () => Promise.resolve(target.journal),
+        legacyGeneration: () =>
+          Promise.resolve(
+            target.legacy.current && generation(target.legacy.current),
+          ),
+      });
+      race = async (): Promise<void> => {
+        await expect(write(target, 'resaved')).resolves.toEqual(committed);
+      };
+      await expect(clearing.clear()).resolves.toEqual(unconfirmed);
+      expect(race).toBeNull();
+      expect(await target.stored()).toBe('resaved');
+      await expect(clearing.clear()).resolves.toEqual(committed);
+      expect(await target.reader.repository.list()).toEqual([]);
+      expect(target.journal.readStored()).not.toBeNull();
+      await expect(
+        target.authority.resolve('execution-secret'),
+      ).resolves.toEqual(missing);
+      // Mirror custody: the legacy file stays authoritative, so a seed of its
+      // current bytes restores the copy (an owned family would stay cleared).
+      await expect(write(target, 'reseeded', true)).resolves.toEqual(committed);
+      expect(await target.stored()).toBe('reseeded');
+    } finally {
+      target.dispose();
+    }
+  });
 
   it("reopens a store another family's uncertain commit faulted before reading the record", async () => {
     let armed = false;

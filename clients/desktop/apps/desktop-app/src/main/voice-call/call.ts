@@ -166,6 +166,20 @@ interface TurnTiming {
   phraseId?: string;
 }
 
+/**
+ * A phone's greeting, synthesized while the call rings and held in the media
+ * window until the phone answers with `begin`; times are for the log.
+ */
+interface HeldGreeting {
+  readonly id: string;
+  readonly text: string;
+  readonly startedAt: number;
+  heldAt: number | null;
+  connectedAt: number | null;
+  readyAt: number | null;
+  begun: boolean;
+}
+
 /** A handoff's result line: from the send to its audio. */
 interface ResultTiming {
   readonly sentAt: number;
@@ -184,6 +198,10 @@ const PENDING_SPEECH_MS = 1_000;
 /** How often a sent handoff's progress is checked. */
 const HANDOFF_POLL_MS = 3_000;
 const GREETING = "Hi, I'm listening.";
+/** A phone's greeting must be held, its audio whole, within this of start. */
+const GREETING_HOLD_TIMEOUT_MS = 20_000;
+/** After `greeting-ready`, how long the call waits for the phone's `begin`. */
+const BEGIN_TIMEOUT_MS = 15_000;
 /** Failed progress checks in a row before the call stops following. */
 const HANDOFF_REPORT_FAILURES = 10;
 /**
@@ -281,6 +299,8 @@ export class VoiceCall {
   private turnTiming: TurnTiming | null = null;
   /** Handoffs' result lines by handoff ID, each logged once its audio is ready. */
   private readonly resultTimings = new Map<string, ResultTiming>();
+  /** A phone's greeting while it waits for `begin`, and after; null without one. */
+  private greeting: HeldGreeting | null = null;
   private readonly endListeners = new Set<
     (reason: VoiceCallEndReason) => void
   >();
@@ -397,14 +417,21 @@ export class VoiceCall {
     this.endListeners.add(listener);
   }
 
-  /** Brings up media and speech and answers the phone's offer. */
+  /**
+   * Brings up media and speech and answers the phone's offer. With
+   * `greeting`, the greeting's audio is made while media connects and held
+   * until the phone answers ({@link begin}); recognition stays off until
+   * then.
+   */
   async answer(
     offerSdp: string,
     iceServers: VoiceIceServer[],
     relayOnly: boolean,
+    greeting?: string,
   ): Promise<string> {
     const { deps } = this;
     const media = await this.prepare(() => deps.openMedia());
+    if (greeting !== undefined) this.holdGreeting(media, greeting);
     const answer = new Promise<string>((resolve, reject) => {
       const timer = deps.timers.setTimeout(
         () => reject(new Error('voice_call_answer_timeout')),
@@ -487,6 +514,109 @@ export class VoiceCall {
       );
       throw error;
     }
+  }
+
+  /**
+   * Holds the media window's speech and synthesizes `text` into it, ahead
+   * of the negotiation, so both run while the phone rings.
+   */
+  private holdGreeting(media: VoiceMediaWindow, text: string): void {
+    const { deps } = this;
+    const id = deps.newId();
+    this.greeting = {
+      id,
+      text,
+      startedAt: deps.timers.now(),
+      heldAt: null,
+      connectedAt: null,
+      readyAt: null,
+      begun: false,
+    };
+    media.send({ type: 'hold' });
+    this.listen(false);
+    this.postSpeech(id, text);
+    this.schedule(() => {
+      if (this.greeting?.heldAt === null) this.end('speech_failed');
+    }, GREETING_HOLD_TIMEOUT_MS);
+  }
+
+  /** Recognition and the media window's capture, on or off together. */
+  private listen(on: boolean): void {
+    this.speech?.asr.post({ type: 'listen', on });
+    this.media?.send({ type: 'listen', on });
+  }
+
+  /** Asks synthesis for one phrase in the call's current epoch. */
+  private postSpeech(id: string, text: string): void {
+    // The local voice reads symbols as words for a call's phrases, as it
+    // always has; the cloud voice reads the text as written.
+    this.speech?.tts.post({
+      type: 'speak',
+      id,
+      text,
+      epoch: this.epoch,
+      kokoroReadings: true,
+    });
+  }
+
+  /** The greeting is waiting for the phone's `begin`. */
+  private get ringing(): boolean {
+    return this.greeting !== null && !this.greeting.begun;
+  }
+
+  /**
+   * Tells the phone its call can speak, once media is connected and the
+   * greeting's audio is held. Once per call.
+   */
+  private greetingReady(): void {
+    const greeting = this.greeting;
+    if (
+      greeting === null ||
+      greeting.readyAt !== null ||
+      greeting.heldAt === null ||
+      !this.connected
+    )
+      return;
+    greeting.readyAt = this.deps.timers.now();
+    this.push({ kind: 'greeting-ready', callId: this.callId });
+    this.schedule(() => {
+      if (!greeting.begun) this.end('connect_timeout');
+    }, BEGIN_TIMEOUT_MS);
+  }
+
+  /**
+   * The phone answered: the held greeting plays now, as the call's first
+   * phrase, and listening starts. Ignored before `greeting-ready` and after
+   * the first.
+   */
+  begin(): void {
+    const greeting = this.greeting;
+    const media = this.media;
+    const conversation = this.conversation;
+    if (
+      this.ended ||
+      greeting === null ||
+      greeting.readyAt === null ||
+      greeting.begun ||
+      media === null ||
+      conversation === null
+    )
+      return;
+    greeting.begun = true;
+    media.send({ type: 'release' });
+    this.listen(true);
+    conversation.greetPrepared(greeting.id, greeting.text);
+    const now = this.deps.timers.now();
+    // Durations only: never the greeting or any audio.
+    this.deps.log('Voice call answer timing', {
+      greetingHeldMs: (greeting.heldAt ?? now) - greeting.startedAt,
+      connectedMs: (greeting.connectedAt ?? now) - greeting.startedAt,
+      readyMs: greeting.readyAt - greeting.startedAt,
+      beginMs: now - greeting.readyAt,
+    });
+    // A switch to the standard voice while it rang is said after the
+    // greeting.
+    if (this.fallbackLine !== null) conversation.announce(this.fallbackLine);
   }
 
   /** Media, speech workers, conversation, handoff tracking and timers. */
@@ -582,15 +712,7 @@ export class VoiceCall {
         },
       },
       speak: (id, text): void => {
-        // The local voice reads symbols as words for a call's phrases, as
-        // it always has; the cloud voice reads the text as written.
-        speech.tts.post({
-          type: 'speak',
-          id,
-          text,
-          epoch: this.epoch,
-          kokoroReadings: true,
-        });
+        this.postSpeech(id, text);
         this.spokeLine(id, text);
         this.timePhrase(id, text);
       },
@@ -643,6 +765,12 @@ export class VoiceCall {
       }
       if (event.type !== 'error') return;
       this.deps.log('Voice call synthesis failed', { code: event.code });
+      // The greeting can't be made: no call that only rings, and none that
+      // answers silent.
+      if (this.greeting?.heldAt === null) {
+        this.end('speech_failed');
+        return;
+      }
       // The standard voice failed to load after a cloud fallback: the call
       // can't speak, as when it fails to load at the start.
       if (event.code === 'model_load_failed') this.end('speech_failed');
@@ -681,7 +809,8 @@ export class VoiceCall {
 
   control(action: 'mute' | 'unmute' | 'stop-speaking'): void {
     const conversation = this.conversation;
-    if (this.ended || !conversation) return;
+    // Nothing to mute or stop before the phone answered.
+    if (this.ended || !conversation || this.ringing) return;
     if (action === 'stop-speaking') {
       conversation.stopSpeaking();
       return;
@@ -756,7 +885,11 @@ export class VoiceCall {
           if (!this.connected) {
             this.connected = true;
             this.deps.log('Voice call connected');
-            if (this.owner.greets) this.conversation?.greet(GREETING);
+            const greeting = this.greeting;
+            if (greeting !== null) {
+              greeting.connectedAt = this.deps.timers.now();
+              this.greetingReady();
+            } else if (this.owner.greets) this.conversation?.greet(GREETING);
             else this.conversation?.begin();
           }
         } else if (event.state === 'disconnected') {
@@ -768,6 +901,13 @@ export class VoiceCall {
           this.end('media_failed');
         }
         return;
+      case 'held': {
+        const greeting = this.greeting;
+        if (greeting?.id !== event.id || greeting.heldAt !== null) return;
+        greeting.heldAt = this.deps.timers.now();
+        this.greetingReady();
+        return;
+      }
       case 'utterance-done':
         if (event.id === this.fallbackUtterance) {
           this.fallbackUtterance = null;
@@ -801,6 +941,8 @@ export class VoiceCall {
     if (this.ended || this.fallbackLine !== null) return;
     this.fallbackLine = CLOUD_FALLBACK_LINES[reason];
     this.deps.log('Voice call switched to the standard voice', { reason });
+    // Said after the greeting once the phone answers ({@link begin}).
+    if (this.ringing) return;
     this.conversation?.announce(this.fallbackLine);
   }
 

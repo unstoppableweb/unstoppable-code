@@ -1,3 +1,4 @@
+import type { CanopyDataFolderEvidence } from '@canopy/core-transport';
 import { WorkspaceConfigUnreadableError } from './file-store';
 import { w5UnderlyingFromDiagnostics } from './error-diagnostics';
 import {
@@ -24,6 +25,7 @@ import {
   W5FileWriteRefusedError,
 } from './commit-log/errors';
 import type { WorkspaceCreationDiagnostics } from './commit-log/reservation-diagnostics';
+import { W5ServiceHistoryError } from './service-history';
 import {
   isW5CaptureRequest,
   isW5CaptureResult,
@@ -151,6 +153,22 @@ export class W5CommitLogHostError extends Error {
   }
 }
 
+/**
+ * Admission refused the data folder's service history (CAN-10339): its saved
+ * scope names another folder, as after a copy or move from another install,
+ * or it can't be read. Every start refuses the same way, so a restart can't
+ * help. Still `unavailable`: the call never reached a worker.
+ */
+export class W5DataFolderRefusedError extends W5CommitLogHostError {
+  constructor(
+    readonly evidence: CanopyDataFolderEvidence,
+    message = `The W5 commit log is not admitted in this process (data folder evidence: ${evidence})`,
+  ) {
+    // Keeps the parent's name, which failure reports match by name.
+    super('unavailable', message);
+  }
+}
+
 /** A failed call: the commit log's own error, or the host's. */
 type W5CommitLogCallError =
   | WorkspaceConfigUnreadableError
@@ -228,6 +246,28 @@ async function isAdmitted(admission: () => Promise<void>): Promise<boolean> {
     return true;
   } catch {
     return false;
+  }
+}
+
+/**
+ * Why worker admission refused, or `undefined` once admitted. Only a refused
+ * service history keeps its closed cause; a `publication-failed` history,
+ * which the next start may pass, and every other refusal stay generic.
+ */
+async function admissionRefusal(
+  admission: () => Promise<void>,
+): Promise<W5CommitLogHostError | undefined> {
+  try {
+    await admission();
+    return undefined;
+  } catch (error) {
+    if (error instanceof W5ServiceHistoryError) {
+      if (error.reason === 'scope-mismatch')
+        return new W5DataFolderRefusedError('scope_mismatch');
+      if (error.reason === 'invalid-evidence')
+        return new W5DataFolderRefusedError('invalid_evidence');
+    }
+    return unavailable('The W5 commit log is not admitted in this process');
   }
 }
 
@@ -915,21 +955,19 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
   }
 
   private async launch(): Promise<void> {
-    let admitted = true;
+    let refusal: W5CommitLogHostError | undefined;
     this.launching = true;
     try {
       // Never run two workers at once: a stopping worker can still hold the
       // exclusive lock the new one needs.
       if (this.runningWorkers.size > 0) await this.waitForWorkerExits();
-      if (this.admission) admitted = await isAdmitted(this.admission);
+      if (this.admission) refusal = await admissionRefusal(this.admission);
     } finally {
       this.launching = false;
     }
     if (this.closing || this.session || this.queuedCalls === 0) return;
-    if (!admitted) {
-      this.rejectQueued(
-        unavailable('The W5 commit log is not admitted in this process'),
-      );
+    if (refusal) {
+      this.rejectQueued(refusal);
       return;
     }
     if (this.runningWorkers.size > 0) {

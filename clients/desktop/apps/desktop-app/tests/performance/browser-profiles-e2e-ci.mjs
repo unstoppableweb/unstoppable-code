@@ -1068,13 +1068,11 @@ const REVIEWED_MEMORY_SYNC_HELPERS = Object.freeze({
     '76acab5b21ecbc468f79ae273e1f79c3d21b75f16321631dd5a2d7173276a859',
 });
 // Sidebar reorder adds two helpers absent from the frozen study baseline.
-// CAN-9874 routes sidebarReorderFixture.mjs IPC barrier overrides through the
-// B2 E2E override seam when present (preserving legacy ipcMain fallback).
 const REVIEWED_SIDEBAR_REORDER_HELPERS = Object.freeze({
   'apps/desktop-app/tests/performance/sidebar-reorder-scenario.mjs':
     '155e987d7ffc48c782261daddcd72c872676c52f2dccbaec62d002ae9e9f4927',
   'apps/desktop-app/tests/electron/sidebarReorderFixture.mjs':
-    '666581e3e6b6263e9ad1cc3b79f04ed30a4140eb1d9cc6038aa73dd3f01415be',
+    'd301684eddfe4d9f10d8bc8f87ca6037fe511557b3077e4584d602f70f6cba67',
 });
 // CAN-5022 extracts the existing catalog from the cloud route. Pin the helper
 // bytes separately while preserving the closed study's original route source.

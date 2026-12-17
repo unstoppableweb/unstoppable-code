@@ -16,6 +16,7 @@ import type { ApprovalRule } from '@canopy/protocol/approval-policy';
 import type { InterfaceToolName } from '@canopy/protocol/canopy-core';
 import type { ChatModel } from '@canopy/protocol/chat-models';
 import type { WorkOwner } from '@canopy/protocol/llm-gateway';
+import type { ChatSteeringCapabilities } from '@canopy/protocol/remote-control/shell';
 import type { ChatTabPluginSelections } from '@canopy/protocol/plugins/selections';
 import type { ThinkingLevel } from '@canopy/protocol/thinking';
 
@@ -398,9 +399,12 @@ export interface AgentSessionRuntimePort {
     turnId: string,
     modelConfig: ResolvedAgentModelConfig,
     request?: ChatSendMessageRequest,
+    /** The dispatching host's own checks a follow-up must still pass. */
+    admitsFollowUp?: (followUp: ChatSendMessageRequest) => Promise<boolean>,
   ) => void;
   readonly typedSteerMatchesTurn: (
     session: AgentSession | undefined,
+    provider: ChatSteeringCapabilities['provider'],
     turnId: string,
     request: ChatSendMessageRequest,
   ) => Promise<

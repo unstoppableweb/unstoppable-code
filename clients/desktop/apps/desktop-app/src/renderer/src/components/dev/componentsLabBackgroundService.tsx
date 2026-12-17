@@ -110,6 +110,22 @@ const dataFolderShared: BackgroundServiceStatus = {
 // Sample text; the desktop host supplies this computer's real folder.
 const DATA_FOLDER = 'C:\\Users\\Sample\\.canopy';
 
+// CAN-10339: the handoff's daemon refused a copied or moved data folder.
+const dataFolderMismatch: BackgroundServiceStatus = {
+  state: 'unavailable',
+  reason: 'data_folder_mismatch',
+  retry: 'idle',
+  handoff: 'data_folder_mismatch',
+  launch: {
+    stage: 'attach_or_start',
+    errorKind: 'failed_precondition',
+    refusal: 'data_folder_mismatch',
+    exitCode: 71,
+    dataFolderEvidence: 'scope_mismatch',
+  },
+  sequence: 4,
+};
+
 const securityPolicyBlocked: BackgroundServiceStatus = {
   state: 'unavailable',
   reason: 'security_policy_blocked',
@@ -419,6 +435,10 @@ const desktopCases: readonly Case[] = [
         },
       },
     },
+  },
+  {
+    label: 'Data folder copied or moved: no Restart app or Try again',
+    props: { service: { ...local, status: dataFolderMismatch } },
   },
 ];
 

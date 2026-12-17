@@ -854,6 +854,13 @@ describe('code-graph build and read goldens', () => {
           const { IPC_CHANNELS } = await import('@canopy/desktop-shared/types');
           const { registerCodeGraphHandlers } =
             await import('../ipc/code-graph');
+          // Keep the served-route fixture selected with either selector.
+          jest
+            .spyOn(
+              jest.requireMock<typeof DaemonCodeGraphRouteModule>(ROUTE_MODULE),
+              'selectDaemonCodeGraphExclusion',
+            )
+            .mockReturnValue(null);
           registerCodeGraphHandlers({
             dispatcher: {} as WorkerCodeGraphDispatcher,
             resolveCaller: () => ({
@@ -886,6 +893,181 @@ describe('code-graph build and read goldens', () => {
         expect(route.combinedBuildStates).toEqual(['idle']);
         expect(route.routeCounters()).toEqual({});
       });
+    });
+
+    // G5: keep the real renderer selector, attach, loss detection and dispatcher.
+    // Only the session and the Electron surfaces are stand-ins.
+    it.each([
+      'latched',
+      'start_failed',
+      'host_unavailable',
+      'setup throw',
+      'connection_lost',
+      'refused',
+    ] as const)('routes a window summary during %s', async (failure) => {
+      const sender = { isDestroyed: (): boolean => false };
+      const bridge = {};
+      const connection = new AbortController();
+      const setupError = new Error('host setup failed');
+      const noteFallback = jest.fn();
+      const query = jest.fn(() => {
+        if (failure === 'connection_lost') connection.abort();
+        return Promise.reject(new Error('query failed'));
+      });
+      const get = jest.fn(async () => {
+        if (failure === 'start_failed' || failure === 'host_unavailable') {
+          const { markUnreachable } =
+            await import('../canopy-runtime/electron-daemon-connection');
+          throw markUnreachable(new Error('attach failed'), failure);
+        }
+        return {
+          client: { signal: connection.signal, query },
+          lease: { state: 'inactive' },
+        };
+      });
+      const handlers = new Map<
+        string,
+        (event: unknown, raw: unknown) => Promise<unknown>
+      >();
+      const mocks = [
+        '../canopy-runtime/desktop-runtime',
+        '../canopy-runtime/electron-daemon-health',
+        '../canopy-runtime/electron-daemon-access',
+        '../remote-control/host/bridge-window',
+        '../ipc/register',
+        '../ipc/workspace-reads',
+        '../code-graph/merged-generation-queue',
+      ];
+      jest.doMock('../canopy-runtime/desktop-runtime', () => ({
+        getActiveDesktopRuntimeIfAccepting: (): null => null,
+      }));
+      jest.doMock('../canopy-runtime/electron-daemon-health', () => ({
+        getElectronDaemonHealth: jest.fn().mockReturnValue({
+          isLatched: (): boolean => failure === 'latched',
+          setConsumerEnabled: jest.fn(),
+          noteFallback,
+        }),
+      }));
+      jest.doMock('../canopy-runtime/electron-daemon-access', () => ({
+        getElectronDaemonFilesContext: (): Promise<{ authorityId: string }> =>
+          failure === 'setup throw'
+            ? Promise.reject(setupError)
+            : Promise.resolve({ authorityId: LOCAL_DESKTOP_AUTHORITY_ID }),
+        getElectronDaemonConnections: (): { get: typeof get } => ({ get }),
+        onElectronDaemonLeaseActive: jest.fn().mockReturnValue(jest.fn()),
+      }));
+      jest.doMock('../remote-control/host/bridge-window', () => ({
+        resolveRemoteBridgeSender: (contents: unknown): unknown =>
+          contents === bridge ? bridge : null,
+      }));
+      jest.doMock('../ipc/register', () => ({
+        registerIpcHandler: handlers.set.bind(handlers),
+      }));
+      jest.doMock('../ipc/workspace-reads', () => ({
+        readSidebarItemsForIpc: jest.fn().mockResolvedValue([
+          {
+            id: 'golden',
+            type: 'single-repo',
+            name: 'Golden',
+            worktrees: [{ uuid: 'worktree' }],
+          },
+        ]),
+      }));
+      jest.doMock('../code-graph/merged-generation-queue', () => ({
+        getDesktopGenerationQueue: jest.fn().mockReturnValue({
+          subscribe: jest.fn().mockReturnValue(jest.fn()),
+        }),
+      }));
+      try {
+        await onAgentRoute({}, async (route) => {
+          // Replace the agent fixture's canned daemon answers with the route
+          // backed by the session above.
+          const actual =
+            jest.requireActual<typeof DaemonCodeGraphRouteModule>(ROUTE_MODULE);
+          Object.assign(jest.requireMock<object>(ROUTE_MODULE), {
+            selectDaemonCodeGraph: actual.selectDaemonCodeGraph,
+            queryCodeGraphInDaemon: actual.queryCodeGraphInDaemon,
+            noteDaemonCodeGraphFallback: actual.noteDaemonCodeGraphFallback,
+          });
+          const { IPC_CHANNELS } = await import('@canopy/desktop-shared/types');
+          const { CODE_GRAPH_UNAVAILABLE_MESSAGE } =
+            await import('../lib/code-graph-availability');
+          const { registerCodeGraphHandlers } =
+            await import('../ipc/code-graph');
+          registerCodeGraphHandlers(
+            {
+              dispatcher: { query: jest.fn(), instruction: jest.fn() },
+              resolveCaller: () => ({
+                principalId: 'golden-renderer',
+                clientInstanceId: 'golden-renderer',
+                authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+                interfaceKind: 'desktop',
+                grants: [WORKER_CODE_GRAPH_GRANTS.read],
+              }),
+            },
+            {
+              getMainWindow: jest.fn().mockReturnValue({
+                isDestroyed: (): boolean => false,
+                webContents: sender,
+              }),
+              getAppAdvisorWindow: () => null,
+            },
+          );
+          const summary = handlers.get(
+            IPC_CHANNELS.codeGraphGetWorktreeSummary,
+          );
+          if (!summary) throw new Error('no summary handler');
+          const request = { workspaceId: 'golden', worktreeId: 'worktree' };
+          const answer = await summary({ sender }, request);
+          if (failure === 'refused') {
+            expect(answer).toMatchObject({
+              code: 'internal',
+              snapshotState: 'read-error',
+            });
+            expect(query).toHaveBeenCalledTimes(1);
+            expect(route.inProcessQueries).toEqual([]);
+            expect(noteFallback).not.toHaveBeenCalled();
+            return;
+          }
+          expect(answer).toEqual({
+            ok: false,
+            code: 'unavailable',
+            message: CODE_GRAPH_UNAVAILABLE_MESSAGE,
+          });
+          expect(route.inProcessQueries).toEqual([]);
+          expect(route.routeCounters()).toEqual({
+            'codeGraph.query.daemon.fallback': 1,
+          });
+          expect(query).toHaveBeenCalledTimes(
+            failure === 'connection_lost' ? 1 : 0,
+          );
+          if (failure === 'latched') {
+            await expect(
+              summary({ sender: bridge }, request),
+            ).resolves.toMatchObject({
+              snapshotState: 'readable',
+            });
+            expect(route.inProcessQueries).toEqual([
+              expect.objectContaining({ queryKind: 'ui-summary' }),
+            ]);
+            expect(get).not.toHaveBeenCalled();
+          } else {
+            expect(noteFallback).toHaveBeenCalledWith(
+              'code_graph',
+              failure === 'setup throw' ? 'host_unavailable' : failure,
+            );
+          }
+          if (failure === 'setup throw') {
+            expect(get).not.toHaveBeenCalled();
+            // The host can reject more than one caller with this same error.
+            const { daemonUnreachableReason } =
+              await import('../canopy-runtime/electron-daemon-connection');
+            expect(daemonUnreachableReason(setupError)).toBeNull();
+          }
+        });
+      } finally {
+        for (const name of mocks) jest.dontMock(name);
+      }
     });
   });
 });

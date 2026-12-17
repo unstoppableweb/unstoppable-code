@@ -34,7 +34,7 @@ import {
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import { isDelegationDeliveryActive } from '@canopy/core-runtime/node/agent/session';
 import { drainCurrentSessionEvents } from '@canopy/desktop-shared/node/agent/session/session-event-router';
-import { isCoworkWorkspace } from '../lib/workspace-registry';
+import { isTypedSteerWorkspace } from '../lib/workspace-registry';
 import { staleCoworkChatQueue } from './cowork-chat-queue-stale';
 import { subscribePluginDefaultsRevision } from '../plugins/plugin-defaults-revision';
 import {
@@ -390,7 +390,7 @@ const IMPLICIT_DESKTOP_DEPENDENCIES: Partial<ChatQueueServiceDependencies> = {
   normalizePluginSelections,
   chatSurfaceUsesGlobalPluginDefaults,
   isDelegationDeliveryActive,
-  checkCoworkWorkspace: isCoworkWorkspace,
+  checkTypedSteerWorkspace: isTypedSteerWorkspace,
   readCommittedPluginSelections,
   // Error classifiers injected so core-runtime stays Electron-free.
   retiredChatScopeReason,

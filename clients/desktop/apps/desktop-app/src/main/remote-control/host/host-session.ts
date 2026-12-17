@@ -1941,6 +1941,12 @@ export class RemoteHostSession {
     // full tunnel: a one-window session has no tracked-plans:import.
     if (this.options.kind === 'desktop' && !this.oneWindow && hello.features)
       hello.features.planImportInstruction = true;
+    // A browser's typed send may ask to steer the turn it saw running
+    // (CAN-10289); the queue here decides as for a send typed on this
+    // computer. Its controller leaves the request out toward a host without
+    // this. A one-window session negotiates it as `steerIntent`.
+    if (this.options.kind === 'browser' && hello.features)
+      hello.features.chatSendSteerIntent = true;
     // Voice calls need the controller's device as the microphone and
     // speaker: a phone's call (CAN-8470) or web Remote Control's voice mode
     // (CAN-8620). Only mobile and browser sessions hear about them, and only

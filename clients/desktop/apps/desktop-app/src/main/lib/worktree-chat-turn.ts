@@ -142,6 +142,7 @@ import {
   type SessionTurnSettings,
   restrictSessionApprovalRules,
   agentSessionRuntime,
+  captureTypedSteerTurnModelConfig,
   type AgentSession,
 } from '@canopy/core-runtime/node/agent/session';
 import {
@@ -1105,6 +1106,12 @@ export interface DispatchWorktreeChatTurnOptions<
   turnDispatchTiming?: TurnDispatchTiming;
   /** Run with the live session's settings (Run now, generated deliveries). */
   useLiveSessionSettings?: true;
+  /**
+   * The desktop send this turn runs, recorded so a person's typed send can
+   * steer the turn when its settings match (CAN-10287). Absent for every
+   * other dispatch, whose turn then never takes a typed steer.
+   */
+  typedSteerRequest?: ChatSendMessageRequest;
   legacyCodexEffort?: true;
   turnOverride?: ChatSendMessageRequest['turnOverride'];
   /** Trusted quota continuation: refuse any other billing connection. */
@@ -4448,7 +4455,7 @@ async function dispatchHeldWorktreeChatTurn<
         );
       reservePromptBindingSlot(options, options.userMessageId);
       turnDispatchTiming.measureSync('enqueue', () =>
-        turnRun.executeSync(() =>
+        turnRun.executeSync(() => {
           session.sendMessage(submittedText, {
             ...(effectiveExecutionHarness === 'codex'
               ? { codexThinkingLevel: effectiveModelConfig.thinkingLevel }
@@ -4481,8 +4488,23 @@ async function dispatchHeldWorktreeChatTurn<
             !options.hiddenDeferredContinuation
               ? { countsTowardSkillUsage: true }
               : {}),
-          }),
-        ),
+          });
+          // Every turn replaces the record, so an earlier turn's never
+          // outlives it. The instructions are the session's, which later
+          // sends carry, not the renderer's copy (CAN-10287).
+          captureTypedSteerTurnModelConfig(
+            session,
+            options.userMessageId,
+            effectiveModelConfig,
+            options.typedSteerRequest && !options.hiddenDeferredContinuation
+              ? {
+                  ...options.typedSteerRequest,
+                  globalInstructionsSnapshot:
+                    authoritativeGlobalInstructionsSnapshot,
+                }
+              : undefined,
+          );
+        }),
       );
       const enqueuedSlowDiagnostic = turnDispatchTiming.markEnqueued();
       if (enqueuedSlowDiagnostic)

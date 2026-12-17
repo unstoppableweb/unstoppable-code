@@ -54,6 +54,7 @@ import { isQueuedMessageSteerRefusal } from '@canopy/protocol/remote-control/she
 import {
   chatInputDeliveryFailure,
   chatInputRefusal,
+  isTypedSteerProvider,
 } from '@canopy/protocol/remote-control/shell/input-delivery';
 import type {
   ChatCommandEnvelope,
@@ -1825,12 +1826,14 @@ export class ChatInputDeliveryCoordinator {
         throw new Error(STEERING_EFFORT_MISMATCH);
       }
     }
-    // A typed steer joins only the Codex turn whose settings and effort its
-    // check read; that native turn is pinned as the steer target (CAN-8967).
+    // A typed steer joins only the Claude or Codex turn whose settings its
+    // check read; that native turn is pinned as the steer target (CAN-8967,
+    // CAN-10286).
     const typedAdmission =
-      typed && caps.provider === 'codex'
+      typed && isTypedSteerProvider(caps.provider)
         ? await agentSessionRuntime().typedSteerMatchesTurn(
             session,
+            caps.provider,
             typed.steerTurnId,
             request,
           )

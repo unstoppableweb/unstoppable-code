@@ -200,6 +200,8 @@ import {
   starSourceRepository,
 } from '../canopy-runtime/github-integration-dispatch';
 import { validateLinearTokenForIpc } from '../canopy-runtime/linear-integration-dispatch';
+import { daemonCredentialRoute } from '../canopy-runtime/daemon-credential-route';
+import { legacyPatCiphertextGeneration } from '@canopy/core-runtime/node/vault';
 import {
   desktopCredentialValidateRoute,
   validateCanopyCloudApiKeyThroughCore,
@@ -2408,6 +2410,7 @@ async function saveLinearToken(token: string): Promise<void> {
     } catch (error) {
       if (!isMissingFileError(error)) throw error;
     }
+    void daemonCredentialRoute.writeThrough('linear.apiToken', '');
     return;
   }
 
@@ -2415,8 +2418,14 @@ async function saveLinearToken(token: string): Promise<void> {
   await mkdir(dirname(filePath), { recursive: true });
   getSecretStoragePolicy().assertCanWrite();
   await writeFileAtomically(filePath, encrypted, { mode: 0o600 });
+  const generation = legacyPatCiphertextGeneration(encrypted);
   await rm(getLegacyLinearTokenFilePath(), { force: true }).catch(
     () => undefined,
+  );
+  void daemonCredentialRoute.writeThrough(
+    'linear.apiToken',
+    normalized,
+    generation,
   );
 }
 

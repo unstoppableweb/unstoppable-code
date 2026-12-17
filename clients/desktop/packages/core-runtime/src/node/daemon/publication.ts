@@ -243,7 +243,8 @@ export async function publishCanopyDaemon(
       return;
     await unlinkIfPresent(previous.tokenRef);
   }
-  // Only a standalone POSIX start replaces a departed claim; a pipe has no stale file (CAN-3935).
+  // A standalone start replaces a claim whose owner is proven departed (CAN-7672);
+  // a pipe leaves no file to unlink.
   const startup: DaemonStartupClaimAcquisition = heldClaim
     ? {
         kind: 'acquired',
@@ -251,9 +252,7 @@ export async function publishCanopyDaemon(
         ...(heldClaim.recovered && { recovered: heldClaim.recovered }),
       }
     : options.claimHandle === undefined
-      ? await claims.tryAcquire(undefined, {
-          recoverDeparted: platform.endpoints.semantics === 'filesystem-socket',
-        })
+      ? await claims.tryAcquire(undefined, { recoverDeparted: true })
       : await claims.adopt(options.claimHandle);
   if (startup.kind !== 'acquired')
     throw new Error('Startup claim unavailable.');

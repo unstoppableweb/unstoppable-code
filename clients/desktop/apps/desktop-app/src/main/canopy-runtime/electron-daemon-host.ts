@@ -15,7 +15,10 @@ import { getSecretStoragePolicy } from '../lib/secure-storage-policy';
 import { mkdir, realpath } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
-import { logMainProcessWarn } from '../lib/main-process-logging';
+import {
+  logMainProcessInfo,
+  logMainProcessWarn,
+} from '../lib/main-process-logging';
 import { selectElectronOwnedChildAddon } from '../w5-commit-log/confinement-addon';
 import { createDaemonStartDiagnostics } from './daemon-start-diagnostics';
 import {
@@ -775,6 +778,26 @@ export async function createElectronDaemonHost(
           }),
           ...inputs.migration,
           deviceKey: deviceKeySource(),
+          // CAN-9055: closed codes only, so a failed launch says which step.
+          report: (outcome): void => {
+            if (outcome.stage === 'done' || outcome.stage === 'declined')
+              logMainProcessInfo(
+                'Background service migration launch',
+                outcome,
+              );
+            else
+              logMainProcessWarn(
+                'Background service migration launch',
+                outcome,
+              );
+            // A kept launch's daemon names its side only on stderr: keep that
+            // tail in background-service.log instead of dropping it at commit.
+            if (outcome.stage !== 'done' && outcome.stage !== 'aborted')
+              diagnostics?.migrationDeclined({
+                stage: outcome.stage,
+                ...('reason' in outcome && { reason: outcome.reason }),
+              });
+          },
         }
       : { enabled: false },
   );
@@ -808,6 +831,8 @@ export async function createElectronDaemonHost(
     ownedChildren: diagnostics
       ? diagnostics.wrap(ownedChildren)
       : ownedChildren,
+    // CAN-9855: disposeElectronDaemonConnections stops a retained child at quit.
+    retainStartingDaemon: true,
     ...(inputs.w5 && { w5Host: true }),
     ...(beforeSpawn && {
       beforeSpawn: {

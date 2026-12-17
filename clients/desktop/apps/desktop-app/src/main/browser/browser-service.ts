@@ -18,7 +18,10 @@ import type {
   BrowserServiceEvent,
   ShowFilesChatOrigin,
 } from '@canopy/desktop-shared/types';
-import { BrowserProfileError } from '@canopy/desktop-shared/browser-profile-error';
+import {
+  BROWSER_PAGE_CLOSED_MESSAGE,
+  BrowserProfileError,
+} from '@canopy/desktop-shared/browser-profile-error';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import type { BrowserScratchOwner } from '@canopy/desktop-shared/node/browser-profiles/owned-scratch';
 import { browserTaskOwnerIds } from '@canopy/desktop-shared/node/browser-profiles/owners';
@@ -775,8 +778,16 @@ interface LiveBrowserSession {
   pendingBeforeUnloadAction?: BeforeUnloadAction;
   profileSwitchDecision?: (accept: boolean) => void;
   profileSwitchClosingAccepted?: boolean;
+  /** The page's own leave prompt (published only by DevTools) was answered. */
+  profileSwitchPageAnswer?: (accept: boolean) => void;
   /** Until then, a late veto of a close a failed switch issued keeps the page. */
   abandonedSwitchCloseUntil?: number;
+  /** That close has not been answered by a veto yet. */
+  abandonedSwitchCloseOpen?: boolean;
+  /** A veto arrived since the switch last asked the page to close. */
+  switchCloseVetoed?: boolean;
+  /** How many vetoes have shown a profile switch's leave/stay prompt. */
+  switchVetoes?: number;
   allowNextBeforeUnload: boolean;
   appPromptPause?: AppOwnedPromptPause;
   appPromptBridgeSourceUrl: string;
@@ -1817,6 +1828,8 @@ export class BrowserService {
   private readonly sessions = new Map<string, LiveBrowserSession>();
   /** Source pages a profile switch stopped waiting on while they closed. */
   private readonly lateCloseWatched = new WeakSet<WebContents>();
+  /** Tabs whose page closed late while another switch of them was running. */
+  private readonly closedDuringSwitch = new Map<string, LiveBrowserSession>();
   /** How each live page's area has been moving with its window. */
   private readonly pageAreaFollowers = new WeakMap<
     LiveBrowserSession,
@@ -2484,6 +2497,14 @@ export class BrowserService {
     } finally {
       signal?.removeEventListener('abort', cancelFromCaller);
       this.switching.delete(request.browserId);
+      // An earlier attempt's page closed during this switch, which neither
+      // opened the tab again nor kept its view.
+      const closed = this.closedDuringSwitch.get(request.browserId);
+      this.closedDuringSwitch.delete(request.browserId);
+      if (closed)
+        void (this.liveDisposals.get(request.browserId) ?? Promise.resolve())
+          .then(() => this.showClosedTab(closed))
+          .catch(() => undefined);
     }
   }
 
@@ -2519,11 +2540,20 @@ export class BrowserService {
         'dialog_pending',
         'Resolve the current page dialog before switching profiles.',
       );
-    const contents = state.view.webContents;
+    // A retry's source may have been retired meanwhile by an earlier
+    // attempt's late close, which clears its view.
+    const contents: WebContents | undefined = state.view.webContents;
+    if (this.sessions.get(state.snapshot.id) !== state || !contents)
+      throw new BrowserProfileError(
+        'stale_runtime',
+        'The tab closed while its profile was switching.',
+      );
     if (contents.isDestroyed()) return Promise.resolve(true);
     return new Promise<boolean>((resolve, reject) => {
       let settled = false;
       let closeIssued = false;
+      /** This switch took over a failed attempt's unanswered close. */
+      let tookOverClose = false;
       let timeout: ReturnType<typeof setTimeout>;
       const finish = (accepted: boolean, error?: unknown): void => {
         if (settled) return;
@@ -2532,6 +2562,7 @@ export class BrowserService {
         signal.removeEventListener('abort', cancelled);
         contents.removeListener('destroyed', destroyed);
         state.profileSwitchDecision = undefined;
+        state.profileSwitchPageAnswer = undefined;
         state.profileSwitchClosingAccepted = false;
         if (!accepted) {
           // An accepted close that never reached its prompt must not let a
@@ -2540,6 +2571,10 @@ export class BrowserService {
           if (closeIssued) {
             state.abandonedSwitchCloseUntil =
               Date.now() + PROFILE_SWITCH_LATE_VETO_MS;
+            // A close taken over once and still unanswered is not offered
+            // again: the next retry asks the page itself.
+            state.abandonedSwitchCloseOpen =
+              !tookOverClose && !state.switchCloseVetoed;
             this.retireSourceIfClosedLater(state);
           }
         }
@@ -2589,10 +2624,30 @@ export class BrowserService {
           return;
         }
         closeIssued = true;
-        contents.close({ waitForBeforeUnload: true });
+        // A failed attempt's close the page has not answered yet is still
+        // running: this switch takes it over once rather than asking twice,
+        // so its veto is this switch's one prompt.
+        tookOverClose =
+          state.abandonedSwitchCloseOpen === true &&
+          Date.now() < (state.abandonedSwitchCloseUntil ?? 0);
+        state.switchCloseVetoed = false;
+        state.abandonedSwitchCloseOpen = false;
+        state.abandonedSwitchCloseUntil = undefined;
+        if (!tookOverClose) contents.close({ waitForBeforeUnload: true });
       };
       signal.addEventListener('abort', cancelled, { once: true });
       contents.once('destroyed', destroyed);
+      // The page's own prompt: Stay keeps the page now; Leave lets Chromium
+      // carry on with the same close, which gets the close bound again.
+      state.profileSwitchPageAnswer = (accept): void => {
+        if (settled) return;
+        if (!accept) {
+          finish(false);
+          return;
+        }
+        clearTimeout(timeout);
+        timeout = setTimeout(notClosed, PROFILE_SWITCH_CLOSE_WAIT_MS);
+      };
       state.profileSwitchDecision = (accept): void => {
         if (!accept) {
           finish(false);
@@ -2620,10 +2675,22 @@ export class BrowserService {
         });
       };
       timeout = setTimeout(() => finish(false), PROFILE_SWITCH_PROMPT_WAIT_MS);
+      const vetoesAtStart = state.switchVetoes ?? 0;
       state.pendingBeforeUnloadAction = { kind: 'profile-switch' };
       void authorize()
         .then(() => {
           if (settled) return;
+          // A failed attempt's late veto showed this switch's prompt while
+          // the switch was being authorized: that prompt (or the person's
+          // answer to it, Leave included) settles the switch. No close is
+          // asked for on top of it. A veto whose prompt was suppressed does
+          // not count, so the switch still asks the page itself.
+          if ((state.switchVetoes ?? 0) !== vetoesAtStart) {
+            closeIssued = true;
+            state.abandonedSwitchCloseOpen = false;
+            state.abandonedSwitchCloseUntil = undefined;
+            return;
+          }
           // The close either destroys the page or shows a leave/stay prompt,
           // which then waits for the person. A close that does neither (a
           // veto with no prompt, a stalled unload, a close the runtime
@@ -2673,11 +2740,39 @@ export class BrowserService {
       const id = state.snapshot.id;
       if (this.sessions.get(id) !== state) return;
       // Always disposed. While a switch of this tab is still settling it
-      // owns the saved snapshot, so the snapshot is not written here.
-      void this.disposeLiveViewInternal(id, !this.switching.has(id)).catch(
-        () => undefined,
-      );
+      // owns the saved snapshot, and the pane is updated once it ends.
+      const switching = this.switching.has(id);
+      if (switching) this.closedDuringSwitch.set(id, state);
+      void this.disposeLiveViewInternal(id, !switching)
+        .then(() => {
+          if (!switching) this.showClosedTab(state);
+        })
+        .catch(() => undefined);
     });
+  }
+
+  /**
+   * A tab whose page closed with no live view left shows as failed, not
+   * blank; its Try again (or the toolbar's reload) opens it again through
+   * the normal create.
+   */
+  private showClosedTab(state: LiveBrowserSession): void {
+    const id = state.snapshot.id;
+    if (this.sessions.has(id)) return;
+    this.emit(
+      {
+        type: 'load-failed',
+        browserId: id,
+        runtimeGeneration: state.snapshot.profile?.runtimeGeneration,
+        snapshot: {
+          ...state.snapshot,
+          status: 'failed',
+          loading: false,
+          lastError: BROWSER_PAGE_CLOSED_MESSAGE,
+        },
+      },
+      state.hostWindow,
+    );
   }
 
   private async recoverProfileSwitches(
@@ -11348,6 +11443,8 @@ export class BrowserService {
     state: LiveBrowserSession,
     event: { preventDefault: () => void },
   ): void {
+    state.switchCloseVetoed = true;
+    state.abandonedSwitchCloseOpen = false;
     if (state.allowNextBeforeUnload) {
       state.allowNextBeforeUnload = false;
       state.pendingBeforeUnloadAction = undefined;
@@ -11374,6 +11471,9 @@ export class BrowserService {
       dialogId: dialog.id,
       action,
     };
+    // Counted only when it shows a switch's prompt.
+    if (action.kind === 'profile-switch')
+      state.switchVetoes = (state.switchVetoes ?? 0) + 1;
     this.publishPendingDialog(state, dialog);
   }
 
@@ -12548,6 +12648,7 @@ export class BrowserService {
       )
         return;
       const dialogId = state.pendingDialog?.id;
+      const pageLeavePrompt = state.pendingDialog?.type === 'beforeunload';
       state.pendingDialog = undefined;
       state.appDialog = undefined;
       if (dialogId) {
@@ -12564,6 +12665,8 @@ export class BrowserService {
         clearTimeout(close.timeout);
         close.resolve();
       }
+      if (pageLeavePrompt)
+        state.profileSwitchPageAnswer?.(params.result === true);
       return;
     }
     if (method === 'Runtime.consoleAPICalled') {
@@ -12874,6 +12977,10 @@ export class BrowserService {
     params: Record<string, unknown>,
   ): void {
     const type = browserJavaScriptDialogType(params.type);
+    if (type === 'beforeunload') {
+      state.switchCloseVetoed = true;
+      state.abandonedSwitchCloseOpen = false;
+    }
     if (
       type === 'beforeunload' &&
       (state.allowNextBeforeUnload ||
@@ -12938,6 +13045,12 @@ export class BrowserService {
     state.pendingDialog = dialog;
 
     this.correlateDialogSource(state, dialog, 'cdp');
+    // A switch's prompt the page published itself.
+    if (
+      type === 'beforeunload' &&
+      state.pendingBeforeUnloadAction?.kind === 'profile-switch'
+    )
+      state.switchVetoes = (state.switchVetoes ?? 0) + 1;
 
     // Electron's private event can arrive before CDP. Re-publish here so the
     // renderer receives CDP-only metadata such as prompt default text and the

@@ -282,7 +282,10 @@ import {
   commitGlobalInstructionsSnapshot,
   globalInstructionsSnapshotSaveFailed,
 } from '../services/chat-instructions-snapshot';
-import { getChatStateService } from '../services/chat-state-service';
+import {
+  getAdmittedChatStateService,
+  getChatStateService,
+} from '../services/chat-state-service';
 import {
   assertChatPairingAuthorized,
   ChatSendAuthorizationRevokedError,
@@ -2910,7 +2913,10 @@ const AUTO_ARCHIVE_CALLER: CanopyCallerDescriptor = {
 function installDesktopChatAutoArchiver(
   runtime: DesktopCanopyRuntimeAccessors | undefined,
 ): void {
-  const chatState = getChatStateService();
+  // Both hook main's chat state service, which a full agent host flip never
+  // builds (CAN-9909), so IPC registration goes on to the daemon chat port.
+  const chatState = getAdmittedChatStateService();
+  if (!chatState) return;
   // Slack work tracking: wake the web after each Orchestrator Slack tab turn.
   // Installed here to share the chat-state handle with the auto-archiver.
   installSlackThreadUpdatesNotifier((listener) =>

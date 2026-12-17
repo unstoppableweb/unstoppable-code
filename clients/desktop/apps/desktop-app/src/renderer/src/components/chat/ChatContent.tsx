@@ -42,6 +42,7 @@ import { hasPendingApprovalForChat } from '@/stores/chat/pending-approvals';
 import { useShallow } from 'zustand/react/shallow';
 import { QueuedEditComposerSlot } from '@canopy/ui-app/chat-panel';
 import { ChatInput } from './ChatInput';
+import { DesktopBotHeldTaskNotice } from '@/components/bots/DesktopBotHeldTaskNotice';
 import { DesktopBillingSetupGate } from '@/components/billing/DesktopBillingSetupGate';
 import { useDesktopBillingGate } from '@/hooks/useDesktopBillingReadiness';
 import { isWebCoreScope } from '@/lib/chat-authority';
@@ -635,6 +636,12 @@ export function ChatContent({
     return (
       <ComposerNoticeScope scopeKey={noticeScopeKey}>
         <div ref={cancelShortcutFallbackRootRef} className="contents">
+          {recoveryScope && !readOnly && (
+            <DesktopBotHeldTaskNotice
+              projectId={recoveryScope.projectId}
+              worktreeId={recoveryScope.worktreeId}
+            />
+          )}
           {billingGated && <BillingGateNoticeSlot />}
           <div
             className={`flex min-h-0 flex-1 flex-col ${emptyStateCenter ? 'px-4 pt-6' : 'p-6'}`}
@@ -718,6 +725,13 @@ export function ChatContent({
       <ComposerWorkDrawerProvider>
         {/* A host that draws the composer owns the tray around this view. */}
         <ComposerTrayProvider enabled={!hideComposer}>
+          {/* Outside the find surface: Find never matches the line. */}
+          {recoveryScope && !readOnly && (
+            <DesktopBotHeldTaskNotice
+              projectId={recoveryScope.projectId}
+              worktreeId={recoveryScope.worktreeId}
+            />
+          )}
           <div
             ref={cancelShortcutFallbackRootRef}
             className="contents"

@@ -312,7 +312,11 @@ export async function runPipelineProjectBotAction(
   // A run an agent wrote or started sends with the step's target and
   // approvals, not the agent's: no agent admission applies to its messages
   // or the chats it starts.
-  const sendContext: AgentChatSendContext = { caller, ...options };
+  // A pipeline never holds a message (CAN-10290 R12).
+  const sendContext: AgentChatSendContext & { acceptsHeld?: undefined } = {
+    caller,
+    ...options,
+  };
   switch (action.type) {
     case 'projects.send_message':
     case 'bots.send_message': {

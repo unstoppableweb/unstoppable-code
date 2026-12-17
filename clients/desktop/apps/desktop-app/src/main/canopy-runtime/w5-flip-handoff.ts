@@ -78,7 +78,8 @@ function handoffLaunchFacts(
   },
 ): BackgroundServiceLaunchFacts {
   const { stage, refusal, errno, exitCode, signal, nativeStage } = launch;
-  const { operation, privacy, portKind, win32Error } = launch;
+  const { operation, privacy, portKind, win32Error, dataFolderEvidence } =
+    launch;
   return {
     ...(stage && { stage }),
     errorKind: launch.errorKind,
@@ -93,6 +94,7 @@ function handoffLaunchFacts(
     ...(operation && operation !== 'pre_spawn' && { operation }),
     ...(privacy && { privacy }),
     ...(portKind && { portKind }),
+    ...(dataFolderEvidence && { dataFolderEvidence }),
   };
 }
 

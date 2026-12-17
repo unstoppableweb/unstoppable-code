@@ -38,9 +38,9 @@ import type {
   DelegationRecordReadInput,
   ResolvedDelegationGeneration,
 } from '@canopy/desktop-shared/node/agent/delegation/record-reader-contract';
-import type { DelegationRecordReadPort } from './repository-transcript-port';
+import type { DelegationRecordReadPort } from '@canopy/core-runtime/node/chat/delegation/repository-transcript-port';
 
-export type { DelegationRecordReadPort } from './repository-transcript-port';
+export type { DelegationRecordReadPort } from '@canopy/core-runtime/node/chat/delegation/repository-transcript-port';
 
 export interface DelegationRecordReaderDependencies {
   readonly port: DelegationRecordReadPort;

@@ -139,7 +139,16 @@ export interface ElectronDaemonConnectionOptions<C extends Connection> {
      * attempt's own) or the session ends first.
      */
     beforeDial?: (signal: AbortSignal) => Promise<void>,
+    /**
+     * Called when the attach spawned a daemon. A setup's timer restarts from
+     * here, so pre-spawn work never eats the daemon's startup (CAN-9855).
+     */
+    spawned?: () => void,
   ) => Promise<C>;
+  /**
+   * Setup budget, restarted once when the attach spawns a daemon; a setup
+   * never runs past twice this. Defaults to 30000 ms.
+   */
   readonly setupTimeoutMs?: number;
   readonly cleanupTimeoutMs?: number;
   /**
@@ -228,6 +237,11 @@ const failure = (
 const ignore = (): void => undefined;
 const unreachable = new WeakMap<object, BackgroundServiceUnreachableReason>();
 const refusals = new WeakSet<object>();
+/**
+ * An outbound call rejected by the session proxy before `Reflect.apply`
+ * (closed lifetime or W5 recovery hold): nothing was forwarded on the wire.
+ */
+const preForwardRefusals = new WeakSet<object>();
 /** A `get` refused because another route's call was in flight: its session. */
 const busyRefusals = new WeakMap<object, object>();
 
@@ -248,6 +262,32 @@ export function isElectronDaemonRefusal(error: unknown): boolean {
   return typeof error === 'object' && error !== null && refusals.has(error);
 }
 
+/**
+ * True only when the session proxy rejected an outbound call locally before
+ * `Reflect.apply` (nothing was forwarded to the daemon).
+ */
+export function isElectronDaemonPreForwardRefusal(error: unknown): boolean {
+  return (
+    typeof error === 'object' && error !== null && preForwardRefusals.has(error)
+  );
+}
+
+/**
+ * Fresh per-call refusal for an outbound call stopped by the session proxy
+ * before `Reflect.apply`, preserving payload and tags without aliasing a
+ * shared `stop()` reason that an in-flight call could throw after forwarding.
+ */
+function markPreForwardRefusal(error: CanopyClientError): CanopyClientError {
+  const copy = new CanopyClientError(error.payload);
+  const reason = unreachable.get(error);
+  if (reason !== undefined) unreachable.set(copy, reason);
+  if (refusals.has(error)) refusals.add(copy);
+  const busySession = busyRefusals.get(error);
+  if (busySession !== undefined) busyRefusals.set(copy, busySession);
+  preForwardRefusals.add(copy);
+  return copy;
+}
+
 /** Failures a new attempt would only repeat; a lost session is not one. */
 export const LATCHING_UNREACHABLE_REASONS: ReadonlySet<BackgroundServiceUnreachableReason> =
   new Set<BackgroundServiceUnreachableReason>([
@@ -255,6 +295,7 @@ export const LATCHING_UNREACHABLE_REASONS: ReadonlySet<BackgroundServiceUnreacha
     'endpoint_repair_required',
     'data_folder_shared',
     'security_policy_blocked',
+    'data_folder_mismatch',
     'connect_timeout',
     'host_unavailable',
     'reconnect_failed',
@@ -270,6 +311,7 @@ export const DIAGNOSED_UNREACHABLE_REASONS: ReadonlySet<BackgroundServiceUnreach
     'data_folder_shared',
     // Only IT can lift it; a Try again after they do proves it.
     'security_policy_blocked',
+    'data_folder_mismatch',
   ]);
 
 /**
@@ -329,8 +371,9 @@ function attachFailureReason(
 ): BackgroundServiceUnreachableReason | null {
   if (error instanceof CanopyClientError && error.payload.kind === 'cancelled')
     return null;
-  if (canopyDaemonRefusal(error) === 'endpoint_repair_required')
-    return 'endpoint_repair_required';
+  const refusal = canopyDaemonRefusal(error);
+  if (refusal === 'endpoint_repair_required') return 'endpoint_repair_required';
+  if (refusal === 'data_folder_mismatch') return 'data_folder_mismatch';
   if (canopyPathSharedWithAnotherAccount(error)) return 'data_folder_shared';
   // Not a pure check: a block keeps its evidence for Copy details for IT and
   // tells listeners, which note its confidence and start the tool probe
@@ -863,7 +906,10 @@ export function createElectronDaemonConnectionService<C extends Connection>(
     });
     // A setup that runs out under a hold that refuses it is that refusal,
     // never a failed attach to report.
-    const setupTimer = setTimeout(() => {
+    const setupBudgetMs = options.setupTimeoutMs ?? 30_000;
+    let setupSettled = false;
+    let setupRestarted = false;
+    const expireSetup = (): void => {
       // Capture before abort listeners can settle the pending setup step.
       timedOutDuring = setupPhase;
       lifetime.abort(
@@ -877,7 +923,17 @@ export function createElectronDaemonConnectionService<C extends Connection>(
               'connect_timeout',
             ),
       );
-    }, options.setupTimeoutMs ?? 30_000);
+    };
+    let setupTimer = setTimeout(expireSetup, setupBudgetMs);
+    // CAN-9855: the setup's own attach spawned a daemon. Restarted once, and
+    // only before it expired, so a setup never runs past twice its budget; a
+    // lease's later replacement attach changes nothing here.
+    const spawned = (): void => {
+      if (setupSettled || setupRestarted || lifetime.signal.aborted) return;
+      setupRestarted = true;
+      clearTimeout(setupTimer);
+      setupTimer = setTimeout(expireSetup, setupBudgetMs);
+    };
     // Set by this session's `lost` until it reports the restart's outcome:
     // health hides that restart until then, even before setup finished.
     let restarting = false;
@@ -977,6 +1033,7 @@ export function createElectronDaemonConnectionService<C extends Connection>(
           // Every socket from authentication on, initialize failures included.
           (connection) => trackTransport(connection),
           (attempt) => previousTransportsClosed(attempt),
+          spawned,
         );
       } catch (error) {
         if (lifetime.signal.aborted) throw error;
@@ -1150,7 +1207,8 @@ export function createElectronDaemonConnectionService<C extends Connection>(
                   ? electronDaemonRefusal()
                   : undefined;
               if (refused) {
-                if (outbound) return Promise.reject(refused);
+                if (outbound)
+                  return Promise.reject(markPreForwardRefusal(refused));
                 throw refused;
               }
               // A window ticket's socket closes with its issuer's lease.
@@ -1321,7 +1379,7 @@ export function createElectronDaemonConnectionService<C extends Connection>(
       return {
         signal: lifetime.signal,
         get client(): C {
-          if (lifetime.signal.aborted) throw stop();
+          if (lifetime.signal.aborted) throw markPreForwardRefusal(stop());
           try {
             const adopted = unwrap(ownedLease.client);
             if (registryClient !== adopted) {
@@ -1374,6 +1432,7 @@ export function createElectronDaemonConnectionService<C extends Connection>(
       setup,
       cancelled,
     ]).finally(() => {
+      setupSettled = true;
       clearTimeout(setupTimer);
       lifetime.signal.removeEventListener('abort', rejectSetup);
     });
@@ -1583,10 +1642,13 @@ export function createElectronDaemonConnectionService<C extends Connection>(
     // The shared session ending drops this handle and its owner listener.
     const forget = (): void => end();
     // A session that already ended gets no handle: its own typed reason.
-    if (session.signal.aborted)
-      throw session.signal.reason instanceof CanopyClientError
-        ? session.signal.reason
-        : closed();
+    if (session.signal.aborted) {
+      const reason =
+        session.signal.reason instanceof CanopyClientError
+          ? session.signal.reason
+          : closed();
+      throw owner.aborted ? reason : markPreForwardRefusal(reason);
+    }
     owner.addEventListener('abort', end, { once: true });
     session.signal.addEventListener('abort', forget, { once: true });
     /** A stream the route opened: closed with the route, untracked on close. */
@@ -1644,7 +1706,8 @@ export function createElectronDaemonConnectionService<C extends Connection>(
           };
         return (...args: unknown[]): unknown => {
           if (life.aborted) {
-            if (OUTBOUND_CALLS.has(key)) return Promise.reject(closed());
+            if (OUTBOUND_CALLS.has(key))
+              return Promise.reject(markPreForwardRefusal(closed()));
             throw closed();
           }
           const routed = ROUTED_OPTIONS.has(key)
@@ -1686,7 +1749,7 @@ export function createElectronDaemonConnectionService<C extends Connection>(
     const handle: ElectronDaemonSession<C> = {
       signal: AbortSignal.any([session.signal, life]),
       get client(): C {
-        if (life.aborted) throw closed();
+        if (life.aborted) throw markPreForwardRefusal(closed());
         return routeFence(session.client);
       },
       lease: {
@@ -1747,9 +1810,17 @@ export function createElectronDaemonConnectionService<C extends Connection>(
           // failure it could read as leave to fall back in process.
           if (requester.aborted) throw cancelledError();
           // An attach failure that settles once recovery began is its refusal.
-          throw hold() === 'recovery' && daemonUnreachableReason(error) !== null
-            ? electronDaemonRefusal()
-            : error;
+          if (hold() === 'recovery' && daemonUnreachableReason(error) !== null)
+            throw electronDaemonRefusal();
+          // A pool or session close during acquisition (not requester
+          // cancellation) proved nothing was forwarded.
+          if (
+            error instanceof CanopyClientError &&
+            error.payload.kind === 'cancelled' &&
+            !isElectronDaemonPreForwardRefusal(error)
+          )
+            throw markPreForwardRefusal(error);
+          throw error;
         });
     },
     idle(named, requester): Promise<boolean> {

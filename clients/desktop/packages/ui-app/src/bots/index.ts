@@ -31,6 +31,18 @@ export {
   useBackgroundTrayBotMonitors,
 } from './bot-monitor-listing';
 export {
+  BotHeldTaskNotice,
+  BotHeldTaskStatus,
+  type BotHeldTaskNoticeProps,
+} from './BotHeldTaskNotice';
+export {
+  BotHeldTasksProvider,
+  useBotHeldTask,
+  useBotHeldTasksRefresh,
+  type BotHeldTaskState,
+  type BotHeldTaskTarget,
+} from './bot-held-tasks-context';
+export {
   BotCreatorMarkSlot,
   useLiveCreatorBot,
   type BotCreatorMarkSlotProps,

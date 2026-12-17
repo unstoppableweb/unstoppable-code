@@ -15,6 +15,7 @@ import {
 import {
   historicalSecureDataDir,
   resolveSecureDataDir,
+  resolveLegacyCredentialPaths,
   resolveLegacyPatPaths,
   type BrandSecureDirectoryNames,
 } from '@canopy/core-runtime/node/secure-data-dir';
@@ -46,7 +47,9 @@ import {
   daemonDeviceKeyMigration,
   daemonMigrationFacts,
   MIGRATION_PRODUCTION_ENABLED,
+  logPreparedMigration,
   prepareDaemonMigration,
+  releaseUnclaimedLauncherChannel,
 } from './migration';
 import {
   nodeDaemonLifetimeHost,
@@ -65,6 +68,7 @@ import { runRequestedCodexMcpLauncher } from './codex-mcp-launcher-entry';
 import { runRequestedExecutionHostShell } from '@canopy/core-platform/execution-host/shell';
 import { absorbClosedStderr } from './stderr-closure';
 import { startDaemonHeapGuard } from './heap-guard';
+import { createDaemonStartupTiming } from './startup-timing';
 
 declare const __CANOPY_DAEMON_BUILD_VERSION__: string | undefined;
 declare const __CANOPY_DAEMON_SECURE_DIR_NAMES__:
@@ -266,6 +270,13 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
     return { code: 0, message: '' };
   }
   absorbClosedStderr(process.stderr, os);
+  // CAN-9855: buffered until the daemon holds its data root's W5 presence.
+  const startupTiming = createDaemonStartupTiming({
+    ...(typeof __CANOPY_DAEMON_BUILD_VERSION__ === 'string' && {
+      buildVersion: __CANOPY_DAEMON_BUILD_VERSION__,
+    }),
+  });
+  startupTiming.mark('storage_checked');
   const peerIdentity = createPeerIdentityServices({
     os,
     nativePath: join(dirname(process.execPath), PEER_IDENTITY_FILE),
@@ -295,12 +306,11 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
     enabled: MIGRATION_PRODUCTION_ENABLED,
     build: releaseBuild,
   });
-  if (
-    parsed.migrationChannel &&
-    migration.kind !== 'disabled' &&
-    migration.kind !== 'ready'
-  )
-    throw new Error('Migration channel unavailable.');
+  logPreparedMigration(parsed.migrationChannel === true, migration);
+  // CAN-9055 B3: a channel the daemon couldn't claim declines the copy and
+  // startup goes on, as a locked slot does (internal build 642 exited here).
+  if (parsed.migrationChannel && migration.kind === 'not_launcher')
+    releaseUnclaimedLauncherChannel();
   const { closureReceipt, gitReceipt, ...options } = parsed;
   if (closureReceipt) lifetime.requestClosureReceipt();
   if (gitReceipt) lifetime.requestGitReceipt();
@@ -310,6 +320,7 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
     openStream: () => process.stdin,
   });
   const { claimHandle, ownerSecret, ownerProcess, migrationAuth } = handoff;
+  startupTiming.mark('handoff_consumed');
   const buildVersion =
     typeof __CANOPY_DAEMON_BUILD_VERSION__ === 'string'
       ? __CANOPY_DAEMON_BUILD_VERSION__
@@ -347,6 +358,7 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
   const heapGuard = startDaemonHeapGuard({ host: 'core-daemon' });
   const daemon = await startCanopyDaemon({
     startupSignal: stops.signal,
+    startupTiming,
     heapGuard,
     recordStartupSeal: (sealed) => lifetime.recordSeal(sealed),
     nativeProtectionFor: (platform, identity) =>
@@ -365,6 +377,11 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
     legacyPatPaths: resolveLegacyPatPaths({
       dataRoot: options.dataRoot,
       environment: process.env,
+    }),
+    legacyLinearPaths: resolveLegacyCredentialPaths({
+      dataRoot: options.dataRoot,
+      environment: process.env,
+      fileName: 'linear-token.enc',
     }),
     githubCredentialIdentity: buildIdentity,
     // Taken after the handoff consumed its marker, so Git children never see it.
@@ -433,8 +450,13 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
     isPackaged: isSea(),
     ...(deviceKeyMigration && { migration: deviceKeyMigration }),
   })
-    .catch((error: unknown) => {
+    .catch(async (error: unknown) => {
       heapGuard.stop();
+      // CAN-9855: a failed start keeps the steps it finished.
+      await Promise.race([
+        startupTiming.flush(),
+        new Promise<void>((done) => setTimeout(done, 1_000).unref()),
+      ]);
       throw error;
     })
     .finally(() => ownerSecret?.fill(0));
