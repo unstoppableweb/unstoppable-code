@@ -3,14 +3,10 @@ import { mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import {
   LIVE_SHARE_HOST_ERROR_CODES,
-  LIVE_SHARE_HOST_MAX_ENDED_SHARES,
-  LiveShareHostEndedSharesFileSchema,
   LiveShareHostGrantsFileSchema,
-  type LiveShareHostEndedShare,
   type LiveShareHostGrantsFile,
   type LiveShareHostScope,
   type LiveShareHostShare,
-  type LiveShareHostShareEndParams,
   type LiveShareHostSharePutParams,
   type LiveShareViewerIdentity,
 } from '@canopy/protocol/canopy-core';
@@ -28,23 +24,11 @@ import { CanopyOperationError } from '../../runtime/errors';
  * relay would route it (defense in depth; the web binds a grant to one
  * account). Removing a viewer drops its pin. A damaged or newer file fails
  * closed: nothing is admitted and nothing is overwritten.
- *
- * Ending a share because its entry was archived or deleted (CAN-10455)
- * removes it and records the web delete it is owed in the same serialized
- * step, the owed delete first, in a file of its own so an earlier build
- * still reads the grants file. The delete outlives a failed web call and a
- * restart.
  */
 
 export const LIVE_SHARE_HOST_GRANTS_FILE = join(
   'live-share',
   'host-grants.json',
-);
-
-/** Ended shares still owed a web delete (CAN-10455), beside the grants. */
-export const LIVE_SHARE_HOST_ENDED_SHARES_FILE = join(
-  'live-share',
-  'ended-shares.json',
 );
 
 type HostGrantsFile = LiveShareHostGrantsFile;
@@ -117,18 +101,6 @@ export interface LiveShareHostGrantStore {
   list(): Promise<readonly LiveShareHostShare[]>;
   putShare(params: LiveShareHostSharePutParams): Promise<LiveShareHostShare>;
   removeShare(shareId: string): Promise<boolean>;
-  /**
-   * Ends the entry's share, or every share of the project when `entryId` is
-   * absent, whoever's they are, and records each as owed a web delete.
-   * Returns the shares ended.
-   */
-  endShare(
-    params: LiveShareHostShareEndParams,
-  ): Promise<readonly LiveShareHostShare[]>;
-  /** Ended shares still owed a web delete, oldest first. */
-  endedShares(): Promise<readonly LiveShareHostEndedShare[]>;
-  /** The web delete is done (or not needed): forget the ended share. */
-  settleEndedShare(shareId: string): Promise<boolean>;
   putViewer(
     shareId: string,
     viewerId: string,
@@ -151,11 +123,8 @@ export function createLiveShareHostGrantStore(options: {
   readonly dataRoot: string;
   readonly now?: () => Date;
   readonly io?: LiveShareHostGrantStoreIo;
-  /** Bounded diagnostics: counts only, never ids. */
-  readonly log?: (message: string, details?: unknown) => void;
 }): LiveShareHostGrantStore {
   const path = join(options.dataRoot, LIVE_SHARE_HOST_GRANTS_FILE);
-  const endedPath = join(options.dataRoot, LIVE_SHARE_HOST_ENDED_SHARES_FILE);
   const io = options.io ?? liveShareFileIo;
   const now = options.now ?? ((): Date => new Date());
   let tail: Promise<unknown> = Promise.resolve();
@@ -201,95 +170,6 @@ export function createLiveShareHostGrantStore(options: {
       throw storeUnavailable();
     }
     cached = file;
-  };
-
-  let endedCached: readonly LiveShareHostEndedShare[] | null = null;
-
-  const loadEnded = async (): Promise<readonly LiveShareHostEndedShare[]> => {
-    if (endedCached !== null) return endedCached;
-    let raw: string | null;
-    try {
-      raw = await io.read(endedPath);
-    } catch {
-      throw storeUnavailable();
-    }
-    if (raw === null) return [];
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      throw storeUnavailable();
-    }
-    const file = LiveShareHostEndedSharesFileSchema.safeParse(parsed);
-    if (!file.success) throw storeUnavailable();
-    endedCached = file.data.endedShares;
-    return endedCached;
-  };
-
-  const saveEnded = async (
-    endedShares: readonly LiveShareHostEndedShare[],
-  ): Promise<void> => {
-    try {
-      await io.write(
-        endedPath,
-        `${JSON.stringify({ version: 1, endedShares }, null, 2)}\n`,
-      );
-    } catch {
-      endedCached = null;
-      throw storeUnavailable();
-    }
-    endedCached = endedShares;
-  };
-
-  /**
-   * Records the web deletes these ended shares owe, before the grants write
-   * (a failure after it leaves the share listed and owed, and the end is
-   * tried again). Revocation wins: an owed list that can't be read or
-   * written is left alone, logged, and the end goes ahead without it.
-   */
-  const recordOwed = async (
-    ended: readonly LiveShareHostShare[],
-  ): Promise<void> => {
-    let previous: readonly LiveShareHostEndedShare[];
-    try {
-      previous = await loadEnded();
-    } catch {
-      options.log?.(
-        'Live share ended-share list unreadable; web deletes not recorded',
-        { ended: ended.length },
-      );
-      return;
-    }
-    const endedIds = new Set(ended.map((share) => share.shareId));
-    const endedAt = now().toISOString();
-    const owed = [
-      ...previous.filter((entry) => !endedIds.has(entry.shareId)),
-      ...ended.map(
-        (share): LiveShareHostEndedShare => ({
-          shareId: share.shareId,
-          projectId: share.projectId,
-          entryId: share.entryId,
-          ...(share.ownerAccountId !== undefined && {
-            ownerAccountId: share.ownerAccountId,
-          }),
-          endedAt,
-        }),
-      ),
-    ];
-    const evicted = owed.length - LIVE_SHARE_HOST_MAX_ENDED_SHARES;
-    if (evicted > 0)
-      options.log?.(
-        'Live share ended-share list full; oldest web deletes dropped',
-        { evicted },
-      );
-    try {
-      await saveEnded(owed.slice(-LIVE_SHARE_HOST_MAX_ENDED_SHARES));
-    } catch {
-      options.log?.(
-        'Live share ended-share list unwritable; web deletes not recorded',
-        { ended: ended.length },
-      );
-    }
   };
 
   /**
@@ -413,39 +293,6 @@ export function createLiveShareHostGrantStore(options: {
           };
         }),
       ),
-    endShare: ({ projectId, entryId }) =>
-      revocation(() =>
-        serialized(async () => {
-          const file = await load();
-          const ended = file.shares.filter(
-            (share) =>
-              share.projectId === projectId &&
-              (entryId === undefined || share.entryId === entryId),
-          );
-          if (ended.length === 0) return ended;
-          await recordOwed(ended);
-          const dropped = new Set(ended.flatMap((share) => share.viewerIds));
-          await save({
-            ...file,
-            shares: file.shares.filter((share) => !ended.includes(share)),
-            pins: Object.fromEntries(
-              Object.entries(file.pins).filter(
-                ([grantId]) => !dropped.has(grantId),
-              ),
-            ),
-          });
-          return ended;
-        }),
-      ),
-    endedShares: () => serialized(loadEnded),
-    settleEndedShare: (shareId) =>
-      serialized(async () => {
-        const owed = await loadEnded();
-        const rest = owed.filter((entry) => entry.shareId !== shareId);
-        if (rest.length === owed.length) return false;
-        await saveEnded(rest);
-        return true;
-      }),
     putViewer: (shareId, viewerId, label) =>
       mutate((file) => {
         const share = file.shares.find((entry) => entry.shareId === shareId);

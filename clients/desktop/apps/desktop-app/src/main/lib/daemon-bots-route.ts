@@ -2314,13 +2314,11 @@ export function saveBotSettingsInDaemon(
       }),
     inProcess,
     // Recording the Autopilot card (CAN-10161), Resume after usage limits
-    // (CAN-10174), a trigger change (CAN-10216) or Answer Telegram messages
-    // (CAN-10495) changes nothing a Bot session reads, so it never marks the
-    // Bot's sessions for rebuilding.
+    // (CAN-10174) or a trigger change (CAN-10216) changes nothing a Bot
+    // session reads, so it never marks the Bot's sessions for rebuilding.
     params.kind === 'botModeIntroSeen' ||
       params.kind === 'resumeAfterUsageLimits' ||
-      params.kind === 'triggers' ||
-      params.kind === 'answersTelegram'
+      params.kind === 'triggers'
       ? null
       : { kind: 'settings_changed', botId: params.botId },
   );

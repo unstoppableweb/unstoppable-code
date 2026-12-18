@@ -11,7 +11,6 @@ import { getWorkspaceContextService } from '../lib/workspace-context-service';
 import { DiscoveryError } from './errors';
 import { getCallerOwner, requireAuthorizedProject } from './owner-policy';
 import { listProjectCandidates, hydrateProjectRow } from './projects-list';
-import { mapWithConcurrency } from '../lib/concurrency';
 import { listTaskRows } from './tasks-list';
 import { listChatRows } from './chats-list';
 import {
@@ -25,8 +24,6 @@ import type {
   ProjectOwnerContext,
 } from '@canopy/desktop-shared/types';
 import type { AgentSenderRuntimeSource } from '../agent-messaging/sender-context';
-
-const HYDRATE_CONCURRENCY = 8;
 
 export type ProjectDiscoveryCaller =
   | {
@@ -170,12 +167,9 @@ export async function dispatchProjectDiscoveryAction(
         false,
         options.pinnedProjectIds ?? [],
       );
-      // A few rows at a time: each code row reads its checkouts' origins.
-      const items = await mapWithConcurrency(
-        page.items,
-        HYDRATE_CONCURRENCY,
-        hydrateProjectRow,
-      );
+      const items = [];
+      for (const candidate of page.items)
+        items.push(await hydrateProjectRow(candidate));
       // Recheck the page's target owners after asynchronous metadata reads.
       const authorizedNow = await listProjectCandidates(input, caller);
       for (const candidate of page.items) {

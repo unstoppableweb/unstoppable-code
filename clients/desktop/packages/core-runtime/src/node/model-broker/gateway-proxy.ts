@@ -387,7 +387,6 @@ interface CodexGatewayRouteFields {
   inferenceAdapter?: GatewayInferenceAdapter;
   submittedBodies?: Set<string>;
   inferenceFailure?: OpenCodeGatewayInferenceFailure;
-  prepareRequest?: GatewayRequestPreparer;
   unlimitedRequestBody: boolean;
   onCredentialRejected?: (
     status: 401 | 403,
@@ -497,30 +496,6 @@ interface CodexGatewayRouteOptionsBase {
   }) => void;
 }
 
-/** What {@link CodexGatewayBaseRouteOptions.prepareRequest} decides for one request. */
-export type GatewayPreparedRequest =
-  | {
-      readonly kind: 'forward';
-      readonly body: Buffer;
-      /**
-       * This request's wait after an upstream 429, in place of the route's
-       * own; the request is prepared again once it ends.
-       */
-      readonly waitForQuotaRecovery?: (signal: AbortSignal) => Promise<void>;
-    }
-  | {
-      /** Answered here with this status and JSON body; nothing is sent. */
-      readonly kind: 'respond';
-      readonly status: number;
-      readonly body: string;
-    };
-
-export type GatewayRequestPreparer = (request: {
-  /** The allowed API path, such as `/v1/messages`. */
-  readonly path: string;
-  readonly body: Buffer;
-}) => Promise<GatewayPreparedRequest>;
-
 /**
  * A gateway that answers neither client protocol: each request is translated
  * to its API and its answer back, and the key goes in its own header.
@@ -537,12 +512,6 @@ interface CodexGatewayBaseRouteOptions extends CodexGatewayRouteOptionsBase {
   /** Organization and Personal gateways only; never a daemon route. */
   inferenceAdapter?: GatewayInferenceAdapter;
   waitForQuotaRecovery?: (signal: AbortSignal) => Promise<void>;
-  /**
-   * Called with each request's body once it is read, and again after a
-   * quota wait: rewrites the body or answers the request here instead of
-   * sending it upstream. A user-run upstream only, such as an account proxy.
-   */
-  prepareRequest?: GatewayRequestPreparer;
   inferencePolicy?: OpenCodeGatewayInferencePolicy;
   onCredentialRejected?: (
     status: 401 | 403,
@@ -561,7 +530,6 @@ interface CodexGatewayDaemonRouteOptions extends CodexGatewayRouteOptionsBase {
   inferencePolicy?: never;
   inferenceAdapter?: never;
   onCredentialRejected?: never;
-  prepareRequest?: never;
 }
 
 /** One daemon attempt's last check; `ready` means its lease is applied. */
@@ -2028,37 +1996,6 @@ export class CodexGatewayProxyService {
         // Invalid JSON is relayed unchanged and rejected by the upstream.
       }
     }
-    // Kept as read, so a request prepared again after a quota wait starts
-    // from what the harness sent.
-    const preparableBody = body;
-    let requestQuotaWait: ((signal: AbortSignal) => Promise<void>) | undefined;
-    const respondPrepared = (
-      prepared: Extract<GatewayPreparedRequest, { kind: 'respond' }>,
-    ): void => {
-      if (tracking)
-        tracking.outcome = {
-          stage: 'before-dispatch',
-          status: prepared.status,
-        };
-      response.writeHead(prepared.status, {
-        'content-type': 'application/json',
-      });
-      response.end(prepared.body);
-    };
-    if (route.prepareRequest) {
-      const prepared = await route.prepareRequest({
-        path: apiPath,
-        body: preparableBody,
-      });
-      // The client may have left while the route was checked.
-      if (response.destroyed) return;
-      if (prepared.kind === 'respond') {
-        respondPrepared(prepared);
-        return;
-      }
-      body = Buffer.from(prepared.body);
-      requestQuotaWait = prepared.waitForQuotaRecovery;
-    }
     if (route.submittedBodies) {
       // Native retries can follow an HTTP 200 containing a stream error. Keep
       // only hashes, bounded to this lease; never retain prompt bytes here.
@@ -2268,7 +2205,7 @@ export class CodexGatewayProxyService {
         if (
           candidate.kind !== 'response' ||
           candidate.response.status !== 429 ||
-          !(requestQuotaWait ?? route.waitForQuotaRecovery) ||
+          !route.waitForQuotaRecovery ||
           isConcurrencyGuard(candidate.response) ||
           hasAmbiguousDelivery(candidate.response)
         ) {
@@ -2286,27 +2223,10 @@ export class CodexGatewayProxyService {
               route.quotaWaitController.signal,
             ])
           : abortController.signal;
-        const quotaWait = requestQuotaWait ?? route.waitForQuotaRecovery;
-        if (quotaWait) await quotaWait(waitSignal);
+        await route.waitForQuotaRecovery(waitSignal);
         waitSignal.throwIfAborted();
         if (this.routes.get(routeId) !== route)
           throw new Error('Proxy route was released.');
-        if (route.prepareRequest) {
-          // The route may have changed while it waited, such as a pinned
-          // account the user moved; the retry follows the current one.
-          const prepared = await route.prepareRequest({
-            path: apiPath,
-            body: preparableBody,
-          });
-          waitSignal.throwIfAborted();
-          if (prepared.kind === 'respond') {
-            completed = true;
-            respondPrepared(prepared);
-            return;
-          }
-          body = Buffer.from(prepared.body);
-          requestQuotaWait = prepared.waitForQuotaRecovery;
-        }
         const refreshed = resolveLegacyToken
           ? await resolveCloudAccountGatewayAuthorization(resolveLegacyToken)
           : null;

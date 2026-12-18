@@ -48,11 +48,10 @@ import {
   isHookTriggerName,
   PR_HOOK_TRIGGERS,
   WORKTREE_HOOK_TRIGGERS,
-  type HookScope,
   type HookTriggerName,
 } from '@canopy/protocol/hook-triggers';
 
-export type { HookScope, HookTriggerName };
+export type { HookTriggerName };
 export { isHookTriggerName };
 
 export type {
@@ -65,6 +64,8 @@ export type {
   HookOverrides,
   HookInputMap,
 } from '@canopy/core-runtime/node/workspace/workspace-config-types';
+
+export type HookScope = 'project' | 'workspace-root' | 'workspace-repo';
 
 export interface HookEnvVarDefinition {
   name: string;

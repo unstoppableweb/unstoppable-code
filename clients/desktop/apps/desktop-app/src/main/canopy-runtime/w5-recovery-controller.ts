@@ -19,10 +19,9 @@ export interface W5RecoverySnapshot {
 
 export interface W5RecoveryControllerPorts {
   enabled(): boolean;
+  supported(): boolean;
   live(): Promise<W5RecoverySnapshot>;
   peers(): Promise<readonly string[]>;
-  /** Read-only; may refuse before the fence what `request` would refuse after it. */
-  preflight(): Promise<void>;
   quiesce(): Promise<void>;
   request(): Promise<void>;
   onChanged?(status: W5RecoveryStatus): void;
@@ -63,14 +62,21 @@ export function createW5RecoveryController(
         update(
           entries.length === 0
             ? hidden()
-            : {
-                state: 'blocked',
-                canRecover:
-                  snapshot.applicability === 'current-target' ||
-                  snapshot.applicability === 'retained-target',
-                ...(snapshot.reason ? { reason: snapshot.reason } : {}),
-                entries,
-              },
+            : ports.supported()
+              ? {
+                  state: 'blocked',
+                  canRecover:
+                    snapshot.applicability === 'current-target' ||
+                    snapshot.applicability === 'retained-target',
+                  ...(snapshot.reason ? { reason: snapshot.reason } : {}),
+                  entries,
+                }
+              : {
+                  state: 'refused',
+                  canRecover: false,
+                  reason: 'platform-unsupported',
+                  entries,
+                },
         );
       } catch {
         // Only an explicitly retained target can survive an unavailable read.
@@ -88,12 +94,10 @@ export function createW5RecoveryController(
     if (!ports.enabled()) return Promise.resolve(hidden());
     if (preparing) return preparing;
     if (fenced) return Promise.resolve(current);
+    if (!ports.supported()) return status();
     const flight = (async (): Promise<W5RecoveryStatus> => {
       try {
         if (!(await status()).canRecover) return current;
-        // A runtime root the request writer would refuse must not cost the
-        // session: quiesce is one-way until restart (CAN-10396).
-        await ports.preflight();
         const peers = await ports.peers();
         if (peers.length) {
           update({

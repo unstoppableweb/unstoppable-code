@@ -1,7 +1,52 @@
 import { ORCHESTRATOR_AGENT_NAME } from '@canopy/protocol/ui-labels';
-import type { AgentWatcherTriggerType } from '@canopy/protocol/app-advisor-watchers/watchers';
 
-export type { AgentWatcherTriggerType };
+/**
+ * Discriminator for the kind of event a watcher waits for. New variants must
+ * extend both this union and the host's watcher target union so the catalog,
+ * scheduler, and event-matching layers stay in lockstep.
+ *
+ * - `project_task_chat_completion` / `bot_task_chat_completion` — a canonical
+ *   project or bot chat input reaches its terminal event.
+ * - `project_new_chat_started` / `bot_new_chat_started` — a newly tracked chat
+ *   in a canonical project or bot scope receives its first input.
+ * - `worktree_chat_completion` — a worktree-scoped chat turn reaches an idle
+ *   terminal state.
+ * - `standalone_chat_completion` — a standalone chat turn reaches an idle
+ *   terminal state.
+ * - `worktree_new_chat_started` — a new tracked chat in a worktree receives
+ *   its first user message.
+ * - `standalone_new_chat_started` — a new tracked chat in a standalone chat
+ *   project receives its first user message.
+ * - `worktree_pipeline_completion` — a pipeline execution attached to a
+ *   worktree pauses or reaches one of the configured terminal statuses.
+ * - `worktree_hook_triggered` — a worktree hook trigger fires automatically,
+ *   whether or not a hook action is configured or paused.
+ * - `automation_run` — an automation (scheduled activity) run reaches its
+ *   outcome. Failed and skipped runs fire immediately; successful runs fire
+ *   when the dispatched work (chat turn or pipeline execution) completes, so
+ *   the subscriber is never stranded waiting on a run that ended early.
+ * - `github_workflow_runs_changed` — one or more of the grouped GitHub Actions
+ *   workflow runs a `github_workflow_runs` watcher tracks transitions into a
+ *   state selected for notification.
+ * - `github_pull_requests_changed` — a pull request a `github_pull_requests`
+ *   watcher tracks merged or closed without merging.
+ */
+export type AgentWatcherTriggerType =
+  | 'project_task_chat_completion'
+  | 'project_new_chat_started'
+  | 'bot_task_chat_completion'
+  | 'bot_new_chat_started'
+  | 'worktree_chat_completion'
+  | 'standalone_chat_completion'
+  | 'worktree_new_chat_started'
+  | 'standalone_new_chat_started'
+  | 'worktree_pipeline_completion'
+  | 'worktree_hook_triggered'
+  | 'automation_run'
+  | 'github_workflow_runs_changed'
+  | 'github_pull_requests_changed'
+  | 'scheduled_wakeup'
+  | 'command_watch_resolved';
 
 /**
  * The provider tool a watcher trigger is created through. GitHub workflow-run

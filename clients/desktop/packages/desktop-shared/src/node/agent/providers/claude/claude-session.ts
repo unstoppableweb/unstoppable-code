@@ -4259,14 +4259,11 @@ export class ClaudeCodeProvider implements AgentProvider {
           : null;
       /**
        * Bot modes (CAN-10155): what a Bot chat's mode allows, read for this
-       * call before any approval mode. Null at once for other chats. The
-       * tool use's id lets a held call become an approval request
-       * (CAN-10415).
+       * call before any approval mode. Null at once for other chats.
        */
       const botModeDenial = (
         toolName: string,
         toolInput: unknown,
-        toolUseId: string | undefined,
       ): Promise<string | null> | null =>
         botModeToolRefusal(
           {
@@ -4275,7 +4272,6 @@ export class ClaudeCodeProvider implements AgentProvider {
             chatId: opts.chatId,
             chatTurn,
             cwd: opts.cwd,
-            ...(toolUseId === undefined ? {} : { toolUseId }),
           },
           toolName,
           toolInput,
@@ -4295,11 +4291,7 @@ export class ClaudeCodeProvider implements AgentProvider {
         if (ambientDenial !== null) {
           return { behavior: 'deny', message: ambientDenial };
         }
-        const modeDenial = await botModeDenial(
-          toolName,
-          input,
-          authorizationOptions.toolUseID,
-        );
+        const modeDenial = await botModeDenial(toolName, input);
         if (modeDenial !== null)
           return { behavior: 'deny', message: modeDenial };
         // Native subagents don't get the secret tools in v1 (CONTRACTS.md §5).
@@ -4402,11 +4394,7 @@ export class ClaudeCodeProvider implements AgentProvider {
             }
           }
           // The mode may have been lowered while the card was open.
-          const afterCard = await botModeDenial(
-            toolName,
-            input,
-            authorizationOptions.toolUseID,
-          );
+          const afterCard = await botModeDenial(toolName, input);
           return afterCard === null
             ? { behavior: 'allow' }
             : { behavior: 'deny', message: afterCard };
@@ -4643,7 +4631,6 @@ export class ClaudeCodeProvider implements AgentProvider {
         const modeDenial = await botModeDenial(
           input.tool_name,
           input.tool_input,
-          toolUseID ?? input.tool_use_id,
         );
         if (modeDenial !== null) {
           return {

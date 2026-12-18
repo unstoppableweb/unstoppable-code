@@ -17,7 +17,6 @@ import {
   RemoteBotListReplySchema,
 } from '@canopy/protocol/remote-control/bot-archive';
 import { RemoteSuggestedBotsReplySchema } from '@canopy/protocol/remote-control/suggested-bots';
-import { RemoteBotTriggersReadReplySchema } from '@canopy/protocol/remote-control/bot-triggers-read';
 import { REMOTE_IPC_CHANNELS as C } from '@canopy/protocol/remote-control/channels';
 import {
   RemoteIpcChannelUnauthorizedError,
@@ -41,11 +40,6 @@ export interface ChannelBotsClientDeps {
    * organization's suggested Bots. Absent: `suggestedBots` stays unset.
    */
   readonly suggestedBotsSupported?: () => boolean;
-  /**
-   * `features.botTriggers` (CAN-10466): the computer serves a custom Bot's
-   * triggers, read only. Absent: `botTriggers` stays unset.
-   */
-  readonly botTriggersSupported?: () => boolean;
   readonly subscribeConnectionStatus?: (
     handler: (event: ConnectionStatusEvent) => void,
   ) => Unsubscribe;
@@ -109,13 +103,6 @@ export function createChannelBotsClient(
     lastKnown === null
       ? { status: 'unavailable' }
       : { status: 'ready', bots: lastKnown, writable: false };
-  // A supported registry whose read failed: the last rows, or the Bots
-  // section's failure row when there are none yet.
-  // Cached rows are marked stale so the section says the read failed.
-  const readFailed = (): BotsSnapshot =>
-    lastKnown === null
-      ? { status: 'failed' }
-      : { status: 'ready', bots: lastKnown, writable: false, stale: true };
 
   const listeners = new Set<() => void>();
   const notify = (): void => {
@@ -196,31 +183,8 @@ export function createChannelBotsClient(
           },
         };
 
-  const botTriggersSupported = deps.botTriggersSupported;
-  const triggers: Pick<BotsClient, 'botTriggers'> =
-    botTriggersSupported === undefined
-      ? {}
-      : {
-          botTriggers: async (botId) => {
-            const status = currentStatus();
-            if (status !== null && status !== 'active') return null;
-            if (!botTriggersSupported()) return { status: 'unsupported' };
-            try {
-              const parsed = RemoteBotTriggersReadReplySchema.safeParse(
-                await channels.invoke(C.botsTriggersRead, anyReply(), {
-                  botId,
-                }),
-              );
-              return parsed.success ? parsed.data : null;
-            } catch {
-              return null;
-            }
-          },
-        };
-
   return {
     ...suggestions,
-    ...triggers,
     list: async (): Promise<BotsSnapshot> => {
       const status = currentStatus();
       if (status !== null && status !== 'active') return readOnly();
@@ -232,7 +196,7 @@ export function createChannelBotsClient(
         const parsed = RemoteBotListReplySchema.safeParse(
           await channels.invoke(C.botsList, anyReply()),
         );
-        if (!parsed.success) return readFailed();
+        if (!parsed.success) return readOnly();
         lastKnown = parsed.data.bots;
         return {
           status: 'ready',
@@ -240,7 +204,7 @@ export function createChannelBotsClient(
           writable: archiveServed(),
         };
       } catch {
-        return readFailed();
+        return readOnly();
       }
     },
     create: () => Promise.resolve(UNAVAILABLE_WRITE),

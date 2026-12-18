@@ -10,7 +10,7 @@ import {
   countContentTokens,
   normalizePromptTokens,
   skillsInToolShape,
-} from '@canopy/core-runtime/node/catalog/skill-suggestions/normalize';
+} from './normalize';
 import type { SkillSuggestionPartition } from './partition';
 
 /**

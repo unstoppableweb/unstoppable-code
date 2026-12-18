@@ -110,6 +110,19 @@ function broadcastModelRegistryUpdated(
   }
 }
 
+function resolveBrowsedOllamaExecutablePath(filePath: string): string {
+  if (process.platform === 'darwin' && filePath.endsWith('.app')) {
+    return `${filePath}/Contents/Resources/ollama`;
+  }
+  if (
+    process.platform === 'win32' &&
+    !filePath.toLowerCase().endsWith('ollama.exe')
+  ) {
+    throw new Error('Select the Ollama executable named ollama.exe.');
+  }
+  return filePath;
+}
+
 async function publishRegistryProbe(recheck: boolean): Promise<void> {
   const { notifyModelCatalogChanged } =
     await import('../remote-projection/agent-catalog-compatibility');
@@ -283,12 +296,13 @@ export function registerOllamaHandlers(
     },
   );
 
-  // The daemon saves the change and announces providerModelsChanged, on
-  // which main ends its Ollama sessions (CAN-9909).
   registerIpcHandler(
     IPC_CHANNELS.ollamaSetConfiguration,
-    (_event: IpcMainInvokeEvent, update: OllamaConfigurationUpdate) =>
-      ollamaService.setConfiguration(update),
+    async (_event: IpcMainInvokeEvent, update: OllamaConfigurationUpdate) => {
+      const state = await ollamaService.setConfiguration(update);
+      await destroySessionsByProvider('ollama');
+      return state;
+    },
   );
 
   registerIpcHandler(
@@ -304,15 +318,19 @@ export function registerOllamaHandlers(
     },
   );
 
-  // A detection that moves the executable reaches main as the daemon's
-  // providerModelsChanged (CAN-9909).
-  registerIpcHandler(IPC_CHANNELS.ollamaRedetectInstallation, () =>
-    ollamaService.redetectInstallation({ force: true }),
-  );
+  registerIpcHandler(IPC_CHANNELS.ollamaRedetectInstallation, async () => {
+    const before = await ollamaService.getState();
+    const state = await ollamaService.redetectInstallation({ force: true });
+    if (
+      state.installation.ready !== before.installation.ready ||
+      state.installation.path !== before.installation.path ||
+      state.installation.version !== before.installation.version
+    ) {
+      await destroySessionsByProvider('ollama');
+    }
+    return state;
+  });
 
-  // Only the picker is native: the daemon resolves, validates and saves the
-  // picked executable, and announces providerModelsChanged when it is now
-  // the installation (CAN-9909).
   registerIpcHandler(IPC_CHANNELS.ollamaBrowseInstallation, async (event) => {
     const win = getWindow();
     const dialogOptions: OpenDialogOptions = {
@@ -334,7 +352,17 @@ export function registerOllamaHandlers(
     if (result.canceled || result.filePaths.length === 0) {
       return ollamaService.getState();
     }
-    return ollamaService.setExecutablePath(result.filePaths[0]);
+    const executablePath = resolveBrowsedOllamaExecutablePath(
+      result.filePaths[0],
+    );
+    const state = await ollamaService.setExecutablePath(executablePath);
+    if (
+      state.installation.ready &&
+      state.installation.path === executablePath
+    ) {
+      await destroySessionsByProvider('ollama');
+    }
+    return state;
   });
 
   registerIpcHandler(IPC_CHANNELS.ollamaInstall, () =>

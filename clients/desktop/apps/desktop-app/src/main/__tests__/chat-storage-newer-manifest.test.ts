@@ -152,12 +152,6 @@ import {
   saveReturningChats,
 } from '../lib/inherited-plugin-defaults-normalization';
 import { updateCoworkWorkspace } from '../lib/cowork-workspace-crud';
-import {
-  createDaemonWorktreeSettingsRoute,
-  registerDaemonWorktreeSettingsRoute,
-} from '../lib/daemon-worktree-settings-route';
-import { projectedWorkspaceGuardedCommands } from '../canopy-runtime/workspace-guarded-dispatch';
-import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import { readAllSidebarItems } from '../lib/sidebar-items';
 import { outsideW5LockFreeStep } from '@canopy/core-runtime/node/w5/repository-locks';
 import { listHistoryChatIds } from '../lib/standalone-history-index';
@@ -222,15 +216,6 @@ jest.mock('../lib/daemon-catalog-cache-route', (): object => {
     }),
   };
 });
-// Account connections, unreadable as Electron's app is missing here; a test
-// that resolves legacy account refs lists them.
-let mockAccountMcpConnections: readonly object[] | undefined;
-jest.mock('../mcp/account-mcp-main-route', () => ({
-  listAccountMcpConnectionsOnMain: (): Promise<readonly object[]> =>
-    mockAccountMcpConnections === undefined
-      ? Promise.reject(new Error('Account connections unavailable'))
-      : Promise.resolve(mockAccountMcpConnections),
-}));
 jest.mock('../lib/chat-project-utils', () => ({
   ensureChatProjectDir: jest.fn().mockResolvedValue(undefined),
   ensureCoworkHomeScaffold: jest.fn().mockResolvedValue(undefined),
@@ -3004,194 +2989,6 @@ describe('All projects accounts on this computer', () => {
       await save({ presets: [preset('acct-c')] });
       expect(await chosen()).toEqual(['notion:acct-c']);
     });
-
-    /**
-     * chat-project:update's explicit defaults (CAN-10263), decided by a daemon
-     * that writes only them over the stored document, as setDefaults does.
-     */
-    const daemonDefaults = async (
-      defaultPluginSelections: ChatTabPluginSelections,
-    ): Promise<void> => {
-      const preimages: unknown[] = [];
-      const unregisterRoute = registerDaemonWorktreeSettingsRoute(
-        createDaemonWorktreeSettingsRoute({
-          platform: 'linux',
-          session: () =>
-            Promise.resolve({
-              signal: new AbortController().signal,
-              manifest: {
-                has: (_kind: string, operation: string) =>
-                  operation === 'core.workspace.plugins.update',
-              },
-              instruction: (async (
-                _operation: string,
-                params: { change: { defaultPluginSelections: unknown } },
-                call: { metadata: { pluginDefaultsPreimage?: string } },
-              ) => {
-                const raw = await manifest();
-                preimages.push(
-                  call.metadata.pluginDefaultsPreimage ===
-                    createHash('sha256').update(raw).digest('hex'),
-                );
-                const document: unknown = JSON.parse(raw);
-                if (!isRecord(document)) throw new Error('Manifest missing');
-                await writeFile(
-                  join(getWorkspaceDir(PROJECT_ID), 'workspace.json'),
-                  JSON.stringify({
-                    ...document,
-                    defaultPluginSelections:
-                      params.change.defaultPluginSelections,
-                  }),
-                );
-                return { workspaceId: PROJECT_ID, written: true };
-              }) as never,
-            } as never),
-          unreachableReason: () => null,
-          readWorktreeRevision: () => Promise.resolve(null),
-        }),
-      );
-      try {
-        await projectedWorkspaceGuardedCommands({
-          dispatcher: {
-            instruction: () => Promise.reject(new Error('Decided in process.')),
-          } as never,
-          caller: {
-            principalId: 'local-desktop-user',
-            clientInstanceId: 'electron-web-contents:1',
-            authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-            interfaceKind: 'desktop',
-            grants: [],
-          },
-        }).admitCoworkDefaultPlugins({
-          workspaceId: PROJECT_ID,
-          defaultPluginSelections,
-        })();
-      } finally {
-        unregisterRoute();
-      }
-      expect(preimages).toEqual([true]);
-    };
-
-    // CAN-10263: chat-project:update's explicit defaults are decided by the
-    // daemon. Main normalizes the chats once, against the defaults the save
-    // replaces, so every chat keeps the accounts the in-process save left.
-    it("keeps each chat's accounts when the daemon saves a Chat project's explicit defaults", async () => {
-      // Older chats, which still inherit the defaults being replaced.
-      const older = { inheritedPluginDefaultsVersion: undefined };
-      const chats = [
-        tab('inherits', {}),
-        tab('older', older),
-        tab('older-turned-off', { ...older, ...off('default') }),
-        tab('chose', picked('acct-c')),
-      ];
-      await seed(chats);
-      await read([claim('default')]);
-      const filled = await manifest();
-      await updateCoworkWorkspace({
-        projectId: PROJECT_ID,
-        defaultPluginSelections: selections('acct-b'),
-      });
-      const inProcess = { defaults: await defaults(), runs: await runs() };
-
-      await writeFile(
-        join(getWorkspaceDir(PROJECT_ID), 'workspace.json'),
-        filled,
-      );
-      await seed(chats);
-      expect(await runs()).not.toEqual(inProcess.runs);
-      await daemonDefaults(selections('acct-b'));
-      expect({ defaults: await defaults(), runs: await runs() }).toEqual(
-        inProcess,
-      );
-    });
-
-    // CAN-10263's stored difference: the daemon writes only the defaults, so
-    // another scope's fill stays stored until main next writes the manifest,
-    // where the in-process save pruned it. Reads drop it, so the defaults read
-    // the same, and main resolves a legacy account ref the same for both.
-    it("keeps another scope's fill stored when the daemon saves a Chat project's explicit defaults, with the same defaults read", async () => {
-      mockAccountMcpConnections = Object.entries(CONNECTIONS).map(
-        ([configId, connectionId]) => ({
-          id: connectionId,
-          serverKey: SERVER,
-          configId,
-          displayName: configId,
-          status: 'CONNECTED',
-          routeId: connectionId,
-          enabledTools: null,
-          kind: 'CURATED',
-        }),
-      );
-      await read([claim('default')]);
-      const personal: unknown = JSON.parse(await manifest());
-      if (!isRecord(personal) || !isRecord(personal.mcpScopeFills))
-        throw new Error('Fill missing');
-      // The same fill, made while the project was an organization's.
-      const foreignFills = Object.fromEntries(
-        Object.entries(personal.mcpScopeFills).map(([accountId, byServer]) => [
-          accountId,
-          Object.fromEntries(
-            Object.entries(isRecord(byServer) ? byServer : {}).map(
-              ([serverKey, fill]) => [
-                serverKey,
-                {
-                  ...(isRecord(fill) ? fill : {}),
-                  scopeKey: `org:${ORGANIZATION}`,
-                },
-              ],
-            ),
-          ),
-        ]),
-      );
-      const foreign = JSON.stringify({
-        ...personal,
-        mcpScopeFills: foreignFills,
-      });
-      const write = (raw: string): Promise<void> =>
-        writeFile(join(getWorkspaceDir(PROJECT_ID), 'workspace.json'), raw);
-      const stored = async (): Promise<Record<string, unknown>> => {
-        const parsed: unknown = JSON.parse(await manifest());
-        if (!isRecord(parsed)) throw new Error('Manifest missing');
-        return parsed;
-      };
-      const legacyAcctB = {
-        serverId: `account:${CONNECTIONS['acct-b']}`,
-        configId: 'acct-b',
-      };
-      const request = {
-        ...selections(),
-        mcpServerRefs: [...refs('acct-c'), legacyAcctB],
-      };
-      const readDefaults = async (): Promise<unknown> =>
-        (await readWorkspaceConfig(PROJECT_ID)).defaultPluginSelections;
-
-      let inProcess: { read: unknown; stored: Record<string, unknown> };
-      let daemon: typeof inProcess;
-      try {
-        await write(foreign);
-        expect(await defaults()).toEqual([]);
-        await updateCoworkWorkspace({
-          projectId: PROJECT_ID,
-          defaultPluginSelections: request,
-        });
-        inProcess = { read: await readDefaults(), stored: await stored() };
-
-        await write(foreign);
-        await daemonDefaults(request);
-        daemon = { read: await readDefaults(), stored: await stored() };
-      } finally {
-        mockAccountMcpConnections = undefined;
-      }
-
-      expect(daemon.read).toEqual(inProcess.read);
-      expect(await defaults()).toEqual(['acct-c', 'acct-b']);
-      expect(daemon.stored.defaultPluginSelections).toEqual(
-        inProcess.stored.defaultPluginSelections,
-      );
-      expect(JSON.stringify(daemon.stored)).not.toContain('account:');
-      expect(inProcess.stored).not.toHaveProperty('mcpScopeFills');
-      expect(daemon.stored.mcpScopeFills).toEqual(foreignFills);
-    });
   });
 });
 
@@ -4610,50 +4407,6 @@ describe('CAN-9199 S39 chat:read-archive', () => {
     const second = other({ kind: 'same_request' });
     expect(first.message).toBe(second.message);
     expect(preload.resolveIpcOperationFailure(second.message)).toBeUndefined();
-    // CAN-8617: the renderer reads that miss as a conflict through
-    // appErrors.hasConflictingOperationFailures, so the shared banner's retry
-    // gate fails closed, while an attributable directive keeps its own advice.
-    const renderer = await import('../../renderer/src/lib/ipc-app-error');
-    const { operationAllowsTryAgain, operationRetryAdviceFor } =
-      await import('@canopy/protocol/app-errors');
-    const hadWindow = Reflect.has(globalThis, 'window');
-    const originalWindow = Reflect.get(globalThis, 'window');
-    Reflect.set(globalThis, 'window', {
-      appErrors: {
-        resolve: preload.resolveIpcAppError,
-        resolveOperationFailure: preload.resolveIpcOperationFailure,
-        hasConflictingOperationFailures: preload.hasIpcOperationFailureConflict,
-      },
-    });
-    try {
-      const resolved = renderer.resolveIpcAppError(second);
-      const conflicted = operationRetryAdviceFor(resolved);
-      expect(conflicted).toEqual({ retry: 'unknown' });
-      expect(conflicted && operationAllowsTryAgain(conflicted)).toBe(false);
-      expect(
-        operationRetryAdviceFor(renderer.resolveIpcAppError(restored[0])),
-      ).toEqual({ retry: 'never' });
-      // The shared banner withholds Try again for it; the same error without
-      // the advice (a spread drops it) still offers it, as before CAN-8617.
-      if (!resolved) throw new Error('Expected a resolved AppError');
-      const { createElement } = await import('react');
-      const { renderToStaticMarkup } = await import('react-dom/server');
-      const { ErrorBanner } = await import('@canopy/ui-shared/components');
-      const banner = (error: typeof resolved): string =>
-        renderToStaticMarkup(
-          createElement(ErrorBanner, {
-            error,
-            errorSource: 'chat-archives-load',
-            className: '',
-            onRetry: () => undefined,
-          }),
-        );
-      expect(banner(resolved)).not.toContain('Try again');
-      expect(banner({ ...resolved })).toContain('Try again');
-    } finally {
-      if (hadWindow) Reflect.set(globalThis, 'window', originalWindow);
-      else Reflect.deleteProperty(globalThis, 'window');
-    }
   });
 
   it('refuses an invalid chat ID before any read', async () => {

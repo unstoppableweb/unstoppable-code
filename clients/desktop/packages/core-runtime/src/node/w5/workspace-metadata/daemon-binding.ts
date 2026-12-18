@@ -1,8 +1,6 @@
-import { lstat, readdir } from 'node:fs/promises';
+import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { ChatTabPluginSelections } from '@canopy/protocol/plugins/selections';
-import { classifyChatScopeProject } from '@canopy/protocol/chat-targets';
-import { PROJECT_COLORS } from '@canopy/protocol/project-colors';
 import {
   CORE_WORKSPACE_ACTIVITY_SECTION_IDS,
   CoreWorktreeBranchRenameResultSchema,
@@ -11,45 +9,25 @@ import {
 } from '@canopy/protocol/canopy-core';
 import { CanopyOperationError } from '../../../runtime/errors';
 import { assertStorageWriteAllowed, STORAGE_OWNERSHIP } from '../../../storage';
-import {
-  allocateSafeWorkspaceId,
-  IdentifierValidationError,
-  validateId,
-} from '../../identifiers';
-import { isErrnoException } from '../../type-guards';
-import {
-  CoreLifecycleRefusedError as LifecycleRefusedError,
-  type CoreLifecycleRefusalShape,
-} from '../../workspace/lifecycle-wire-errors';
-import { workspaceCreationDiagnosticsSchema } from '../commit-log/reservation-diagnostics';
+import { IdentifierValidationError, validateId } from '../../identifiers';
 import { CoreLifecycleRefusedError } from '../../workspace/source-composition-wire-errors';
 import {
   createW5ExpectedRevisionCheck,
   w5ExpectedRevision,
 } from '../boundary-operation';
-import { setW5CommitOutcome, type W5CommitOptions } from '../commit-scope';
-import {
-  createW5WorktreeRowUpdate,
-  W5_WORKTREE_LIFECYCLE_ROW_FIELDS,
-  type W5WorktreeLifecycleRow,
-  type W5WorktreeRowUpdate,
-} from './worktree-row-update';
+import { setW5CommitOutcome } from '../commit-scope';
 import {
   W5CommitLogError,
   W5CommitRefusedError,
   W5FileWriteRefusedError,
 } from '../commit-log/errors';
-import { W5CommitLogHostError } from '../commit-log-host';
 import {
   createW5CommitLogFileStore,
   W5RevisionConflictError,
   type W5CommitLogFileStore,
   type W5CommitLogHostPort,
 } from '../commit-log-file-store';
-import {
-  createW5CompositionLocks,
-  type W5CompositionPaths,
-} from '../composition-operation';
+import type { W5CompositionPaths } from '../composition-operation';
 import { readNodeW5File, type W5FileRead } from '../file-store';
 import { WORKTREE_CHECKOUT_ROOT_DIRS } from '../../workspace/worktree-checkout-location';
 import {
@@ -58,7 +36,6 @@ import {
 } from '../host-path-fingerprint';
 import {
   createW5KeyedOperationRunner,
-  type W5KeyedAttempt,
   type W5ReceiptStore,
 } from '../keyed-operation';
 import { w5RecordPathFor } from '../record-port/contract';
@@ -72,7 +49,6 @@ import {
 import {
   createWorkspaceManifestRepository,
   WorkspaceConfigUnreadableError,
-  type W5WorkspaceManifestConfig,
   type WorkspaceManifestRead,
 } from '../workspace-manifest-repository';
 import {
@@ -136,7 +112,6 @@ import {
   createW5CoworkSettingsCommands,
   W5CoworkSettingsRefusedError,
   type W5CoworkSettingsCommands,
-  type W5CoworkWorkEntryBaseline,
 } from './cowork-settings';
 import {
   createW5WorktreeSettingsCommands,
@@ -301,11 +276,6 @@ export interface W5DaemonMetadataBindingOptions {
    */
   /** The sidebar group reconcile of `core.worktree.update` (CAN-9912). */
   readonly sidebarGroups?: W5WorktreeSidebarGroups;
-  /**
-   * The Work Entry stamp of `core.workspace.cowork.update` (CAN-10387).
-   * Without it the Cowork save stamps nothing, and its client keeps its own.
-   */
-  readonly coworkWorkEntryBaseline?: W5CoworkWorkEntryBaseline;
   readonly typeConversion?: {
     readonly resolveReferenceRepoPath: (
       sourceRepoPath: string,
@@ -487,10 +457,6 @@ export interface W5DaemonMetadataBinding {
     WorktreeListRepository<W5WorktreeSettingsRow>,
     'read' | 'replace'
   >;
-  /** A managed Cowork create over this binding, with its own queue (CAN-9912 L6). */
-  coworkCreate(request: W5CoworkCreateRequest): Promise<W5CoworkCreated>;
-  /** One row's lifecycle decision, under the list's lock (CAN-10303). */
-  readonly worktreeRows: W5WorktreeRowUpdate;
 }
 
 export function createW5DaemonMetadataBinding(
@@ -619,18 +585,6 @@ export function createW5DaemonMetadataBinding(
     storage: storage.worktreeList,
     knownRowFields: HOOK_PAUSE_ROW_FIELDS,
     readRow: (row) => row,
-  });
-  const worktreeRows = createW5WorktreeRowUpdate({
-    store,
-    admit: (run) => storage.admit([storage.worktreeList], run),
-    list: createWorktreeListRepository<W5WorktreeLifecycleRow>({
-      store,
-      filePath: paths.worktreeList,
-      storage: storage.worktreeList,
-      knownRowFields: W5_WORKTREE_LIFECYCLE_ROW_FIELDS,
-      readRow: (row) => row,
-    }),
-    lockPath: paths.worktreeList,
   });
   const branchRenameList = createWorktreeListRepository<W5BranchRenameRow>({
     store,
@@ -851,158 +805,6 @@ export function createW5DaemonMetadataBinding(
       : null;
   }
 
-  const coworkLocks = createW5CompositionLocks(paths);
-
-  /** Past every indexed, pending, occupied and non-project-scope id. */
-  async function allocateCoworkId(name: string): Promise<string> {
-    const reservations = await store.readReservations();
-    const read = await index.read();
-    admitIndex(read.authority);
-    const taken = new Set(read.entries.map(({ id }) => id));
-    for (const { diagnostics } of reservations) {
-      const claimed = claimedId(diagnostics);
-      if (claimed !== undefined) taken.add(claimed);
-    }
-    let id = allocateSafeWorkspaceId(name, taken);
-    while (
-      classifyChatScopeProject(id) !== 'workspace' ||
-      (await occupied(join(root, id)))
-    ) {
-      taken.add(id);
-      id = allocateSafeWorkspaceId(name, taken);
-    }
-    return id;
-  }
-
-  /**
-   * The index entry and manifest in one commit. The managed home is main's
-   * storage; the desktop route scaffolds it after the commit (S2), as main's
-   * lazy scaffolds already do.
-   */
-  async function publishCowork(
-    id: string,
-    request: W5CoworkCreateRequest,
-    commit: W5CommitOptions,
-    attempt: W5KeyedAttempt,
-  ): Promise<W5CoworkCreated> {
-    const name = request.name.trim();
-    let decided = false;
-    const beforeDecision = (): void => {
-      // Just before the send: a call cancelled by now sends nothing.
-      if (request.signal.aborted)
-        refuse('cancelled', 'The create was cancelled.', 'cancelled');
-      request.dispatched();
-      decided = true;
-      commit.beforeDecision?.();
-    };
-    const locks = coworkLocks({ index: true, manifests: [id], lists: [id] });
-    const cowork = {
-      createdAt: new Date().toISOString(),
-      archiveRetentionDays: 7,
-    };
-    try {
-      return await store.withCommit(
-        { ...commit, locks, beforeDecision },
-        async () => {
-          await index.update(({ authority, entries }) => {
-            admitIndex(authority);
-            if (entries.some((indexed) => indexed.id === id)) inUse();
-            const order = entries.length;
-            const color = PROJECT_COLORS[order % PROJECT_COLORS.length];
-            const entry = {
-              id,
-              name,
-              type: 'cowork',
-              collapsed: false,
-              color,
-              order,
-            } as const;
-            return { result: undefined, entries: [...entries, entry] };
-          });
-          await manifestRepository.serialize(id, async () => {
-            const previous = await manifestRepository.read(id);
-            if (previous.authority !== 'absent') inUse();
-            const config: W5WorkspaceManifestConfig & Record<string, unknown> =
-              {
-                ...{ version: 1, type: 'cowork', repos: [] },
-                cowork,
-              };
-            await manifestRepository.replace(id, config, previous);
-          });
-          const outcome: W5CoworkCreated = { workspaceId: id, name };
-          setW5CommitOutcome(outcome);
-          return outcome;
-        },
-      );
-    } catch (error) {
-      // Nothing is written before the decision, so the key is freed. Past it
-      // the outcome is unknown: the same key replays it or answers recovery.
-      if (!decided || definitelyUnsent(error))
-        throw error instanceof Error
-          ? attempt.confirmEffectsAbsent(error)
-          : error;
-      return refuse(
-        'outcome-unknown',
-        'The create may have finished.',
-        'unknown',
-        error,
-      );
-    }
-  }
-
-  /** Main's `recordNewCoworkWorkspace` (CAN-9912 L6 S1): the keyed
-   * reservation claims the id, so a rival create is refused before effects. */
-  async function createCowork(
-    request: W5CoworkCreateRequest,
-  ): Promise<W5CoworkCreated> {
-    const name = request.name.trim();
-    if (!name) refuse('invalid-request', 'Project name is required', 'invalid');
-    let allocated: string | undefined;
-    const receipts = options.getReceiptStore?.(store) ?? store;
-    const run = createW5KeyedOperationRunner({
-      getReceiptStore: (): W5ReceiptStore => ({
-        lookupReceipt: (receipt) => receipts.lookupReceipt(receipt),
-        releaseReservation: (id) => receipts.releaseReservation(id),
-        markReservationRecoveryRequired: (id, failure) =>
-          receipts.markReservationRecoveryRequired(id, failure),
-        reserve: (input) =>
-          receipts.reserve({
-            ...input,
-            workspaceIdentity: allocated,
-            diagnostics: allocated && {
-              kind: 'local-workspace-create',
-              workspaceId: allocated,
-              ownedPaths: [join(root, allocated)],
-              phase: 'before-canonical-commit',
-            },
-          }),
-      }),
-    });
-    return storage
-      .admit(storage.project, () =>
-        run(
-          {
-            caller: request.caller,
-            operation: 'core.workspace.create',
-            idempotencyKey: request.idempotencyKey,
-            parameters: { name, workspaceKind: 'cowork' },
-            isPreEffectRefusal: (error) =>
-              error instanceof LifecycleRefusedError,
-            admit: async () => {
-              allocated = await allocateCoworkId(name);
-            },
-          },
-          decodeCreated,
-          async (commit, attempt) => {
-            if (allocated === undefined)
-              throw new Error('The Cowork create was not admitted.');
-            return publishCowork(allocated, request, commit, attempt);
-          },
-        ),
-      )
-      .catch(claimLost);
-  }
-
   return {
     root,
     store,
@@ -1011,8 +813,6 @@ export function createW5DaemonMetadataBinding(
     readManifest: (workspaceId) => manifestRepository.read(workspaceId),
     branchRename,
     worktreeList: settingsList,
-    coworkCreate: createCowork,
-    worktreeRows,
     forCall(principalId, call) {
       return {
         updatePluginDefaults: createW5PluginDefaultsCommand({
@@ -1171,9 +971,6 @@ export function createW5DaemonMetadataBinding(
           index,
           manifest,
           storage: { manifest: storage.workspaceManifest },
-          ...(options.coworkWorkEntryBaseline && {
-            workEntryBaseline: options.coworkWorkEntryBaseline,
-          }),
           normalizePluginSelections: (selections) => {
             if (!options.normalizePluginSelections)
               throw new W5CoworkSettingsRefusedError(
@@ -1194,79 +991,4 @@ function conversionUnserved(): CanopyOperationError {
     message: 'Converting this project is unavailable on this host.',
     retry: { kind: 'never' },
   });
-}
-
-const SHAPES = {
-  conflict: { kind: 'conflict', retry: 'same-key' },
-  index: {
-    kind: 'failed_precondition',
-    retry: 'refresh',
-    code: 'invalidState',
-  },
-  unknown: { kind: 'unavailable', retry: 'same-key' },
-  invalid: { kind: 'invalid_argument', retry: 'never' },
-  cancelled: { kind: 'cancelled', retry: 'same-key' },
-} as const satisfies Record<string, CoreLifecycleRefusalShape>;
-const refuse = (
-  reason: string,
-  message: string,
-  shape: keyof typeof SHAPES,
-  cause?: unknown,
-): never => {
-  throw new LifecycleRefusedError(reason, message, SHAPES[shape], cause);
-};
-const inUse = (): never =>
-  refuse(
-    'identity-changed',
-    'The local workspace id is already in use',
-    'conflict',
-  );
-/** After the keyed runner's replay check: another creation claimed the id. */
-const claimLost = (error: unknown): never => {
-  if (
-    error instanceof W5CommitRefusedError &&
-    error.reason === 'identity-conflict'
-  )
-    inUse();
-  throw error;
-};
-/** A commit W5 refused, or never sent: no record was written. */
-const definitelyUnsent = (error: unknown): boolean =>
-  error instanceof W5CommitRefusedError ||
-  error instanceof W5RevisionConflictError ||
-  (error instanceof W5CommitLogHostError &&
-    error.unavailableCause !== undefined);
-const admitIndex = (authority: string): void => {
-  if (authority !== 'ok' && authority !== 'absent')
-    refuse('index-unavailable', 'The workspace index is unavailable', 'index');
-};
-const occupied = (path: string): Promise<boolean> =>
-  lstat(path).then(
-    () => true,
-    (error: unknown) => {
-      if (isErrnoException(error) && error.code === 'ENOENT') return false;
-      throw error;
-    },
-  );
-
-export type W5CoworkCreated = Readonly<{ workspaceId: string; name: string }>;
-export type W5CoworkCreateRequest = Readonly<
-  Record<'name' | 'idempotencyKey' | 'caller', string> & {
-    signal: AbortSignal;
-    /** The dispatcher's `markDispatched`: an abort past it is outcome-unknown. */
-    dispatched: () => void;
-  }
->;
-
-function decodeCreated(value: unknown): W5CoworkCreated {
-  const { workspaceId, name } = (value ?? {}) as Record<string, unknown>;
-  if (typeof workspaceId !== 'string' || typeof name !== 'string')
-    throw new Error('The saved Cowork create outcome is malformed.');
-  return { workspaceId, name };
-}
-
-/** The workspace id a live creation reservation claims, if any. */
-function claimedId(diagnostics: unknown): string | undefined {
-  const parsed = workspaceCreationDiagnosticsSchema.safeParse(diagnostics);
-  return parsed.success ? parsed.data.workspaceId : undefined;
 }

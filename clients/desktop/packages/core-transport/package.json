@@ -13,8 +13,7 @@
     "./http": "./src/http.ts",
     "./lost-reply": "./src/lost-reply.ts",
     "./node": "./src/node/index.ts",
-    "./node/migration-channel": "./src/node/migration-channel.ts",
-    "./node/migration-records": "./src/node/migration-records.ts"
+    "./node/migration-channel": "./src/node/migration-channel.ts"
   },
   "dependencies": {
     "@canopy/protocol": "workspace:*",

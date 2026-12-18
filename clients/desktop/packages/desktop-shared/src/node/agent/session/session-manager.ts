@@ -1346,15 +1346,6 @@ async function getOrCreateSessionImpl(
     delete effectiveOpts.aiCreditsRouting;
   }
   await ensureProviderAuthBaselineForSession(providerType);
-  // A chat that chose its Claude sign-in over the account proxy (CAN-10320)
-  // bills it like "My subscription": never AI Credits. Its choice joins the
-  // routing signature, so changing it recreates only this chat's session, at
-  // its next turn.
-  if (providerType === 'claude' || providerType === 'codex') {
-    await host.prepareAccountProxyChatRoutes(providerType);
-    if (host.accountProxyChatUsesNativeSignIn(providerType, key))
-      effectiveOpts.subscriptionBillingOverride = true;
-  }
   const selectedModel = requestedSelectedModel;
   host.captureSessionWorkOwner(opts);
   const workOwner = await host.resolveSessionWorkOwner(opts);
@@ -1482,7 +1473,6 @@ async function getOrCreateSessionImpl(
       model: effectiveOpts.model,
       requiredConnectionId: effectiveOpts.requiredAccountProxyConnectionId,
       resolveWorkOwner: () => Promise.resolve(workOwner),
-      sessionId: key,
     }))
       ? 'proxy'
       : 'off';
@@ -2046,29 +2036,14 @@ export function resolveSessionRoutingSignature(
   opts: AgentSessionOptions,
   providerType: AgentProviderType,
 ): string {
-  if (providerType !== 'claude' && providerType !== 'codex')
-    return resolveAiCreditsRoutingSignature(opts, providerType);
-  const host = agentSessionHostPort();
-  // A chat on its Claude login (CAN-10320) is billed like "My
-  // subscription", and says so, so choosing it or leaving it recreates the
-  // session even when the subscription choice was already on. Synchronous:
-  // getOrCreateSessionImpl loads the choices first, and a read-only
-  // comparison only ever meets a session created that way.
-  const nativeSignIn = host.accountProxyChatUsesNativeSignIn(
-    providerType,
-    sessionKey(opts.projectId, opts.worktreeId, opts.chatId),
-  );
-  const base = resolveAiCreditsRoutingSignature(
-    nativeSignIn ? { ...opts, subscriptionBillingOverride: true } : opts,
-    providerType,
-  );
+  const base = resolveAiCreditsRoutingSignature(opts, providerType);
+  if (providerType !== 'claude' && providerType !== 'codex') return base;
   // The account proxy settings join the signature, so turning the proxy or
   // keep-on-one-account on or off recreates the session (CAN-4020). Whether
   // the proxy took the session is recorded on its registry entry instead.
-  const proxy = host.accountProxySettingsSignature(providerType);
-  const signature = `${proxy ? `${base}|${proxy}` : base}${
-    nativeSignIn ? '|claude-sign-in' : ''
-  }`;
+  const proxy =
+    agentSessionHostPort().accountProxySettingsSignature(providerType);
+  const signature = proxy ? `${base}|${proxy}` : base;
   return opts.requiredAccountProxyConnectionId
     ? `${signature}|required-account-proxy:${opts.requiredAccountProxyConnectionId}`
     : signature;

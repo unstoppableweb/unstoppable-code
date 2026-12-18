@@ -99,6 +99,12 @@ export interface WorktreeActionsMenuProps {
    * the menu (and touch keeps the button).
    */
   readonly hideTriggerForFinePointer?: boolean;
+  /**
+   * Holds an empty fine-pointer button slot after the direct actions, for a
+   * host whose last action is sometimes unavailable: the actions before it
+   * keep their place instead of sliding right.
+   */
+  readonly reserveTrailingSlot?: boolean;
   /** Called once each time the menu opens, for hosts that read lazily. */
   readonly onOpen?: () => void;
 }
@@ -165,6 +171,7 @@ export const WorktreeActionsMenu = forwardRef<
     alwaysVisible = false,
     directActions = [],
     hideTriggerForFinePointer = false,
+    reserveTrailingSlot = false,
     onOpen,
   },
   forwardedRef,
@@ -280,6 +287,12 @@ export const WorktreeActionsMenu = forwardRef<
           }}
         />
       ))}
+      {reserveTrailingSlot && (
+        <span
+          aria-hidden="true"
+          className="w-7 shrink-0 pointer-coarse:hidden"
+        />
+      )}
       {itemCount > 0 && (
         // RailIconButton sits in a tooltip wrapper, so the wrapper is what
         // leaves fine pointers, and no empty item stays in the chip to push

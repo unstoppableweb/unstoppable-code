@@ -22,8 +22,6 @@ import {
 } from './sources';
 import type { ProjectDiscoveryCaller } from './index';
 import { sanitizeRemoteUrl } from '../lib/plan-share-repos';
-import { repositoryForPath } from '../lib/github-repository-context';
-import { mapWithConcurrency } from '../lib/concurrency';
 
 export type { ProjectsListAction } from '@canopy/desktop-shared/lib/project-discovery';
 
@@ -32,7 +30,6 @@ interface SafeRepoDetails {
   name: string;
   source: string;
   manifestUrl?: string;
-  githubRepository?: string;
 }
 
 function sameOwner(
@@ -188,64 +185,19 @@ function toSafeRepo(repo: WorkspaceRepoData): SafeRepoDetails {
   };
 }
 
-/**
- * How long a checkout's resolved GitHub origin answers later listings. A
- * changed origin shows within this long; an agent paging or retrying a
- * listing doesn't respawn git for every checkout. The map holds one entry per
- * checkout listed, and expired entries go on the next lookup.
- */
-const GITHUB_REPOSITORY_TTL_MS = 60_000;
-/** Origin reads one multi-repo row runs at once (rows run a few at a time). */
-const REPO_READ_CONCURRENCY = 4;
-const githubRepositories = new Map<
-  string,
-  { readonly at: number; readonly value: Promise<string | null> }
->();
-
-/**
- * A checkout's GitHub.com `owner/name`, so an agent outside any checkout (the
- * Orchestrator's home, a Cowork folder) can name the repository a project
- * means to `gh -R` and the GitHub tools. Best effort: none when unreadable.
- */
-function githubRepositoryOf(repoPath: string): Promise<string | null> {
-  const now = Date.now();
-  const cached = githubRepositories.get(repoPath);
-  if (cached && now - cached.at < GITHUB_REPOSITORY_TTL_MS) return cached.value;
-  for (const [path, entry] of githubRepositories)
-    if (now - entry.at >= GITHUB_REPOSITORY_TTL_MS)
-      githubRepositories.delete(path);
-  const value = repositoryForPath(repoPath).catch(() => null);
-  githubRepositories.set(repoPath, { at: now, value });
-  return value;
-}
-
-async function withGitHubRepository(
-  repo: SafeRepoDetails,
-  repoPath: string | undefined,
-): Promise<SafeRepoDetails> {
-  if (!repoPath) return repo;
-  const githubRepository = await githubRepositoryOf(repoPath);
-  return githubRepository ? { ...repo, githubRepository } : repo;
-}
-
 /** The effective repositories, as the sidebar projects them (never raw config). */
-async function codeRepos(item: SidebarItem): Promise<SafeRepoDetails[]> {
+function codeRepos(item: SidebarItem): SafeRepoDetails[] {
   if (item.type === 'single-repo') {
     return [
-      await withGitHubRepository(
-        {
-          repoId: SINGLE_REPO_USAGE_REPO_ID,
-          name: item.name,
-          source: 'local',
-        },
-        item.repoPath,
-      ),
+      {
+        repoId: SINGLE_REPO_USAGE_REPO_ID,
+        name: item.name,
+        source: 'local',
+      },
     ];
   }
   if (item.type === 'multi-repo') {
-    return mapWithConcurrency(item.repos, REPO_READ_CONCURRENCY, (repo) =>
-      withGitHubRepository(toSafeRepo(repo), repo.repoPath),
-    );
+    return item.repos.map(toSafeRepo);
   }
   return [];
 }
@@ -277,14 +229,14 @@ export async function hydrateProjectRow(
   candidate: AuthorizedProject,
 ): Promise<ProjectRow> {
   const item = candidate.item;
-  const [counts, config, repos] = await Promise.all([
+  const [counts, config] = await Promise.all([
     readCounts(candidate),
     readReliableConfig(candidate),
-    candidate.type === 'code' ? codeRepos(item) : [],
   ]);
   const metadata = sharedMetadata(candidate, item, counts);
 
   if (candidate.type === 'code') {
+    const repos = codeRepos(item);
     const temporary = item.type === 'multi-repo' && item.temporary === true;
     return {
       ...metadata,

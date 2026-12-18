@@ -1260,9 +1260,6 @@ export class CodexProvider implements AgentProvider<
       reevaluatePendingApprovals: (mode, previousMode) =>
         rawApprovalSession.reevaluatePendingApprovals(mode, previousMode),
       invalidatePending: () => rawApprovalSession.invalidatePending?.(),
-      // Every Codex approval request passes it first (CAN-10459).
-      botModeToolRefusal: (tool, input, toolUseId) =>
-        rawApprovalSession.botModeToolRefusal?.(tool, input, toolUseId) ?? null,
       dispose: () => rawApprovalSession.dispose(),
     };
     const beginTurnCancellation = (): void => {

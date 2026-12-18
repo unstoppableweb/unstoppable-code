@@ -11,7 +11,6 @@ import { serveCanopyControlStream } from '@canopy/core-runtime/node';
 import {
   runW5Maintenance,
   type W5MaintenanceContext,
-  type W5MaintenanceWindowsFence,
 } from '@canopy/core-runtime/node/w5/maintenance';
 import {
   W5MaintenanceDecisionError,
@@ -47,7 +46,6 @@ export interface DaemonW5RecoveryOptions {
   readonly buildVersion: string;
   readonly workerEntry?: string;
 }
-const WINDOWS_FENCE: W5MaintenanceWindowsFence = 'root-presence';
 function reason(error: unknown): string {
   if (
     error instanceof W5MaintenanceRefusedError ||
@@ -61,6 +59,15 @@ function reason(error: unknown): string {
 export async function runDaemonW5Recovery(
   options: DaemonW5RecoveryOptions,
 ): Promise<void> {
+  // Genuinely POSIX-only on win32 by design (not missing named-pipe transport
+  // wiring): W5 maintenance (packages/core-runtime/src/node/w5/maintenance.ts:233-237),
+  // W5 maintenance exclusion (packages/core-platform/src/w5-maintenance-exclusion.ts:301),
+  // the in-process path (apps/desktop-app/src/main/lib/w5-maintenance.ts:236), and
+  // startup-claim coordination (daemon.ts:2501 / electron-daemon-host.ts:1533)
+  // deliberately refuse or omit win32 outside the offline-migration reopen guard.
+  // Windows W5 cold recovery is an open gap for the W5 activation slice (Mike / CAN-5786).
+  if (options.os === 'win32')
+    throw new W5MaintenanceRefusedError('platform-unsupported');
   const { dataRoot, auth } = options;
   const claimPort: { current?: CanopyStartupClaimPort } = {};
   const platform = options.platformFor(
@@ -87,6 +94,11 @@ export async function runDaemonW5Recovery(
       throw new W5MaintenanceRefusedError('runtime-unavailable');
   }
   const endpoints = platform.endpoints;
+  // Cold W5 recovery is genuinely POSIX-only (see win32 refusal above); this
+  // guard reflects those deeper W5 maintenance/exclusion/claim invariants, not
+  // pending named-pipe wiring.
+  if (endpoints.semantics !== 'filesystem-socket')
+    throw new W5MaintenanceRefusedError('platform-unsupported');
   const self = await platform.supervision.inspectProcess({ pid: process.pid });
   if (self.state !== 'running')
     throw new W5MaintenanceRefusedError('identity-unprovable');
@@ -117,12 +129,12 @@ export async function runDaemonW5Recovery(
   let failure: unknown;
   let failed = false;
   try {
-    const endpointName = `w5-recovery-${options.nonce}`;
-    // A socket on POSIX; Windows binds the owner-only named pipe.
-    const bound =
-      endpoints.semantics === 'filesystem-socket'
-        ? await endpoints.bind(endpoints.address({ dataRoot, endpointName }))
-        : await endpoints.bind(endpoints.address({ dataRoot, endpointName }));
+    const bound = await endpoints.bind(
+      endpoints.address({
+        dataRoot,
+        endpointName: `w5-recovery-${options.nonce}`,
+      }),
+    );
     listener = bound;
     if (bound.kind !== 'bound')
       throw new W5MaintenanceRefusedError('endpoint-unavailable');
@@ -172,11 +184,6 @@ export async function runDaemonW5Recovery(
                     request,
                     {
                       os: options.os,
-                      // Windows has no host registration: the startup claim and
-                      // EXCLUSIVE root presence fence every current host (CAN-10396).
-                      ...(options.os === 'win32' && {
-                        windowsFence: WINDOWS_FENCE,
-                      }),
                       claim: { port: claims, handle: acquired.handle },
                       backup: {
                         syncDirectory: async (path) => {

@@ -15,6 +15,7 @@ import {
 import { worktreeRowKey } from '@canopy/ui-app/code/shell/workspace-sections-model';
 import { SidebarComputerStatusRow } from '@canopy/ui-app/sidebar';
 import { RowComputerMarker } from '@canopy/ui-shared/components';
+import { isDesktopSharedSidebarEnabled } from '@/components/sidebar/desktop-shared-sidebar-flag';
 import { usePairedComputersApi } from '@/stores/oneWindowStore';
 import { isPairedSessionEnded } from '@/stores/chat/paired-computer';
 import {
@@ -49,11 +50,14 @@ import {
  * demand and idle closing are CAN-7771. Mount once, in the app root.
  */
 export function usePairedComputersSidebarFollower(): void {
+  // Paired rows mount only in DesktopSharedSidebarHost; skip holding peer
+  // sessions while the legacy sidebar escape hatch is active.
+  const [sharedSidebarEnabled] = useState(isDesktopSharedSidebarEnabled);
   const api = usePairedComputersApi();
   const [follower, setFollower] =
     useState<PairedComputersSidebarFollower | null>(null);
   useEffect(() => {
-    if (api === null) return undefined;
+    if (!sharedSidebarEnabled || api === null) return undefined;
     const next = new PairedComputersSidebarFollower(api, reportClientAppError, {
       isSessionEnded: isPairedSessionEnded,
     });
@@ -62,7 +66,7 @@ export function usePairedComputersSidebarFollower(): void {
       next.dispose();
       setFollower(null);
     };
-  }, [api]);
+  }, [sharedSidebarEnabled, api]);
   // One line per online computer, `<device id>\t<name>`, so the list is
   // equal while nothing in it changes (device ids hold no tab).
   const online = useRemoteControlStore(

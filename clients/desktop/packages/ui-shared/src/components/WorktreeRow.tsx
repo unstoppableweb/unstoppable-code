@@ -49,10 +49,7 @@ import {
 import { SharedWithTeammatesBadge } from './SharedWithTeammatesBadge';
 import { SidebarPinnedBadge } from './SidebarPinnedBadge';
 import { SidebarRowAge } from './SidebarRowAge';
-import {
-  formatCompactAge,
-  formatRelativeTime,
-} from '../lib/format-relative-time';
+import { formatCompactAge } from '../lib/format-relative-time';
 import { useMinuteClock } from '../lib/useMinuteClock';
 import { trackInputModality, wasFocusVisible } from '../lib/input-modality';
 import { CometSpinner } from '../primitives/CometSpinner';
@@ -91,7 +88,6 @@ import {
   WarningIcon,
   CheckIcon as AppCatalogCheckIcon,
 } from '../icons/AppIcons';
-import type { IconSize } from '../icons/icon-size';
 import { formatCondensedCount } from '../lib/condensedCount';
 import {
   OPERATIONAL_STATUS_COLORS,
@@ -663,15 +659,12 @@ export interface WorktreeRowProps {
 }
 
 /**
- * Optical sizes of a focused row's subtitle PR glyph. The branch-style glyphs
- * (open, draft, merged, closed, conflicts, merge queue) put their nodes in
- * the corners of the box, so at the check circle's size they read larger
- * than it; one step smaller (12px beside the 14px circle) evens them out, as
- * 14px beside 16px did on the title line. Named steps, so the 12px glyphs
- * draw at their own size instead of snapping to the 14px artwork.
+ * Optical size of the branch-style PR glyphs (draft, merged, merge queue) on a focused
+ * row. Their nodes sit in the corners of the box, so at the check circle's
+ * 16px they read larger than it; 14px in the same 16px slot evens them out
+ * and keeps the trailing group's spacing.
  */
-const SUBTITLE_PR_GLYPH_SIZE: IconSize = 'xs';
-const SUBTITLE_PR_CHECK_SIZE: IconSize = 'sm';
+const BRANCH_GLYPH_SIZE_PX = 14;
 const CLASSIC_LEADING_GLYPH_CLASS =
   'relative inline-flex h-6 w-6 items-center justify-center rounded-sm';
 const CLASSIC_TRAILING_DOT_CLASS =
@@ -1415,19 +1408,12 @@ export interface DiffStatsBadgeProps {
    * sidebar row.
    */
   tone?: 'semantic' | 'plain';
-  /**
-   * Whether condensed counts expose their exact totals in a native hover
-   * title. Off where another surface (the row's hover preview card) already
-   * owns the hover.
-   */
-  exactTitle?: boolean;
 }
 
 export function DiffStatsBadge({
   stats,
   variant = 'default',
   tone = 'semantic',
-  exactTitle: showExactTitle = true,
 }: DiffStatsBadgeProps): JSX.Element {
   const plain = tone === 'plain';
   const hasInsertions = stats.insertions > 0;
@@ -1448,7 +1434,7 @@ export function DiffStatsBadge({
     (hasInsertions && insertionsLabel !== String(stats.insertions)) ||
     (hasDeletions && deletionsLabel !== String(stats.deletions));
   let exactTitle: string | undefined;
-  if (abbreviated && showExactTitle) {
+  if (abbreviated) {
     const parts: string[] = [];
     if (hasInsertions) {
       parts.push(`+${GROUPED_COUNT_FORMAT.format(stats.insertions)}`);
@@ -1522,46 +1508,7 @@ export interface WorktreeRowActionChipProps {
  * True when the row draws its auto-delete badge at the chip's usual end
  * inset: the chip then sits one badge-width further in, left of the badge.
  */
-type WorktreeRowEndBadges = 'none' | 'creator' | 'auto-delete' | 'both';
-
-const WorktreeRowChipBesideBadge = createContext<WorktreeRowEndBadges>('none');
-
-/**
- * The chip's inset beside the row's end badges. The Bot mark is 28px on
- * every pointer; the auto-delete badge is 28px, or 44px on touch. One-line
- * rows hold the badges 4px in instead of 2px; each pointer gets its own
- * one-line offset, since the group rule outranks a bare pointer one.
- */
-const CHIP_INSET_BESIDE_BADGES: Readonly<Record<WorktreeRowEndBadges, string>> =
-  {
-    none: 'right-0.5 group-data-[worktree-single-line=true]:right-1',
-    creator:
-      'right-7.5 pointer-fine:group-data-[worktree-single-line=true]:right-8 pointer-coarse:group-data-[worktree-single-line=true]:right-8',
-    'auto-delete':
-      'right-7.5 pointer-fine:group-data-[worktree-single-line=true]:right-8 pointer-coarse:right-11.5 pointer-coarse:group-data-[worktree-single-line=true]:right-12',
-    both: 'right-14.5 pointer-fine:group-data-[worktree-single-line=true]:right-15 pointer-coarse:right-18.5 pointer-coarse:group-data-[worktree-single-line=true]:right-19',
-  };
-
-/**
- * Touch reserve on the row's text for the always-visible 44px chip and the
- * end badges (4px inset + 44px chip, + 44px auto-delete, + 28px Bot mark).
- */
-const COARSE_END_RESERVE: Readonly<
-  Record<'chip' | 'none', Readonly<Record<WorktreeRowEndBadges, string>>>
-> = {
-  chip: {
-    none: 'pointer-coarse:pr-12',
-    creator: 'pointer-coarse:pr-19',
-    'auto-delete': 'pointer-coarse:pr-23',
-    both: 'pointer-coarse:pr-30',
-  },
-  none: {
-    none: '',
-    creator: 'pointer-coarse:pr-8',
-    'auto-delete': 'pointer-coarse:pr-10',
-    both: 'pointer-coarse:pr-17',
-  },
-};
+const WorktreeRowChipBesideBadge = createContext(false);
 
 export function WorktreeRowActionChip({
   menuOpen = false,
@@ -1570,7 +1517,7 @@ export function WorktreeRowActionChip({
   testIdSuffix,
   children,
 }: WorktreeRowActionChipProps): JSX.Element {
-  const endBadges = useContext(WorktreeRowChipBesideBadge);
+  const besideBadge = useContext(WorktreeRowChipBesideBadge);
   return (
     <div
       data-testid={withTestIdSuffix('worktree-row-action-chip', testIdSuffix)}
@@ -1585,7 +1532,13 @@ export function WorktreeRowActionChip({
         // pointers instead center the 44px hitbox in the 44px row; lifting
         // that full hitbox overlaps the workspace-header actions above it.
         `absolute top-[calc(50%-0.5625rem)] flex -translate-y-1/2 items-center justify-end group-data-[worktree-single-line=true]:top-1/2 pointer-coarse:top-1/2 ${
-          CHIP_INSET_BESIDE_BADGES[endBadges]
+          besideBadge
+            ? // One-line rows hold the badge 4px in, so the chip sits 32px in
+              // (48px on touch, beside the 44px badge); each pointer gets
+              // its own one-line offset, since the group rule outranks a
+              // bare pointer one.
+              'right-7.5 pointer-fine:group-data-[worktree-single-line=true]:right-8 pointer-coarse:right-11.5 pointer-coarse:group-data-[worktree-single-line=true]:right-12'
+            : 'right-0.5 group-data-[worktree-single-line=true]:right-1'
         } ${
           // While the row's own menu is open the actions are hidden: the
           // menu already identifies its row, and its trigger holds focus,
@@ -1624,124 +1577,6 @@ function withStatusTooltip(
       {badge}
     </HoverCard>
   );
-}
-
-/** The pull request state a focused row shows on its subtitle. */
-type FocusedPrKind =
-  | 'merged'
-  | 'closed'
-  | 'draft'
-  | 'conflicts'
-  | 'queue'
-  | 'passing'
-  | 'open';
-
-/**
- * A focused row's pull request state: one glyph on the subtitle, after the
- * worktree name and its line changes (`ocelot +104 −4 ⟨icon⟩`), in the
- * state's ink, named for keyboard and screen readers and in its tooltip.
- * A merged PR says how long ago (`Merged 11h ago`): the row has no merge
- * time of its own, so the age is its last activity, the age it no longer
- * shows on the title line.
- */
-function FocusedPrBadge({
-  kind,
-  pr,
-  lastActivityAt,
-  testIdSuffix,
-}: {
-  readonly kind: FocusedPrKind;
-  readonly pr: WorktreeRowPrStatus;
-  readonly lastActivityAt: string | number | undefined;
-  readonly testIdSuffix: string | undefined;
-}): JSX.Element {
-  const now = useMinuteClock();
-  const checks = pr.ciStatus ?? pr.checkStatus;
-  const badge: {
-    label: string;
-    ink: string;
-    testId: string;
-    glyph: JSX.Element;
-  } =
-    kind === 'merged'
-      ? {
-          label:
-            lastActivityAt === undefined
-              ? 'Merged'
-              : `Merged ${formatRelativeTime(lastActivityAt, now)}`,
-          // The special (purple) ink, the merged state's color.
-          ink: 'fg-special',
-          testId: 'worktree-row-merged',
-          glyph: <GitMergeIcon size={SUBTITLE_PR_GLYPH_SIZE} />,
-        }
-      : kind === 'closed'
-        ? {
-            label: 'PR closed',
-            ink: 'fg-destructive',
-            testId: 'worktree-row-closed',
-            glyph: <GitPullRequestClosedIcon size={SUBTITLE_PR_GLYPH_SIZE} />,
-          }
-        : kind === 'draft'
-          ? {
-              label: 'PR draft',
-              ink: 'fg-quaternary',
-              testId: 'worktree-row-draft',
-              glyph: <GitDraftIcon size={SUBTITLE_PR_GLYPH_SIZE} />,
-            }
-          : kind === 'conflicts'
-            ? {
-                label: 'PR has merge conflicts',
-                ink: 'fg-destructive',
-                testId: 'worktree-row-conflicts',
-                glyph: <GitMergeConflictIcon size={SUBTITLE_PR_GLYPH_SIZE} />,
-              }
-            : kind === 'queue'
-              ? {
-                  label: `PR ${lowerFirst(focusedMergeQueueAriaLabel(pr))}`,
-                  ink: 'fg-warning',
-                  testId: 'worktree-row-merge-queue',
-                  glyph: <GitMergeQueueIcon size={SUBTITLE_PR_GLYPH_SIZE} />,
-                }
-              : kind === 'passing'
-                ? {
-                    label:
-                      checks === 'passing'
-                        ? 'PR checks passing'
-                        : pr.reviewStatus === 'approved'
-                          ? 'PR approved'
-                          : 'PR ready to merge',
-                    ink: 'fg-success',
-                    testId: 'worktree-row-checks-passing',
-                    glyph: <CircleCheckIcon size={SUBTITLE_PR_CHECK_SIZE} />,
-                  }
-                : {
-                    label:
-                      pr.reviewStatus === 'changes_requested'
-                        ? 'PR open, changes requested'
-                        : checks === 'failing'
-                          ? 'PR open, checks failing'
-                          : 'PR open',
-                    ink:
-                      checks === 'failing' ||
-                      pr.reviewStatus === 'changes_requested'
-                        ? 'fg-destructive'
-                        : 'fg-quaternary',
-                    testId: 'worktree-row-open-pr',
-                    glyph: <GitPullRequestIcon size={SUBTITLE_PR_GLYPH_SIZE} />,
-                  };
-  return (
-    <RowStatusBadge
-      label={badge.label}
-      className={`shrink-0 rounded-sm ${SUBTITLE_BADGE_HIT_AREA} ${badge.ink}`}
-      testId={withTestIdSuffix(badge.testId, testIdSuffix)}
-    >
-      {badge.glyph}
-    </RowStatusBadge>
-  );
-}
-
-function lowerFirst(text: string): string {
-  return text.charAt(0).toLowerCase() + text.slice(1);
 }
 
 /** A host's hover, focus, and key handlers for a badge's own popover. */
@@ -2553,24 +2388,22 @@ function WorktreeRowImpl(
     actionChipAlwaysVisible && actionChipSlot !== undefined;
   const renderRightStatusIndicator =
     hasRightStatusIndicator && !hasAlwaysVisibleActionChip;
-  // The creator badge (the Bot mark) must hold still between rest and hover
-  // (CAN-10133). The sidebar layout pins it to the row's end with the
-  // auto-delete badge, where the hover actions sit beside it and the age
-  // rests right next to it (CAN-10416). The other layout keeps it after the
-  // title and holds it still by reserving the action width at rest too: its
-  // title line rests at the hover padding (less the wrapper's resting `pr-7`
-  // when the status rail shows), then drops to zero on hover, when the
-  // wrapper itself takes the hover padding.
-  const endBadges: WorktreeRowEndBadges =
-    isClassicSidebar && creatorSlot != null
-      ? autoDelete
-        ? 'both'
-        : 'creator'
-      : autoDelete
-        ? 'auto-delete'
-        : 'none';
-  const holdsCreatorStill =
-    !isClassicSidebar && creatorSlot != null && actionChipSlot !== undefined;
+  // A creator badge (the Bot mark) sits right after the title, so its x
+  // position is set by whatever follows it. Rows that reveal hover actions
+  // hold it still by reserving the action width at rest too (CAN-10133):
+  // the label line's reserve is the hover padding minus the line's 4px gap,
+  // and the two-line title line rests at the hover padding (less the
+  // wrapper's resting `pr-7` when the status rail shows), then drops to zero
+  // on hover, when the wrapper itself takes the hover padding.
+  const holdsCreatorStill = creatorSlot != null && actionChipSlot !== undefined;
+  const creatorReserveWidth =
+    actionChipButtonCount <= 1
+      ? 'w-7'
+      : actionChipButtonCount === 2
+        ? 'w-14'
+        : actionChipButtonCount === 3
+          ? 'w-21'
+          : 'w-28';
   const creatorTitleLineReserve =
     !holdsCreatorStill || hasAlwaysVisibleActionChip
       ? ''
@@ -2767,8 +2600,6 @@ function WorktreeRowImpl(
         <DiffStatsBadge
           stats={diffStats}
           variant={diffStatsStyle === 'short' ? 'condensed' : 'default'}
-          // The hover preview card is the row's one tooltip.
-          exactTitle={hoverPreview === undefined}
         />
       </span>
     ) : null;
@@ -3220,6 +3051,7 @@ function WorktreeRowImpl(
     // setup or teardown (loader), needs-you (orange: question > tool approval
     // > plan review > paused pipeline > split review), an unseen failure
     // (red), anything else running (loader), unread (blue), idle (grey).
+    // Each state keeps the hover preview its classic glyph or dot hosted.
     const focusedNeedsInput: string | null = !focusedStatus
       ? null
       : hasPendingQuestion
@@ -3267,6 +3099,37 @@ function WorktreeRowImpl(
                     backgroundTasks > 0
                     ? 'background'
                     : 'idle';
+    const focusedPipelineTarget =
+      (focusedRowStatus === 'needs-input' &&
+        focusedNeedsInput === 'Workflow paused') ||
+      focusedRowStatus === 'failed' ||
+      (focusedRowStatus === 'unread' && !hasUnread);
+    const focusedBadge: {
+      host?: RowStatusBadgeHostHandlers;
+      describedBy?: string;
+      tooltipFocusable?: boolean;
+    } =
+      focusedRowStatus === 'needs-input' &&
+      focusedNeedsInput === 'Question waiting'
+        ? unreadBadge
+        : focusedRowStatus === 'needs-input' &&
+            focusedNeedsInput === 'Approval needed'
+          ? toolApprovalBadge
+          : focusedRowStatus === 'needs-input' &&
+              focusedNeedsInput === 'Review plan'
+            ? approvalBadge
+            : focusedPipelineTarget
+              ? { host: pipelineHost }
+              : focusedRowStatus === 'unread'
+                ? unreadBadge
+                : {
+                    // A loader only reports progress; there is nothing to
+                    // open, so it never takes a Tab stop.
+                    tooltipFocusable:
+                      focusedRowStatus !== 'working' &&
+                      focusedRowStatus !== 'held' &&
+                      focusedRowStatus !== 'background',
+                  };
     const focusedLabel =
       focusedRowStatus === 'needs-input'
         ? focusedNeedsInput
@@ -3309,22 +3172,30 @@ function WorktreeRowImpl(
       );
     const focusedIndicatorClassName =
       'relative inline-flex h-6 w-6 items-center justify-center rounded-sm';
-    // The row's hover preview card is a focused row's only tooltip, so the
-    // indicator names its state for assistive tech without a tooltip, popover,
-    // or Tab stop of its own.
     const focusedIndicator =
-      focusedRowStatus === null ? null : (
+      focusedRowStatus === null ? null : focusedRowStatus === 'idle' ||
+        focusedLabel === null ? (
         <span
           className={focusedIndicatorClassName}
-          role={focusedLabel === null ? undefined : 'img'}
-          aria-label={focusedLabel ?? undefined}
-          aria-hidden={focusedLabel === null ? true : undefined}
+          aria-hidden="true"
           data-testid={withTestIdSuffix('worktree-row-status', testIdSuffix)}
           data-row-status={focusedRowStatus}
         >
           {focusedGlyph}
           {classicDragOverlay}
         </span>
+      ) : (
+        <RowStatusBadge
+          label={focusedLabel}
+          className={focusedIndicatorClassName}
+          testId={withTestIdSuffix('worktree-row-status', testIdSuffix)}
+          data={{ 'data-row-status': focusedRowStatus }}
+          disclosure={focusedPipelineTarget ? pipelineDisclosure : undefined}
+          {...focusedBadge}
+        >
+          {focusedGlyph}
+          {classicDragOverlay}
+        </RowStatusBadge>
       );
     // Quiet cloud rows hide their identity subtitle. Retain the second line
     // only when it carries actual metadata, and keep popovers mounted below.
@@ -3347,21 +3218,16 @@ function WorktreeRowImpl(
       isRunningSetup ||
       creationFailure !== undefined ||
       queuedRemovalLabel !== null ||
-      (focusedStatus && lastKnownPrStatus !== undefined) ||
       (!focusedStatus &&
         (isDone || classicPrMetadata || isCreatingPr || trailingDiffMetadata)),
     );
-    // The subtitle's PR glyph reflects the PR's actual state, independently
-    // of worktree completion. The pin and age leave while hover actions
-    // appear.
+    // The trailing slot reflects the PR's actual state, independently of
+    // worktree completion. It leaves with the age while hover actions appear.
     const focusedPinned = focusedStatus && pinnedToTop;
     const focusedClosed =
       focusedStatus && lastKnownPrStatus?.state === 'closed';
     const focusedMerged =
       focusedStatus && lastKnownPrStatus?.state === 'merged';
-    // A merged row says so on the subtitle, with the age in that glyph's
-    // tooltip, so the title keeps the age's width.
-    const showsTrailingAge = lastActivityAt !== undefined && !focusedMerged;
     const focusedDraft =
       focusedStatus && !focusedMerged && lastKnownPrStatus?.state === 'draft';
     const focusedPrConflicts =
@@ -3389,25 +3255,17 @@ function WorktreeRowImpl(
       !focusedPrConflicts &&
       !focusedPrQueued &&
       !focusedChecksPassing;
-    const focusedPrKind: FocusedPrKind | null = focusedMerged
-      ? 'merged'
-      : focusedClosed
-        ? 'closed'
-        : focusedDraft
-          ? 'draft'
-          : focusedPrConflicts
-            ? 'conflicts'
-            : focusedMergeQueue
-              ? 'queue'
-              : focusedChecksPassing
-                ? 'passing'
-                : focusedOpenPr
-                  ? 'open'
-                  : null;
-    // The PR state lives on the subtitle, so the title line keeps only the
-    // pin and the age before the end badges.
     const hasTrailingMeta =
-      classicTrailingStatus === null && (focusedPinned || showsTrailingAge);
+      classicTrailingStatus === null &&
+      (focusedPinned ||
+        focusedDraft ||
+        focusedClosed ||
+        focusedOpenPr ||
+        focusedPrConflicts ||
+        focusedMergeQueue ||
+        focusedChecksPassing ||
+        focusedMerged ||
+        lastActivityAt !== undefined);
     const classicSingleLine = compact && !classicHasSubtitle;
     // Focused rows give the second line to a live status instead of the
     // branch. Work in progress shimmers; a split waiting on the user (or
@@ -3687,9 +3545,13 @@ function WorktreeRowImpl(
             // Coarse pointers center the always-visible 44px chip hitbox over
             // the whole two-line block, so its reserve stays on the wrapper.
             // The auto-delete badge adds its own 44px.
-            COARSE_END_RESERVE[actionChipSlot !== undefined ? 'chip' : 'none'][
-              endBadges
-            ]
+            actionChipSlot !== undefined
+              ? autoDelete
+                ? 'pointer-coarse:pr-23'
+                : 'pointer-coarse:pr-12'
+              : autoDelete
+                ? 'pointer-coarse:pr-10'
+                : ''
           }`}
         >
           {/* Fine-pointer hover chips align with the label line only, so the
@@ -3701,7 +3563,11 @@ function WorktreeRowImpl(
             // the row never changes height when the slot appears, empties,
             // or hides under the hover action chips.
             className={`flex min-h-5 items-center gap-1 ${
-              actionChipSlot !== undefined ? actionChipHoverPadding : ''
+              // A creator row's reserve is the stack below, held at rest
+              // too; a second hover padding here would double it.
+              actionChipSlot !== undefined && !holdsCreatorStill
+                ? actionChipHoverPadding
+                : ''
             }`}
           >
             {/* Done titles keep the same text color as every other row — the
@@ -3713,6 +3579,17 @@ function WorktreeRowImpl(
             >
               {branchLabel}
             </p>
+            {creatorSlot != null && (
+              <span
+                className="inline-flex shrink-0"
+                data-testid={withTestIdSuffix(
+                  'worktree-row-creator',
+                  testIdSuffix,
+                )}
+              >
+                {creatorSlot}
+              </span>
+            )}
             {/* The pin is persistent metadata like the shared badge, so it
                 takes the same lane, first in line: a pinned idle row shows it
                 where the ••• appears, and a shared or busy row steps it left
@@ -3733,45 +3610,203 @@ function WorktreeRowImpl(
                 it exactly where the ••• appears and a busy row sits it just
                 left of the spinner/dot. The coarse reserve already lives on
                 the wrapper above and the fine-pointer reserve lives on the
-                label line (`actionChipHoverPadding`), so no extra reserve is
-                needed here. */}
+                label line (`actionChipHoverPadding`) or, on a creator row,
+                in the stack below, so no extra reserve is needed here. */}
             {!focusedStatus && sharedTitleBadge}
-            {hasTrailingMeta && (
+            {/* A creator row stacks the trailing meta over a fixed reserve
+                (the hover chip width less the line gap), so the cell is as
+                wide as the wider of the two at rest and on hover and the
+                creator badge never
+                moves (CAN-10133). On hover the meta turns invisible instead
+                of leaving the flow, and the cell trails a status cluster so
+                the cluster still slides beside the actions. Other rows keep
+                the meta as a plain flex child. */}
+            {(hasTrailingMeta || holdsCreatorStill) && (
               <span
-                className={`ml-auto inline-flex h-5 shrink-0 items-center gap-1.5 group-data-[worktree-single-line=true]:mr-0.5 ${
-                  actionChipSlot !== undefined
-                    ? 'group-hover/sidebar-item:hidden group-focus-within/sidebar-item:hidden pointer-coarse:hidden'
-                    : ''
-                }`}
-                data-testid={withTestIdSuffix(
-                  'worktree-row-trailing-meta',
-                  testIdSuffix,
-                )}
+                className={
+                  holdsCreatorStill
+                    ? 'ml-auto grid shrink-0 items-center pointer-coarse:hidden pointer-fine:group-hover:order-last pointer-fine:group-focus-within:order-last'
+                    : 'contents'
+                }
+                data-testid={
+                  holdsCreatorStill
+                    ? withTestIdSuffix(
+                        'worktree-row-creator-reserve',
+                        testIdSuffix,
+                      )
+                    : undefined
+                }
               >
-                {/* Pinned sits last, beside the age, so its center lands on
-                    the hover Pin button's icon while the age sits under
-                    Archive's. */}
-                {focusedPinned && (
+                {holdsCreatorStill && (
                   <span
-                    className={`${TRAILING_GLYPH_SLOT_CLASS} fg-secondary ${
-                      !showsTrailingAge ? 'pr-0.5' : ''
+                    aria-hidden="true"
+                    className={`col-start-1 row-start-1 h-5 ${creatorReserveWidth}`}
+                  />
+                )}
+                {hasTrailingMeta && (
+                  <span
+                    className={`inline-flex h-5 shrink-0 items-center gap-1.5 group-data-[worktree-single-line=true]:mr-0.5 ${
+                      holdsCreatorStill
+                        ? 'col-start-1 row-start-1 justify-self-end group-hover/sidebar-item:invisible group-focus-within/sidebar-item:invisible'
+                        : `ml-auto ${
+                            actionChipSlot !== undefined
+                              ? 'group-hover/sidebar-item:hidden group-focus-within/sidebar-item:hidden pointer-coarse:hidden'
+                              : ''
+                          }`
                     }`}
-                    role="img"
-                    aria-label="Pinned"
                     data-testid={withTestIdSuffix(
-                      'worktree-row-pinned',
+                      'worktree-row-trailing-meta',
                       testIdSuffix,
                     )}
                   >
-                    <PinFilledIcon size={16} />
+                    {focusedDraft && (
+                      <span
+                        className={`${TRAILING_GLYPH_SLOT_CLASS} fg-quaternary ${
+                          lastActivityAt === undefined ? 'pr-1' : ''
+                        }`}
+                        role="img"
+                        aria-label="Draft pull request"
+                        data-testid={withTestIdSuffix(
+                          'worktree-row-draft',
+                          testIdSuffix,
+                        )}
+                      >
+                        <GitDraftIcon size={BRANCH_GLYPH_SIZE_PX} />
+                      </span>
+                    )}
+                    {focusedClosed && (
+                      <span
+                        className={`${TRAILING_GLYPH_SLOT_CLASS} fg-destructive ${
+                          lastActivityAt === undefined ? 'pr-1' : ''
+                        }`}
+                        role="img"
+                        aria-label="Closed pull request"
+                        data-testid={withTestIdSuffix(
+                          'worktree-row-closed',
+                          testIdSuffix,
+                        )}
+                      >
+                        <GitPullRequestClosedIcon size={BRANCH_GLYPH_SIZE_PX} />
+                      </span>
+                    )}
+                    {focusedOpenPr && lastKnownPrStatus !== undefined && (
+                      <span
+                        className={`${TRAILING_GLYPH_SLOT_CLASS} ${
+                          (lastKnownPrStatus.ciStatus ??
+                            lastKnownPrStatus.checkStatus) === 'failing' ||
+                          lastKnownPrStatus.reviewStatus === 'changes_requested'
+                            ? 'fg-destructive'
+                            : 'fg-quaternary'
+                        } ${lastActivityAt === undefined ? 'pr-1' : ''}`}
+                        role="img"
+                        aria-label="Open pull request"
+                        data-testid={withTestIdSuffix(
+                          'worktree-row-open-pr',
+                          testIdSuffix,
+                        )}
+                      >
+                        <GitPullRequestIcon size={BRANCH_GLYPH_SIZE_PX} />
+                      </span>
+                    )}
+                    {focusedPrConflicts && (
+                      <span
+                        className={`${TRAILING_GLYPH_SLOT_CLASS} fg-destructive ${
+                          lastActivityAt === undefined ? 'pr-1' : ''
+                        }`}
+                        role="img"
+                        aria-label="Merge conflicts"
+                        data-testid={withTestIdSuffix(
+                          'worktree-row-conflicts',
+                          testIdSuffix,
+                        )}
+                      >
+                        <GitMergeConflictIcon size="xs" />
+                      </span>
+                    )}
+                    {focusedMergeQueue && lastKnownPrStatus !== undefined && (
+                      <span
+                        className={`${TRAILING_GLYPH_SLOT_CLASS} fg-warning ${
+                          lastActivityAt === undefined ? 'pr-1' : ''
+                        }`}
+                        role="img"
+                        aria-label={focusedMergeQueueAriaLabel(
+                          lastKnownPrStatus,
+                        )}
+                        data-testid={withTestIdSuffix(
+                          'worktree-row-merge-queue',
+                          testIdSuffix,
+                        )}
+                      >
+                        <GitMergeQueueIcon size={BRANCH_GLYPH_SIZE_PX} />
+                      </span>
+                    )}
+                    {focusedChecksPassing && (
+                      <span
+                        className={`${TRAILING_GLYPH_SLOT_CLASS} fg-success ${
+                          lastActivityAt === undefined ? 'pr-1' : ''
+                        }`}
+                        role="img"
+                        aria-label={
+                          (lastKnownPrStatus?.ciStatus ??
+                            lastKnownPrStatus?.checkStatus) === 'passing'
+                            ? 'Checks passing'
+                            : lastKnownPrStatus?.reviewStatus === 'approved'
+                              ? 'Approved'
+                              : 'Ready to merge'
+                        }
+                        data-testid={withTestIdSuffix(
+                          'worktree-row-checks-passing',
+                          testIdSuffix,
+                        )}
+                      >
+                        <CircleCheckIcon size={16} />
+                      </span>
+                    )}
+                    {focusedMerged && (
+                      <span
+                        // The special (purple) ink, the merged state's color.
+                        className={`${TRAILING_GLYPH_SLOT_CLASS} fg-special ${
+                          lastActivityAt === undefined ? 'pr-1' : ''
+                        }`}
+                        role="img"
+                        aria-label="Merged"
+                        data-testid={withTestIdSuffix(
+                          'worktree-row-merged',
+                          testIdSuffix,
+                        )}
+                      >
+                        <GitMergeIcon size={BRANCH_GLYPH_SIZE_PX} />
+                      </span>
+                    )}
+                    {/* Pinned sits last, beside the age, so its center lands on
+                    the hover Pin button's icon while the age sits under
+                    Archive's. */}
+                    {focusedPinned && (
+                      <span
+                        className={`${TRAILING_GLYPH_SLOT_CLASS} fg-secondary ${
+                          lastActivityAt === undefined ? 'pr-0.5' : ''
+                        }`}
+                        role="img"
+                        aria-label="Pinned"
+                        data-testid={withTestIdSuffix(
+                          'worktree-row-pinned',
+                          testIdSuffix,
+                        )}
+                      >
+                        <PinFilledIcon size={16} />
+                      </span>
+                    )}
+                    {lastActivityAt !== undefined && (
+                      <SidebarRowAge
+                        lastActivityAt={lastActivityAt}
+                        hidesForActions={false}
+                        testId={withTestIdSuffix(
+                          'worktree-row-age',
+                          testIdSuffix,
+                        )}
+                      />
+                    )}
                   </span>
-                )}
-                {showsTrailingAge && lastActivityAt !== undefined && (
-                  <SidebarRowAge
-                    lastActivityAt={lastActivityAt}
-                    hidesForActions={false}
-                    testId={withTestIdSuffix('worktree-row-age', testIdSuffix)}
-                  />
                 )}
               </span>
             )}
@@ -3813,16 +3848,14 @@ function WorktreeRowImpl(
                 {trailingIconSlot}
               </span>
             )}
-            {/* The end badges (the Bot mark and the auto-delete badge) sit
-                at the row's end, where the last hover button usually does;
-                last in the line, this shifts all of its content (status
-                included) and its hover reserve their width in. */}
-            {endBadges !== 'none' && (
+            {/* The auto-delete badge sits at the row's end, where the last
+                hover button usually does; last in the line, this shifts all
+                of its content (status included) and its hover reserve one
+                badge-width in. */}
+            {autoDelete && (
               <span
                 aria-hidden="true"
-                className={`${
-                  endBadges === 'both' ? 'w-13' : 'w-6'
-                } shrink-0 pointer-coarse:hidden`}
+                className="w-6 shrink-0 pointer-coarse:hidden"
               />
             )}
           </div>
@@ -3983,14 +4016,7 @@ function WorktreeRowImpl(
                     <LoadingSpinner tone="accent" />
                   </span>,
                 )}
-              {/* With a PR glyph after it, the text takes only its own width
-                  so the glyph follows the line changes; it still truncates
-                  first when the line runs out. */}
-              <span
-                className={`block min-w-0 truncate-fade ${
-                  focusedPrKind === null ? 'flex-1' : ''
-                }`}
-              >
+              <span className="block min-w-0 flex-1 truncate-fade">
                 {creationFailure ? (
                   <span className="inline-flex min-w-0 max-w-full items-center gap-2">
                     <Tooltip
@@ -4214,14 +4240,6 @@ function WorktreeRowImpl(
                   </>
                 )}
               </span>
-              {focusedPrKind !== null && lastKnownPrStatus !== undefined && (
-                <FocusedPrBadge
-                  kind={focusedPrKind}
-                  pr={lastKnownPrStatus}
-                  lastActivityAt={lastActivityAt}
-                  testIdSuffix={testIdSuffix}
-                />
-              )}
             </span>
 
             {!focusedStatus && trailingDiffMetadata}
@@ -4229,34 +4247,19 @@ function WorktreeRowImpl(
           {popoverSlots}
         </div>
 
-        <WorktreeRowChipBesideBadge.Provider value={endBadges}>
+        <WorktreeRowChipBesideBadge.Provider value={autoDelete !== undefined}>
           {actionChipSlot}
         </WorktreeRowChipBesideBadge.Provider>
-        {/* The Bot mark and persistent removal intent at the row's end, at
-            the action chip's inset; the chip sits left of them. They never
-            move between rest and hover (CAN-10133), so a click aimed at one
-            never lands on another action, and the age and status rest right
-            beside them with no gap (CAN-10416). */}
-        {endBadges !== 'none' && (
+        {/* Persistent removal intent at the row's end, at the action chip's
+            inset; the chip sits left of it. It never moves between rest and
+            hover, so a click aimed at it never lands on another action. */}
+        {autoDelete && (
           <span className="absolute right-0.5 top-[calc(50%-0.5625rem)] flex -translate-y-1/2 items-center group-data-[worktree-single-line=true]:right-1 group-data-[worktree-single-line=true]:top-1/2 pointer-coarse:top-1/2">
-            {creatorSlot != null && (
-              <span
-                className="inline-flex shrink-0"
-                data-testid={withTestIdSuffix(
-                  'worktree-row-creator',
-                  testIdSuffix,
-                )}
-              >
-                {creatorSlot}
-              </span>
-            )}
-            {autoDelete && (
-              <SidebarAutoDeleteBadge
-                autoDelete={autoDelete}
-                onActivate={onAutoDeleteActivate}
-                readOnly={autoDeleteReadOnly}
-              />
-            )}
+            <SidebarAutoDeleteBadge
+              autoDelete={autoDelete}
+              onActivate={onAutoDeleteActivate}
+              readOnly={autoDeleteReadOnly}
+            />
           </span>
         )}
         {multiSelected && <span className="sr-only">Selected</span>}

@@ -114,7 +114,6 @@ export {
 } from './legacy-task-migration';
 export {
   createSharedBotCopySteps,
-  createSharedBotImporter,
   createSharedBotInspector,
   pendingImportKey,
   SHARED_BOT_ACCOUNT_CHANGED_MESSAGE,
@@ -137,8 +136,6 @@ export {
   type SharedBotCopyStepsDependencies,
   type SharedBotFetchFailureStatus,
   type SharedBotImportCopy,
-  type SharedBotImportDependencies,
-  type SharedBotImporter,
   type SharedBotInspectDependencies,
   type SharedBotInspector,
   type SharedBotPluginSelection,
@@ -194,10 +191,4 @@ export {
   type SharedRoutineRequestPorts,
   type SharedWorkflowRoutineCreateRequest,
   type StoredSharedWorkflow,
-} from './share/routine-install';
-export {
-  computeSharedBotUpdateDiff,
-  reviewedName,
-  type LocalBotCopy,
-  type ReviewedNamePorts,
 } from './share/routine-install';

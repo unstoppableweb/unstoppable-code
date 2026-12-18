@@ -8,7 +8,7 @@ import {
   type TelemetryScopeKey,
 } from '@canopy/desktop-shared/types';
 import { isConclusiveAccountRead } from '@canopy/desktop-shared/lib/canopy-cloud-account-read';
-import { getTelemetrySyncPort } from '../services/telemetry-sync-port';
+import { getTelemetrySyncService } from '../services/telemetry-sync-service';
 import { logMainProcessInfo } from './main-process-logging';
 import { hasMigrationRun, markMigrationRun } from './migrations';
 import {
@@ -62,7 +62,7 @@ export async function migrateOrgPinnedTelemetrySharing(
   // Refresh before marking even when a previous attempt already committed the
   // reset. That makes both refresh and marker failures retryable without
   // leaving the process-lifetime service on a stale legacy value.
-  await getTelemetrySyncPort().refreshScopeFromPreferences();
+  await getTelemetrySyncService().refreshScopeFromPreferences();
   await markMigrationRun(TELEMETRY_ORG_PINS_RESET_MIGRATION_KEY);
   return resetScopes.length > 0;
 }

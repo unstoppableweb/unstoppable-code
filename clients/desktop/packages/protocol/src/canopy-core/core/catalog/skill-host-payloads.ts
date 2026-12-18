@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import {
+  APP_ERROR_CODES,
   getAppErrorDefinition,
-  type AppErrorCode,
 } from '../../../app-errors/catalog';
 import { isInstallReceipt } from '../../../install-receipt';
 import { findSharedTextCredentialRule } from '../../../shared-containers/capability-definitions';
@@ -151,103 +151,7 @@ function safeSkill(skill: { name: string; rawSkill: string }): boolean {
     }) === null
   );
 }
-/**
- * The AppError codes `reportInstallFailure` carries, frozen as the catalog
- * stood when the stream shipped at version 1. Readers validate with their own
- * build's list, so a code added to the catalog later would be refused by an
- * older peer; writers pass every code through {@link skillHostFailureCode},
- * which sends a newer one as `app.unexpected` and keeps the stream at v1.
- *
- * To extend it, do so deliberately: append the new codes at the end, in the
- * same change that bumps the version of both `core.catalog.skillHost.requests`
- * and `core.catalog.skillHost.respond` (and their specs' front matter). Never
- * add a code silently or derive this list from `APP_ERROR_CODES`;
- * check:core-protocol-versions fails a widening without the bump.
- */
-export const SKILL_HOST_FAILURE_CODES = [
-  'app.unexpected',
-  'input.not_accepted',
-  'input.remote_provider_move_refused',
-  'input.remote_pipeline_editor_refused',
-  'input.remote_edit_refused',
-  'input.remote_sidebar_change_refused',
-  'input.remote_plan_change_refused',
-  'input.remote_summary_refresh_refused',
-  'input.remote_ignored_file_refused',
-  'input.remote_delivery_change_refused',
-  'input.worktree_branch_name_invalid',
-  'app.runtime_unreachable',
-  'external.runtime_unreachable',
-  'external.sync_paused',
-  'external.ai_credits_required',
-  'external.ai_credits_budget_exhausted',
-  'external.ai_credits_access_required',
-  'external.ai_credits_owner_unavailable',
-  'external.offline',
-  'external.local_connection_interrupted',
-  'external.request_too_large',
-  'external.preference_change_unsent',
-  'external.service_unavailable',
-  'external.background_service_unavailable',
-  'external.remote_background_service_unavailable',
-  'external.rate_limited',
-  'external.sign_in_required',
-  'external.message_changed',
-  'external.message_action_in_progress',
-  'external.state_changed',
-  'external.project_change_maybe_saved',
-  'external.worktree_branch_name_taken',
-  'external.worktree_branch_in_use',
-  'external.worktree_branch_not_found',
-  'external.bot_work_limit',
-  'external.bot_work_limit_unreadable',
-  'external.worktree_branch_changed',
-  'external.worktree_recovery_required',
-  'external.worktree_recovery_retryable',
-  'external.worktree_recovery_cleanup',
-  'external.worktree_recovery_unreadable',
-  'external.disk_full',
-  'external.removal_not_permitted',
-  'external.chat_history_link_outside',
-  'external.mcp_server_removal_refused',
-  'external.mcp_refs_move_incomplete',
-  'external.mcp_server_retirement_incomplete',
-  'external.shared_plugin_version_unavailable',
-  'external.shared_plugin_not_installed',
-  'external.file_comment_unchangeable',
-  'external.remote_request_timed_out',
-  'external.sign_in_timed_out',
-  'external.sign_in_incomplete',
-  'external.browser_unavailable',
-  'external.local_page_browser_unavailable',
-  'external.local_page_folder_too_large',
-  'external.sign_in_launch_failed',
-  'external.github_token_locked',
-  'external.sign_in_declined',
-  'external.sign_in_code_expired',
-  'external.setup_in_progress',
-  'external.credential_store_unavailable',
-  'external.copilot_access_required',
-  'external.copilot_policy_blocked',
-  'external.copilot_unavailable',
-] as const satisfies readonly AppErrorCode[];
-export type SkillHostFailureCode = (typeof SKILL_HOST_FAILURE_CODES)[number];
-const skillHostFailureCodes: ReadonlySet<string> = new Set(
-  SKILL_HOST_FAILURE_CODES,
-);
-
-function isSkillHostFailureCode(code: string): code is SkillHostFailureCode {
-  return skillHostFailureCodes.has(code);
-}
-
-/** A code a v1 skill host peer accepts: itself, or `app.unexpected`. */
-export function skillHostFailureCode(code: AppErrorCode): SkillHostFailureCode {
-  return isSkillHostFailureCode(code) ? code : 'app.unexpected';
-}
-const failure = {
-  code: z.enum(SKILL_HOST_FAILURE_CODES),
-  retryAt: count.optional(),
-};
+const failure = { code: z.enum(APP_ERROR_CODES), retryAt: count.optional() };
 // Only an external wait error carries a retry time (AppErrorSchema).
 const retryable = (value: z.output<z.ZodObject<typeof failure>>): boolean =>
   value.retryAt === undefined ||

@@ -12,7 +12,6 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
-  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
@@ -32,7 +31,6 @@ import {
   DAEMON_DRY_RUN_DIRECTORY,
   DAEMON_DRY_RUN_ID_ENV,
   DAEMON_LANE_RUNTIME_ROOT_ENV,
-  daemonDryRunVerifierPath,
 } from './launchCanopy.mjs';
 
 const repoRoot = path.resolve(import.meta.dirname, '../../../..');
@@ -120,8 +118,10 @@ const gitHead = (cwd) =>
   execFileSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf8' }).trim();
 
 /**
- * Every lane requires the verified artifact when one is unpacked (shards)
- * or a local `pnpm run dev:core-daemon` build that matches its sources.
+ * Makes the product lookup paths hold a launchable daemon for every lane: the verified lane artifact when one is unpacked (shards), else a
+ * local `pnpm run dev:core-daemon` output that matches its sources. A stale
+ * local build is always refused; with neither, CI refuses the lane and a
+ * local run only warns.
  *
  * The artifact goes only to an isolated lane root, never the checkout, so a
  * run killed before teardown cannot leave its E2E daemon where ordinary
@@ -140,6 +140,7 @@ export function prepareLaneDaemon({
   inspectLocalBuild = ({ runtimeRoot: root, ...rest }) =>
     inspectDevCoreDaemon({ root, ...rest }),
   smoke = runCoreDaemonSmoke,
+  warn = (message) => console.warn(message),
   now = () => Date.now(),
 } = {}) {
   brand ??= loadBrand(env.CANOPY_BRAND ?? 'canopy');
@@ -176,19 +177,16 @@ export function prepareLaneDaemon({
     source = 'local-build';
     ({ executable } = targets);
   } else {
-    throw new Error(
-      `Files dry run: lane has no launchable daemon. Expected a verified ${E2E_DAEMON_DIRECTORY} artifact or a local build at ${targets.executable} (with its identity and node-pty) and ${targets.ownedChildNativePath}. Run pnpm run dev:core-daemon first.`,
+    const message = `Files dry run: lane has no launchable daemon. Neither a verified ${E2E_DAEMON_DIRECTORY} artifact nor a local build at ${targets.executable} (with its identity and node-pty) and ${targets.ownedChildNativePath} exists`;
+    if (env.CI) throw new Error(message);
+    warn(
+      `${message}; Files reads will fall back to the in-process reader. Run pnpm run dev:core-daemon first.`,
     );
+    return { state: 'missing', socket };
   }
   const installedAt = now();
   try {
-    // The installed artifact is an E2E daemon. A local dev binary is the
-    // production composition and must still advertise the cloud-account reads.
-    smoke({
-      root: runtimeRoot,
-      executable,
-      e2e: source === 'artifact',
-    });
+    smoke({ root: runtimeRoot, executable });
   } catch (error) {
     installation?.cleanup?.();
     throw error;
@@ -316,6 +314,7 @@ export function verifyDaemonDryRunLaunches({
 
 export default function globalSetup() {
   const result = prepareLaneDaemon();
+  if (result.state === 'inert') return undefined;
   // Give the lane a clean product lookup tree, not permission to overwrite a
   // local production daemon with its deliberately different E2E composition.
   if (result.runtimeRoot)
@@ -323,11 +322,7 @@ export default function globalSetup() {
   else delete process.env[DAEMON_LANE_RUNTIME_ROOT_ENV];
   // Workers inherit it; it keeps earlier runs' files out of this run's check.
   const runId = randomUUID();
-  const verifier = daemonDryRunVerifierPath(
-    DAEMON_DRY_RUN_DIRECTORY,
-    process.pid,
-    runId,
-  );
+  process.env[DAEMON_DRY_RUN_ID_ENV] = runId;
   console.log(`Files dry run lane daemon: ${JSON.stringify(result)}`);
   try {
     // Beside the per-launch evidence, for the per-lane time delta.
@@ -341,8 +336,6 @@ export default function globalSetup() {
         ...result,
       })}\n`,
     );
-    writeFileSync(verifier, '', { flag: 'wx' });
-    process.env[DAEMON_DRY_RUN_ID_ENV] = runId;
   } catch (error) {
     // Playwright runs no teardown for a setup that throws.
     result.cleanup?.();
@@ -352,10 +345,6 @@ export default function globalSetup() {
   // Playwright runs a returned function as the global teardown.
   return () => {
     try {
-      // Stop accepting deferrals before reading the evidence. A long-lived
-      // runner can start new workers after this teardown.
-      delete process.env[DAEMON_DRY_RUN_ID_ENV];
-      rmSync(verifier, { force: true });
       const summary = verifyDaemonDryRunLaunches({ runId });
       console.log(`Files dry run launches: ${JSON.stringify(summary)}`);
     } finally {

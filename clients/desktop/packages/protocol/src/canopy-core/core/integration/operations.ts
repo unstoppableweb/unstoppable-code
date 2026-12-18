@@ -1,11 +1,7 @@
 import { z } from 'zod';
 
 import { CanopyWorkspaceScopeSchema } from '../../common';
-import type { CanopyAccountSnapshot } from '../../../canopy-server/account-snapshot';
-import {
-  CanopyJsonValueSchema,
-  canopyJsonValueSchemaWithin,
-} from '../../errors';
+import { CanopyJsonValueSchema } from '../../errors';
 import {
   defineCanopyInstruction,
   defineCanopyInstructionRegistry,
@@ -255,81 +251,6 @@ export type CoreIntegrationLinearCredential = z.output<
   typeof LinearCredentialStatusSchema
 >;
 
-/*
- * CAN-9912 L6: the GitHub CLI's own github.com account as core-daemon's
- * bundled `gh auth status --json hosts` reports it, for
- * `settings:github-cli-status`. The command and its arguments are fixed, so a
- * caller cannot choose what runs; the raw token source never crosses.
- */
-export const CORE_INTEGRATION_GITHUB_CLI_STATUS_GRANT =
-  'core.integration.githubCli.status.read' as const;
-
-/** The token variables the CLI reads for github.com, in its own precedence. */
-export const GITHUB_CLI_GITHUB_COM_TOKEN_VARIABLES = [
-  'GH_TOKEN',
-  'GITHUB_TOKEN',
-] as const;
-
-/** The longest GH_CONFIG_DIR the status read carries. */
-export const GITHUB_CLI_CONFIG_DIRECTORY_MAX_LENGTH = 4096;
-
-const GitHubCliEnvironmentTokenSchema = z
-  .string()
-  .min(1)
-  .max(16384)
-  .meta({ writeOnly: true })
-  .describe('Secret input; never echoed, logged or returned.');
-
-/**
- * `environmentTokens`: the github.com token variables the desktop itself was
- * started with. The daemon's launch environment drops them, so the desktop
- * hands them to this one status run, as the CLI read them in process. The
- * daemon passes them only to that `gh` process and keeps nothing.
- */
-export const CoreIntegrationGitHubCliStatusReadParamsSchema = z.strictObject({
-  environmentTokens: z
-    .strictObject({
-      GH_TOKEN: GitHubCliEnvironmentTokenSchema.optional(),
-      GITHUB_TOKEN: GitHubCliEnvironmentTokenSchema.optional(),
-    })
-    .optional(),
-  /**
-   * The desktop's own GH_CONFIG_DIR, the profile its sign-in terminal and
-   * token lookup use (Audit #434: this status read only, not the star). An
-   * absolute POSIX or Windows path; the daemon sets it for this one run.
-   */
-  configDirectory: z
-    .string()
-    .min(1)
-    .max(GITHUB_CLI_CONFIG_DIRECTORY_MAX_LENGTH)
-    .regex(/^(?:\/|[A-Za-z]:[\\/]|\\\\)[^\0]*$/)
-    .meta({ writeOnly: true })
-    .describe('Absolute GH_CONFIG_DIR path; never echoed, logged or returned.')
-    .optional(),
-});
-
-export type CoreIntegrationGitHubCliStatusReadParams = z.output<
-  typeof CoreIntegrationGitHubCliStatusReadParamsSchema
->;
-
-/** `connected` exactly when the CLI reports an active github.com account. */
-export const CoreIntegrationGitHubCliStatusReadResultSchema = z.strictObject({
-  state: z.enum(['connected', 'disconnected', 'error']),
-  githubCli: GitHubCliStatusSchema,
-});
-
-/**
- * A missing, failing or unparseable CLI is a result, not an error; only a
- * host fault before `gh` reports anything is `readFailed`.
- */
-export const CORE_INTEGRATION_GITHUB_CLI_STATUS_READ_ERROR_CODES = [
-  'core.integration.githubCli.status.readFailed',
-] as const;
-
-export type CoreIntegrationGitHubCliStatusReadResult = z.output<
-  typeof CoreIntegrationGitHubCliStatusReadResultSchema
->;
-
 /**
  * GitHub connection status and the repositories Canopy's credential reaches,
  * served by the desktop dispatcher (CAN-4109).
@@ -383,21 +304,6 @@ export const CORE_INTEGRATION_QUERIES = defineCanopyQueryRegistry('core', {
     ),
     idempotency: 'inherent',
     requiredGrants: ['core.integration.read'],
-  }),
-  // CAN-9912 L6: served by core-daemon alone, to the launching desktop's
-  // proven peer (its own grant); the desktop dispatcher never serves it.
-  'core.integration.githubCli.status.read': defineCanopyQuery({
-    plane: 'core',
-    domain: 'integration',
-    version: 1,
-    placement: 'core-only',
-    params: CoreIntegrationGitHubCliStatusReadParamsSchema,
-    result: CoreIntegrationGitHubCliStatusReadResultSchema,
-    error: inherentOperationErrorSchema(
-      CORE_INTEGRATION_GITHUB_CLI_STATUS_READ_ERROR_CODES,
-    ),
-    idempotency: 'inherent',
-    requiredGrants: [CORE_INTEGRATION_GITHUB_CLI_STATUS_GRANT],
   }),
 });
 
@@ -468,12 +374,6 @@ export const CoreIntegrationCredentialValidateParamsSchema =
       secret: CandidateSecretSchema.optional().describe(
         'Candidate key; without it the host probes the stored key.',
       ),
-      includeCloudStatus: z
-        .literal(true)
-        .optional()
-        .describe(
-          'Asks for `cloudStatus` (CAN-9905); a caller that omits it never receives the field.',
-        ),
     }),
     z.strictObject({
       credentialKind: z.literal('modelGateway.apiKey'),
@@ -492,76 +392,10 @@ export const CORE_INTEGRATION_CREDENTIAL_VALIDATION_ERROR_KINDS = [
   'invalid',
 ] as const;
 
-/** Bounds one Cloud status as JSON, the custody limit for an account entry. */
-export const CANOPY_CLOUD_CREDENTIAL_STATUS_MAX_BYTES = 900_000;
-const CloudStatusJsonSchema = canopyJsonValueSchemaWithin(
-  CANOPY_CLOUD_CREDENTIAL_STATUS_MAX_BYTES,
-);
-// Only the whole status is bounded; accepted accounts are carried as is.
-const CloudStatusRowsSchema = z.array(CloudStatusJsonSchema);
-const CloudStatusStringsSchema = z.array(z.string());
-
-/**
- * `CanopyAccountSnapshot` minus `capabilities` (carried on failures too); rows
- * are bounded JSON as in the custody entry; `satisfies` keeps the keys equal.
- */
-const CanopyAccountSnapshotShape = {
-  personalOrganizationId: z.string().nullable(),
-  organizations: CloudStatusRowsSchema,
-  organizationsRefreshed: z.boolean(),
-  teams: CloudStatusRowsSchema,
-  enforcedSettings: CloudStatusRowsSchema,
-  telemetryEnforcementUnavailable: z.literal(true).optional(),
-  modelGatewayEnforcementUnavailable: z.boolean(),
-  orgBillingStates: CloudStatusRowsSchema.optional(),
-  memorySearchOrganizationExternalId: z.string().optional(),
-  memorySearchOrganizationExternalIds: CloudStatusStringsSchema.optional(),
-  personalModelGateway: CloudStatusJsonSchema.optional(),
-  personalModelGateways: CloudStatusRowsSchema.optional(),
-  personalModelGatewayEnforcementUnavailable: z.literal(true).optional(),
-  personalModelGatewayConfig: CloudStatusJsonSchema.optional(),
-  organizationModelGatewayConfigs: CloudStatusRowsSchema.optional(),
-} satisfies Record<
-  Exclude<keyof CanopyAccountSnapshot, 'capabilities'>,
-  z.ZodType
->;
-
-/**
- * Revision 2 of core.integration.credential.validate (CAN-9905): a failed
- * keyed Cloud request answers with fixed text, never the server's own, which
- * could echo the key in a spelling redaction misses. A desktop sends a
- * candidate Cloud key only to a host that advertises it.
- */
-export const CORE_INTEGRATION_CREDENTIAL_VALIDATE_SCHEMA_REVISION = 2;
-
-/**
- * A CANDIDATE Cloud key's status beyond the verdict, so it maps back losslessly
- * to the legacy Settings status (CAN-8608 shared contract). Never the key
- * (redacted where echoed). Set by a remote host only when the caller passed
- * `includeCloudStatus` and within the bound; Linear/gateway verdicts never.
- */
-export const CanopyCloudCredentialStatusSchema = z
-  .strictObject({
-    /** The account response's effective capabilities, else the advertised. */
-    capabilities: CloudStatusStringsSchema,
-    /** The response's `account` as sent; null unless authenticated. */
-    account: CloudStatusJsonSchema.nullable(),
-    /** Present exactly when the key authenticated. */
-    snapshot: z.strictObject(CanopyAccountSnapshotShape).optional(),
-    /** 401 only: the credential was deleted, expired or never valid. */
-    credentialRejected: z.literal(true).optional(),
-    /** The legacy status text (fixed on any failed keyed request), or missing capabilities. */
-    error: z.string().nullable(),
-  })
-  .refine(
-    (status) => CloudStatusJsonSchema.safeParse(status).success,
-    'The Cloud status exceeds its size limit.',
-  );
-
 /**
  * A failed probe is a result, not an error: `valid` false with its kind. Only
  * the Cloud kind sets `missingCapabilities`, for an authenticated key whose
- * deployment lacks some of them, and `cloudStatus`.
+ * deployment lacks some of them.
  */
 export const CoreIntegrationCredentialValidateResultSchema =
   z.discriminatedUnion('valid', [
@@ -573,12 +407,10 @@ export const CoreIntegrationCredentialValidateResultSchema =
         .min(1)
         .max(REQUIRED_CANOPY_CLOUD_CAPABILITIES.length)
         .optional(),
-      cloudStatus: CanopyCloudCredentialStatusSchema.optional(),
     }),
     z.strictObject({
       valid: z.literal(false),
       errorKind: z.enum(CORE_INTEGRATION_CREDENTIAL_VALIDATION_ERROR_KINDS),
-      cloudStatus: CanopyCloudCredentialStatusSchema.optional(),
     }),
   ]);
 
@@ -592,9 +424,6 @@ export type CoreIntegrationCredentialValidateErrorCode =
   (typeof CORE_INTEGRATION_CREDENTIAL_VALIDATE_ERROR_CODES)[number];
 export type CoreIntegrationCredentialValidateParams = z.output<
   typeof CoreIntegrationCredentialValidateParamsSchema
->;
-export type CanopyCloudCredentialStatus = z.output<
-  typeof CanopyCloudCredentialStatusSchema
 >;
 export type CoreIntegrationCredentialValidateResult = z.output<
   typeof CoreIntegrationCredentialValidateResultSchema

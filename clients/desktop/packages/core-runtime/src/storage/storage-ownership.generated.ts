@@ -237,18 +237,6 @@ export const STORAGE_OWNERSHIP = [
     ]
   },
   {
-    "id": "codex_reconstruction_seeds",
-    "transitionOwner": "daemon",
-    "currentWriters": [
-      "daemon"
-    ],
-    "schemaVersion": "none",
-    "backupPolicy": "none",
-    "admittedWriters": [
-      "packages/core-runtime/src/node/agent/providers/codex/reconstruction-seed-writer.ts"
-    ]
-  },
-  {
     "id": "collection_configs",
     "transitionOwner": "daemon",
     "currentWriters": [
@@ -421,19 +409,6 @@ export const STORAGE_OWNERSHIP = [
     ],
     "schemaVersion": 1,
     "backupPolicy": "none"
-  },
-  {
-    "id": "delegation_records",
-    "transitionOwner": "legacy",
-    "currentWriters": [
-      "electron_main"
-    ],
-    "schemaVersion": "none",
-    "backupPolicy": "none",
-    "admittedWriters": [
-      "packages/core-runtime/src/node/agent/delegation-actor/run-storage.ts",
-      "main/e2e-fixtures/delegation-stream-fixture"
-    ]
   },
   {
     "id": "entry_cost_live",
@@ -620,7 +595,6 @@ export const STORAGE_OWNERSHIP = [
     "id": "mcp_server_configs",
     "transitionOwner": "legacy",
     "currentWriters": [
-      "daemon",
       "electron_main"
     ],
     "schemaVersion": 1,
@@ -636,7 +610,6 @@ export const STORAGE_OWNERSHIP = [
     "id": "mcp_servers_index",
     "transitionOwner": "legacy",
     "currentWriters": [
-      "daemon",
       "electron_main"
     ],
     "schemaVersion": 1,
@@ -887,47 +860,6 @@ export const STORAGE_OWNERSHIP = [
     ]
   },
   {
-    "id": "shared_run_comments",
-    "transitionOwner": "daemon",
-    "currentWriters": [
-      "daemon"
-    ],
-    "schemaVersion": 1,
-    "backupPolicy": "required_before_flip",
-    "workPackage": "W5",
-    "backupShape": "namespace_backup",
-    "admittedWriters": [
-      "packages/core-runtime/src/node/publication/run-comment-registry.ts"
-    ]
-  },
-  {
-    "id": "skill_suggestions_state",
-    "transitionOwner": "daemon",
-    "currentWriters": [
-      "daemon"
-    ],
-    "schemaVersion": 1,
-    "backupPolicy": "none"
-  },
-  {
-    "id": "skill_usage",
-    "transitionOwner": "daemon",
-    "currentWriters": [
-      "daemon"
-    ],
-    "schemaVersion": 1,
-    "backupPolicy": "none"
-  },
-  {
-    "id": "slack_interest_block_list",
-    "transitionOwner": "daemon",
-    "currentWriters": [
-      "daemon"
-    ],
-    "schemaVersion": 2,
-    "backupPolicy": "none"
-  },
-  {
     "id": "space_notification_policy",
     "transitionOwner": "daemon",
     "currentWriters": [
@@ -1108,18 +1040,18 @@ export const STORAGE_OWNERSHIP = [
   },
   {
     "id": "workspace_notes",
-    "transitionOwner": "daemon",
+    "transitionOwner": "legacy",
     "currentWriters": [
-      "daemon"
+      "electron_main"
     ],
     "schemaVersion": 1,
     "backupPolicy": "none"
   },
   {
     "id": "workspace_prompts",
-    "transitionOwner": "daemon",
+    "transitionOwner": "legacy",
     "currentWriters": [
-      "daemon"
+      "electron_main"
     ],
     "schemaVersion": 1,
     "backupPolicy": "none"

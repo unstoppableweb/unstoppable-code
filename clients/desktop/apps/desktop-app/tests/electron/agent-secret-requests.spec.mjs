@@ -151,9 +151,6 @@ test.describe('agent secret requests', () => {
         timeout: 90_000,
       });
       await expect(form).toBeHidden();
-      // Compact folds the finished turn, then keeps this one call as a
-      // closed "Requested secrets" line (PR #14099).
-      await openCompactRun(panel, /^Requested secrets$/);
       await expect(
         panel.getByTestId('request-secrets-status').first(),
       ).toHaveText('Provided 2 of 2');
@@ -669,52 +666,14 @@ async function startSecretChat({ marker, mode, steps, observers }) {
   return { userDataDir, electronApp, window };
 }
 
-/** The turn whose header this is. A head turn's header is portaled into the sticky prompt. */
-async function turnOfHeader(scope, header) {
-  const turnId = await header.evaluate((button) => {
-    const sticky = button.closest('[data-sticky-user-message-id]');
-    if (sticky) return sticky.getAttribute('data-sticky-user-message-id');
-    const group = button.closest('[data-chat-turn-group]');
-    return group ? group.getAttribute('data-chat-turn-group') : null;
-  });
-  if (!turnId) throw new Error('Opened turn header is not tied to a turn.');
-  return scope.locator(
-    `[data-chat-turn-group="${turnId.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"]`,
-  );
-}
-
-/**
- * Compact detail folds a finished turn under its Worked header
- * (`turn-work-header`, accessible name "Agent steps: …") and keeps each run
- * as one closed line. Open the turn, then that line, so the tool rows show.
- * PR #14099 changed the default from recent to compact and folds every
- * finished turn.
- */
-async function openCompactRun(scope, lineName) {
-  const turn = scope
-    .getByTestId('turn-work-header')
-    .getByRole('button', { name: /^Agent steps/ })
-    .last();
-  await expect(turn).toBeVisible();
-  if ((await turn.getAttribute('aria-expanded')) === 'false') {
-    await turn.click();
-  }
-  await expect(turn).toHaveAttribute('aria-expanded', 'true');
-  const line = (await turnOfHeader(scope, turn))
-    .getByTestId('chat-tool-step-group')
-    .getByRole('button', { name: lineName });
-  await expect(line).toBeVisible();
-  if ((await line.getAttribute('aria-expanded')) === 'false') {
-    await line.click();
-  }
-  await expect(line).toHaveAttribute('aria-expanded', 'true');
-}
-
 /** Opens the settled turn's collapsed steps, which hold the tool rows. */
 async function expandSteps(panel) {
   // The summary counts RunWithSecrets as a command and WriteSecretsFile as
-  // an edit. That line sits inside the folded turn.
-  await openCompactRun(panel, /ran \d+ commands?/);
+  // an edit.
+  await panel
+    .getByRole('button', { name: /ran \d+ commands?/ })
+    .first()
+    .click();
 }
 
 async function mockCounters(marker) {

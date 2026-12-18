@@ -6,12 +6,7 @@ export interface MigrationByteChannel {
   write(bytes: Uint8Array, signal?: AbortSignal): Promise<void>;
   close(): void;
 }
-/** v2 carries CAN-5865 Unit B's records (migration-records.ts) after its prelude. */
-export type MigrationChannelVersion = 'v1' | 'v2';
-const FIRST_FRAMES: Readonly<Record<MigrationChannelVersion, Buffer>> = {
-  v1: Buffer.from('canopy-migration-channel-v1\n'),
-  v2: Buffer.from('canopy-migration-channel-v2\n'),
-};
+const FIRST_FRAME = Buffer.from('canopy-migration-channel-v1\n');
 
 /** Validates only the fixed prelude; returns the remaining byte stream, not peer identity. */
 export async function migrationFirstFrame(
@@ -19,15 +14,13 @@ export async function migrationFirstFrame(
   role: 'daemon' | 'launcher',
   capture: () => boolean,
   signal: AbortSignal,
-  version: MigrationChannelVersion = 'v1',
 ): Promise<MigrationByteChannel> {
-  const firstFrame = FIRST_FRAMES[version];
   try {
     signal.throwIfAborted();
-    if (role === 'daemon') await channel.write(firstFrame, signal);
+    if (role === 'daemon') await channel.write(FIRST_FRAME, signal);
     let offset = 0;
     let pending: Uint8Array | undefined;
-    while (offset < firstFrame.length) {
+    while (offset < FIRST_FRAME.length) {
       const bytes = await channel.read(signal);
       signal.throwIfAborted();
       // The channel's end before any prelude byte: the peer declined it (CAN-9055 B3-pre).
@@ -37,11 +30,11 @@ export async function migrationFirstFrame(
         });
       if (!bytes || bytes.length === 0)
         throw new Error('Migration channel refused.');
-      const length = Math.min(bytes.length, firstFrame.length - offset);
+      const length = Math.min(bytes.length, FIRST_FRAME.length - offset);
       if (
-        !firstFrame
-          .subarray(offset, offset + length)
-          .equals(bytes.subarray(0, length))
+        !FIRST_FRAME.subarray(offset, offset + length).equals(
+          bytes.subarray(0, length),
+        )
       )
         throw new Error('Migration channel refused.');
       offset += length;
@@ -50,7 +43,7 @@ export async function migrationFirstFrame(
     }
     if (!capture()) throw new Error('Migration peer refused.');
     signal.throwIfAborted();
-    if (role === 'launcher') await channel.write(firstFrame, signal);
+    if (role === 'launcher') await channel.write(FIRST_FRAME, signal);
     signal.throwIfAborted();
     let closed = false;
     const close = (): void => {

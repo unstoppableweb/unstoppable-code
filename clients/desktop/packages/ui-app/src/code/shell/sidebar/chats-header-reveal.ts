@@ -16,7 +16,7 @@ import { prefersReducedMotion } from '@canopy/ui-shared/lib';
 import { SIDEBAR_VIEWPORT_SELECTOR } from './sidebar-surfaces';
 import { CHATS_SELECTED_PIN_SELECTOR } from './sticky-selected-item';
 
-/** The sticky Chats header. */
+/** The sticky Chats header, marked by SidebarChatsSection. */
 export const CHATS_HEADER_SELECTOR = '[data-sidebar-chats-header]';
 /**
  * The chat rows' fade-mask wrapper. While Chats is collapsed it stays mounted

@@ -225,8 +225,6 @@ export class DelegationActorHost {
             ? { ...policy, cap: service.cap }
             : policy;
         },
-        // B4-0: messages too, after their replays (B4a opens it).
-        admissionGatesMessages: true,
         admissionOpen: (): boolean => false,
         resolveRoute: refused,
         authorize: refused,

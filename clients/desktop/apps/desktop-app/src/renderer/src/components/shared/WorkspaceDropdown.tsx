@@ -10,9 +10,6 @@ import {
 } from 'react';
 import type { SidebarItem } from '@canopy/desktop-shared/types';
 import {
-  BOT_TARGET_OPTION_KEY,
-  BotTargetLabel,
-  BotTargetOption,
   Button,
   ProjectlessChatOption,
   PROJECTLESS_CHAT_OPTION_KEY,
@@ -30,7 +27,6 @@ import {
   PickerTrigger,
   PickerTriggerChevron,
   Tooltip,
-  type BotTarget,
   type WorkspaceKind,
 } from '@canopy/ui-shared/components';
 import {
@@ -102,50 +98,14 @@ export interface WorkspaceDropdownNoProjectOption {
   readonly onSelect: () => void;
 }
 
-/**
- * The Orchestrator as a destination (CAN-10441), listed ahead of the
- * no-project row and every project. The caller decides when it is offered
- * and what choosing it selects; while it is selected the trigger shows it.
- */
-export interface WorkspaceDropdownBotOption {
-  readonly target: BotTarget;
-  readonly selected: boolean;
-  readonly onSelect: () => void;
-}
-
-/** The reserved keyboard key and option id of the Bot row. */
-const BOT_ROW_ID = BOT_TARGET_OPTION_KEY;
-
 type WorkspaceDropdownRow =
   | WorkspaceDropdownEntry
-  | { readonly id: typeof NO_PROJECT_ROW_ID; readonly kind: 'no-project' }
-  | { readonly id: typeof BOT_ROW_ID; readonly kind: 'bot' };
+  | { readonly id: typeof NO_PROJECT_ROW_ID; readonly kind: 'no-project' };
 
 function entryName(entry: WorkspaceDropdownEntry): string {
   return entry.kind === 'local'
     ? getWorkspaceDisplayName(entry.item)
     : entry.option.name;
-}
-
-/** A row's name as listed and searched. */
-function dropdownRowName(
-  row: WorkspaceDropdownRow,
-  botName: string | undefined,
-  noProjectLabel: string | undefined,
-): string {
-  if (row.kind === 'bot') return botName ?? '';
-  if (row.kind === 'no-project') return noProjectLabel ?? '';
-  return entryName(row);
-}
-
-/** A row's option element id, which the search box names as active. */
-function dropdownRowOptionId(
-  row: WorkspaceDropdownRow,
-  testIdPrefix: string,
-): string {
-  if (row.kind === 'bot') return `${testIdPrefix}-option-bot`;
-  if (row.kind === 'no-project') return `${testIdPrefix}-option-no-project`;
-  return `${testIdPrefix}-option-${row.id}`;
 }
 
 function EntrySwatch({
@@ -242,8 +202,6 @@ export interface WorkspaceDropdownProps {
    * project rows. Omit to offer projects only.
    */
   noProjectOption?: WorkspaceDropdownNoProjectOption;
-  /** A leading Bot row, filtered and navigated like the others. */
-  botOption?: WorkspaceDropdownBotOption;
   /** Placeholder shown when no workspace is selected. */
   placeholder?: string;
   /** Placeholder shown in the typeahead search input. */
@@ -286,7 +244,6 @@ export function WorkspaceDropdown({
   onClear,
   onSelect,
   noProjectOption,
-  botOption,
   onAddWorkspace,
   addWorkspaceLabel = 'New project',
   pendingWorkspace,
@@ -336,9 +293,7 @@ export function WorkspaceDropdown({
   const selectedDisplayName = selected
     ? entryName(selected)
     : 'Untitled project';
-  const botSelected = botOption?.selected === true;
-  const pending =
-    selected === undefined && !botSelected ? pendingWorkspace : undefined;
+  const pending = selected === undefined ? pendingWorkspace : undefined;
 
   // Selection above resolves against every workspace; only the offered rows
   // are narrowed, so an unlisted current selection still reads correctly.
@@ -354,41 +309,30 @@ export function WorkspaceDropdown({
 
   const noProjectLabel = noProjectOption?.label;
   const noProjectSelected = noProjectOption?.selected === true;
-  const botName = botOption?.target.name;
-  // Every offered row in menu order: the Bot, the no-project row, then
-  // projects.
+  // Every offered row in menu order: the no-project row first, then projects.
   const listedRows = useMemo(
-    (): readonly WorkspaceDropdownRow[] => [
-      ...(botName === undefined
-        ? []
-        : [{ id: BOT_ROW_ID, kind: 'bot' } as const]),
-      ...(noProjectLabel === undefined
-        ? []
-        : [{ id: NO_PROJECT_ROW_ID, kind: 'no-project' } as const]),
-      ...listedWorkspaces,
-    ],
-    [botName, listedWorkspaces, noProjectLabel],
+    (): readonly WorkspaceDropdownRow[] =>
+      noProjectLabel === undefined
+        ? listedWorkspaces
+        : [{ id: NO_PROJECT_ROW_ID, kind: 'no-project' }, ...listedWorkspaces],
+    [listedWorkspaces, noProjectLabel],
   );
   const rowName = (row: WorkspaceDropdownRow): string =>
-    dropdownRowName(row, botName, noProjectLabel);
+    row.kind === 'no-project' ? (noProjectLabel ?? '') : entryName(row);
   const isRowSelected = (row: WorkspaceDropdownRow): boolean =>
-    row.kind === 'bot'
-      ? botSelected
-      : botSelected
-        ? false
-        : row.kind === 'no-project'
-          ? noProjectSelected
-          : row.id === selectedWorkspaceId;
+    row.kind === 'no-project'
+      ? noProjectSelected
+      : row.id === selectedWorkspaceId;
 
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase();
     if (!needle) return listedRows;
     return listedRows.filter((row) =>
-      dropdownRowName(row, botName, noProjectLabel)
+      (row.kind === 'no-project' ? (noProjectLabel ?? '') : entryName(row))
         .toLowerCase()
         .includes(needle),
     );
-  }, [botName, listedRows, noProjectLabel, query]);
+  }, [listedRows, noProjectLabel, query]);
 
   const activeWorkspace =
     activeIndex === null ? undefined : filtered[activeIndex];
@@ -416,12 +360,9 @@ export function WorkspaceDropdown({
     if (!isOpen) return;
     setQuery('');
     const selectedIndex = listedRows.findIndex((row) =>
-      row.kind === 'bot'
-        ? botSelected
-        : !botSelected &&
-          (row.kind === 'no-project'
-            ? noProjectSelected
-            : row.id === selectedWorkspaceId),
+      row.kind === 'no-project'
+        ? noProjectSelected
+        : row.id === selectedWorkspaceId,
     );
     // Target the restored row: this effect and the scroll effect below are
     // flushed together, so an untargeted intent would be consumed against the
@@ -489,12 +430,6 @@ export function WorkspaceDropdown({
   }
 
   function handleSelect(workspaceId: string): void {
-    if (workspaceId === BOT_ROW_ID) {
-      if (!botOption) return;
-      botOption.onSelect();
-      closePicker();
-      return;
-    }
     if (workspaceId === NO_PROJECT_ROW_ID) {
       if (!noProjectOption || noProjectOption.pending === true) return;
       noProjectOption.onSelect();
@@ -524,8 +459,7 @@ export function WorkspaceDropdown({
     onAddWorkspace?.();
   }
 
-  const clearable =
-    onClear !== undefined && selected !== undefined && !botSelected;
+  const clearable = onClear !== undefined && selected !== undefined;
 
   return (
     <div className="group/picker-trigger relative">
@@ -542,7 +476,7 @@ export function WorkspaceDropdown({
         variant={capsule ? 'capsule' : 'field'}
         // With no swatch or plus to lead, the placeholder starts the capsule,
         // so it takes the text-first inset the composer's effort chip uses.
-        textLead={capsule && !selected && !pending && !botSelected}
+        textLead={capsule && !selected && !pending}
         // Pointing at the clear control seated over the swatch keeps the
         // chip's hover surface.
         wrapperHover={clearable}
@@ -551,9 +485,7 @@ export function WorkspaceDropdown({
         }
       >
         <span className="flex min-w-0 items-center gap-2">
-          {botSelected && botOption ? (
-            <BotTargetLabel target={botOption.target} />
-          ) : selected ? (
+          {selected ? (
             <>
               <span
                 className={
@@ -663,7 +595,9 @@ export function WorkspaceDropdown({
             activeDescendant={
               activeWorkspace === undefined
                 ? undefined
-                : dropdownRowOptionId(activeWorkspace, testIdPrefix)
+                : activeWorkspace.kind === 'no-project'
+                  ? `${testIdPrefix}-option-no-project`
+                  : `${testIdPrefix}-option-${activeWorkspace.id}`
             }
           />
         </PickerSearchHeader>
@@ -685,32 +619,12 @@ export function WorkspaceDropdown({
             filtered.map((workspace, index) => {
               const isSelected = isRowSelected(workspace);
               const isActive = index === activeIndex;
-              if (workspace.kind === 'bot') {
-                if (!botOption) return null;
-                return (
-                  <BotTargetOption
-                    key={workspace.id}
-                    id={dropdownRowOptionId(workspace, testIdPrefix)}
-                    target={botOption.target}
-                    tabIndex={-1}
-                    onClick={() => handleSelect(workspace.id)}
-                    onMouseEnter={() => {
-                      clearActiveOptionScrollIntent();
-                      setActiveIndex(index);
-                    }}
-                    data-option-id={workspace.id}
-                    data-testid={`${testIdPrefix}-option-bot`}
-                    active={isActive}
-                    selected={isSelected}
-                  />
-                );
-              }
               if (workspace.kind === 'no-project') {
                 return (
                   <ProjectlessChatOption
                     key={workspace.id}
                     role="option"
-                    id={dropdownRowOptionId(workspace, testIdPrefix)}
+                    id={`${testIdPrefix}-option-no-project`}
                     availability={
                       noProjectOption?.pending ? 'pending' : 'available'
                     }
@@ -732,7 +646,7 @@ export function WorkspaceDropdown({
                 <PickerOption
                   key={workspace.id}
                   role="option"
-                  id={dropdownRowOptionId(workspace, testIdPrefix)}
+                  id={`${testIdPrefix}-option-${workspace.id}`}
                   aria-selected={isSelected}
                   tabIndex={-1}
                   onClick={() => handleSelect(workspace.id)}

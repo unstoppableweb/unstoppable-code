@@ -17,7 +17,6 @@ import {
   StepDots,
   TextLink,
   USAGE_DATA_GROUP_ROWS,
-  type BubbleTuning,
   type ChoiceBubble,
   type DataChoicesActivityValue,
   type GitMark,
@@ -412,47 +411,16 @@ const ROLES: readonly ChoiceBubble[] = [
   { id: 'write', label: 'Writing', icon: PencilIcon },
 ];
 
-/**
- * The first-job step's tuning (CAN-10444): livelier drift, and an entrance
- * that blooms out of the middle. Replay restarts the entrance.
- */
-const LIVELY_TUNING: Partial<BubbleTuning> = {
-  drift: 26,
-  swirl: 0.16,
-  entranceGrow: 2.4,
-  entranceStagger: 0.28,
-};
-
-function RolesSpecimen({
-  initial = 'build',
-  tuning,
-}: {
-  readonly initial?: string | null;
-  readonly tuning?: Partial<BubbleTuning>;
-}): JSX.Element {
-  const [picked, setPicked] = useState<string | null>(initial);
-  const [round, setRound] = useState(0);
+function RolesSpecimen(): JSX.Element {
+  const [picked, setPicked] = useState<string | null>('build');
   return (
-    <div className="flex w-full max-w-96 flex-col gap-2">
-      <div className="relative h-72 w-full">
-        <RoleBubbles
-          key={round}
-          aria-label="Kind of work"
-          items={ROLES}
-          selectedId={picked}
-          onChoose={setPicked}
-          tuning={tuning}
-        />
-      </div>
-      {tuning !== undefined && (
-        <Button
-          size="compact"
-          variant="secondary"
-          onClick={(): void => setRound((value) => value + 1)}
-        >
-          Replay
-        </Button>
-      )}
+    <div className="relative h-72 w-full max-w-96">
+      <RoleBubbles
+        aria-label="Kind of work"
+        items={ROLES}
+        selectedId={picked}
+        onChoose={setPicked}
+      />
     </div>
   );
 }
@@ -704,9 +672,6 @@ export function OnboardingSpecimen(): JSX.Element {
         ))}
         <SpecimenCell label="Role bubbles: one picked">
           <RolesSpecimen />
-        </SpecimenCell>
-        <SpecimenCell label="Role bubbles: first-job tuning, entrance, none picked">
-          <RolesSpecimen initial={null} tuning={LIVELY_TUNING} />
         </SpecimenCell>
         <SpecimenCell label="Welcome picture: the app in the other color mode">
           <div className="h-140 w-96 overflow-hidden">

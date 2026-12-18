@@ -1107,12 +1107,11 @@ describe('main startup and always-on chat state work on a full flip (Z-STRT)', (
       'await chatState.settledTurn(',
     );
     expect(turn).not.toContain('getChatStateService');
-    // The skill suggestion pass runs neither the backfill nor a scan; its
-    // state is core-daemon's since CAN-9911.
+    // The skill suggestion pass runs neither the backfill nor a scan.
     guardedBefore(
       body('skill-suggestions/index.ts', 'runPass: async ({ slicer })'),
       'if (!isChatStateConstructionAdmitted()) return;',
-      'await skillSuggestionClient.readScanState()',
+      'await registry.read()',
     );
     // App Advisor's canonical watcher reconcile keeps the watcher armed.
     guardedBefore(

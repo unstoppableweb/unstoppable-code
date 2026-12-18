@@ -16,10 +16,7 @@ import {
   type PipelineSharedUpdateParams,
   type PipelineSharedListParams,
   type PipelineCuratedListParams,
-  type PipelineSharedInstallPinResolveResult,
-  type PipelineSharedInstallPinVerifyResult,
 } from '@canopy/protocol/canopy-core';
-import type { PipelineShareInstallPin } from '@canopy/protocol/pipelines';
 import type { CuratedPipelineListResponse } from '@canopy/protocol/pipeline-catalog';
 import { BRAND } from '@canopy/brand/current';
 import {
@@ -622,41 +619,6 @@ export const sharedPipelineDaemon = {
       client.query(
         'core.pipeline.shared.get',
         { remoteId, ...binding },
-        { signal },
-      ),
-    ),
-  /** CAN-9910: the current install pin of a shared workflow. */
-  resolveInstallPin: (
-    remoteId: string,
-    snapshot?: string,
-  ): Promise<PipelineSharedInstallPinResolveResult> =>
-    route(snapshot, { write: false }, (client, binding, signal) =>
-      client.query(
-        'core.pipeline.installPin.resolve',
-        { remoteId, ...binding },
-        { signal },
-      ),
-    ),
-  /** CAN-9910: whether a schedule's pin is still the shared workflow's. */
-  verifyInstallPin: (
-    remoteId: string,
-    installPin: PipelineShareInstallPin,
-    snapshot?: string,
-  ): Promise<PipelineSharedInstallPinVerifyResult> =>
-    route(snapshot, { write: false }, (client, binding, signal) =>
-      client.query(
-        'core.pipeline.installPin.verify',
-        {
-          remoteId,
-          installPin: {
-            pipelineContentHash: installPin.pipelineContentHash,
-            distributionMode: installPin.distributionMode,
-            ...(installPin.packageDigest !== undefined && {
-              packageDigest: installPin.packageDigest,
-            }),
-          },
-          ...binding,
-        },
         { signal },
       ),
     ),

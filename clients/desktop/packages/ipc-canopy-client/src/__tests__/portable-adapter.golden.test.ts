@@ -9330,58 +9330,6 @@ describe('portable CanopyClient adapter (golden)', () => {
     suggesting.fake.emit(C.organizationSuggestedBotsChanged);
     expect(cues).toBe(1);
     expect(bots).not.toHaveProperty('suggestedBots');
-    // A custom Bot's triggers (CAN-10466): only while the link is up, and
-    // only from a computer that announced the read; anything else can't say.
-    const triggersBotId = 'bot_01jbz3m4q5r6s7t8v9w0x1y2z3';
-    const stored = {
-      linear: null,
-      github: {
-        events: { ci_failed: true, pr_merged: false, review_requested: true },
-      },
-      webhook: { events: { call: true }, urlSet: true },
-    };
-    let readsTriggers = false;
-    let triggersLink: 'active' | 'reconnecting' = 'reconnecting';
-    let triggersReply: () => unknown = () => ({
-      status: 'ok',
-      triggers: {
-        ...stored,
-        github: { events: { ...stored.github.events, pr_opened: true } },
-        webhook: { ...stored.webhook, webhookId: 'x' },
-      },
-    });
-    const reading = harness(
-      { [C.botsTriggersRead]: () => triggersReply() },
-      {
-        botsSupport: () => 'supported',
-        botTriggersSupported: () => readsTriggers,
-        subscribeConnectionStatus: (handler) => {
-          handler({ status: triggersLink, occurredAt: NOW });
-          return (): void => undefined;
-        },
-      },
-    );
-    const readTriggers = (): Promise<unknown> | undefined =>
-      reading.client.bots?.botTriggers?.(triggersBotId);
-    expect(await readTriggers()).toBeNull();
-    triggersLink = 'active';
-    expect(await readTriggers()).toEqual({ status: 'unsupported' });
-    expect(reading.fake.calls).toEqual([]);
-    readsTriggers = true;
-    // A newer computer's extra key is dropped, never shown.
-    expect(await readTriggers()).toEqual({ status: 'ok', triggers: stored });
-    expect(reading.fake.calls).toEqual([
-      call(C.botsTriggersRead, { botId: triggersBotId }),
-    ]);
-    triggersReply = (): unknown => ({ status: 'off' });
-    expect(await readTriggers()).toEqual({ status: 'off' });
-    triggersReply = (): unknown => ({ status: 'ok' });
-    expect(await readTriggers()).toBeNull();
-    triggersReply = (): unknown => {
-      throw new Error('offline');
-    };
-    expect(await readTriggers()).toBeNull();
-    expect(bots).not.toHaveProperty('botTriggers');
     // Other registry writes are not served over Remote Control.
     await expect(
       bots.delete({
@@ -9392,21 +9340,17 @@ describe('portable CanopyClient adapter (golden)', () => {
     ).resolves.toEqual({ ok: false, reason: 'unavailable' });
     expectWithinManifest(
       REMOTE_MEMBER_CHANNELS.bots,
-      [
-        ...context.fake.calls,
-        ...suggesting.fake.calls,
-        ...reading.fake.calls,
-      ].map((entry) => entry.channel),
+      [...context.fake.calls, ...suggesting.fake.calls].map(
+        (entry) => entry.channel,
+      ),
       suggesting.fake.listened,
     );
     observe(
       observedInvokes,
       'member:bots',
-      [
-        ...context.fake.calls,
-        ...suggesting.fake.calls,
-        ...reading.fake.calls,
-      ].map((entry) => entry.channel),
+      [...context.fake.calls, ...suggesting.fake.calls].map(
+        (entry) => entry.channel,
+      ),
     );
     observe(observedListens, 'member:bots', suggesting.fake.listened);
     // A host without the announcement ports has no member.

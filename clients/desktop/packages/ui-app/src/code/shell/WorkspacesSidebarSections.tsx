@@ -2431,8 +2431,9 @@ export function WorkspacesSidebarSections({
     return (
       <>
         {emptyListMark}
-        {/* The host decides what an empty list says, per context. */}
-        {renderContextEmptyState?.()}
+        {context?.kind === 'organization' && renderContextEmptyState
+          ? renderContextEmptyState()
+          : null}
       </>
     );
   }
@@ -4566,10 +4567,6 @@ export function WorkspacesSidebarSections({
           )
         ),
       )}
-      {/* Above the pagination row: a project still being added sits with
-          the listed projects, where its own row lands, never below "More". */}
-      <PendingProjectRows projects={pendingProjects} />
-      <UnavailableProjectRows projects={unavailableProjects} />
       <ProjectListPagination
         remainingCount={projectPage.remainingCount}
         expanded={projectPage.expanded}
@@ -4577,6 +4574,8 @@ export function WorkspacesSidebarSections({
         onShowLess={projectPage.showLess}
         touchTargets={touchTargets}
       />
+      <PendingProjectRows projects={pendingProjects} />
+      <UnavailableProjectRows projects={unavailableProjects} />
       {additionalRows}
     </div>
   );

@@ -91,13 +91,6 @@ export const DEVICE_RELAY_MAX_FRAME_BYTES = 64 * 1024;
 export const DEVICE_RELAY_DATA_FRAME_OVERHEAD_BYTES = 2 + 22;
 
 /**
- * Largest payload one data frame carries. A desktop's largest sealed session
- * fragment fills it exactly.
- */
-export const DEVICE_RELAY_MAX_DATA_PAYLOAD_BYTES =
-  DEVICE_RELAY_MAX_FRAME_BYTES - DEVICE_RELAY_DATA_FRAME_OVERHEAD_BYTES;
-
-/**
  * Smallest payload a data frame may carry. Every desktop payload starts with
  * a 17-byte session envelope header, so smaller frames are malformed; the
  * floor also bounds how many frames one read can hold.
@@ -558,21 +551,13 @@ export const DEVICE_RELAY_LIVE_SHARE_DATA_FRAME_OVERHEAD_BYTES =
   1 + GRANT_ID_LENGTH + 1 + 22;
 
 /**
- * Largest payload a live-share leg carries in one frame, in either
- * direction: the same as an ordinary data frame, so a desktop's largest
- * sealed session fragment crosses whole. The relay refuses a larger one.
+ * Largest payload a live-share leg may carry in one frame, in either
+ * direction: the relay re-frames a viewer's frame with the larger live-share
+ * header for the host, and the result must still fit the frame limit. The
+ * relay refuses a larger viewer frame.
  */
 export const DEVICE_RELAY_LIVE_SHARE_MAX_PAYLOAD_BYTES =
-  DEVICE_RELAY_MAX_DATA_PAYLOAD_BYTES;
-
-/**
- * Largest live-share data frame, header included: 36 bytes over
- * `DEVICE_RELAY_MAX_FRAME_BYTES`, since its header names the grant as well.
- * A host sends and receives frames up to this size; a relay with live share
- * on accepts them.
- */
-export const DEVICE_RELAY_LIVE_SHARE_MAX_FRAME_BYTES =
-  DEVICE_RELAY_LIVE_SHARE_MAX_PAYLOAD_BYTES +
+  DEVICE_RELAY_MAX_FRAME_BYTES -
   DEVICE_RELAY_LIVE_SHARE_DATA_FRAME_OVERHEAD_BYTES;
 
 export interface DeviceRelayLiveShareDataFrame {
@@ -658,60 +643,17 @@ export type DeviceRelayLiveShareRevocationsResponse = z.infer<
 >;
 
 /**
- * The device revocations endpoint with its last path segment replaced, so
- * the one revocations setting configures every relay-to-web call. A trailing
- * slash and the query string are kept as configured.
+ * Where the relay pulls grant revocations: the device revocations endpoint
+ * with its last path segment replaced, so one setting configures both pulls.
+ * A trailing slash and the query string are kept as configured.
  */
-function deviceRelayRevocationsSibling(
+export function deviceRelayLiveShareRevocationsUrl(
   deviceRevocationsUrl: string,
-  segment: string,
 ): string {
   const url = new URL(deviceRevocationsUrl);
   url.pathname = url.pathname.replace(
     /[^/]+(\/?)$/,
-    (_segment, slash: string) => `${segment}${slash}`,
+    (_segment, slash: string) => `live-share-revocations${slash}`,
   );
   return url.toString();
 }
-
-/** Where the relay pulls grant revocations. */
-export function deviceRelayLiveShareRevocationsUrl(
-  deviceRevocationsUrl: string,
-): string {
-  return deviceRelayRevocationsSibling(
-    deviceRevocationsUrl,
-    'live-share-revocations',
-  );
-}
-
-/**
- * Where the relay tells the web app that controllable computers registered
- * (CAN-10425), so Bot trigger events queued while they were away are
- * delivered without waiting for the minute sweep. A POST with the
- * revocations bearer secret and a {@link DeviceRelayComputerConnectedRequestSchema}
- * body. Best effort: a lost notice leaves delivery to the sweep.
- */
-export function deviceRelayComputerConnectedUrl(
-  deviceRevocationsUrl: string,
-): string {
-  return deviceRelayRevocationsSibling(
-    deviceRevocationsUrl,
-    'computer-connected',
-  );
-}
-
-/** Accounts in one computer-connected notice. */
-export const DEVICE_RELAY_COMPUTER_CONNECTED_BATCH_MAX = 500;
-
-/** The verified token `userId`s of accounts whose computer registered. */
-export const DeviceRelayComputerConnectedRequestSchema = z
-  .object({
-    userIds: z
-      .array(z.string().min(1).max(256))
-      .min(1)
-      .max(DEVICE_RELAY_COMPUTER_CONNECTED_BATCH_MAX),
-  })
-  .strict();
-export type DeviceRelayComputerConnectedRequest = z.infer<
-  typeof DeviceRelayComputerConnectedRequestSchema
->;

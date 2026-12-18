@@ -7,8 +7,6 @@ import {
 import { inherentOperationErrorSchema } from '../shared';
 import { CATALOG_GRANTS } from './operations';
 import {
-  CatalogMcpServerConfigSetEnabledParamsSchema,
-  CatalogMcpServerConfigSetEnabledResultSchema,
   CatalogMcpServerConnectionTestParamsSchema,
   CatalogMcpServerConnectionTestResultSchema,
   CatalogMcpServerDeleteParamsSchema,
@@ -42,12 +40,6 @@ export const CORE_CATALOG_MCP_SERVER_CODES = {
     'core.catalog.mcpServer.curatedTransitionRefused',
   ],
   delete: ['core.catalog.mcpServer.indexWriteFailed'],
-  setEnabled: [
-    'core.catalog.mcpServer.notFound',
-    'core.catalog.mcpServer.configNotFound',
-    'core.catalog.mcpServer.invalidConfig',
-    'core.catalog.mcpServer.stateUnusable',
-  ],
   probe: [
     'core.catalog.mcpServer.notFound',
     'core.catalog.mcpServer.configNotFound',
@@ -147,21 +139,6 @@ export const CORE_CATALOG_MCP_SERVER_INSTRUCTION_DEFINITIONS =
       params: CatalogMcpServerDeleteParamsSchema,
       result: CatalogMcpServerDeleteResultSchema,
       error: inherentOperationErrorSchema(CORE_CATALOG_MCP_SERVER_CODES.delete),
-    }),
-    // One locked daemon turn (CAN-10242); a no-op republishes only the index
-    // row and keeps the stored timestamps.
-    'core.catalog.mcpServer.config.setEnabled': defineCanopyInstruction({
-      plane: 'core',
-      domain: 'catalog',
-      version: 1,
-      placement: 'core-only',
-      idempotency: 'inherent',
-      requiredGrants: [CATALOG_GRANTS.write],
-      params: CatalogMcpServerConfigSetEnabledParamsSchema,
-      result: CatalogMcpServerConfigSetEnabledResultSchema,
-      error: inherentOperationErrorSchema(
-        CORE_CATALOG_MCP_SERVER_CODES.setEnabled,
-      ),
     }),
     'core.catalog.mcpServer.health.check': defineCanopyInstruction({
       plane: 'core',

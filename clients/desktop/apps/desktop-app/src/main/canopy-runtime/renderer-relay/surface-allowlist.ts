@@ -28,10 +28,6 @@ const ADMIN_PREFIXES: readonly string[] = [
   'core.catalog.mcpAccount.',
   // Electron main's own desktop invocable inventory cache and resolver (CAN-9911).
   'core.catalog.invocableInventory.',
-  // Electron main's own skill share nudges and use counts (CAN-9911).
-  'core.catalog.skillShareNudge.',
-  // Electron main's own skill suggestion state and banners (CAN-9911).
-  'core.catalog.skillSuggestion.',
   // Scheduler records and unprojected run history require the verified desktop peer.
   'core.automation.',
   // Electron main's own harness assignments and catalog facts (CAN-5092).

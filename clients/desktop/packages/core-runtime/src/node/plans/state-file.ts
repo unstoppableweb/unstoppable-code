@@ -69,35 +69,21 @@ export async function readPlanStateText(
 }
 
 /**
- * Only the trusted desktop creates this empty, single-use staging file.
- * The daemon can publish by renaming it, main can revoke by unlinking it.
- * Both operations consume the same name atomically, even across processes.
- */
-export function planRefreshStage(dataRoot: string, token: string): string {
-  return join(dataRoot, `.plan-refresh-${token}.tmp`);
-}
-
-/**
- * Replaces the state file atomically through a temporary file. A
+ * Replaces the state file atomically through a sibling temporary file. A
  * reader sees the previous file or this one, never a part of either.
  */
 export async function writePlanStateText(
   statePath: string,
   content: string,
-  reservedStage?: string,
 ): Promise<void> {
   const directory = dirname(statePath);
   await mkdir(directory, { recursive: true });
-  const tempPath =
-    reservedStage ??
-    join(directory, `.${basename(statePath)}.${randomUUID()}.tmp`);
+  const tempPath = join(
+    directory,
+    `.${basename(statePath)}.${randomUUID()}.tmp`,
+  );
   try {
-    // Never re-create a revoked stage. Even a descriptor opened before
-    // revocation cannot put its unlinked file back under this name.
-    await writeFile(tempPath, content, {
-      encoding: 'utf8',
-      flag: reservedStage ? 'r+' : 'w',
-    });
+    await writeFile(tempPath, content, 'utf8');
     await rename(tempPath, statePath);
   } catch (error) {
     await unlink(tempPath).catch(() => undefined);

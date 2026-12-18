@@ -28,10 +28,7 @@ import {
   type StorageHostPlatform,
   type StorageOwnershipRow,
 } from '../../storage';
-import type {
-  GitChildEnvironment,
-  GitRepositoryReader,
-} from '../git/repository-reads';
+import type { GitRepositoryReader } from '../git/repository-reads';
 import { IdentifierValidationError, validateId } from '../identifiers';
 import { readNodeW5File } from '../w5/file-store';
 import { createW5RecordImageReaders } from '../w5/record-image-repositories';
@@ -299,19 +296,13 @@ function assertDaemonLocalCopyAdmitted(
 export function gitReferenceRepoRoot(
   git: Pick<GitRepositoryReader, 'read'>,
   timeoutMs: number,
-): (
-  configured: string,
-  signal?: AbortSignal,
-  environment?: GitChildEnvironment,
-) => Promise<string> {
-  // `environment` is a request's forwarded Git environment (CAN-10303);
-  // undefined keeps the host's own.
-  return async (configured, signal, environment) => {
+): (configured: string, signal?: AbortSignal) => Promise<string> {
+  return async (configured, signal) => {
     const timeout = AbortSignal.timeout(timeoutMs);
     const commonDir = (
       await git.read({ kind: 'common-dir' }, configured, {
         signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-        environment,
+        environment: undefined,
       })
     ).trim();
     if (commonDir === '') return configured;

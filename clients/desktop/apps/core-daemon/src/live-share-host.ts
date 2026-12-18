@@ -29,12 +29,8 @@ export function createDaemonLiveShareHostModules(options: {
   readonly coworkManagedDirName: string;
   /** The comment store, shared with the chat send route's quotes. */
   readonly comments: LiveShareCommentStore;
-  readonly warn?: (message: string, details?: unknown) => void;
 }): { readonly host: RuntimeModule; readonly comments: RuntimeModule } {
-  const store = createLiveShareHostGrantStore({
-    dataRoot: options.dataRoot,
-    ...(options.warn && { log: options.warn }),
-  });
+  const store = createLiveShareHostGrantStore({ dataRoot: options.dataRoot });
   const files = createLiveShareFileScope({
     resolveScope: options.resolveScope,
     directoryInputs: options.directoryInputs,

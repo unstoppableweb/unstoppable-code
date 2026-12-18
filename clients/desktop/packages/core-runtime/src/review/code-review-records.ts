@@ -190,16 +190,6 @@ export interface CodeReviewDiagrams {
   dataModelDiff?: CodeReviewArtifact<DataModelDiffDiagram>;
 }
 
-/** The renderer's comment save, as `code-review:save-comments` sends it. */
-export interface CodeReviewSaveCommentsRequest {
-  projectId: string;
-  worktreeId: string;
-  commentThreads: ReviewCommentThread[];
-  baseCommentThreadIds?: string[];
-  /** Full renderer snapshot used for field-level three-way merging. */
-  baseCommentThreads?: ReviewCommentThread[];
-}
-
 export interface CodeReviewFile {
   version: 1;
   armed: boolean;

@@ -12,7 +12,6 @@ import { cleanupPersistedWorktreeData } from './worktree-data-cleanup';
 import { withLinuxWorktreeWriterTracking } from './worktree-process-cleanup';
 import { notifyDesktopInventoryChanged } from '../services/desktop-inventory-sync-signals';
 import { notifyLedgerContainerRemovedExternally } from '../ledger/lifecycle';
-import { endLiveShareOfRemovedEntry } from '../live-share/entry-removal';
 
 const inFlightCleanup = new Map<string, Promise<void>>();
 /**
@@ -71,7 +70,6 @@ async function cleanupRemovedWorktree(
   // After live cleanup stops the worktree's writers. Notify whether or not
   // either cleanup succeeds: the worktree is gone regardless.
   notifyLedgerOfExternalRemoval(workspaceId, worktreeId);
-  endLiveShareOfRemovedEntry({ projectId: workspaceId, entryId: worktreeId });
   let warnings: string[];
   try {
     warnings = await cleanupPersistedWorktreeData(workspaceId, worktreeId, {

@@ -179,19 +179,6 @@ export interface CloudAccountAuthority {
   ): Promise<CloudAccountRejectionResult>;
   /** Clears only unreadable daemon custody; readable records are unchanged. */
   resetUnreadable(signal?: AbortSignal): Promise<CloudAccountResetResult>;
-  /**
-   * Runs `operation` on the account operation queue, so the writes of
-   * sign-in, sign-out, refresh and credential rejection wait for it to
-   * settle, or land before it starts (CAN-9527 Rule I: a shared Bot's
-   * writes are bound to the account that read the share). A refusal's
-   * in-memory effect, which takes hold before its write, is not held back.
-   * The operation reads the account itself and must not call a queued
-   * method here (`read` with `settleMutations`, or any write): it would
-   * wait on itself. Rejects with `CloudAccountOperationQueueTimeoutError`,
-   * without running `operation`, when the queue stays busy past its
-   * timeout.
-   */
-  withAccountFence<T>(operation: () => Promise<T>): Promise<T>;
 }
 
 type Held =
@@ -1064,7 +1051,6 @@ export function createCloudAccountAuthority(options: {
     },
     beginProbe: () => session.begin(),
     isProbeSuperseded: (probe) => session.isSuperseded(probe),
-    withAccountFence: (operation) => queue.run(operation),
 
     provision: async (...args) => {
       const outcome = await provision(...args);

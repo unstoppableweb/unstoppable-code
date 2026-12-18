@@ -39,7 +39,7 @@ import {
 } from './hosted-chat-dispatch';
 import {
   createHostedOrchestratorDesktop,
-  channelChatReadProject,
+  isConversationsChat,
   readConversationTurnStatus,
   readSlackTurnStatus,
   slackChatReadProject,
@@ -314,22 +314,15 @@ export const hostedSlackOrchestratorReads = {
 
 /**
  * A later messaging channel session's Orchestrator reads (CAN-9004), held to
- * that channel's own conversations entries and chats. A chat that channel
- * recorded in a custom Bot's own entry (CAN-10497) is read from that Bot's
- * home, though the session names the Orchestrator's project.
+ * that channel's own conversations entries and chats.
  */
-export function hostedMessagingOrchestratorReads(
-  channel: Exclude<MessagingChannelId, 'slack'>,
-): {
+export function hostedMessagingOrchestratorReads(channel: MessagingChannelId): {
   readsChat(entryId: string, chatId: string): Promise<boolean>;
-  readProject(entryId: string, chatId: string): Promise<string | null>;
   turnStatus(request: unknown): Promise<unknown>;
 } {
   return {
-    readsChat: async (entryId, chatId) =>
-      (await channelChatReadProject(channel, entryId, chatId)) !== null,
-    readProject: (entryId, chatId) =>
-      channelChatReadProject(channel, entryId, chatId),
+    readsChat: (entryId, chatId) =>
+      isConversationsChat(channel, entryId, chatId),
     turnStatus: async (request) =>
       readConversationTurnStatus(
         channel,

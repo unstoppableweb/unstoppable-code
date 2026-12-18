@@ -24,12 +24,6 @@ import {
   INFO_TOAST_LIFETIME_MS,
   toastStackLifetimeMs,
 } from '@canopy/ui-shared/lib';
-import {
-  attachOperationRetryAdvice,
-  createAppError,
-  type AppError,
-  type OperationRetryAdvice,
-} from '@canopy/protocol/app-errors';
 
 const INTENTS: readonly {
   intent: NoticeIntent;
@@ -65,52 +59,6 @@ const LONG_PATH_BODY =
 const SHAPES: readonly NoticeShape[] = ['default', 'composer', 'settings'];
 
 const noop = (): void => undefined;
-
-const WAIT_SPECIMEN_DELAY_MS = 60 * 60 * 1000;
-
-/**
- * A failed operation as the banner receives it: a generic daemon failure, or
- * a rate limit an hour from now, with the advice its operation gave.
- */
-function useLabOperationFailure(
-  shape: 'defect' | 'wait',
-  advice: OperationRetryAdvice | undefined,
-): AppError {
-  const [error] = useState(() => {
-    const created =
-      shape === 'wait'
-        ? createAppError('external.rate_limited', {
-            retryAt: Date.now() + WAIT_SPECIMEN_DELAY_MS,
-          })
-        : createAppError('app.unexpected');
-    attachOperationRetryAdvice(created, advice);
-    return created;
-  });
-  return error;
-}
-
-function LabOperationFailureCell({
-  label,
-  testId,
-  error,
-}: {
-  label: string;
-  testId: string;
-  error: AppError;
-}): JSX.Element {
-  return (
-    <SpecimenCell label={label} wide>
-      <div className="w-full" data-testid={testId}>
-        <ErrorBanner
-          errorSource={`preview-${testId}`}
-          error={error}
-          onRetry={noop}
-          errorRecordingDisabled
-        />
-      </div>
-    </SpecimenCell>
-  );
-}
 
 export function NoticeSpecimen(): JSX.Element {
   return (
@@ -279,14 +227,6 @@ export function ToastSpecimen(): JSX.Element {
 
 export function FailureSpecimen(): JSX.Element {
   const [retrying, setRetrying] = useState(false);
-  const unadvised = useLabOperationFailure('defect', undefined);
-  const neverRetry = useLabOperationFailure('defect', { retry: 'never' });
-  const effectsUnknown = useLabOperationFailure('defect', {
-    retry: 'same_request',
-    effects: 'unknown',
-  });
-  const waitUnadvised = useLabOperationFailure('wait', undefined);
-  const waitNeverRetry = useLabOperationFailure('wait', { retry: 'never' });
   return (
     <div className="flex flex-col gap-6">
       <SpecimenPanel
@@ -323,36 +263,6 @@ export function FailureSpecimen(): JSX.Element {
             />
           </div>
         </SpecimenCell>
-      </SpecimenPanel>
-      <SpecimenPanel
-        title="ErrorBanner with an AppError"
-        hint="Each passes onRetry; the failed operation’s retry advice decides whether Try again shows"
-      >
-        <LabOperationFailureCell
-          label="Defect without operation advice: Try again"
-          testId="lab-failure-defect-unadvised"
-          error={unadvised}
-        />
-        <LabOperationFailureCell
-          label="Defect the operation says never to retry: no Try again"
-          testId="lab-failure-defect-never-retry"
-          error={neverRetry}
-        />
-        <LabOperationFailureCell
-          label="Defect whose effects the operation doesn’t know: no Try again"
-          testId="lab-failure-defect-effects-unknown"
-          error={effectsUnknown}
-        />
-        <LabOperationFailureCell
-          label="Wait without operation advice: the time, then Try again"
-          testId="lab-failure-wait-unadvised"
-          error={waitUnadvised}
-        />
-        <LabOperationFailureCell
-          label="Wait the operation says never to retry: no time, no Try again"
-          testId="lab-failure-wait-never-retry"
-          error={waitNeverRetry}
-        />
       </SpecimenPanel>
       <SpecimenPanel title="ErrorState" hint="The whole panel failed">
         <ErrorState

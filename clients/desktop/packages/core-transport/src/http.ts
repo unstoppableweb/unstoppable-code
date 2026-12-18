@@ -335,17 +335,14 @@ class HttpConnection implements CanopyFramedConnection {
    */
   send(
     message: CanopyJsonRpcMessage,
-    options?: Parameters<CanopyFramedConnection['send']>[1],
+    options?: {
+      readonly headers?: Readonly<Record<string, string>>;
+      readonly background?: boolean;
+      readonly keepalive?: boolean;
+    },
   ): Promise<void> {
     if (this.signal.aborted)
       return Promise.reject(new CanopyTransportError(this.reason));
-    try {
-      options?.beforeWrite?.();
-    } catch (error) {
-      return Promise.reject(
-        error instanceof Error ? error : new Error('Request dispatch failed.'),
-      );
-    }
     void this.post(
       message,
       options?.headers,

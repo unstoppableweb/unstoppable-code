@@ -47,9 +47,6 @@ export const REMOTE_IPC_CHANNELS = {
   botsArchive: 'bots:archive',
   botsArchiveProgress: 'bots:archive-progress',
   botsUnarchive: 'bots:unarchive',
-  // CAN-10466: a custom Bot's triggers, read only, for a browser whose host
-  // announces `botTriggers`.
-  botsTriggersRead: 'bots:triggers:read',
   // CAN-9877: the organization's suggested Bots not added on the computer,
   // and the cue to read them again, for a host that announces
   // `suggestedBots`.

@@ -48,10 +48,8 @@ export function useGitHubCliStatus(
           }
           return s;
         })
-        // A failed read (core-daemon briefly unavailable, CAN-9912) shows the
-        // fallback but is never cached: the next mount or refresh reads again.
-        .catch(
-          (): GitHubCliStatus => ({
+        .catch((): GitHubCliStatus => {
+          const fallback: GitHubCliStatus = {
             authenticated: false,
             username: null,
             error: 'Failed to check status.',
@@ -59,8 +57,12 @@ export function useGitHubCliStatus(
             envOverride: false,
             envOverrideName: null,
             hasCredentialStoreLogin: false,
-          }),
-        )
+          };
+          if (activeRequestVersion === requestVersion) {
+            cache = fallback;
+          }
+          return fallback;
+        })
         .finally(() => {
           if (pending === promise) {
             pending = null;

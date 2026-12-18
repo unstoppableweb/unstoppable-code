@@ -99,7 +99,7 @@ export const PROJECT_ACTION_CATALOG: readonly AgentActionCatalogEntry<
     type: 'projects.list',
     category: 'projects',
     summary:
-      "Discover authorized Code and Cowork projects, including Personal and organization Chats, with readiness and available task counts. A code project's details.repos[] give each repository's GitHub owner/name as githubRepository when its origin is on GitHub.com, for gh -R or the GitHub tools from outside a checkout.",
+      'Discover authorized Code and Cowork projects, including Personal and organization Chats, with readiness and available task counts.',
     fields: [
       ...PROJECT_DISCOVERY_PAGE_FIELDS,
       field(

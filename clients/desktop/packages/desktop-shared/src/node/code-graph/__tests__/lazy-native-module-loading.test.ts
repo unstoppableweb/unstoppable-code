@@ -41,13 +41,11 @@ jest.mock('@canopy/code-graph/node-module-loader', () => {
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
-import { CodeGraphEngine } from '@canopy/code-graph/engine';
 import {
   getCodeGraphWorktreeService,
   resetCodeGraphWorktreeServiceForTests,
   type CodeGraphWorktreeDescriptor,
 } from '../service';
-import { getCodeGraphWorktreeGate } from '../lifecycle';
 
 // Captured at file-load time, immediately after the `../service` import above,
 // so the "import must not load them" assertion is order-independent.
@@ -119,35 +117,5 @@ describe('code-graph native module lazy loading', () => {
 
     expect(mockLoadedModuleIds).toContain('web-tree-sitter');
     expect(mockLoadedModuleIds).toContain('typescript');
-  });
-
-  it('closes a build queued before a test reset on the gate it was queued on', async () => {
-    // Spy on each engine the queued build opens, so the test sees that exact
-    // instance closed rather than a later gate's empty cache.
-    const realOpen = CodeGraphEngine.open.bind(CodeGraphEngine);
-    const closeSpies: jest.SpyInstance[] = [];
-    const openSpy = jest
-      .spyOn(CodeGraphEngine, 'open')
-      .mockImplementation(async (options) => {
-        const engine = await realOpen(options);
-        closeSpies.push(jest.spyOn(engine, 'close'));
-        return engine;
-      });
-    try {
-      const queuedOnGate = getCodeGraphWorktreeGate();
-      const build = getCodeGraphWorktreeService().buildOrUpdate(descriptor);
-      await resetCodeGraphWorktreeServiceForTests();
-      // When the reset resolves, the gate the build was queued on is drained
-      // and every engine the build opened is already closed.
-      expect(closeSpies.length).toBeGreaterThan(0);
-      for (const close of closeSpies) expect(close).toHaveBeenCalledTimes(1);
-      expect(queuedOnGate.engines.size).toBe(0);
-      expect(queuedOnGate.buildQueues.size).toBe(0);
-      expect(getCodeGraphWorktreeGate()).not.toBe(queuedOnGate);
-      await build;
-      expect(getCodeGraphWorktreeGate().engines.size).toBe(0);
-    } finally {
-      openSpy.mockRestore();
-    }
   });
 });

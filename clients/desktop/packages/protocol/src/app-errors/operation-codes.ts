@@ -170,18 +170,6 @@ export const OPERATION_CODE_PRESENTATIONS: ReadonlyMap<
       appErrorCode: 'external.project_change_maybe_saved',
     },
   ],
-  // A branch rename main sent to the daemon without a definite answer
-  // (CAN-10399): the daemon may have renamed it, and the same key asks it
-  // again, so check the branch first.
-  [
-    'core.worktree.branchRename.outcomeUnknown',
-    {
-      status: 'unavailable',
-      effects: 'unknown',
-      retry: 'same_idempotency_key',
-      appErrorCode: 'external.worktree_branch_rename_maybe_done',
-    },
-  ],
   // The same save refused before the send because the attached daemon
   // doesn't serve it, or not at the revision it needs, such as an older
   // daemon after an update (CAN-10226): nothing sent, never retried.
@@ -235,14 +223,6 @@ export const OPERATION_CODE_PRESENTATIONS: ReadonlyMap<
       appErrorCode: 'external.service_unavailable',
     },
   ],
-  // Electron main's refusals of Settings' provider carry-over summary
-  // (CAN-9909): no daemon answered, or this host or daemon serves none.
-  // Nothing is read in process; a read, so asking again is always safe.
-  [
-    'core.config.providerCarryover.daemonUnavailable',
-    daemonOutage('same_request'),
-  ],
-  ['core.config.providerCarryover.unavailable', daemonOutage('same_request')],
   [
     'worker.git.keyedWrite.daemonUnavailable',
     daemonOutage('same_idempotency_key'),

@@ -73,14 +73,6 @@ export const CORE_CATALOG_PLUGIN_WRITE_REQUIRED_REVISIONS: Readonly<
  */
 export const CORE_CATALOG_PLUGIN_MARKETPLACE_ROW_REVISION = 2;
 
-/**
- * Minor schema revision 3 of `core.catalog.pluginMarketplace.add` (CAN-9911
- * A2): the add takes `fromShare`, the share ref that names the marketplace,
- * which the daemon checks and records before any fetch. Main sends it only
- * to a daemon that advertises the revision; an earlier one runs in process.
- */
-export const CORE_CATALOG_PLUGIN_MARKETPLACE_ADD_SHARE_REVISION = 3;
-
 /** The marketplace writes whose replies carry catalog rows (CAN-9911 T07). */
 export const CORE_CATALOG_PLUGIN_MARKETPLACE_ROW_OPERATIONS = [
   'core.catalog.pluginMarketplace.add',
@@ -125,8 +117,6 @@ export const CORE_CATALOG_PLUGIN_WRITE_SCHEMA_REVISIONS: Readonly<
       CORE_CATALOG_PLUGIN_MARKETPLACE_ROW_REVISION,
     ]),
   ),
-  'core.catalog.pluginMarketplace.add':
-    CORE_CATALOG_PLUGIN_MARKETPLACE_ADD_SHARE_REVISION,
 };
 
 export const CORE_CATALOG_PLUGIN_WRITE_CODES = {

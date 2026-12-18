@@ -224,12 +224,12 @@ async function createChatProject(
  * A save splits by owner (A28'(a)), each part its own write, in order: its
  * Cowork settings project `core.workspace.cowork.update`, whose boundary
  * retries a stale-file refusal (W5d2 P2); its name, color and Always show are
- * `core.workspace.update` (CAN-10226), and its explicit default plugins are
- * `core.workspace.plugins.update` (CAN-10263), both decided only by the
- * daemon. The whole save is admitted first, so a refusal writes no part. The
- * settings land first, so explicit default plugins win over a preset chosen
- * in the same save (CAN-7661). A part failing after an earlier one committed
- * is "may have been saved".
+ * `core.workspace.update`, decided only by the daemon (CAN-10226); explicit
+ * default plugins are still written in process, last. The whole save is
+ * admitted first, so a refusal writes no part. The settings land first, so
+ * explicit default plugins win over a preset chosen in the same save
+ * (CAN-7661). A part failing after an earlier one committed is "may have
+ * been saved".
  */
 async function updateChatProject(
   req: UpdateChatProjectRequest,
@@ -237,10 +237,7 @@ async function updateChatProject(
     ProjectedWorkspaceMetadataCommands,
     'admitCoworkPresentation'
   > &
-    Pick<
-      ProjectedWorkspaceGuardedCommands,
-      'updateCoworkSettings' | 'admitCoworkDefaultPlugins'
-    >,
+    Pick<ProjectedWorkspaceGuardedCommands, 'updateCoworkSettings'>,
 ): Promise<void> {
   const workspaceId = resolveCoworkWorkspaceId(req.projectId);
   admitCoworkSaveRequest({ ...req, projectId: workspaceId });
@@ -274,10 +271,11 @@ async function updateChatProject(
     parts.push(
       commands.admitCoworkPresentation({ workspaceId, patch: presentation }),
     );
+  // Named debt (CAN-10226): the Cowork plugins owner moves these.
   if (defaultPluginSelections !== undefined)
-    parts.push(
-      commands.admitCoworkDefaultPlugins({
-        workspaceId,
+    parts.push(() =>
+      updateCoworkWorkspace({
+        projectId: workspaceId,
         defaultPluginSelections,
       }),
     );
@@ -927,8 +925,6 @@ export function registerChatProjectHandlers(runtime: {
             metadata.admitCoworkPresentation(request),
           updateCoworkSettings: (request) =>
             guarded.updateCoworkSettings(request),
-          admitCoworkDefaultPlugins: (request) =>
-            guarded.admitCoworkDefaultPlugins(request),
         }),
       );
     },

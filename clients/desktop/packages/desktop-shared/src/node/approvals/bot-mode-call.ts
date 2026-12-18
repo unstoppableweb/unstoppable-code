@@ -11,27 +11,13 @@
 export interface BotModeToolOp {
   readonly tool: string;
   readonly input: unknown;
-  /**
-   * The harness's id for this tool use (CAN-10415): with one, a call the
-   * mode holds becomes an approval request; without, it is refused.
-   */
-  readonly toolUseId?: string;
 }
-
-/**
- * The one op a provider request with several effects is decided as
- * (CAN-10459): input `{ ops: BotModeToolOp[] }`, classed by the gate as its
- * strictest op, so the request gets one row, one grant and one claim.
- * Claude never names a tool this.
- */
-export const BOT_MODE_REQUEST_TOOL = 'CodexRequest';
 
 /** The approval session's bound gate (`botModeToolRefusal`). */
 export interface BotModeCallApproval {
   botModeToolRefusal(
     tool: string,
     input: unknown,
-    toolUseId?: string,
   ): Promise<string | null> | null;
 }
 
@@ -52,11 +38,7 @@ async function firstRefusal(
   for (const op of ops) {
     let refusal: string | null;
     try {
-      refusal = await approval.botModeToolRefusal(
-        op.tool,
-        op.input,
-        op.toolUseId,
-      );
+      refusal = await approval.botModeToolRefusal(op.tool, op.input);
     } catch {
       return BOT_MODE_CHECK_FAILED_MESSAGE;
     }

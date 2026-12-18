@@ -16,10 +16,7 @@ import type {
 import { parseClaudeJsonFile } from '@canopy/execution-engine/node/plugins/claude-mod-admission';
 import type { IPCResult } from '@canopy/execution-engine/types/pipeline';
 import type { PluginProviderFacet } from '@canopy/execution-engine/types/plugins';
-import type {
-  CatalogInvocableInventoryResolveParams,
-  InvocableInventoryClaudeProjectScope,
-} from '@canopy/protocol/canopy-core';
+import type { InvocableInventoryClaudeProjectScope } from '@canopy/protocol/canopy-core';
 import { readCollectionConfig } from '../collections/collection-store';
 import { readInstalledItemPolicy } from '../installed-items/installed-item-policy';
 import {
@@ -110,7 +107,7 @@ function extractExtraDisabledPluginRefs(
   return refs;
 }
 
-export async function readExtraDisabledPluginRefs(): Promise<
+async function readExtraDisabledPluginRefs(): Promise<
   Array<{ marketplaceId: string; pluginName: string }>
 > {
   const policy = await readInstalledItemPolicy();
@@ -180,25 +177,6 @@ async function filterEntriesForSkillContext(
     await assertSkillContextSnapshot(snapshot);
   }
   return entries.filter((_entry, index) => allowed[index]);
-}
-
-/**
- * The `<sourceId>/<skillName>` keys of `refs` main refuses (CAN-9911
- * chatList): organization skills it does not allow and, under the hosted
- * resource context, skills outside it; as the list filter applies them.
- */
-export async function excludedInventorySkillKeys(
-  refs: readonly { sourceId: string; skillName: string }[],
-): Promise<string[]> {
-  const scopedContext = skillResourceContextEnabled();
-  const snapshot = scopedContext ? await skillContextSnapshot() : null;
-  const allowed = await Promise.all(
-    refs.map((ref) => authorizeSkillRef(ref, scopedContext)),
-  );
-  if (snapshot !== null) await assertSkillContextSnapshot(snapshot);
-  return refs.flatMap((ref, index) =>
-    allowed[index] ? [] : [`${ref.sourceId}/${ref.skillName}`],
-  );
 }
 
 function scheduleBackgroundCatchup(priorBuiltAt: string | undefined): void {
@@ -504,24 +482,8 @@ export async function resolveInvocableSelection(
   request: ResolveInvocableSelectionRequest,
 ): Promise<IPCResult<ResolveInvocableSelectionResponse>> {
   try {
-    return success(
-      await resolveInvocableSelectionInDaemon(
-        await invocableResolveParams(request),
-      ),
-    );
-  } catch (error) {
-    return failure(errorMessage(error));
-  }
-}
-
-/** The daemon resolve request for one row from what only main reads (CAN-9911); throws when refused. */
-export async function invocableResolveParams(
-  request: ResolveInvocableSelectionRequest,
-): Promise<CatalogInvocableInventoryResolveParams> {
-  // The block keeps the body as resolveInvocableSelection wrote it.
-  {
     if (!entryKindMatchesEnableRef(request.entry)) {
-      throw new Error('Inventory row kind does not match its reference.');
+      return failure('Inventory row kind does not match its reference.');
     }
 
     const policy = await readInstalledItemPolicy();
@@ -538,7 +500,7 @@ export async function invocableResolveParams(
         scopedContext,
       );
       if (!entryAllowed) {
-        throw new Error('Selected skill is not available in this context.');
+        return failure('Selected skill is not available in this context.');
       }
     }
 
@@ -645,7 +607,7 @@ export async function invocableResolveParams(
     const claudeProjectScope = request.projectPath
       ? readClaudeProjectScope(request.projectPath)
       : undefined;
-    return {
+    const resolved = await resolveInvocableSelectionInDaemon({
       providerType: request.providerType,
       entry: request.entry,
       selections: {
@@ -674,6 +636,9 @@ export async function invocableResolveParams(
       ...(extraDisabledPluginRefs.length > 0
         ? { extraDisabledPluginRefs }
         : {}),
-    };
+    });
+    return success(resolved);
+  } catch (error) {
+    return failure(errorMessage(error));
   }
 }

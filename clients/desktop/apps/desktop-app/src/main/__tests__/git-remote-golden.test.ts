@@ -27,7 +27,6 @@ import {
   IPC_CHANNELS,
   type WorkspaceReferenceRepoStatusEvent,
 } from '@canopy/desktop-shared/types';
-import { readErrorClassification } from '@canopy/protocol/app-errors';
 
 const mockHandlers = new Map<
   string,
@@ -640,81 +639,6 @@ describe('repo:get-remote-url', () => {
       expect(await remoteUrl(request)).toMatchSnapshot(
         JSON.stringify(request) ?? 'undefined',
       );
-  });
-});
-
-// CAN-9912: repo:link-remote applies workspace:attach-origin's remote URL
-// check, so a transport-helper (`<scheme>::`) or option-like URL never
-// reaches Git, while an ordinary https or scp-style URL still links.
-describe('repo:link-remote', () => {
-  function linkRemote(request: unknown): Promise<Outcome> {
-    const handler = mockHandlers.get(IPC_CHANNELS.repoLinkRemote);
-    if (!handler) throw new Error('repo:link-remote was not registered');
-    const event: Partial<IpcMainInvokeEvent> = {};
-    return settle(() => handler(event, request));
-  }
-
-  it('refuses transport-helper and option-like URLs before Git runs', async () => {
-    const repoPath = localRepo('link-refused');
-    const handler = mockHandlers.get(IPC_CHANNELS.repoLinkRemote);
-    if (!handler) throw new Error('repo:link-remote was not registered');
-    const readOrigin = jest.spyOn(repoSelectionInProcessGit, 'getRemoteUrl');
-    const link = jest.spyOn(repoSelectionInProcessGit, 'addRemoteAndSync');
-    try {
-      for (const remoteUrl of [
-        'ext::sh -c touch% /tmp/pwned',
-        'EXT::sh -c id',
-        'fd::17',
-        'myhelper::https://example.invalid/acme/app.git',
-        '--upload-pack=touch /tmp/pwned',
-        '-oProxyCommand=id',
-        '  ext::sh -c id  ',
-      ]) {
-        const refusal: unknown = await handler(
-          {},
-          { repoPath, remoteUrl },
-        ).then(
-          () => undefined,
-          (error: unknown) => error,
-        );
-        expect(describeError(refusal)).toEqual({
-          name: 'Error',
-          message: 'Invalid remote URL.',
-        });
-        // An input refusal, never presented as an unexpected failure.
-        expect(readErrorClassification(refusal)?.code).toBe(
-          'input.not_accepted',
-        );
-      }
-      expect(readOrigin).not.toHaveBeenCalled();
-      expect(link).not.toHaveBeenCalled();
-    } finally {
-      readOrigin.mockRestore();
-      link.mockRestore();
-    }
-    expect(git(repoPath, ['remote'])).toBe('');
-  });
-
-  it('still links https and scp-style URLs', async () => {
-    const origin = join(dir, 'origins', 'link-allowed.git');
-    initRepo(join(dir, 'seeds', 'link-allowed'));
-    execFileSync(
-      'git',
-      ['clone', '-q', '--bare', join(dir, 'seeds', 'link-allowed'), origin],
-      { stdio: 'pipe' },
-    );
-    for (const [name, remoteUrl] of [
-      ['link-https', 'https://example.invalid/acme/app.git'],
-      ['link-scp', 'git@example.invalid:acme/app.git'],
-    ]) {
-      const repoPath = localRepo(name);
-      // Resolve the URL to the local bare origin so no network is used.
-      git(repoPath, ['config', `url.${origin}.insteadOf`, remoteUrl]);
-      expect(await linkRemote({ repoPath, remoteUrl })).toEqual({
-        json: 'undefined',
-      });
-      expect(git(repoPath, ['config', 'remote.origin.url'])).toBe(remoteUrl);
-    }
   });
 });
 

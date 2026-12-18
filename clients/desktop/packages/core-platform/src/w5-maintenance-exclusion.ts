@@ -208,13 +208,6 @@ export interface W5MaintenanceExclusionOptions {
   readonly owner: { readonly pid: number; readonly startIdentity: string };
   /** Offline migration only: coordination plus repeated native cold snapshots. */
   readonly offlineMigration?: () => Promise<void>;
-  /**
-   * Windows daemon recovery only (CAN-10396): the caller holds the startup
-   * claim and EXCLUSIVE root presence. The record still serializes against
-   * migration's. Builds before v1.22.0, which shipped root presence, are not
-   * detected (accepted for CAN-10396).
-   */
-  readonly windowsFence?: 'root-presence';
   readonly signal?: AbortSignal;
   /** Trusted bootstrap only: this process has no running W5 worker yet. */
   readonly allowCurrentHost?: boolean;
@@ -305,11 +298,7 @@ async function anyMemberMayLive(
 export async function acquireW5MaintenanceExclusion(
   options: W5MaintenanceExclusionOptions,
 ): Promise<W5MaintenanceExclusion> {
-  if (
-    isWindows() &&
-    !options.offlineMigration &&
-    options.windowsFence !== 'root-presence'
-  )
+  if (isWindows() && !options.offlineMigration)
     throw new W5HostCohortRefusedError('platform-unsupported');
   await options.offlineMigration?.();
   const { dataRoot, owner, signal } = options;

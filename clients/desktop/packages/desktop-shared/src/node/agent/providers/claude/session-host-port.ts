@@ -508,8 +508,6 @@ export interface ClaudeSessionHostToolsPort {
       /** The session's declaration (CAN-10162 C4), as its route's. */
       readonly chatTurn: boolean;
       readonly cwd?: string;
-      /** The tool use's id: a held call becomes a request (CAN-10415). */
-      readonly toolUseId?: string;
     },
     toolName: string,
     toolInput: unknown,

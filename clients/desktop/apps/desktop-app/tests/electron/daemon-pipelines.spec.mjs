@@ -568,30 +568,13 @@ for (const dependency of [
       await expect(notice).toContainText(expectedCopy);
       await expect(notice).toContainText('Checkpoint saved');
       await expect(notice.getByRole('button')).toHaveCount(0);
-      // The relaunch adopts the surviving daemon's provider auth state. An
-      // unverified sign-in raises the Claude unreachable card seconds later,
-      // after a fast runner has already checked for dialogs (CAN-10353). A
-      // forced probe skips main's cached answer.
-      await expect
-        .poll(() =>
-          second.window.evaluate(
-            async () =>
-              (await window.api.getClaudeAuthStatus({ forceRefresh: true }))
-                .probeFailed,
-          ),
-        )
-        .not.toBe(true);
-      // The card waits out a 5 s confirmation probe before it shows, so it
-      // must stay away for longer than that.
-      const unreachable = second.window.getByTestId(
-        'standing-conditions-toast',
-      );
-      const settled = Date.now() + 7_000;
-      while (Date.now() < settled) {
-        await expect(unreachable).toHaveCount(0, { timeout: 1 });
-        await second.window.waitForTimeout(250);
-      }
-      await expect(second.window.getByRole('dialog')).toHaveCount(0);
+      // Toast cards are role=dialog. The pinned standing-conditions card
+      // reports app health, such as failing auth probes, not this run.
+      await expect(
+        second.window.getByRole('dialog').filter({
+          hasNot: second.window.getByTestId('standing-conditions-toast'),
+        }),
+      ).toHaveCount(0);
       await second.window.keyboard.press('Escape');
       await closePipelineRunPanels(second.window);
       await expect(

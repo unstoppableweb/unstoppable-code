@@ -498,8 +498,6 @@ function WorkEntryRowImpl({
       attentionDot !== null);
 
   const hasMenu = renderMenu !== undefined || renderMenuItems !== undefined;
-  const archiveYieldsToBadge =
-    autoDelete !== undefined && archiveAction === undefined;
   const compactActions =
     hoverActions === 'compact' &&
     (onTogglePin !== undefined ||
@@ -508,13 +506,11 @@ function WorkEntryRowImpl({
       onOpenSettings !== undefined);
   // Compact rows hold both Pin and Archive slots (an absent one stays empty)
   // so Pin never moves, and Settings adds a slot left of Pin; ••• is
-  // touch-only there. The Archive slot leaves with an Archive that yields to
-  // the badge, unless ••• moves into it, so the title reserves only the
-  // slots the hover draws.
-  const archiveSlotDrawn =
-    !archiveYieldsToBadge || (menuButtonOnHover && hasMenu);
+  // touch-only there.
   const actionCount = compactActions
-    ? (onOpenSettings !== undefined ? 1 : 0) + 1 + (archiveSlotDrawn ? 1 : 0)
+    ? onOpenSettings !== undefined
+      ? 3
+      : 2
     : (onDelete ? 1 : 0) + (hasMenu ? 1 : 0);
   const coarseActionCount = compactActions ? (hasMenu ? 1 : 0) : actionCount;
   // A status that opens no preview is not actionable, so on a fine pointer
@@ -942,12 +938,7 @@ function WorkEntryRowImpl({
           besideBadge={autoDelete !== undefined}
           pinned={pinnedToTop}
           onTogglePin={onTogglePin}
-          // An armed auto-archive or auto-delete badge already holds the
-          // row's end with the removal, so the hover drops its own Archive
-          // (and that slot) instead of repeating it; the menu keeps it. A
-          // custom second action, such as Hide from sidebar, stays.
-          onArchive={archiveYieldsToBadge ? undefined : onArchive}
-          archiveSlot={!archiveYieldsToBadge}
+          onArchive={onArchive}
           onOpenSettings={onOpenSettings}
           openSettingsLabel={openSettingsLabel}
           archiveDisabledReason={archiveDisabledReason}
@@ -1049,9 +1040,8 @@ function titleReserveClassName(
 
 /**
  * The compact title reserve: the two 28px hover buttons, side by side, and
- * their 2px inset (58px) on hover, three with the Settings cog (86px), or
- * Pin alone (30px) where Archive yields to the auto-delete badge, and the
- * touch-only ••• on a coarse pointer. As on regular rows, the title
+ * their 2px inset (58px) on hover, or three with the Settings cog (86px),
+ * and the touch-only ••• on a coarse pointer. As on regular rows, the title
  * carries it only while no status renders; otherwise the status slot's
  * padding does, and a second reserve here would clip the title (CAN-8922).
  * A status that yields to the actions leaves the flow on a fine pointer's
@@ -1067,17 +1057,13 @@ function compactTitleReserveClassName(
   if (statusYields) {
     return actionCount === 3
       ? 'pointer-fine:group-hover/sidebar-item:pr-21.5 pointer-fine:group-focus-within/sidebar-item:pr-21.5'
-      : actionCount === 1
-        ? 'pointer-fine:group-hover/sidebar-item:pr-7.5 pointer-fine:group-focus-within/sidebar-item:pr-7.5'
-        : 'pointer-fine:group-hover/sidebar-item:pr-14.5 pointer-fine:group-focus-within/sidebar-item:pr-14.5';
+      : 'pointer-fine:group-hover/sidebar-item:pr-14.5 pointer-fine:group-focus-within/sidebar-item:pr-14.5';
   }
   if (hasTrailingStatus) return '';
   const hover =
     actionCount === 3
       ? 'group-hover/sidebar-item:pr-21.5 group-focus-within/sidebar-item:pr-21.5'
-      : actionCount === 1
-        ? 'group-hover/sidebar-item:pr-7.5 group-focus-within/sidebar-item:pr-7.5'
-        : 'group-hover/sidebar-item:pr-14.5 group-focus-within/sidebar-item:pr-14.5';
+      : 'group-hover/sidebar-item:pr-14.5 group-focus-within/sidebar-item:pr-14.5';
   return coarseActionCount > 0 && !hasMetadataBadge
     ? `${hover} pointer-coarse:pr-6`
     : hover;
@@ -1457,8 +1443,6 @@ interface WorkEntryRowCompactActionsProps {
   openSettingsLabel?: string;
   archiveDisabledReason?: string;
   archiveAction?: WorkEntryRowCompactAction;
-  /** Off, a row with no Archive holds no empty slot for it. */
-  archiveSlot?: boolean;
   /** Takes the Pin slot when there is no Pin. */
   leadingAction?: WorkEntryRowLeadingAction;
   /** Show ••• in the empty Archive slot on a mouse too. */
@@ -1487,7 +1471,6 @@ function WorkEntryRowCompactActions({
   openSettingsLabel = 'Settings',
   archiveDisabledReason,
   archiveAction = ARCHIVE_ACTION,
-  archiveSlot = true,
   leadingAction,
   menuButtonOnHover = false,
   menuButtonRef,
@@ -1590,7 +1573,7 @@ function WorkEntryRowCompactActions({
           tooltipLabel={archiveDisabledReason ?? archiveAction.label}
           data-testid={testIdFor(archiveAction.testIdSuffix)}
         />
-      ) : menuInArchiveSlot || !archiveSlot ? null : (
+      ) : menuInArchiveSlot ? null : (
         slot
       )}
       {/* RailIconButton sits in a tooltip wrapper, so the wrapper is what

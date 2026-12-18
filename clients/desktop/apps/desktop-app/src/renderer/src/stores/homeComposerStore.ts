@@ -171,9 +171,6 @@ export const MISSING_HOME_WORKTREE_BASE_MESSAGE =
 
 export type HomeComposerMode = 'chat' | 'pipeline';
 
-/** Where the person chose Home sends: the Orchestrator, or a project. */
-export type HomeBotTargetChoice = 'bot' | 'project';
-
 /** Whether two branch targets name the same destination. */
 function isSameBranchTarget(a: HomeBranchTarget, b: HomeBranchTarget): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
@@ -1121,15 +1118,6 @@ interface HomeComposerData {
    */
   workspaceSelectionExplicit: boolean;
   /**
-   * Who the person last sent to from Home, the Orchestrator or a project
-   * (CAN-10441). `null` until they choose: Home then starts on the bot for a
-   * profile that finished bot-first onboarding, else on its project. Picking
-   * a project, or reaching Home for a project from elsewhere, records
-   * `'project'`; the launch seed, re-seeds and context rebinds keep the
-   * choice. It outlives a send, and an account change clears it.
-   */
-  botTargetChoice: HomeBotTargetChoice | null;
-  /**
    * Bumped by every selection, successful same-project rules Apply, and
    * `reset()`. Lets an async flow that
    * captured it reject a completion after a newer selection, even one that
@@ -1265,7 +1253,6 @@ function createInitialData(): HomeComposerData {
     pendingTaskPlanPreset: null,
     selectedWorkflow: null,
     workspaceSelectionExplicit: false,
-    botTargetChoice: null,
     workspaceSelectionGeneration: 0,
     seedFallback: null,
     linkTarget: IDLE_HOME_LINK_TARGET,
@@ -1380,20 +1367,8 @@ export interface HomeComposerState extends HomeComposerData {
     options?: {
       explicit?: boolean;
       preserveDraft?: boolean;
-      /**
-       * Keep the Bot target choice (CAN-10441). Set by selections that are
-       * not the person's: the launch seed, re-seeds and context rebinds.
-       * Every other selection records that the person chose a project.
-       */
-      keepBotTarget?: boolean;
     },
   ) => void;
-  /**
-   * Records where the person chose Home sends: the Orchestrator, or the
-   * project already selected. Picking another project goes through
-   * {@link selectWorkspace}, which records `'project'` itself.
-   */
-  setBotTargetChoice: (choice: HomeBotTargetChoice) => void;
   /** Treat the current project as inherited so a link may propose another. */
   markWorkspaceSelectionInherited: () => void;
   /**
@@ -1627,9 +1602,6 @@ export const useHomeComposerStore = create<HomeComposerState>((set, get) => ({
     set({
       workspaceId,
       workspaceSelectionExplicit: options?.explicit === true,
-      ...(options?.keepBotTarget === true
-        ? {}
-        : { botTargetChoice: 'project' as const }),
       workspaceSelectionGeneration: get().workspaceSelectionGeneration + 1,
       seedFallback: null,
       executionHarness: undefined,
@@ -1678,15 +1650,6 @@ export const useHomeComposerStore = create<HomeComposerState>((set, get) => ({
     if (workspaceId) {
       void get().loadBranchTargets();
     }
-  },
-
-  setBotTargetChoice: (choice): void => {
-    if (get().botTargetChoice === choice) return;
-    set({
-      botTargetChoice: choice,
-      sendError: null,
-      sendErrorRetryable: false,
-    });
   },
 
   markWorkspaceSelectionInherited: (): void => {
@@ -2410,8 +2373,6 @@ export const useHomeComposerStore = create<HomeComposerState>((set, get) => ({
       keptDrafts: state.keptDrafts,
       sendAgainMayDuplicate: state.sendAgainMayDuplicate,
       sendAgainMayDuplicateChats: state.sendAgainMayDuplicateChats,
-      // The person's choice of target outlives a send.
-      botTargetChoice: state.botTargetChoice,
       draftGeneration: state.draftGeneration + 1,
       workspaceSelectionGeneration: state.workspaceSelectionGeneration + 1,
     }));
@@ -2425,7 +2386,6 @@ useWorkspaceContextStore.subscribe((current, previous): void => {
   if (current.accountEpoch !== previous.accountEpoch) {
     useHomeComposerStore.getState().reset();
     useHomeComposerStore.setState({
-      botTargetChoice: null,
       outboxCards: [],
       keptDrafts: [],
       sendAgainMayDuplicate: false,

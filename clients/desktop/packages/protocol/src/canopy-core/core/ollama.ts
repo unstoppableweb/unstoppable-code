@@ -437,9 +437,7 @@ export const CORE_OLLAMA_INSTRUCTION_DEFINITIONS =
       result: CoreOllamaStateSchema,
       error: ollamaError,
     }),
-    // The path main's open-file dialog returned; the core resolves it (a
-    // macOS .app, Windows' ollama.exe) and announces providerModelsChanged
-    // when it is now the installation (CAN-9909).
+    // The path main's open-file dialog returned.
     'core.ollama.executablePath.set': defineCanopyInstruction({
       plane: 'core',
       domain: 'ollama',

@@ -36,9 +36,9 @@ import {
 import { reportRendererConsoleError } from '@/lib/renderer-error-logging';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
-  isMainContentCovered,
-  subscribeMainContentCover,
-} from '@/stores/mainContentCover';
+  isMainContentCoveredByAppAdvisorDock,
+  subscribeAppAdvisorDockCover,
+} from '@/stores/appAdvisorDockCover';
 import { placeActiveStandaloneChatInGroup } from '@/lib/panels/startChatInGroup';
 import { getSidebarScopingContext } from '@/components/sidebar/useSidebarScopingContext';
 import { useProjectsStore } from '@/stores/projectsStore';
@@ -161,12 +161,11 @@ export function StandaloneChatPage(): JSX.Element {
   // acknowledges here — otherwise the sidebar work-entry unread badge would
   // linger after the chat is already on screen. Keyed on the active tab so
   // entry opens, in-entry tab switches, and page returns (this page
-  // unmounts while inactive) each mark exactly the visible tab read. The
-  // docked Orchestrator and an open live share keep this page mounted, so
-  // uncovering it must also acknowledge that tab.
-  const coveredByPage = useSyncExternalStore(
-    subscribeMainContentCover,
-    isMainContentCovered,
+  // unmounts while inactive) each mark exactly the visible tab read. Docking
+  // keeps this page mounted, so uncovering it must also acknowledge that tab.
+  const coveredByAppAdvisorDock = useSyncExternalStore(
+    subscribeAppAdvisorDockCover,
+    isMainContentCoveredByAppAdvisorDock,
   );
   const activeEntryActiveTabId = useWorktreeChatRenderState(
     activeWorkEntryId ? `${activeChatProjectId}/${activeWorkEntryId}` : null,
@@ -182,7 +181,7 @@ export function StandaloneChatPage(): JSX.Element {
   const coveredBySettings = useNavigationStore((s) => s.settingsOpen);
   const markTargetRead = useChatStore((s) => s.markTargetRead);
   useEffect(() => {
-    if (coveredByPage || coveredBySettings) return;
+    if (coveredByAppAdvisorDock || coveredBySettings) return;
     const target = {
       projectId: activeChatProjectId,
       workEntryId: activeWorkEntryId,
@@ -202,7 +201,7 @@ export function StandaloneChatPage(): JSX.Element {
     activeEntryActiveTabId,
     activeEntryActiveTabHidden,
     archiveOverlayChatId,
-    coveredByPage,
+    coveredByAppAdvisorDock,
     coveredBySettings,
     markTargetRead,
   ]);

@@ -1492,11 +1492,6 @@ export interface BotSettingsFile {
    * a write without a triggers change keeps the stored value as it was.
    */
   readonly triggers: BotTriggerSettings;
-  /**
-   * CAN-10495: whether the Bot answers Telegram messages that name it. Only
-   * `true` is stored; any other value reads as off.
-   */
-  readonly answersTelegram: boolean;
 }
 
 export type BotShareCleanupRead =
@@ -1514,7 +1509,6 @@ export type BotSettingsPatch = Partial<
     | 'workAtOnce'
     | 'botMode'
     | 'resumeAfterUsageLimits'
-    | 'answersTelegram'
   > & {
     /** CAN-10161: records the card as shown unless it already was. */
     readonly botModeIntroSeenAt: string;
@@ -2124,7 +2118,6 @@ export function normalizeBotSettings(
     triggers: parseBotTriggerSettings(
       isRecord(value) ? value.triggers : undefined,
     ),
-    answersTelegram: isRecord(value) && value.answersTelegram === true,
   };
 }
 
@@ -2198,7 +2191,6 @@ export function botSettingsForWrite(
       botMode: patch.botMode !== undefined ? patch.botMode : current.botMode,
       resumeAfterUsageLimits:
         patch.resumeAfterUsageLimits ?? current.resumeAfterUsageLimits,
-      answersTelegram: patch.answersTelegram ?? current.answersTelegram,
       // Write-once: the first time the card showed stays (CAN-10161).
       botModeIntroSeenAt:
         current.botModeIntroSeenAt ?? patch.botModeIntroSeenAt ?? null,
@@ -2212,14 +2204,13 @@ export function botSettingsForWrite(
     brandInternalName,
   );
   // A Bot left at the defaults keeps its file as it was (CAN-10100,
-  // CAN-10151, CAN-10161, CAN-10174, CAN-10495).
+  // CAN-10151, CAN-10161, CAN-10174).
   const {
     workAtOnce,
     botMode,
     botModeIntroSeenAt,
     resumeAfterUsageLimits,
     triggers,
-    answersTelegram,
     ...rest
   } = settings;
   // CAN-10216: a write without a triggers change keeps what is stored, as
@@ -2233,7 +2224,6 @@ export function botSettingsForWrite(
     ...(workAtOnce === BOT_WORK_AT_ONCE_DEFAULT ? {} : { workAtOnce }),
     ...(botMode === null ? {} : { botMode }),
     ...(resumeAfterUsageLimits ? {} : { resumeAfterUsageLimits }),
-    ...(answersTelegram ? { answersTelegram } : {}),
     ...(botModeIntroSeenAt === null ? {} : { botModeIntroSeenAt }),
     ...(writtenTriggers === undefined ? {} : { triggers: writtenTriggers }),
   };

@@ -2,14 +2,13 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import type {
   CanopyServerStatus,
+  GitHubCliStatus,
   LinearStatus,
   ModelGatewayCredentialValidation,
 } from '@canopy/desktop-shared/types';
-import type { CanopyAccountSnapshot } from '@canopy/protocol/canopy-server/account-snapshot';
 import {
   CORE_INTEGRATION_GRANTS,
-  REQUIRED_CANOPY_CLOUD_CAPABILITIES,
-  type CanopyCloudCredentialStatus,
+  GITHUB_CLI_INTEGRATION_ID,
   type CoreIntegration,
   type CoreIntegrationCredentialClearParams,
   type CoreIntegrationCredentialResult,
@@ -55,7 +54,7 @@ import {
 import { BRAND } from '@canopy/brand/current';
 import type { DesktopBrandRuntime } from '@canopy/protocol/brand';
 import { desktopGitHubRequestHandle } from '../github/request-handle';
-import { observeGitHubCli } from '../lib/github-auth';
+import { legacyGitHubCliStatus, observeGitHubCli } from '../lib/github-auth';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 import {
   getElectronDaemonConnections,
@@ -67,8 +66,6 @@ import {
   DAEMON_DOMAIN_IDS,
 } from './electron-daemon-runtime-client';
 import { starSourceRepositoryOnDaemon } from './daemon-source-repository-star-route';
-import { getCanopyCloudBaseUrl } from '../canopy-cloud/config';
-import { validateCanopyCloudApiKeyInDaemon } from '../canopy-cloud/daemon-cloud-endpoint-route';
 import type { IntegrationCredentialDaemonRoute } from '../lib/daemon-integration-credential-seam-route';
 
 /** The dispatcher surface the `core.integration.*` projections use. */
@@ -104,6 +101,13 @@ export interface CoreIntegrationDispatcher {
     options: CanopyInstructionOptions,
   ): Promise<CoreIntegrationCredentialValidateResult>;
 }
+
+/** One projected call's capture of the legacy status its observation made. */
+interface GitHubCliCapture {
+  legacy?: GitHubCliStatus;
+}
+
+const gitHubCliCapture = new AsyncLocalStorage<GitHubCliCapture>();
 
 /** One projected call's capture of the legacy Linear result its read made. */
 interface LinearCapture {
@@ -279,28 +283,6 @@ const desktopCloudAccountCredentialPort: CloudAccountCredentialPort = {
   // The probe keeps its own request deadline, as the legacy channel did.
   validate: async (secret, { signal }) => {
     const { probeCanopyCloudApiKey } = await import('../ipc/settings');
-    // CAN-9905: a candidate key goes to core-daemon when its Cloud is main's.
-    if (secret) {
-      let expected: string | null = null;
-      try {
-        expected = getCanopyCloudBaseUrl();
-      } catch {
-        // No Cloud: main's probe answers, as before.
-      }
-      const answer = await validateCanopyCloudApiKeyInDaemon(
-        expected,
-        secret,
-        signal,
-      );
-      signal.throwIfAborted();
-      if (answer) {
-        const { cloudStatus, ...verdict } = answer;
-        const capture = credentialCapture.getStore();
-        if (capture)
-          capture.canopyCloud = legacyCloudStatus(verdict, cloudStatus);
-        return { kind: 'verdict', verdict };
-      }
-    }
     const { legacy, outcome } = await probeCanopyCloudApiKey(secret, signal);
     signal.throwIfAborted();
     const capture = credentialCapture.getStore();
@@ -308,71 +290,6 @@ const desktopCloudAccountCredentialPort: CloudAccountCredentialPort = {
     return outcome;
   },
 };
-
-/** `parseCanopyAccountSnapshot`'s key order after `capabilities`. */
-const SNAPSHOT_KEY_ORDER = [
-  'personalOrganizationId',
-  'organizations',
-  'organizationsRefreshed',
-  'personalModelGateway',
-  'personalModelGateways',
-  'personalModelGatewayEnforcementUnavailable',
-  'personalModelGatewayConfig',
-  'organizationModelGatewayConfigs',
-  'teams',
-  'enforcedSettings',
-  'telemetryEnforcementUnavailable',
-  'modelGatewayEnforcementUnavailable',
-  'orgBillingStates',
-  'memorySearchOrganizationExternalId',
-  'memorySearchOrganizationExternalIds',
-] as const satisfies readonly Exclude<
-  keyof CanopyAccountSnapshot,
-  'capabilities'
->[];
-
-/**
- * The Settings status main's own probe builds, from the daemon's answer: the
- * same fields in the same order (CAN-8608). `missingCapabilities` and a
- * failure's empty lists derive from the verdict; the snapshot rows were built
- * by the shared normalizer on the daemon.
- */
-export function legacyCloudStatus(
-  verdict: CoreIntegrationCredentialValidateResult,
-  status: CanopyCloudCredentialStatus,
-): CanopyServerStatus & { credentialRejected?: true } {
-  // A success carries its own list: redaction may alter a capability name.
-  const missingCapabilities = verdict.valid
-    ? [...(verdict.missingCapabilities ?? [])]
-    : REQUIRED_CANOPY_CLOUD_CAPABILITIES.filter(
-        (capability) => !status.capabilities.includes(capability),
-      );
-  if (verdict.valid && status.snapshot) {
-    // The wire orders keys by schema; rebuild the normalizer's own order.
-    const wire: Record<string, unknown> = status.snapshot;
-    const snapshot: Record<string, unknown> = {};
-    for (const key of SNAPSHOT_KEY_ORDER)
-      if (wire[key] !== undefined) snapshot[key] = wire[key];
-    return {
-      capabilities: status.capabilities,
-      ...(snapshot as unknown as Omit<CanopyAccountSnapshot, 'capabilities'>),
-      authenticated: true,
-      missingCapabilities,
-      account: status.account as CanopyServerStatus['account'],
-      error: status.error,
-    };
-  }
-  return {
-    ...(status.credentialRejected ? { credentialRejected: true } : {}),
-    authenticated: false,
-    capabilities: status.capabilities,
-    missingCapabilities,
-    account: null,
-    organizations: [],
-    teams: [],
-    error: status.error,
-  };
-}
 
 const desktopModelGatewayCredentialPort: ModelGatewayCredentialPort = {
   validate: async (
@@ -417,12 +334,19 @@ export function resolveBrandSourceRepository(
  * The desktop host for `core.integration.*`: Canopy's credential through the
  * results-only request handle, the bundled GitHub CLI's own status, and the
  * source repository star, which the core daemon runs.
+ * Inside the `settings:github-cli-status` projection it also captures the
+ * legacy status computed from the same observation.
  */
 export const desktopCoreIntegrationHost: CoreIntegrationHost = {
   // No enrolled targets: any explicit target is refused.
   authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
   github: desktopGitHubRequestHandle,
-  observeGitHubCli: ({ signal }) => observeGitHubCli(signal),
+  observeGitHubCli: async ({ signal }) => {
+    const observation = await observeGitHubCli(signal);
+    const capture = gitHubCliCapture.getStore();
+    if (capture) capture.legacy = legacyGitHubCliStatus(observation);
+    return observation;
+  },
   sourceRepository: resolveBrandSourceRepository(
     brand.web.marketing?.sourceRepository?.url,
   ),
@@ -488,6 +412,39 @@ export function createCoreIntegrationAdapter(
       },
     },
   };
+}
+
+/**
+ * Dispatches `core.integration.get` for `github-cli` in the projection
+ * context and returns the legacy status the host computed, error message and
+ * raw CLI token source included, for the IPC channel to return byte for
+ * byte. Once the host has read the CLI, a canonical mapping or validation
+ * failure answers `canonicalResult: null` instead of replacing it.
+ */
+export async function queryGitHubCliStatusForLegacyIpc(
+  dispatcher: CoreIntegrationDispatcher,
+  options: CanopyQueryOptions,
+): Promise<{
+  canonicalResult: CoreIntegration | null;
+  legacyResult: GitHubCliStatus;
+}> {
+  const capture: GitHubCliCapture = {};
+  try {
+    const canonicalResult = await gitHubCliCapture.run(capture, () =>
+      dispatcher.query(
+        'core.integration.get',
+        { integrationId: GITHUB_CLI_INTEGRATION_ID },
+        options,
+      ),
+    );
+    if (capture.legacy === undefined)
+      throw new Error('GitHub CLI status projection was not captured.');
+    return { canonicalResult, legacyResult: capture.legacy };
+  } catch (error) {
+    if (capture.legacy !== undefined)
+      return { canonicalResult: null, legacyResult: capture.legacy };
+    throw error;
+  }
 }
 
 /**

@@ -13,7 +13,6 @@ import {
   type OwnedChildServices,
   type PeerIdentityServices,
 } from '@canopy/core-platform';
-import type { PlatformOperatingSystem } from '@canopy/core-runtime';
 import {
   authenticateMigrationDestination,
   encodeMigrationFrame,
@@ -28,12 +27,9 @@ import { getBundledBinDir } from '@canopy/desktop-shared/pipelines/config-paths'
 import { createCanopyFramedConnection } from '@canopy/core-transport';
 import {
   migrationChannelDuplex,
+  migrationFirstFrame,
   type MigrationByteChannel,
 } from '@canopy/core-transport/node/migration-channel';
-import {
-  migrationChannelVersion,
-  openMigrationChannel,
-} from '@canopy/core-transport/node/migration-records';
 import { createCanopyClient } from '@canopy/core-client';
 import type {
   CanopyDaemonMigrationLaunch,
@@ -414,8 +410,6 @@ export function createElectronMigrationLaunch(
         readonly deviceKey?: ElectronMigrationDeviceKey;
         /** Told how each launch's migration ended. */
         readonly report?: (outcome: ElectronMigrationLaunchOutcome) => void;
-        /** The host's in production; picks the channel version (CAN-5865 Unit B). */
-        readonly os?: PlatformOperatingSystem;
       },
 ): CanopyDaemonMigrationLaunch | undefined {
   if (!options.enabled) return undefined;
@@ -428,10 +422,6 @@ export function createElectronMigrationLaunch(
     true,
   );
   const { children, diagnose } = options;
-  // CAN-5865 Unit B: v2 records on Windows only; Darwin stays on v1.
-  const version = migrationChannelVersion(
-    options.os ?? hostPlatformOperatingSystem(),
-  );
   const spawnWithChannel = async (
     request: Parameters<OwnedChildServices['spawn']>[0],
   ): Promise<OwnedChildLaunch> => {
@@ -466,7 +456,7 @@ export function createElectronMigrationLaunch(
       try {
         signal.throwIfAborted();
         // One clock: the launch deadline bounds the prelude, as every startup step.
-        transport = await openMigrationChannel(
+        transport = await migrationFirstFrame(
           channel,
           'launcher',
           () => {
@@ -488,7 +478,6 @@ export function createElectronMigrationLaunch(
             return authenticated.authenticated;
           },
           signal,
-          { version, auth },
         );
         stage = 'handshake';
         const duplex = migrationChannelDuplex(transport);

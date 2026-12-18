@@ -26,7 +26,6 @@ import {
   encodeCanopyJsonMessage,
   type CanopyDecodedFrame,
 } from './codec';
-import { expiredRequestDeadline } from './errors';
 import {
   CanopyBindingFrameSchema,
   CanopyChannelOpenFrameSchema,
@@ -680,25 +679,18 @@ class FramedConnection implements CanopyFramedConnection {
     }
   }
 
-  async send(
-    message: CanopyJsonRpcMessage,
-    options?: Parameters<CanopyFramedConnection['send']>[1],
-  ): Promise<void> {
+  async send(message: CanopyJsonRpcMessage): Promise<void> {
     if (!CanopyJsonRpcMessageSchema.safeParse(message).success)
       throw new CanopyTransportError(
         transportError('invalid_argument', 'Invalid JSON-RPC 2.0 envelope.'),
       );
-    const frame = encodeCanopyJsonMessage(
-      message,
-      this.maxFrameBytes,
-      this.peerMessageBytes,
+    await this.writeFrame(
+      encodeCanopyJsonMessage(
+        message,
+        this.maxFrameBytes,
+        this.peerMessageBytes,
+      ),
     );
-    // Validating and encoding a large envelope takes time, and bytes handed
-    // to the duplex cannot be recalled: a request that expired meanwhile is
-    // never written (`writeFrame` is synchronous up to the write).
-    const expired = expiredRequestDeadline(message);
-    if (expired) throw expired;
-    await this.writeFrame(frame, this.signal, undefined, options?.beforeWrite);
   }
 
   receive(options?: {
@@ -764,12 +756,10 @@ class FramedConnection implements CanopyFramedConnection {
     frame: Buffer,
     signal: AbortSignal = this.signal,
     reason?: () => CanopyErrorPayload,
-    beforeWrite?: () => void,
   ): Promise<void> {
     const failureReason =
       reason ?? ((): CanopyErrorPayload => this.closeReason);
     if (signal.aborted) throw new CanopyTransportError(failureReason());
-    beforeWrite?.();
     if (this.duplex.write(frame)) return;
     try {
       await this.waitForDrain(signal);

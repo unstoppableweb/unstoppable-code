@@ -14,9 +14,6 @@
  * request. An input without a row is read from the chat's page: a person's or
  * the host's own input carries none, and an agent's (a scheduled send fired
  * natively) carries the set its message kept, or is the floor without one.
- * Each turn's limit is its own starter's (CAN-10434): the owner's own
- * Slack, Telegram or Discord message carries none, and a teammate's ambient
- * Slack message is always the floor and never the context of a later turn.
  * Work a turn armed (a watcher delivery, a fork's first message) adds the
  * set it carries, on its row or its message (C3).
  *
@@ -53,9 +50,6 @@ import {
   isBotId,
   type BotId,
 } from '@canopy/protocol/chat-targets';
-import { isSlackAmbientMessageId } from '@canopy/protocol/remote-control/channels';
-import { parseExternalAgentSender } from '@canopy/protocol/remote-control/shell/external-agent-sender';
-import { FIRST_PARTY_CLIENT_NAMES } from '../remote-control/host/controller-profile';
 import { isBotModesEnabled } from './bot-modes-rollout';
 
 /** A turn's origins as read: a set, or the Read-only floor. */
@@ -118,29 +112,6 @@ const UNNAMED_SOURCES: ReadonlySet<string> = new Set([
   'unknown',
 ]);
 
-/**
- * The verified first-party chat apps whose messages are the owner's own
- * (CAN-10434): a non-ambient Slack, Telegram or Discord message comes from
- * the owner's linked account. A webhook, Linear or Bot trigger names no
- * person, and an unverified agent may take any name, so those stay the
- * floor. Only these exact names, and only when the sender is verified.
- */
-const OWNER_CHAT_APP_SENDERS: ReadonlySet<string> = new Set([
-  FIRST_PARTY_CLIENT_NAMES.slack,
-  FIRST_PARTY_CLIENT_NAMES.telegram,
-  FIRST_PARTY_CLIENT_NAMES.discord,
-]);
-
-/** Whether a stored `agentSent` is the owner's own chat-app message. */
-function isOwnerChatAppMessage(agentSent: unknown): boolean {
-  const sender = parseExternalAgentSender(agentSent);
-  return (
-    sender !== null &&
-    sender.verified &&
-    OWNER_CHAT_APP_SENDERS.has(sender.clientName)
-  );
-}
-
 /** A turn, or one input, the reader can't place (CAN-10222). */
 const UNPLACEABLE = 'unplaceable';
 
@@ -178,9 +149,6 @@ function requestOrigins(
   request: ChatSendMessageRequest | undefined,
 ): ReadOrigins {
   if (request === undefined) return NO_BOT_MODE_ORIGINS;
-  // A teammate's Slack message (CAN-9801) is always Read-only, whatever its
-  // request says of itself (CAN-10434).
-  if (isSlackAmbientMessageId(request.userMessageId)) return null;
   // The set main gives an automation run's native send (CAN-10162 C2a), or
   // the set of what armed the work: a watcher's turn, a fork's source turn
   // (C3). It adds to whatever the request says of itself.
@@ -217,19 +185,13 @@ function requestOrigins(
 
 /** The origins an input with no row carries, from its message. */
 function messageOrigins(message: PersistedChatMessage): BotModeOrigins | null {
-  // A teammate's Slack message (CAN-9801) is always Read-only (CAN-10434).
-  if (isSlackAmbientMessageId(message.id)) return null;
   // An automation run's native send (CAN-10162 C2a), a watcher delivery or
   // a fork's first message (C3) keeps its set; else a person's or the host's
-  // own input carries none, the owner's own chat-app message too, and an
-  // agent's is the floor.
+  // own input carries none, and an agent's is the floor.
   const kept = parseBotModeOrigins(message.botModeOrigins);
   if (kept.kind === 'garbled') return null;
   if (kept.kind === 'set') return kept.origins;
-  return message.agentSent === undefined ||
-    isOwnerChatAppMessage(message.agentSent)
-    ? NO_BOT_MODE_ORIGINS
-    : null;
+  return message.agentSent === undefined ? NO_BOT_MODE_ORIGINS : null;
 }
 
 /** The set a set or floor reads as, made distinct and sorted. */
@@ -340,8 +302,7 @@ export function turnBotModeOrigins(
 function chatOrigins(tab: PersistedChatTab): BotId[] | null {
   const rows = tab.inputDelivery?.rows ?? [];
   const union: BotId[] = [];
-  for (const row of rows) {
-    if (isSlackAmbientMessageId(row.id)) return null;
+  for (const row of rows)
     for (const request of [
       row.payload,
       ...row.attempts.map((attempt) => attempt.payloadSnapshot),
@@ -350,7 +311,6 @@ function chatOrigins(tab: PersistedChatTab): BotId[] | null {
       if (origins === null) return null;
       if (origins !== UNPLACEABLE) union.push(...origins);
     }
-  }
   const rowIds = new Set(rows.map((row) => row.id));
   for (const message of tab.messages) {
     if (rowIds.has(message.id)) continue;
@@ -386,24 +346,6 @@ function placedTurnOrigins(
     if (current.startedByTurnId === last?.id) records.push(last);
     else unplaceable = true;
   } else if (current === undefined || background.length > 0) records.push(last);
-  // A teammate's Slack turn runs alone: nothing joins it, it joins nothing,
-  // starts no work and is never resumed (CAN-9801). So once it has ended
-  // and the host runs a later message, it is never that turn's context,
-  // even before the record catches up (CAN-10434). Only an ended turn that
-  // started no later than the host's: one still recorded as current may
-  // have a call in flight, and stays counted.
-  const host = runtime?.activeTurn;
-  if (
-    last !== undefined &&
-    host !== undefined &&
-    !isSlackAmbientMessageId(host.userMessageId) &&
-    isSlackAmbientMessageId(last.userMessageId) &&
-    !(last.inputIds ?? []).includes(host.userMessageId) &&
-    last.startedAtMs <= host.startedAt
-  ) {
-    const index = records.indexOf(last);
-    if (index >= 0) records.splice(index, 1);
-  }
   // Background work keeps the turn that started it (the turn reducer names
   // the turn whose inputs decide it). Work no one placed is the floor; work
   // from a named turn not read here can't be placed.
@@ -449,8 +391,6 @@ function placedTurnOrigins(
   }
   const union: BotId[] = [];
   for (const id of ids) {
-    // A teammate's Slack message, by its row or message id (CAN-10434).
-    if (isSlackAmbientMessageId(id)) return null;
     const row = rows.find((candidate) => candidate.id === id);
     if (row === undefined) {
       const message = tab.messages.find((candidate) => candidate.id === id);

@@ -1388,32 +1388,6 @@ tr:has(td[data-review-selected]) td:first-child {
   transition-delay: 0ms !important;
 }
 
-/* The expandable footer banner (the mobile-app prompt) is another intentional
- * exception: opening and folding its card is a rare, deliberate action, and
- * the card's height, its crossfade and its corner glyph's close-to-minus morph
- * carry that change. Only the elements marked `data-banner-motion` opt out;
- * hovers inside the banner stay instant. Each keeps its own Tailwind duration
- * (`--tw-duration`); the arriving layer keeps the wait its `delay-75`
- * (opening) or `delay-50` (folding) class sets elsewhere. The doubled attribute (0,2,0) outranks
- * `.sidebar-instant-interactions *`, and the media query leaves reduced motion
- * to the global rule. */
-@media (prefers-reduced-motion: no-preference) {
-  [data-banner-motion][data-banner-motion] {
-    transition-duration: var(--tw-duration, 0ms) !important;
-    transition-delay: 0ms !important;
-  }
-
-  [data-expanded='true']
-    > [data-banner-motion='arrive'][data-banner-motion='arrive'] {
-    transition-delay: 75ms !important;
-  }
-
-  [data-expanded='false']
-    > [data-banner-motion='arrive'][data-banner-motion='arrive'] {
-    transition-delay: 50ms !important;
-  }
-}
-
 /* Scrollbar motion is the one intentional exception to the sidebar's instant
  * interaction rule. The rail owns hover so the full 10px hit area animates the
  * 6px thumb, not only the visible thumb pixels. */

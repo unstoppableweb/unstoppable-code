@@ -133,15 +133,7 @@ export function RunCommentsModal({
           .setSharedRun(projectId, worktreeId, chatId, seenSharedRun)
           .catch(() => undefined);
       void window.api.runs
-        // The run this dialog shows: a mark that runs after the chat was
-        // shared again leaves the new run's marker alone (CAN-10301 A2).
-        .markCommentsSeen({
-          projectId,
-          worktreeId,
-          chatId,
-          commentRevision,
-          externalId: sharedRun.externalId,
-        })
+        .markCommentsSeen({ projectId, worktreeId, chatId, commentRevision })
         .catch((error: unknown) => {
           // The user saw these comments, so a failed durable write leaves the
           // badge cleared and restores nothing. Main still counts them unseen,

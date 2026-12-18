@@ -2300,11 +2300,8 @@ describe('daemon worktree branch rename route refusal mapping (CAN-3820)', () =>
         caught = error;
       }
       expect(uncertainAfterWrite).toBe(1);
-      // CAN-10399: coded, so the IPC boundary presents "may have finished".
       expectOperationPayload(caught, {
         kind: 'unavailable',
-        code: 'core.worktree.branchRename.outcomeUnknown',
-        details: { effects: 'unknown' },
         retry: { kind: 'same_idempotency_key' },
       });
     }

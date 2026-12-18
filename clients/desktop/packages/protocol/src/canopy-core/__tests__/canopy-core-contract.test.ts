@@ -345,7 +345,6 @@ type _QueryNamesAreExact = Expect<
     | 'core.integration.list'
     | 'core.integration.resource.list'
     | 'core.integration.resource.get'
-    | 'core.integration.githubCli.status.read'
     | 'core.pullRequest.get'
     | 'core.pullRequest.list'
     | 'core.pullRequest.mergeQueue.get'
@@ -462,7 +461,6 @@ type _CoreNamesAreExact = Expect<
     | 'core.integration.list'
     | 'core.integration.resource.list'
     | 'core.integration.resource.get'
-    | 'core.integration.githubCli.status.read'
     | 'core.pullRequest.get'
     | 'core.pullRequest.list'
     | 'core.pullRequest.mergeQueue.get'
@@ -2010,7 +2008,6 @@ describe('universal Canopy query registry', () => {
       'core.integration.list',
       'core.integration.resource.list',
       'core.integration.resource.get',
-      'core.integration.githubCli.status.read',
       'core.pullRequest.get',
       'core.pullRequest.list',
       'core.pullRequest.mergeQueue.get',
@@ -3360,7 +3357,6 @@ describe('common request and error contracts', () => {
       'core.initiatedWork.source.get',
       'core.initiatedWork.source.list',
       'core.integration.get',
-      'core.integration.githubCli.status.read',
       'core.integration.list',
       'core.integration.resource.get',
       'core.integration.resource.list',
@@ -5475,9 +5471,8 @@ describe('core.config preferences document contract (CAN-7926)', () => {
       'globalApprovalRules',
       'accountProxyLocalRoutingStrategy',
       'terminalSettingsRevision',
-      'appAdvisorBotMode',
     ]);
-    expect(new Set(CONFIG_DOCUMENT_PROTECTED_KEYS).size).toBe(17);
+    expect(new Set(CONFIG_DOCUMENT_PROTECTED_KEYS).size).toBe(16);
     expect(
       update.error.safeParse({
         kind: 'invalid_argument',

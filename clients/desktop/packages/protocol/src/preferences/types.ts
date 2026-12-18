@@ -795,14 +795,6 @@ export interface PreferencesData extends TerminalDrawerPreferences {
    * `resolveBotMode` (`@canopy/protocol/bots/bot-mode`).
    */
   defaultBotMode?: BotMode;
-  /**
-   * CAN-10427: the Orchestrator's own Bot mode, as a custom Bot's lives in
-   * its settings file. Absent when not chosen; a stored value that is not a
-   * mode reads as absent. Only the Bot mode dialog's save writes it (main's
-   * `bots:settings:save`); every caller-supplied preferences save drops it
-   * (`CONFIG_DOCUMENT_DROPPED_KEYS`).
-   */
-  appAdvisorBotMode?: BotMode;
   defaultWorktreeProvider: AgentProviderType;
   defaultWorktreeModelByProvider: ModelDefaultsByProvider;
   /**
@@ -1673,13 +1665,6 @@ export interface PreferencesData extends TerminalDrawerPreferences {
    * snoozed. Absent until the signed-in user dismisses a promotion.
    */
   mobileInstallCueSnoozedUntil?: string;
-  /**
-   * Set once the signed-in user closes the desktop mobile-install prompt. The
-   * prompt is shown once: after this is `true` it never returns. A present
-   * `mobileInstallCueSnoozedUntil` from the earlier one-day snooze also counts
-   * as closed. Absent until the user closes it.
-   */
-  mobileInstallCueDismissed?: boolean;
   /**
    * Read-only legacy input for CAN-4008/#5222's independent plan-mode migration.
    * Remove after that converter is integrated; never use for checklist UI.

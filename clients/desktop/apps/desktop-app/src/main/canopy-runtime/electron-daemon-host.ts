@@ -1,6 +1,5 @@
 import { LEDGER_E2E_INSTRUCTION_DEFINITIONS } from '@canopy/protocol/canopy-core/core/ledger/e2e-operations';
 import { prepareCanopySecureStorage } from '@canopy/desktop-shared/node/build-storage-startup';
-import { resolveInheritedProviderHomes } from '@canopy/desktop-shared/node/cursor/inherited-roots';
 import { onInternalRootTrusteesAccepted } from '@canopy/core-platform/build-storage-startup';
 import { processUserDefaultOwner } from '@canopy/core-platform/default-owner';
 import {
@@ -929,8 +928,6 @@ export async function createElectronDaemonHost(
         environment: false,
       }),
     },
-    // CAN-9909: the daemon reads exactly the provider folders main reads.
-    providerHomes: resolveInheritedProviderHomes(),
     prepareRuntime,
     expectedEndpoint: {
       kind: address.kind === 'unix-socket' ? 'socket' : 'pipe',

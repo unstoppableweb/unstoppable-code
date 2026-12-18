@@ -9,7 +9,6 @@ import {
   useLayoutEffect,
   lazy,
   Suspense,
-  useId,
   useRef,
   useState,
   type JSX,
@@ -25,9 +24,6 @@ import { REPLAY_BLOCK_CLASS } from '../lib/replay-privacy';
 import { InlineMeasuredSkeleton } from '../primitives/Skeleton';
 import { ControlButton, Button } from '../primitives/Button';
 import { BusyLabel } from '../primitives/BusyLabel';
-import { Notice } from '../primitives/Notice';
-import { Tooltip } from '../primitives/Tooltip';
-import { PinFilledIcon, PinIcon } from '../icons/AppIcons';
 
 import { DisclosureChevron, DisclosureToggle } from '../primitives/Disclosure';
 import { UsageMeter, formatUsagePercent } from './usage-indicator-meter';
@@ -287,77 +283,6 @@ export interface UsageIndicatorAccountSummaryProps {
    * every limit shows.
    */
   disclosure?: UsageIndicatorAccountDisclosure;
-  /**
-   * With `detail`: a Pin action beside the account, which keeps one chat on
-   * this account (CAN-10365). Pressing it again unpins.
-   */
-  pin?: UsageIndicatorAccountPin;
-}
-
-/** A card's Pin action and what the card says about the pin. */
-export interface UsageIndicatorAccountPin {
-  readonly pinned: boolean;
-  /** Why this account can't be pinned: the action is off and this shows. */
-  readonly unavailableReason?: string;
-  /** While a pin change is saved. */
-  readonly busy?: boolean;
-  readonly onToggle: () => void;
-  /** On the pinned account's card: why it can't serve the chat now. */
-  readonly problem?: { readonly title: string; readonly body: string };
-}
-
-/** What the Pin glyph does, as its tooltip and accessible name. */
-function accountPinLabel(pin: UsageIndicatorAccountPin): string {
-  if (pin.pinned) return 'Pinned to this chat. Click to unpin';
-  if (pin.unavailableReason !== undefined) return "Can't pin this account";
-  return 'Pin to this chat';
-}
-
-/**
- * The Pin action: an icon-only pressed toggle, the pin glyph filled while
- * pinned, named by its tooltip. The account it acts on is in its
- * description, from a replay-blocked span, so the account isn't recorded.
- */
-function AccountPinButton({
-  pin,
-  name,
-}: {
-  pin: UsageIndicatorAccountPin;
-  name: string;
-}): JSX.Element {
-  const accountId = useId();
-  const label = accountPinLabel(pin);
-  const inert = pin.busy === true || pin.unavailableReason !== undefined;
-  return (
-    <>
-      <Tooltip label={label}>
-        <Button
-          variant="ghost"
-          size="sm"
-          iconOnly
-          aria-label={label}
-          aria-describedby={accountId}
-          aria-pressed={pin.pinned}
-          aria-busy={pin.busy || undefined}
-          // Still focusable and hoverable, so its tooltip says why.
-          aria-disabled={inert || undefined}
-          onClick={inert ? undefined : pin.onToggle}
-          data-testid="usage-indicator-account-pin"
-          // Above the card's whole-card toggle, which covers the card.
-          className="relative z-10 shrink-0"
-        >
-          {pin.pinned ? (
-            <PinFilledIcon size="sm" aria-hidden="true" />
-          ) : (
-            <PinIcon size="sm" aria-hidden="true" />
-          )}
-        </Button>
-      </Tooltip>
-      <span id={accountId} className={`sr-only ${REPLAY_BLOCK_CLASS}`}>
-        {name}
-      </span>
-    </>
-  );
 }
 
 export interface UsageIndicatorAccountDisclosure {
@@ -540,7 +465,6 @@ export function UsageIndicatorAccountSummary({
   detail,
   disclosure,
   icon,
-  pin,
 }: UsageIndicatorAccountSummaryProps): JSX.Element {
   const [retrying, setRetrying] = useState(false);
   const handleRetry = (): void => {
@@ -619,38 +543,6 @@ export function UsageIndicatorAccountSummary({
         {...(folds ? { open: folds.expanded } : {})}
       />
     );
-    const toggle = folds ? (
-      // The overlay makes the full account card clickable.
-      <DisclosureToggle
-        variant="usage-account"
-        open={folds.expanded}
-        onClick={folds.onToggle}
-        data-testid="usage-indicator-account-toggle"
-      >
-        {header}
-      </DisclosureToggle>
-    ) : (
-      <div className="flex flex-col gap-1.5 text-xs">{header}</div>
-    );
-    const pinNote =
-      pin?.unavailableReason !== undefined ? (
-        <p
-          data-testid="usage-indicator-account-pin-note"
-          className="text-2xs fg-tertiary"
-        >
-          {pin.unavailableReason}
-        </p>
-      ) : null;
-    const pinProblem = pin?.problem ? (
-      <Notice
-        intent="attention"
-        title={pin.problem.title}
-        data-testid="usage-indicator-account-pin-problem"
-      >
-        {/* Names the account, often an email: kept out of session replay. */}
-        <span className={REPLAY_BLOCK_CLASS}>{pin.problem.body}</span>
-      </Notice>
-    ) : null;
     return (
       // An inset card on the depth surface: 4px in from the popover's edge,
       // so its 8px corners nest in the popover's 12px ones, and 8px inside,
@@ -662,25 +554,22 @@ export function UsageIndicatorAccountSummary({
         data-testid="usage-indicator-account"
         aria-label={`${providerLabel} usage limits`}
         className="relative -mx-2 flex flex-col gap-2 rounded-md bg-depth px-2 pb-3 pt-2"
-        {...(pin ? { 'data-pinned': pin.pinned ? 'true' : 'false' } : {})}
       >
-        {pin ? (
-          // The Pin action sits beside the account, outside the toggle: a
-          // button can't hold another.
-          <div className="flex items-start gap-2">
-            <div className="flex min-w-0 flex-1 flex-col">{toggle}</div>
-            <AccountPinButton
-              pin={pin}
-              name={account ?? plan ?? providerLabel}
-            />
-          </div>
+        {folds ? (
+          // The overlay makes the full account card clickable.
+          <DisclosureToggle
+            variant="usage-account"
+            open={folds.expanded}
+            onClick={folds.onToggle}
+            data-testid="usage-indicator-account-toggle"
+          >
+            {header}
+          </DisclosureToggle>
         ) : (
-          toggle
+          <div className="flex flex-col gap-1.5 text-xs">{header}</div>
         )}
-        {pinNote}
         {statusLine}
         {limitRows}
-        {pinProblem}
       </section>
     );
   }

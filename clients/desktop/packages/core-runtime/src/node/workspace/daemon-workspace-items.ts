@@ -21,6 +21,7 @@ import { CanopyOperationError } from '../../runtime/errors';
 import type { CanopyHandlerContext } from '../../runtime/types';
 import { IdentifierValidationError, validateId } from '../identifiers';
 import { worktreeStorageKey } from '../w5/worktree-storage-keys';
+import { decodeWorkspaceItemId } from './workspace-item-ids';
 import {
   createCoreWorkspaceItemHandlers,
   type CoreWorkspaceAttachmentEntry,
@@ -28,19 +29,14 @@ import {
   type CoreWorkspaceItemAdmittedScope,
   type CoreWorkspaceItemScopeHost,
 } from './workspace-items';
-import {
-  createWorkspaceTextItemProviders,
-  type CoreWorkspaceTextItemsHost,
-} from './workspace-note-items';
 
 /*
- * CAN-9912: the daemon's module for `core.workspace.item.{get,list,import,
- * upsert,delete}`. It serves code-workspace worktree attachment folders under
- * `<dataRoot>/workspaces/<workspaceId>/attachments/<storageKey>`, and code
- * workspace notes and prompts (`workspace_notes`, `workspace_prompts`), whose
- * one writer it is (daemon-workspace-text-items.ts). Cowork and Bot notes and
- * prompts stay with Electron main (CAN-4735) and answer
- * `core.workspace.item.kindUnavailable` here.
+ * CAN-9912: the daemon's attachment module for `core.workspace.item.{get,list,
+ * import,delete}`. It serves code-workspace worktree attachment folders under
+ * `<dataRoot>/workspaces/<workspaceId>/attachments/<storageKey>`. Notes and
+ * prompts (`workspace_notes`, `workspace_prompts`) stay with Electron main
+ * (CAN-4735): no text-item provider is registered here, so any note or prompt
+ * request answers `core.workspace.item.kindUnavailable`.
  */
 
 const SHARED_CONTAINER_VIEWER_PROJECT_ID = 'shared-container-viewer';
@@ -56,9 +52,9 @@ const ATTACHMENT_EXTENSION_TOO_LONG_MESSAGE =
 
 /**
  * Marker grant held only by the launching desktop's proven peer (CAN-9912).
- * Item writes (`import`, `upsert`, `delete`) require both
- * `core.workspace.write` and this peer marker, so renderer windows and other
- * peers cannot mutate items directly.
+ * Attachment writes (`import`, `delete`) require both `core.workspace.write`
+ * and this peer marker, so renderer windows and other peers cannot mutate
+ * attachments directly.
  */
 export const DAEMON_WORKSPACE_ITEMS_PEER_GRANT = 'core.workspace.items.write';
 
@@ -74,7 +70,6 @@ export const CORE_WORKSPACE_ITEMS_DAEMON_OPERATIONS: readonly string[] = [
   'core.workspace.item.get',
   'core.workspace.item.list',
   'core.workspace.item.import',
-  'core.workspace.item.upsert',
   'core.workspace.item.delete',
 ];
 
@@ -216,15 +211,6 @@ function attachmentDirForScope(
 export interface DaemonWorkspaceItemsHostOptions {
   /** The canonical data root the daemon serves. */
   readonly dataRoot: string;
-}
-
-export interface DaemonWorkspaceItemsModuleOptions extends DaemonWorkspaceItemsHostOptions {
-  /**
-   * The code-workspace notes and prompts store (daemon-workspace-text-items.ts),
-   * composed by the daemon. Without it notes and prompts answer
-   * `core.workspace.item.kindUnavailable`.
-   */
-  readonly textItems?: CoreWorkspaceTextItemsHost;
 }
 
 export function createDaemonWorkspaceItemsHost({
@@ -468,20 +454,17 @@ function requireDesktopPeerWrite(context: CanopyHandlerContext): void {
 }
 
 /**
- * `core.workspace.item.{get,list,import,upsert,delete}` on the daemon
- * (CAN-9912): code-workspace attachments, notes and prompts. Every write is
- * the launching desktop's proven peer's alone.
+ * `core.workspace.item.{get,list,import,delete}` for code-workspace
+ * attachments on the daemon (CAN-9912). Notes and prompts are intentionally
+ * omitted here and remain with Electron main (CAN-4735).
  */
 export function createCoreWorkspaceItemsDaemonModule(
-  options: DaemonWorkspaceItemsModuleOptions,
+  options: DaemonWorkspaceItemsHostOptions,
 ): RuntimeModule {
   const host = createDaemonWorkspaceItemsHost(options);
   const handlers = createCoreWorkspaceItemHandlers({
     scopes: host.scopes,
     attachments: host.attachments,
-    ...(options.textItems
-      ? { providers: createWorkspaceTextItemProviders(options.textItems) }
-      : {}),
   });
 
   return defineRuntimeModule({
@@ -497,8 +480,6 @@ export function createCoreWorkspaceItemsDaemonModule(
       instructions: {
         'core.workspace.item.import':
           CORE_WORKSPACE_ITEM_INSTRUCTIONS['core.workspace.item.import'],
-        'core.workspace.item.upsert':
-          CORE_WORKSPACE_ITEM_INSTRUCTIONS['core.workspace.item.upsert'],
         'core.workspace.item.delete':
           CORE_WORKSPACE_ITEM_INSTRUCTIONS['core.workspace.item.delete'],
       },
@@ -518,15 +499,17 @@ export function createCoreWorkspaceItemsDaemonModule(
             context,
           );
         },
-        'core.workspace.item.upsert': (params, context) => {
-          requireDesktopPeerWrite(context);
-          return handlers.instructions['core.workspace.item.upsert'](
-            params,
-            context,
-          );
-        },
         'core.workspace.item.delete': (params, context) => {
           requireDesktopPeerWrite(context);
+          const decoded = decodeWorkspaceItemId(params.itemId);
+          if (decoded && decoded.kind !== 'attachment') {
+            throw new CanopyOperationError({
+              kind: 'capability_unavailable',
+              code: 'core.workspace.item.kindUnavailable',
+              message: `Workspace items of kind ${decoded.kind} are not available.`,
+              retry: { kind: 'never' },
+            });
+          }
           return handlers.instructions['core.workspace.item.delete'](
             params,
             context,

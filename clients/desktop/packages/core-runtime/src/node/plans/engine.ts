@@ -108,8 +108,6 @@ export type PlanCommit =
   | { kind: 'replaced'; plan: StoredPlan };
 
 export interface PlanEngineHost {
-  /** A single-use existing stage for a revocable comment refresh. */
-  readonly refreshStage?: string;
   /** The worktree's plans file, from the host's canonical path helper. */
   statePath(this: void, scope: PlanScopeIds): string;
   /**
@@ -424,7 +422,6 @@ export function createPlanEngine(host: PlanEngineHost): PlanEngine {
         await writePlanStateText(
           path,
           JSON.stringify({ version: 1, plans }, null, 2),
-          host.refreshStage,
         );
       host.afterCommit?.(scope, plans, change, input);
     } finally {

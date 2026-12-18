@@ -9,8 +9,6 @@ import {
   type CanopyWorkspaceScope,
   type CoreIntegration,
   type CoreIntegrationGitHubCli,
-  type CoreIntegrationGitHubCliStatusReadParams,
-  type CoreIntegrationGitHubCliStatusReadResult,
   type CoreIntegrationCredentialValidateResult,
   type CoreIntegrationGitHubCredential,
   type CoreIntegrationLinearCredential,
@@ -29,11 +27,7 @@ import {
   canopyCancelledError,
 } from '../../runtime/errors';
 import type { CanopyHandlerContext } from '../../runtime/types';
-import {
-  parseGitHubCliStatusOutput,
-  type GitHubCliObservation,
-  type GitHubCliStatusRun,
-} from './github-cli-status';
+import type { GitHubCliObservation } from './github-cli-status';
 import { createContinuations, gitHubFailure } from './github-errors';
 import {
   GITHUB_REPOSITORY_PERMISSIONS,
@@ -873,70 +867,6 @@ export function createSourceRepositoryStarHandler(
     return {
       repository: { owner: repository.owner, repo: repository.repo },
     };
-  };
-}
-
-/** The host port `core.integration.githubCli.status.read` needs, alone. */
-export interface GitHubCliStatusReadHost {
-  /**
-   * Runs the GitHub CLI's status command once, with only the given token
-   * variables and config directory added to the host's fixed environment.
-   * `signal` stops it.
-   */
-  runGitHubCliStatus(options: {
-    readonly signal: AbortSignal;
-    readonly environmentTokens: CoreIntegrationGitHubCliStatusReadParams['environmentTokens'];
-    readonly configDirectory: CoreIntegrationGitHubCliStatusReadParams['configDirectory'];
-  }): Promise<GitHubCliStatusRun>;
-}
-
-/**
- * The `core.integration.githubCli.status.read` result for one observation:
- * exactly the `github-cli` member `core.integration.get` projects.
- */
-export function projectGitHubCliStatus(
-  observation: GitHubCliObservation,
-): CoreIntegrationGitHubCliStatusReadResult {
-  const { state, githubCli } = projectGitHubCliConnection(observation);
-  if (state === 'connecting' || githubCli === undefined)
-    throw new Error('GitHub CLI projection is incomplete.');
-  return { state, githubCli };
-}
-
-/**
- * `core.integration.githubCli.status.read`: the GitHub CLI's own github.com
- * account. The output is parsed here, by the portable policy, never by the
- * host. core-daemon serves it from this handler alone (CAN-9912 L6).
- */
-export function createGitHubCliStatusReadHandler(
-  host: GitHubCliStatusReadHost,
-): CanopyQueryHandler<
-  'core.integration.githubCli.status.read',
-  CanopyHandlerContext
-> {
-  return async (params, context) => {
-    let run: GitHubCliStatusRun;
-    try {
-      run = await host.runGitHubCliStatus({
-        signal: context.signal,
-        environmentTokens: params.environmentTokens,
-        configDirectory: params.configDirectory,
-      });
-    } catch (error) {
-      if (context.signal.aborted) throw canopyCancelledError();
-      throw new CanopyOperationError(
-        {
-          kind: 'internal',
-          code: 'core.integration.githubCli.status.readFailed',
-          message: 'The host could not run the GitHub CLI status check.',
-          retry: { kind: 'never' },
-        },
-        error,
-      );
-    }
-    return projectGitHubCliStatus(
-      run.kind === 'output' ? parseGitHubCliStatusOutput(run.stdout) : run,
-    );
   };
 }
 

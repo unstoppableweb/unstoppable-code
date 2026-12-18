@@ -4323,8 +4323,6 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
       chatTurn: TERMINAL_CHAT_TURN,
       cwd: record.cwd,
       terminal: true,
-      // A held call becomes an approval request (CAN-10415).
-      toolUseId: getStringField(body.hookPayload, 'tool_use_id'),
     };
     const modeDenial = await botModeToolRefusal(modeChat, toolName, toolInput);
     if (modeDenial !== null) {

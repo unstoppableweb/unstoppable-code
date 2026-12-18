@@ -2,7 +2,6 @@ import { CLOUD_ACCOUNT_AUTHORITY_COMPOSITION_SELECTED } from '@canopy/core-runti
 import { cloudAccountEndpointAuthority } from '@canopy/protocol/canopy-core';
 import { BRAND } from '@canopy/brand/current';
 import { getCanopyCloudBaseUrl } from './config';
-import { logMainProcessWarn } from '../lib/main-process-logging';
 import {
   readCanopyCloudAccountWithStatus,
   peekCanopyCloudAccount,
@@ -42,7 +41,6 @@ export const daemonCloudAccountRoute = createDaemonCloudAccountRoute({
     if (read.status !== 'ok') throw read.error;
     return read.entry;
   },
-  warn: (message) => logMainProcessWarn(message),
 });
 
 if (CLOUD_ACCOUNT_AUTHORITY_COMPOSITION_SELECTED)

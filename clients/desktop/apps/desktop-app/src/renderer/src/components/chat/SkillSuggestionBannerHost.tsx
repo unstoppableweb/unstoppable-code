@@ -95,9 +95,6 @@ export function SkillSuggestionBannerHost({
     load();
     const unsubscribe = window.skillSuggestions.onChanged((changed) => {
       const target = changed.origin;
-      // Global changes include membership loss. Retire the actionable
-      // snapshot immediately, even when the replacement read stalls.
-      if (!target) setSnapshot(null);
       if (
         !target ||
         (target.projectId === projectId &&

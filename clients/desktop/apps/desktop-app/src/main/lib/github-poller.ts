@@ -1170,10 +1170,7 @@ async function applyRepoRefreshes(
             advancedState.currentSnapshot.branch.baseRefName,
         }).catch(() => []),
       );
-    }
-    if (advancedState.currentSnapshot) {
-      // Settings → Git "Archive on merge" reads the stored state on every
-      // refresh, not only the merge edge; it decides whether it applies.
+      // Settings → Git "Archive on merge"; it decides whether it applies.
       const { branch, pr } = advancedState.currentSnapshot;
       trackDetachedWork(() =>
         import('./work-entry-auto-delete')
@@ -1181,7 +1178,6 @@ async function applyRepoRefreshes(
             armArchiveOnMerge({
               workspaceId: projectId,
               worktreeId,
-              state: pr.state,
               mergedHead: branch.headSha,
               mergedAt: pr.mergedAt,
             }),

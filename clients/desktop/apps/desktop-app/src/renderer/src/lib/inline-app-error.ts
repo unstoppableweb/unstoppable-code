@@ -1,9 +1,6 @@
 import {
   AppErrorSchema,
-  attachOperationRetryAdvice,
   createAppError,
-  operationAllowsTryAgain,
-  operationRetryAdviceFor,
   type AppError,
   type AppErrorCode,
 } from '@canopy/protocol/app-errors';
@@ -83,9 +80,7 @@ function reclassify(error: AppError, code: AppErrorCode): AppError {
     detail: error.detail,
     ...(error.source === undefined ? {} : { source: error.source }),
   });
-  if (!parsed.success) return error;
-  attachOperationRetryAdvice(parsed.data, operationRetryAdviceFor(error));
-  return parsed.data;
+  return parsed.success ? parsed.data : error;
 }
 
 /**
@@ -96,10 +91,7 @@ function reclassify(error: AppError, code: AppErrorCode): AppError {
  * 2. A recognized external failure becomes its catalog error.
  * 3. A programming error stays a defect, with Report this.
  * 4. Any other failure of a known action leads with `copy`, with the raw
- *    reason behind Copy details. Without `copy` it stays a defect, and so
- *    does a failure whose operation refuses a plain retry (CAN-8617): it
- *    presents as main presents a codeless daemon failure, since a string
- *    banner can't carry the advice and would offer Try again.
+ *    reason behind Copy details. Without `copy` it stays a defect.
  */
 export function inlineFailure(
   appError: AppError,
@@ -114,20 +106,9 @@ export function inlineFailure(
     return { error: appError };
   const code = recognizedExternalCode(appError);
   if (code) return { error: reclassify(appError, code) };
-  if (!copy || name !== 'Error' || refusesTryAgain(appError))
-    return { error: appError };
+  if (!copy || name !== 'Error') return { error: appError };
   const message = appError.detail.message.trim();
   return message ? { error: copy, details: message } : { error: copy };
-}
-
-/**
- * Whether the failed operation's advice rules out a plain Try again
- * (CAN-8617). For a caller that renders its own retry button instead of the
- * banner's `onRetry`, which applies the same check. No advice: as before.
- */
-export function refusesTryAgain(error: AppError): boolean {
-  const advice = operationRetryAdviceFor(error);
-  return advice !== undefined && !operationAllowsTryAgain(advice);
 }
 
 /** A path or an OS error code (ENOENT, EACCES, ...) marks a message as raw. */

@@ -787,8 +787,6 @@ interface DaemonCoreOptions {
    * split; Electron main keeps every archive write.
    */
   readonly archiveReads?: RuntimeModule;
-  /** An archived container's chat list and viewer tab (CAN-9912), read-only. */
-  readonly archiveChatReads?: RuntimeModule;
   /**
    * An archived container's pipeline execution reads (CAN-9910 s20v2), on
    * the list's grant; Electron main keeps every archive write.
@@ -796,8 +794,6 @@ interface DaemonCoreOptions {
   readonly archiveExecutionReads?: RuntimeModule;
   /** The plugin cache's source list, read-only (CAN-9057); the writes stay with Electron main. */
   readonly catalogSourceList?: RuntimeModule;
-  /** `core.config.providerCarryover.get`, read-only (CAN-9909). */
-  readonly providerCarryover?: RuntimeModule;
   /** Project workflow discovery and its share-link catalog (CAN-9910 S1). */
   readonly pipelineProjects?: RuntimeModule;
   /** The skill list, read-only, for the launching desktop's peer (CAN-4483). */
@@ -810,14 +806,10 @@ interface DaemonCoreOptions {
   readonly pluginShared?: RuntimeModule;
   /** `core.publication.comment.{create,reply,update}` cloud writes (CAN-10301). */
   readonly publicationComments?: RuntimeModule;
-  /** The comments registry, its poller, list, markSeen and watch (CAN-10301 A2). */
-  readonly publicationCommentWatch?: RuntimeModule;
   /** `core.orgProject.catalog.*` catalog owner (CAN-9912 L6 A1). */
   readonly orgProjectCatalog?: RuntimeModule;
   /** `core.orgProject.links.*` device-private links (CAN-10302). */
   readonly orgProjectLinks?: RuntimeModule;
-  /** `core.slack.interestBlockList.*`, the Slack interest block list (CAN-9910). */
-  readonly slackInterestBlockList?: RuntimeModule;
   /** `core.share.resolve`, the deep-link landing's share read (CAN-9913 L7). */
   readonly share?: RuntimeModule;
   /** `core.chat.transfer.list`, Cloud only (CAN-9199 L2 T1). */
@@ -939,10 +931,6 @@ interface DaemonCoreOptions {
   readonly agentProcessPids?: RuntimeModule;
   /** CAN-9909 P4a: Codex reconstruction seeds, their single writer. */
   readonly agentCodexSeeds?: RuntimeModule;
-  /** CAN-9911: skill share nudges and skill use counts, their single writer. */
-  readonly skillShareNudges?: RuntimeModule;
-  /** CAN-9911: repeat-task skill suggestions, their single writer. */
-  readonly skillSuggestions?: RuntimeModule;
   /** Electron main's PR watcher refresh ledger (CAN-9912). */
   readonly githubRefreshLedger?: RuntimeModule;
   /**
@@ -1178,22 +1166,16 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
     ...(options.pipelinePackages ? [options.pipelinePackages] : []),
     ...(options.pipelinePreferences ? [options.pipelinePreferences] : []),
     ...(options.archiveReads ? [options.archiveReads] : []),
-    ...(options.archiveChatReads ? [options.archiveChatReads] : []),
     ...(options.archiveExecutionReads ? [options.archiveExecutionReads] : []),
     ...(options.catalogSourceList ? [options.catalogSourceList] : []),
-    ...(options.providerCarryover ? [options.providerCarryover] : []),
     ...(options.pipelineProjects ? [options.pipelineProjects] : []),
     ...(options.skillCatalogList ? [options.skillCatalogList] : []),
     ...(options.mcpServers ? [options.mcpServers] : []),
     ...(options.pluginShared ? [options.pluginShared] : []),
     ...(options.publicationComments ? [options.publicationComments] : []),
-    ...(options.publicationCommentWatch
-      ? [options.publicationCommentWatch]
-      : []),
     ...(options.skillShared ? [options.skillShared] : []),
     ...(options.orgProjectCatalog ? [options.orgProjectCatalog] : []),
     ...(options.orgProjectLinks ? [options.orgProjectLinks] : []),
-    ...(options.slackInterestBlockList ? [options.slackInterestBlockList] : []),
     ...(options.share ? [options.share] : []),
     ...(options.chatTransfer ? [options.chatTransfer] : []),
     ...(options.pipelineShared ? [options.pipelineShared] : []),
@@ -1244,8 +1226,6 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
     ...(options.agentDeferredTools ? [options.agentDeferredTools] : []),
     ...(options.agentProcessPids ? [options.agentProcessPids] : []),
     ...(options.agentCodexSeeds ? [options.agentCodexSeeds] : []),
-    ...(options.skillShareNudges ? [options.skillShareNudges] : []),
-    ...(options.skillSuggestions ? [options.skillSuggestions] : []),
     ...(options.githubRefreshLedger ? [options.githubRefreshLedger] : []),
     ...(options.mcpAccountOps ? [options.mcpAccountOps] : []),
     ...(options.delegationControl ? [options.delegationControl] : []),

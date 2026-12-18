@@ -191,14 +191,6 @@ describe('Git write commands (CAN-4108)', () => {
       ],
       timeoutMs: 10_000,
     });
-    // CAN-10303: main's repair fetch, within the origin fetch refspec, bounded.
-    expect(
-      gitWriteCommandFor(
-        'linux',
-        { kind: 'fetch-origin-bounded' },
-        environment,
-      )('/usr/bin/git'),
-    ).toMatchObject({ args: ['fetch', 'origin'], timeoutMs: 10_000 });
   });
 
   it.each([

@@ -63,8 +63,6 @@ function toOperationError(error: unknown): unknown {
 
 export interface DaemonConfigUpdateClient {
   readonly instruction: ElectronDaemonClient['instruction'];
-  /** The provider carry-over summary's read (CAN-9909). */
-  readonly query: ElectronDaemonClient['query'];
   readonly manifest: Pick<ElectronDaemonClient['manifest'], 'has'>;
   readonly signal: AbortSignal;
 }
@@ -141,9 +139,8 @@ export function createDaemonConfigUpdateRoute(
 const owner = new AbortController();
 
 /**
- * Main's one `core.config.write` session; Browse for Git (CAN-9912) and the
- * provider carry-over summary (CAN-9909) share it, so no other caller or
- * connection.
+ * Main's one `core.config.write` session; Browse for Git (CAN-9912) shares
+ * it, so no other caller or connection.
  */
 export async function daemonConfigUpdateSession(): Promise<DaemonConfigUpdateClient> {
   getElectronDaemonHealth().setConsumerEnabled('config_updates', true);

@@ -101,7 +101,6 @@ export interface InstalledItemStatusPort {
     ref: InstalledItemRef,
     enabled: boolean,
     validateCurrent?: () => Promise<void>,
-    options?: { readonly windowCall?: boolean },
   ): Promise<void>;
   remove(
     this: void,
@@ -175,12 +174,6 @@ const COMPANION_NOT_REMOVED_MESSAGE =
 export interface InstalledItemMutationAdmission {
   /** `null` means the request was admitted while workspace scoping was off. */
   readonly requestedScope?: WorkspaceContext | null;
-  /**
-   * This computer's own window asked: a device MCP toggle refuses the
-   * background service's outage instead of writing in process (CAN-9913
-   * 7.11ap). Absent for Remote Control, agents and main.
-   */
-  readonly windowCall?: boolean;
   validateCurrent(this: void): Promise<void>;
 }
 
@@ -846,7 +839,6 @@ export function createInstalledItemStatusService(
           ref,
           status !== 'disabled',
           admission?.validateCurrent,
-          admission?.windowCall ? { windowCall: true } : undefined,
         ),
       );
       await updateSelections(record, status, accounts, admission);

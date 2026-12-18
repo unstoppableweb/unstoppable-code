@@ -43,8 +43,6 @@ import {
   type GitHubReadTransport,
 } from '@canopy/core-runtime/node/github/daemon-github-broker';
 import { OPEN_PR_GRAPHQL_STATE_QUERY } from '@canopy/core-runtime/node/github/pr-sweep';
-import { createPrTrackingReader } from '@canopy/core-runtime/node/github/pr-tracking-reader';
-import type { PrTrackingReader } from '@canopy/core-runtime/node/github/pr-tracking-snapshot';
 import { normalizeGitHubHeaders } from '@canopy/core-runtime/node/github/broker/rate-limit';
 import {
   GitHubBrokerCredentialResetError,
@@ -753,12 +751,7 @@ export function createDaemonPullRequestReads(options: {
   >;
   readonly log: (message: string) => void;
   readonly fetch?: typeof fetch;
-}): {
-  readonly module: RuntimeModule;
-  readonly prTrackingReader: PrTrackingReader;
-  clearCaches(): void;
-  shutdown(): void;
-} {
+}): { readonly module: RuntimeModule; clearCaches(): void; shutdown(): void } {
   const fallback = options.githubCliLeases
     ? createGitHubCliFallbackLeasePort({
         primary: options.leases,
@@ -833,33 +826,7 @@ export function createDaemonPullRequestReads(options: {
     dataRoot: options.dataRoot,
     readOriginUrl: options.readOriginUrl,
   });
-  // CAN-9912 S2c: the poller's reader, scoped as `verifyCredential` checks
-  // (`gh` while no PAT, else the derived `pr-tracking` hash; none: refused).
-  const poll = 'core.pullRequest.poller.poll' as const;
-  const prTrackingReader = createPrTrackingReader({
-    broker,
-    resolveScope: async () =>
-      fallback && (await options.credentialEpoch()) === null
-        ? {
-            githubCliScope: await resolveGitHubCliScope(
-              fallback,
-              poll,
-              options.vaultProtection,
-            ),
-          }
-        : {
-            credentialScope:
-              (await resolveGitHubDerivedCredentialScope({
-                leases: options.leases,
-                operation: poll,
-                purpose: 'pr-tracking',
-                githubCli: false,
-                credentialEpoch: options.credentialEpoch,
-              })) ?? undefined,
-          },
-  });
   return {
-    prTrackingReader,
     module: {
       ...pullRequests,
       definitions: {

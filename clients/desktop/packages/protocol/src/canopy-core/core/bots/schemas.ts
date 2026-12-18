@@ -878,8 +878,6 @@ export const BotSettingsGetResultSchema = z.strictObject({
   resumeAfterUsageLimits: z.boolean(),
   /** CAN-10216: what starts the Bot from Linear, GitHub or a webhook. */
   triggers: BotTriggerSettingsSchema,
-  /** CAN-10495: whether the Bot answers Telegram messages that name it. */
-  answersTelegram: z.boolean(),
 });
 
 /** Save one section of a custom Bot's settings or instructions (`core.bots.settings.save`). */
@@ -916,12 +914,6 @@ export const BotSettingsSaveParamsSchema = z.discriminatedUnion('kind', [
     botId: BotIdSchema,
     kind: z.literal('resumeAfterUsageLimits'),
     resumeAfterUsageLimits: z.boolean(),
-  }),
-  /** CAN-10495: Answer Telegram messages; sets a value, never toggles. */
-  z.strictObject({
-    botId: BotIdSchema,
-    kind: z.literal('answersTelegram'),
-    answersTelegram: z.boolean(),
   }),
   /**
    * CAN-10161: records that the one-time Autopilot card showed. The writer
@@ -977,10 +969,6 @@ export const BotSettingsSaveResultSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('resumeAfterUsageLimits'),
     resumeAfterUsageLimits: z.boolean(),
-  }),
-  z.strictObject({
-    kind: z.literal('answersTelegram'),
-    answersTelegram: z.boolean(),
   }),
   z.strictObject({
     kind: z.literal('botModeIntroSeen'),

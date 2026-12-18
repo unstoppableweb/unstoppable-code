@@ -998,9 +998,9 @@ posix('daemon control plane over a Unix socket', () => {
   it('enforces metadata rules on lease operations', async () => {
     const daemon = await controlPlane();
     try {
-      const { client, clientWire } = await connect(daemon.path);
+      const { client } = await connect(daemon.path);
       await call(client, initialize(1));
-      const lateAcquire = {
+      const expired = await call(client, {
         jsonrpc: '2.0',
         id: 2,
         method: 'core.client.lease.acquire',
@@ -1011,15 +1011,7 @@ posix('daemon control plane over a Unix socket', () => {
             deadlineAt: '2000-01-01T00:00:00Z',
           },
         },
-      } as const;
-      await expect(client.send(lateAcquire)).rejects.toMatchObject({
-        payload: { kind: 'deadline_exceeded' },
       });
-      expect(daemon.plane.leases.size).toBe(0);
-      // Exercise the receiver independently, as if the request expired in transit.
-      clientWire.write(encodeCanopyJsonFrame(lateAcquire));
-      const expired = await client.receive();
-      if (!('error' in expired)) throw new Error('Expected a lease refusal.');
       expect(decodeCanopyError(expired.error).kind).toBe('deadline_exceeded');
       expect(daemon.plane.leases.size).toBe(0);
       const keyedRelease = await call(client, {

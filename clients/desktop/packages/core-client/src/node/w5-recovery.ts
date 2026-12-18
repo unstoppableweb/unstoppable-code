@@ -9,7 +9,7 @@ import { w5RecoveryRefusalFromExitCode } from '@canopy/core-transport';
 import { CanopyClientError } from '../errors';
 import { connectCanopyClient } from './connect';
 import { Deadline, fixed } from './launch-deadline';
-import { canopyConnectError, type CanopyClientEndpoint } from './endpoint';
+import { canopyConnectError } from './endpoint';
 import type { CanopyOwnedDaemonChildren } from './daemon-host';
 
 export interface W5RecoveryLaunchOptions {
@@ -21,15 +21,7 @@ export interface W5RecoveryLaunchOptions {
   readonly endpointFor: (name: string) => string;
   readonly request: CoreW5MaintenanceRequest;
   readonly signal?: AbortSignal;
-  /** The host's platform: win32 selects a named pipe and the longer startup deadline. */
-  readonly platform: NodeJS.Platform;
 }
-const STARTUP_MS = 10_000;
-// Before binding, the Windows daemon runs sequential ACL reads, each capped at
-// 15 s (core-platform windows-acl.ts): an internal build's storage admission
-// reads about three, recovery two more. The 10 s still covers the rest.
-const WINDOWS_ACL_READ_MS = 15_000;
-const WINDOWS_STARTUP_MS = STARTUP_MS + 5 * WINDOWS_ACL_READ_MS;
 const definitions = {
   queries: {},
   instructions: CORE_W5_RECOVERY_INSTRUCTIONS,
@@ -61,11 +53,7 @@ export async function executeW5Recovery(
     },
     stdin: JSON.stringify({ auth }),
   });
-  const windows = options.platform === 'win32';
-  const deadline = new Deadline(
-    windows ? WINDOWS_STARTUP_MS : STARTUP_MS,
-    options.signal,
-  );
+  const deadline = new Deadline(10000, options.signal);
   let client:
     | Awaited<
         ReturnType<
@@ -78,10 +66,11 @@ export async function executeW5Recovery(
       >
     | undefined;
   try {
-    const path = options.endpointFor(`w5-recovery-${nonce}`);
-    const endpoint: CanopyClientEndpoint = windows
-      ? { kind: 'pipe', path, auth }
-      : { kind: 'socket', path, auth };
+    const endpoint = {
+      kind: 'socket' as const,
+      path: options.endpointFor(`w5-recovery-${nonce}`),
+      auth,
+    };
     while (!client) {
       try {
         client = await connectCanopyClient({

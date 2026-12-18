@@ -2,8 +2,6 @@ import {
   normalizeRepositoryCloneUrl,
   repositoryNameFromCloneUrl,
 } from '@canopy/protocol/remote-control/shell';
-import { isSafeWorkerGitRemoteUrl } from '@canopy/protocol/canopy-core';
-import { classifyError } from '@canopy/protocol/app-errors';
 import { mkdir, rmdir } from 'node:fs/promises';
 import { basename, isAbsolute, posix, win32 } from 'node:path';
 import {
@@ -290,14 +288,6 @@ export function registerRepoHandlers(runtime: {
       const remoteUrl = request.remoteUrl.trim();
       if (!remoteUrl) {
         throw new Error('Remote URL is required');
-      }
-      // workspace:attach-origin's check: no ext:: or option-like URL. An
-      // input refusal, so it never shows as an unexpected failure.
-      if (!isSafeWorkerGitRemoteUrl(remoteUrl)) {
-        throw classifyError(
-          new Error('Invalid remote URL.'),
-          'input.not_accepted',
-        );
       }
 
       const existingRemote = await getRemoteUrl(repoPath);

@@ -163,7 +163,6 @@ import {
 import { failClosedReadFallback } from '../lib/daemon-mcp-curated-route';
 import {
   CATALOG_PLUGIN_PORTABLE_REFS_MAX,
-  type CanopyJsonValue,
   type PluginWriteOrigin,
 } from '@canopy/protocol/canopy-core';
 import {
@@ -1643,42 +1642,30 @@ export function registerPluginHandlers(
   registerIpcHandler(
     PLUGINS_CHANNELS.ADD,
     async (event, repo: string, fromShare?: unknown) => {
-      const progress = progressFor(event);
-      // A share's add names its ref (CAN-9985), recorded before any fetch:
-      // by the daemon (CAN-9911 A2), or here when main runs the add.
-      const inProcess = async (): Promise<
-        | Awaited<ReturnType<typeof addMarketplaceForCaller>>
-        | { success: false; error: string }
-      > => {
-        if (fromShare !== undefined) {
-          let refused: { success: false; error: string } | undefined;
-          try {
-            refused = await recordMarketplaceShare(fromShare, repo);
-          } catch (error) {
-            const outage = sharePreflightOutage(error);
-            if (outage && resolveRemoteBridgeSender(event.sender) === null)
-              throw pluginWriteOutageError(outage.outage);
-            throw error;
-          }
-          if (refused) return refused;
+      // A share's add names its ref (CAN-9985): recorded before any fetch.
+      let refused: { success: false; error: string } | undefined;
+      if (fromShare !== undefined) {
+        try {
+          refused = await recordMarketplaceShare(fromShare, repo);
+        } catch (error) {
+          const outage = sharePreflightOutage(error);
+          if (outage && resolveRemoteBridgeSender(event.sender) === null)
+            throw pluginWriteOutageError(outage.outage);
+          throw error;
         }
-        return addMarketplaceForCaller(repo, progress);
-      };
+      }
+      if (refused) return refused;
+      const progress = progressFor(event);
       const outcome = await runMarketplaceWrite(
         marketplaceSession,
         'add',
         progress,
         (route, idempotencyKey) =>
           route.addMarketplace(
-            {
-              repo,
-              idempotencyKey,
-              // Checked by the daemon's schema; main's own add reads it too.
-              ...(fromShare !== undefined && {
-                fromShare: fromShare as CanopyJsonValue,
-              }),
-            },
-            failClosedForSender(event.sender, inProcess),
+            { repo, idempotencyKey },
+            failClosedForSender(event.sender, () =>
+              addMarketplaceForCaller(repo, progress),
+            ),
             progress,
           ),
       );

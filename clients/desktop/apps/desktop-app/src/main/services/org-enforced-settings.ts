@@ -52,9 +52,10 @@ const telemetrySyncApplier: OrgEnforcedPolicyApplier = {
     // Loaded on demand: static imports of the telemetry-sync, model-policy,
     // model-gateway-state and model-registry modules pull observability (and
     // agents/session-manager) into every bundle that reaches this module.
-    const { getTelemetrySyncPort } = await import('./telemetry-sync-port');
+    const { getTelemetrySyncService } =
+      await import('./telemetry-sync-service');
     const changed =
-      getTelemetrySyncPort().setTelemetryEnforcementByOrganization(
+      getTelemetrySyncService().setTelemetryEnforcementByOrganization(
         resolveTelemetryEnforcementByOrganization(account),
       );
     try {

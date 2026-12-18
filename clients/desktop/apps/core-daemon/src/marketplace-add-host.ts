@@ -47,7 +47,6 @@ import {
   decodePluginCatalog,
   readPluginCacheIndexAsync,
   readPluginCatalogUnobservedAsync,
-  type PluginCacheIndex,
   configuredGitMarketplaces,
   sharedMarketplaceGuardArgs,
 } from '@canopy/execution-engine/node/plugins/catalog-read-health';
@@ -69,26 +68,15 @@ import {
   createMarketplaceProviderUnregister,
   marketplaceRemovalPorts,
 } from './marketplace-remove-host';
-import {
-  normalizeShareablePluginRef,
-  sharedKeysNameMarketplace,
-  sharedPluginKey,
-} from '@canopy/execution-engine/plugin-refs';
+import { sharedKeysNameMarketplace } from '@canopy/execution-engine/plugin-refs';
 import {
   CORE_CATALOG_PLUGIN_WRITE_CODES,
-  WORKER_CATALOG_CACHE_CODES,
   type MarketplaceScanRow,
   type MarketplaceScanSource,
 } from '@canopy/protocol/canopy-core';
 import { declineBeforeWrite, handBack } from './marketplace-host-declines';
 import { createMarketplaceProviderUpdate } from './marketplace-provider-update';
 import { createMarketplaceUpdateScan } from './marketplace-update-scan';
-import {
-  SHARED_MARKETPLACE_CODEX_PREPARE_FAILURE,
-  SHARED_MARKETPLACE_CODEX_REFUSAL,
-  cloneSharedCodexCheckout,
-  planSharedCodexCheckout,
-} from './shared-codex-checkout';
 import type {
   DaemonPluginBuiltIn,
   DaemonPluginGit,
@@ -363,59 +351,6 @@ function decorate(
   };
 }
 
-/** The `skills/list` fields the provider carry-over summary reads (CAN-9909). */
-export interface CodexSkillsList {
-  readonly skills: readonly {
-    readonly name: string;
-    readonly enabled: boolean;
-    readonly scope?: string;
-    readonly pluginId?: string | null;
-  }[];
-  readonly errors: readonly {
-    readonly path: string;
-    readonly message: string;
-  }[];
-}
-
-/** Codex's `skills/list` answer, flattened; an unexpected entry is skipped. */
-function codexSkillsList(value: unknown): CodexSkillsList {
-  const skills: CodexSkillsList['skills'][number][] = [];
-  const errors: CodexSkillsList['errors'][number][] = [];
-  const data = isRecord(value) && Array.isArray(value.data) ? value.data : [];
-  for (const entry of data) {
-    if (!isRecord(entry)) continue;
-    for (const skill of Array.isArray(entry.skills) ? entry.skills : []) {
-      if (
-        !isRecord(skill) ||
-        typeof skill.name !== 'string' ||
-        typeof skill.enabled !== 'boolean'
-      )
-        continue;
-      skills.push({
-        name: skill.name,
-        enabled: skill.enabled,
-        ...(typeof skill.scope === 'string' && { scope: skill.scope }),
-        ...((typeof skill.pluginId === 'string' || skill.pluginId === null) && {
-          pluginId: skill.pluginId,
-        }),
-      });
-    }
-    for (const error of Array.isArray(entry.errors) ? entry.errors : []) {
-      if (
-        isRecord(error) &&
-        typeof error.path === 'string' &&
-        typeof error.message === 'string'
-      )
-        errors.push({ path: error.path, message: error.message });
-    }
-  }
-  return { skills, errors };
-}
-
-/** Main's words for a share whose ref names no plugin of the marketplace. */
-const SHARED_MARKETPLACE_NOT_NAMED =
-  "This marketplace isn't added. The share doesn't name a plugin from it.";
-
 export function createDaemonMarketplaceAddHost(options: {
   readonly dataRoot: string;
   readonly environment: Environment;
@@ -436,8 +371,6 @@ export function createDaemonMarketplaceAddHost(options: {
   /** CAN-9911 I2: the provider calls a built-in install makes. */
   readonly builtIn: Omit<DaemonPluginBuiltIn, 'bundledPluginsDir'>;
   readonly sourceHost: DaemonCatalogSourceHost;
-  /** CAN-9909: Codex's home skills, for the provider carry-over summary. */
-  readonly listCodexSkills: () => Promise<CodexSkillsList>;
 } {
   const { dataRoot, launcher } = options;
   const codex = createCodexAdminClient({
@@ -487,15 +420,12 @@ export function createDaemonMarketplaceAddHost(options: {
   const claudeCommand = async (
     command: 'add' | 'update',
     repo: string,
-    /** CAN-9985: a share-named source is fetched with Git LFS smudging off. */
-    skipLfsSmudge = false,
   ): Promise<MarketplaceProviderOutcome> => {
     validateMarketplaceRepoInput(repo);
     const child = await launcher.launch({
       provider: 'claude',
       args: ['plugin', 'marketplace', command, repo],
       timeoutMs: PROVIDER_CLI_TIMEOUT_MS,
-      ...(skipLfsSmudge && { environment: { GIT_LFS_SKIP_SMUDGE: '1' } }),
     });
     child.stdin.end();
     const [out, err, exit] = await Promise.all([
@@ -514,41 +444,6 @@ export function createDaemonMarketplaceAddHost(options: {
         /already (added|exists|installed|registered)/i.test(error),
       error,
     };
-  };
-  // CAN-9911 A1: the share verdict of the add running now, read under the
-  // marketplace lock and share gate before any provider effect.
-  let sharedAdd:
-    | {
-        readonly repo: string;
-        readonly verdict: 'named' | 'unknown';
-        /** Set when named: refused as main, or a fresh checkout to clone. */
-        readonly codex?: { readonly source: string; readonly clone: boolean };
-      }
-    | undefined;
-  const sharedFor = (repo: string): typeof sharedAdd =>
-    sharedAdd?.repo === repo ? sharedAdd : undefined;
-  // CAN-10103: Codex never fetches a share-named source; it adds Canopy's
-  // own checkout. An unknown record keeps the CAN-9985 refusal.
-  const codexRegister = async (
-    repo: string,
-  ): Promise<MarketplaceProviderOutcome> => {
-    const shared = sharedFor(repo);
-    if (shared === undefined) return codexAdd(repo);
-    if (!shared.codex?.clone)
-      return { accepted: false, error: SHARED_MARKETPLACE_CODEX_REFUSAL };
-    const folder = launcher.git
-      ? await cloneSharedCodexCheckout(
-          dataRoot,
-          shared.codex.source,
-          launcher.git,
-        )
-      : undefined;
-    if (folder === undefined)
-      return {
-        accepted: false,
-        error: SHARED_MARKETPLACE_CODEX_PREPARE_FAILURE,
-      };
-    return codexAdd(folder);
   };
   const codexAdd = async (
     repo: string,
@@ -714,9 +609,7 @@ export function createDaemonMarketplaceAddHost(options: {
     ...(options.progress && { progress: options.progress }),
     providers: {
       register: (provider, repo) =>
-        provider === 'claude'
-          ? claudeCommand('add', repo, sharedFor(repo) !== undefined)
-          : codexRegister(repo),
+        provider === 'claude' ? claudeCommand('add', repo) : codexAdd(repo),
       update: createMarketplaceProviderUpdate({
         launcher,
         codex,
@@ -1015,33 +908,6 @@ export function createDaemonMarketplaceAddHost(options: {
         ))
     );
   };
-  // Main's marketplaceShareVerdict for an add of `repo` (CAN-9985): a local
-  // folder is never fetched; a record that can't say reads as unknown.
-  const shareVerdict = async (
-    repo: string,
-  ): Promise<'plain' | 'named' | 'unknown'> => {
-    if (isAbsolute(repo.trim())) return 'plain';
-    try {
-      const index = await readPluginCacheIndexAsync(
-        join(dataRoot, 'plugin-cache-index.json'),
-      );
-      if (index.state === 'absent') return 'plain';
-      if (index.data.sharedUnknown === true) return 'unknown';
-      const shared = Object.keys(index.data.shared ?? {});
-      if (shared.length === 0) return 'plain';
-      if (repo.trim() === '') return 'unknown';
-      const rows = (await readCatalog())?.marketplaces ?? [];
-      return sharedKeysNameMarketplace(
-        shared,
-        repo,
-        rows.map(({ id, sourceUrl }) => ({ id, sourceUrl: sourceUrl ?? '' })),
-      )
-        ? 'named'
-        : 'plain';
-    } catch {
-      return 'unknown';
-    }
-  };
   const declined = (
     code:
       | typeof CORE_CATALOG_PLUGIN_WRITE_CODES.hostUnattached
@@ -1053,51 +919,6 @@ export function createDaemonMarketplaceAddHost(options: {
       message: 'This marketplace change is handled by the desktop app.',
       retry: { kind: 'never' },
     });
-  // CAN-9911 A2, main's recordMarketplaceShare: a share's add records the
-  // plugin its ref names before the verdict below reads it, so the add and
-  // every later update fetch with Git LFS off. Only adds. A ref that doesn't
-  // name `repo` is refused in main's words, without the address, before any
-  // fetch. A damaged index goes back to main, which refills it from the
-  // catalog; a publication that fails rejects the add, so nothing is fetched.
-  const recordShare = async (
-    fromShare: unknown,
-    repo: string,
-  ): Promise<{ success: false; error: string } | undefined> => {
-    let key: string | undefined;
-    try {
-      key = sharedPluginKey(normalizeShareablePluginRef(fromShare));
-    } catch {
-      key = undefined;
-    }
-    if (key === undefined || !sharedKeysNameMarketplace([key], repo, []))
-      return { success: false, error: SHARED_MARKETPLACE_NOT_NAMED };
-    const expected = await options.store.token();
-    const read = await readPluginCacheIndexAsync(
-      join(dataRoot, 'plugin-cache-index.json'),
-    );
-    if (read.state === 'valid' && read.recovered !== undefined)
-      throw declined(CORE_CATALOG_PLUGIN_WRITE_CODES.hostDeclined);
-    const index: PluginCacheIndex =
-      read.state === 'absent' ? { version: 1, entries: {} } : read.data;
-    if (index.shared?.[key] !== undefined) return undefined;
-    try {
-      await options.store.publishPair({
-        form: 'host',
-        expected,
-        index: { ...index, shared: { ...index.shared, [key]: {} } },
-      });
-    } catch (error) {
-      // A catalog publish moved the token, so nothing was written: main
-      // records and adds, serialised by its own mutation queue.
-      if (
-        error instanceof CanopyOperationError &&
-        error.payload.code === WORKER_CATALOG_CACHE_CODES.stale
-      )
-        throw declined(CORE_CATALOG_PLUGIN_WRITE_CODES.hostDeclined);
-      throw error;
-    }
-    return undefined;
-  };
   // A host that cannot run the CLIs is hostless for every add, refresh, update.
   const assertRuns = (): void => {
     try {
@@ -1143,42 +964,12 @@ export function createDaemonMarketplaceAddHost(options: {
         service.pluginWriteHost().refreshMarketplaces(request),
       );
     },
-    // CAN-9911 A1: a share-named add is served too, as main runs it: Claude
-    // fetches with Git LFS off, Codex adds Canopy's first strict checkout.
-    // A checkout main already holds, or a launcher with no Git port, goes back
-    // to main; a Git that can't run fails the checkout (Codex's refusal).
-    addMarketplace: async ({ repo, fromShare, operation }) => {
+    addMarketplace: async ({ repo, operation }) => {
       assertRuns();
-      return options.lock.run(() =>
-        options.shareGate.run(async () => {
-          const refused =
-            fromShare === undefined
-              ? undefined
-              : await recordShare(fromShare, repo);
-          if (refused) return refused;
-          const verdict = await shareVerdict(repo);
-          let codex: { source: string; clone: boolean } | undefined;
-          if (verdict === 'named') {
-            const source = normalizeMarketplaceSourceUrl(repo);
-            const plan = await planSharedCodexCheckout(dataRoot, source).catch(
-              () => 'main' as const,
-            );
-            if (plan === 'main' || (plan === 'clone' && !launcher.git))
-              throw declined(CORE_CATALOG_PLUGIN_WRITE_CODES.hostDeclined);
-            codex = { source, clone: plan === 'clone' };
-          }
-          sharedAdd =
-            verdict === 'plain'
-              ? undefined
-              : { repo, verdict, ...(codex && { codex }) };
-          try {
-            return await service.add(repo, {
-              operationId: operation?.operationId ?? randomUUID(),
-              scope: operation?.scope ?? 'core.catalog.pluginMarketplace.add',
-            });
-          } finally {
-            sharedAdd = undefined;
-          }
+      return admitted(repo, () =>
+        service.add(repo, {
+          operationId: operation?.operationId ?? randomUUID(),
+          scope: operation?.scope ?? 'core.catalog.pluginMarketplace.add',
         }),
       );
     },
@@ -1230,15 +1021,6 @@ export function createDaemonMarketplaceAddHost(options: {
           removeMarketplace({ id, providers: [...providers] }),
       }),
     },
-    // Main's carry-over `skills/list` over the user's home; pinned, so a
-    // listing refreshes no marketplace.
-    listCodexSkills: async () =>
-      codexSkillsList(
-        await pinnedCodex().request('skills/list', {
-          cwds: [homedir()],
-          forceReload: true,
-        }),
-      ),
     builtIn: {
       // Main's execPluginCli: Claude's own words, bounded.
       claude: async (args) => {

@@ -348,17 +348,6 @@ export const APP_ERROR_CATALOG = {
     },
     summary: 'Project change may have been saved',
   },
-  // A branch rename main sent to the daemon without a definite answer
-  // (CAN-10399). Check first: it may already have renamed the branch.
-  'external.worktree_branch_rename_maybe_done': {
-    kind: 'external',
-    recovery: 'fix_first',
-    copy: {
-      title: 'The branch rename may have finished.',
-      description: 'Check the branch before trying again.',
-    },
-    summary: 'Branch rename may have finished',
-  },
   'external.worktree_branch_name_taken': {
     kind: 'external',
     recovery: 'fix_first',

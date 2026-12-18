@@ -16,7 +16,6 @@
 
 import {
   normalizeSlackInterestText,
-  slackInterestBlockListKey,
   SLACK_INTEREST_PROFILE_MAX_TERMS,
   SLACK_INTEREST_TERM_MAX_LENGTH,
   type SlackInterestTerm,
@@ -71,12 +70,17 @@ export function slackInterestAgentLabel(source: SlackInterestSource): string {
   return source.kind === 'bot' ? `bot:${source.botId}` : 'orchestrator';
 }
 
+/** The block list's key for an agent's label and a text, normalized now. */
+export function slackInterestLabelKey(label: string, text: string): string {
+  return `${label}\u0000${normalizeSlackInterestText(text)}`;
+}
+
 /** The block list's key for a term: its agent and its normalized text. */
 export function slackInterestTermKey(
   source: SlackInterestSource,
   text: string,
 ): string {
-  return slackInterestBlockListKey(slackInterestAgentLabel(source), text);
+  return slackInterestLabelKey(slackInterestAgentLabel(source), text);
 }
 
 /** A block-list key's normalized text, without its agent. */

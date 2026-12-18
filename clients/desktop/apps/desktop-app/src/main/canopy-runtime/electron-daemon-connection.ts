@@ -11,7 +11,6 @@ import {
   type CanopyClientLease,
   type CanopyLeaseClient,
 } from '@canopy/core-client';
-import { isCanopyInvalidResult } from '@canopy/core-client/outcome';
 import { CanopyOperationError } from '@canopy/core-runtime';
 import {
   CanopyCallerDescriptorSchema,
@@ -1238,27 +1237,13 @@ export function createElectronDaemonConnectionService<C extends Connection>(
               }
               const counted = outbound;
               if (counted) activity.inflight += 1;
-              const settle = (): void => {
+              return result.finally(() => {
                 if (counted) {
                   activity.inflight -= 1;
                   activity.lastUsed = performance.now();
                 }
-              };
-              return result.then(
-                (value: unknown) => {
-                  settle();
-                  if (lifetime.signal.aborted) throw stop();
-                  return value;
-                },
-                (error: unknown) => {
-                  settle();
-                  // A reply the client refused against its result schema is a
-                  // defect the daemon did send, never an outage (CAN-9909).
-                  if (lifetime.signal.aborted && !isCanopyInvalidResult(error))
-                    throw stop();
-                  throw error;
-                },
-              );
+                if (lifetime.signal.aborted) throw stop();
+              });
             };
           },
         };
@@ -1977,11 +1962,8 @@ export interface ElectronDaemonRouteSessionOptions<
   readonly grants: CanopyCallerDescriptor['grants'];
   /** Whether this host routes to the daemon at all. */
   readonly selected: () => boolean;
-  /**
-   * The retryable outage refusal (kind `unavailable`); a busy shared socket's
-   * refusal comes as `cause`, for `idle()`.
-   */
-  readonly unavailable: (cause?: unknown) => Error;
+  /** The retryable outage refusal (kind `unavailable`). */
+  readonly unavailable: () => Error;
   /** The adopted current-build daemon does not offer the operation. */
   readonly notOffered: () => Error;
   readonly connections: () => Pick<
@@ -2084,8 +2066,7 @@ export function createElectronDaemonRouteSessions<C extends RouteSessionClient>(
   let inFlightHandoverReattach: Promise<RouteHandoverReattach<C>> | null = null;
   const activeInitialGets = new Set<Promise<ElectronDaemonSession<C>>>();
   let latestOfferedSession: ElectronDaemonSession<C> | null = null;
-  let latestOfferedClient: C | null = null;
-  let latestOfferedLeaseId: string | null = null;
+  let latestActiveLeaseToken: unknown = null;
   let sawRetryableFailureSinceLeaseReady = false;
   let stopLeaseActiveListener: (() => void) | null = null;
 
@@ -2132,15 +2113,14 @@ export function createElectronDaemonRouteSessions<C extends RouteSessionClient>(
     }
     const client = readLiveSessionClient(session);
     if (client === null || !offersRoute(client)) return;
-    // Activation is global. An unrelated lease becoming active after an
-    // RPC timeout or an ordinary renewal says nothing about this route.
-    const leaseId = session.lease?.lease?.leaseId ?? null;
-    if (client === latestOfferedClient && leaseId === latestOfferedLeaseId)
-      return;
-    latestOfferedClient = client;
-    latestOfferedLeaseId = leaseId;
-    sawRetryableFailureSinceLeaseReady = false;
-    notifyOwnerAdopted();
+    const currentLeaseToken = session.lease?.lease ?? true;
+    const leaseTransitionedToActive =
+      latestActiveLeaseToken !== currentLeaseToken;
+    latestActiveLeaseToken = currentLeaseToken;
+    if (sawRetryableFailureSinceLeaseReady || leaseTransitionedToActive) {
+      sawRetryableFailureSinceLeaseReady = false;
+      notifyOwnerAdopted();
+    }
   }
 
   function ensureLeaseActiveListener(): void {
@@ -2148,38 +2128,19 @@ export function createElectronDaemonRouteSessions<C extends RouteSessionClient>(
     stopLeaseActiveListener = options.onLeaseActive(handleLeaseActive);
   }
 
-  /** Records the route's session; true when that notified a recovery. */
   function recordOfferedSession(
     entry: ElectronDaemonSession<C>,
     client: C,
-  ): boolean {
-    if (!offersRoute(client)) return false;
-    // An offer alone cannot establish recovery. Require an active lease
-    // and compare IDs because a renewal replaces the record in place.
-    const leaseId =
-      entry.lease?.state === 'active'
-        ? (entry.lease.lease?.leaseId ?? null)
-        : null;
-    // A replacement after a retryable failure (another session, or this
-    // session's client or lease replaced under it) is the route recovering
-    // (CAN-9910): its lease may have gone active before this record, so no
-    // later lease event would tell the listeners.
-    const recovered =
-      sawRetryableFailureSinceLeaseReady &&
-      leaseId !== null &&
-      latestOfferedSession !== null &&
-      (latestOfferedSession !== entry ||
-        latestOfferedClient !== client ||
-        latestOfferedLeaseId !== leaseId);
-    latestOfferedSession = entry;
-    latestOfferedClient = client;
-    if (leaseId !== null) latestOfferedLeaseId = leaseId;
-    ensureLeaseActiveListener();
-    if (recovered) {
-      sawRetryableFailureSinceLeaseReady = false;
-      notifyOwnerAdopted();
+  ): void {
+    if (!offersRoute(client)) return;
+    if (latestOfferedSession !== entry) {
+      latestOfferedSession = entry;
+      latestActiveLeaseToken =
+        entry.lease === undefined || entry.lease.state === 'active'
+          ? (entry.lease?.lease ?? true)
+          : null;
     }
-    return recovered;
+    ensureLeaseActiveListener();
   }
 
   async function awaitBoundedOwnerHandover(
@@ -2268,10 +2229,8 @@ export function createElectronDaemonRouteSessions<C extends RouteSessionClient>(
         if (currentOwner.signal.aborted) return;
         const lateEntry = extractEntry(value);
         const lateClient = readLiveSessionClient(lateEntry);
-        if (
-          lateClient?.manifest.has('operations', operation) &&
-          !recordOfferedSession(lateEntry, lateClient)
-        ) {
+        if (lateClient?.manifest.has('operations', operation)) {
+          recordOfferedSession(lateEntry, lateClient);
           sawRetryableFailureSinceLeaseReady = false;
           notifyOwnerAdopted();
         }
@@ -2315,10 +2274,9 @@ export function createElectronDaemonRouteSessions<C extends RouteSessionClient>(
         if (currentOwner.signal.aborted) return;
         const lateClient = readLiveSessionClient(lateEntry);
         if (lateClient && offersRoute(lateClient)) {
-          if (!recordOfferedSession(lateEntry, lateClient)) {
-            sawRetryableFailureSinceLeaseReady = false;
-            notifyOwnerAdopted();
-          }
+          recordOfferedSession(lateEntry, lateClient);
+          sawRetryableFailureSinceLeaseReady = false;
+          notifyOwnerAdopted();
           return;
         }
         await lateEntry.close().catch(() => undefined);
@@ -2402,7 +2360,7 @@ export function createElectronDaemonRouteSessions<C extends RouteSessionClient>(
           // Busy shared session: replace once it is idle, then notify.
           if (handoverState === 'adopted')
             refreshAfterAdoption(caller, replacing, currentOwner);
-          throw unavailable(error);
+          throw unavailable();
         }
         throw currentOwner.signal.aborted ||
           daemonUnreachableReason(error) !== null
@@ -2753,8 +2711,7 @@ export function createElectronDaemonRouteSessions<C extends RouteSessionClient>(
       stopLeaseActiveListener?.();
       stopLeaseActiveListener = null;
       latestOfferedSession = null;
-      latestOfferedClient = null;
-      latestOfferedLeaseId = null;
+      latestActiveLeaseToken = null;
       sawRetryableFailureSinceLeaseReady = false;
       adoptedListeners.clear();
       inFlightHandoverReattach = null;

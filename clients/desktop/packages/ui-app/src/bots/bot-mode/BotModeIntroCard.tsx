@@ -6,19 +6,15 @@ import { AutopilotConfirm, BotModeGlyph } from './BotModeChoices';
 import { botModeLabel } from './bot-mode-copy';
 
 export interface BotModeIntroCardProps {
-  /** Switch was pressed: the Autopilot confirmation shows. */
+  /** Switch was pressed: the typed AUTOPILOT confirmation shows. */
   readonly confirming: boolean;
   readonly saving: boolean;
   readonly saveFailed: boolean;
-  /** Shows the confirmation. */
+  /** Shows the typed confirmation. */
   readonly onSwitch: () => void;
-  /** The confirmation's Cancel: back to the offer. */
-  readonly onCancel: () => void;
   /** The confirmation's button: saves Autopilot. */
   readonly onConfirm: () => void;
   readonly onNotNow: () => void;
-  /** The × in the corner: ends the card like Not now. */
-  readonly onDismiss: () => void;
   /** Opens the Bot mode dialog. */
   readonly onSettings: () => void;
 }
@@ -26,19 +22,15 @@ export interface BotModeIntroCardProps {
 /**
  * Bot modes release (CAN-10161): shown once in the chat of a Bot whose
  * instructions already let it merge on its own. Switch turns Autopilot on
- * only through the same confirmation as the Bot mode dialog.
- * CAN-10414: a one-off tip among the chat's messages, not a pinned alert,
- * so it carries the accent glyph and a × that ends it.
+ * only through the same typed confirmation as the Bot mode dialog.
  */
 export function BotModeIntroCard({
   confirming,
   saving,
   saveFailed,
   onSwitch,
-  onCancel,
   onConfirm,
   onNotNow,
-  onDismiss,
   onSettings,
 }: BotModeIntroCardProps): JSX.Element {
   return (
@@ -54,8 +46,6 @@ export function BotModeIntroCard({
         saveFailed ? "Couldn't switch to Autopilot. Try again." : undefined
       }
       data-testid="bot-mode-intro"
-      onDismiss={onDismiss}
-      dismissTestId="bot-mode-intro-dismiss"
       actions={
         <>
           <NoticeButton
@@ -91,8 +81,6 @@ export function BotModeIntroCard({
         </span>
         {confirming ? (
           <AutopilotConfirm
-            confirm="button"
-            onCancel={onCancel}
             onConfirm={saving ? null : onConfirm}
             testIdPrefix="bot-mode-intro"
           />

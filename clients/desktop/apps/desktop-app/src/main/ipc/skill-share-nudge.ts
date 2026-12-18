@@ -85,14 +85,13 @@ export function registerSkillShareNudgeHandlers(
   });
   registerIpcHandler<[unknown], IPCResult<PendingSkillShareNudge | null>>(
     SKILL_SHARE_NUDGE_CHANNELS.getPending,
-    async (event, value) => {
+    (event, value) => {
       resolveCaller(event);
       const origin = validateSkillShareNudgeOrigin(value);
       remember(event.sender);
-      // Served by core-daemon (CAN-9911); an outage shows no nudge.
       return {
         success: true,
-        data: await skillShareNudgeState.getPending(origin, event.sender.id),
+        data: skillShareNudgeState.getPending(origin, event.sender.id),
       };
     },
   );

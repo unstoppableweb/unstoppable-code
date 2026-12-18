@@ -82,7 +82,6 @@ import {
   type AccountProxyUsageInventoryEntry,
   type AccountProxyUsageReadResult,
 } from './usage';
-import type { AccountProxyRouteFacts } from './pin-route-facts';
 import {
   clearLocalAccountProxyLeftovers,
   getLocalAccountProxyLaunch,
@@ -195,11 +194,6 @@ interface Snapshot {
   readonly accounts: readonly AccountProxyAccount[];
   readonly usageInventory: readonly AccountProxyUsageInventoryEntry[];
   readonly routing: AccountProxyRouting | null;
-  /**
-   * The routes the server config reports, for per-chat pins (CAN-10365);
-   * absent until a read that included the config.
-   */
-  readonly routeFacts?: AccountProxyRouteFacts;
   readonly error: AccountProxyError | null;
   readonly refreshedAt: number | null;
 }
@@ -955,7 +949,6 @@ async function readServer(
   const now = Date.now();
   let configAccounts: AccountProxyAccount[] = [];
   let routing: AccountProxyRouting | null = null;
-  let routeFacts: AccountProxyRouteFacts | undefined;
   try {
     const config = await requestAccountProxyManagement({
       ...request,
@@ -963,7 +956,6 @@ async function readServer(
     });
     configAccounts = parseAccountProxyConfigAccounts(config.body);
     routing = parseAccountProxyRouting(config.body);
-    routeFacts = routeFactsReader?.(config.body);
   } catch (error) {
     // A server that hides its config answers 404 and still lists signed-in
     // accounts. Any other failure fails the read, so the last good list and
@@ -991,7 +983,6 @@ async function readServer(
       credentialAccounts,
     ),
     routing,
-    ...(routeFacts ? { routeFacts } : {}),
     refreshedAt: now,
   };
 }
@@ -1016,7 +1007,6 @@ async function refreshSnapshot(settings: Settings): Promise<void> {
     accounts: previous?.accounts ?? [],
     usageInventory: previousInventory,
     routing: previous?.routing ?? null,
-    ...(previous?.routeFacts ? { routeFacts: previous.routeFacts } : {}),
     refreshedAt: previous?.refreshedAt ?? null,
     error: errorOf(error),
   });
@@ -1540,23 +1530,6 @@ export function accountProxySettingsSignature(
     : `${signature}:local-stopped`;
 }
 
-/**
- * Whether the proxy routes `harness` on this device by the settings last
- * read, as {@link accountProxyConnectionRouting} decides it; null before the
- * first read. Synchronous, for the session registry.
- */
-export function accountProxyRoutesHarnessNow(
-  harness: AccountProxyHarness,
-): boolean | null {
-  const settings = lastSettings;
-  if (!settings) return null;
-  return (
-    settings.optedIn &&
-    settings.connection !== null &&
-    (harness === 'claude' ? settings.routeClaude : settings.routeCodex)
-  );
-}
-
 /** Fingerprints of client keys the proxy answered 401 or 403 to. */
 const suspectClientKeys = new Set<string>();
 /** How long a client key check result stands before it is checked again. */
@@ -1695,105 +1668,6 @@ export function findAccountProxyAccount(
     snapshot?.accounts.find((account) => account.authIndex === authIndex) ??
     null
   );
-}
-
-let routeFactsReader: ((config: unknown) => AccountProxyRouteFacts) | null =
-  null;
-
-/**
- * Per-chat pins (CAN-10365) are loaded on first use and read the routes out
- * of each server config from then on; until then reads skip them.
- */
-export function setAccountProxyRouteFactsReader(
-  read: (config: unknown) => AccountProxyRouteFacts,
-): void {
-  routeFactsReader = read;
-}
-
-/** The last account list read, with its routes, for per-chat pins. */
-export interface AccountProxyPinSnapshot {
-  readonly connectionId: string;
-  readonly accounts: readonly AccountProxyAccount[];
-  /** Null when the last read couldn't include the server config. */
-  readonly routeFacts: AccountProxyRouteFacts | null;
-  readonly refreshedAt: number | null;
-  /** The last read failed; `accounts` are the ones before it. */
-  readonly failed: boolean;
-}
-
-export function getAccountProxyPinSnapshot(): AccountProxyPinSnapshot | null {
-  const current = snapshot;
-  if (!current) return null;
-  return {
-    connectionId: current.connectionId,
-    accounts: current.accounts,
-    routeFacts: current.routeFacts ?? null,
-    refreshedAt: current.refreshedAt,
-    failed: current.error !== null,
-  };
-}
-
-/**
- * The connection this device sends `harness` work to, by the user's own
- * settings: the proxy is turned on, connected, and used for the harness.
- * Whether it is reachable now is not part of it, so a chat pinned to one of
- * its accounts fails instead of moving elsewhere while it is down.
- */
-export async function accountProxyConnectionRouting(
-  harness: AccountProxyHarness,
-): Promise<AccountProxyConnection | null> {
-  const settings = await readSettings();
-  if (!settings.optedIn || !settings.connection) return null;
-  return (harness === 'claude' ? settings.routeClaude : settings.routeCodex)
-    ? settings.connection
-    : null;
-}
-
-/** The proxy's answer listing the models of one sign-in credential. */
-export async function readAccountProxyCredentialModels(
-  connectionId: string,
-  fileName: string,
-): Promise<unknown> {
-  const startedGeneration = generation;
-  const target = await routingTarget();
-  if (
-    generation !== startedGeneration ||
-    target.connection.id !== connectionId
-  ) {
-    throw new Error('The connection changed. Try again.');
-  }
-  const response = await requestAccountProxyManagement({
-    baseUrl: target.connection.url,
-    managementKey: target.managementKey,
-    method: 'GET',
-    path: `/credentials/models?name=${encodeURIComponent(fileName)}`,
-    signal: generationAbort.signal,
-  });
-  return response.body;
-}
-
-/**
- * Gives one sign-in credential a model prefix, so a request for
- * `<prefix>/<model>` reaches it alone. Only the credential's `prefix` field
- * changes; with prefixes optional it keeps serving unprefixed requests.
- */
-export async function setAccountProxyCredentialPrefix(
-  connectionId: string,
-  authIndex: string,
-  prefix: string,
-): Promise<void> {
-  await applyAccountAction(authIndex, async (target) => {
-    if (target.connection.id !== connectionId) {
-      throw new Error('The connection changed. Try again.');
-    }
-    await requestAccountProxyManagement({
-      baseUrl: target.connection.url,
-      managementKey: target.managementKey,
-      method: 'PATCH',
-      path: '/credentials/fields',
-      body: { name: target.fileName, prefix },
-    });
-  });
 }
 
 interface ManagementTarget {

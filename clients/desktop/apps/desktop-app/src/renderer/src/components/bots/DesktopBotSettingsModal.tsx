@@ -4,6 +4,7 @@
  * person-only Bot settings route and the desktop plugin picker. Plugins save
  * as soon as they change, as the Orchestrator's do; the rest saves with Save.
  */
+import { BRAND } from '@canopy/brand/current';
 import {
   useCallback,
   useEffect,
@@ -63,7 +64,6 @@ import {
   useDesktopBotTriggersEnabled,
 } from '@/lib/bots/desktop-bot-triggers';
 import { useDesktopBotWebhook } from '@/lib/bots/desktop-bot-webhook';
-import { useDesktopBotComputerSetup } from '@/lib/bots/desktop-bot-computer-setup';
 import { useCanopyCloudAccountId } from '@/hooks/useCanopyCloudConnected';
 import { useRemoteControlSubscription } from '@/hooks/useRemoteControlSubscription';
 import {
@@ -289,7 +289,6 @@ function BotTriggersTab({
   readonly slack: ReactNode | null;
 }): JSX.Element {
   const state = useDesktopBotTriggers(botId);
-  const thisComputer = useDesktopBotComputerSetup();
   const webhook = useDesktopBotWebhook(
     botId,
     state.triggers?.webhook?.webhookId ?? null,
@@ -322,9 +321,9 @@ function BotTriggersTab({
       onChange={state.change}
       hasPinnedProjects={hasPinnedProjects}
       repositories={repositories}
+      linearAppUser={BRAND.shortName}
       linear={linear}
       webhook={webhook}
-      thisComputer={thisComputer}
       slack={slack}
       testIdPrefix="bot-settings"
     />

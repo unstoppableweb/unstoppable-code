@@ -1,5 +1,4 @@
 import {
-  hasIpcOperationFailureConflict,
   resolveIpcAppError,
   resolveIpcCoworkFolderMissing,
   resolveIpcOperationFailure,
@@ -4115,10 +4114,6 @@ const canopyApi: CanopyApi = {
       ipcRenderer.invoke(IPC_CHANNELS.accountProxySetRoutingStrategy, request),
     sessionAccounts: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.accountProxySessionAccounts, request),
-    chatPin: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.accountProxyChatPin, request),
-    setChatPin: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.accountProxySetChatPin, request),
     onChanged: (callback) => {
       const handler = (
         _event: Electron.IpcRendererEvent,
@@ -6656,7 +6651,6 @@ if (process.contextIsolated) {
       resolve: resolveIpcAppError,
       resolveCoworkFolderMissing: resolveIpcCoworkFolderMissing,
       resolveOperationFailure: resolveIpcOperationFailure,
-      hasConflictingOperationFailures: hasIpcOperationFailureConflict,
     });
     contextBridge.exposeInMainWorld('platform', exposedPlatform);
     contextBridge.exposeInMainWorld('localPlatform', localPlatform);
@@ -6706,7 +6700,6 @@ if (process.contextIsolated) {
     resolve: resolveIpcAppError,
     resolveCoworkFolderMissing: resolveIpcCoworkFolderMissing,
     resolveOperationFailure: resolveIpcOperationFailure,
-    hasConflictingOperationFailures: hasIpcOperationFailureConflict,
   };
   window.platform = exposedPlatform;
   window.localPlatform = localPlatform;

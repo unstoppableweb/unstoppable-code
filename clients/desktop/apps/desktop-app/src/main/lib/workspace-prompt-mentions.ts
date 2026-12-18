@@ -18,11 +18,10 @@ import {
   type PromptMentionReference,
 } from '@canopy/desktop-shared/lib/prompt-mention-expansion';
 import { getCoworkManagedSubdir } from '@canopy/desktop-shared/node/lib/cowork-managed-dir';
-import { workspaceTextItemsFolder } from '@canopy/core-runtime/node/workspace/workspace-text-item-paths';
 import {
   getBotHomeDirForProjectId,
   getCoworkWorkspaceRootDir,
-  getDataDir,
+  getWorkspacePromptsDir,
 } from './paths';
 import { guardBotEntry } from '../bots/bot-entry-guard';
 import { resolveCoworkWorkspaceId } from './cowork-migration-map';
@@ -37,17 +36,10 @@ function workEntryRoot(projectId: string): string {
     : getCoworkWorkspaceRootDir(resolveCoworkWorkspaceId(projectId));
 }
 
-/**
- * Prompts dir a by-path read is allowed to resolve into, per workspace. A
- * code workspace's prompts are the daemon's store (CAN-9912); this read only
- * confines a path to it and never writes there.
- */
+/** Prompts dir a by-path read is allowed to resolve into, per workspace. */
 function promptsDirForProject(projectId: string): string {
   if (!isWorkEntryWorkspace(projectId)) {
-    const folder = workspaceTextItemsFolder(getDataDir(), projectId, 'prompt');
-    if (folder === null)
-      throw new Error('Prompt path is outside the project prompts directory');
-    return folder;
+    return getWorkspacePromptsDir(projectId);
   }
   return getCoworkManagedSubdir(workEntryRoot(projectId), 'prompts');
 }

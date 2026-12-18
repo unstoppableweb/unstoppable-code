@@ -420,8 +420,9 @@ export function WorktreeManager(): JSX.Element {
   const [isTeardownRetrying, setIsTeardownRetrying] = useState(false);
   /**
    * Open `AddRepoToWorktreeModal` for a specific source worktree. Set by the
-   * worktree action menu's "Add repo" request, cleared on modal close or
-   * after a successful combine.
+   * worktree action menu's "Add repo" entry (forwarded by
+   * `WorktreeItemAdapter`), cleared on modal close or after a successful
+   * combine.
    */
   const [addRepoAdhocContext, setAddRepoAdhocContext] = useState<{
     workspaceId: string;
@@ -429,8 +430,9 @@ export function WorktreeManager(): JSX.Element {
   } | null>(null);
   /**
    * Open `SplitWorkspaceModal` for a specific temporary multi-repo worktree.
-   * Set by the worktree action menu's "Split workspace" request, cleared on
-   * modal close or after a successful split.
+   * Set by the worktree action menu's "Split workspace" entry (forwarded by
+   * `WorktreeItemAdapter`), cleared on modal close or after a successful
+   * split.
    */
   const [splitWorkspaceContext, setSplitWorkspaceContext] = useState<{
     workspaceId: string;

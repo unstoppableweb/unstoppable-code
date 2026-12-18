@@ -80,8 +80,6 @@ import {
   SyncIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 import {
-  lazy,
-  Suspense,
   useEffect,
   useId,
   useMemo,
@@ -97,12 +95,6 @@ import { CloneProgressPrompt } from './CloneProgressPrompt';
 import { CloudAccountRecoveryPrompt } from './CloudAccountRecoveryPrompt';
 import { ResumeQueuePrompt } from './ResumeQueuePrompt';
 import { UpdatePrompt } from './UpdatePrompt';
-
-// Lazy on purpose: the prompt pulls in ~27KB of base64 store-badge artwork plus
-// the `qrcode` encoder, which a lazy boundary keeps off the startup path.
-const MobileAppPrompt = lazy(() =>
-  import('./MobileAppPrompt').then((m) => ({ default: m.MobileAppPrompt })),
-);
 
 /**
  * The sidebar's sign-in failure when neither a cancellation nor an external
@@ -434,9 +426,8 @@ export function SidebarAccountMenu({
         // windows reach their computers from the account menu instead.
         contextRow={<SidebarMachinePicker menuInstantInteractions />}
         // Banner stack in priority order (recovery > checklist > resume queue
-        // > clones > update > mobile app > slot): an unreadable credential
-        // blocks agent work outright, so it outranks an available update or a
-        // credits CTA.
+        // > clones > update > slot): an unreadable credential blocks agent
+        // work outright, so it outranks an available update or a credits CTA.
         footerBanner={
           <>
             <CloudAccountRecoveryPrompt visible={accountReadError} />
@@ -444,9 +435,6 @@ export function SidebarAccountMenu({
             <ResumeQueuePrompt />
             <CloneProgressPrompt />
             <UpdatePrompt />
-            <Suspense fallback={null}>
-              <MobileAppPrompt />
-            </Suspense>
             {footerBanner}
           </>
         }

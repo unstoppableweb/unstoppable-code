@@ -452,21 +452,9 @@ export const CoreWorkspaceSourceStartPageSchema = startPageSchema(false);
  * `core.workspace.cowork.update`'s minor schema revision (CAN-6093): a caller
  * that sends it may save a cloud project's Trash retention
  * (`settings.deletionRetentionDays`) and gets the stored settings back as
- * `cloudSettings`. The web core advertises it; revision 3 includes it.
+ * `cloudSettings`. Only the web core advertises it.
  */
 export const CORE_WORKSPACE_COWORK_UPDATE_SCHEMA_REVISION = 2;
-
-/**
- * Schema revision 3 of `core.workspace.cowork.update` (CAN-10387): no wire
- * change. A core advertising it stamps every Work Entry's recency itself
- * when a save turns Auto Delete on, before deciding, so its client skips its
- * own stamp. It builds on revision 2 (protocol rule 5): such a core accepts
- * `revision: 2` and serves the cloud Trash retention for a project that has
- * one. Only the desktop daemon advertises it; its Cowork projects have no
- * cloud Trash, so it refuses `deletionRetentionDays` as `unserved` and
- * answers no `cloudSettings`.
- */
-export const CORE_WORKSPACE_COWORK_UPDATE_WORK_ENTRY_BASELINE_REVISION = 3;
 
 /**
  * The cap on Cowork presets and on each of their selection lists: the values

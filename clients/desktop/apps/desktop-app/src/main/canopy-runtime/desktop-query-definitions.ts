@@ -45,9 +45,6 @@ const {
   'core.chat.attachmentPreview.bytes': attachmentPreviewBytes,
   // CAN-9910 O3a: owner only, served by the daemon to main's owner session.
   'core.pipeline.definition.metadata.read': pipelineDefinitionMetadataRead,
-  // CAN-9912: only the daemon's core.integration.sourceRepository module
-  // serves this query, on the launching desktop's proven peer session.
-  'core.integration.githubCli.status.read': githubCliStatusRead,
   ...DESKTOP_CANOPY_QUERY_DEFINITIONS
 } = CANOPY_QUERY_DEFINITIONS;
 void codeGraphSnapshotExport;
@@ -56,7 +53,6 @@ void historyList;
 void searchCatalog;
 void attachmentPreviewBytes;
 void pipelineDefinitionMetadataRead;
-void githubCliStatusRead;
 
 const {
   'core.pipeline.execution.queued.list': pipelineExecutionQueuedList,

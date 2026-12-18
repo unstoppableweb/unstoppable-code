@@ -59,10 +59,10 @@ export function changedDefaultPreset(
  * manifest fields; this runs the decision in the daemon so main sends the
  * operation and the daemon reads, decides and commits `workspace.json`.
  *
- * With `workEntryBaseline` (revision 3, CAN-10387) the daemon also stamps the
- * Work Entry Auto Delete baseline on `work-entries.json` before deciding.
- * Legacy-chat plugin-defaults normalization still runs in Electron main
- * before the send: no daemon operation writes those chats yet (CAN-9909).
+ * Pre-decision host effects (Work Entry Auto Delete baseline on
+ * `work-entries.json` and legacy-chat plugin-defaults normalization) still run
+ * in Electron main before the send; the daemon keeps the manifest decision,
+ * keyed receipt, revision check and unknown-field preservation.
  */
 
 const COWORK_FIELDS: ReadonlySet<string> = new Set([
@@ -133,16 +133,6 @@ export interface W5CoworkSettingsIndexReader {
   }>;
 }
 
-/** The Work Entry stamp a save that turns Auto Delete on makes first. */
-export interface W5CoworkWorkEntryBaseline {
-  /** The stored manifest, read without a lock. */
-  readManifest(
-    workspaceId: string,
-  ): Promise<{ authority: string; document?: Record<string, unknown> }>;
-  /** Stamps every Work Entry's `lastTouchedAt`, under the registry lock. */
-  touchAll(workspaceId: string, touchedAt: string): Promise<void>;
-}
-
 export interface W5CoworkSettingsCommandHost extends W5WorkspaceCommandHost<'chat_project_update'> {
   index: W5CoworkSettingsIndexReader;
   manifest: W5WorkspaceManifestEditor;
@@ -155,8 +145,6 @@ export interface W5CoworkSettingsCommandHost extends W5WorkspaceCommandHost<'cha
   normalizePluginSelections: (
     selections: ChatTabPluginSelections,
   ) => ChatTabPluginSelections;
-  /** Absent, nothing is stamped: the client stamps before sending. */
-  workEntryBaseline?: W5CoworkWorkEntryBaseline;
 }
 
 export interface W5CoworkSettingsCommands {
@@ -264,43 +252,6 @@ function isRefusal(error: unknown): boolean {
   return error instanceof W5CoworkSettingsRefusedError;
 }
 
-/** Main's `resolveAutoArchiveDays`: on for an in-range whole day count. */
-function autoDeleteOn(autoArchiveDays: unknown): boolean {
-  return isDayCount(autoArchiveDays, 1);
-}
-
-/**
- * Stamps every Work Entry when the patch turns Auto Delete on against the
- * stored manifest, as main's `prepareCoworkSettingsDaemonSave` did. A manifest
- * that isn't a readable Cowork one stamps nothing: the decision refuses it.
- */
-async function stampAutoDeleteBaseline(
-  baseline: W5CoworkWorkEntryBaseline,
-  workspaceId: string,
-  settings: W5CoworkSettingsPatch,
-): Promise<void> {
-  if (!autoDeleteOn(settings.autoArchiveDays)) return;
-  const read = await baseline.readManifest(workspaceId);
-  const document = read.document;
-  if (read.authority !== 'ok' || document?.type !== 'cowork') return;
-  const stored = document.cowork;
-  if (
-    typeof stored === 'object' &&
-    stored !== null &&
-    'autoArchiveDays' in stored &&
-    autoDeleteOn(stored.autoArchiveDays)
-  )
-    return;
-  try {
-    await baseline.touchAll(workspaceId, new Date().toISOString());
-  } catch (error) {
-    refuse(
-      'activity-unavailable',
-      error instanceof Error ? error.message : String(error),
-    );
-  }
-}
-
 /** `core.workspace.cowork.update` over `host`, for one wire call's principal. */
 export function createW5CoworkSettingsCommands(
   host: W5CoworkSettingsCommandHost,
@@ -319,7 +270,6 @@ export function createW5CoworkSettingsCommands(
     const settings = admitCoworkSettingsPatch(request.settings);
     const resource: W5Resource = { kind: 'workspace', workspaceId };
     const outcome: W5CoworkSettingsUpdateOutcome = { workspaceId };
-    const baseline = host.workEntryBaseline;
     return run(
       {
         operation: 'core.workspace.cowork.update',
@@ -327,13 +277,6 @@ export function createW5CoworkSettingsCommands(
         idempotencyKey: request.idempotencyKey,
         parameters: () => ({ workspaceId, settings }),
         storage: [host.storage.manifest],
-        // Under the reservation, outside the commit's locks (the registry
-        // lock may wait 30 s); a replay never stamps. A refused decision can
-        // still leave fresher recency, as main's stamp did.
-        ...(baseline && {
-          reservedAdmit: () =>
-            stampAutoDeleteBaseline(baseline, workspaceId, settings),
-        }),
       },
       () => Promise.resolve(),
       decodeCoworkSettingsOutcome,

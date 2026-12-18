@@ -3,8 +3,6 @@ import {
   DEVICE_RELAY_CONNECT_PATH,
   DEVICE_RELAY_ERROR_CODES,
   DEVICE_RELAY_LIVE_SHARE_DATA_FRAME_KIND,
-  DEVICE_RELAY_LIVE_SHARE_MAX_PAYLOAD_BYTES,
-  DEVICE_RELAY_MAX_DATA_PAYLOAD_BYTES,
   DEVICE_RELAY_SHUTDOWN_REASON,
   decodeDeviceRelayDataFrame,
   decodeDeviceRelayLiveShareDataFrame,
@@ -182,15 +180,12 @@ export type RelayClientDiagnostic =
       phase: RelayConnectionPhase;
       /** Time since the socket opened, or null if it never did. */
       ageMs: number | null;
-      /** Failed attempts since the last connection that stayed up. */
+      /** Failed attempts since the last ready connection. */
       attempt: number;
     }
   | {
       type: 'connected';
-      /**
-       * Failed attempts before this one since the last connection that
-       * stayed up; a connection closed soon after ready counts as failed.
-       */
+      /** Failed attempts before this one since the last ready connection. */
       attempt: number;
       /**
        * Time since the last ready connection was lost, or null for the first
@@ -321,8 +316,6 @@ const MIN_JITTERED_DELAY_MS = 100;
  */
 const UNAVAILABLE_AFTER_DOWN_MS = 90_000;
 const ATTEMPTS_BEFORE_UNAVAILABLE = 5;
-/** How long a ready connection must last for its close to reset the backoff. */
-const STABLE_CONNECTION_MS = 30_000;
 /**
  * After the relay closes with `shuttingDown` (a deploy or restart), the
  * replacement is usually listening within seconds: retry in this window,
@@ -605,10 +598,6 @@ export class RelayClient implements RelayTransport {
     payload: Uint8Array,
     options?: RelayFrameSendOptions,
   ): boolean | RelayFrameSendFailure {
-    // The relay closes the whole socket on a frame over its limit, taking
-    // every session on it along: refuse it here instead.
-    if (payload.byteLength > DEVICE_RELAY_MAX_DATA_PAYLOAD_BYTES)
-      return options?.includeFailureReason ? 'too-large' : false;
     const socket = this.socket;
     if (!socket || !this.authenticated)
       return options?.includeFailureReason ? 'disconnected' : false;
@@ -638,8 +627,6 @@ export class RelayClient implements RelayTransport {
     viewerDeviceId: string,
     payload: Uint8Array,
   ): true | RelayFrameSendFailure {
-    if (payload.byteLength > DEVICE_RELAY_LIVE_SHARE_MAX_PAYLOAD_BYTES)
-      return 'too-large';
     const socket = this.socket;
     if (!socket || !this.authenticated) return 'disconnected';
     const frame = encodeDeviceRelayLiveShareDataFrame(
@@ -914,6 +901,7 @@ export class RelayClient implements RelayTransport {
           readyMs: readyAt - (this.socketCreatedAt ?? readyAt),
         });
         this.lostReadyAt = null;
+        this.attempt = 0;
         this.cachedTokenFailures = 0;
         this.contested = false;
         this.relayFeatures = message.features ?? [];
@@ -1024,14 +1012,6 @@ export class RelayClient implements RelayTransport {
   }
 
   private handleSocketClosed(close: RelaySocketClose): void {
-    // Only a connection that stayed up starts the backoff over. One the
-    // relay closes soon after ready, for a frame it refuses say, counts as
-    // a failed attempt, so a device that keeps provoking it backs off.
-    if (
-      this.readyAt !== null &&
-      Date.now() - this.readyAt >= STABLE_CONNECTION_MS
-    )
-      this.attempt = 0;
     const policy = this.reconnectPolicy(close);
     // An attempt that never got ready may have failed for its token.
     const tokenFailed = this.readyAt === null;

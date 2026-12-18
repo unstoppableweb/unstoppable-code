@@ -7,7 +7,6 @@ import {
   SHARED_BOT_MAX_ROUTINES,
   type BotShareFixFailure,
 } from '@canopy/protocol/bots';
-import { LINEAR_APP_NAME } from '@canopy/protocol/settings/account-linear-link';
 
 export const BOTS_COPY = {
   sectionLabel: 'Bots',
@@ -18,8 +17,6 @@ export const BOTS_COPY = {
   pageDescription:
     'Orchestrators you name and point at a job. Pin one to a project to keep it close at hand.',
   pageUnavailable: 'Bots are not available right now.',
-  /** The Bots section's row when the registry could not be read. */
-  listFailed: "Couldn't load Bots",
   searchPlaceholder: 'Search Bots',
   resultCount: (count: number): string =>
     `${count} ${count === 1 ? 'Bot' : 'Bots'}`,
@@ -704,61 +701,27 @@ export const BOT_TRIGGERS_COPY = {
   unreadable:
     'Couldn’t save, because this Bot’s settings file couldn’t be read. Try again.',
   saveFailed: 'The change wasn’t saved. Try again.',
-  /** Where triggers can't be changed: web Remote Control (CAN-10466). */
-  readOnly: {
-    title: 'Read-only here',
-    body: 'Change this Bot’s triggers in the app on your computer.',
-    setUpLine: 'Set it up in the app on your computer.',
-    webhookUrlSet: 'A URL is set. Copy it in the app on your computer.',
-    webhookUrlNotSet: 'No URL yet.',
-    off: 'Bot triggers are off on your computer.',
-    unsupported:
-      'Update the app on your computer to see this Bot’s triggers here.',
-  },
-  /** Setting this computer up from the Linear and Webhook tabs (CAN-10271). */
-  thisComputer: {
-    line: 'Linear and webhooks reach your Bots through this computer. Set it up once to continue.',
-    action: 'Set up this computer',
-    busy: 'Setting up…',
-    retry: 'Try again',
-    confirmTitle: 'Set up this computer?',
-    confirmBody: (appName: string, allowsUpdates: boolean): string =>
-      `Your other devices and ${appName} agents can then reach and control this computer, including running commands.${allowsUpdates ? ' Your other devices can also install its app updates.' : ''} You can turn this off in Settings, under Remote control.`,
-    confirm: 'Set up',
-  },
   /** The Linear tab's connection for this computer (CAN-10221). */
   linear: {
     turnOn: 'Turn on',
     connectAgain: 'Connect again',
     connectHere: 'Connect this computer',
     connecting: 'Opening Linear…',
-    /** Stops waiting for the browser (CAN-10457). */
-    cancel: 'Cancel',
     retry: 'Try again',
     signedOut: 'Log in to connect Linear.',
     loadFailed: 'Couldn’t check your Linear connection.',
     unavailable: 'Linear isn’t available for your account.',
-    /** Only where the host can't set this computer up in place. */
     notPaired:
-      'Linear can’t reach this computer yet. Set it up for agents in Settings.',
+      'Linear can’t reach this computer yet. Pair it for agents, then come back.',
     continueInBrowser: 'Finish connecting to Linear in your browser.',
-    /** Around the linked workspace's name, which is shown masked. */
-    connectedTo: ['Connected to ', ' in Linear.'] as const,
-    connectedAnyWorkspace: 'Connected to Linear.',
-    disconnect: 'Disconnect',
-    disconnecting: 'Disconnecting…',
-    disconnectTitle: 'Disconnect Linear?',
-    disconnectBody:
-      'Linear events stop starting your Bots on this computer. You can connect again at any time.',
     needsAttention: 'Your Linear connection needs attention.',
-    /** The Linear app's name in a workspace: its assignee and installs. */
-    appName: LINEAR_APP_NAME,
-    askAdminAnyWorkspace: `Ask a Linear admin to install the ${LINEAR_APP_NAME} app.`,
+    askAdminAnyWorkspace: (appUser: string): string =>
+      `Ask a Linear admin to install the ${appUser} app.`,
     /** Around the workspace's name, which is shown masked. */
-    askAdmin: [
-      `Ask a Linear admin to install the ${LINEAR_APP_NAME} app in `,
+    askAdmin: (appUser: string): readonly [string, string] => [
+      `Ask a Linear admin to install the ${appUser} app in `,
       '.',
-    ] as const,
+    ],
     /** Around the other computer's name, which is shown masked. */
     elsewhere: ['Linear starts Bots on ', '.'] as const,
     moveBody: [
@@ -775,8 +738,6 @@ export const BOT_TRIGGERS_COPY = {
       too_many_attempts:
         'Too many connection attempts. Try again in a few minutes.',
       failed: 'Couldn’t start connecting to Linear. Try again.',
-      not_finished: 'Linear didn’t finish connecting. Try again.',
-      disconnect_failed: 'Couldn’t disconnect Linear. Try again.',
     },
     sharedHandle:
       'Its name has no letters or numbers, so other such Bots share this too.',

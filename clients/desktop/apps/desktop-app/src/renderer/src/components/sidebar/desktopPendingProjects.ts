@@ -49,8 +49,6 @@ const NO_ROWS: readonly SidebarPendingProject[] = [];
  */
 export function useDesktopPendingProjects(
   context: WorkspaceContext | undefined,
-  /** Projects the rail lists: a succeeded clone's row waits for its own. */
-  listedWorkspaceIds: ReadonlySet<string>,
 ): readonly SidebarPendingProject[] {
   const jobs = useCloneJobsStore((state) => state.jobs);
   // First run's projects, added after its dialog closes. They are imported
@@ -62,14 +60,9 @@ export function useDesktopPendingProjects(
       visible
         ? [
             ...onboarding,
-            ...pendingProjectsFromCloneJobs(
-              jobs,
-              ACTIONS,
-              visible,
-              listedWorkspaceIds,
-            ),
+            ...pendingProjectsFromCloneJobs(jobs, ACTIONS, visible),
           ]
         : NO_ROWS,
-    [jobs, onboarding, visible, listedWorkspaceIds],
+    [jobs, onboarding, visible],
   );
 }

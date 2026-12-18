@@ -162,10 +162,6 @@ function DesktopBotModeNudgeBody({
           saving={saving}
           saveFailed={saveFailed}
           onSwitch={(): void => setConfirming(true)}
-          onCancel={(): void => {
-            setConfirming(false);
-            setSaveFailed(false);
-          }}
           onConfirm={confirm}
           onNotNow={(): void => {
             recordBotModeNudgeNotNow(nudge.notNow);

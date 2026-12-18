@@ -11,13 +11,10 @@ import {
   type ReactNode,
 } from 'react';
 import {
-  operationAllowsTryAgain,
-  operationRetryAdviceFor,
   presentAppError,
   type AppError,
   type AppErrorCode,
   type AppErrorDisplayPolicy,
-  type OperationRetryAdvice,
 } from '@canopy/protocol/app-errors';
 
 import { WarningIcon, type AppIcon } from '../icons/AppIcons';
@@ -114,8 +111,7 @@ export interface ErrorBannerProps {
    * Shows a retry action in the notice's actions slot. Pass it only when
    * running the failed step again can fix the failure. An `AppError` shows it
    * for `try_again`, `wait` and defects, never for `start_over` or
-   * `fix_first`, and never when its operation's advice refuses a plain retry
-   * (`operationAllowsTryAgain`).
+   * `fix_first`.
    */
   onRetry?: () => void;
   /**
@@ -331,22 +327,15 @@ function formatDeadline(deadline: number): string {
   ).format(at);
 }
 
-/**
- * Whether a recovery action shows: the recovery allows it and it was passed.
- * A retry also needs the failed operation's consent when it gave advice: a
- * failure it says must never be retried, or whose effects it doesn't know,
- * keeps only its own recovery (CAN-8617). Without advice, as before.
- */
+/** Whether a recovery action shows: the recovery allows it and it was passed. */
 function offersRecovery(
   error: AppError,
-  advice: OperationRetryAdvice | undefined,
   onRetry: (() => void) | undefined,
   onStartOver: (() => void) | undefined,
 ): boolean {
   if (error.recovery === 'start_over') return onStartOver !== undefined;
   return (
     onRetry !== undefined &&
-    (advice === undefined || operationAllowsTryAgain(advice)) &&
     (error.kind === 'defect' ||
       error.recovery === 'try_again' ||
       error.recovery === 'wait')
@@ -356,7 +345,6 @@ function offersRecovery(
 /** `Start over`, or a retry held until a `wait` error's deadline passes. */
 function AppErrorRecoveryAction({
   error,
-  advice,
   deadline,
   due,
   onRetry,
@@ -366,7 +354,6 @@ function AppErrorRecoveryAction({
   starting,
 }: {
   error: AppError;
-  advice: OperationRetryAdvice | undefined;
   deadline: number | undefined;
   due: boolean;
   onRetry: (() => void) | undefined;
@@ -375,7 +362,7 @@ function AppErrorRecoveryAction({
   onStartOver: (() => void) | undefined;
   starting: boolean;
 }): JSX.Element | null {
-  if (!offersRecovery(error, advice, onRetry, onStartOver)) return null;
+  if (!offersRecovery(error, onRetry, onStartOver)) return null;
   if (onStartOver && error.recovery === 'start_over')
     return (
       <NoticeButton
@@ -440,8 +427,6 @@ function AppErrorBanner({
       referenceId === error.referenceId ? error : { ...error, referenceId },
     [error, referenceId],
   );
-  const advice = useMemo(() => operationRetryAdviceFor(error), [error]);
-  const retryAllowed = advice === undefined || operationAllowsTryAgain(advice);
   const deadline = usableDeadline(error);
   const due = useDeadlineReached(deadline);
   // The reference row and its copy control read the shown reference.
@@ -450,7 +435,6 @@ function AppErrorBanner({
   const recoveryAction = (
     <AppErrorRecoveryAction
       error={error}
-      advice={advice}
       deadline={deadline}
       due={due}
       onRetry={onRetry}
@@ -463,7 +447,7 @@ function AppErrorBanner({
   const copyDetails = details ? <CopyDetailsButton details={details} /> : null;
   const report = defect && reportAction ? reportAction(shown) : null;
   const actions =
-    offersRecovery(error, advice, onRetry, onStartOver) ||
+    offersRecovery(error, onRetry, onStartOver) ||
     copyDetails ||
     secondaryAction ||
     primaryAction ||
@@ -478,7 +462,7 @@ function AppErrorBanner({
     ) : undefined;
   const referenceShown = showReference ?? defect;
   const waitLine =
-    deadline !== undefined && !due && retryAllowed ? (
+    deadline !== undefined && !due ? (
       <span>You can try again at {formatDeadline(deadline)}.</span>
     ) : null;
   const detail =

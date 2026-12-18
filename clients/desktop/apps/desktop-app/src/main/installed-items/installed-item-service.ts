@@ -21,7 +21,7 @@ import {
 } from '@canopy/protocol/installed-items';
 import { normalizeMcpServerFile } from '@canopy/execution-engine/types/mcp-servers';
 import { isBuiltInPluginMarketplaceId } from '@canopy/protocol/plugins';
-import { claudeMarketplaceNames } from '@canopy/desktop-shared/node/cursor/inherited-cursor-plugins';
+import { claudeMarketplaceNames } from '../plugins/inherited-cursor-plugins';
 import { resolvePluginInfoPath } from '../plugins/plugin-resolver';
 import {
   createInstalledItemStatusService,
@@ -467,14 +467,13 @@ export const installedItemService = createInstalledItemStatusService({
   parkCodex: uninstallCodexPlugin,
   restoreCodex,
   logError: logMainProcessError,
-  async setMcpEnabled(ref, enabled, validateCurrent, options) {
+  async setMcpEnabled(ref, enabled, validateCurrent) {
     if (ref.kind === 'mcp-config') {
       await setRemoteControlMcpConfigEnabled(
         ref.serverId,
         ref.configId,
         enabled,
         validateCurrent,
-        options,
       );
       return;
     }

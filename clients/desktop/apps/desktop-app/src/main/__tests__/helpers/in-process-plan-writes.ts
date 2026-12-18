@@ -3,8 +3,6 @@ import type * as DaemonPlanReads from '@canopy/core-runtime/node/plans/daemon-pl
 import type * as PlanRecords from '@canopy/core-runtime/plans';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
-  PlanCommentsRefreshParamsSchema,
-  PlanCommentsSaveParamsSchema,
   PlanCreateParamsSchema,
   PlanDeleteParamsSchema,
   PlanRecordWriteParamsSchema,
@@ -28,11 +26,7 @@ import * as resolveWorktree from '../../lib/resolve-worktree';
  *       .inProcessPlanWriteRoute(),
  *   );
  */
-export function inProcessPlanWriteRoute(
-  /** The shared plan's Cloud comment threads a comment refresh reads. */
-  pullComments: (remoteId: string) => Promise<unknown> = () =>
-    Promise.reject(new Error('No Cloud in this golden.')),
-): typeof PlanWriteRoute {
+export function inProcessPlanWriteRoute(): typeof PlanWriteRoute {
   let daemon!: {
     plans: typeof CorePlans;
     reads: typeof DaemonPlanReads;
@@ -57,16 +51,10 @@ export function inProcessPlanWriteRoute(
     resolveWorktree.resolveTrackedPlansFilePath(projectId, worktreeId);
   const writer = daemon.reads.createTrackedPlanWriter({
     statePath,
-    // Admitted as the daemon admits a write: the comment merges' custody
-    // check runs right before it, and marks that it wrote.
-    engineFor: (_admission, check) =>
+    engineFor: () =>
       daemon.plans.createPlanEngine({
         statePath,
         onContentChange: daemon.records.withContentDerivedFields,
-        admit: async (): Promise<() => void> => {
-          await check?.();
-          return (): void => undefined;
-        },
       }),
   });
   async function send<T>(run: () => Promise<T>): Promise<T> {
@@ -86,18 +74,6 @@ export function inProcessPlanWriteRoute(
     }
   }
   const wire = (value: unknown): unknown => JSON.parse(JSON.stringify(value));
-  type Read = Awaited<ReturnType<DaemonPlanReads.SharedCommentsSource['pull']>>;
-  /** Kept by a prefetch, for the next refresh of its shared plan. */
-  const kept = new Map<string, Promise<Read>>();
-  const read = async (remoteId: string): Promise<Read> => {
-    const order = daemon.reads.nextCommentRefreshOrder();
-    const answer = wire(await pullComments(remoteId));
-    return {
-      threads: Reflect.get(Object(answer), 'commentThreads'),
-      order,
-      assertCustody: (): Promise<void> => Promise.resolve(),
-    };
-  };
   return {
     DAEMON_PLAN_WRITE_PLATFORMS: { darwin: true, linux: true, win32: true },
     createPlanOnDaemon: (params) =>
@@ -109,32 +85,6 @@ export function inProcessPlanWriteRoute(
     writePlanRecordOnDaemon: (params) =>
       send(() =>
         writer.recordWrite(PlanRecordWriteParamsSchema.parse(wire(params))),
-      ),
-    saveCommentsOnDaemon: (params) =>
-      send(() =>
-        writer.commentsSave(PlanCommentsSaveParamsSchema.parse(wire(params))),
-      ),
-    refreshCommentsOnDaemon: (params, accountId) =>
-      send(() =>
-        writer.commentsRefresh(
-          PlanCommentsRefreshParamsSchema.parse(wire(params)),
-          {
-            pull: (remoteId, keep) => {
-              // Kept per account, as the daemon keeps them.
-              const key = `${accountId ?? ''}\0${remoteId}`;
-              if (keep) {
-                const pending = read(remoteId);
-                kept.set(key, pending);
-                pending.catch(() => kept.delete(key));
-                return pending;
-              }
-              const taken = kept.get(key);
-              kept.delete(key);
-              return taken ?? read(remoteId);
-            },
-            assertPushCustody: (): Promise<void> => Promise.resolve(),
-          },
-        ),
       ),
   };
 }

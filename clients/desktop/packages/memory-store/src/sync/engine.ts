@@ -792,8 +792,6 @@ export class MemorySyncEngine {
   private readonly firstEnables = new Map<string, PendingFirstEnable>();
   /** A pending re-enable's deleted copy this engine serves, by scope key. */
   private readonly retiredServed = new Map<string, string>();
-  /** A re-enable's retired source this engine holds in the run registry. */
-  private readonly retiredReserved = new Set<string>();
   private readonly scopeStatus = new Map<string, MemorySyncScopeStatus>();
   /** Consolidation runs in a row that ended worth retrying, by scope key. */
   private readonly consolidationRetries = new Map<string, number>();
@@ -3277,8 +3275,6 @@ export class MemorySyncEngine {
           };
         } finally {
           endLocalMemoryConsolidationRun(reserved);
-          if (this.retiredReserved.delete(preview.sourceDir))
-            endLocalMemoryConsolidationRun(preview.sourceDir);
         }
       },
     );
@@ -3460,37 +3456,24 @@ export class MemorySyncEngine {
    * enable sending it is done. Its new place is recorded first, so a
    * failure or a quit at any later step still finds it.
    */
-  private async retireDeletedReplica(
-    scope: MemoryScopeRef,
-  ): Promise<string | null> {
+  private async retireDeletedReplica(scope: MemoryScopeRef): Promise<string> {
     const dir = this.scopeDir(scope);
     const name = `${new Date(this.now()).toISOString().replace(/[:.]/g, '-')}-${basename(dir)}`;
+    await mkdir(this.retiredDir, { recursive: true });
+    await writeMemoryFileAtomically(
+      this.retiredDir,
+      this.retiredSourceRecord(scope),
+      `${JSON.stringify({ version: 1, dir: name })}\n`,
+    );
+    this.options.registry.unregisterDir(dir);
     const retired = join(this.retiredDir, name);
-    // The memory sent is reserved where it moves before it is served there,
-    // so no restore or run of the retired copy starts while it is sent
-    // (CAN-9910 MS(b)); the apply releases it when it settles.
-    if (!beginLocalMemoryConsolidationRun(retired, 'first_enable')) return null;
-    this.retiredReserved.add(retired);
     try {
-      await mkdir(this.retiredDir, { recursive: true });
-      await writeMemoryFileAtomically(
-        this.retiredDir,
-        this.retiredSourceRecord(scope),
-        `${JSON.stringify({ version: 1, dir: name })}\n`,
-      );
-      this.options.registry.unregisterDir(dir);
-      try {
-        await rename(dir, retired);
-      } catch (error) {
-        await rm(this.retiredSourceRecord(scope), { force: true });
-        throw error;
-      } finally {
-        await this.registerReplica(scope);
-      }
+      await rename(dir, retired);
     } catch (error) {
-      if (this.retiredReserved.delete(retired))
-        endLocalMemoryConsolidationRun(retired);
+      await rm(this.retiredSourceRecord(scope), { force: true });
       throw error;
+    } finally {
+      await this.registerReplica(scope);
     }
     return retired;
   }
@@ -3602,22 +3585,15 @@ export class MemorySyncEngine {
       await this.markFirstEnableDone(scope, done);
       return 'done';
     }
-    // The source stays reserved through the cutover (CAN-9910 MS(b)): no
-    // consolidation, rebuild or restore of it starts while its late notes
-    // go into the replica and the scope moves to it.
-    if (!beginLocalMemoryConsolidationRun(sourceDir, 'first_enable')) {
+    if (isLocalMemoryConsolidationRunning(sourceDir)) {
       return { kind: 'retry', code: 'memory_busy' };
     }
-    try {
-      await this.finishAppliedFirstEnable(
-        scope,
-        state.binding,
-        { ...reviewed, sourceDir },
-        done,
-      );
-    } finally {
-      endLocalMemoryConsolidationRun(sourceDir);
-    }
+    await this.finishAppliedFirstEnable(
+      scope,
+      state.binding,
+      { ...reviewed, sourceDir },
+      done,
+    );
     return 'done';
   }
 
@@ -3677,9 +3653,7 @@ export class MemorySyncEngine {
         // The deleted copy is the memory being sent: it moves aside now,
         // after the cloud scope was checked, and stays this device's memory
         // until the first enable is done.
-        const retired = await this.retireDeletedReplica(scope);
-        if (retired === null) return { ok: false, code: 'memory_busy' };
-        preview.sourceDir = retired;
+        preview.sourceDir = await this.retireDeletedReplica(scope);
       } else if (existing.binding.scopeId !== record.scopeId) {
         // An earlier try's replica of a cloud scope that is gone holds only
         // copies; it moves aside so this one starts clean.

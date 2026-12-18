@@ -62,7 +62,6 @@ export function registerPluginIpcWriteOutageSuite(): void {
       inventoryRefreshes: 0,
       shareRecordError: null as Error | null,
       hold: 'none' as string,
-      params: [] as unknown[],
     };
     const modules = [
       '../../ipc/register',
@@ -110,16 +109,10 @@ export function registerPluginIpcWriteOutageSuite(): void {
                     schemaRevisions: new Map([
                       // Revision 3 serves callerless imports too.
                       ['core.catalog.plugin.installExternal', 3],
-                      // CAN-9911 A2: the add takes `fromShare`.
-                      ['core.catalog.pluginMarketplace.add', 3],
                     ]),
                   },
-                  instruction: (
-                    _operation: string,
-                    params: unknown,
-                  ): Promise<unknown> => {
+                  instruction: (): Promise<unknown> => {
                     state.sent += 1;
-                    state.params.push(params);
                     return Promise.reject(
                       state.mode === 'lease_lapsed'
                         ? new CanopyOperationError({
@@ -179,12 +172,10 @@ export function registerPluginIpcWriteOutageSuite(): void {
           scheduleSelectionRefsPruneForMarketplace: (): void => {
             state.prunes += 1;
           },
-          recordSharedPluginRefs: (): Promise<void> => {
-            if (state.shareRecordError)
-              return Promise.reject(state.shareRecordError);
-            state.ran.push('recordShare');
-            return Promise.resolve();
-          },
+          recordSharedPluginRefs: (): Promise<void> =>
+            state.shareRecordError
+              ? Promise.reject(state.shareRecordError)
+              : Promise.resolve(),
           // A bridge's in-process install reads main's cached source first;
           // with none cached it refuses there, before installing.
           loadMarketplacesForPresentation: (): Promise<object> => {
@@ -266,7 +257,6 @@ export function registerPluginIpcWriteOutageSuite(): void {
       state.inventoryRefreshes = 0;
       state.shareRecordError = null;
       state.hold = 'none';
-      state.params = [];
     });
 
     const CALLS: ReadonlyArray<
@@ -694,24 +684,7 @@ export function registerPluginIpcWriteOutageSuite(): void {
       },
     );
 
-    it('CAN-9911 A2: sends a share add to the daemon, and records it in main only when main runs the add', async () => {
-      state.mode = 'hostDeclined';
-      await expect(
-        Promise.resolve(
-          invoke(PLUGINS_CHANNELS.ADD, WINDOW, 'acme/market', SHARE_REF),
-        ),
-      ).resolves.toEqual({ success: false, error: MAIN_RAN });
-      expect(state.sent).toBe(1);
-      expect(state.params).toEqual([
-        expect.objectContaining({ repo: 'acme/market', fromShare: SHARE_REF }),
-      ]);
-      // The hand-back's in-process add records the ref before it fetches.
-      expect(state.ran).toEqual(['recordShare', 'addMarketplace']);
-    });
-
     it('a first-time fromShare add keeps genuine publication failures and uncertain outcomes distinct from outages', async () => {
-      // A daemon without the add's revision 3: main records, then adds.
-      state.mode = 'unadvertised';
       const genuine = new Error('Plugin catalog changed during discovery.');
       state.shareRecordError = genuine;
       await expect(
@@ -987,33 +960,9 @@ export function registerPluginIpcWriteOutageSuite(): void {
           '../../canopy-runtime/electron-daemon-access',
           '../../lib/daemon-catalog-cache-route',
           '../../lib/preferences-store',
-          '../../lib/daemon-plugin-write-route',
         ];
         try {
           await jest.isolateModulesAsync(async () => {
-            // CAN-9911 A2: a daemon before the add's revision 3 leaves the
-            // share's add to main, which records the ref first.
-            jest.doMock(isolatedModules[5], () => {
-              const actual = jest.requireActual<typeof Writes>(
-                isolatedModules[5],
-              );
-              return {
-                ...actual,
-                daemonPluginWriteRoute: actual.createDaemonPluginWriteRoute({
-                  platform: 'win32',
-                  reachable: () => true,
-                  onFallback: () => undefined,
-                  session: () =>
-                    Promise.resolve({
-                      signal: new AbortController().signal,
-                      manifest: {
-                        has: (): boolean => true,
-                        schemaRevisions: new Map(),
-                      },
-                    } as unknown as Writes.DaemonPluginWriteClient),
-                }),
-              };
-            });
             jest.doMock(isolatedModules[0], () => ({
               registerIpcHandler: (ch: string, fn: Handler): void => {
                 localHandlers.set(ch, fn);

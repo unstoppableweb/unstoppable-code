@@ -1,5 +1,4 @@
 import { selectModelOption } from './model-selection-fixture.mjs';
-import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -315,8 +314,6 @@ test('restores a resolved Sonnet chat as native Sonnet with subscription billing
 const PROXY_MARKER = 'Canopy-CPROXYROUTE';
 const PROXY_FIRST_REPLY = 'Served through the account proxy';
 const PROXY_SECOND_REPLY = 'Still on the same proxy account';
-const PROXY_PINNED_REPLY = 'Served by the pinned account';
-const PROXY_DIRECT_REPLY = 'Served by the Claude login';
 
 async function sendTurn(window, panel, text, reply) {
   const composer = window.getByRole('textbox').first();
@@ -349,15 +346,8 @@ test('a Claude chat uses the account proxy over its default proxy and records th
       steps: [
         { text: PROXY_FIRST_REPLY, stopReason: 'end_turn' },
         { text: PROXY_SECOND_REPLY, stopReason: 'end_turn' },
-        { text: PROXY_PINNED_REPLY, stopReason: 'end_turn' },
-        { text: PROXY_DIRECT_REPLY, stopReason: 'end_turn' },
       ],
     },
-  });
-  // Claude is signed in on this computer, so the chat can choose it.
-  const authKey = `account-proxy-routing-${randomUUID()}`;
-  await registerScenario(DEFAULT_MOCK_BASE_URL, authKey, {
-    authUsage: { scenario: 'authed-low-usage' },
   });
   const proxy = await startFakeAccountProxy({
     upstreamUrl: DEFAULT_MOCK_BASE_URL,
@@ -375,7 +365,7 @@ test('a Claude chat uses the account proxy over its default proxy and records th
     }),
   );
   const { electronApp } = await withBundledBinaryOverridesScrubbed(() =>
-    launchCanopy({ userDataDir, env: { CANOPY_MOCK_API_KEY: authKey } }),
+    launchCanopy({ userDataDir }),
   );
   try {
     const window = await electronApp.firstWindow();
@@ -508,81 +498,6 @@ test('a Claude chat uses the account proxy over its default proxy and records th
     await panel.getByTestId('usage-indicator').click();
     await expect(window.getByTestId('usage-indicator-popover')).toBeVisible();
     await expect(accounts).toContainText('100% of turns');
-    await window.keyboard.press('Escape');
-
-    // A chat pinned to an account this chat never used sends its next turn
-    // to that account alone, through the account's own model prefix, and
-    // the popover keeps showing the choice (CAN-10365). The popover reads
-    // account-proxy:chat-pin and its Pin action sends account-proxy:set-chat-pin.
-    await test.step('pinning a never-used proxy account routes the chat to it', async () => {
-      const teamKey = proxy.state.config['api-keys'].claude[0];
-      teamKey.prefix = 'team-key';
-      const reconnected = await window.evaluate(
-        ({ url, key }) =>
-          window.api.accountProxy.connect({ url, managementKey: key }),
-        { url: proxy.url, key: FAKE_PROXY_MANAGEMENT_KEY },
-      );
-      expect(reconnected.ok).toBe(true);
-      const keyIndex = teamKey.keys[0].auth_index;
-      await panel.getByTestId('usage-indicator').click();
-      const card = accounts
-        .getByTestId('usage-indicator-account')
-        .filter({ hasText: 'team-key' });
-      const pin = card.getByTestId('usage-indicator-account-pin');
-      await expect(pin).toHaveAttribute('aria-pressed', 'false', {
-        timeout: 30_000,
-      });
-      await pin.click();
-      await expect(pin).toHaveAttribute('aria-pressed', 'true', {
-        timeout: 30_000,
-      });
-      await expect(
-        accounts.getByTestId('usage-indicator-account-routing'),
-      ).toContainText('Pinned to team-key');
-      await window.keyboard.press('Escape');
-      const before = proxy.modelRequests.length;
-      await sendTurn(
-        window,
-        panel,
-        `[${PROXY_MARKER}] Third turn.`,
-        PROXY_PINNED_REPLY,
-      );
-      const pinned = proxy.modelRequests
-        .slice(before)
-        .filter((entry) => entry.path.split('?')[0] === '/v1/messages');
-      expect(pinned.length).toBeGreaterThanOrEqual(1);
-      for (const entry of pinned) {
-        expect(entry.authIndex).toBe(keyIndex);
-        expect(entry.requestedModel).toMatch(/^team-key\//);
-      }
-    });
-
-    // The same popover offers the computer's own Claude login for this
-    // chat only (CAN-10320): choosing it replaces the pin, and the chat's
-    // next turn starts a session without the proxy, so nothing reaches it.
-    await test.step('choosing the Claude login takes the chat off the proxy', async () => {
-      await panel.getByTestId('usage-indicator').click();
-      const direct = accounts.getByTestId('usage-indicator-account-direct');
-      await expect(direct).toBeEnabled({ timeout: 30_000 });
-      await direct.click();
-      await expect(direct).toBeChecked({ timeout: 30_000 });
-      await expect(
-        accounts.getByTestId('usage-indicator-account-routing'),
-      ).toContainText('Using Claude login');
-      await window.keyboard.press('Escape');
-      const before = proxy.modelRequests.length;
-      await sendTurn(
-        window,
-        panel,
-        `[${PROXY_MARKER}] Fourth turn.`,
-        PROXY_DIRECT_REPLY,
-      );
-      expect(
-        proxy.modelRequests
-          .slice(before)
-          .filter((entry) => entry.path.split('?')[0] === '/v1/messages'),
-      ).toHaveLength(0);
-    });
   } finally {
     await closeCanopy(electronApp, userDataDir);
     await proxy.close();

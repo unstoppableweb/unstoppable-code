@@ -305,13 +305,11 @@ export interface ApprovalSessionHandle {
   /**
    * The Bot mode refusal for one Claude-shaped tool call of this session's
    * chat (CAN-10173), or null to proceed. Bound to the chat and folder the
-   * session was created for; see `bindBotModeToolRefusal`. With a
-   * `toolUseId`, a call the mode holds becomes an approval request.
+   * session was created for; see `bindBotModeToolRefusal`.
    */
   botModeToolRefusal(
     tool: string,
     input: unknown,
-    toolUseId?: string,
   ): Promise<string | null> | null;
   dispose(): void;
 }

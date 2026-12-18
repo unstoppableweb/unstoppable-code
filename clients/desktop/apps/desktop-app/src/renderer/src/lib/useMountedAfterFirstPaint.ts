@@ -7,7 +7,7 @@
  * old page stayed on screen until all of it was built. With this hook a
  * surface draws its frame in the first frame after the click and its heavy
  * content in the task right after that paint, which every content gated here
- * shares. Offscreen rows may wait for the following paint.
+ * shares, so it arrives in one commit and one frame.
  *
  * Only new content waits: content already shown renders at once, and content
  * that was never deferred keeps rendering at once.
@@ -95,19 +95,11 @@ function drawsFrames(): boolean {
  * renders without it in that commit and with it right after that commit's
  * frame is drawn; content first shown while it is `false` mounts at once, as
  * before. Once mounted for a key it stays mounted, whatever `deferContent`
- * says later, until the key changes. For a second batch, wait for the first
- * to commit, then check whether it can stand alone for a paint.
+ * says later, until the key changes.
  */
 export function useMountedAfterFirstPaint(
   contentKey: string,
   deferContent: boolean,
-  {
-    waiting,
-    canDefer,
-  }: {
-    waiting?: boolean;
-    canDefer?: () => boolean;
-  } = {},
 ): boolean {
   const defer = deferContent && drawsFrames();
   const [mountedKey, setMountedKey] = useState<string | null>(
@@ -120,23 +112,8 @@ export function useMountedAfterFirstPaint(
   // Queued while committing, not from a passive effect: React may run those
   // after the frame, and the wait would then miss the very next paint.
   useLayoutEffect(() => {
-    if (mounted || waiting) return undefined;
-    const mount = (): void => setMountedKey(contentKey);
-    const cancel = afterNextPaint(mount);
-    if (!canDefer) return cancel;
-
-    // Child layout effects can still change row heights in this commit.
-    // Recheck after those updates and before paint. Fill any gap now.
-    const frame = window.requestAnimationFrame(() => {
-      if (!canDefer()) {
-        cancel();
-        flushSync(mount);
-      }
-    });
-    return (): void => {
-      window.cancelAnimationFrame(frame);
-      cancel();
-    };
-  }, [mounted, contentKey, waiting, canDefer]);
+    if (mounted) return undefined;
+    return afterNextPaint(() => setMountedKey(contentKey));
+  }, [mounted, contentKey]);
   return mounted;
 }

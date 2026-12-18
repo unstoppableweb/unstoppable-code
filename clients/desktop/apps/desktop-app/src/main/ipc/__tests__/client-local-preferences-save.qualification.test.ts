@@ -5142,7 +5142,6 @@ describe('core.config.update outage matrix for window and agent callers (CAN-991
       if (outage === 'unreachable') return Promise.reject(unreachable);
       return Promise.resolve({
         instruction,
-        query: () => Promise.reject(new Error('not a query')),
         manifest: { has: (): boolean => true },
         signal: new AbortController().signal,
       });

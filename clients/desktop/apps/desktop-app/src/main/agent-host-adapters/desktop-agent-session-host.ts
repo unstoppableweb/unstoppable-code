@@ -25,10 +25,6 @@ declare module '@canopy/core-runtime/node/agent/session' {
 }
 import { previewAccountProxySessionRoute } from '../account-proxy/routing';
 import { accountProxySettingsSignature } from '../account-proxy/service';
-import {
-  accountProxyChatUsesNativeSignIn,
-  prepareAccountProxyChatRoutes,
-} from '../account-proxy/chat-pins-lazy';
 import { workerProviderRuntimeFor } from '../agent-runs/worker-provider-runtimes';
 import { getChatSecretStore } from '../agent-secrets/chat-secret-store';
 import { ChatSecretStorageBackstop } from '../agent-secrets/storage-redaction';
@@ -142,8 +138,6 @@ export function createDesktopAgentSessionHostPort(
       return checkModelGatewayRoute;
     },
     accountProxySettingsSignature,
-    prepareAccountProxyChatRoutes,
-    accountProxyChatUsesNativeSignIn,
     previewAccountProxySessionRoute,
     allowsAutomaticCall,
     captureSessionWorkOwner,

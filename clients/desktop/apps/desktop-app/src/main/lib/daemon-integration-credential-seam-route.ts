@@ -29,7 +29,6 @@ import {
 import {
   daemonUnreachableReason,
   markUnreachable,
-  type ElectronDaemonSession,
 } from '../canopy-runtime/electron-daemon-connection';
 import {
   getElectronDaemonConnections,
@@ -64,33 +63,25 @@ export interface IntegrationCredentialDaemonRoute {
 
 const owner = new AbortController();
 
-/**
- * The session itself, for a stream main keeps open across daemon restarts
- * (the shared-run comment events, CAN-10301 A2): its lease reconnects.
- */
-export async function getIntegrationCredentialSession(): Promise<
-  ElectronDaemonSession<ElectronDaemonClient>
-> {
+async function getSession(): Promise<ElectronDaemonClient> {
   let authorityId: string;
   try {
     ({ authorityId } = await getElectronDaemonFilesContext());
   } catch (error) {
     throw markUnreachable(error, 'host_unavailable');
   }
-  return getElectronDaemonConnections().get(
-    {
-      principalId: 'local-desktop-user',
-      clientInstanceId: 'electron-main:integration-credential',
-      authorityId,
-      interfaceKind: 'desktop',
-      grants: [CORE_INTEGRATION_GRANTS.write],
-    },
-    owner.signal,
-  );
-}
-
-async function getSession(): Promise<ElectronDaemonClient> {
-  return (await getIntegrationCredentialSession()).client;
+  return (
+    await getElectronDaemonConnections().get(
+      {
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'electron-main:integration-credential',
+        authorityId,
+        interfaceKind: 'desktop',
+        grants: [CORE_INTEGRATION_GRANTS.write],
+      },
+      owner.signal,
+    )
+  ).client;
 }
 
 function retryFor(

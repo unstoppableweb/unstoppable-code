@@ -17,7 +17,7 @@ import {
   type CapturedWorktreeKeys,
 } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { removeEntryCost } from '../cost-index/lifecycle';
-import { getCodeGraphWorktreeLifecycle } from '@canopy/desktop-shared/node/code-graph/lifecycle';
+import { getCodeGraphWorktreeService } from '@canopy/desktop-shared/node/code-graph/service';
 import { cancelBuild } from '../code-graph/build-runner';
 import {
   cancelCodeGraphReads,
@@ -343,7 +343,7 @@ function buildCleanupTasks(
             DAEMON_DOMAIN_IDS.codeGraph,
           ) ?? (await import('../code-graph/daemon-code-graph-route'))
         ).drainDaemonCodeGraphWorktree(projectId, worktreeId);
-        await getCodeGraphWorktreeLifecycle().closeWorktree(
+        await getCodeGraphWorktreeService().closeWorktree(
           projectId,
           worktreeId,
         );

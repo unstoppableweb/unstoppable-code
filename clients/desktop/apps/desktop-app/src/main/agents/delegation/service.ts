@@ -1772,16 +1772,14 @@ async function actorFor(
     const [
       { migrateDelegateWatchersToNotices },
       { getAppAdvisorWatcherService },
-      botEffects,
+      { resolveBotEffectTarget, runSystemMaintenanceEffect },
     ] = await Promise.all([
       import('./notice-migration'),
       loadAppAdvisorWatchers(),
       loadBotEffectAdmission(),
     ]);
     const watcherService = getAppAdvisorWatcherService();
-    const maintenance = botEffects.resolveBotEffectTarget({
-      kind: 'system_maintenance',
-    });
+    const maintenance = resolveBotEffectTarget({ kind: 'system_maintenance' });
     const records = await Promise.all(
       Array.from(noticeRecords.values()).map(async (record) => {
         const base = {
@@ -1810,7 +1808,7 @@ async function actorFor(
             worktreeId: options.worktreeId,
           }),
         remove: (ids) =>
-          botEffects.runSystemMaintenanceEffect(maintenance.target, () =>
+          runSystemMaintenanceEffect(maintenance.target, () =>
             watcherService.removeLegacyDelegateWatchers(ids, {
               maintenance: maintenance.target,
             }),

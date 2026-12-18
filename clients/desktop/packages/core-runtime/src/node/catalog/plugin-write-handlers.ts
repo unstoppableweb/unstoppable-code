@@ -468,9 +468,6 @@ export function createCoreCatalogPluginWriteHandlers(
         await runAddMarketplace(params, context, (host) =>
           host.addMarketplace({
             repo,
-            ...(params.fromShare !== undefined && {
-              fromShare: params.fromShare,
-            }),
             operation: operationRef(params, context),
           }),
         ),

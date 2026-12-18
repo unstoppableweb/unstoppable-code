@@ -192,11 +192,9 @@ type CapsuleButtonProps = CapsuleButtonBaseProps &
         /**
          * Nest the control's corners inside the row it sits 2px inside:
          * `nested` for a sidebar row (10px), `nested-menu` for a menu or
-         * picker row (8px), `nested-banner` for a 24px control 2px inside a
-         * 28px sidebar banner (row radius minus 2px), so the two curves stay
-         * parallel: inner radius = outer radius - inset.
+         * picker row (8px), so the two curves stay parallel.
          */
-        iconShape?: 'default' | 'nested' | 'nested-menu' | 'nested-banner';
+        iconShape?: 'default' | 'nested' | 'nested-menu';
         /** Accessible name required for icon-only controls. */
         'aria-label': string;
         /** An icon-only control names its shortcut in its tooltip instead. */
@@ -206,7 +204,7 @@ type CapsuleButtonProps = CapsuleButtonBaseProps &
     | {
         iconOnly?: false;
         /** Sidebar text actions share the nested corners of adjacent icons. */
-        iconShape?: 'default' | 'nested' | 'nested-menu' | 'nested-banner';
+        iconShape?: 'default' | 'nested' | 'nested-menu';
         /**
          * The keys that perform this action (`formatShortcut(id)`: `⌘P`,
          * `Ctrl P`), drawn inside the button after its label as one filled
@@ -361,10 +359,6 @@ const VARIANT_CLASS_NAMES: Record<ButtonVariant, string> = {
  * 2026-11-30). `stateFill={false}` picks it.
  */
 const GHOST_WITHOUT_STATE_FILL_CLASS_NAME = `bg-transparent fg-secondary hover:bg-subtle hover:fg-primary not-disabled:aria-expanded:bg-subtle not-disabled:aria-expanded:fg-primary not-disabled:aria-pressed:fg-primary not-disabled:aria-checked:fg-primary ${DISABLED_NO_FILL_CLASS_NAME} aria-busy:data-[busy-appearance=preserved]:fg-secondary`;
-
-/** A sidebar banner's row corner minus the control's 2px inset. */
-const NESTED_BANNER_RADIUS_CLASS_NAME =
-  'rounded-[max(0px,calc(var(--radius-row)-2px))]';
 
 /** A menu or picker row's 8px corner minus the control's 2px inset. */
 const NESTED_MENU_RADIUS_CLASS_NAME = 'rounded-[calc(var(--radius-md)-2px)]';
@@ -588,7 +582,7 @@ export function buttonClassName({
   multiline?: boolean;
   iconOnly?: boolean;
   leadingIcon?: boolean;
-  iconShape?: 'default' | 'nested' | 'nested-menu' | 'nested-banner';
+  iconShape?: 'default' | 'nested' | 'nested-menu';
   groupHover?: boolean;
   pressedHover?: boolean;
   quietWhenDisabled?: boolean;
@@ -611,9 +605,7 @@ export function buttonClassName({
       ? nestedIconButtonRadiusClassName(size)
       : iconShape === 'nested-menu'
         ? NESTED_MENU_RADIUS_CLASS_NAME
-        : iconShape === 'nested-banner'
-          ? NESTED_BANNER_RADIUS_CLASS_NAME
-          : SIZE_RADIUS_CLASS_NAMES[size];
+        : SIZE_RADIUS_CLASS_NAMES[size];
   const contentSizeClassName = iconOnly
     ? contentWidth
       ? 'px-0'

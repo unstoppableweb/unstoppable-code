@@ -27,10 +27,7 @@ import * as speedPolicy from './speed-policy';
 import * as speedRouteContext from './speed-route-context';
 import * as transcriptSeed from './transcript-seed';
 
-/** Seeds are core-daemon's to write (CAN-9909 P4a); the host routes them. */
-export function createCodexProviderRuntime(
-  publishSeed: CodexProviderRuntimePort['publishCodexReconstructionSeed'],
-): CodexProviderRuntimePort {
+export function createCodexProviderRuntime(): CodexProviderRuntimePort {
   return {
     // codex-worker-runtime
     onCodexWorkerRuntimeReplaced:
@@ -120,7 +117,8 @@ export function createCodexProviderRuntime(
       mcpLauncherCommand.resolveDesktopCodexMcpLauncher,
 
     // reconstruction-seed-store
-    publishCodexReconstructionSeed: publishSeed,
+    publishCodexReconstructionSeed:
+      reconstructionSeedStore.publishCodexReconstructionSeed,
     readCodexReconstructionSeed:
       reconstructionSeedStore.readCodexReconstructionSeed,
 

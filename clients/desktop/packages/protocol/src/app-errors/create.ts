@@ -18,11 +18,6 @@ import {
   AppErrorTimestampSchema,
 } from './primitives';
 import { createErrorReferenceId, type ErrorRandomBytes } from './reference-id';
-import {
-  attachOperationRetryAdvice,
-  operationRetryAdviceFor,
-  readOperationRetryAdvice,
-} from './retry-advice';
 import { AppErrorSchema, type AppError } from './types';
 
 const OptionsSchema = z
@@ -151,10 +146,7 @@ function restoredIpcAppError(value: unknown): AppError | undefined {
   if (carried === undefined) return undefined;
   try {
     const parsed = AppErrorSchema.safeParse(carried);
-    if (!parsed.success) return undefined;
-    // The re-parse drops advice a host attached to the shape it restored.
-    attachOperationRetryAdvice(parsed.data, operationRetryAdviceFor(carried));
-    return parsed.data;
+    return parsed.success ? parsed.data : undefined;
   } catch {
     return undefined;
   }
@@ -182,11 +174,7 @@ export function toAppError(
 ): AppError | undefined {
   // Only inspection is untrusted. Invalid configuration/clock/crypto may throw.
   try {
-    const error = classify(value, options);
-    // Lets shared UI read the operation's retry advice from the error itself.
-    if (error)
-      attachOperationRetryAdvice(error, readOperationRetryAdvice(value));
-    return error;
+    return classify(value, options);
   } catch {
     return createAppError('app.unexpected', {
       ...optionsForCreation(options),

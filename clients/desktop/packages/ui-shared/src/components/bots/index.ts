@@ -1,18 +1,9 @@
 export { BotGlyph, type BotGlyphProps, type BotGlyphSize } from './BotGlyph';
 export {
-  BOT_TARGET_OPTION_KEY,
-  BotTargetLabel,
-  BotTargetOption,
-  type BotTarget,
-  type BotTargetOptionProps,
-} from './BotTargetOption';
-export {
   BotGlyphPicker,
   type BotGlyphPickerProps,
   type BotGlyphPickerTab,
 } from './BotGlyphPicker';
-export { botTileAvatarSvg, drawBotTileAvatar } from './bot-tile-avatar';
-export { useBotColorTheme } from './useBotColorTheme';
 export { BotImageUpload, type BotImageUploadProps } from './BotImageUpload';
 export { BotGlyphControl, type BotGlyphControlProps } from './BotGlyphControl';
 export {

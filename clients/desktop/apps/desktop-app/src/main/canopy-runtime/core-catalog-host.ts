@@ -54,7 +54,6 @@ import type {
   PluginInfo,
   PluginsCache,
 } from '@canopy/execution-engine/types/plugins';
-import { projectSlashCommandDiscovery } from '@canopy/core-runtime/node/worktree/worktree-slash-commands';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { pluginDefaultsWorkspaceId } from '../plugins/plugin-defaults-revision';
 import { runningCatalogRefresh } from './core-catalog-mutation-host';
@@ -461,70 +460,6 @@ export async function readDesktopCatalogMainFacts(
       };
     });
   }
-  if (request.invocableChat) {
-    // CAN-9911 chatList: one chat's composer facts, read-only, while main
-    // owns chats. No catch: a piece main can't read refuses the read.
-    const { workspaceId, worktreeId, chatId, enableRef } =
-      request.invocableChat;
-    const tab = (await deps.readChatTabs(workspaceId, worktreeId)).tabs.find(
-      (candidate) =>
-        candidate.id === chatId && (candidate.kind ?? 'chat') === 'chat',
-    );
-    const service = await import('../plugins/invocable-inventory-service');
-    const facts =
-      tab &&
-      (await (
-        await import('../services/editor-service')
-      ).readInvocableChatFacts({ workspaceId, worktreeId }, tab, enableRef));
-    answer.invocableChat = facts
-      ? {
-          ...(facts.localSelections && {
-            localSelections: wireSelections(
-              normalizePluginSelections(facts.localSelections),
-            ),
-          }),
-          ...(facts.enabledLocalSelections && {
-            enabledLocalSelections: wireSelections(
-              normalizePluginSelections(facts.enabledLocalSelections),
-            ),
-          }),
-          provider: facts.provider,
-          ...(facts.discoveryProviderType && {
-            discoveryProviderType: facts.discoveryProviderType,
-          }),
-          ...(tab?.discovery && {
-            discovery: projectSlashCommandDiscovery(tab.discovery),
-          }),
-          ...(facts.skippedMods && { skippedMods: facts.skippedMods }),
-          extraDisabledPluginRefs: await service.readExtraDisabledPluginRefs(),
-        }
-      : null;
-  }
-  if (request.invocableResolve) {
-    const { workspaceId, worktreeId, chatId, ...row } =
-      request.invocableResolve;
-    const tab = (await deps.readChatTabs(workspaceId, worktreeId)).tabs.find(
-      (candidate) =>
-        candidate.id === chatId && (candidate.kind ?? 'chat') === 'chat',
-    );
-    if (!tab) throw new Error('The chat was not found.');
-    answer.invocableResolve = await (
-      await import('../services/editor-service')
-    ).readInvocableResolveFacts({ workspaceId, worktreeId }, tab, row);
-  }
-  if (request.invocableCompatPrepare) {
-    // Named residual (CAN-9911): main's existing prepare for a daemon decline.
-    const { marketplaceId, pluginName } = request.invocableCompatPrepare;
-    const { prepareCodexCompatibilityPlugin } =
-      await import('../plugins/plugin-service');
-    answer.invocableCompatPrepared = (
-      await prepareCodexCompatibilityPlugin(marketplaceId, pluginName)
-    ).success;
-  }
-  if (request.invocableSkillRefs)
-    answer.excludedSkillKeys = await (
-      await import('../plugins/invocable-inventory-service')
-    ).excludedInventorySkillKeys(request.invocableSkillRefs);
   return answer;
 }
 

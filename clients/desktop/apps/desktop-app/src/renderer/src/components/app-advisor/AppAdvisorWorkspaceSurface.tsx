@@ -65,6 +65,7 @@ import { AppAdvisorNav } from '@/components/app-advisor/AppAdvisorNav';
 import { AppAdvisorTitlebarCorner } from '@/components/app-advisor/AppAdvisorTitlebarCorner';
 import { AppAdvisorTopBar } from '@/components/app-advisor/AppAdvisorTopBar';
 import { BotUpdateHost } from '@/components/bots/share/BotUpdateHost';
+import { DesktopBotModeIntroHost } from '@/components/bots/DesktopBotModeIntroHost';
 import { useActiveCustomBot } from '@/components/bots/useBotWorkspace';
 import { WorktreeGitActionError } from '@/components/github/WorktreeGitActionError';
 import { AppAdvisorFloatingSurface } from '@/components/app-advisor/AppAdvisorFloatingSurface';
@@ -559,6 +560,14 @@ export function AppAdvisorWorkspaceSurface({
                   botId={activeCustomBot.botId}
                 />
               )}
+              {/* CAN-10161: the one-time "switch to Autopilot?" card. */}
+              {activeCustomBot !== null && (
+                <DesktopBotModeIntroHost
+                  key={`intro-${activeCustomBot.botId}`}
+                  botId={activeCustomBot.botId}
+                  botName={activeCustomBot.name}
+                />
+              )}
               <WorktreeGitActionError
                 projectId={botProjectId}
                 worktreeId={activeWorkEntryId}
@@ -633,6 +642,14 @@ export function AppAdvisorWorkspaceSurface({
               <BotUpdateHost
                 key={activeCustomBot.botId}
                 botId={activeCustomBot.botId}
+              />
+            )}
+            {/* CAN-10161: the one-time "switch to Autopilot?" card. */}
+            {activeCustomBot !== null && (
+              <DesktopBotModeIntroHost
+                key={`intro-${activeCustomBot.botId}`}
+                botId={activeCustomBot.botId}
+                botName={activeCustomBot.name}
               />
             )}
             {/* A failed git or GitHub action from this work entry's chats (a

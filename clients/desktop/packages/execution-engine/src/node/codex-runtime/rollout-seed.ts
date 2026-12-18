@@ -1,12 +1,8 @@
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { readdir, realpath, stat } from 'node:fs/promises';
-import { createJsonLineStream, JsonLineFrameTooLongError } from './json-lines';
+import { createJsonLineStream } from './json-lines';
 import { isAbsolute, join, relative, sep } from 'node:path';
-import {
-  CORE_AGENT_CODEX_RECONSTRUCTION_SEED_MAX_BYTES,
-  CORE_AGENT_CODEX_RECONSTRUCTION_SEED_MAX_ITEMS,
-} from '@canopy/protocol/canopy-core';
 import type { JsonValue } from './generated/serde_json/JsonValue';
 
 const MAX_ROLLOUT_FILES_SCANNED = 25_000;
@@ -168,19 +164,6 @@ function checkpointEntries(
   items: readonly JsonValue[],
   checkpoints: ReadonlyMap<JsonValue, readonly string[]>,
 ): string[] {
-  return checkpointEntriesWithin(items, checkpoints, { left: Infinity }) ?? [];
-}
-
-/**
- * {@link checkpointEntries}, charging `budget` one unit per entry as it is
- * decoded. Answers `null` as soon as the budget runs out, before an
- * over-budget record is split or copied in full.
- */
-function checkpointEntriesWithin(
-  items: readonly JsonValue[],
-  checkpoints: ReadonlyMap<JsonValue, readonly string[]>,
-  budget: { left: number },
-): string[] | null {
   // Items ahead of the last compaction with a record were kept beside it by
   // an earlier replacement, so that record already holds them in order.
   let start = 0;
@@ -188,18 +171,10 @@ function checkpointEntriesWithin(
     if (checkpoints.has(item)) start = index;
   }
   const entries: string[] = [];
-  const add = (entry: string): boolean => {
-    budget.left -= 1;
-    if (budget.left < 0) return false;
-    entries.push(entry);
-    return true;
-  };
   for (const item of items.slice(start)) {
     if (!isRecord(item)) continue;
     if (isRoutePrivateCompaction(item)) {
-      for (const entry of checkpoints.get(item) ?? []) {
-        if (!add(entry)) return null;
-      }
+      entries.push(...(checkpoints.get(item) ?? []));
       continue;
     }
     if (item.type === 'message') {
@@ -208,11 +183,10 @@ function checkpointEntriesWithin(
       if (item.role === 'user') {
         if (text.startsWith(CHECKPOINT_HEADER)) {
           const intro = CHECKPOINT_HEADER + CHECKPOINT_RECORD_INTRO;
-          if (
-            text.startsWith(intro) &&
-            !splitCheckpointRecord(text.slice(intro.length), add)
-          ) {
-            return null;
+          if (text.startsWith(intro)) {
+            entries.push(
+              ...text.slice(intro.length).split(CHECKPOINT_ENTRY_BOUNDARY),
+            );
           }
           continue;
         }
@@ -223,9 +197,9 @@ function checkpointEntriesWithin(
         ) {
           continue;
         }
-        if (!add(`User: ${clip(text)}`)) return null;
+        entries.push(`User: ${clip(text)}`);
       } else if (item.role === 'assistant') {
-        if (!add(`Assistant: ${clip(text)}`)) return null;
+        entries.push(`Assistant: ${clip(text)}`);
       }
       continue;
     }
@@ -233,29 +207,10 @@ function checkpointEntriesWithin(
       (item.type === 'function_call' || item.type === 'custom_tool_call') &&
       typeof item.name === 'string'
     ) {
-      if (!add(`Assistant used the ${item.name} tool.`)) return null;
+      entries.push(`Assistant used the ${item.name} tool.`);
     }
   }
   return entries;
-}
-
-/**
- * Hands each entry of a checkpoint record's text to `add` in order, one at a
- * time, and stops (answering `false`) as soon as `add` refuses one.
- */
-function splitCheckpointRecord(
-  record: string,
-  add: (entry: string) => boolean,
-): boolean {
-  const boundary = new RegExp(CHECKPOINT_ENTRY_BOUNDARY.source, 'g');
-  let from = 0;
-  let match = boundary.exec(record);
-  while (match !== null) {
-    if (!add(record.slice(from, match.index))) return false;
-    from = match.index + match[0].length;
-    match = boundary.exec(record);
-  }
-  return add(record.slice(from));
 }
 
 /**
@@ -276,58 +231,18 @@ function renderCheckpointRecord(
     const index = entries.lastIndexOf(present);
     if (index >= 0) entries.splice(index, 1);
   }
-  return boundCheckpointRecord(entries);
-}
-
-/** The most recent `entries` within the record budget, in linear time. */
-function boundCheckpointRecord(entries: readonly string[]): string[] {
-  let first = entries.length;
+  const kept: string[] = [];
   let length = 0;
-  while (first > 0) {
-    const entry = entries[first - 1] ?? '';
-    if (length + entry.length + 2 > MAX_CHECKPOINT_CHARS) break;
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index] ?? '';
+    if (length + entry.length + 2 > MAX_CHECKPOINT_CHARS) {
+      kept.unshift(`[${index + 1} earlier entries omitted]`);
+      break;
+    }
+    kept.unshift(entry);
     length += entry.length + 2;
-    first -= 1;
   }
-  const kept = entries.slice(first);
-  if (first > 0) kept.unshift(`[${first} earlier entries omitted]`);
   return kept;
-}
-
-/**
- * The record for a compaction that replaces `items`: the record of the last
- * earlier compaction still in the history, reused as is when nothing after
- * it adds an entry, or else extended with those entries. Answers `null` when
- * `work` (record entries carried forward, shared by every rollout of a
- * thread) runs out, so a crafted history of many compactions cannot make
- * the read quadratic.
- */
-function nextCheckpointRecord(
-  items: readonly JsonValue[],
-  checkpoints: ReadonlyMap<JsonValue, readonly string[]>,
-  work: { left: number },
-): readonly string[] | null {
-  let start = -1;
-  for (const [index, item] of items.entries()) {
-    if (checkpoints.has(item)) start = index;
-  }
-  const previous =
-    start >= 0 ? (checkpoints.get(items[start] ?? null) ?? []) : [];
-  // Nothing after `start` is a key, so these entries are only its new turns.
-  // They are charged as they are decoded, after the carried-forward record.
-  const budget = { left: work.left - previous.length };
-  const added = checkpointEntriesWithin(
-    items.slice(start + 1),
-    checkpoints,
-    budget,
-  );
-  if (added === null) {
-    work.left = budget.left;
-    return null;
-  }
-  if (start >= 0 && added.length === 0) return previous;
-  work.left -= previous.length + added.length;
-  return work.left < 0 ? null : boundCheckpointRecord([...previous, ...added]);
 }
 
 function checkpointMessage(record: readonly string[]): JsonValue {
@@ -609,91 +524,13 @@ async function containedRolloutPath(
 export async function readCodexRolloutSeed(
   rolloutPath: string,
 ): Promise<CodexRolloutSeed> {
-  const read = await readRolloutSeedWithin(rolloutPath, {
-    maxItems: Infinity,
-    maxRecordChars: Infinity,
-    maxRecordTokens: Infinity,
-    maxHistoryTokens: Infinity,
-    checkpointWork: { left: Infinity },
-  });
-  if (read === null) throw new Error('An unbounded rollout read was refused.');
-  return {
-    items: read.items,
-    compactionCheckpoints: read.compactionCheckpoints,
-  };
-}
-
-/**
- * The JSON values a parse of `line` can allocate, bounded from above by its
- * structural characters outside strings (`{`, `[` and `,`), or `null` once
- * that count passes `max`. Counted before the parse, so an over-budget
- * record is never materialized.
- */
-function jsonTokensWithin(line: string, max: number): number | null {
-  let tokens = 1;
-  let inString = false;
-  for (let index = 0; index < line.length; index += 1) {
-    const code = line.charCodeAt(index);
-    if (inString) {
-      if (code === 0x5c) index += 1;
-      else if (code === 0x22) inString = false;
-      continue;
-    }
-    if (code === 0x22) inString = true;
-    else if (code === 0x7b || code === 0x5b || code === 0x2c) {
-      tokens += 1;
-      if (tokens > max) return null;
-    }
-  }
-  return tokens;
-}
-
-/**
- * {@link readCodexRolloutSeed} that answers `null` as soon as the live
- * history holds more than `maxItems`, so reading stops there; a later
- * compaction that would shrink it is never reached. With `maxBytes`, bytes
- * past it are never read (a file that grew after its size was checked).
- * A record longer than `maxRecordChars` is refused before it is buffered in
- * full, one over `maxRecordTokens` JSON values before it is parsed, and the
- * live history is held to `maxHistoryTokens` values (reported back as
- * `historyTokens`).
- * `checkpointWork` is spent as compaction records are built.
- */
-async function readRolloutSeedWithin(
-  rolloutPath: string,
-  bounds: {
-    maxItems: number;
-    maxBytes?: number;
-    maxRecordChars: number;
-    maxRecordTokens: number;
-    maxHistoryTokens: number;
-    checkpointWork: { left: number };
-  },
-): Promise<(CodexRolloutSeed & { historyTokens: number }) | null> {
-  const {
-    maxItems,
-    maxBytes,
-    maxRecordChars,
-    maxRecordTokens,
-    maxHistoryTokens,
-    checkpointWork,
-  } = bounds;
-  const counted =
-    Number.isFinite(maxRecordTokens) || Number.isFinite(maxHistoryTokens);
-  let historyTokens = 0;
   const items: JsonValue[] = [];
   const compactionCheckpoints = new Map<JsonValue, readonly string[]>();
-  if (maxBytes === 0) return { items, compactionCheckpoints, historyTokens };
-  const input = createReadStream(rolloutPath, {
-    encoding: 'utf8',
-    ...(maxBytes === undefined ? {} : { end: maxBytes - 1 }),
-  });
-  const lines = createJsonLineStream(input, { maxFrameChars: maxRecordChars });
+  const input = createReadStream(rolloutPath, { encoding: 'utf8' });
+  const lines = createJsonLineStream(input);
   try {
     for await (const line of lines) {
       if (typeof line !== 'string' || !line.trim()) continue;
-      const tokens = counted ? jsonTokensWithin(line, maxRecordTokens) : 0;
-      if (tokens === null) return null;
       let parsed: unknown;
       try {
         parsed = JSON.parse(line);
@@ -705,56 +542,35 @@ async function readRolloutSeedWithin(
       if (!isRecord(parsed)) continue;
       if (parsed.type === 'response_item') {
         if (isJsonValue(parsed.payload)) items.push(parsed.payload);
-        historyTokens += tokens;
-        if (items.length > maxItems || historyTokens > maxHistoryTokens) {
-          return null;
-        }
         continue;
       }
       if (parsed.type !== 'compacted') continue;
 
       const replacementHistory = compactedReplacementHistory(parsed.payload);
       if (replacementHistory) {
-        if (replacementHistory.length > maxItems) return null;
         const compactions = replacementHistory.filter(isRoutePrivateCompaction);
-        // Prompts the replacement keeps beside the compaction stay in the
-        // record too, so each reply there keeps the prompt it answers.
-        const record =
-          compactions.length > 0
-            ? nextCheckpointRecord(items, compactionCheckpoints, checkpointWork)
-            : [];
-        if (record === null) return null;
-        // The replacement is all newly parsed items, so no earlier key can
-        // be in the history again: drop the records it superseded.
-        compactionCheckpoints.clear();
-        for (const compaction of compactions) {
-          compactionCheckpoints.set(compaction, record);
+        if (compactions.length > 0) {
+          // Prompts the replacement keeps beside the compaction stay in the
+          // record too, so each reply there keeps the prompt it answers.
+          const record = renderCheckpointRecord(items, compactionCheckpoints);
+          for (const compaction of compactions) {
+            compactionCheckpoints.set(compaction, record);
+          }
         }
-        items.length = 0;
-        for (const item of replacementHistory) items.push(item);
-        historyTokens = tokens;
-        if (historyTokens > maxHistoryTokens) return null;
+        items.splice(0, items.length, ...replacementHistory);
         continue;
       }
 
       const legacyHistory = legacyCompactionHistory(parsed.payload);
       if (legacyHistory) {
-        compactionCheckpoints.clear();
         items.splice(0, items.length, ...legacyHistory);
-        historyTokens = tokens;
-        if (items.length > maxItems || historyTokens > maxHistoryTokens) {
-          return null;
-        }
       }
     }
-  } catch (error) {
-    if (error instanceof JsonLineFrameTooLongError) return null;
-    throw error;
   } finally {
     lines.destroy();
     input.destroy();
   }
-  return { items, compactionCheckpoints, historyTokens };
+  return { items, compactionCheckpoints };
 }
 
 export interface CodexRolloutSeed {
@@ -779,124 +595,8 @@ export interface CodexRolloutSeed {
 export async function readCodexRolloutSeedItems(
   rolloutPath: string,
 ): Promise<JsonValue[]> {
-  return retainedSeedItems(await readCodexRolloutSeed(rolloutPath));
-}
-
-/** Bounds on a retained seed rebuilt from Codex rollout files. */
-export interface CodexRolloutSeedLimits {
-  /** Items in the whole seed, and in any rollout's live history as read. */
-  maxItems: number;
-  /** UTF-8 bytes of the whole rebuilt seed as one JSON array. */
-  maxSeedBytes: number;
-  /**
-   * Bytes of all the raw rollout files together, checked before any is read.
-   * Looser than `maxSeedBytes`: a rollout also holds record wrappers and
-   * records the reader discards.
-   */
-  maxRolloutBytes: number;
-  /**
-   * Record entries carried into compaction checkpoints over the whole read.
-   * A record is at most 48,000 characters, so ordinary threads spend a few
-   * hundred per compaction; past this, the visible transcript is used.
-   */
-  maxCheckpointWork: number;
-  /**
-   * Characters one rollout record may hold, checked while it is framed, so a
-   * record no publishable seed could come from is never buffered in full.
-   */
-  maxRecordChars: number;
-  /**
-   * JSON values one rollout record may hold, counted before it is parsed, so
-   * a record of millions of tiny values is refused without materializing it.
-   */
-  maxRecordTokens: number;
-  /**
-   * JSON values the live history may hold while the rollouts are read,
-   * including the items kept from earlier rollouts of the thread.
-   */
-  maxHistoryTokens: number;
-  /** Rollout files a thread may name; a repeated path is refused. */
-  maxRolloutFiles: number;
-}
-
-/**
- * The publish caps on the seed itself, and four times its byte cap on the raw
- * rollouts: response items sit inside timestamped record wrappers, and the
- * session, turn context and event records beside them are read and discarded.
- */
-export const CODEX_ROLLOUT_SEED_LIMITS: CodexRolloutSeedLimits = {
-  maxItems: CORE_AGENT_CODEX_RECONSTRUCTION_SEED_MAX_ITEMS,
-  maxSeedBytes: CORE_AGENT_CODEX_RECONSTRUCTION_SEED_MAX_BYTES,
-  maxRolloutBytes: 4 * CORE_AGENT_CODEX_RECONSTRUCTION_SEED_MAX_BYTES,
-  maxCheckpointWork: 1_000_000,
-  // A response item is a few dozen JSON values, so a full replacement of the
-  // item cap fits one record and the live history with room to spare.
-  // The whole seed's byte cap plus room for the record wrapper; characters
-  // never outnumber UTF-8 bytes, so every record that fits the seed is read.
-  maxRecordChars: CORE_AGENT_CODEX_RECONSTRUCTION_SEED_MAX_BYTES + 1024 * 1024,
-  maxRecordTokens: 1_000_000,
-  maxHistoryTokens: 2_000_000,
-  maxRolloutFiles: 1_000,
-};
-
-/**
- * {@link readCodexRolloutSeedItems} over `rolloutPaths` in order, or `null`
- * when it would be over `limits`. The raw files' sizes are checked before any
- * is read (and no file is read past its checked size), each record's JSON
- * values before it is parsed, the item cap as each record is read, the checkpoint work as compaction records are built, and
- * the exact UTF-8 byte cap on the rebuilt seed (checkpoints in place of
- * route-private compaction).
- */
-export async function readCodexRolloutSeedItemsWithin(
-  rolloutPaths: readonly string[],
-  limits: CodexRolloutSeedLimits,
-): Promise<JsonValue[] | null> {
-  if (
-    rolloutPaths.length > limits.maxRolloutFiles ||
-    new Set(rolloutPaths).size !== rolloutPaths.length
-  ) {
-    return null;
-  }
-  const sizes: number[] = [];
-  let rolloutBytes = 0;
-  for (const rolloutPath of rolloutPaths) {
-    const { size } = await stat(rolloutPath);
-    sizes.push(size);
-    rolloutBytes += size;
-    if (rolloutBytes > limits.maxRolloutBytes) return null;
-  }
-  const checkpointWork = { left: limits.maxCheckpointWork };
-  // Values kept from earlier rollouts stay in memory, so they are charged
-  // against the live history budget of every later one.
-  let retainedTokens = 0;
-  const seed: JsonValue[] = [];
-  // `[` + `]` and one `,` between items.
-  let seedBytes = 2;
-  for (const [index, rolloutPath] of rolloutPaths.entries()) {
-    const read = await readRolloutSeedWithin(rolloutPath, {
-      maxItems: limits.maxItems - seed.length,
-      maxBytes: sizes[index],
-      maxRecordChars: limits.maxRecordChars,
-      maxRecordTokens: limits.maxRecordTokens,
-      maxHistoryTokens: limits.maxHistoryTokens - retainedTokens,
-      checkpointWork,
-    });
-    if (read === null) return null;
-    retainedTokens += read.historyTokens;
-    for (const item of retainedSeedItems(read)) {
-      seedBytes +=
-        Buffer.byteLength(JSON.stringify(item)) + (seed.length > 0 ? 1 : 0);
-      if (seed.push(item) > limits.maxItems) return null;
-      if (seedBytes > limits.maxSeedBytes) return null;
-    }
-  }
-  return seedBytes > limits.maxSeedBytes ? null : seed;
-}
-
-function retainedSeedItems({
-  items,
-  compactionCheckpoints,
-}: CodexRolloutSeed): JsonValue[] {
+  const { items, compactionCheckpoints } =
+    await readCodexRolloutSeed(rolloutPath);
   const emittedRecords = new Set<readonly string[]>();
   return items.flatMap((item) => {
     const record = compactionCheckpoints.get(item);

@@ -25,21 +25,9 @@ function repositoryFromRemote(remoteUrl: string): string | null {
   return `${segments[0].toLowerCase()}/${segments[1].toLowerCase()}`;
 }
 
-/** Characters GitHub allows in an owner and a repository name. */
-const GITHUB_REPOSITORY_NAME = /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/;
-
-/**
- * The lowercase `owner/name` of a checkout's GitHub.com origin, if any. Only
- * names GitHub allows: agents put it in commands such as `gh -R`.
- */
-export async function repositoryForPath(
-  repoPath: string,
-): Promise<string | null> {
+async function repositoryForPath(repoPath: string): Promise<string | null> {
   const remote = await getRemoteUrl(repoPath).catch(() => null);
-  const repository = remote ? repositoryFromRemote(remote) : null;
-  return repository !== null && GITHUB_REPOSITORY_NAME.test(repository)
-    ? repository
-    : null;
+  return remote ? repositoryFromRemote(remote) : null;
 }
 
 /**

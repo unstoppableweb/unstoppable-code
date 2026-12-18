@@ -25,7 +25,6 @@ import { readPreferencesFile } from '../lib/preferences-store';
 import { messagingChannelEnabled } from '../remote-control/messaging-channel-enabled';
 import {
   blockSlackInterestTerm,
-  createSlackInterestResyncHooks,
   readSlackInterestBlockList,
 } from './block-list';
 import { DESKTOP_SLACK_INTEREST_SOURCES } from './desktop-sources';
@@ -84,8 +83,6 @@ async function slackListeningState(): Promise<SlackInterestListening> {
 /** Shares `terms` with the web core as the signed-in account. */
 async function pushSlackInterestProfile(
   terms: readonly SlackInterestTerm[],
-  account: string,
-  canShare: () => boolean,
 ): Promise<SlackInterestPushOutcome> {
   const signal = AbortSignal.timeout(CALL_TIMEOUT_MS);
   let client;
@@ -106,14 +103,6 @@ async function pushSlackInterestProfile(
   }
   try {
     if (!client.manifest.has('operations', PUT)) return 'unavailable';
-    // The handshake identifies the recipient even across an A → B → A
-    // switch. Recheck the build here, after the asynchronous open and
-    // immediately before dispatch. An empty profile only deletes terms.
-    if (
-      client.principal?.userId !== account ||
-      (terms.length > 0 && !canShare())
-    )
-      return 'unavailable';
     SlackInterestProfilePutResultSchema.parse(
       await client.instruction(PUT, { terms: [...terms] }),
     );
@@ -128,10 +117,10 @@ async function pushSlackInterestProfile(
   }
 }
 
-/** The profile from the desktop sources and a block list read. */
-async function buildFrom(
-  blocked: ReadonlySet<string>,
-): Promise<SlackInterestTermsBuild> {
+/** The profile from the desktop sources, or null when the block list can't be read. */
+async function buildDesktopTerms(): Promise<SlackInterestTermsBuild | null> {
+  const blocked = await readSlackInterestBlockList();
+  if (blocked === null) return null;
   const built = await buildSlackInterestTerms(
     DESKTOP_SLACK_INTEREST_SOURCES,
     blocked,
@@ -139,12 +128,6 @@ async function buildFrom(
   for (const source of built.failedSources)
     logMainProcessInfo('Slack interest source unavailable', { source });
   return built;
-}
-
-/** The profile, or null when the block list can't be read. */
-async function buildDesktopTerms(): Promise<SlackInterestTermsBuild | null> {
-  const blocked = await readSlackInterestBlockList();
-  return blocked === null ? null : buildFrom(blocked);
 }
 
 let sync: SlackInterestSync | null = null;
@@ -178,17 +161,16 @@ export const DESKTOP_SLACK_INTEREST_TAB: SlackInterestTabDeps = {
   offered: (): boolean => messagingChannelEnabled('slack'),
   readBlockList: readSlackInterestBlockList,
   terms: slackInterestTermsForTab,
-  block: (source, text) =>
-    blockSlackInterestTerm(source, text, signedInAccount),
+  block: blockSlackInterestTerm,
 };
 
-/** Only a successful read with no entry proves the person signed out. */
-async function signedInAccount(): Promise<string | null | undefined> {
-  const { readCanopyCloudAccountWithStatus } =
-    await import('../lib/canopy-cloud-account-store');
-  const read = await readCanopyCloudAccountWithStatus();
-  if (read.status !== 'ok') return undefined;
-  return read.entry === null ? null : read.entry.account?.id || undefined;
+/** The signed-in account's id, or null when signed out. */
+async function signedInAccount(): Promise<string | null> {
+  try {
+    return (await desktopWebCoreBindingOptions().readCredentials()).accountId;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -197,18 +179,11 @@ async function signedInAccount(): Promise<string | null | undefined> {
  */
 export function startSlackInterestProfileSync(): () => void {
   if (sync !== null) return stopSlackInterestProfileSync;
-  // Each sync owns its generation, including while a stopped sync drains.
-  const resyncHooks = createSlackInterestResyncHooks(
-    buildFrom,
-    signedInAccount,
-  );
   const started = createSlackInterestSync({
     account: signedInAccount,
     listening: slackListeningState,
-    build: resyncHooks.build,
-    push: (terms, account) =>
-      pushSlackInterestProfile(terms, account, resyncHooks.canShare),
-    reflected: resyncHooks.reflected,
+    build: buildDesktopTerms,
+    push: pushSlackInterestProfile,
     now: () => Date.now(),
     setTimeout: (callback, ms) => {
       const handle = setTimeout(callback, ms);
@@ -227,13 +202,11 @@ export function startSlackInterestProfileSync(): () => void {
       },
       { subscribeDaemonBotEvents },
       { onSlackInterestBlockListChanged },
-      { subscribeCanopyCloudAccountChanges },
     ] = await Promise.all([
       import('../lib/preferences-committed'),
       import('../lib/pr-status-change-emitter'),
       import('../lib/daemon-bots-route'),
       import('./block-list'),
-      import('../lib/canopy-cloud-account-store'),
     ]);
     if (sync !== started) return;
     let listening: boolean | null = null;
@@ -250,9 +223,6 @@ export function startSlackInterestProfileSync(): () => void {
       }),
       // A removal shares the smaller profile at once.
       onSlackInterestBlockListChanged(() => void started.syncNow()),
-      // Another account (or the same one back) syncs its own profile, which
-      // also pays a removal still owed to it (CAN-9910).
-      subscribeCanopyCloudAccountChanges(() => started.accountChanged()),
       (): void => removeWorktreePrStatusChangeListener(onPullRequest),
     ];
     stopListeners = (): void => {

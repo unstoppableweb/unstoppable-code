@@ -29,7 +29,8 @@ import {
   withImmediateTransaction,
   type CodeGraphDatabase,
 } from './store/database';
-import type { codeGraphSeedSchema } from './store/seed-schema';
+import { runCodeGraphMigrations } from './store/migrations';
+import { rebuildSymbolFts } from './store/fts';
 import { clearCopiedTimeToFirstGraph } from './build-timings';
 import { parseGraphDiagnostics } from './diagnostics';
 import {
@@ -1555,7 +1556,11 @@ function recordFusedSeedMarkers(
   }
 }
 
-export interface SeedCodeGraphInput {
+/**
+ * Fuses compatible per-repo bases into a private database and atomically
+ * installs it only when no completed worktree graph already exists.
+ */
+export async function seedCodeGraphDatabase(input: {
   targetDbPath: string;
   sources: readonly CodeGraphSeedSource[];
   customLanguagesFingerprint: string;
@@ -1568,16 +1573,7 @@ export interface SeedCodeGraphInput {
   openFilesBlockReplacement?: boolean;
   /** Host fact: flushing needs a write handle, as on Windows. */
   flushRequiresWriteHandle?: boolean;
-}
-
-/**
- * Fuses compatible per-repo bases into a private database and atomically
- * installs it only when no completed worktree graph already exists.
- */
-export async function seedCodeGraphDatabase(
-  input: SeedCodeGraphInput,
-  schema: typeof codeGraphSeedSchema,
-): Promise<SeedCodeGraphResult> {
+}): Promise<SeedCodeGraphResult> {
   const startedAt = Date.now();
   if (await hasCompletedSeedTarget(input.targetDbPath)) {
     return {
@@ -1599,7 +1595,7 @@ export async function seedCodeGraphDatabase(
       timeout: CODE_GRAPH_BUSY_TIMEOUT_MS,
     });
     db.exec('PRAGMA journal_mode = WAL;');
-    schema.runCodeGraphMigrations(db);
+    runCodeGraphMigrations(db);
     const seenRepoIds = new Set<string>();
     const importedMarkers: ImportedSeedMarkers[] = [];
     for (let index = 0; index < input.sources.length; index += 1) {
@@ -1663,7 +1659,7 @@ export async function seedCodeGraphDatabase(
       recordFusedSeedMarkers(seedDb, input.sources.length, importedMarkers);
       // Source FTS rowids can collide. Rebuild once in the private staging
       // writer before the same transaction publishes its measured summary.
-      schema.rebuildSymbolFts(seedDb);
+      rebuildSymbolFts(seedDb);
       setMetadataValue(
         seedDb,
         'seed_provenance',

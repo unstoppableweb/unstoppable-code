@@ -311,12 +311,6 @@ export interface HomeComposerControlsProps {
   disabled: boolean;
   /** The send target is still being set up: Send shows its spinner. */
   targetPending?: boolean;
-  /**
-   * Sends go to the Orchestrator (CAN-10441). Its chat opens with its own
-   * model, tools and approval mode, so only the text, voice and Send stay,
-   * as a cloud project keeps only what it can carry.
-   */
-  botTarget?: boolean;
   /** True only for the standalone Home page that owns global shortcuts. */
   shortcutEnabled: boolean;
   onSend: () => void;
@@ -387,7 +381,6 @@ export function HomeComposerControls({
   editor,
   disabled,
   targetPending = false,
-  botTarget = false,
   shortcutEnabled,
   onSend,
   sendSpokenTurn,
@@ -741,13 +734,12 @@ export function HomeComposerControls({
     cloudTarget,
     workspaceId,
   ]);
-  const sendDisabled = botTarget
-    ? disabled || isSending || text.trim().length === 0
-    : disabled ||
-      isSending ||
-      pendingAttachmentImportIds.length > 0 ||
-      !workspaceId ||
-      !isHomeSendEnabled(mode, text, attachments);
+  const sendDisabled =
+    disabled ||
+    isSending ||
+    pendingAttachmentImportIds.length > 0 ||
+    !workspaceId ||
+    !isHomeSendEnabled(mode, text, attachments);
   // Nothing typed or attached: voice mode takes Send's slot (see the
   // trailing controls below), as in the chat composer. This holds in chat
   // mode too, where an empty draft can still start a work area: by design
@@ -929,9 +921,8 @@ export function HomeComposerControls({
         : { schedule: (): void => setScheduleModalOpen(true) }),
       pipeline: onAttachWorkflow,
     },
-    // Every action here is this computer's (CAN-6757), and none reaches the
-    // bot target, which sends text only.
-    !disabled && isChatMode && !cloudTarget && !botTarget,
+    // Every action here is this computer's (CAN-6757).
+    !disabled && isChatMode && !cloudTarget,
   );
 
   /**
@@ -1128,7 +1119,7 @@ export function HomeComposerControls({
     [onPlanModeHintChange],
   );
   const planChip =
-    isChatMode && planMode && !cloudTarget && !botTarget
+    isChatMode && planMode && !cloudTarget
       ? buildPlanModeChip({
           readOnly: planReadOnly,
           compact: chipsCompact,
@@ -1233,7 +1224,7 @@ export function HomeComposerControls({
               capsuleTrigger
             />
           )}
-          {!cloudTarget && !botTarget && (
+          {!cloudTarget && (
             <HomeComposerActionMenu
               composerMenu={composerMenu}
               searchFiles={searchFiles}
@@ -1300,7 +1291,7 @@ export function HomeComposerControls({
             data-testid="home-composer-settings"
             className="flex min-w-0 flex-1 items-center gap-0"
           >
-            {isChatMode && !cloudTarget && !botTarget && (
+            {isChatMode && !cloudTarget && (
               <>
                 <div
                   // Nothing on the row collapses: the model name truncates as
@@ -1409,7 +1400,7 @@ export function HomeComposerControls({
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
-            {isChatMode && !cloudTarget && !botTarget && (
+            {isChatMode && !cloudTarget && (
               <>
                 {effectiveApprovalMode ? (
                   <ApprovalModePicker

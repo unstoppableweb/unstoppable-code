@@ -44,10 +44,7 @@ import { getOrgProjectCatalogService } from '../services/org-project-catalog-ser
 import { registerIpcHandler } from './register';
 import { sendToWebContents } from '../lib/web-contents-send';
 import { getOrgMemberCodeEligibility } from '../lib/org-cowork-binding-deps';
-import {
-  getOrgMemberFolderInspector,
-  inspectOrgMemberFolderInDaemon,
-} from '../lib/org-member-folder-inspection';
+import { getOrgMemberFolderInspector } from '../lib/org-member-folder-inspection';
 import { getOrgRepositoryOwnerLookup } from '../lib/org-repository-owner';
 import { getOrgMemberCodeCreator } from '../lib/org-member-code-create-deps';
 import { getOrgMemberMultiRepoCreator } from '../lib/org-member-multi-repo-create-deps';
@@ -315,7 +312,10 @@ export function registerOrgProjectsHandlers(): void {
     IPC_CHANNELS.orgProjectsInspectFolder,
     async (_event, request) => {
       const parsed = parseFolderRequest(request);
-      return inspectOrgMemberFolderInDaemon(parsed.organizationId, parsed.path);
+      return getOrgMemberFolderInspector().inspect(
+        parsed.organizationId,
+        parsed.path,
+      );
     },
   );
   // The hybrid model's create-time nudge: advisory, so the lookup answers

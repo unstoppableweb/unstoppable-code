@@ -48,7 +48,6 @@ import {
   subscribeCanopyCloudAccountChanges,
 } from '../lib/canopy-cloud-account-store';
 import {
-  awaitAccountMcpConnectionOnRoute,
   getAccountMcpConnectionOnRoute,
   listAccountMcpConnectionsOnRoute,
   listAccountMcpUpstreamToolsOnRoute,
@@ -63,6 +62,7 @@ import {
   disconnectAccountMcpConnection,
   setAccountMcpConnectionTools,
   listAccountMcpUpstreamTools,
+  awaitAccountMcpConnection,
   invalidateAccountMcpConnections,
   accountMcpConnectionsChanged,
   removeAccountMcpConnection,
@@ -122,9 +122,7 @@ import {
   loadMcpServerInDaemon,
   loadMcpServerIndexInDaemon,
   saveMcpServerInDaemon,
-  setMcpConfigEnabledInDaemon,
   testMcpServerConnectionInDaemon,
-  type McpServerCallOptions,
 } from '../lib/daemon-mcp-server-route';
 import type { BrowserWindow, IpcMainInvokeEvent, WebContents } from 'electron';
 import { DEFAULT_MCP_HTTP_AUTH_HANDLER } from '@canopy/desktop-shared/types';
@@ -1217,51 +1215,9 @@ function withNormalizedCreatedAt(
   return { ...index, servers };
 }
 
-async function readIndexReadOnly(): Promise<McpServersIndexFile> {
-  return withNormalizedCreatedAt(
-    await configRepository.readIndexForPresentation(),
-  );
-}
-
-/**
- * The device index with its URL backfill, which the daemon writes
- * (CAN-10242). `readInProcess` answers where the daemon can't serve it; the
- * backfill that writes stays its default only until W2b.
- */
-async function loadDeviceMcpServerIndex(
-  windowCall: boolean,
-  readInProcess: () => Promise<McpServersIndexFile> = readIndexWithUrlBackfill,
-): Promise<McpServersIndexFile> {
-  const { value } = await loadMcpServerIndexInDaemon(
-    async () => ({ index: await readInProcess(), backfilled: false }),
-    {
-      windowCall,
-      serializeDaemonCall: (fn) =>
-        configRepository.withExternalDiskMutation(fn),
-    },
-  );
-  if (value.backfilled) await notifyConfigIndexChanged();
-  return value.index;
-}
-
-/**
- * The MCP index the window's list shows, account connections included. The
- * Orchestrator's read host lists it too, so its backfill runs on the daemon
- * only. The host listed in process before, so wherever the daemon can't answer
- * (down, a lost reply, a reply stricter than the stored index) it lists
- * read-only instead; a lost reply may follow the daemon's own backfill.
- */
+/** The MCP index the window's list shows, account connections included. */
 export async function readMcpServersIndexForPresentation(): Promise<McpServersIndexFile> {
-  let device: McpServersIndexFile;
-  try {
-    device = await loadDeviceMcpServerIndex(false, readIndexReadOnly);
-  } catch (error) {
-    logMainProcessWarn('MCP index listed read-only after a daemon failure', {
-      error: error instanceof Error ? error.message : String(error),
-    });
-    device = await readIndexReadOnly();
-  }
-  return withAccountMcpInventory(device);
+  return withAccountMcpInventory(await readIndexWithUrlBackfill());
 }
 
 export function toIndexEntry(
@@ -2185,8 +2141,6 @@ export async function saveMcpServer(
   server: SaveMcpServerRequest,
   sender: 'local' | 'controller' = 'local',
   isUpdate = Boolean(server.definition.id),
-  /** The route's admission, checked again in the disk turn until the first file is published. */
-  admitted?: () => void,
 ): Promise<McpServerFile> {
   const id = server.definition.id || randomUUID();
   if (!SAFE_ID_RE.test(id)) throw new Error(`Invalid MCP server id: ${id}`);
@@ -2204,19 +2158,15 @@ export async function saveMcpServer(
       sender === 'controller' ? mergeControllerServerUrls(sent, current) : sent,
       current,
     );
-    return writeMcpServer(
-      {
-        ...resolved,
-        ...(server.accountConnectionId !== undefined
-          ? { accountConnectionId: server.accountConnectionId }
-          : {}),
-        ...(server.accountRouting !== undefined
-          ? { accountRouting: server.accountRouting }
-          : {}),
-      },
-      undefined,
-      { beforeFirstPublication: admitted },
-    );
+    return writeMcpServer({
+      ...resolved,
+      ...(server.accountConnectionId !== undefined
+        ? { accountConnectionId: server.accountConnectionId }
+        : {}),
+      ...(server.accountRouting !== undefined
+        ? { accountRouting: server.accountRouting }
+        : {}),
+    });
   });
   // Every harness it was installed for is checked against the saved
   // definition (CAN-6817). The save already succeeded, so a failure here is
@@ -2302,66 +2252,36 @@ async function resolveAccountRequestSecrets(
   });
 }
 
-/**
- * Turns one device config on or off under the server lease. The daemon
- * decides the no-op from the state it reads in the same locked turn
- * (CAN-10242); the scope is checked first, again in the disk turn just
- * before the send, and after the reply. A failed check after the reply
- * cannot undo the toggle. For this computer's own window (`windowCall`) an
- * outage refuses and nothing runs in process, as save does (CAN-9913 7.11ap).
- */
+/** Decides the no-op from strict state read inside the server lease. */
 export function setInstalledMcpConfigEnabled(
   serverId: string,
   configId: string,
   enabled: boolean,
   validateCurrent?: () => Promise<void>,
-  options?: McpServerCallOptions,
-): Promise<void> {
+): Promise<McpServerFile> {
   if (!SAFE_ID_RE.test(serverId)) throw new Error('Invalid MCP server id.');
   return configRepository.withServerMutation(serverId, async () => {
     await validateCurrent?.();
-    const { servedByDaemon } = await setMcpConfigEnabledInDaemon(
-      serverId,
-      configId,
-      enabled,
-      async (admitted) => {
-        // W5 recovery may begin while the write waits for its disk turn.
-        const current = await configRepository.readServerForMutation(serverId);
-        if (!current) throw new McpConfigNotFoundError('server');
-        const { server } = current;
-        const target = server.configs.find((config) => config.id === configId);
-        if (!target) throw new McpConfigNotFoundError('config');
-        if (target.enabled === enabled) {
-          await writeMcpServer(server, validateCurrent, {
-            preserveStoredDefinitionTimestamps: true,
-            indexOnly: true,
-            beforeFirstPublication: admitted,
-          });
-          return false;
-        }
-        await validateCurrent?.();
-        await writeMcpServer(
-          {
-            definition: server.definition,
-            configs: server.configs.map((config) =>
-              config.id === configId ? { ...config, enabled } : config,
-            ),
-          },
-          validateCurrent,
-          { beforeFirstPublication: admitted },
-        );
-        return true;
-      },
-      {
-        windowCall: options?.windowCall === true,
-        serializeDaemonCall: (fn) =>
-          configRepository.withExternalDiskMutation(fn),
-        ...(validateCurrent ? { beforeSend: validateCurrent } : {}),
-      },
-    );
-    if (!servedByDaemon) return;
-    await notifyConfigIndexChanged();
+    const current = await configRepository.readServerForMutation(serverId);
+    if (!current) throw new McpConfigNotFoundError('server');
+    const { server } = current;
+    const target = server.configs.find((config) => config.id === configId);
+    if (!target) throw new McpConfigNotFoundError('config');
+    if (target.enabled === enabled)
+      return writeMcpServer(server, validateCurrent, {
+        preserveStoredDefinitionTimestamps: true,
+        indexOnly: true,
+      });
     await validateCurrent?.();
+    return writeMcpServer(
+      {
+        definition: server.definition,
+        configs: server.configs.map((config) =>
+          config.id === configId ? { ...config, enabled } : config,
+        ),
+      },
+      validateCurrent,
+    );
   });
 }
 
@@ -2433,8 +2353,6 @@ async function writeMcpServer(
   options: {
     preserveStoredDefinitionTimestamps?: boolean;
     indexOnly?: boolean;
-    /** The route's W5 recovery admission, checked in the disk turn. */
-    beforeFirstPublication?: () => void;
   } = {},
 ): Promise<McpServerFile> {
   if (
@@ -2567,10 +2485,7 @@ async function writeMcpServer(
       return { server: resolvedServer, entry };
     },
     validateCurrent,
-    {
-      indexOnly: options.indexOnly,
-      beforeFirstPublication: options.beforeFirstPublication,
-    },
+    { indexOnly: options.indexOnly },
   );
   await notifyConfigIndexChanged();
 
@@ -3396,7 +3311,7 @@ export function registerMcpServerHandlers(
       validateId(id, 'MCP account connection id');
       const result = await accountResult(
         (): Promise<AccountMcpConnection> =>
-          awaitAccountMcpConnectionOnRoute(
+          awaitAccountMcpConnection(
             id,
             z
               .object({
@@ -3418,10 +3333,21 @@ export function registerMcpServerHandlers(
     // Records join device rows before account inventory nests matching
     // device copies under their account rows, so those copies keep them.
     async (event): Promise<McpServersIndexFile> => {
-      const device = await loadDeviceMcpServerIndex(isLocalWindowCall(event));
+      const { value: device } = await loadMcpServerIndexInDaemon(
+        async () => ({
+          index: await readIndexWithUrlBackfill(),
+          backfilled: false,
+        }),
+        {
+          windowCall: isLocalWindowCall(event),
+          serializeDaemonCall: (fn) =>
+            configRepository.withExternalDiskMutation(fn),
+        },
+      );
+      if (device.backfilled) await notifyConfigIndexChanged();
       return withAccountMcpInventory(
         withMcpHarnessInstalls(
-          device,
+          device.index,
           await harnessInstallRecords
             .list()
             .catch((): Record<string, never> => ({})),
@@ -3703,7 +3629,7 @@ export function registerMcpServerHandlers(
             : {}),
           sender,
         },
-        async (assignedId, admitted) => {
+        async (assignedId) => {
           const fallbackRequest =
             !isUpdate && assignedId
               ? {
@@ -3715,7 +3641,6 @@ export function registerMcpServerHandlers(
             fallbackRequest,
             sender,
             isUpdate,
-            admitted,
           );
           return projectMcpServerFile(savedInProcess);
         },

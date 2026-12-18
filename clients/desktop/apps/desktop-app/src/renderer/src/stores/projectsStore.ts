@@ -9,10 +9,7 @@ import {
   takeHeldWorkspaceRevision,
   withRevisionRefresh,
 } from './workspace-revision-edits';
-import type {
-  ProjectsLoadResult,
-  WorkspaceReadRevisions,
-} from '@canopy/desktop-shared/workspace-read-revisions';
+import type { WorkspaceReadRevisions } from '@canopy/desktop-shared/workspace-read-revisions';
 import {
   AppErrorSchema,
   createAppError,
@@ -651,11 +648,6 @@ export interface ProjectsState {
   loadProjects: (options?: {
     silent?: boolean;
     requireSuccess?: boolean;
-    /**
-     * Receives the answer of the load that settled this call, which may be a
-     * later one; the store can change again before the caller resumes.
-     */
-    onSettled?: (settledBy: ProjectsLoadResult) => void;
   }) => Promise<void>;
   branchInfoRequest: { projectId: string; worktreeId: string } | null;
   requestBranchInfo: (projectId: string, worktreeId: string) => void;
@@ -1001,7 +993,7 @@ const activeArchiveSuppressedLoadFilters = new Set<Set<string>>();
 let projectsLoadGeneration = 0;
 const projectsLoadCompletionResolvers = new Map<
   number,
-  (error?: Error, settledBy?: ProjectsLoadResult) => void
+  (error?: Error) => void
 >();
 
 interface E2eProjectsLoadBarrier {
@@ -1298,15 +1290,11 @@ async function waitAtE2eProjectsLoadBarrier(): Promise<E2eProjectsLoadBarrier | 
   return barrier;
 }
 
-function resolveProjectsLoadsThrough(
-  generation: number,
-  error?: Error,
-  settledBy?: ProjectsLoadResult,
-): void {
+function resolveProjectsLoadsThrough(generation: number, error?: Error): void {
   projectsLoadCompletionResolvers.forEach((resolve, pendingGeneration) => {
     if (pendingGeneration > generation) return;
     projectsLoadCompletionResolvers.delete(pendingGeneration);
-    resolve(error, settledBy);
+    resolve(error);
   });
 }
 
@@ -5309,17 +5297,9 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
       const generation = ++projectsLoadGeneration;
       const inventoryStartedAt = Date.now();
       const completionPromise = new Promise<void>((resolve, reject) => {
-        projectsLoadCompletionResolvers.set(generation, (error, settledBy) => {
-          if (options?.requireSuccess && error) {
-            reject(error);
-            return;
-          }
-          try {
-            if (!error && settledBy) options?.onSettled?.(settledBy);
-          } catch (callbackError) {
-            reportClientAppError(callbackError);
-          }
-          resolve();
+        projectsLoadCompletionResolvers.set(generation, (error) => {
+          if (options?.requireSuccess && error) reject(error);
+          else resolve();
         });
       });
       let resolveActiveProjectsLoad: () => void = () => undefined;
@@ -5345,7 +5325,6 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
         let heldE2eBarrier: E2eProjectsLoadBarrier | null = null;
         let settlementStage = 'ipc';
         let loadFailure: Error | undefined;
-        let appliedFile: ProjectsLoadResult | undefined;
         const archiveSuppressedFilterKeys = new Set(
           archiveSuppressedWorktreeKeys,
         );
@@ -5460,7 +5439,6 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
           if (file.stale !== true) {
             authoritativeProjectsLoadEpoch += 1;
           }
-          appliedFile = file;
           settlementStage = 'post-apply';
           if (__CANOPY_E2E__)
             observeFirstProjectsLoadRenderer(
@@ -5562,7 +5540,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
             activeProjectsLoadPromise = null;
           }
           if (generation === projectsLoadGeneration) {
-            resolveProjectsLoadsThrough(generation, loadFailure, appliedFile);
+            resolveProjectsLoadsThrough(generation, loadFailure);
           }
           if (__CANOPY_E2E__)
             observeFirstProjectsLoadRenderer(

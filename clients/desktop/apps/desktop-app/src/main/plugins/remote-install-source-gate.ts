@@ -1,6 +1,13 @@
 import { access } from 'node:fs/promises';
+import {
+  normalizeGitHubRepoRef,
+  type ShareablePluginRef,
+} from '@canopy/execution-engine/plugin-refs';
 import type { IPCResult } from '@canopy/execution-engine/types/pipeline';
-import type { PluginInfo } from '@canopy/execution-engine/types/plugins';
+import {
+  BUILTIN_PLUGIN_MARKETPLACE_ID,
+  type PluginInfo,
+} from '@canopy/execution-engine/types/plugins';
 import {
   controllerCredentialFreeGitUrl,
   controllerCredentialFreeText,
@@ -19,8 +26,8 @@ import {
   UnsafeExternalPluginUrlError,
 } from './external-plugin-url';
 import {
+  pluginKey,
   sharedKeysNameMarketplace,
-  sharedPluginKey,
 } from '@canopy/execution-engine/plugin-refs';
 import {
   REMOTE_PLUGIN_SOURCE_MISMATCH,
@@ -100,8 +107,31 @@ export function strictSourceRefused(error: string | undefined): boolean {
   );
 }
 
-/** Moved to plugin-refs so the daemon records a share's add too (CAN-9911 A2). */
-export { sharedPluginKey };
+/**
+ * How the plugin index records a plugin a share named (CAN-9968): by where
+ * the ref says it is and its name, never its address, which the marketplace
+ * can change. None for a skill, or a ref that names no repository.
+ */
+export function sharedPluginKey(ref: ShareablePluginRef): string | undefined {
+  if (ref.type === 'skill') return undefined;
+  if (ref.type === 'codex_plugin')
+    return pluginKey('marketplace', ref.marketplace.id, ref.plugin_name);
+  if (ref.marketplace.type === 'builtin')
+    return pluginKey(
+      'marketplace',
+      BUILTIN_PLUGIN_MARKETPLACE_ID,
+      ref.plugin_name,
+    );
+  try {
+    return pluginKey(
+      'github',
+      normalizeGitHubRepoRef(ref.marketplace.repo),
+      ref.plugin_name,
+    );
+  } catch {
+    return undefined;
+  }
+}
 
 /** What these read of a marketplace's plugin row. */
 type PluginFiles = Partial<

@@ -1,9 +1,9 @@
 import {
   isFileDiffContextShape,
   type CodeReviewFile,
-  type CodeReviewSaveCommentsRequest,
   type CodeReviewStateMutationFailure,
   type ReviewCommentAnchor,
+  type ReviewCommentThread,
   type ReviewDiffIdentity,
 } from '@canopy/core-runtime/review';
 import type { FileDiffContext } from '@canopy/agent-transcript/chat-state/code-review';
@@ -14,7 +14,6 @@ export type {
   CodeReviewArtifact,
   CodeReviewDiagrams,
   CodeReviewFile,
-  CodeReviewSaveCommentsRequest,
   CodeReviewStateMutationFailure,
   ReviewAnchorState,
   ReviewAnnotation,
@@ -90,6 +89,13 @@ export type CodeReviewGenerateRequest = CodeReviewScopeRequest;
 export interface CodeReviewGenerationResult {
   status: 'fresh' | 'empty' | 'generated' | 'error' | 'queued' | 'stopped';
   error?: string;
+}
+
+export interface CodeReviewSaveCommentsRequest extends CodeReviewScopeRequest {
+  commentThreads: ReviewCommentThread[];
+  baseCommentThreadIds?: string[];
+  /** Full renderer snapshot used for field-level three-way merging. */
+  baseCommentThreads?: ReviewCommentThread[];
 }
 
 export interface CodeReviewUpdatedEvent {

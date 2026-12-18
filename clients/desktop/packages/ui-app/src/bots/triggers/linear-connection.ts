@@ -7,16 +7,14 @@
  *
  * The state comes only from {@link linearConnectionState}, over the link
  * read, this computer's relay device id and whether a Connect is waiting in
- * the browser. The hook reads the link through the settings client (one read
- * at a time, CAN-10457), starts Connect (`account.linear.link.start` for this
- * computer, opened in the browser, then read again every few seconds and
- * when the window regains focus until the wait ends), reads the workspace's
- * labels once it is ready, ensures a Bot's default label at most once per
- * label while it is mounted, and disconnects. Nothing here is logged; only a
- * waiting Connect is kept in memory, so the tab keeps waiting after it
- * remounts.
+ * the browser. The hook reads the link through the settings client, starts
+ * Connect (`account.linear.link.start` for this computer, opened in the
+ * browser, then read again every few seconds and when the window regains
+ * focus until the link lands), reads the workspace's labels once it is
+ * ready, and ensures a Bot's default label at most once per label while it
+ * is mounted. Nothing here is cached or logged.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AccountOrganizationSettingsClient } from '@canopy/app-core/settings';
 import {
   defaultBotTriggerLabel,
@@ -33,13 +31,6 @@ import type {
 export const LINEAR_CONNECT_POLL_MS = 3_000;
 /** How long it keeps reading: the sign-in link lasts 10 minutes. */
 export const LINEAR_CONNECT_POLL_LIMIT_MS = 10 * 60_000;
-/**
- * How long reads must keep saying the browser step is over, with no new
- * link, before the tab says Connect didn't finish (CAN-10457). The callback
- * marks the attempt used before it talks to Linear and commits the link, which
- * can take about 35 seconds at worst; a heuristic, never a guarantee.
- */
-export const LINEAR_CONNECT_END_GRACE_MS = 45_000;
 
 export type LinearConnectionState =
   | { readonly kind: 'signed_out' }
@@ -56,21 +47,12 @@ export type LinearConnectionState =
   | { readonly kind: 'needs_attention' }
   /** Linked, but the workspace has no Unstoppable app. */
   | { readonly kind: 'ask_admin'; readonly workspaceName: string }
-  | {
-      readonly kind: 'ready';
-      readonly workspaceName: string;
-      /** The link Disconnect removes. */
-      readonly linkId: string;
-    };
+  | { readonly kind: 'ready'; readonly workspaceName: string };
 
 export type LinearConnectRefusal =
   | 'computer_not_paired'
   | 'too_many_attempts'
-  | 'failed'
-  /** The browser step ended, or ran out of time, with no link (CAN-10457). */
-  | 'not_finished'
-  /** Disconnect didn't go through. */
-  | 'disconnect_failed';
+  | 'failed';
 
 /** What the Linear tab shows and can do about the connection. */
 export interface LinearTriggerConnection {
@@ -79,13 +61,7 @@ export interface LinearTriggerConnection {
   readonly starting: boolean;
   readonly refusal: LinearConnectRefusal | null;
   readonly connect: () => void;
-  /** Stops waiting for the browser; Connect can start again. */
-  readonly cancel: () => void;
   readonly retry: () => void;
-  /** Removes the ready link; the tab reads again after. */
-  readonly disconnect: () => void;
-  /** A Disconnect is under way: its button is busy. */
-  readonly disconnecting: boolean;
   /** The workspace's label names, once it is ready; empty until then. */
   readonly labels: readonly string[];
   /** Makes sure a Bot's default label exists; once per label, silently. */
@@ -168,11 +144,7 @@ export function linearConnectionState(input: {
     // An older web doesn't say: read as installed.
     return link.appInstalled === false
       ? { kind: 'ask_admin', workspaceName: link.workspaceName }
-      : {
-          kind: 'ready',
-          workspaceName: link.workspaceName,
-          linkId: link.linkId,
-        };
+      : { kind: 'ready', workspaceName: link.workspaceName };
   }
   if (here.kind === 'not_paired') return { kind: 'not_paired' };
   const other = read.links.find((one) => one.status === 'active');
@@ -187,10 +159,7 @@ export const SIGNED_OUT_LINEAR_CONNECTION: LinearTriggerConnection = {
   starting: false,
   refusal: null,
   connect: () => undefined,
-  cancel: () => undefined,
   retry: () => undefined,
-  disconnect: () => undefined,
-  disconnecting: false,
   labels: [],
   ensureLabel: () => undefined,
 };
@@ -199,7 +168,6 @@ export const SIGNED_OUT_LINEAR_CONNECTION: LinearTriggerConnection = {
 export interface LinearConnectionPort {
   readLinks(): Promise<AccountLinearLinks>;
   startLink(remoteId: string): Promise<AccountLinearLinkStartResult>;
-  removeLink(linkId: string): Promise<unknown>;
   readLabels(): Promise<AccountLinearLabels>;
   ensureLabel(name: string): Promise<unknown>;
 }
@@ -212,52 +180,10 @@ export function linearConnectionPort(
     readLinks: () => client.read('account.linear.link.read', {}),
     startLink: (remoteId) =>
       client.write('account.linear.link.start', { remoteId }),
-    removeLink: (linkId) =>
-      client.write('account.linear.link.remove', { linkId }),
     readLabels: () => client.read('account.linear.labels.read', {}),
     ensureLabel: (name) =>
       client.write('account.linear.labels.ensure', { name }),
   };
-}
-
-/** A Connect waiting for the browser, for one computer. */
-interface PendingConnect {
-  readonly remoteId: string;
-  /** When Connect's attempt existed; reads sent before don't count. */
-  readonly since: number;
-  /** This computer's links before Connect: a new one ends the wait. */
-  readonly before: ReadonlySet<string>;
-  /**
-   * When the first read since Connect said no attempt is open and no new
-   * link had landed; null while an attempt is open (or the web doesn't say).
-   */
-  readonly idleSince: number | null;
-}
-
-/**
- * Connects waiting in this window, by the computer's remote id (unique across
- * accounts), so a tab that remounts keeps waiting. Memory only: a restart
- * forgets them, and the tab shows what the next read says.
- */
-const PENDING_CONNECTS = new Map<string, PendingConnect>();
-
-function pendingConnectFor(
-  remoteId: string,
-  now: number,
-): PendingConnect | null {
-  const saved = PENDING_CONNECTS.get(remoteId);
-  if (saved === undefined) return null;
-  if (now - saved.since <= LINEAR_CONNECT_POLL_LIMIT_MS) return saved;
-  PENDING_CONNECTS.delete(remoteId);
-  return null;
-}
-
-function keepConnect(
-  set: (next: PendingConnect) => void,
-  next: PendingConnect,
-): void {
-  PENDING_CONNECTS.set(next.remoteId, next);
-  set(next);
 }
 
 /**
@@ -274,16 +200,15 @@ export function useLinearTriggerConnection({
   readonly thisDeviceId: string | null | undefined;
   readonly openExternal: (url: string) => void;
 }): LinearTriggerConnection {
-  const [latest, setLatest] = useState<{
-    readonly links: AccountLinearLinks;
-    /** When this read was sent: only reads sent after Connect can end it. */
-    readonly sentAt: number;
-  } | null>(null);
-  const read = latest?.links ?? null;
+  const [read, setRead] = useState<AccountLinearLinks | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
-  const [connecting, setConnecting] = useState<PendingConnect | null>(null);
+  const [connecting, setConnecting] = useState<{
+    readonly since: number;
+    /** This computer, and its links before Connect: a new one ends the wait. */
+    readonly remoteId: string;
+    readonly before: ReadonlySet<string>;
+  } | null>(null);
   const [starting, setStarting] = useState(false);
-  const [disconnecting, setDisconnecting] = useState(false);
   // A refusal answers the Connect pressed in one state; once the state moves
   // on (paired meanwhile, linked from elsewhere) it no longer applies.
   const [refused, setRefused] = useState<{
@@ -295,71 +220,35 @@ export function useLinearTriggerConnection({
   const alive = useRef(true);
   const ensured = useRef(new Set<string>());
   const labelsRead = useRef(false);
-  // One read at a time (CAN-10457): a refresh asked for while one is out
-  // runs once after it, so a read slower than the poll still lands.
-  const reading = useRef<number | null>(null);
-  const readAgain = useRef(false);
-  const readSeq = useRef(0);
 
-  const refresh = useMemo(() => {
-    const start = (): void => {
-      if (reading.current !== null) {
-        readAgain.current = true;
-        return;
-      }
-      const token = ++readSeq.current;
-      reading.current = token;
-      const current = generation.current;
-      const sentAt = Date.now();
-      void client
-        .readLinks()
-        .then(
-          (links) => {
-            if (current !== generation.current) return;
-            setLatest({ links, sentAt });
-            setLoadFailed(false);
-          },
-          () => {
-            if (current !== generation.current) return;
-            setLoadFailed(true);
-          },
-        )
-        .finally(() => {
-          if (reading.current !== token) return;
-          reading.current = null;
-          if (current !== generation.current || !readAgain.current) return;
-          readAgain.current = false;
-          start();
-        });
-    };
-    return start;
+  const refresh = useCallback((): void => {
+    const current = ++generation.current;
+    void client
+      .readLinks()
+      .then((next) => {
+        if (current !== generation.current) return;
+        setRead(next);
+        setLoadFailed(false);
+      })
+      .catch(() => {
+        if (current !== generation.current) return;
+        setLoadFailed(true);
+      });
   }, [client]);
 
   useEffect(() => {
     alive.current = true;
     refresh();
     const onFocus = (): void => refresh();
-    const onVisible = (): void => {
-      if (document.visibilityState === 'visible') refresh();
-    };
     window.addEventListener('focus', onFocus);
-    document.addEventListener('visibilitychange', onVisible);
     return (): void => {
       window.removeEventListener('focus', onFocus);
-      document.removeEventListener('visibilitychange', onVisible);
       // A read or a Connect answering after unmount (sign-out, another
       // account) changes nothing and opens nothing.
       generation.current += 1;
-      reading.current = null;
-      readAgain.current = false;
       alive.current = false;
     };
   }, [refresh]);
-
-  const remoteId =
-    read?.computers?.find(
-      (computer) => thisDeviceId !== null && computer.deviceId === thisDeviceId,
-    )?.remoteId ?? null;
 
   // Reconnecting replaces a link with a new one: only a link that wasn't
   // there when Connect started ends the wait.
@@ -371,6 +260,10 @@ export function useLinearTriggerConnection({
         link.computer.remoteId === connecting.remoteId &&
         !connecting.before.has(link.linkId),
     );
+  // Once a new link has landed the Connect is done: a later read (that link
+  // superseded from another computer, or disconnected) shows what is true
+  // then, never "finish in the browser" again.
+  if (landed) setConnecting(null);
   const waiting = connecting !== null && !landed;
   const state = linearConnectionState({
     read,
@@ -378,73 +271,23 @@ export function useLinearTriggerConnection({
     thisDeviceId,
     connecting: waiting,
   });
-  // What the tab shows once the wait ends, for a "didn't finish" line.
-  const settledKind = linearConnectionState({
-    read,
-    loadFailed,
-    thisDeviceId,
-    connecting: false,
-  }).kind;
 
-  const endConnect = useCallback(
-    (
-      ended: PendingConnect,
-      reason: 'not_finished' | null,
-      inState: LinearConnectionState['kind'],
-    ): void => {
-      if (PENDING_CONNECTS.get(ended.remoteId) === ended)
-        PENDING_CONNECTS.delete(ended.remoteId);
-      setConnecting((current) => (current === ended ? null : current));
-      if (reason !== null) setRefused({ reason, inState });
-    },
-    [],
-  );
-
-  // Once a new link has landed the Connect is done: a later read (that link
-  // superseded from another computer, or disconnected) shows what is true
-  // then, never "finish in the browser" again.
-  useEffect(() => {
-    if (landed && connecting !== null)
-      endConnect(connecting, null, settledKind);
-  }, [landed, connecting, endConnect, settledKind]);
-
-  // The browser step is over with no new link (cancelled, failed, another
-  // account): reads sent after Connect say no attempt is open, for long
-  // enough that a link being committed would have landed. An older web
-  // doesn't say, and only the time limit ends the wait.
-  useEffect(() => {
-    if (connecting === null || landed || latest === null) return;
-    if (latest.sentAt < connecting.since) return;
-    if (latest.links.connectPending !== false) {
-      if (connecting.idleSince !== null)
-        keepConnect(setConnecting, { ...connecting, idleSince: null });
-      return;
-    }
-    const idleSince = connecting.idleSince ?? latest.sentAt;
-    if (latest.sentAt - idleSince >= LINEAR_CONNECT_END_GRACE_MS)
-      endConnect(connecting, 'not_finished', settledKind);
-    else if (connecting.idleSince === null)
-      keepConnect(setConnecting, { ...connecting, idleSince });
-  }, [connecting, landed, latest, endConnect, settledKind]);
-
-  // A Connect this window started keeps waiting after the tab remounts.
-  useEffect(() => {
-    if (connecting !== null || remoteId === null) return;
-    const saved = pendingConnectFor(remoteId, Date.now());
-    if (saved !== null) setConnecting(saved);
-  }, [connecting, remoteId]);
-
-  // While sign-in finishes in the browser: read again until the wait ends,
-  // or the sign-in link (10 minutes) has expired.
+  // While sign-in finishes in the browser: read again until a new link
+  // lands, or the sign-in link (10 minutes) has expired.
   useEffect(() => {
     if (connecting === null || !waiting) return undefined;
     const timer = setInterval(() => {
       if (Date.now() - connecting.since > LINEAR_CONNECT_POLL_LIMIT_MS)
-        endConnect(connecting, 'not_finished', settledKind);
+        setConnecting(null);
       else refresh();
     }, LINEAR_CONNECT_POLL_MS);
     return (): void => clearInterval(timer);
-  }, [connecting, waiting, refresh, endConnect, settledKind]);
+  }, [connecting, waiting, refresh]);
+
+  const remoteId =
+    read?.computers?.find(
+      (computer) => thisDeviceId !== null && computer.deviceId === thisDeviceId,
+    )?.remoteId ?? null;
 
   const kind = state.kind;
   const connect = useCallback((): void => {
@@ -461,14 +304,7 @@ export function useLinearTriggerConnection({
           return;
         }
         openExternal(result.authorizeUrl);
-        // Taken after the attempt exists: a read sent before it never
-        // counts toward "the browser step is over".
-        keepConnect(setConnecting, {
-          remoteId,
-          since: Date.now(),
-          before,
-          idleSince: null,
-        });
+        setConnecting({ since: Date.now(), remoteId, before });
       })
       .catch(() => {
         if (alive.current) setRefused({ reason: 'failed', inState: kind });
@@ -477,40 +313,6 @@ export function useLinearTriggerConnection({
         if (alive.current) setStarting(false);
       });
   }, [client, kind, openExternal, read, remoteId, starting]);
-
-  const cancel = useCallback((): void => {
-    if (connecting !== null) endConnect(connecting, null, settledKind);
-  }, [connecting, endConnect, settledKind]);
-
-  const readyLinkId = state.kind === 'ready' ? state.linkId : null;
-  // The link a Disconnect removed: until a read stops showing it, another
-  // Disconnect has nothing to remove.
-  const removed = useRef<string | null>(null);
-  const disconnect = useCallback((): void => {
-    if (
-      disconnecting ||
-      readyLinkId === null ||
-      removed.current === readyLinkId
-    )
-      return;
-    setDisconnecting(true);
-    setRefused(null);
-    void client
-      .removeLink(readyLinkId)
-      .then(() => {
-        removed.current = readyLinkId;
-      })
-      .catch(() => {
-        if (alive.current)
-          setRefused({ reason: 'disconnect_failed', inState: 'ready' });
-      })
-      .finally(() => {
-        if (!alive.current) return;
-        setDisconnecting(false);
-        // Whatever the answer, the next read shows what is true now.
-        refresh();
-      });
-  }, [client, disconnecting, readyLinkId, refresh]);
 
   const ready = state.kind === 'ready';
   useEffect(() => {
@@ -548,13 +350,10 @@ export function useLinearTriggerConnection({
     refusal:
       refused !== null && refused.inState === kind ? refused.reason : null,
     connect,
-    cancel,
     retry: (): void => {
       setRefused(null);
       refresh();
     },
-    disconnect,
-    disconnecting,
     labels,
     ensureLabel,
   };

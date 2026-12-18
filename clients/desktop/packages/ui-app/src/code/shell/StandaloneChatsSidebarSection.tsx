@@ -201,12 +201,6 @@ export interface StandaloneChatsSidebarRowsState {
    * wired no Work Entry removal, so its rows select nothing.
    */
   readonly workEntryMultiSelect?: WorkEntryMultiSelectBinding;
-  /**
-   * The line an empty section lists, when the section names one
-   * ({@link StandaloneChatsSidebarSectionProps.emptyLabel}). Absent, the host
-   * keeps its own empty rule.
-   */
-  readonly emptyLabel?: string;
 }
 
 /**
@@ -991,11 +985,7 @@ export function StandaloneChatsSidebarSection({
             />
           )}
           {renderRows ? (
-            renderRows({
-              collapsed: !expanded,
-              workEntryMultiSelect,
-              ...(emptyLabel === undefined ? {} : { emptyLabel }),
-            })
+            renderRows({ collapsed: !expanded, workEntryMultiSelect })
           ) : groupPresentation && expanded ? (
             <div className="-ml-2 pl-2">
               <CodeSidebarItemGroups

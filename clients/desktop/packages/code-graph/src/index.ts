@@ -1,17 +1,3 @@
-import {
-  seedCodeGraphDatabase as seedWithSchema,
-  type SeedCodeGraphInput,
-  type SeedCodeGraphResult,
-} from './base-graph';
-import { codeGraphSeedSchema } from './store/seed-schema';
-
-// Keep the package entry point bound to the same schema as the build host.
-export function seedCodeGraphDatabase(
-  input: SeedCodeGraphInput,
-): Promise<SeedCodeGraphResult> {
-  return seedWithSchema(input, codeGraphSeedSchema);
-}
-
 export * from './engine';
 export * from './base-graph';
 export * from './languages/custom-config';

@@ -23,7 +23,12 @@ export interface W5RecoveryRequest {
   readonly createdAt: number;
 }
 export class W5RecoveryRequestError extends Error {
-  constructor(readonly reason: 'invalid-request' | 'runtime-unavailable') {
+  constructor(
+    readonly reason:
+      | 'invalid-request'
+      | 'runtime-unavailable'
+      | 'platform-unsupported',
+  ) {
     super(`Recovery request refused (${reason}).`);
     this.name = 'W5RecoveryRequestError';
   }
@@ -36,23 +41,12 @@ export const w5RecoveryRequestPath = (dataRoot: string): string =>
 export const w5RecoveryResultPath = (dataRoot: string): string =>
   join(dataRoot, 'runtime', 'w5-recovery-result.json');
 
-/**
- * win32: the realpath the ordinary launch serves (deriveLocalAuthorityIdentity),
- * so NTFS casing or short-name spellings of the configured root agree with it.
- * A link in the configured path (junction, symlink) is followed on purpose, as
- * that launch does; the checks below then refuse only a linked resolved root.
- * POSIX unchanged; revisit once a Linux run can verify the POSIX change.
- */
-export async function w5RecoveryDataRoot(configured: string): Promise<string> {
-  if (hostPlatformOperatingSystem() !== 'win32') return configured;
-  // A missing or unreadable root keeps its spelling; the checks below refuse it.
-  return realpath(resolve(configured)).catch(() => configured);
-}
-
 /** Verifies only; recovery must not repair linked or non-private runtime roots. */
 export async function requirePrivateW5RecoveryRuntime(
   dataRoot: string,
 ): Promise<void> {
+  if (hostPlatformOperatingSystem() === 'win32')
+    throw new W5RecoveryRequestError('platform-unsupported');
   try {
     if (resolve(dataRoot) !== dataRoot) refuse('runtime-unavailable');
     const os = hostPlatformOperatingSystem();
@@ -72,50 +66,25 @@ export async function requirePrivateW5RecoveryRuntime(
     refuse('runtime-unavailable');
   }
 }
-interface FileIdentity {
-  readonly dev: number | bigint;
-  readonly ino: number | bigint;
-}
-const sameFile = (a: FileIdentity, b: FileIdentity): boolean =>
+const sameFile = (a: Stats, b: Stats): boolean =>
   a.dev === b.dev && a.ino === b.ino;
-
-async function windowsIdentity(
-  path: string,
-  observed: Stats,
-): Promise<FileIdentity> {
-  const current = await lstat(path, { bigint: true });
-  if (
-    !current.isFile() ||
-    current.nlink !== 1n ||
-    current.size !== BigInt(observed.size)
-  )
-    refuse('runtime-unavailable');
-  return current;
-}
 
 async function privateBytes(
   path: string,
   observed: Stats,
   max: number,
 ): Promise<Buffer> {
-  const os = hostPlatformOperatingSystem();
-  const windows = os === 'win32';
   if (
     !observed.isFile() ||
     observed.isSymbolicLink() ||
     observed.nlink !== 1 ||
     observed.size > max ||
-    // Windows reports regular files as 0o666; the ACL check below covers it.
-    (!windows && (observed.mode & 0o077) !== 0)
+    (observed.mode & 0o077) !== 0
   )
     refuse('runtime-unavailable');
-  // NTFS file IDs exceed Number precision, so Windows pins BigInt identity. It
-  // is pinned on both sides of the path-based ACL check, so a path replaced
-  // across that check is refused rather than read.
-  const pinned: FileIdentity = windows
-    ? await windowsIdentity(path, observed)
-    : observed;
-  const platform = hostPlatformServices(createPlatformEndpointServices(os));
+  const platform = hostPlatformServices(
+    createPlatformEndpointServices(hostPlatformOperatingSystem()),
+  );
   const permission = await platform.secureFiles.permissions({
     path,
     kind: 'file',
@@ -123,17 +92,12 @@ async function privateBytes(
     action: 'verify',
   });
   if (permission.state !== 'private') refuse('runtime-unavailable');
-  if (windows && !sameFile(pinned, await windowsIdentity(path, observed)))
-    refuse('runtime-unavailable');
   const handle = await open(
     path,
-    constants.O_RDONLY |
-      (constants.O_NOFOLLOW ?? 0) |
-      (constants.O_NONBLOCK ?? 0),
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
   );
   try {
-    if (!sameFile(pinned, await handle.stat({ bigint: windows })))
-      refuse('runtime-unavailable');
+    if (!sameFile(observed, await handle.stat())) refuse('runtime-unavailable');
     const bytes = Buffer.alloc(max + 1);
     let length = 0;
     while (length < bytes.length) {
@@ -151,7 +115,7 @@ async function privateBytes(
       length > max ||
       after.size !== observed.size ||
       after.mtimeMs !== observed.mtimeMs ||
-      !sameFile(pinned, await lstat(path, { bigint: windows }))
+      !sameFile(observed, await lstat(path))
     )
       refuse('runtime-unavailable');
     return bytes.subarray(0, length);
@@ -219,43 +183,22 @@ export async function writeW5RecoveryRequest(
   await syncDirectory(join(dataRoot, 'runtime'));
 }
 
-// One full re-verify covers a descriptor replaced mid-read; a second
-// replacement (or a stable unverifiable file) refuses.
-const WINDOWS_DESCRIPTOR_READ_ATTEMPTS = 2;
-
-async function lstatOrNull(path: string): Promise<Stats | null> {
-  try {
-    return await lstat(path);
-  } catch (error) {
-    if (isErrnoException(error) && error.code === 'ENOENT') return null;
-    throw error;
-  }
-}
-
 /** Discovery only; never reads a token, leases, starts, or repairs a daemon. */
 export async function readW5RecoveryDescriptor(
   dataRoot: string,
 ): Promise<unknown> {
   await requirePrivateW5RecoveryRuntime(dataRoot);
   const path = join(dataRoot, 'runtime/core.json');
-  const windows = hostPlatformOperatingSystem() === 'win32';
-  for (let attempt = 1; ; attempt += 1) {
-    const observed = await lstatOrNull(path);
-    if (observed === null) return null;
-    let bytes: Buffer;
-    try {
-      bytes = await privateBytes(path, observed, 64 * 1024);
-    } catch (error) {
-      // win32's extra identity rechecks widen the window in which a daemon's
-      // shutdown unlink lands mid-read; that is release, not a fault. A
-      // replacement goes through every check again on the next attempt.
-      if (!windows) throw error;
-      if ((await lstatOrNull(path).catch(() => observed)) === null) return null;
-      if (attempt >= WINDOWS_DESCRIPTOR_READ_ATTEMPTS) throw error;
-      continue;
-    }
-    return JSON.parse(bytes.toString('utf8'));
+  let observed: Stats;
+  try {
+    observed = await lstat(path);
+  } catch (error) {
+    if (isErrnoException(error) && error.code === 'ENOENT') return null;
+    throw error;
   }
+  return JSON.parse(
+    (await privateBytes(path, observed, 64 * 1024)).toString('utf8'),
+  );
 }
 
 export async function readW5RecoveryResult(

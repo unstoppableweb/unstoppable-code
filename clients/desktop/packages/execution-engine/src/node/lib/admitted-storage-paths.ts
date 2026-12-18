@@ -72,8 +72,6 @@ const DATA_ROOT_FILES: ReadonlyMap<string, AdmittedStorageNamespace> = new Map([
   ['pipeline-package-installs.json', 'pipeline_package_installs'],
   ['plugins-cache.json', 'plugins_cache'],
   ['plugin-cache-index.json', 'plugin_cache_index'],
-  // The shared-run comments registry (CAN-10301 A2): core-daemon's alone.
-  ['shared-run-comments.json', 'shared_run_comments'],
   ['worktree-data-purges.json', 'worktree_data_purges'],
 ]);
 
@@ -88,28 +86,6 @@ function isPluginCachePath(target: string, dataRoot: string | null): boolean {
     parts[index + 1] !== 'codex-compatibility'
   );
 }
-/** A seed file or its writer's temporary file in `v1` (CAN-9909 P4a). */
-const CODEX_SEED_FILE = /^(?:[a-f0-9]{64}\.json|\.[a-f0-9]{64}\..+\.tmp)$/;
-/**
- * `<data>/codex-reconstruction-seeds`, its `v1` directory and the seed files
- * in it: core-daemon's seed writer alone. Without a data root only that
- * shape matches, so a folder of the same name elsewhere claims nothing else.
- */
-function isCodexSeedPath(target: string, dataRoot: string | null): boolean {
-  const parts = (
-    dataRoot === null ? fold(target) : relative(fold(dataRoot), fold(target))
-  ).split(sep);
-  const index =
-    dataRoot === null ? parts.lastIndexOf('codex-reconstruction-seeds') : 0;
-  if (index < 0 || parts[index] !== 'codex-reconstruction-seeds') return false;
-  const rest = parts.slice(index + 1);
-  return (
-    rest.length === 0 ||
-    (rest[0] === 'v1' &&
-      (rest.length === 1 ||
-        (rest.length === 2 && CODEX_SEED_FILE.test(rest[1] ?? ''))))
-  );
-}
 const PREFERENCES_BACKUP = /^preferences\.backup-.+\.json$/;
 const CLIENT_PREFERENCES_BACKUP = /^client-preferences\.backup-.+\.json$/;
 const MIGRATIONS_DAMAGED = /^migrations\.damaged-.+\.json$/;
@@ -118,18 +94,16 @@ const PIPELINE_PREFERENCES_DAMAGED =
   /^pipeline-plugin-preferences\.json\.damaged-.+$/;
 const PREFERENCE_OUTBOX_DAMAGED = /^preference-outbox\.json\.damaged-.+$/;
 /**
- * Temporary files (`.<file>.<id>.tmp`) of the PID files' writer (CAN-9909),
- * the refresh ledger store (CAN-9912) and the shared-run comments registry
- * (CAN-10301 A2).
+ * Temporary files (`.<file>.<id>.tmp`) of the PID files' writer (CAN-9909)
+ * and the refresh ledger store (CAN-9912).
  */
 const DATA_ROOT_TEMP_FILE =
-  /^\.(claude-process-pids|codex-app-server-pids|github-refresh-ledger|shared-run-comments)\.json\..+\.tmp$/;
+  /^\.(claude-process-pids|codex-app-server-pids|github-refresh-ledger)\.json\..+\.tmp$/;
 const DATA_ROOT_TEMP_ROWS: Readonly<Record<string, AdmittedStorageNamespace>> =
   {
     'claude-process-pids': 'claude_process_pids',
     'codex-app-server-pids': 'codex_app_server_pids',
     'github-refresh-ledger': 'github_refresh_ledger',
-    'shared-run-comments': 'shared_run_comments',
   };
 const PIPELINE_DEFINITION_FILE =
   /^(?:index\.json|index\.json\.damaged-\d+|[a-z0-9_-]+\.yaml)$/;
@@ -294,38 +268,6 @@ function collectionsRow(
   if (COLLECTIONS_INDEX_FILE.test(name)) return 'collections_index';
   if (COLLECTION_CONFIG_FILE.test(name)) return 'collection_configs';
   return undefined;
-}
-
-/**
- * A worktree's `delegation/runs` and the record files in it (CAN-9909):
- * `{workspaces,app-workspaces}/{}/worktree-data/{}/delegation/runs[/{}.json]`
- * by native path segments, directly under `dataRoot` when it is given.
- */
-function isDelegationRecordsPath(
-  target: string,
-  dataRoot: string | null,
-): boolean {
-  const parts = (
-    dataRoot === null ? fold(target) : relative(fold(dataRoot), fold(target))
-  ).split(sep);
-  const name = parts[parts.length - 1] ?? '';
-  const runs =
-    name === 'runs'
-      ? parts.length - 1
-      : name.endsWith('.json') && name.length > '.json'.length
-        ? parts.length - 2
-        : -1;
-  const container = runs - 5;
-  return (
-    container >= 0 &&
-    (dataRoot === null || container === 0) &&
-    parts[runs] === 'runs' &&
-    parts[runs - 1] === 'delegation' &&
-    (parts[runs - 2] ?? '') !== '' &&
-    parts[runs - 3] === 'worktree-data' &&
-    (parts[runs - 4] ?? '') !== '' &&
-    APPROVALS_ROOTS.includes(parts[container] ?? '')
-  );
 }
 
 function codeReviewRow(
@@ -497,21 +439,13 @@ function ledgerRow(
 
 /**
  * The live-share host's grant list, `<data>/live-share/host-grants.json`
- * (CAN-10120), and beside it the ended shares still owed a web delete,
- * `<data>/live-share/ended-shares.json` (CAN-10455): the daemon's host grant
- * store alone writes both.
+ * (CAN-10120): the daemon's host grant store alone writes it.
  */
-const LIVE_SHARE_HOST_GRANT_FILES: ReadonlySet<string> = new Set([
-  'host-grants.json',
-  'ended-shares.json',
-]);
-
 function isLiveShareHostGrantsPath(
   target: string,
   dataRoot: string | null,
 ): boolean {
-  if (!LIVE_SHARE_HOST_GRANT_FILES.has(basename(target).toLowerCase()))
-    return false;
+  if (basename(target).toLowerCase() !== 'host-grants.json') return false;
   const parent = fold(dirname(target));
   return dataRoot === null
     ? basename(parent) === 'live-share'
@@ -620,7 +554,6 @@ export function isAdmittedStorageCandidate(targetPath: string): boolean {
     collectionsRow(target, null) !== undefined ||
     isAutomationRunsPath(target, null) ||
     codeReviewRow(target, null) !== undefined ||
-    isDelegationRecordsPath(target, null) ||
     terminalRecordsRoot(target) !== undefined ||
     isSlackConversationsPath(target, null) ||
     isMessagingConversationsPath(target, null) ||
@@ -632,7 +565,6 @@ export function isAdmittedStorageCandidate(targetPath: string): boolean {
     isLiveShareCommentsPath(target, null) ||
     dataRootFile(name) !== undefined ||
     isPluginCachePath(target, null) ||
-    isCodexSeedPath(target, null) ||
     WORKSPACE_FILES.has(name) ||
     TERMINAL_RECORD_FILE.test(name) ||
     isBotMemoryPath(target, null) ||
@@ -690,7 +622,6 @@ function fileRowForPath(
   if (isMessagingConversationsPath(target, dataRoot))
     return 'app_advisor_messaging_conversations';
   if (isPluginCachePath(target, dataRoot)) return 'plugin_cache';
-  if (isCodexSeedPath(target, dataRoot)) return 'codex_reconstruction_seeds';
   if (isRepoShadowAcceptancePath(target, dataRoot))
     return 'repo_shadow_acceptance';
   const labs = labsFileRow(target, dataRoot);
@@ -743,9 +674,6 @@ function fileRowForPath(
     return dataRoot === null || parent === fold(dataRoot)
       ? rootFile
       : undefined;
-  // After the root files: one of their names keeps its shape-only check
-  // (a record file is `<delegationId>.json`).
-  if (isDelegationRecordsPath(target, dataRoot)) return 'delegation_records';
   const terminalFile = TERMINAL_RECORD_FILE.exec(name);
   if (terminalFile) {
     const worktreeData = dirname(parent);
@@ -797,16 +725,15 @@ export function admittedStorageRowForSyncWrite(
     row !== 'collections_index' &&
     row !== 'collection_configs' &&
     row !== 'automations' &&
-    row !== 'automation_runs' &&
-    row !== 'delegation_records'
+    row !== 'automation_runs'
   )
     return row;
   if (row === undefined && terminalRecordsRoot(targetPath) === undefined)
     return row;
   // Do not extend legacy shape-only refusals to user files named like the new
   // terminal rows, a `bots/<name>/memory` folder, a `collections` folder, or
-  // an `automations.json` or `automation-runs/*.jsonl` (CAN-9910) file, or a
-  // `delegation/runs` record (CAN-9909), which a user's checkout may well contain: those rows bind to the
+  // an `automations.json` or `automation-runs/*.jsonl` (CAN-9910) file,
+  // which a user's checkout may well contain: those rows bind to the
   // registered data root. Before canopy-paths registers a root, preserve their
   // prior unfenced behavior; the writer still validates explicit owner claims.
   const dataRoot = registeredCanopyDataRootResolver()?.();

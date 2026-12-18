@@ -3120,7 +3120,6 @@ async function launchCanopyUnmeasured(options) {
     options.onSupervisedProcessStarted?.({ electronApp, supervisedTreePid });
     trackDaemonDryRunLaunch(electronApp, userDataDir, {
       testInfo: options.testInfo ?? currentPlaywrightTestInfo(),
-      intentionalDaemonFault: options.intentionalDaemonFault,
     });
     // Diagnostics only: a failed relay must never fail the launch.
     await relayRendererCrashes(electronApp).catch(() => undefined);
@@ -3253,12 +3252,10 @@ export async function cleanupFailedLaunch(
           throw new Error(
             `Electron shutdown unconfirmed; retained ${userDataDir} and ${userDataDir}-secure`,
           );
-        // Let close remove owned roots after confirmed shutdown, before it
-        // surfaces any evidence failures.
-        await closeCanopy(electronApp, userDataDir, {
-          keepUserData: reuseDir,
-          removeDataDir,
-        });
+        await closeCanopy(electronApp, userDataDir, { keepUserData: true });
+        if (reuseDir) return;
+        await removeDataDir(userDataDir);
+        await removeDataDir(`${userDataDir}-secure`);
       },
     );
   const closeStartedAt = now();
@@ -3385,78 +3382,6 @@ export function daemonFallbackCounters(snapshot) {
   return found;
 }
 
-// Register every Electron golden at launch, regardless of its name or lane.
-// Teardown then catches swallowed close errors and missing crash snapshots.
-// Capture and demo runs also use this harness but are outside the golden suite.
-/** @param {import('@playwright/test').TestInfo | undefined} testInfo */
-function requiresZeroDaemonFallbacks(testInfo) {
-  if (!testInfo?.file) return false;
-  const spec = path.relative(currentDirPath, testInfo.file);
-  return (
-    !path.isAbsolute(spec) &&
-    !spec.startsWith(`..${path.sep}`) &&
-    !spec.endsWith('.capture-spec.ts') &&
-    !spec.endsWith('.demo-spec.ts')
-  );
-}
-
-// Runs inside Electron main. Portal measures W5 work by resetting the shared
-// counters mid-launch. Save the bounded Files counters before each
-// reset, leaving the query's result and all other counter families alone.
-function observePortalResets({ app }) {
-  const prior = { resets: 0, overflow: 0, route: {}, invocations: {} };
-  const install = () => {
-    const query = globalThis.__CANOPY_WORK_COUNTERS__;
-    if (!query) return;
-    Object.defineProperty(globalThis, '__CANOPY_WORK_COUNTERS__', {
-      configurable: true,
-      value: Object.freeze({
-        ...query,
-        reset(options) {
-          const { counters } =
-            globalThis.__CANOPY_FILES_MAIN_EVIDENCE__.snapshot();
-          // Keep invalid input visible across resets. Adding null or a
-          // negative count could otherwise yield a plausible total.
-          prior.overflow +=
-            Number.isSafeInteger(counters.overflow) && counters.overflow >= 0
-              ? counters.overflow
-              : NaN;
-          for (const family of ['route', 'invocations'])
-            for (const [key, count] of Object.entries(counters[family]))
-              prior[family][key] = (prior[family][key] ?? 0) + count;
-          prior.resets++;
-          return query.reset(options);
-        },
-      }),
-    });
-  };
-  // Main installs the E2E query before it creates the first app window.
-  if (globalThis.__CANOPY_WORK_COUNTERS__) install();
-  else app.once('browser-window-created', install);
-  return prior;
-}
-
-async function readFilesEvidence(electronApp, launch) {
-  const prior = await launch?.prior;
-  return electronApp.evaluate((_, saved) => {
-    const snapshot =
-      globalThis.__CANOPY_FILES_MAIN_EVIDENCE__?.snapshot() ?? null;
-    if (!snapshot?.counters?.route) return snapshot;
-    const { counters } = snapshot;
-    // Keep malformed counts out of arithmetic and the JSON writer.
-    if (!Number.isSafeInteger(counters.overflow) || counters.overflow < 0)
-      counters.overflow = null;
-    else if (saved) counters.overflow += saved.overflow;
-    if (saved) {
-      snapshot.observedResets = saved.resets;
-      for (const family of ['route', 'invocations'])
-        for (const [key, count] of Object.entries(saved[family]))
-          counters[family][key] = (counters[family][key] ?? 0) + count;
-    }
-    return snapshot;
-  }, prior);
-}
-
 // packages/core-platform endpoints: the daemon binds beside this probe name.
 const DAEMON_SOCKET_LIMIT = { darwin: 103, linux: 107 };
 
@@ -3505,12 +3430,6 @@ function filesEvidenceContractError(snapshot) {
     }
     if (!isRecord(snapshot.counters) || !isRecord(snapshot.counters.route))
       return 'counters.route is not an object';
-    const { overflow } = snapshot.counters;
-    if (!Number.isSafeInteger(overflow) || overflow < 0)
-      return 'counters.overflow is not a count';
-    // A missed reset could erase a fallback even if the last read succeeded.
-    if ((snapshot.counters.generation ?? 0) !== (snapshot.observedResets ?? 0))
-      return 'Files counters reset without matching evidence';
     return null;
   })();
   return (
@@ -3560,23 +3479,6 @@ export const DAEMON_DRY_RUN_DIRECTORY = path.join(
 // Set by the lane's global setup, so its teardown checks only that run's launches.
 export const DAEMON_DRY_RUN_ID_ENV = 'CANOPY_E2E_DAEMON_DRY_RUN_ID';
 
-export function daemonDryRunVerifierPath(directory, pid, runId) {
-  return path.join(directory, `verifier-${pid}-${runId}`);
-}
-
-// Setup JSON survives teardown, and test.info() may already be gone during
-// worker cleanup. Defer only while the connected parent owns a live check.
-function hasDaemonDryRunVerifier(launch) {
-  return (
-    process.connected === true &&
-    typeof launch?.runId === 'string' &&
-    /^[a-f0-9-]{36}$/.test(launch.runId) &&
-    existsSync(
-      daemonDryRunVerifierPath(launch.directory, process.ppid, launch.runId),
-    )
-  );
-}
-
 function dryRunTestIdentity(testInfo) {
   return testInfo
     ? {
@@ -3601,7 +3503,7 @@ const daemonDryRunLaunches = new WeakMap();
 const daemonDryRunEvidence = new WeakMap();
 
 /**
- * Registers the launch for the lane's fallback counter check and makes
+ * Dry run only: registers the launch for the lane teardown's count and makes
  * every close of it, a spec's direct `electronApp.close()` included, record
  * its evidence first.
  */
@@ -3612,28 +3514,12 @@ export function trackDaemonDryRunLaunch(
     directory = DAEMON_DRY_RUN_DIRECTORY,
     env = process.env,
     testInfo = currentPlaywrightTestInfo(),
-    intentionalDaemonFault,
   } = {},
 ) {
-  const dryRun = isDaemonFilesDryRun(env);
-  if (!dryRun && !requiresZeroDaemonFallbacks(testInfo)) return null;
-  // Annotations describe the fault for the report. Only this launch's
-  // reason can exempt it, and explicit Files dry runs always collect evidence.
-  if (
-    !dryRun &&
-    typeof intentionalDaemonFault === 'string' &&
-    intentionalDaemonFault.trim()
-  ) {
-    testInfo.annotations?.push({
-      type: 'intentional-daemon-fault',
-      description: intentionalDaemonFault,
-    });
-    return null;
-  }
+  if (!isDaemonFilesDryRun(env)) return null;
   const launch = {
     launchId: randomUUID(),
     runId: env[DAEMON_DRY_RUN_ID_ENV] ?? null,
-    dryRun,
     userDataDir,
     directory,
   };
@@ -3644,13 +3530,6 @@ export function trackDaemonDryRunLaunch(
     lane: env.CANOPY_UI_TIMINGS_LANE ?? null,
     test: dryRunTestIdentity(testInfo),
   });
-  if (testInfo?.project?.name === 'portal') {
-    // Keep the accumulator in main, scoped to this launch. A failed hook
-    // cannot hide a reset: the generation check rejects incomplete evidence.
-    launch.prior = electronApp
-      .evaluateHandle(observePortalResets)
-      .catch(() => null);
-  }
   daemonDryRunLaunches.set(electronApp, launch);
   const close = electronApp.close;
   electronApp.close = (...args) =>
@@ -3682,7 +3561,9 @@ async function recordDaemonDryRunLaunch(
   let timer;
   try {
     snapshot = await Promise.race([
-      readFilesEvidence(electronApp, launch),
+      electronApp.evaluate(
+        () => globalThis.__CANOPY_FILES_MAIN_EVIDENCE__?.snapshot() ?? null,
+      ),
       new Promise((_, reject) => {
         timer = setTimeout(
           () => reject(new Error('Files evidence read timed out')),
@@ -3723,7 +3604,7 @@ async function recordDaemonDryRunLaunch(
 
 /**
  * Reads a launch's evidence once, however many closes, kills or captures
- * reach it. When enabled, only the first close reports its failures, so
+ * reach it. Only the first close (`reports`) reports its failures, so
  * `closeCanopy` and the wrapped `electronApp.close()` it calls never report
  * them twice, and a kill or capture leaves them to the close that follows.
  */
@@ -3737,8 +3618,7 @@ async function recordDaemonDryRunOnce(
   if (!entry) {
     const launch = daemonDryRunLaunches.get(electronApp);
     entry = {
-      reportPending: true,
-      launch,
+      reported: false,
       settled: recordDaemonDryRunLaunch(
         electronApp,
         userDataDir ?? launch?.userDataDir,
@@ -3754,32 +3634,25 @@ async function recordDaemonDryRunOnce(
       daemonDryRunEvidence.set(electronApp, entry);
   }
   const outcome = await entry.settled;
-  if (!report || !entry.reportPending) return { ...outcome, reports: false };
-  entry.reportPending = false;
-  // Default goldens still have fixture cleanup after close (including
-  // retained daemons). Let global teardown fail them after that cleanup.
-  const standalone = !hasDaemonDryRunVerifier(entry.launch);
-  return {
-    ...outcome,
-    reports: standalone || entry.launch?.dryRun,
-    standalone,
-  };
+  const reports = report && !entry.reported;
+  if (reports) entry.reported = true;
+  return { ...outcome, reports };
 }
 
 /** The failures a close must report for its evidence: [before, after] close. */
 function daemonDryRunFailures(evidence) {
   if (!evidence?.reports) return [[], []];
-  const { evidenceError, fallbacks = {} } = evidence.record ?? {};
-  const after = [];
-  if (evidence.standalone && evidenceError != null)
-    after.push(new Error(`Files dry run: ${evidenceError}`));
-  if (Object.keys(fallbacks).length > 0)
-    after.push(
-      new Error(
-        `Files dry run: the daemon route fell back ${JSON.stringify(fallbacks)}`,
-      ),
-    );
-  return [evidence.error ? [evidence.error] : [], after];
+  const fallbacks = evidence.record?.fallbacks ?? {};
+  return [
+    evidence.error ? [evidence.error] : [],
+    Object.keys(fallbacks).length > 0
+      ? [
+          new Error(
+            `Files dry run: the daemon route fell back ${JSON.stringify(fallbacks)}`,
+          ),
+        ]
+      : [],
+  ];
 }
 
 function throwCloseFailures(failures) {
@@ -3806,8 +3679,10 @@ async function closeWithDaemonDryRunEvidence(electronApp, close) {
 
 /**
  * Wraps a way to end a launch other than a close, such as the harness's
- * `killAbruptly`, so a registered launch's evidence is read while the app
- * is still alive. Unregistered launches call `end` unchanged.
+ * `killAbruptly`, so a dry-run launch's evidence is read while the app is
+ * still alive. It never throws for the dry run: its callers tear down right
+ * after it, and that close reports a fallback. Outside the dry run it is
+ * `end` unchanged.
  */
 export function endingWithDaemonDryRunEvidence(electronApp, end) {
   return (...args) =>
@@ -3818,11 +3693,11 @@ export function endingWithDaemonDryRunEvidence(electronApp, end) {
 
 /**
  * For a spec that ends a launch itself (`process.kill(mainPid, 'SIGKILL')`,
- * `app.quit()`, `app.exit()`): reads its fallback counters while the app is
+ * `app.quit()`, `app.exit()`): reads its dry-run evidence while the app is
  * alive, since the lane teardown fails a launch whose evidence could only be
  * read after it exited. Call it right before the end: the first read is the
- * launch's only one. Never throws. Teardown checks the result, and explicit
- * dry runs also report at close. Resolves null for unregistered launches.
+ * launch's only one. Never throws, so it is safe in cleanup paths; the close
+ * that follows reports a fallback. Resolves null outside the dry run.
  */
 export async function captureDaemonDryRunEvidence(electronApp) {
   if (!daemonDryRunLaunches.has(electronApp)) return null;

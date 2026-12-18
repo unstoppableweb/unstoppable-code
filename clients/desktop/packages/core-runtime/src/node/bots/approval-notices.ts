@@ -39,15 +39,11 @@ function guidance(row: BotApprovalRow, outcome: NoticeOutcome): string {
     case 'approved':
       return row.surface === 'app-action'
         ? `The person approved ${phrase}. Call RunApprovedAction with approvalId ${row.approvalId} to run it once.`
-        : `The person approved ${phrase}. Make the same call again, unchanged; it is allowed once. Check the current state first if it may have changed.`;
+        : `The person approved ${phrase}. Run the same command again, unchanged; it is allowed once. Check the current state first if it may have changed.`;
     case 'declined':
       return `The person declined ${phrase}. Don't retry it; continue without it.`;
     case 'used':
-      // A native grant is spent when the gate admits the call, even if a
-      // later check stopped it (CAN-10415), so the Bot may need to ask again.
-      return row.surface === 'app-action'
-        ? `The person approved ${phrase}, and it has already been used. Don't run it again.`
-        : `The person approved ${phrase}, and it has already been used. If that call didn't run, make it again to ask the person again.`;
+      return `The person approved ${phrase}, and it has already been used. Don't run it again.`;
     case 'lapsed':
       return `The person approved ${phrase}, but the approval is no longer usable. If it is still needed, try it again and the person will be asked again.`;
   }

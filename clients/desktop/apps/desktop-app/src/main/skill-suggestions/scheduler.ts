@@ -1,5 +1,5 @@
 import { logMainProcessWarn } from '../lib/main-process-logging';
-import { TimeSlicer } from '@canopy/core-runtime/node/catalog/skill-suggestions/time-slicer';
+import { TimeSlicer } from './time-slicer';
 
 /**
  * Idle-gated scheduling for repeat-task skill suggestions (CAN-385), after

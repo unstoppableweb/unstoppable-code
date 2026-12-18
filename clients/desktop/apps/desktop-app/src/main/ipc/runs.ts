@@ -34,16 +34,12 @@ import { getSharedRunAutoUpdater } from '../services/shared-run-auto-updater';
 import {
   normalizeCount,
   sharedRunIdempotencyKey,
-} from '@canopy/core-runtime/node/publication/run-comment-keys';
+} from '../lib/shared-run-comments-registry';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
 import type { DesktopIpcCallerResolver } from './file-tree';
 import { isUuid } from '@canopy/protocol/uuid';
 import { validateId } from '../lib/validation';
-import {
-  isNotWatchedMark,
-  requestPublicationCommentPoll,
-  sendPublicationCommentWrite,
-} from '../lib/daemon-publication-comment-route';
+import { sendPublicationCommentWrite } from '../lib/daemon-publication-comment-route';
 import { registerIpcHandler } from './register';
 
 function validateSessionRef(request: {
@@ -107,43 +103,17 @@ export async function unshareRunForWindow(
 }
 
 /**
- * `runs:comments:list` as a projection of `core.publication.comment.list`.
- * The comments window (and Remote Control's) lists when it opens, so it also
- * asks for an early poll of every watched run, which main throttles to one a
- * minute (CAN-10301 A3). An agent's read goes to the dispatcher directly and
- * asks for none.
- */
-export function listRunCommentsForIpc(
-  dispatcher: Pick<DesktopCanopyDispatcher, 'query'>,
-  caller: CanopyCallerDescriptor,
-  request: ListRunCommentsRequest,
-  requestPoll: () => Promise<void> = () => requestPublicationCommentPoll(),
-): Promise<ListRunCommentsResponse> {
-  validateSessionRef(request);
-  void requestPoll();
-  return dispatcher.query('core.publication.comment.list', request, {
-    caller,
-  });
-}
-
-/**
  * `runs:comments:markSeen` as a projection of
  * `core.publication.comment.markSeen` (CAN-4169): a run nobody watches reads
  * as nothing seen and nothing unread, and a failed write rejects with its
  * own error, as before the move.
  */
-export async function markRunCommentsSeenForIpc(
+async function markRunCommentsSeenForIpc(
   dispatcher: Pick<DesktopCanopyDispatcher, 'instruction'>,
   caller: CanopyCallerDescriptor,
   request: MarkRunCommentsSeenRequest,
 ): Promise<MarkRunCommentsSeenResponse> {
   validateSessionRef(request);
-  // A hosted run id is a UUID; anything else is refused here (review 8).
-  if (
-    request.externalId !== undefined &&
-    (typeof request.externalId !== 'string' || !isUuid(request.externalId))
-  )
-    throw new Error('Invalid externalId: must be a shared run id');
   try {
     const { seenRevision, unreadCount } = await dispatcher.instruction(
       'core.publication.comment.markSeen',
@@ -154,9 +124,6 @@ export async function markRunCommentsSeenForIpc(
           request.chatId,
         ),
         throughRevision: normalizeCount(request.commentRevision),
-        ...(typeof request.externalId === 'string'
-          ? { externalId: request.externalId }
-          : {}),
       },
       {
         caller: { ...caller, grants: [PUBLICATION_GRANTS.write] },
@@ -169,9 +136,7 @@ export async function markRunCommentsSeenForIpc(
     };
   } catch (error) {
     if (!(error instanceof CanopyOperationError)) throw error;
-    // Only the daemon's own "not watched" answer; any other not_found (an
-    // expired lease, say) rejects, so the renderer records the failure.
-    if (isNotWatchedMark(error))
+    if (error.payload.kind === 'not_found')
       return { lastSeenCommentRevision: 0, unreadCommentCount: 0 };
     // A Node errno error may come from another realm, which instanceof misses.
     if (
@@ -249,15 +214,12 @@ export function registerRunsHandlers(
 
   registerIpcHandler<[ListRunCommentsRequest], ListRunCommentsResponse>(
     IPC_CHANNELS.runsCommentsList,
-    (event, request) =>
-      listRunCommentsForIpc(
-        dispatcher,
-        {
-          ...resolveCaller(event),
-          grants: [...READ_GRANTS],
-        },
-        request,
-      ),
+    (event, request) => {
+      validateSessionRef(request);
+      return dispatcher.query('core.publication.comment.list', request, {
+        caller: { ...resolveCaller(event), grants: [...READ_GRANTS] },
+      });
+    },
   );
 
   registerIpcHandler<

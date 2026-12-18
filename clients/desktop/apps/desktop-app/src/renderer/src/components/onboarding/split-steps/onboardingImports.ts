@@ -21,11 +21,7 @@ import {
   type ProviderConnections,
 } from '@/lib/projectImportTelemetry';
 import { collapseInSidebar, importedWorkspaceIds } from '../first-run-import';
-import {
-  BOT_FIRST_ONBOARDING_MARKER,
-  markFirstRunDone,
-} from '../first-run-marker';
-import { refreshBotFirstOnboarding } from '@/components/home/homeBotTarget';
+import { markFirstRunDone } from '../first-run-marker';
 import { useHomeComposerStore } from '@/stores/homeComposerStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 
@@ -163,25 +159,6 @@ export interface OnboardingFinish {
 }
 
 /**
- * How the picked projects' import went: `none` when nothing was picked,
- * `failed` when any picked project was not added.
- */
-export type OnboardingImportOutcome = 'none' | 'imported' | 'failed';
-
-export interface FinishOnboardingOptions {
-  /**
-   * Open the most recent added project once the import ends, as the
-   * projects step's Done does. The first-job step opens the bot instead.
-   */
-  readonly openImported?: boolean;
-  /**
-   * Markers this run earned beside first run's own, saved with it
-   * (bot-first onboarding's, CAN-10444).
-   */
-  readonly markers?: readonly string[];
-}
-
-/**
  * First run's last step, after the dialog has closed. The work goes on in
  * the app, never in a busy dialog:
  * - Personal's Chats is set up first, so Home can send (CAN-7038). The wait
@@ -189,16 +166,17 @@ export interface FinishOnboardingOptions {
  * - The picked projects are imported with their folders left in place, and
  *   no chats yet (as the first-run page does). Each shows in the sidebar as
  *   "Adding…" until its row arrives; one that fails says so there.
- * - First run is marked done, with any `markers` this run earned, and the
- *   import sent at once; once it ends the most recent imported project
- *   opens (`openImported`), unless the person has moved on.
- *
- * Resolves to how the import went, for the first-job step's handoff.
+ * - First run is marked done and the import sent at once; once it ends the
+ *   most recent imported project opens, unless the person has moved on.
  */
-export async function finishOnboarding(
-  { scan, picked, colors, scanState, connections, visit }: OnboardingFinish,
-  { openImported = true, markers = [] }: FinishOnboardingOptions = {},
-): Promise<OnboardingImportOutcome> {
+export async function finishOnboarding({
+  scan,
+  picked,
+  colors,
+  scanState,
+  connections,
+  visit,
+}: OnboardingFinish): Promise<void> {
   // Where the person was when they pressed Done: opening the added project
   // later is skipped if they have moved on since (`openImportedProject`).
   const submission = captureProjectImportSubmission();
@@ -213,17 +191,9 @@ export async function finishOnboarding(
   // First run is done at Done, before the import: the flag applies live, and
   // Home must not take a finished person back to the old first-run page while
   // the projects are still being added. A failed import shows in the sidebar.
-  const marked = markFirstRunDone(markers).then(
-    (): void => {
-      // A save from this window sends it no broadcast: Home, already
-      // mounted, reads the bot-first marker again (CAN-10441).
-      if (markers.includes(BOT_FIRST_ONBOARDING_MARKER))
-        refreshBotFirstOnboarding();
-    },
-    (error: unknown): void => {
-      reportClientAppError(error);
-    },
-  );
+  const marked = markFirstRunDone().catch((error: unknown): void => {
+    reportClientAppError(error);
+  });
   setRows((rows) => [
     ...rows,
     ...picked.map(
@@ -272,7 +242,6 @@ export async function finishOnboarding(
       ),
     );
   let opened: string | undefined;
-  let added: OnboardingImportOutcome = 'none';
   if (importing !== null && importOutcome !== null) {
     const { tracking } = importing;
     try {
@@ -282,13 +251,6 @@ export async function finishOnboarding(
       visit.recordSubmission(tracking.settle(response));
       const workspaceIds = importedWorkspaceIds(response, selectedIds);
       opened = workspaceIds[0];
-      added = selectedIds.every((id) =>
-        response.results.some(
-          (result) => result.candidateId === id && result.status === 'imported',
-        ),
-      )
-        ? 'imported'
-        : 'failed';
       // Each project keeps the color it showed in the dialog.
       await Promise.all(
         response.results.map(async (result): Promise<void> => {
@@ -336,7 +298,6 @@ export async function finishOnboarding(
         'first-run-import',
       );
     } catch (error: unknown) {
-      added = 'failed';
       visit.recordSubmission(tracking.fail());
       reportClientAppError(error);
       // The whole request was turned down, not one project: each row offers
@@ -364,7 +325,6 @@ export async function finishOnboarding(
   const stillWanted = (): boolean =>
     useNavigationStore.getState().activePage === pageAtDone &&
     !pickedSinceDone(selectionAtDone);
-  if (openImported && opened !== undefined && stillWanted())
+  if (opened !== undefined && stillWanted())
     await openImportedProject(submission, opened, stillWanted);
-  return added;
 }

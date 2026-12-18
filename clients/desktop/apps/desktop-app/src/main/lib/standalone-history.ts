@@ -7,10 +7,11 @@ import {
   type ChatReadSelection,
 } from '../services/chat-state-v2-backend';
 import { LegacyChatInput } from './legacy-chat-input';
-import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type {
+  AgentProviderType,
   StandaloneArchiveSnapshotFile,
   StandaloneChatMetaFile,
 } from '@canopy/desktop-shared/types';
@@ -20,14 +21,21 @@ import {
   getWorkspacesRootDir,
 } from './paths';
 import { readStandaloneHistorySummary } from '@canopy/core-runtime/node/chat/history-archive';
-import {
-  isHistoryArchiveSnapshot,
-  readHistoryArchiveListing,
-  readHistoryChatMetaFile,
-  type StandaloneArchiveListing,
-} from '@canopy/core-runtime/node/chat/history-index';
 import { resolveCoworkWorkspaceId } from './cowork-migration-map';
 import { isErrnoException, isRecord } from './type-guards';
+
+function isArchiveSnapshotFile(
+  value: unknown,
+): value is StandaloneArchiveSnapshotFile {
+  return (
+    isRecord(value) &&
+    value.version === 1 &&
+    typeof value.projectId === 'string' &&
+    typeof value.chatId === 'string' &&
+    typeof value.archivedAt === 'string' &&
+    isRecord(value.tab)
+  );
+}
 
 function isStandaloneChatMetaFile(
   value: unknown,
@@ -91,7 +99,7 @@ export async function openStandaloneHistorySnapshot(
       input = await LegacyChatInput.create(scratch);
       const parsed = await input.snapshot(filePath);
       if (
-        !isHistoryArchiveSnapshot(parsed) ||
+        !isArchiveSnapshotFile(parsed) ||
         parsed.chatId !== chatId ||
         parsed.tab.id !== chatId ||
         !Array.isArray(parsed.tab.messages)
@@ -132,20 +140,78 @@ export async function openStandaloneHistorySnapshot(
   }
 }
 
-export type { StandaloneArchiveListing } from '@canopy/core-runtime/node/chat/history-index';
+/** Catalog projection of one archived cowork chat: metadata only, no rows. */
+export interface StandaloneArchiveListing {
+  archivedAt: string;
+  title: string;
+  createdAt: string;
+  providerType?: AgentProviderType;
+  messageCount: number;
+}
 
-/** Desktop shim over the shared listing read (CAN-9908 W-1). */
+/**
+ * Read-only listing for bulk callers (history index rebuild, retention
+ * gating). It never admits or migrates the archive: a v2 archive answers from
+ * its archive index, a legacy `conversation.json` is parsed with the message
+ * rows spilled to temp scratch. Missing archives are `null`; corrupt ones
+ * throw so callers cannot mistake damage for absence.
+ */
 export async function readArchiveListing(
   projectId: string,
   chatId: string,
 ): Promise<StandaloneArchiveListing | null> {
-  return readHistoryArchiveListing(
+  const filePath = getWorkspaceChatHistoryConversationFilePath(
+    resolveCoworkWorkspaceId(projectId),
     chatId,
-    getWorkspaceChatHistoryConversationFilePath(
-      resolveCoworkWorkspaceId(projectId),
-      chatId,
-    ),
   );
+  const store = new ChatStorageV2(dirname(filePath), chatId, [filePath]);
+  if ((await store.authority()) === 'v2') {
+    const { archive } = await store.indexes();
+    const entry = archive.archived.find((entry) => entry.tab.id === chatId);
+    if (!entry) throw new Error('Standalone archive index is missing its chat');
+    return {
+      archivedAt: entry.archivedAt,
+      title: entry.tab.title,
+      createdAt: entry.tab.createdAt,
+      ...(entry.tab.providerType
+        ? { providerType: entry.tab.providerType }
+        : {}),
+      messageCount: entry.tab.transcript.messageCount ?? 0,
+    };
+  }
+  try {
+    await stat(filePath);
+  } catch (error) {
+    if (isErrnoException(error) && error.code === 'ENOENT') return null;
+    throw error;
+  }
+  const scratch = await mkdtemp(join(tmpdir(), 'canopy-history-listing-'));
+  let input: LegacyChatInput | undefined;
+  try {
+    input = await LegacyChatInput.create(scratch);
+    const parsed = await input.snapshot(filePath);
+    if (
+      !isArchiveSnapshotFile(parsed) ||
+      parsed.chatId !== chatId ||
+      parsed.tab.id !== chatId ||
+      !Array.isArray(parsed.tab.messages)
+    )
+      throw new Error(`Invalid standalone archive snapshot: ${filePath}`);
+    return {
+      archivedAt: parsed.archivedAt,
+      title: parsed.tab.title,
+      createdAt: parsed.tab.createdAt,
+      ...(parsed.tab.providerType
+        ? { providerType: parsed.tab.providerType }
+        : {}),
+      messageCount:
+        parsed.tab.transcript?.messageCount ??
+        input.messages(parsed.tab.messages).size,
+    };
+  } finally {
+    await input?.close();
+    await rm(scratch, { recursive: true, force: true });
+  }
 }
 
 export async function readArchiveSnapshot(
@@ -193,13 +259,22 @@ export async function readArchiveMetaForIndex(
   projectId: string,
   chatId: string,
 ): Promise<StandaloneChatMetaFile | null> {
-  return readHistoryChatMetaFile(
-    getWorkspaceChatHistoryMetaFilePath(
-      resolveCoworkWorkspaceId(projectId),
-      chatId,
-    ),
-    isStandaloneChatMetaFile,
+  const filePath = getWorkspaceChatHistoryMetaFilePath(
+    resolveCoworkWorkspaceId(projectId),
+    chatId,
   );
+  let raw: string;
+  try {
+    raw = await readFile(filePath, 'utf8');
+  } catch (error) {
+    if (isErrnoException(error) && error.code === 'ENOENT') return null;
+    throw error;
+  }
+  const parsed: unknown = JSON.parse(raw);
+  if (!isStandaloneChatMetaFile(parsed)) {
+    throw new Error(`Invalid standalone chat metadata: ${filePath}`);
+  }
+  return parsed;
 }
 
 /** Desktop shim over the shared core-runtime summary read (CAN-9199 S37). */

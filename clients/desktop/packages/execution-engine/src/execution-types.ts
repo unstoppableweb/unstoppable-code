@@ -24,12 +24,7 @@ export type {
   TrackedPlanSource,
   TrackedPlanReviewStatus,
 } from '@canopy/agent-transcript/chat-state/execution-types';
-import type { AppAdvisorPipelineTerminalStatus } from '@canopy/protocol/app-advisor-watchers/watchers';
 
-export type {
-  AppAdvisorPipelineTerminalStatus,
-  AppAdvisorWatcherDestination,
-} from '@canopy/protocol/app-advisor-watchers/watchers';
 export { normalizeAgentModelConfig } from '@canopy/protocol/agent-model-config';
 export type { AgentModelConfig } from '@canopy/protocol/agent-model-config';
 export type {
@@ -350,6 +345,16 @@ export type ResourceMetadata =
   | { type: 'generic' };
 
 /**
+ * Terminal statuses a `worktree_pipeline_completion` watcher will treat as a
+ * consuming fire trigger. Paused executions also notify watchers, but pause is
+ * non-consuming and intentionally not part of this filter.
+ */
+export type AppAdvisorPipelineTerminalStatus =
+  | 'success'
+  | 'failure'
+  | 'cancelled';
+
+/**
  * Optional watcher setup embedded in actions that start asynchronous work.
  * The action target itself supplies the watched chat/pipeline ids; callers
  * only provide watcher metadata and, for pipeline runs, optional terminal
@@ -361,4 +366,33 @@ export interface AppAdvisorInlineWatcherSetup {
   followUpInstruction?: string;
   allowDuplicate?: boolean;
   terminalStatuses?: AppAdvisorPipelineTerminalStatus[];
+}
+
+/**
+ * Destination chat the watcher posts its follow-up message to when it fires.
+ *
+ * `projectId` and `worktreeId` identify the chat that receives the fired
+ * message. App Advisor tools always use the App Advisor sentinel destination;
+ * worktree-scoped Canopy tools use the current worktree chat as destination.
+ * Provider tools must never accept destination fields from the model — the
+ * backend captures them from the active chat runtime.
+ *
+ * `delegationId` is set only for watchers a managed delegate created through
+ * its app tools. The triple still names the delegate's root chat, which keeps
+ * worktree scoping, cleanup, and the user's watcher list on that chat, but the
+ * fired message is delivered to the delegate as a host message, never to the
+ * chat. Only that delegate's watcher tools can list or delete such a watcher.
+ */
+export interface AppAdvisorWatcherDestination {
+  projectId: string;
+  worktreeId: string;
+  chatId: string;
+  chatTitle?: string;
+  delegationId?: string;
+  /**
+   * Display-only name and depth of the `delegationId` delegate, captured when
+   * it created the watcher. Never part of the recipient identity.
+   */
+  delegationDescription?: string;
+  delegationDepth?: number;
 }

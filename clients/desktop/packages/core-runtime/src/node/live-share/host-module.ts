@@ -192,9 +192,6 @@ export function createLiveShareHostModule(
         'core.liveShareHost.shares.list': async () => ({
           shares: [...(await store.list())],
         }),
-        'core.liveShareHost.endedShares.list': async () => ({
-          endedShares: [...(await store.endedShares())],
-        }),
         'core.liveShareHost.viewer.admit': ({ viewer }) => admit(viewer),
         'core.liveShareHost.files.roots': async ({ viewer }) => {
           const scope = await admit(viewer);
@@ -223,12 +220,6 @@ export function createLiveShareHostModule(
         'core.liveShareHost.share.put': (params) => store.putShare(params),
         'core.liveShareHost.share.remove': async ({ shareId }) => ({
           removed: await store.removeShare(shareId),
-        }),
-        'core.liveShareHost.share.end': async (params) => ({
-          ended: [...(await store.endShare(params))],
-        }),
-        'core.liveShareHost.endedShares.settle': async ({ shareId }) => ({
-          settled: await store.settleEndedShare(shareId),
         }),
         'core.liveShareHost.viewer.put': ({ shareId, viewerId, label }) =>
           store.putViewer(shareId, viewerId, label),

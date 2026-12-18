@@ -14,7 +14,6 @@ import {
   type PlatformSecureFileServices,
   type RuntimeModule,
 } from '@canopy/core-runtime';
-import type { CoreMcpCuratedCatalogService } from '@canopy/core-runtime/node/catalog/mcp-curated-catalog';
 import { createMcpRemovalEvidenceDiskHost } from '@canopy/core-runtime/node/catalog/mcp-removal-evidence-disk';
 import {
   createCoreMcpServerHandlers,
@@ -71,25 +70,15 @@ export function createDaemonMcpServerRepository(
   options?: {
     /** Private-folder checks for the removal evidence; without it, removal refuses. */
     secureFiles?: PlatformSecureFileServices;
-    /**
-     * The curated catalog a legacy curated server's provider-auth
-     * requirement is read from, refreshed when stale, as main's writer read
-     * it (CAN-10242). Without it, only the cached copy is read.
-     */
-    curatedCatalog?: Pick<CoreMcpCuratedCatalogService, 'list'>;
   },
 ): McpServerDiskRepository {
   const secureFiles = options?.secureFiles;
-  const curatedCatalog = options?.curatedCatalog;
   const repository: McpServerDiskRepository = new McpServerDiskRepository(
     dataRoot,
     {
       withProcessFileLock: daemonProcessFileLock(dataRoot),
       rename: renameWithRetry,
       warn: daemonWarn,
-      ...(curatedCatalog && {
-        listCuratedCatalog: () => curatedCatalog.list(),
-      }),
       ...(secureFiles && {
         removalEvidence: createMcpRemovalEvidenceDiskHost({
           dataRoot,
@@ -195,8 +184,6 @@ export function createDaemonMcpServers(options: {
       await repository.deleteServer(serverId, signal);
       probe.clearHealthForServer(serverId);
     },
-    setConfigEnabled: (serverId, configId, enabled, signal) =>
-      repository.setConfigEnabled(serverId, configId, enabled, signal),
     checkHealth: (serverId, configId, signal) =>
       probe.checkHealth(serverId, configId, signal),
     testConnection: (serverId, configId, signal) =>

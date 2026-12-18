@@ -193,8 +193,6 @@ function TeamBotModesCard({ detail }: TeamBotModesSectionProps): JSX.Element {
                 <BotModeChoices
                   key={`default-${policy.defaultMode ?? 'none'}`}
                   label="Default mode for Bots in this organization"
-                  autopilotConfirm="typed"
-                  autopilotHeading="With Autopilot, Bots handle these on their own:"
                   value={policy.defaultMode}
                   max={max}
                   limitCopy="Above the highest mode members can use"
@@ -228,8 +226,6 @@ function TeamBotModesCard({ detail }: TeamBotModesSectionProps): JSX.Element {
                 <AutopilotConfirm
                   testIdPrefix="team-bot-modes-max"
                   confirmLabel="Raise the limit"
-                  confirm="typed"
-                  heading="With Autopilot, Bots handle these on their own:"
                   onConfirm={(): void => {
                     setPendingMax(null);
                     applyMax(pendingMax.max);

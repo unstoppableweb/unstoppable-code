@@ -125,21 +125,12 @@ function daemonUnavailable(
   });
 }
 
-/**
- * Main's code for a rename it sent without a definite answer (CAN-10399),
- * which the IPC boundary presents as `external.worktree_branch_rename_maybe_done`.
- * Like the outage code, it never crosses the wire.
- */
-export const BRANCH_RENAME_OUTCOME_UNKNOWN_CODE =
-  'core.worktree.branchRename.outcomeUnknown';
-
 function mayHaveCompleted(idempotencyKey: string): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'unavailable',
-    code: BRANCH_RENAME_OUTCOME_UNKNOWN_CODE,
     message:
       'The branch rename may have completed. Check this branch before trying again.',
-    details: { idempotencyKey, effects: 'unknown' },
+    details: { idempotencyKey },
     retry: { kind: 'same_idempotency_key' },
   });
 }

@@ -94,42 +94,6 @@ export const LiveShareHostShareSchema = z.strictObject({
 });
 export type LiveShareHostShare = z.output<typeof LiveShareHostShareSchema>;
 
-/** The most ended shares the host keeps owing a web delete (CAN-10455). */
-export const LIVE_SHARE_HOST_MAX_ENDED_SHARES = 256;
-
-/**
- * A share this computer ended because its entry was archived or deleted
- * (CAN-10455): access is already over here, and the web delete
- * (`core.liveShare.share.delete`) is still owed, as the owner's account.
- */
-export const LiveShareHostEndedShareSchema = z.strictObject({
-  shareId: z.uuid(),
-  /** The entry it shared, so sharing that entry again settles only its own. */
-  projectId: entityId,
-  entryId: entityId,
-  /** The account that shared it; absent for a share an earlier build kept. */
-  ownerAccountId: z.string().min(1).max(256).optional(),
-  endedAt: isoInstant,
-});
-export type LiveShareHostEndedShare = z.output<
-  typeof LiveShareHostEndedShareSchema
->;
-
-/**
- * The host's ended shares still owed a web delete, version 1: a file of its
- * own beside the grants file, so a pending delete never makes the grants
- * file unreadable to an earlier build.
- */
-export const LiveShareHostEndedSharesFileSchema = z.strictObject({
-  version: z.literal(1),
-  endedShares: z
-    .array(LiveShareHostEndedShareSchema)
-    .max(LIVE_SHARE_HOST_MAX_ENDED_SHARES),
-});
-export type LiveShareHostEndedSharesFile = z.output<
-  typeof LiveShareHostEndedSharesFileSchema
->;
-
 /**
  * The host's `live_share_host_grants` file, version 1: its shares, and per
  * grant the viewer account first admitted under it.
@@ -159,18 +123,6 @@ export const LiveShareHostEntryParamsSchema = z.strictObject({
   projectId: entityId,
   entryId: entityId,
 });
-
-/**
- * The entry whose share ends, or with no `entryId` every share of the
- * project: an archived or deleted entry, or a deleted project (CAN-10455).
- */
-export const LiveShareHostShareEndParamsSchema = z.strictObject({
-  projectId: entityId,
-  entryId: entityId.optional(),
-});
-export type LiveShareHostShareEndParams = z.output<
-  typeof LiveShareHostShareEndParamsSchema
->;
 
 export const LiveShareHostSharePutParamsSchema = z.strictObject({
   shareId: z.uuid(),
@@ -287,21 +239,6 @@ export const CORE_LIVE_SHARE_HOST_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
       result: z.strictObject({ shares: z.array(LiveShareHostShareSchema) }),
       error: ownerErrors,
     }),
-    'core.liveShareHost.endedShares.list': defineCanopyQuery({
-      plane: 'core',
-      domain: 'liveShareHost',
-      version: 1,
-      placement: 'core-only',
-      idempotency: 'inherent',
-      requiredGrants: ['core.liveShareHost.owner'],
-      params: z.strictObject({}),
-      result: z.strictObject({
-        endedShares: z
-          .array(LiveShareHostEndedShareSchema)
-          .max(LIVE_SHARE_HOST_MAX_ENDED_SHARES),
-      }),
-      error: ownerErrors,
-    }),
     'core.liveShareHost.viewer.admit': defineCanopyQuery({
       plane: 'core',
       domain: 'liveShareHost',
@@ -382,29 +319,6 @@ export const CORE_LIVE_SHARE_HOST_INSTRUCTION_DEFINITIONS =
       requiredGrants: ['core.liveShareHost.owner'],
       params: z.strictObject({ shareId: z.uuid() }),
       result: z.strictObject({ removed: z.boolean() }),
-      error: ownerErrors,
-    }),
-    'core.liveShareHost.share.end': defineCanopyInstruction({
-      plane: 'core',
-      domain: 'liveShareHost',
-      version: 1,
-      placement: 'core-only',
-      idempotency: 'inherent',
-      requiredGrants: ['core.liveShareHost.owner'],
-      params: LiveShareHostShareEndParamsSchema,
-      /** The shares ended, each now owed a web delete; empty if none was. */
-      result: z.strictObject({ ended: z.array(LiveShareHostShareSchema) }),
-      error: ownerErrors,
-    }),
-    'core.liveShareHost.endedShares.settle': defineCanopyInstruction({
-      plane: 'core',
-      domain: 'liveShareHost',
-      version: 1,
-      placement: 'core-only',
-      idempotency: 'inherent',
-      requiredGrants: ['core.liveShareHost.owner'],
-      params: z.strictObject({ shareId: z.uuid() }),
-      result: z.strictObject({ settled: z.boolean() }),
       error: ownerErrors,
     }),
     'core.liveShareHost.viewer.put': defineCanopyInstruction({

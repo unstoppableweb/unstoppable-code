@@ -32,8 +32,6 @@ export interface LiveShareHostingOptions {
   /** Asks Remote Control to start, stop or re-announce its relay. */
   readonly reconcileRelay: () => void;
   readonly onPresenceChange: () => void;
-  /** After each list read that succeeded. */
-  readonly onRefreshed?: () => void;
   readonly log?: (message: string, details?: unknown) => void;
 }
 
@@ -131,13 +129,11 @@ export class LiveShareHosting implements RemoteLiveShareHosting {
     if (this.retry) clearTimeout(this.retry);
     this.retry = null;
     const before = new Set(this.shares.flatMap((share) => share.viewerIds));
-    let listed = false;
     try {
       this.shares = await (
         this.options.listShares ?? listLiveShareHostSharesInDaemon
       )();
       this.retryDelayMs = RETRY_FIRST_MS;
-      listed = true;
     } catch (error) {
       // Keep the last list: core still admits every request on its own, so
       // a daemon restart doesn't drop viewers. Try again later while the
@@ -157,7 +153,6 @@ export class LiveShareHosting implements RemoteLiveShareHosting {
       if (!after.has(grantId)) this.endGrant(grantId);
     this.pause();
     this.options.reconcileRelay();
-    if (listed) this.options.onRefreshed?.();
   }
 
   /** The flag changed: off stops at once; on reads the list again. */

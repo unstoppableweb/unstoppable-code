@@ -41,11 +41,10 @@ import {
   type PeerIdentityServices,
   type LauncherChannel,
 } from '@canopy/core-platform';
-import type { MigrationByteChannel } from '@canopy/core-transport/node/migration-channel';
 import {
-  migrationChannelVersion,
-  openMigrationChannel,
-} from '@canopy/core-transport/node/migration-records';
+  migrationFirstFrame,
+  type MigrationByteChannel,
+} from '@canopy/core-transport/node/migration-channel';
 import type { CanopyFramedAuthOptions } from '@canopy/core-transport';
 import { CORE_MIGRATION_INSTRUCTION_DEFINITIONS } from '@canopy/protocol/canopy-core';
 
@@ -98,29 +97,23 @@ export interface ServeMigrationChannelOptions {
 export async function serveMigrationChannel(
   options: ServeMigrationChannelOptions,
 ): Promise<CanopyControlStreamSession> {
-  let release: () => void;
+  let release: (() => void) | undefined;
   try {
     release = options.obligations.hold('migration admission');
+    return await startMigrationChannel(options);
   } catch (error) {
     options.channel.close();
     throw error;
-  }
-  try {
-    // Owns the channel's close from here: v2 records close the raw channel
-    // only once their close record is written (CAN-5865 Unit B).
-    return await startMigrationChannel(options);
   } finally {
-    release();
+    release?.();
   }
 }
 
-function composeMigrations(options: ServeMigrationChannelOptions): {
-  readonly evidence: ReturnType<typeof createMigrationEvidenceStore>;
-  readonly admission: ReturnType<typeof createMigrationAdmission>;
-  readonly modules: readonly ResumableMigrationModule[];
-  readonly fallback: ResumableMigrationModule;
-  readonly bySlot: ReadonlyMap<string, ResumableMigrationModule>;
-} {
+async function startMigrationChannel(
+  options: ServeMigrationChannelOptions,
+): Promise<CanopyControlStreamSession> {
+  const { channel } = options;
+  let transport: MigrationByteChannel = channel;
   const evidence = createMigrationEvidenceStore();
   const admission = createMigrationAdmission({
     ...options.admission,
@@ -154,22 +147,6 @@ function composeMigrations(options: ServeMigrationChannelOptions): {
     admission.close();
     throw new Error('Too many migration slots for one hello.');
   }
-  return { evidence, admission, modules, fallback, bySlot };
-}
-
-async function startMigrationChannel(
-  options: ServeMigrationChannelOptions,
-): Promise<CanopyControlStreamSession> {
-  const { channel } = options;
-  let transport: MigrationByteChannel = channel;
-  let composed: ReturnType<typeof composeMigrations>;
-  try {
-    composed = composeMigrations(options);
-  } catch (error) {
-    channel.close();
-    throw error;
-  }
-  const { evidence, admission, modules, fallback, bySlot } = composed;
   // Each offer's later frames go to the module that issued it; an unknown
   // session goes to any module, which refuses it.
   const bySession = new Map<string, ResumableMigrationModule>();
@@ -210,7 +187,7 @@ async function startMigrationChannel(
       },
       true,
     );
-    transport = await openMigrationChannel(
+    transport = await migrationFirstFrame(
       channel,
       'daemon',
       () => {
@@ -226,11 +203,6 @@ async function startMigrationChannel(
         return true;
       },
       prelude,
-      // CAN-5865 Unit B: v2 records on Windows only; Darwin stays on v1.
-      {
-        version: migrationChannelVersion(options.admission.os),
-        auth: options.auth,
-      },
     );
     refusal = 'peer:evidence';
     if (!handle) throw new Error('Migration evidence unavailable.');
@@ -408,11 +380,8 @@ async function startMigrationChannel(
       },
     };
   } catch (error) {
-    try {
-      await control?.close();
-    } finally {
-      closeChannel();
-    }
+    await control?.close();
+    closeChannel();
     throw Object.assign(
       error instanceof Error ? error : new Error(String(error)),
       {
@@ -764,9 +733,10 @@ export function daemonDeviceKeyMigration(options: {
       },
       // CAN-9055 B3 (reversed Dec 16 with Val's sign-off, after internal
       // 642): a launcher that fails its prelude, peer check or admission gets
-      // no key and startup goes on, as a non-migrating launch does.
-      // serveMigrationChannel has closed the channel.
+      // no key and startup goes on, as a non-migrating launch does. Closing
+      // again is a no-op.
       (error: unknown) => {
+        channel.close();
         log('warn', 'Migration channel declined.', {
           reason: refusalReason(error),
         });

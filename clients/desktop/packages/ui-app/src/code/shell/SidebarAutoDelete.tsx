@@ -30,19 +30,6 @@ export interface SidebarAutoDeleteRowBinding {
   readonly onAutoDeleteDisarm?: () => void;
 }
 
-/**
- * Whether a row has removal armed, so its auto-delete badge holds the row's
- * end. Unlike the menu item, this holds in read-only hosts too.
- */
-export function useSidebarAutoDeleteArmed(): (
-  workspaceId: string,
-  targetId: string,
-) => boolean {
-  const context = useContext(SidebarAutoDeleteContext);
-  return (workspaceId, targetId) =>
-    context?.state.workspaces[workspaceId]?.[targetId] !== undefined;
-}
-
 /** Both shared and host-owned Work Entry adapters use this same intent binding. */
 export function useSidebarAutoDelete(
   target: AutoDeleteTarget,

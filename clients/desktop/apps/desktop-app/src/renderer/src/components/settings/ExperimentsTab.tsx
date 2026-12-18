@@ -4,6 +4,7 @@ import { type JSX, useEffect, useState } from 'react';
 import type { PreferencesLoadResult } from '@canopy/desktop-shared/types';
 import { ManagedDelegationSettings } from './ManagedDelegationSettings';
 import { DesktopLabsSettingsSection } from './hosted/DesktopLabsSettingsSection';
+import { isDesktopSharedSidebarEnabled } from '@/components/sidebar/desktop-shared-sidebar-flag';
 import { OneWindowRow } from './OneWindowSection';
 import { RendererCodeCacheRow } from './RendererCodeCacheSection';
 import { SettingsLoading, SettingsPage } from './SettingsLayout';
@@ -25,6 +26,7 @@ const PAGE_TITLE = 'Labs';
 export function ExperimentsTab(): JSX.Element {
   // The one-window switch belongs to the computer in front of the person,
   // so a window that shows another computer leaves it out.
+  const [sharedSidebarEnabled] = useState(isDesktopSharedSidebarEnabled);
   const localWindow = useRemoteControlStore(
     (store) => store.context.mode === 'local',
   );
@@ -95,7 +97,7 @@ export function ExperimentsTab(): JSX.Element {
       <DesktopLabsSettingsSection
         trailingRows={
           <>
-            {localWindow && <OneWindowRow />}
+            {localWindow && sharedSidebarEnabled && <OneWindowRow />}
             <RendererCodeCacheRow />
           </>
         }

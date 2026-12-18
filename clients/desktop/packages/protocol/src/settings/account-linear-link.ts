@@ -22,13 +22,6 @@ import {
  * and Disconnect still works; Connect answers not found.
  */
 
-/**
- * The Linear OAuth app's name, as Linear shows it in a workspace (the
- * assignee, "via …" on its comments). One app per deployment, the same for
- * every brand: never the desktop brand's name.
- */
-export const LINEAR_APP_NAME = 'Unstoppable';
-
 /** The Linear link settings API path, for the web route and both hosts. */
 export const ACCOUNT_LINEAR_LINKS_PATH = '/api/v1/settings/linear-links';
 
@@ -124,13 +117,6 @@ export const accountLinearLinksSchema = z.looseObject({
    * (CAN-10221). Absent from an older web.
    */
   computers: z.array(linearLinkComputerSchema).optional(),
-  /**
-   * Whether the account has a Connect still open in the browser: an attempt
-   * not used yet and not expired (CAN-10457). A Triggers tab waiting for a
-   * Connect reads false, with no new link, as the browser step being over.
-   * Absent from an older web, or when it couldn't be read.
-   */
-  connectPending: z.boolean().optional(),
 });
 
 export type AccountLinearLinks = z.infer<typeof accountLinearLinksSchema>;

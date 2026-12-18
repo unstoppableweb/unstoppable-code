@@ -19,7 +19,7 @@ export interface MobileAppPromoState {
   /**
    * Deliberate download surfaces (the Remote Control modal section). Shown to a
    * signed-in non-guest account whenever the brand declares listings, and never
-   * suppressed by activation or the dismissal, because the user went looking for
+   * suppressed by activation or the snooze, because the user went looking for
    * it.
    *
    * **`signedIn` is a deliberate gate, and it changed.** This section used to
@@ -34,14 +34,13 @@ export interface MobileAppPromoState {
    *
    * So the rule is now uniform: every desktop mobile placement requires a
    * signed-in, non-guest account. What still separates this from
-   * {@link MobileAppPromoState.showPromotional} is activation and the one-time
-   * dismissal, neither of which suppresses a surface the user deliberately
-   * opened.
+   * {@link MobileAppPromoState.showPromotional} is activation and the snooze,
+   * neither of which suppresses a surface the user deliberately opened.
    */
   showPermanent: boolean;
   /**
-   * The promotional sidebar prompt. Shown once: suppressed for good after the
-   * user closes it, once the account activates mobile, and for guests.
+   * Promotional surfaces (the home card and the CTA banner). Suppressed once
+   * the account activates mobile, while snoozed, and for guests.
    */
   showPromotional: boolean;
 }
@@ -54,18 +53,16 @@ export interface ResolveMobileAppPromoInput {
    * Whether the activation probe has actually answered. Defaults to `true` so
    * existing callers that cannot observe the probe are unaffected.
    *
-   * This gates the promotional prompt because `activated` defaults to `false`
+   * This gates the promotional surfaces because `activated` defaults to `false`
    * and the account load resolves faster than the probe: without it, an
-   * already-activated user renders the prompt for the gap between the two, so
-   * the promo visibly flashes on and off at every app start.
+   * already-activated user renders the card and banner for the gap between the
+   * two, so the promo visibly flashes on and off at every app start.
    */
   activationResolved?: boolean;
-  /**
-   * Whether the user has closed the prompt. `null` while preferences are still
-   * loading, which hides the prompt so a closed one never flashes back on at
-   * app start.
-   */
-  dismissed: boolean | null;
+  /** ISO-8601 deadline from `PreferencesData.mobileInstallCueSnoozedUntil`. */
+  snoozedUntil?: string;
+  /** Injected for tests. Defaults to `Date.now()`. */
+  now?: number;
 }
 
 /**
@@ -83,6 +80,18 @@ export function isMobileAppPromoEligibleAccount(
   return isCanopyCloudConnected(account) && !isGuestAccount(account);
 }
 
+/** Whether an ISO deadline is still in the future. */
+function isSnoozed(snoozedUntil: string | undefined, now: number): boolean {
+  if (!snoozedUntil) {
+    return false;
+  }
+  const deadline = Date.parse(snoozedUntil);
+  if (Number.isNaN(deadline)) {
+    return false;
+  }
+  return deadline > now;
+}
+
 /**
  * Pure resolver for every desktop mobile-app promotion surface.
  *
@@ -95,7 +104,8 @@ export function resolveMobileAppPromo({
   account,
   activated,
   activationResolved = true,
-  dismissed,
+  snoozedUntil,
+  now = Date.now(),
 }: ResolveMobileAppPromoInput): MobileAppPromoState {
   const mobileApps = getBrandMobileApps();
   const links: MobileAppStoreLink[] = [];
@@ -127,6 +137,6 @@ export function resolveMobileAppPromo({
       signedIn &&
       activationResolved &&
       !activated &&
-      dismissed === false,
+      !isSnoozed(snoozedUntil, now),
   };
 }

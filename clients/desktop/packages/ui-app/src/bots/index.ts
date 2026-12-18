@@ -137,7 +137,7 @@ export {
   BotUpdateNotice,
   type BotUpdateNoticeProps,
 } from './share/BotUpdateNotice';
-export { BOT_SHARE_COPY, NEW_BOT_FIELD_ERRORS } from './bots-copy';
+export { BOT_SHARE_COPY } from './bots-copy';
 export type { BotArchiveStopSharing } from './BotArchiveDialog';
 export {
   SharedBotLandingCard,
@@ -183,7 +183,6 @@ export {
 export {
   BotTriggersPanel,
   type BotTriggersPanelProps,
-  type BotTriggersReadOnly,
   type BotWebhookHost,
 } from './triggers/BotTriggersPanel';
 export {
@@ -196,10 +195,6 @@ export {
   type LinearConnectRefusal,
   type LinearTriggerConnection,
 } from './triggers/linear-connection';
-export type {
-  BotThisComputerSetupHost,
-  ThisComputerSetupRunResult,
-} from './triggers/this-computer-setup';
 export { BOT_CONVERSATIONS_COPY, BOT_TRIGGERS_COPY } from './bots-copy';
 export {
   BOT_PRIMARY_CONVERSATION_KEY,

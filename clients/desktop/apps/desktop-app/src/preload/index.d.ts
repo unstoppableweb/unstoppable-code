@@ -31,7 +31,6 @@ declare global {
     appErrors?: {
       resolve(message: string): unknown;
       resolveOperationFailure(message: string): unknown;
-      hasConflictingOperationFailures?(message: string): boolean;
       resolveCoworkFolderMissing?(
         message: string,
         workspaceId: string,

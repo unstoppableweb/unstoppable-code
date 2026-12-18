@@ -81,7 +81,7 @@ import { StorageOutcomeUnknownError } from '@canopy/core-runtime/storage';
 import {
   claudeMarketplaceNames,
   type InheritedPluginMarketplace,
-} from '@canopy/desktop-shared/node/cursor/inherited-cursor-plugins';
+} from './inherited-cursor-plugins';
 import {
   runSerializedPluginMutation,
   enqueueDetachedPluginMutation,

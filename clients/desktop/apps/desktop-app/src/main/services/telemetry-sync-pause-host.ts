@@ -5,7 +5,7 @@ import {
   TELEMETRY_SYNC_PAUSE_CONFIRMATION_MS,
   TelemetrySyncPauseMonitor,
 } from './telemetry-sync-pause';
-import { getTelemetrySyncPort } from './telemetry-sync-port';
+import { getTelemetrySyncService } from './telemetry-sync-service';
 
 /** Production wiring for the telemetry sync pause monitor (CAN-3512). */
 
@@ -27,7 +27,7 @@ let monitor: TelemetrySyncPauseMonitor | null = null;
 export function getTelemetrySyncPauseMonitor(): TelemetrySyncPauseMonitor {
   if (monitor === null) {
     monitor = new TelemetrySyncPauseMonitor({
-      service: getTelemetrySyncPort(),
+      service: getTelemetrySyncService(),
       recordDiagnostic: (record): void => {
         getObservabilityService().recordAppDiagnostic(record);
       },

@@ -19,7 +19,7 @@ import { noteChatSessionEvent } from '../lib/transient-error-retry-service';
 import { recordUsageLimitedChat } from '../lib/usage-limited-chats-registry';
 import { getExecutionObservabilityIngest } from '../observability/ingest';
 import { getAttentionTracker } from '../services/attention-tracker';
-import { getTelemetrySyncPort } from '../services/telemetry-sync-port';
+import { getTelemetrySyncService } from '../services/telemetry-sync-service';
 import type { ElectronDaemonOwnerClient } from './electron-daemon-owner';
 
 export const DAEMON_AGENT_SESSION_EVENT_PLATFORMS: Readonly<
@@ -101,7 +101,7 @@ export async function writeDaemonSessionEvent(
       // behind the shared telemetry upload chain.
       if (event.flushTelemetry)
         void Promise.resolve(
-          getTelemetrySyncPort().flushWorktreeNow(projectId, worktreeId),
+          getTelemetrySyncService().flushWorktreeNow(projectId, worktreeId),
         ).catch(() =>
           logMainProcessWarn('[agent-owner] Session telemetry flush failed'),
         );

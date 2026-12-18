@@ -120,41 +120,8 @@ export class McpRemovalRefusedError extends Error {
   }
 }
 
-/**
- * A toggle that failed once its writes began: the definition or the index
- * may have changed, so it is not a rejection (CAN-10242).
- */
-export class McpPublicationUncertainError extends Error {
-  // `declare`: only some programs' libs give Error a `cause`.
-  declare readonly cause?: unknown;
-
-  constructor(cause: unknown) {
-    super("Couldn't confirm this MCP server change was saved.");
-    this.name = 'McpPublicationUncertainError';
-    this.cause = cause;
-  }
-}
-
 function isJsonObject(value: unknown): value is JsonObject {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-/** Whether a catalog's entry for `curatedKey` needs provider OAuth; undefined without one. */
-function curatedProviderRequirement(
-  servers: readonly unknown[],
-  curatedKey: string,
-): boolean | undefined {
-  const match = servers.find(
-    (entry): entry is JsonObject =>
-      isJsonObject(entry) && entry.key === curatedKey,
-  );
-  if (!match) return undefined;
-  const fields = Array.isArray(match.requiredConfigFields)
-    ? match.requiredConfigFields
-    : [];
-  return fields.some(
-    (field) => isJsonObject(field) && field.kind === 'oauth-client-secret',
-  );
 }
 
 function isOptionalString(value: unknown): value is string | undefined {
@@ -948,14 +915,6 @@ export interface McpServerDiskRepositoryOptions {
    * recovery during `index.list` or before a removal turn.
    */
   readonly warn?: (message: string, error: unknown) => void;
-  /**
-   * The curated catalog's freshness-aware listing (a fresh cache, else
-   * Cloud, else the last cached copy), as main's in-process writer read it.
-   * Without it the provider-auth policy reads only the cached copy.
-   */
-  readonly listCuratedCatalog?: () => Promise<{
-    readonly servers: readonly unknown[];
-  }>;
 }
 
 const VALID_REMOVAL_CONFIG_ID = /^[a-f0-9-]{1,256}$/;
@@ -971,9 +930,6 @@ export class McpServerDiskRepository {
   private readonly removalEvidence: McpRemovalEvidenceHost | undefined;
   private readonly journalPath: string;
   private readonly warn: (message: string, error: unknown) => void;
-  private readonly listCuratedCatalog:
-    | McpServerDiskRepositoryOptions['listCuratedCatalog']
-    | undefined;
 
   constructor(
     readonly dataRoot: string,
@@ -987,7 +943,6 @@ export class McpServerDiskRepository {
     this.removalEvidence = options?.removalEvidence;
     this.journalPath = join(this.dir, PUBLICATION_JOURNAL_FILE);
     this.warn = options?.warn ?? ((): void => undefined);
-    this.listCuratedCatalog = options?.listCuratedCatalog;
   }
 
   serverPath(id: string): string {
@@ -1504,45 +1459,25 @@ export class McpServerDiskRepository {
     return readMcpDefaultHttpAuthHandler(this.dataRoot);
   }
 
-  /**
-   * The current catalog a legacy curated definition (no stored provider-auth
-   * flag) takes its requirement from, through the freshness-aware listing.
-   * Undefined when the definition needs none or no listing is wired. It may
-   * wait on Cloud, so callers run it outside the disk lock.
-   */
-  private async currentCuratedCatalog(
-    definition: McpServerDefinitionData | undefined,
-  ): Promise<readonly unknown[] | undefined> {
-    if (!this.listCuratedCatalog || !definition) return undefined;
-    const curated = normalizeMcpCuratedMetadata(definition);
-    if (!curated || curated.requiresProviderAuth !== undefined)
-      return undefined;
-    try {
-      return (await this.listCuratedCatalog()).servers;
-    } catch {
-      return undefined;
-    }
-  }
-
-  /**
-   * A curated key's provider-auth requirement. A listing decides alone, as
-   * main's writer read it: a key it omits has none, even if a cache write
-   * failed and the file on disk still names it. Only without a listing is
-   * the cached copy read. Undefined when neither names the key.
-   */
   private async curatedRequiresProviderAuth(
     curatedKey: string,
-    catalog: readonly unknown[] | undefined,
   ): Promise<boolean | undefined> {
-    if (catalog !== undefined)
-      return curatedProviderRequirement(catalog, curatedKey);
     try {
       const raw: unknown = JSON.parse(
         await fs.readFile(this.curatedCatalogPath, 'utf8'),
       );
-      return curatedProviderRequirement(
-        isJsonObject(raw) && Array.isArray(raw.servers) ? raw.servers : [],
-        curatedKey,
+      const servers =
+        isJsonObject(raw) && Array.isArray(raw.servers) ? raw.servers : [];
+      const match = servers.find(
+        (entry): entry is JsonObject =>
+          isJsonObject(entry) && entry.key === curatedKey,
+      );
+      if (!match) return undefined;
+      const fields = Array.isArray(match.requiredConfigFields)
+        ? match.requiredConfigFields
+        : [];
+      return fields.some(
+        (field) => isJsonObject(field) && field.kind === 'oauth-client-secret',
       );
     } catch {
       return undefined;
@@ -1749,259 +1684,6 @@ export class McpServerDiskRepository {
     return undefined;
   }
 
-  /**
-   * The save policy that needs no disk state: curated metadata and its
-   * provider-auth requirement, and the default HTTP auth handler. `catalog`
-   * is `currentCuratedCatalog`'s listing, read before any disk turn.
-   */
-  private async definitionPolicy(
-    id: string,
-    definition: McpServerDefinitionData,
-    catalog: readonly unknown[] | undefined,
-  ): Promise<{
-    readonly definition: McpServerDefinitionData;
-    readonly requestedHttpAuthHandler: McpHttpAuthHandler | undefined;
-    readonly defaultHandler: McpHttpAuthHandler;
-    readonly now: string;
-  }> {
-    const now = new Date().toISOString();
-    const resolvedDefinition: McpServerDefinitionData = {
-      ...definition,
-      id,
-      createdAt: now,
-      updatedAt: now,
-    };
-    resolvedDefinition.curated =
-      normalizeMcpCuratedMetadata(resolvedDefinition);
-    const requestedHttpAuthHandler = normalizeMcpHttpAuthHandler(
-      definition.httpAuthHandler,
-    );
-    const persistedProviderRequirement =
-      resolvedDefinition.curated?.requiresProviderAuth;
-    let curatedRequiresProvider = persistedProviderRequirement === true;
-    if (
-      resolvedDefinition.curated &&
-      persistedProviderRequirement === undefined
-    ) {
-      const fromCatalog = await this.curatedRequiresProviderAuth(
-        resolvedDefinition.curated.key,
-        catalog,
-      );
-      if (fromCatalog !== undefined) {
-        curatedRequiresProvider = fromCatalog;
-        resolvedDefinition.curated.requiresProviderAuth = fromCatalog;
-      }
-    }
-    if (
-      curatedRequiresProvider &&
-      requestedHttpAuthHandler !== 'provider' &&
-      requestedHttpAuthHandler !== 'account'
-    ) {
-      throw new Error(
-        'This curated MCP server requires provider-managed OAuth.',
-      );
-    }
-    return {
-      definition: resolvedDefinition,
-      requestedHttpAuthHandler,
-      defaultHandler: await this.readDefaultHttpAuthHandler(),
-      now,
-    };
-  }
-
-  /**
-   * The validated server file and index row a save publishes, from the state
-   * read in the caller's disk turn. `preserveStoredDefinitionTimestamps`
-   * keeps the stored `updatedAt` (a no-op toggle republishes only the row).
-   */
-  private preparePublication(
-    id: string,
-    policy: Awaited<ReturnType<McpServerDiskRepository['definitionPolicy']>>,
-    configs: McpServerConfigData[],
-    indexDoc: IndexDoc | undefined,
-    current: ServerDoc | undefined,
-    routing: Pick<
-      CatalogMcpServerSaveParams,
-      'accountConnectionId' | 'accountRouting'
-    >,
-    options: { readonly preserveStoredDefinitionTimestamps?: boolean },
-  ): {
-    output: ReturnType<typeof serializeServerOutput>;
-    entry: McpServerIndexEntry;
-    indexText: string;
-  } {
-    const resolvedDefinition: McpServerDefinitionData = {
-      ...policy.definition,
-      ...(policy.definition.curated
-        ? { curated: { ...policy.definition.curated } }
-        : {}),
-    };
-    const index = indexDoc?.index ?? { version: 1 as const, servers: [] };
-    const stored = current?.file.server;
-
-    resolvedDefinition.createdAt = stored
-      ? stored.definition.createdAt
-      : policy.now;
-    if (stored && options.preserveStoredDefinitionTimestamps)
-      resolvedDefinition.updatedAt = stored.definition.updatedAt;
-    const isCreate = !index.servers.some((entry) => entry.id === id);
-    const httpAuthHandler =
-      policy.requestedHttpAuthHandler ??
-      (isCreate && resolvedDefinition.curated ? 'canopy' : undefined);
-    if (resolvedDefinition.type !== 'http' && httpAuthHandler !== undefined) {
-      throw new Error('HTTP auth handler is only supported for HTTP servers.');
-    }
-    resolvedDefinition.httpAuthHandler = httpAuthHandler;
-
-    if (!resolvedDefinition.name || !resolvedDefinition.name.trim()) {
-      throw new Error('Server name is required');
-    }
-    if (!Array.isArray(configs)) {
-      throw new Error('Invalid server: configs must be an array');
-    }
-    for (const c of configs) {
-      if (!c.id || !c.name) {
-        throw new Error('Each config must have an id and name');
-      }
-    }
-    if (resolvedDefinition.type === 'command') {
-      validateMcpCommandDefinition(resolvedDefinition, configs);
-    } else if (resolvedDefinition.type === 'http') {
-      validateMcpHttpDefinition(resolvedDefinition);
-    }
-    validateMcpOAuthDefinition(resolvedDefinition);
-
-    const resolvedServer: McpServerData = {
-      definition: resolvedDefinition,
-      configs,
-    };
-    const existingIndex = index.servers.findIndex((s) => s.id === id);
-    const previousEntry =
-      routing.accountRouting === 'clear'
-        ? undefined
-        : index.servers[existingIndex];
-    const effectiveHttpAuthHandler = getMcpHttpAuthDefault(
-      resolvedDefinition,
-      previousEntry,
-      policy.defaultHandler,
-    );
-    const accountConnectionId =
-      routing.accountConnectionId ?? previousEntry?.accountConnectionId;
-    const entry: McpServerIndexEntry = {
-      ...(previousEntry
-        ? {
-            scope: previousEntry.scope,
-            authHandler: previousEntry.authHandler,
-            accountConnectionId: previousEntry.accountConnectionId,
-          }
-        : {}),
-      ...toIndexEntry(resolvedServer, effectiveHttpAuthHandler),
-      ...(resolvedDefinition.type === 'http' &&
-      effectiveHttpAuthHandler === 'account' &&
-      accountConnectionId !== undefined
-        ? { accountConnectionId }
-        : {}),
-    };
-
-    return {
-      output: serializeServerOutput(
-        overlayServerDocument(current?.raw, resolvedServer),
-        id,
-      ),
-      entry,
-      indexText: serializeIndexOutput(overlayIndexEntry(indexDoc, entry)),
-    };
-  }
-
-  /**
-   * Turns one stored config on or off in one locked turn (CAN-10242), with
-   * the save's validation. When the config already has that state only the
-   * index row is republished, keeping the stored timestamps, as main's
-   * in-process toggle did.
-   */
-  async setConfigEnabled(
-    id: string,
-    configId: string,
-    enabled: boolean,
-    signal?: AbortSignal,
-  ): Promise<{ changed: boolean }> {
-    if (signal?.aborted) throw new Error('Operation cancelled');
-    if (!SAFE_MCP_SERVER_ID_RE.test(id)) {
-      throw new Error(`Invalid MCP server id: ${id}`);
-    }
-    return this.withServerMutation(id, async () => {
-      if (signal?.aborted) throw new Error('Operation cancelled');
-      // Read unlocked, only to pick the catalog: the turn below re-reads it.
-      const peeked = classifyServerDocument(
-        await this.readDoc(this.serverPath(id)),
-        id,
-      );
-      const catalog = await this.currentCuratedCatalog(
-        peeked.kind === 'valid'
-          ? peeked.value.file.server.definition
-          : undefined,
-      );
-      return this.withDiskMutation(async () => {
-        if (signal?.aborted) throw new Error('Operation cancelled');
-        await this.recoverPublication();
-        if (signal?.aborted) throw new Error('Operation cancelled');
-        const current = requireMutableState(
-          'server',
-          classifyServerDocument(await this.readDoc(this.serverPath(id)), id),
-        );
-        if (!current) throw new McpConfigNotFoundError('server');
-        const stored = current.file.server;
-        const target = stored.configs.find((config) => config.id === configId);
-        if (!target) throw new McpConfigNotFoundError('config');
-        const changed = target.enabled !== enabled;
-        const indexDoc = await this.readMutableIndex(id);
-        const policy = await this.definitionPolicy(
-          id,
-          stored.definition,
-          catalog,
-        );
-        const publication = this.preparePublication(
-          id,
-          policy,
-          changed
-            ? stored.configs.map((config) =>
-                config.id === configId ? { ...config, enabled } : config,
-              )
-            : stored.configs,
-          indexDoc,
-          current,
-          {},
-          { preserveStoredDefinitionTimestamps: !changed },
-        );
-        if (signal?.aborted) throw new Error('Operation cancelled');
-        try {
-          if (!changed) {
-            await this.writeTextAtomic(this.indexPath, publication.indexText);
-            return { changed };
-          }
-          await this.publishWithIndex(
-            {
-              version: 1,
-              op: 'save',
-              serverId: id,
-              definitionSha256: sha256(publication.output.text),
-              indexEntry: publication.entry,
-            },
-            () =>
-              this.writeTextAtomic(
-                this.serverPath(id),
-                publication.output.text,
-              ),
-            publication.indexText,
-          );
-        } catch (error) {
-          throw new McpPublicationUncertainError(error);
-        }
-        return { changed };
-      });
-    });
-  }
-
   async saveServer(
     params: CatalogMcpServerSaveParams,
     signal?: AbortSignal,
@@ -2039,11 +1721,45 @@ export class McpServerDiskRepository {
           : sent,
         currentDoc?.server,
       );
-      const policy = await this.definitionPolicy(
+
+      const now = new Date().toISOString();
+      const resolvedDefinition: McpServerDefinitionData = {
+        ...resolved.definition,
         id,
-        resolved.definition,
-        await this.currentCuratedCatalog(resolved.definition),
+        createdAt: now,
+        updatedAt: now,
+      };
+      resolvedDefinition.curated =
+        normalizeMcpCuratedMetadata(resolvedDefinition);
+      const requestedHttpAuthHandler = normalizeMcpHttpAuthHandler(
+        resolved.definition.httpAuthHandler,
       );
+      const persistedProviderRequirement =
+        resolvedDefinition.curated?.requiresProviderAuth;
+      let curatedRequiresProvider = persistedProviderRequirement === true;
+      if (
+        resolvedDefinition.curated &&
+        persistedProviderRequirement === undefined
+      ) {
+        const fromCatalog = await this.curatedRequiresProviderAuth(
+          resolvedDefinition.curated.key,
+        );
+        if (fromCatalog !== undefined) {
+          curatedRequiresProvider = fromCatalog;
+          resolvedDefinition.curated.requiresProviderAuth = fromCatalog;
+        }
+      }
+      if (
+        curatedRequiresProvider &&
+        requestedHttpAuthHandler !== 'provider' &&
+        requestedHttpAuthHandler !== 'account'
+      ) {
+        throw new Error(
+          'This curated MCP server requires provider-managed OAuth.',
+        );
+      }
+
+      const defaultHandler = await this.readDefaultHttpAuthHandler();
 
       if (signal?.aborted) throw new Error('Operation cancelled');
       return this.withDiskMutation(async () => {
@@ -2056,28 +1772,95 @@ export class McpServerDiskRepository {
           'server',
           classifyServerDocument(await this.readDoc(this.serverPath(id)), id),
         );
-        const publication = this.preparePublication(
+        const index = indexDoc?.index ?? { version: 1 as const, servers: [] };
+        const stored = current?.file.server;
+
+        resolvedDefinition.createdAt = stored
+          ? stored.definition.createdAt
+          : now;
+        const isCreate = !index.servers.some((entry) => entry.id === id);
+        const httpAuthHandler =
+          requestedHttpAuthHandler ??
+          (isCreate && resolvedDefinition.curated ? 'canopy' : undefined);
+        if (
+          resolvedDefinition.type !== 'http' &&
+          httpAuthHandler !== undefined
+        ) {
+          throw new Error(
+            'HTTP auth handler is only supported for HTTP servers.',
+          );
+        }
+        resolvedDefinition.httpAuthHandler = httpAuthHandler;
+
+        if (!resolvedDefinition.name || !resolvedDefinition.name.trim()) {
+          throw new Error('Server name is required');
+        }
+        if (!Array.isArray(resolved.configs)) {
+          throw new Error('Invalid server: configs must be an array');
+        }
+        for (const c of resolved.configs) {
+          if (!c.id || !c.name) {
+            throw new Error('Each config must have an id and name');
+          }
+        }
+        if (resolvedDefinition.type === 'command') {
+          validateMcpCommandDefinition(resolvedDefinition, resolved.configs);
+        } else if (resolvedDefinition.type === 'http') {
+          validateMcpHttpDefinition(resolvedDefinition);
+        }
+        validateMcpOAuthDefinition(resolvedDefinition);
+
+        const resolvedServer: McpServerData = {
+          definition: resolvedDefinition,
+          configs: resolved.configs,
+        };
+        const existingIndex = index.servers.findIndex((s) => s.id === id);
+        const previousEntry =
+          params.accountRouting === 'clear'
+            ? undefined
+            : index.servers[existingIndex];
+        const effectiveHttpAuthHandler = getMcpHttpAuthDefault(
+          resolvedDefinition,
+          previousEntry,
+          defaultHandler,
+        );
+        const accountConnectionId =
+          params.accountConnectionId ?? previousEntry?.accountConnectionId;
+        const entry: McpServerIndexEntry = {
+          ...(previousEntry
+            ? {
+                scope: previousEntry.scope,
+                authHandler: previousEntry.authHandler,
+                accountConnectionId: previousEntry.accountConnectionId,
+              }
+            : {}),
+          ...toIndexEntry(resolvedServer, effectiveHttpAuthHandler),
+          ...(resolvedDefinition.type === 'http' &&
+          effectiveHttpAuthHandler === 'account' &&
+          accountConnectionId !== undefined
+            ? { accountConnectionId }
+            : {}),
+        };
+
+        const output = serializeServerOutput(
+          overlayServerDocument(current?.raw, resolvedServer),
           id,
-          policy,
-          resolved.configs,
-          indexDoc,
-          current,
-          params,
-          {},
+        );
+        const indexText = serializeIndexOutput(
+          overlayIndexEntry(indexDoc, entry),
         );
         await this.publishWithIndex(
           {
             version: 1,
             op: 'save',
             serverId: id,
-            definitionSha256: sha256(publication.output.text),
-            indexEntry: publication.entry,
+            definitionSha256: sha256(output.text),
+            indexEntry: entry,
           },
-          () =>
-            this.writeTextAtomic(this.serverPath(id), publication.output.text),
-          publication.indexText,
+          () => this.writeTextAtomic(this.serverPath(id), output.text),
+          indexText,
         );
-        return publication.output.file;
+        return output.file;
       });
     });
 

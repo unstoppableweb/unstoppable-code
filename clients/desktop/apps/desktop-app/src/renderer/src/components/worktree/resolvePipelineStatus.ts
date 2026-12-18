@@ -1,8 +1,4 @@
-export type WorktreePipelineStatus =
-  | 'running'
-  | 'unseen'
-  | 'unseen-failure'
-  | 'paused';
+import type { WorktreePipelineStatus } from './WorktreeItem';
 
 export interface ResolvePipelineStatusInput {
   worktreeKey: string;

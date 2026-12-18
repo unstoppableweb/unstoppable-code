@@ -132,14 +132,12 @@ export interface BotModeNudge {
 
 export interface BotModeNudgeInput {
   readonly outcomes: BotModeNudgeOutcomes | null;
-  /**
-   * The custom Bot the chat's project names; `null` for any other chat, the
-   * Orchestrator's included.
-   */
+  /** The custom Bot the chat's project names; `null` for any other chat. */
   readonly botId: string | null;
   /** The Bot's mode as the chat header shows it; `null` until read. */
   readonly view: {
     readonly effective: EffectiveBotMode;
+    readonly overrideSupported: boolean;
     readonly org: { readonly known: boolean } | null;
   } | null;
   readonly marks: readonly BotModeNudgeMark[];
@@ -150,7 +148,7 @@ export function botModeNudgeFor(input: BotModeNudgeInput): BotModeNudge | null {
   const { outcomes, botId, view } = input;
   if (outcomes === null || botId === null || outcomes.botId !== botId)
     return null;
-  if (view === null) return null;
+  if (view === null || !view.overrideSupported) return null;
   const mode = view.effective.mode;
   if (mode !== 'asks-first' && mode !== 'decides-small-things') return null;
   if (

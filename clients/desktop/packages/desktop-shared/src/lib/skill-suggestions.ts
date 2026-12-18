@@ -1,13 +1,4 @@
 import type { IPCResult } from '@canopy/execution-engine/types/pipeline';
-import {
-  SKILL_SUGGESTION_MODAL_SOURCE,
-  type PendingSkillSuggestion,
-  type ResolveSkillSuggestionRequest,
-  type SkillSuggestion,
-  type SkillSuggestionChangedEvent,
-  type SkillSuggestionOrigin,
-  type SkillSuggestionResolution,
-} from '@canopy/protocol/canopy-core';
 
 /**
  * Repeat-task skill suggestions (CAN-385). Main detects requests a user keeps
@@ -15,20 +6,85 @@ import {
  * into a custom skill. These are the portable shapes shared by main, preload
  * and renderer; they never carry host paths or raw private-workspace text.
  */
-// The portable shapes live with their core-daemon operations (CAN-9911).
-export {
-  SKILL_SUGGESTION_MODAL_SOURCE,
-  type OpenSkillSuggestionState,
-  type PendingSkillSuggestion,
-  type ResolveSkillSuggestionRequest,
-  type SkillSuggestion,
-  type SkillSuggestionChangedEvent,
-  type SkillSuggestionKind,
-  type SkillSuggestionOrigin,
-  type SkillSuggestionOwner,
-  type SkillSuggestionResolution,
-  type SkillSuggestionState,
-} from '@canopy/protocol/canopy-core';
+export type SkillSuggestionKind = 'prompt' | 'chain';
+
+/** Open states are listed and matched; the rest are terminal. */
+export type SkillSuggestionState =
+  | 'confirmed'
+  | 'shown'
+  | 'accepted'
+  | 'dismissed'
+  | 'expired';
+export type OpenSkillSuggestionState = Extract<
+  SkillSuggestionState,
+  'confirmed' | 'shown'
+>;
+
+export type SkillSuggestionResolution = 'shown' | 'dismissed' | 'accepted';
+
+export interface SkillSuggestionOrigin {
+  projectId: string;
+  worktreeId: string;
+  chatId: string;
+}
+
+/** The owner whose work produced the suggestion, never mixed across owners. */
+export type SkillSuggestionOwner =
+  | { kind: 'personal' }
+  | { kind: 'organization'; organizationId: string };
+
+export interface SkillSuggestion {
+  id: string;
+  kind: SkillSuggestionKind;
+  title: string;
+  /** Cluster members plus every distinct later match. */
+  occurrenceCount: number;
+  summary: string;
+  proposedSkillName: string;
+  proposedDescription: string;
+  parameters: string[];
+  /** Skill names in invocation order; empty for prompt suggestions. */
+  chainSkills: string[];
+  /** Up to three redacted example requests; always empty for private work. */
+  examples: string[];
+  owner: SkillSuggestionOwner;
+  /** Display label for the owner: Personal, an organization, or a workspace. */
+  ownerLabel: string;
+  /** Built from a private workspace: no examples, summary-only drafting. */
+  isPrivate: boolean;
+  lastSeenAt: number;
+  state: OpenSkillSuggestionState;
+}
+
+export interface PendingSkillSuggestion {
+  /** Identifies this chat's pending entry; a banner resolution echoes it. */
+  id: string;
+  suggestion: SkillSuggestion;
+  state: 'pending' | 'shown';
+}
+
+export const SKILL_SUGGESTION_MODAL_SOURCE = 'suggestions_modal';
+
+export type ResolveSkillSuggestionRequest =
+  | (SkillSuggestionOrigin & {
+      source: 'banner';
+      pendingId: string;
+      suggestionId: string;
+      resolution: SkillSuggestionResolution;
+    })
+  | {
+      source: typeof SKILL_SUGGESTION_MODAL_SOURCE;
+      suggestionId: string;
+      resolution: Exclude<SkillSuggestionResolution, 'shown'>;
+    };
+
+/**
+ * Scan confirmations and modal resolutions carry no origin; the renderer
+ * refetches `list` on every event and `getPending` on ones for its chat.
+ */
+export interface SkillSuggestionChangedEvent {
+  origin?: SkillSuggestionOrigin;
+}
 
 export const SKILL_SUGGESTION_CHANNELS = {
   getPending: 'skill-suggestion:get-pending',

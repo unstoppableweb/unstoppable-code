@@ -33,10 +33,8 @@ export const CORE_CATALOG_INVOCABLE_INVENTORY_GRANT =
   'core.catalog.invocableInventory.manage' as const;
 
 export const CORE_CATALOG_INVOCABLE_INVENTORY_ERROR_CODES = [
-  'core.catalog.invocableInventory.chatNotFound',
   'core.catalog.invocableInventory.itemDisabled',
   'core.catalog.invocableInventory.itemUnavailable',
-  'core.catalog.invocableInventory.prepareFailed',
   'core.catalog.invocableInventory.providerMismatch',
   'core.catalog.invocableInventory.unavailable',
 ] as const;
@@ -306,74 +304,6 @@ export const CatalogInvocableInventoryResolveResultSchema = z.strictObject({
   invocationKey: z.string().min(1).max(1_024),
 });
 
-const chatIdText = z.string().min(1).max(256);
-
-/** One chat's composer `/` menu (CAN-9911): its canonical scope, never a host path. */
-export const CatalogInvocableInventoryChatListParamsSchema = z.strictObject({
-  scope: z.strictObject({ workspaceId: chatIdText, worktreeId: chatIdText }),
-  chatId: chatIdText,
-  /**
-   * Whether the worktree's saved discovery is read: false for a standalone
-   * chat (a Work Entry) and for a caller without the worktree read.
-   */
-  readWorktreeDiscovery: z.boolean(),
-  /** Refused when it is not the chat's own inventory provider. */
-  providerType: InvocableInventoryProviderSchema.optional(),
-  _meta: CanopyQueryRequestMetadataSchema.optional(),
-});
-
-const optionText = z.string().max(65_536);
-
-/** One menu row, in desktop menu order (the Remote Control editor row). */
-export const InvocableInventoryChatOptionSchema = z.strictObject({
-  name: z.string().min(1).max(65_536),
-  description: optionText.optional(),
-  displayName: optionText.optional(),
-  insertText: optionText.optional(),
-  category: shortText.optional(),
-  pluginName: shortText.optional(),
-  memberName: shortText.optional(),
-  section: z.enum(['discovered', 'available']),
-  entryId: z.string().min(1).max(1_024).optional(),
-  requiresResolution: z.literal(true).optional(),
-});
-
-export const CatalogInvocableInventoryChatListResultSchema = z.strictObject({
-  commands: z
-    .array(InvocableInventoryChatOptionSchema)
-    .max(MAX_INVENTORY_ENTRIES),
-  stale: z.boolean(),
-  rebuilding: z.boolean(),
-  builtAt: timestampText.optional(),
-  /** Rows were cut to fit the Remote Control result budget. */
-  truncated: z.literal(true).optional(),
-  /** Mods the chat's discovery forecast to skip; dropped first when over budget. */
-  skippedMods: z
-    .array(z.strictObject({ pluginId: shortText, reason: boundedText }))
-    .max(MAX_SELECTION_ITEMS)
-    .optional(),
-});
-
-export const CatalogInvocableInventoryChatResolveParamsSchema = z.strictObject({
-  scope: z.strictObject({ workspaceId: chatIdText, worktreeId: chatIdText }),
-  chatId: chatIdText,
-  entryId: z.string().min(1).max(1_024),
-  providerType: InvocableInventoryProviderSchema.optional(),
-  _meta: CanopyQueryRequestMetadataSchema.optional(),
-});
-
-/** The row's insert text; `enable` (own selections plus the row, and what they extend) when not yet run. */
-export const CatalogInvocableInventoryChatResolveResultSchema = z.strictObject({
-  insertText: z.string().min(1).max(1_024),
-  invocationKey: z.string().min(1).max(1_024),
-  enable: z
-    .strictObject({
-      pluginSelections: InvocableInventorySelectionsSchema,
-      expectedPluginSelections: InvocableInventorySelectionsSchema,
-    })
-    .optional(),
-});
-
 export const CatalogInvocableInventoryErrorSchema =
   inherentOperationErrorSchema(CORE_CATALOG_INVOCABLE_INVENTORY_ERROR_CODES);
 
@@ -401,28 +331,6 @@ export const CORE_CATALOG_INVOCABLE_INVENTORY_QUERY_DEFINITIONS =
       result: CatalogInvocableInventoryResolveResultSchema,
       error: CatalogInvocableInventoryErrorSchema,
     }),
-    'core.catalog.invocableInventory.chatList': defineCanopyQuery({
-      plane: 'core',
-      domain: 'catalog',
-      version: 1,
-      placement: 'core-only',
-      idempotency: 'inherent',
-      requiredGrants: [CORE_CATALOG_INVOCABLE_INVENTORY_GRANT],
-      params: CatalogInvocableInventoryChatListParamsSchema,
-      result: CatalogInvocableInventoryChatListResultSchema,
-      error: CatalogInvocableInventoryErrorSchema,
-    }),
-    'core.catalog.invocableInventory.chatResolve': defineCanopyQuery({
-      plane: 'core',
-      domain: 'catalog',
-      version: 1,
-      placement: 'core-only',
-      idempotency: 'inherent',
-      requiredGrants: [CORE_CATALOG_INVOCABLE_INVENTORY_GRANT],
-      params: CatalogInvocableInventoryChatResolveParamsSchema,
-      result: CatalogInvocableInventoryChatResolveResultSchema,
-      error: CatalogInvocableInventoryErrorSchema,
-    }),
   });
 
 export const CORE_CATALOG_INVOCABLE_INVENTORY_INSTRUCTION_DEFINITIONS =
@@ -444,23 +352,7 @@ export const CORE_CATALOG_INVOCABLE_INVENTORY_OPERATIONS = [
   'core.catalog.invocableInventory.load',
   'core.catalog.invocableInventory.refresh',
   'core.catalog.invocableInventory.resolve',
-  'core.catalog.invocableInventory.chatList',
-  'core.catalog.invocableInventory.chatResolve',
 ] as const;
-
-export type CatalogInvocableInventoryChatResolveParams = z.output<
-  typeof CatalogInvocableInventoryChatResolveParamsSchema
->;
-export type CatalogInvocableInventoryChatResolveResult = z.output<
-  typeof CatalogInvocableInventoryChatResolveResultSchema
->;
-
-export type CatalogInvocableInventoryChatListParams = z.output<
-  typeof CatalogInvocableInventoryChatListParamsSchema
->;
-export type CatalogInvocableInventoryChatListResult = z.output<
-  typeof CatalogInvocableInventoryChatListResultSchema
->;
 
 export type CatalogInvocableInventoryLoadParams = z.output<
   typeof CatalogInvocableInventoryLoadParamsSchema

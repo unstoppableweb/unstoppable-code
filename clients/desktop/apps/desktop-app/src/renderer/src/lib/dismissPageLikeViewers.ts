@@ -7,13 +7,12 @@
  * behind calls this instead of listing the stores itself, so a future overlay
  * is added in one place rather than remembered at a dozen call sites.
  */
-import { leaveMainContentCover } from '@/stores/mainContentCover';
+import { leaveAppAdvisorDock } from '@/stores/appAdvisorDockCover';
 import { useArchivedContainersStore } from '@/stores/archivedContainersStore';
 
 export function dismissPageLikeViewers(): void {
-  // The docked Orchestrator page and an open live share cover this window's
-  // pages too: an explicit navigation leaves them, even to the destination
-  // already open under them.
-  leaveMainContentCover();
+  // The docked Orchestrator page covers this window's pages too: an explicit
+  // navigation leaves it, even to the destination already open under it.
+  leaveAppAdvisorDock();
   useArchivedContainersStore.getState().closeViewer();
 }

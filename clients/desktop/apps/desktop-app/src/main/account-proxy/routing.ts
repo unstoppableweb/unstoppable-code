@@ -18,16 +18,12 @@ import {
   CODEX_BROKER_ALLOWED_PATHS,
   LOOPBACK_BROKER_AUTH_TOKEN,
 } from '@canopy/desktop-shared/node/agent/gateway-broker-routes';
-import { isProviderNativelyAuthenticatedForRouting } from '../auth/provider-auth-state';
 import { getModelGatewayRequirementForOwner } from '../lib/model-gateway-state';
 import { recordAccountProxyResponse } from './attribution';
-import { chatPins } from './chat-pins-lazy';
-import type { GatewayPreparedRequest } from '@canopy/core-runtime/node/model-broker/gateway-proxy';
 import { ACCOUNT_PROXY_CODEX_PROVIDER_ID } from './codex-provider';
 import { ACCOUNT_PROXY_OPEN_SERVER_TOKEN } from './client-key';
 import {
   accountProxyClientKeyVersion,
-  accountProxyConnectionRouting,
   getAccountProxyRouteTarget,
   loadAccountProxyClientKey,
   refreshAccountProxyRouteForPreflight,
@@ -86,59 +82,7 @@ export interface ResolveAccountProxySessionRouteOptions {
 type AccountProxyRouteCheck = Pick<
   ResolveAccountProxySessionRouteOptions,
   'harness' | 'model' | 'resolveWorkOwner' | 'requiredConnectionId'
-> &
-  Partial<
-    Pick<
-      ResolveAccountProxySessionRouteOptions,
-      'sessionId' | 'parentSessionId'
-    >
-  >;
-
-function pinCheckFailed(
-  harness: ResolveAccountProxySessionRouteOptions['harness'],
-): GatewayPreparedRequest {
-  const message =
-    "Couldn't check this chat's account pin, so nothing was sent. Restart the app; if it keeps failing, reinstall it.";
-  return {
-    kind: 'respond',
-    status: 503,
-    body: JSON.stringify(
-      harness === 'claude'
-        ? { type: 'error', error: { type: 'api_error', message } }
-        : {
-            error: {
-              type: 'server_error',
-              code: 'account_pin_unavailable',
-              message,
-            },
-          },
-    ),
-  };
-}
-
-/**
- * A chat on its Claude login whose Claude is confirmed signed out fails
- * with what to do, instead of spending AI Credits or another account.
- */
-async function refuseSignedOutNativeSignIn(
-  options: AccountProxyRouteCheck,
-): Promise<void> {
-  if (
-    await isProviderNativelyAuthenticatedForRouting(
-      'claude',
-      'account-proxy-native-sign-in',
-    )
-  )
-    return;
-  const gateway = await getModelGatewayRequirementForOwner(
-    await options.resolveWorkOwner(),
-    'resolveAccountProxySessionRoute',
-  );
-  if (gateway.kind !== 'unrestricted') return;
-  throw new Error(
-    "This chat uses your Claude login, and Claude isn't logged in on this computer. Nothing was sent to another account or billing route. Log in to Claude, or choose Automatic or a proxy account from the usage indicator below the message box.",
-  );
-}
+>;
 
 /**
  * The proxy this session would go to, or null when it should use its usual
@@ -163,46 +107,6 @@ async function checkAccountProxySessionRoute(
     if (requireKnownAbsence) throw error;
     return null;
   });
-  // A pinned chat (CAN-10365) fails instead of moving off the proxy. Pins
-  // are read only while the proxy routes the harness, so a device that
-  // doesn't use it never loads them.
-  const routed =
-    options.sessionId !== undefined &&
-    (await accountProxyConnectionRouting(options.harness)) !== null;
-  // A chat that chose the device's own Claude login (CAN-10320) doesn't
-  // use the proxy, while other chats keep it. It never moves to AI Credits
-  // either: a confirmed sign-out refuses its work, unless its organization
-  // requires a gateway, which then serves it as it serves every chat.
-  if (
-    routed &&
-    options.sessionId &&
-    (await chatPins().usesNativeClaudeSignIn(
-      options.sessionId,
-      options.harness,
-      options.parentSessionId,
-    ))
-  ) {
-    // A reply paused on a proxy account's limit must continue there; it
-    // never moves to the Claude login the chat chose since.
-    if (options.requiredConnectionId)
-      throw new Error(
-        'This chat now uses your Claude login, so its paused reply on the account proxy was not continued. Nothing was sent. Send the message again to continue on your Claude login, or choose a proxy account from the usage indicator below the message box.',
-      );
-    await refuseSignedOutNativeSignIn(options);
-    return null;
-  }
-  if (routed && options.sessionId)
-    await chatPins().refuseUnservedPin(
-      { ...options, sessionId: options.sessionId },
-      target?.connection.id ?? null,
-      async () =>
-        (
-          await getModelGatewayRequirementForOwner(
-            await options.resolveWorkOwner(),
-            'resolveAccountProxySessionRoute',
-          )
-        ).kind === 'unrestricted',
-    );
   if (!target) return null;
   const gateway = await getModelGatewayRequirementForOwner(
     await options.resolveWorkOwner(),
@@ -363,20 +267,6 @@ export async function resolveAccountProxySessionRoute(
               signal,
             ),
         }),
-    prepareRequest: async (request) => {
-      try {
-        return await chatPins().prepareChatPinRequest(
-          options,
-          connectionId,
-          request,
-          TURN_PATHS[options.harness],
-        );
-      } catch {
-        // The pins code itself couldn't run, so whether this chat is pinned
-        // is unknown: nothing is sent.
-        return pinCheckFailed(options.harness);
-      }
-    },
     // A refused client key is checked and replaced before the next session
     // routes, so later sessions do not keep sending a revoked key.
     onCredentialRejected: (_status, credentialVersion) => {
@@ -384,11 +274,6 @@ export async function resolveAccountProxySessionRoute(
         reportAccountProxyClientKeyRejected(credentialVersion);
     },
     onUpstreamResponse: ({ status, path, headers }) => {
-      chatPins().noteAccountProxyResponse(
-        connectionId,
-        status,
-        headers.get('x-cpa-trace-id'),
-      );
       recordAccountProxyResponse({
         sessionId: options.sessionId,
         connectionId,

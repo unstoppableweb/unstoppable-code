@@ -11,37 +11,6 @@ import type { Readable, Writable } from 'node:stream';
 
 export type MarketplaceProviderName = 'claude' | 'codex';
 
-/**
- * CAN-9911 A1: everything a launch may add to the launcher's allowlisted child
- * environment, so a share-named marketplace is fetched with Git LFS smudging
- * off (CAN-9985). Never a passthrough: {@link parseProviderLaunchEnvironment}
- * refuses any other key or value.
- */
-export interface ProviderLaunchEnvironment {
-  readonly GIT_LFS_SKIP_SMUDGE: '1';
-}
-
-/** The strict check the launcher applies; throws on anything else. */
-export function parseProviderLaunchEnvironment(
-  value: unknown,
-): ProviderLaunchEnvironment {
-  const proto: unknown =
-    typeof value === 'object' && value !== null
-      ? Object.getPrototypeOf(value)
-      : undefined;
-  const keys =
-    proto === Object.prototype || proto === null
-      ? Reflect.ownKeys(value as object)
-      : undefined;
-  if (
-    keys?.length !== 1 ||
-    keys[0] !== 'GIT_LFS_SKIP_SMUDGE' ||
-    (value as Record<string, unknown>).GIT_LFS_SKIP_SMUDGE !== '1'
-  )
-    throw new TypeError('This launch environment is not allowed.');
-  return { GIT_LFS_SKIP_SMUDGE: '1' };
-}
-
 export interface ProviderLaunchRequest {
   readonly provider: MarketplaceProviderName;
   /** Arguments after the bundled binary; never carries a credential. */
@@ -49,8 +18,6 @@ export interface ProviderLaunchRequest {
   /** Hard bound for the whole process; the launcher kills the tree after it. */
   readonly timeoutMs: number;
   readonly signal?: AbortSignal;
-  /** Checked by {@link parseProviderLaunchEnvironment} in the launcher. */
-  readonly environment?: ProviderLaunchEnvironment;
 }
 
 export interface ProviderProcessExit {

@@ -23,9 +23,6 @@ export const ACCOUNT_PROXY_PAGE_DESCRIPTION =
  */
 export const ACCOUNT_PROXY_SETTINGS_TITLE = 'Multi-account proxy';
 
-/** What Automatic uses for a Claude chat that can also use its Claude login. */
-export const ACCOUNT_PROXY_AUTOMATIC_DEFAULT = 'Default: multi-account proxy';
-
 /** Marks an account, or its limits, as reached through the account proxy. */
 export const ACCOUNT_PROXY_VIA_LABEL = 'Via account proxy';
 

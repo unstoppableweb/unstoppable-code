@@ -18,10 +18,6 @@ import {
   type AppErrorSurface,
 } from './primitives';
 import type { ErrorRandomBytes } from './reference-id';
-import {
-  attachOperationRetryAdvice,
-  operationRetryAdviceFor,
-} from './retry-advice';
 import { AppErrorSchema, type AppError } from './types';
 
 export interface AppErrorRecord {
@@ -190,12 +186,6 @@ const defaultScheduler: AppErrorScheduler = {
   },
 };
 
-/** A spread drops non-enumerable retry advice; the copy keeps its source's. */
-function withAdviceOf(source: AppError, copy: AppError): AppError {
-  attachOperationRetryAdvice(copy, operationRetryAdviceFor(source));
-  return copy;
-}
-
 /** Bounded fixed windows limit repeats per active key, not distinct failures. */
 export function createAppErrorHandler(
   options: AppErrorHandlerOptions,
@@ -317,10 +307,7 @@ export function createAppErrorHandler(
     const presentation = ReportOptionsSchema.parse(metadata);
     const error =
       classified.source === undefined && presentation.source !== undefined
-        ? withAdviceOf(classified, {
-            ...classified,
-            source: presentation.source,
-          })
+        ? { ...classified, source: presentation.source }
         : classified;
     if (
       disposed ||
@@ -347,13 +334,14 @@ export function createAppErrorHandler(
     if (existing) {
       existing.record.occurrenceCount++;
       existing.record.retryFixed ||= presentation.retryFixed ?? false;
-      // The repeat keeps its own retry advice, never the first report's.
-      const folded = withAdviceOf(error, {
-        ...error,
-        referenceId: existing.record.error.referenceId,
-        recordedBy: config.host,
-      });
-      return { error: folded, disposition };
+      return {
+        error: {
+          ...error,
+          referenceId: existing.record.error.referenceId,
+          recordedBy: config.host,
+        },
+        disposition,
+      };
     }
     if (buckets.size >= config.maxBuckets) {
       const oldest = buckets.values().next().value;
@@ -365,7 +353,7 @@ export function createAppErrorHandler(
       (diagnosticSink && original !== null && typeof original === 'object'
         ? (rememberedAppErrorNativeFrames(original) ?? [])
         : []);
-    const marked = withAdviceOf(error, { ...error, recordedBy: config.host });
+    const marked = { ...error, recordedBy: config.host };
     const bucket: Bucket = {
       key,
       expiresAt: now + config.windowMs,

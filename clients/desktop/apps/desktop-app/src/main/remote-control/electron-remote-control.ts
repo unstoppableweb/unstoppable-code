@@ -97,14 +97,10 @@ import {
 import { openStrictAuthenticatedCloudPage } from '../canopy-cloud/authenticated-cloud-page';
 import { saveMessagingChannelListening } from '../lib/messaging-channel-listening';
 import { messagingChannelEnabled } from './messaging-channel-enabled';
-import { hostedMessagingChannelsAvailable } from '../local-only/hosted-features';
-import { isBotTriggersEnabled } from '../bots/bot-triggers-rollout';
-import type { MessagingChannelId } from '@canopy/protocol/messaging-channels';
 import {
-  BOT_TRIGGERS_DESKTOP_SETUP_TARGET,
-  isMessagingDesktopSetupTarget,
-  type MessagingDesktopSetupTarget,
-} from '@canopy/protocol/messaging-channels/desktop-setup';
+  isMessagingChannelId,
+  type MessagingChannelId,
+} from '@canopy/protocol/messaging-channels';
 import { broadcastPreferencesChanged } from '../lib/preferences-broadcast';
 import type { SlackConnectDeps } from './slack-connect';
 import type { ThisComputerSetupDeps } from './this-computer-setup';
@@ -839,23 +835,12 @@ export function initializeRemoteControl(options: {
       channel,
     ): {
       readsChat(entryId: string, chatId: string): Promise<boolean>;
-      readProject(entryId: string, chatId: string): Promise<string | null>;
       turnStatus(request: unknown): Promise<unknown>;
     } => ({
       readsChat: async (entryId, chatId): Promise<boolean> => {
         const { hostedMessagingOrchestratorReads } =
           await import('./host/hosted-chat-desktop');
         return hostedMessagingOrchestratorReads(channel).readsChat(
-          entryId,
-          chatId,
-        );
-      },
-      // A chat recorded in a custom Bot's own entry is read from its home
-      // (CAN-10497).
-      readProject: async (entryId, chatId): Promise<string | null> => {
-        const { hostedMessagingOrchestratorReads } =
-          await import('./host/hosted-chat-desktop');
-        return hostedMessagingOrchestratorReads(channel).readProject(
           entryId,
           chatId,
         );
@@ -1208,20 +1193,6 @@ function localRelease(version: string): LocalRelease {
 }
 
 /**
- * Whether this computer may be set up for a target: a messaging channel's
- * own rule, or for Bot triggers (CAN-10271) their release flag where the
- * hosted service is available. `messagingChannelEnabled` stays closed to
- * Bot triggers, which serves no messaging channel.
- */
-function desktopSetupTargetEnabled(
-  target: MessagingDesktopSetupTarget,
-): boolean {
-  return target === BOT_TRIGGERS_DESKTOP_SETUP_TARGET
-    ? isBotTriggersEnabled() && hostedMessagingChannelsAvailable()
-    : messagingChannelEnabled(target);
-}
-
-/**
  * The messaging setup's main-process wiring over this computer's service,
  * shared by every channel (Connect Slack, Telegram, the webhook).
  */
@@ -1229,7 +1200,7 @@ function thisComputerSetupDeps(
   service: RemoteControlService,
 ): ThisComputerSetupDeps {
   return {
-    channelEnabled: desktopSetupTargetEnabled,
+    channelEnabled: messagingChannelEnabled,
     signedInCredentials:
       async (): Promise<CanopyCloudCredentialContext | null> => {
         const snapshot = await loadCanopyCloudAccount();
@@ -1471,8 +1442,8 @@ export function registerRemoteControlIpc(
       _event,
       channel: unknown,
     ): Promise<MessagingThisComputerSetupResult> => {
-      if (!isMessagingDesktopSetupTarget(channel)) {
-        throw new Error('Expected a messaging channel or Bot triggers.');
+      if (!isMessagingChannelId(channel)) {
+        throw new Error('Expected a messaging channel.');
       }
       const { prepareThisComputerForChannel } =
         await import('./this-computer-setup');

@@ -1,6 +1,6 @@
 // Browser-safe: protocol values plus transport types only.
 import { isCanopyLostReply } from '@canopy/core-transport/lost-reply';
-import { markCanopyAnswer, markCanopyInvalidResult } from './outcome';
+import { markCanopyAnswer } from './outcome';
 import type { CanopyFramedConnection } from '@canopy/core-transport/types';
 import {
   CANOPY_HOST_EXECUTION_MEMBER,
@@ -86,7 +86,6 @@ type WideClient = CanopyClient<
   CanopyStreamDefinitionMap
 >;
 interface CallOptions {
-  readonly markDispatched?: () => void;
   readonly metadata?: object;
   readonly signal?: AbortSignal;
   readonly execution?: object;
@@ -101,7 +100,6 @@ interface PendingCall {
   fail(error: CanopyClientError): void;
 }
 interface RequestSpec<T> {
-  readonly markDispatched?: () => void;
   readonly signal?: AbortSignal;
   readonly headers?: Readonly<Record<string, string>>;
   /** Sent as the transport's `background`. */
@@ -673,20 +671,11 @@ class ClientSession {
             method: name.data,
             params,
           },
-          spec.markDispatched === undefined &&
-            spec.headers === undefined &&
+          spec.headers === undefined &&
             spec.background === undefined &&
             spec.keepalive === undefined
             ? undefined
             : {
-                ...(spec.markDispatched === undefined
-                  ? {}
-                  : {
-                      beforeWrite: (): void => {
-                        if (spec.signal?.aborted) throw cancelled();
-                        spec.markDispatched?.();
-                      },
-                    }),
                 ...(spec.headers === undefined
                   ? {}
                   : { headers: spec.headers }),
@@ -724,7 +713,6 @@ class ClientSession {
     const prepared = this.prepare(kind, definition, name, params, options);
     return this.request(name, prepared.params, {
       ...prepared,
-      markDispatched: options.markDispatched,
       ...(options.headers === undefined ? {} : { headers: options.headers }),
       ...(options.background === undefined
         ? {}
@@ -740,9 +728,7 @@ class ClientSession {
           response.result,
         );
         if (!result.success)
-          throw markCanopyInvalidResult(
-            clientError('internal', `${name} returned an invalid result.`),
-          );
+          throw clientError('internal', `${name} returned an invalid result.`);
         return result.data;
       },
     });

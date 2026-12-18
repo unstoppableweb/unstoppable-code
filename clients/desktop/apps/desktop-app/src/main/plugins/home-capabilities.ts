@@ -7,11 +7,11 @@ import {
   emptyInheritedCursorCapabilities,
   type InheritedCursorCapabilities,
 } from '@canopy/desktop-shared/node/cursor/inherited-capabilities';
-import { resolveInheritedCursorRoots } from '@canopy/desktop-shared/node/cursor/inherited-roots';
+import { resolveInheritedCursorRoots } from '../cursor/inherited-roots';
 import {
   inheritedClaudePluginRefs,
   type InheritedPluginRef,
-} from '@canopy/desktop-shared/node/cursor/inherited-cursor-plugins';
+} from './inherited-cursor-plugins';
 import { readClaudeEnabledPlugins } from '@canopy/execution-engine/node/claude/claude-enabled-plugins';
 import { loadMarketplacesCacheOnly } from './plugin-service';
 import { readInstalledItemPolicy } from '../installed-items/installed-item-policy';

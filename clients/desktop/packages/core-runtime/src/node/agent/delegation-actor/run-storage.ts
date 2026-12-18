@@ -8,13 +8,11 @@
  * covers a scope's `delegation/runs` directory and its record files, not the
  * lifetime baseline beside it.
  *
- * The compiled row is legacy with Electron main its only current writer
- * (B4-0), so Electron main writes and the daemon is refused
- * (`unlisted_writer`). It must not list the daemon while it is legacy:
- * `evaluateDaemonStorageWrite` would then admit a second writer, so this
- * guard decides with `evaluateStorageWrite`. Without a row (injected tables),
- * Electron main keeps writing and the daemon is refused, as chat storage's
- * guard does (`assertChatStorageWriteAllowed`).
+ * While the compiled table has no `delegation_records` row (today: a legacy
+ * row is compiled only once it carries admission), Electron main, the only
+ * production writer, keeps writing and the daemon is refused, as chat
+ * storage's guard does (`assertChatStorageWriteAllowed`). Once a row exists,
+ * its decision applies to both.
  */
 import {
   evaluateStorageWrite,

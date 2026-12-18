@@ -31,9 +31,9 @@ import type {
 } from '@canopy/execution-engine/types/mcp-servers';
 export type { AccountMcpConnection } from '@canopy/execution-engine/types/mcp-servers';
 import { openExternalUrl } from '../mcp/oauth-client';
-import type {
-  AccountMcpConnectionPoll,
-  AccountMcpPollRoute,
+import {
+  accountMcpPollRoute,
+  type AccountMcpConnectionPoll,
 } from './mcp-account-poll-route';
 import {
   peekCanopyCloudAccountId,
@@ -683,15 +683,9 @@ export async function listAccountMcpUpstreamTools(
     .filter((tool): tool is AccountMcpUpstreamTool => tool !== null);
 }
 
-/**
- * Waits for a sign-in to leave PENDING. Every poll goes through `route`, the
- * daemon's `core.catalog.mcpAccount.get` (CAN-9913); the caller hands it in,
- * so this module never loads the route's Electron graph.
- */
 export async function awaitAccountMcpConnection(
   id: string,
   { timeoutMs = 10 * 60_000 }: { timeoutMs?: number } = {},
-  route: AccountMcpPollRoute,
 ): Promise<AccountMcpConnection> {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0)
     throw new Error('Invalid connection timeout.');
@@ -824,6 +818,9 @@ export async function awaitAccountMcpConnection(
       let poll: AccountMcpConnectionPoll | null = null;
       try {
         controller.signal.throwIfAborted();
+        // Without the daemon route nothing polls: never main's credential.
+        const route = accountMcpPollRoute();
+        if (!route) throw new Error('Account MCP route not loaded.');
         poll = await route.poll(
           id,
           { accountId, deadlineAt },
@@ -837,7 +834,8 @@ export async function awaitAccountMcpConnection(
         await assertOwner();
         // Two failed reads in a row poll again, as main's own GET retried.
         transientFailures += 1;
-        if (!route.isTransient(error) || transientFailures > 2) throw error;
+        if (!accountMcpPollRoute()?.isTransient(error) || transientFailures > 2)
+          throw error;
       }
       await assertOwner();
       if (poll === null) {

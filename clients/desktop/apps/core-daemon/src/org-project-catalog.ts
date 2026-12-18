@@ -21,8 +21,8 @@ export function createDaemonOrgProjectCatalogModule(options: {
   readonly os: string | null;
 }): {
   readonly module: RuntimeModule;
-  /** The catalog the daemon's org project links and folder inspection read (CAN-10302, CAN-9912). */
-  readonly service: Pick<OrgProjectCatalogService, 'peek' | 'refresh'>;
+  /** The catalog the daemon's org project links read (CAN-10302). */
+  readonly service: Pick<OrgProjectCatalogService, 'peek'>;
 } {
   const { cloudAccount, workspaceContext } = options;
   const deps: OrgProjectCatalogDeps = {

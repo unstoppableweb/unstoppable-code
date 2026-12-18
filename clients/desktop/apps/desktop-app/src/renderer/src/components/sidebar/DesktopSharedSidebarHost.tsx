@@ -29,7 +29,6 @@ import type {
   WorktreeCreateResult,
 } from '@canopy/app-core';
 import {
-  CHATS_SECTION_VISIBLE_ENTRIES,
   getWorktreeDeleteLabels,
   SidebarSurface,
   snapshotWorkspaceMatchesContext,
@@ -46,8 +45,8 @@ import {
   type WorktreeBatchRemovalOptions,
   type WorktreeBatchRemovalUiState,
   type WorktreeRemovalMode,
+  SidebarRailSkeleton,
 } from '@canopy/ui-app';
-import { NO_CHATS_YET_LABEL } from '@canopy/ui-app/sidebar';
 import { ipcCanopyClient } from '@/client/ipc-canopy-client';
 import { useDesktopSidebarActivityHost } from './desktopSidebarActivityMode';
 import {
@@ -67,6 +66,7 @@ import { isCoworkChatTarget } from '@/lib/cowork';
 import { summarizeCommandFailure } from '@canopy/ui-shared';
 import { openArchivedOverviewSurface } from '@/lib/archivedContainerNavigation';
 import { useNavigationStore } from '@/stores/navigationStore';
+import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 import { useDesktopPendingProjects } from './desktopPendingProjects';
 import { useDesktopUnavailableProjects } from './desktopUnavailableProjects';
 import { useHomeComposerStore } from '@/stores/homeComposerStore';
@@ -111,6 +111,7 @@ import {
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import {
   ActionMenuRowStyle,
+  DelayedLoadingPlaceholder,
   MenuItem,
   MenuItemIcon,
   Notice,
@@ -167,7 +168,6 @@ import { openImportSessionModal } from '@/stores/importSessionModalStore';
 import { DesktopLiveShareDialog } from '@/live-share/DesktopLiveShareDialog';
 import { DesktopLiveShareSharedWithYou } from '@/live-share/DesktopLiveShare';
 import { openLiveShareDialog } from '@/live-share/live-share-dialog-store';
-import { leaveCoveringPages } from '@/lib/mainContentCoverLeave';
 import { useLiveShareOwnerAvailable } from '@/live-share/useLiveShareOwnerAvailable';
 import {
   canMoveToOrganization,
@@ -247,8 +247,7 @@ import {
 } from '@/paired-computers/usePairedComputersSidebar';
 import { sidebarRowPrefetchTarget } from '@/cloud-chats/cloud-sidebar-intent';
 import { routeSidebarReorder } from '@/cloud-chats/route-sidebar-reorder';
-import { StickyWorkspaceControls } from './StickyWorkspaceControls';
-import { DesktopRailPlaceholder } from './DesktopRailPlaceholder';
+import { StickyWorkspaceControls } from './SidebarWorkspacesSection';
 import {
   SidebarPinMenuItem,
   SidebarSortMenuItems,
@@ -256,6 +255,7 @@ import {
 import { canDragSidebarRow } from '@/lib/sidebar-ordering';
 import { resolveTrackedBaseBranchFallback } from '@canopy/desktop-shared/lib/worktree-grouping';
 import { SidebarProjectVisibilityMenuItems } from './SidebarProjectVisibilityMenuItems';
+import { CHATS_SECTION_VISIBLE_ENTRIES } from './SidebarChatsSection';
 import {
   OrgProjectPlaceholderRow,
   OrgProjectPlaceholderSection,
@@ -764,18 +764,15 @@ export function routeDesktopSidebarSelection(
   snapshot: SessionViewModel,
   actions: DesktopSelectionActions,
   pairedRows: Pick<PairedSidebarRows, 'rowRemoteWorkspaceIds'>,
-  /**
-   * Leaves the docked Orchestrator and an open live share; skipped when
-   * nothing opens.
-   */
-  leaveCoveringPage: () => void = () => undefined,
+  /** Leaves the docked Orchestrator; skipped when nothing opens. */
+  leaveOrchestrator: () => void = () => undefined,
 ): void {
   if (!selection) return;
   if (
     selection.kind !== 'worktree' ||
     pairedComputerAddress(selection.worktreeLocalId) === null
   )
-    leaveCoveringPage();
+    leaveOrchestrator();
   if (selection.kind === 'worktree') {
     const paired = pairedComputerAddress(selection.worktreeLocalId);
     if (paired !== null) {
@@ -788,12 +785,12 @@ export function routeDesktopSidebarSelection(
               selection.worktreeLocalId,
             );
       if (scope === null || actions.openPairedChat === null) {
-        leaveCoveringPage();
+        leaveOrchestrator();
         actions.openPairedComputer(paired.deviceId);
         return;
       }
       if (actions.openPairedChat(scope)) {
-        leaveCoveringPage();
+        leaveOrchestrator();
         actions.navigate('main');
       }
       return;
@@ -877,12 +874,12 @@ export interface DesktopSharedSidebarHostProps {
 function DesktopChatsSectionRows({
   item,
   collapsed,
-  emptyLabel,
+  listsNoneFoundWhenEmpty,
   workEntryMultiSelect,
 }: {
   item: CoworkSidebarItem | undefined;
   collapsed: boolean;
-  emptyLabel: string | undefined;
+  listsNoneFoundWhenEmpty: boolean;
   workEntryMultiSelect: WorkEntryMultiSelectBinding | undefined;
 }): JSX.Element | null {
   if (!item) return null;
@@ -897,8 +894,7 @@ function DesktopChatsSectionRows({
       maxEntries={CHATS_SECTION_VISIBLE_ENTRIES}
       excludeFromWorkspaceList
       isTourAnchor
-      listsNoneFoundWhenEmpty
-      emptyLabel={emptyLabel}
+      listsNoneFoundWhenEmpty={listsNoneFoundWhenEmpty}
     />
   );
 }
@@ -1125,9 +1121,10 @@ const CHATS_SECTION_WAIT_CAP_MS = 1500;
 
 /**
  * Whether the Chats section can show: the workspace it lists has arrived in
- * the sidebar's data, or the wait is over. Until then the Chats section shows
- * its skeleton, holding its place above Projects, while the project rows are
- * already listed: Chats arriving never pushes them down under the pointer.
+ * the sidebar's data, or the wait is over. Until then the sidebar keeps its
+ * loading rows. Showing the projects first and Chats a moment later pushed
+ * every project down by the Chats header once it arrived, under the pointer
+ * of whoever was about to click a row.
  */
 function useChatsSectionSettled(hasChatsWorkspace: boolean): boolean {
   const [waitOver, setWaitOver] = useState(false);
@@ -1221,16 +1218,7 @@ export function DesktopSharedSidebarHost({
   const scopingContext = model.scopingContext;
   // Native background clones as the shared pending project rows (CAN-3591).
   // The progress pill and modal keep reporting the same jobs.
-  const listedProjects = useProjectsStore((state) => state.projects);
-  const listedProjectIds = useMemo(
-    (): ReadonlySet<string> =>
-      new Set(listedProjects.map((project) => project.id)),
-    [listedProjects],
-  );
-  const pendingProjects = useDesktopPendingProjects(
-    scopingContext,
-    listedProjectIds,
-  );
+  const pendingProjects = useDesktopPendingProjects(scopingContext);
   // Projects whose settings could not be read and have no row (CAN-7883).
   const unavailableProjects = useDesktopUnavailableProjects(
     scopingContext,
@@ -2240,28 +2228,34 @@ export function DesktopSharedSidebarHost({
   };
   const handleSelect = useCallback(
     (next: SidebarSelection): void => {
-      // Choosing a row leaves the Orchestrator page and a live share, even
-      // for the row that was selected before they opened, unless the row
-      // can't open now.
+      // Choosing a row leaves the Orchestrator page, even the row that was
+      // selected before it opened, unless the row can't open now.
+      const leaveOrchestrator = (): void => {
+        const appAdvisor = useAppAdvisorStore.getState();
+        if (appAdvisor.open && appAdvisor.layout === 'docked') {
+          appAdvisor.closeDialog();
+        }
+      };
       if (snapshot) {
         routeDesktopSidebarSelection(
           next,
           snapshot,
           selectionActions,
           pairedRows,
-          leaveCoveringPages,
+          leaveOrchestrator,
         );
       } else {
-        leaveCoveringPages();
+        leaveOrchestrator();
       }
     },
     [pairedRows, selectionActions, snapshot],
   );
 
   // Catalog placeholders are not workspaces — `partitionWorkspaces` drops them
-  // — so the host, not the shared list, has to render them. The surface
-  // would otherwise show an organization's catalog as an empty list
-  // (CAN-2955).
+  // — so on this path the host, not the shared list, has to render them. The
+  // native `SidebarWorkspacesSection` is not mounted when the shared sidebar
+  // is on, and the surface would otherwise show an organization's catalog as
+  // an empty list (CAN-2955).
   const additionalRows = (
     <>
       {model.setupDialog}
@@ -2328,7 +2322,19 @@ export function DesktopSharedSidebarHost({
         </div>
       );
     }
-    return <DesktopRailPlaceholder />;
+    return (
+      <div
+        className="group/section min-h-px"
+        data-testid="sidebar-section-code"
+      >
+        <DelayedLoadingPlaceholder slowNote="Still loading projects…">
+          <SidebarRailSkeleton
+            testId="sidebar-section-code-loading"
+            rowStatusPlacement={earlyAccess ? 'leading' : 'trailing'}
+          />
+        </DelayedLoadingPlaceholder>
+      </div>
+    );
   }
   return (
     <>
@@ -2344,11 +2350,7 @@ export function DesktopSharedSidebarHost({
         // explicit pointer, `variant` alone forced 44px touch rows on desktop.
         variant="drawer"
         context={scopingContext}
-        renderContextEmptyState={() => (
-          <SidebarContextEmptyState
-            catalogUnavailable={model.catalogUnavailable}
-          />
-        )}
+        renderContextEmptyState={() => <SidebarContextEmptyState />}
         additionalRows={additionalRows}
         pendingProjects={pendingProjects}
         unavailableProjects={unavailableProjects}
@@ -2380,10 +2382,11 @@ export function DesktopSharedSidebarHost({
         contentState={
           (surfaceSnapshot ?? snapshot).workspaces.length ||
           scopingContext?.kind === 'organization'
-            ? 'ready'
+            ? chatsSectionSettled
+              ? 'ready'
+              : 'loading'
             : 'empty'
         }
-        chatsSectionRowsLoading={!chatsSectionSettled}
         worktreeDiffStatsStyle={worktreeDiffStatsStyle}
         // Live row state from the renderer stores, run inside each row. This
         // isolates re-renders caused by the live-keys store PUBLISHING a new
@@ -3220,25 +3223,14 @@ export function DesktopSharedSidebarHost({
         renderChatsSectionMenuItems={() => (
           <DesktopChatsSectionMenuItems item={chatsWorkspace} />
         )}
-        renderChatsSectionRows={({
-          collapsed,
-          workEntryMultiSelect,
-          emptyLabel,
-        }) => (
+        renderChatsSectionRows={({ collapsed, workEntryMultiSelect }) => (
           <DesktopChatsSectionRows
             item={chatsWorkspace}
             collapsed={collapsed}
             workEntryMultiSelect={workEntryMultiSelect}
-            // Never a bare header: an organization's empty Chats reads like
-            // its empty Projects list (CAN-3550), anywhere else it has no
-            // chats yet. While Bots is on, the shared section names what
-            // Chats is for instead (CAN-10441).
-            emptyLabel={
-              emptyLabel ??
-              (scopingContext?.kind === 'organization'
-                ? undefined
-                : NO_CHATS_YET_LABEL)
-            }
+            // An organization's empty Chats reads like its empty Projects
+            // list (CAN-3550).
+            listsNoneFoundWhenEmpty={scopingContext?.kind === 'organization'}
           />
         )}
         chatsSectionHasSelectedRow={chatsSectionHasSelectedRow}

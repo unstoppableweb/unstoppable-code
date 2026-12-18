@@ -439,65 +439,6 @@ test("a refused cloud question answer shows only the card's own error", async ()
   });
 });
 
-/** The turn whose header this is. A head turn's header is portaled into the sticky prompt. */
-async function turnOfHeader(panel, header) {
-  const turnId = await header.evaluate((button) => {
-    const sticky = button.closest('[data-sticky-user-message-id]');
-    if (sticky) return sticky.getAttribute('data-sticky-user-message-id');
-    const group = button.closest('[data-chat-turn-group]');
-    return group ? group.getAttribute('data-chat-turn-group') : null;
-  });
-  if (!turnId) throw new Error('Opened turn header is not tied to a turn.');
-  return panel.locator(
-    `[data-chat-turn-group="${turnId.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"]`,
-  );
-}
-
-/**
- * Compact detail folds a finished turn under its Worked header and keeps a
- * run as one closed line. Open that turn in the active chat, then the
- * "Ran 1 agent" line, so the spawn card's description is on screen.
- * PR #14099. A collapsed turn unmounts its steps. This spawn's line is
- * already on screen under a plain "Worked" header, which is not a fold
- * button, so either control is enough to start.
- */
-async function openRanAgentLine(panel) {
-  const header = panel
-    .getByTestId('turn-work-header')
-    .getByRole('button', { name: /^Agent steps/ })
-    .last();
-  const runInPanel = panel
-    .getByTestId('chat-tool-step-group')
-    .getByRole('button', { name: /^Ran 1 agent$/ });
-  // A folded turn mounts the Agent steps button and unmounts its steps.
-  // This spawn is a final "Ran 1 agent" line under a plain "Worked" header,
-  // which is not that button. Wait until one of those controls is present.
-  await expect
-    .poll(
-      async () =>
-        (await header.isVisible()) || (await runInPanel.first().isVisible()),
-      { timeout: 15_000 },
-    )
-    .toBe(true);
-  const turn = (await header.isVisible())
-    ? await turnOfHeader(panel, header)
-    : panel;
-  if (await header.isVisible()) {
-    if ((await header.getAttribute('aria-expanded')) === 'false') {
-      await header.click();
-    }
-    await expect(header).toHaveAttribute('aria-expanded', 'true');
-  }
-  const run = turn
-    .getByTestId('chat-tool-step-group')
-    .getByRole('button', { name: /^Ran 1 agent$/ });
-  await expect(run).toBeVisible();
-  if ((await run.getAttribute('aria-expanded')) === 'false') {
-    await run.click();
-  }
-  await expect(run).toHaveAttribute('aria-expanded', 'true');
-}
-
 test("a cloud chat's background work shows in the tray and follows the web core's task rows", async () => {
   test.setTimeout(180_000);
   await withSeededCoworkPage(async (window, cloud) => {
@@ -506,12 +447,7 @@ test("a cloud chat's background work shows in the tray and follows the web core'
     await openSeededTask(window);
     await expectBothChats(window);
     await window.getByTestId(`panel-tab-panel-chat-web-core:${chatId}`).click();
-    // The subagent's own row nests in its spawn call's card, inside the
-    // closed "Ran 1 agent" line.
-    const panel = window.locator(
-      `[data-testid="panel-content-chat"][data-panel-id="panel-chat-web-core:${chatId}"]`,
-    );
-    await openRanAgentLine(panel);
+    // The subagent's own row nests in its spawn call's card.
     await expect(
       window.getByText(BACKGROUND_AGENT.description).first(),
     ).toBeVisible();

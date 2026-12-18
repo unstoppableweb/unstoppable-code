@@ -54,9 +54,7 @@ export type PlanWrite =
   | 'core.plan.create'
   | 'core.plan.update'
   | 'core.plan.delete'
-  | 'core.plan.record.write'
-  | 'core.plan.comments.save'
-  | 'core.plan.comments.refresh';
+  | 'core.plan.record.write';
 
 /** Where a family of plan writes leaves, and how its refusals read. */
 export interface PlanWriteRoute {

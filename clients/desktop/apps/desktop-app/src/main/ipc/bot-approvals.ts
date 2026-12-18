@@ -54,8 +54,6 @@ import {
   storedToolKey,
 } from '../app-advisor/run-approved-action';
 import {
-  answerBotApprovalInDaemon,
-  listBotApprovalsInDaemon,
   onBotApprovalsChanged,
   type BotApprovalRouteFailure,
 } from '../lib/daemon-bots-route';
@@ -95,24 +93,17 @@ export interface BotApprovalHandlerDependencies {
   isTrustedSender: (event: IpcMainInvokeEvent) => boolean;
   /** True while both Labs Bots and Bot modes are on (U11). */
   isEnabled: () => boolean;
-  /**
-   * The chat's rows, or null when approvals can't be read. Defaults to
-   * core-daemon's `core.bots.approvals.list`; tests replace it.
-   */
-  list?: (chat: BotApprovalChat) => Promise<readonly BotApprovalRow[] | null>;
+  /** The chat's rows, or null when approvals can't be read. */
+  list: (chat: BotApprovalChat) => Promise<readonly BotApprovalRow[] | null>;
   /**
    * Every row, or null when approvals can't be read: the list handler keeps
    * the chat's for the rows and counts the Bot's for the streak card (S10).
-   * Defaults to core-daemon's `core.bots.approvals.list`.
    */
-  listAll?: () => Promise<readonly BotApprovalRow[] | null>;
+  listAll: () => Promise<readonly BotApprovalRow[] | null>;
   /** Main's clock for the streak card's window; tests pass a fake. */
   now?: () => Date;
-  /**
-   * The S6d answer; `chat` names who hears that the rows changed (U2).
-   * Defaults to core-daemon's `core.bots.approvals.answer`.
-   */
-  answer?: (
+  /** The S6d answer; `chat` names who hears that the rows changed (U2). */
+  answer: (
     params: BotApprovalAnswerParams,
     chat: BotApprovalChat,
   ) => Promise<BotApprovalAnswerResult | BotApprovalRouteFailure>;
@@ -336,31 +327,19 @@ function refuseUntrusted(
     throw new Error('Bot approvals answer only in this computer’s app window.');
 }
 
+async function listRows(
+  dependencies: BotApprovalHandlerDependencies,
+  chat: BotApprovalChat,
+): Promise<readonly BotApprovalRow[] | null> {
+  const rows = await dependencies.list(chat).catch(() => null);
+  return rows === null ? null : rows.filter((row) => inChat(row, chat));
+}
+
 export function createBotApprovalHandlers(
   dependencies: BotApprovalHandlerDependencies,
 ): BotApprovalHandlers {
   const gate = dependencies.gate ?? DEFAULT_BOT_MODE_GATE_DEPS;
   const now = dependencies.now ?? ((): Date => new Date());
-  // The rows live on core-daemon (CAN-10157 S6); this route only projects.
-  type Rows = Promise<readonly BotApprovalRow[] | null>;
-  const list =
-    dependencies.list ??
-    ((chat: BotApprovalChat): Rows => listBotApprovalsInDaemon({ chat }));
-  const listAll =
-    dependencies.listAll ?? ((): Rows => listBotApprovalsInDaemon({}));
-  const answer =
-    dependencies.answer ??
-    ((
-      params: BotApprovalAnswerParams,
-      chat: BotApprovalChat,
-    ): Promise<BotApprovalAnswerResult | BotApprovalRouteFailure> =>
-      answerBotApprovalInDaemon(params, chat));
-  const listRows = async (
-    chat: BotApprovalChat,
-  ): Promise<readonly BotApprovalRow[] | null> => {
-    const rows = await list(chat).catch(() => null);
-    return rows === null ? null : rows.filter((row) => inChat(row, chat));
-  };
   return {
     async list(event, request) {
       refuseUntrusted(dependencies, event);
@@ -368,7 +347,7 @@ export function createBotApprovalHandlers(
       if (!parsed.success) throw new Error('Invalid Bot approvals request.');
       if (!dependencies.isEnabled()) return { kind: 'unavailable' };
       const chat = parsed.data;
-      const all = await listAll().catch(() => null);
+      const all = await dependencies.listAll().catch(() => null);
       if (all === null) return { kind: 'unavailable' };
       const rows = all.filter((row) => inChat(row, chat));
       const reads = await readBotApprovalNow(chat.projectId, gate);
@@ -386,7 +365,7 @@ export function createBotApprovalHandlers(
       if (!dependencies.isEnabled()) return { kind: 'unavailable' };
       const { chat, approvalId, expectedRevision, decision, alwaysAllow } =
         parsed.data;
-      const rows = await listRows(chat);
+      const rows = await listRows(dependencies, chat);
       if (rows === null) return { kind: 'unavailable' };
       if (!rows.some((row) => row.approvalId === approvalId))
         return { kind: 'not_found' };
@@ -394,7 +373,7 @@ export function createBotApprovalHandlers(
       if (!dependencies.isEnabled()) return { kind: 'unavailable' };
       let result: BotApprovalAnswerResult | BotApprovalRouteFailure;
       try {
-        result = await answer(
+        result = await dependencies.answer(
           {
             approvalId,
             expectedRevision,

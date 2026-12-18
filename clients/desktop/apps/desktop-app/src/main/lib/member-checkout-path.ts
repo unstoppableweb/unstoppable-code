@@ -1,18 +1,16 @@
 import { lstat } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { isValidId } from '@canopy/core-runtime/node/identifiers';
 import {
+  type ConfiguredMember,
   memberCheckoutFolder,
   memberFolderExists,
   readRecordedCheckouts,
-  type MemberCheckoutRepo,
   type RecordedCheckout,
+  recordedMemberCheckoutDirName,
+  type MemberCheckoutRepo,
 } from '@canopy/core-runtime/node/workspace/member-checkouts';
 
-// Moved to core-runtime so the daemon's repair restores the same folders (CAN-10303).
-export {
-  memberCheckoutRepairTargets,
-  type MemberCheckoutRepairTarget,
-} from '@canopy/core-runtime/node/workspace/member-checkouts';
 export { memberFolderExists };
 import type { WorktreeData } from '@canopy/desktop-shared/types';
 import { getWorkspaceWorktreeReposDir } from './paths';
@@ -22,6 +20,54 @@ import {
   readWorkspaceWorktrees,
   readWorkspaceWorktreesDetailed,
 } from './workspace-persistence';
+
+export interface MemberCheckoutRepairTarget<Repo> {
+  dirName: string;
+  repo: Repo;
+  /**
+   * Each served member with its own folder, `repos/<id>`: it reads that
+   * folder while `dirName` is missing, and repair checks it whenever it
+   * exists (an earlier repair added one per member). `dirName` itself where
+   * the member has no other.
+   */
+  members: { repo: Repo; dirName: string }[];
+}
+
+/**
+ * The `repos/` folders repair restores, each with the first of `repos` it
+ * serves. With a usable creation record, each member's folder is the one
+ * every reader resolves (`recordedMemberCheckoutDirName`), so a shared
+ * checkout is added once; with none, as on develop, `repos/<id>` per member.
+ */
+export function memberCheckoutRepairTargets<Repo extends MemberCheckoutRepo>(
+  configured: readonly ConfiguredMember[],
+  repos: readonly Repo[],
+  creation: unknown,
+): MemberCheckoutRepairTarget<Repo>[] {
+  const recorded = readRecordedCheckouts(creation);
+  if (recorded === undefined)
+    return repos.map((repo) => ({
+      dirName: repo.id,
+      repo,
+      members: [{ repo, dirName: repo.id }],
+    }));
+  const targets = new Map<string, MemberCheckoutRepairTarget<Repo>>();
+  for (const repo of repos) {
+    const dirName = recordedMemberCheckoutDirName(
+      configured,
+      repo.id,
+      recorded,
+    );
+    // Keyed by repository too, so a malformed record naming one folder for
+    // two repositories still fails at that folder rather than skipping one.
+    const key = JSON.stringify([dirName, resolve(repo.repoPath)]);
+    const member = { repo, dirName: isValidId(repo.id) ? repo.id : dirName };
+    const target = targets.get(key);
+    if (target) target.members.push(member);
+    else targets.set(key, { dirName, repo, members: [member] });
+  }
+  return [...targets.values()];
+}
 
 /** A worktree's row, read at most once however many members resolve. */
 export function memberCheckoutRowReader(

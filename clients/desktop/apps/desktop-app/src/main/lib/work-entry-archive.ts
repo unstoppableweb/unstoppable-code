@@ -15,7 +15,6 @@ import {
   markSessionTeardownCause,
 } from '@canopy/core-runtime/node/agent/session';
 import { notifyLedgerContainerArchived } from '../ledger/lifecycle';
-import { endLiveShareOfRemovedEntry } from '../live-share/entry-removal';
 import { workEntryLedgerIncarnation } from '../ledger/lifecycle-containers';
 import { beginChatQueueScopeDeletion } from '../canopy-runtime/daemon-chat-scope-queue-deletion';
 import { getChatStateService } from '../services/chat-state-service';
@@ -284,7 +283,6 @@ async function archiveWorkEntryWithoutOperationLock({
           modeHold.release();
         }
         notifyLedgerOfWorkEntryArchive(workspaceId, entry, retained);
-        endLiveShareOfRemovedEntry({ projectId: workspaceId, entryId });
         // Commit scheduler-backed watcher cancellation only after deletion
         // reaches its irreversible row-removal point.
         const { getAppAdvisorWatcherService } =

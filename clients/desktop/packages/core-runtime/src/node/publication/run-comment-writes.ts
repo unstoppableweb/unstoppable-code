@@ -149,7 +149,7 @@ function sendUncertain(): CanopyOperationError {
  * `{ error: { message } }`), or undefined when the body is not one: a
  * gateway's or captive portal's answer is not the Cloud's refusal.
  */
-export function validatedMessage(body: unknown): string | undefined {
+function validatedMessage(body: unknown): string | undefined {
   if (typeof body !== 'object' || body === null || Array.isArray(body))
     return undefined;
   const error: unknown = Reflect.get(body, 'error');
@@ -294,9 +294,7 @@ function statusFailure(response: CloudAccountResponse): WriteFailure {
 }
 
 /** A detail that is not a run's comments, or a body that is not JSON. */
-export function commentStateOf(
-  body: unknown,
-): SharedRunCommentState | undefined {
+function commentStateOf(body: unknown): SharedRunCommentState | undefined {
   const parsed = SharedRunCommentDetailSchema.safeParse(body);
   if (!parsed.success) return undefined;
   try {

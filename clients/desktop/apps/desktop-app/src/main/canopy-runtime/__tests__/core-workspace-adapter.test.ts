@@ -15,9 +15,6 @@ import { orgDefaultCoworkWorkspaceId } from '@canopy/protocol/ui-labels';
 import { getCoworkManagedSubdir } from '@canopy/desktop-shared/node/lib/cowork-managed-dir';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import { mergeWorkspaceDriftReads } from '@canopy/desktop-shared/lib/workspace-drift-reads';
-import { toAppError } from '@canopy/protocol/app-errors';
-import { restoreIpcRejection } from '@canopy/protocol/app-errors/ipc-rejection';
-import * as appErrorPolicy from '../../ipc/app-error-policy';
 import { registerWorkspaceItemHandlers } from '../../ipc/workspace-items';
 import { registerWorktreeAttachmentHandlers } from '../../ipc/worktree-attachments';
 import { writeStagedOrPromotedAttachment } from '../../lib/standalone-workspace-files';
@@ -2885,51 +2882,6 @@ jest.mock('electron', () => ({
     },
   },
 }));
-
-test.each([IPC_CHANNELS.workspaceNotesSave, IPC_CHANNELS.workspacePromptsSave])(
-  '%s preserves the size limit through stable IPC without dispatching',
-  async (channel) => {
-    const policy = jest
-      .spyOn(appErrorPolicy, 'ipcShowsRawErrorDetail')
-      .mockReturnValue(false);
-    try {
-      const dispatcher = { query: jest.fn(), instruction: jest.fn() };
-      registerWorkspaceItemHandlers({
-        dispatcher,
-        resolveCaller: () => caller,
-      });
-      const save = mockHandlers.get(channel);
-      if (!save) throw new Error(`Missing handler: ${channel}`);
-      const result = save(
-        { sender: {} },
-        {
-          projectId: 'code-ws',
-          title: 'Private draft',
-          content: 'x'.repeat(2_000_001),
-        },
-      ).catch((error: unknown) =>
-        restoreIpcRejection(
-          new Error(
-            `Error invoking remote method '${channel}': ${String(error)}`,
-          ),
-        ),
-      );
-      await expect(result).rejects.toThrow('2,000,000 characters or fewer');
-      const failure = await result.catch((error: unknown) => toAppError(error));
-      expect(failure).toMatchObject({
-        code: 'input.not_accepted',
-        copy: {
-          description: 'Shorten the content to 2,000,000 characters or fewer.',
-        },
-      });
-      expect(policy).toHaveBeenCalled();
-      expect(dispatcher.query).not.toHaveBeenCalled();
-      expect(dispatcher.instruction).not.toHaveBeenCalled();
-    } finally {
-      policy.mockRestore();
-    }
-  },
-);
 
 test('draft attachment IPC stages, discards and rolls back only the addressed files', async () => {
   const base = await mkdtemp(join(tmpdir(), 'draft-attachment-ipc-'));

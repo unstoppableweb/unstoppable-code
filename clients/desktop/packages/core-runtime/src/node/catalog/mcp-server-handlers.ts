@@ -20,7 +20,6 @@ import {
   McpConfigNotFoundError,
   McpConfigStateError,
   McpCuratedTransitionError,
-  McpPublicationUncertainError,
   McpRemovalRefusedError,
 } from './mcp-server-repository';
 import { McpStoredSecretError } from './mcp-server-security';
@@ -34,12 +33,6 @@ export interface CoreMcpServerHost {
     signal?: AbortSignal,
   ): Promise<CatalogMcpServerFileView>;
   deleteServer(serverId: string, signal?: AbortSignal): Promise<void>;
-  setConfigEnabled(
-    serverId: string,
-    configId: string,
-    enabled: boolean,
-    signal?: AbortSignal,
-  ): Promise<{ changed: boolean }>;
   checkHealth(
     serverId: string,
     configId: string | undefined,
@@ -171,49 +164,6 @@ function toDeleteError(error: unknown): CanopyOperationError {
   );
 }
 
-/**
- * A toggle refuses as a save does; a missing server or config is not found.
- * A failure once its writes began is code-free, so main reads it as an
- * unconfirmed write and refreshes.
- */
-function toSetEnabledError(error: unknown): CanopyOperationError {
-  if (error instanceof CanopyOperationError) return error;
-  if (error instanceof McpConfigNotFoundError) return toProbeError(error);
-  if (error instanceof McpPublicationUncertainError) {
-    return new CanopyOperationError(
-      {
-        kind: 'unavailable',
-        message: error.message,
-        retry: { kind: 'same_request' },
-      },
-      error,
-    );
-  }
-  if (error instanceof McpConfigStateError) {
-    return new CanopyOperationError(
-      {
-        kind: 'failed_precondition',
-        code: 'core.catalog.mcpServer.stateUnusable',
-        message: error.message,
-        // Main rebuilds its own state error, which its callers map.
-        details: { document: error.document, state: error.state },
-        retry: { kind: 'never' },
-      },
-      error,
-    );
-  }
-  return new CanopyOperationError(
-    {
-      kind: 'invalid_argument',
-      code: 'core.catalog.mcpServer.invalidConfig',
-      message:
-        error instanceof Error ? error.message : 'Invalid MCP server config.',
-      retry: { kind: 'never' },
-    },
-    error,
-  );
-}
-
 function toProbeError(error: unknown): CanopyOperationError {
   if (error instanceof CanopyOperationError) return error;
   if (error instanceof McpConfigNotFoundError) {
@@ -309,18 +259,6 @@ export function createCoreMcpServerHandlers(host: CoreMcpServerHost): {
           return {};
         } catch (error) {
           throw toDeleteError(error);
-        }
-      },
-      'core.catalog.mcpServer.config.setEnabled': async (params, context) => {
-        try {
-          return await host.setConfigEnabled(
-            params.serverId,
-            params.configId,
-            params.enabled,
-            context.signal,
-          );
-        } catch (error) {
-          throw toSetEnabledError(error);
         }
       },
       'core.catalog.mcpServer.health.check': async (params, context) => {

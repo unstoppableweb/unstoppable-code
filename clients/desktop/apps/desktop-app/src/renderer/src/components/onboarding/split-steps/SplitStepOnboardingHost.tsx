@@ -22,11 +22,8 @@ import type {
 } from '@/hooks/useWindowsGitRequirement';
 import { useFirstRunEligibility } from '@/hooks/useFirstRunEligibility';
 import { brand } from '@/lib/brand';
-import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
-import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import {
   ONBOARDING_STEPS,
-  onboardingSteps,
   useOnboardingSteps,
   type OnboardingDataChoicesState,
   type OnboardingStepId,
@@ -40,15 +37,10 @@ import {
 import { OnboardingDebugger } from './OnboardingDebugger';
 import { finishOnboarding } from './onboardingImports';
 import { useOnboardingProjects } from './useOnboardingProjects';
-import { personalGatewaySwitch } from '@/stores/chat/defaults';
-import { OnboardingAccountProbe } from './OnboardingAccountProbe';
-import { useOnboardingBotIdentity } from './useOnboardingBotIdentity';
-import { useOnboardingFirstJob } from './useOnboardingFirstJob';
-import { handOffFirstJob } from './firstJobHandoff';
 import type { ConsentDataChoicesSeed } from '../useConsentDataChoices';
 
 /** Every label the main button takes across the flow (`CtaLabel`). */
-const CTA_LABELS = ['Install', 'Skip', 'Next', 'Done', 'Start'] as const;
+const CTA_LABELS = ['Install', 'Skip', 'Next', 'Done'] as const;
 
 /**
  * The Git gate's message for each state of the app's Git check
@@ -314,65 +306,17 @@ export function SplitStepOnboardingHost({
     firstRun && acceptTerms === null && gate === null,
     firstRun && step === 'projects',
   );
-  // The bot step ("Make it yours", CAN-10443) follows the account step only
-  // with Bots on, something connected to run the bot, and its name and
-  // avatar editable. It is decided once, as the account step's Next is
-  // pressed, so a late flag or connection never swaps steps under the
-  // person. Until then the account step's copy and dots follow the live
-  // answer. A replay opened on a bot step (the name, the first job) shows
-  // them.
-  const bot = useOnboardingBotIdentity();
-  const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
-  const [accountConnected, setAccountConnected] = useState(false);
-  const [botSteps, setBotSteps] = useState(() => {
-    const { replaying: replay, startStep } =
-      useOnboardingReplayStore.getState();
-    return replay && (startStep === 'bot' || startStep === 'job');
-  });
-  const botStepsNow = (): boolean =>
-    botsEnabled &&
-    bot.editable &&
-    // The gateway's key is a renderer singleton: read again at Next.
-    (accountConnected || personalGatewaySwitch().keyHeld);
-  const steps = onboardingSteps(step === 'agents' ? botStepsNow() : botSteps);
-  const chooseSteps = (): readonly OnboardingStepId[] => {
-    const decided = botStepsNow();
-    setBotSteps(decided);
-    return onboardingSteps(decided);
-  };
-  const viewBot = useRef(bot.viewed);
-  viewBot.current = bot.viewed;
-  const botShown = firstRun && step === 'bot';
-  useEffect(() => {
-    if (botShown) viewBot.current();
-  }, [botShown]);
-  // The first-job step (CAN-10444) takes the projects step's place with
-  // the bot steps. Its GitHub CLI check starts once they are decided, so it
-  // has answered by the time the step opens.
-  const firstJob = useOnboardingFirstJob(
-    firstRun && botSteps,
-    firstRun && step === 'job',
-    projects,
-  );
   const finish = (): void => {
-    // The dialog closes at once; setting up, adding projects and handing
-    // the first job to the bot go on in the app (`finishOnboarding`,
-    // `handOffFirstJob`).
-    const work =
-      step === 'job'
-        ? handOffFirstJob(firstJob.submit())
-        : finishOnboarding(projects.finish());
+    // The dialog closes at once; setting up and adding projects go on in
+    // the app (`finishOnboarding`).
+    const handoff = projects.finish();
     dismissFirstRun();
-    void work.catch((error: unknown): void => {
+    void finishOnboarding(handoff).catch((error: unknown): void => {
       reportClientAppError(error);
     });
   };
   const view = useOnboardingSteps({
     step,
-    steps,
-    chooseSteps,
-    bot,
-    firstJob,
     go,
     finish,
     projects,
@@ -402,11 +346,6 @@ export function SplitStepOnboardingHost({
         direction={direction}
         ctaLabels={CTA_LABELS}
       />
-      {/* Once the terms are recorded, as the project scan: the account
-          step's copy is then right when it opens. */}
-      {firstRun && acceptTerms === null && (
-        <OnboardingAccountProbe onChange={setAccountConnected} />
-      )}
       {onboardingReplayAvailable() && firstRun && (
         <OnboardingDebugger
           step={step}

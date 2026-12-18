@@ -1088,10 +1088,6 @@ export const REMOTE_MEMBER_CHANNELS = {
         invoke: [C.organizationSuggestedBotsList],
         listen: [C.organizationSuggestedBotsChanged],
       },
-      {
-        when: "a host that announces Bot triggers: a custom Bot's triggers, read only (CAN-10466)",
-        invoke: [C.botsTriggersRead],
-      },
     ],
   },
   sharedMultiRepo: {

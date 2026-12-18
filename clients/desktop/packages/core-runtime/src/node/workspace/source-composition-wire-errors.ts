@@ -86,11 +86,6 @@ const REFUSALS = {
   'not-temporary': STATE,
   'already-initialized': STATE,
   'no-source-repository': STATE,
-  // A worktree repair's own failure, with its message (CAN-10303).
-  'repair-failed': STATE,
-  // A retained creation's completion, which Electron main keeps in process
-  // (CAN-10303): refused before any effect, so main runs it there.
-  'completion-unrouted': STATE,
   'not-single-repo': STALE_STATE,
   'cowork-workspace': STATE,
   'organization-owned': STATE,
@@ -141,7 +136,6 @@ export class CoreLifecycleRefusedError extends Error {
 /** Where a client rereads before retrying an `after_refresh` failure. */
 const REFRESH_RESOURCES: Readonly<Record<string, string>> = {
   'core.worktree.branch.rename': 'core.worktree.get',
-  'core.worktree.repair': 'core.worktree.get',
   'core.workspace.composition.combine': 'core.workspace.composition.options',
   'core.workspace.composition.split':
     'core.workspace.composition.split.preview',

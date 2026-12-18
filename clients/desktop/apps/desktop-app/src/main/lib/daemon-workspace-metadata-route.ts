@@ -485,7 +485,7 @@ export const WORKSPACE_METADATA_DAEMON_UNSERVED_CODE =
 
 /** Nothing was sent: this daemon (or host) does not serve the save. */
 function daemonUnserved(
-  operation: DaemonWorkspaceMetadataOperation | 'core.workspace.plugins.update',
+  operation: DaemonWorkspaceMetadataOperation,
   coded = false,
 ): CanopyOperationError {
   return new CanopyOperationError({
@@ -499,16 +499,6 @@ function daemonUnserved(
     details: { operation, ...(coded && { effects: 'none' }) },
     retry: RETRY_NEVER,
   });
-}
-
-/**
- * The same coded refusal for a Cowork save's explicit default plugins
- * (CAN-10263), so every part of `chat-project:update` presents one outage.
- */
-export function daemonSaveUnserved(
-  operation: 'core.workspace.plugins.update',
-): CanopyOperationError {
-  return daemonUnserved(operation, true);
 }
 
 let active: DaemonWorkspaceMetadataRoute | null = null;
@@ -626,8 +616,7 @@ function sha256Json(value: readonly unknown[]): string {
 
 /**
  * The callers whose `core.workspace.update`, `core.workspace.reorder` (CAN-9912
- * C1), `core.workspace.retention.update` (CAN-4414) and Cowork explicit
- * default plugins (`chat-project:update`, CAN-10263) IPC saves main sends:
+ * C1) and `core.workspace.retention.update` (CAN-4414) IPC saves main sends:
  * its own windows and, under Ruling 19:32 (R1), a Remote Control bridge main
  * already admitted for the channel. Both reach the daemon on main's own
  * session with `core.workspace.write`, which every same-user connection
@@ -686,8 +675,7 @@ function admitStrict(
   return active;
 }
 
-/** A caller that is neither this computer's window nor a Remote Control bridge. */
-export function refuseSender(): CanopyOperationError {
+function refuseSender(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'permission_denied',
     message: "This project change can't be made from here.",

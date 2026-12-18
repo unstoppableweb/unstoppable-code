@@ -30,7 +30,6 @@ jest.mock('../../canopy-runtime/electron-daemon-health', () => ({
   getElectronDaemonHealth: (): unknown => ({
     setConsumerEnabled: (): void => undefined,
     isLatched: (): boolean => false,
-    getHold: (): string => 'none',
     noteFallback: (): void => undefined,
   }),
 }));
@@ -236,7 +235,6 @@ describe('MCP server auth facts (CAN-9911)', () => {
         loadServer: jest.fn(),
         saveServer: jest.fn(),
         deleteServer: jest.fn(),
-        setConfigEnabled: jest.fn(),
         checkHealth: jest.fn(),
         testConnection: jest.fn(),
         getTools: jest.fn(),

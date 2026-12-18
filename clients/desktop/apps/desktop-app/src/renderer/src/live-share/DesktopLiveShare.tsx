@@ -24,21 +24,17 @@ export function DesktopLiveShareSharedWithYou(): JSX.Element | null {
 }
 
 /**
- * The open live share, in the window's own frame (D22), until the person
- * closes it or opens something else (`lib/mainContentCoverLeave.ts`). It
- * replaces the page in the content area: App hides the pages under it and
- * makes them inert while it shows (CAN-10474).
+ * The open live share over the main content area, in the window's own
+ * frame (D22), until the person closes it or opens something else.
  */
-export function DesktopLiveShareViewer(): JSX.Element | null {
+export function DesktopLiveShareViewerOverlay(): JSX.Element | null {
   const openGrantId = useLiveShareViewerStore((state) => state.openGrantId);
   if (openGrantId === null) return null;
   return (
-    // No z-index: the pages it replaces are hidden, not under it. Sized by
-    // the content area's card, not the window (`page` is min-h-screen).
     <Surface
-      variant="app-pane"
-      className="absolute inset-0 flex"
-      data-testid="live-share-page"
+      variant="page"
+      className="absolute inset-0 z-20 flex"
+      data-testid="live-share-overlay"
     >
       <LiveShareViewerPage key={openGrantId} grantId={openGrantId} />
     </Surface>

@@ -1,67 +1,53 @@
 import { useCallback, useEffect, useState } from 'react';
 import { CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT } from '@canopy/desktop-shared/constants/canopy-cloud';
-import type {
-  CanopyCloudAccountPublicState,
-  PreferencesData,
-} from '@canopy/desktop-shared/types';
+import type { CanopyCloudAccountPublicState } from '@canopy/desktop-shared/types';
 import {
   isMobileAppPromoEligibleAccount,
   resolveMobileAppPromo,
   type MobileAppPromoState,
 } from '@/lib/mobile-app-promo';
 import { getBrandMobileApps } from '@/lib/brand';
-import { holdsStoredPreferences } from '@/components/settings/stored-preference-reads';
-import { subscribePreferencesUpdated } from '@/lib/preferences-events';
-import { isMobileAppPromptPreviewEnabled } from '@/components/sidebar/mobile-app-prompt-preview-flag';
 import { useMobileActivation } from './useMobileActivation';
 
-/** Keeps every mounted instance in step when the prompt is closed. */
-const MOBILE_APP_PROMO_DISMISSED_EVENT = 'canopy:mobile-app-promo-dismissed';
+/** One day, matching the mobile-web interstitial's snooze. */
+const SNOOZE_MS = 24 * 60 * 60 * 1000;
 
 /**
- * Whether stored preferences say the prompt was closed, or `null` when they
- * can't say: defaults or a recovered copy may predate the dismissal save. A
- * snooze deadline left by the earlier one-day dismissal (or written for an
- * older paired host, see `dismiss`) counts as closed.
+ * Longest single `setTimeout` the snooze wake-up will schedule.
+ *
+ * `setTimeout` stores its delay in a signed 32-bit int, so anything past
+ * ~24.9 days overflows and fires immediately. Capping each wait keeps a
+ * far-future deadline (clock change, hand-edited preference) from collapsing
+ * into "expire now".
  */
-function dismissedFromStoredPreferences(
-  prefs: Partial<PreferencesData>,
-): boolean | null {
-  if (!holdsStoredPreferences(prefs)) return null;
-  return (
-    prefs.mobileInstallCueDismissed === true ||
-    prefs.mobileInstallCueSnoozedUntil !== undefined
-  );
-}
+const MAX_SNOOZE_TIMER_MS = 2_147_483_647;
 
-/**
- * The legacy snooze deadline saved beside the dismissal. A paired host that
- * predates `mobileInstallCueDismissed` drops that field on save but keeps
- * this one, and treats a deadline this far out as closed for good.
- */
-const LEGACY_SNOOZE_FOREVER = '9999-12-31T23:59:59.999Z';
+/** Synchronizes the card and cue, which mount as independent hook instances. */
+const MOBILE_APP_PROMO_SNOOZED_EVENT = 'canopy:mobile-app-promo-snoozed';
 
 export interface UseMobileAppPromoResult extends MobileAppPromoState {
   /**
-   * Close the promotional prompt for good. The prompt is shown once: after
-   * this it never returns, across restarts and updates.
+   * Quiet the promotional surfaces for a day. The home card and the CTA banner
+   * share this snooze, so one dismissal quiets both — otherwise the card would
+   * be non-dismissible until activation, which reads as nagging.
    */
-  dismiss: () => void;
+  snooze: () => void;
 }
 
 /**
  * Desktop host for {@link resolveMobileAppPromo}: loads the cloud account and
- * the dismissal preference, subscribes to the live activation probe, and exposes
+ * the snooze preference, subscribes to the live activation probe, and exposes
  * the resolved state plus a dismiss action.
  */
 export function useMobileAppPromo(): UseMobileAppPromoResult {
   const [account, setAccount] = useState<CanopyCloudAccountPublicState | null>(
     null,
   );
-  // `null` until preferences load, which keeps the prompt hidden meanwhile.
-  const [dismissed, setDismissed] = useState<boolean | null>(null);
-  // `MobileAppPrompt` mounts in the always-mounted sidebar footer, so without
-  // this gate both effects below run at every app start under the
+  const [snoozedUntil, setSnoozedUntil] = useState<string | undefined>(
+    undefined,
+  );
+  // `MobileAppCtaBanner` mounts unconditionally in the always-mounted shell,
+  // so without this gate both effects below run at every app start under the
   // default `canopy` brand — where no listing is declared, `links` is empty,
   // and neither surface can ever render. Same argument as the gate inside
   // `useMobileActivation`, one level up: two IPC round trips on the startup
@@ -71,14 +57,11 @@ export function useMobileAppPromo(): UseMobileAppPromoResult {
   // `resolved` is load-bearing, not decorative: `activated` starts `false` and
   // the account load (main-process memory cache) settles well before the
   // activation probe (an HTTPS round trip). Dropping `resolved` would render
-  // the prompt during that gap for an already-activated account, so the promo
-  // would flash on and then vanish at every app start. A closed prompt never
-  // returns, so its probe (which re-runs on every window focus) is skipped.
+  // the card and cue during that gap for an already-activated account, so the
+  // promo would flash on and then vanish at every app start.
   const { activated, resolved: activationResolved } = useMobileActivation({
     enabled:
-      brandDeclaresMobileApps &&
-      dismissed === false &&
-      isMobileAppPromoEligibleAccount(account),
+      brandDeclaresMobileApps && isMobileAppPromoEligibleAccount(account),
   });
 
   useEffect(() => {
@@ -118,90 +101,95 @@ export function useMobileAppPromo(): UseMobileAppPromoResult {
     let cancelled = false;
     const loadPreferences = window.api?.loadPreferences;
     if (typeof loadPreferences !== 'function') {
-      setDismissed(false);
       return;
     }
-    // A closed prompt stays closed: a slower or older answer never reopens it.
-    const apply = (prefs: Partial<PreferencesData>): void => {
-      const next = dismissedFromStoredPreferences(prefs);
-      if (next === null) return;
-      setDismissed((previous) => (previous === true ? true : next));
-    };
-    let unresolved = true;
-    const read = (): void => {
-      void loadPreferences()
-        .then((prefs) => {
-          if (cancelled) return;
-          if (holdsStoredPreferences(prefs)) unresolved = false;
-          apply(prefs);
-        })
-        .catch(() => {
-          // A failed read can't say the prompt was never closed, so it stays
-          // hidden (`null`) until a later read or update can.
-        });
-    };
-    read();
-    // A first read the host answered with stand-ins (or not at all) is tried
-    // again when the window regains focus, and any confirmed save settles it.
-    const onFocus = (): void => {
-      if (unresolved) read();
-    };
-    window.addEventListener('focus', onFocus);
-    const unsubscribe = subscribePreferencesUpdated(apply);
+    void loadPreferences()
+      .then((prefs) => {
+        if (cancelled) return;
+        setSnoozedUntil(prefs.mobileInstallCueSnoozedUntil);
+      })
+      .catch(() => {
+        // Absent-by-default optional string: a failed read means "not snoozed".
+      });
     return (): void => {
       cancelled = true;
-      window.removeEventListener('focus', onFocus);
-      unsubscribe();
     };
   }, [brandDeclaresMobileApps]);
 
   useEffect(() => {
-    const syncDismissed = (): void => {
-      setDismissed(true);
+    const syncSnooze = (event: Event): void => {
+      const until = (event as CustomEvent<unknown>).detail;
+      if (typeof until === 'string') {
+        setSnoozedUntil(until);
+      }
     };
-    window.addEventListener(MOBILE_APP_PROMO_DISMISSED_EVENT, syncDismissed);
+    window.addEventListener(MOBILE_APP_PROMO_SNOOZED_EVENT, syncSnooze);
     return (): void => {
-      window.removeEventListener(
-        MOBILE_APP_PROMO_DISMISSED_EVENT,
-        syncDismissed,
-      );
+      window.removeEventListener(MOBILE_APP_PROMO_SNOOZED_EVENT, syncSnooze);
     };
   }, []);
 
-  const [dismissedInSession, setDismissedInSession] = useState(false);
-  const dismiss = useCallback((): void => {
-    setDismissedInSession(true);
-    // Closing the dev-only preview hides it for this session and stores
-    // nothing, so the real prompt still shows once the preview is off.
-    if (isMobileAppPromptPreviewEnabled()) return;
-    setDismissed(true);
-    window.dispatchEvent(new Event(MOBILE_APP_PROMO_DISMISSED_EVENT));
+  // The snooze deadline is only ever compared against `Date.now()` during a
+  // render, so nothing brings the surfaces back on its own when it lapses —
+  // they stay hidden until some unrelated state change happens to re-render.
+  // The desktop app is routinely left running for days, which is exactly the
+  // session where a one-day snooze silently becomes permanent. Waking at the
+  // deadline is what makes "quiet for a day" mean a day.
+  useEffect(() => {
+    if (snoozedUntil === undefined) {
+      return;
+    }
+    const deadline = Date.parse(snoozedUntil);
+    if (Number.isNaN(deadline)) {
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // Self-rescheduling rather than one `setTimeout(remaining)`: `setTimeout`
+    // overflows past ~24.9 days and fires immediately, which would drop a
+    // far-future deadline the moment it was set. A deadline that far out can
+    // only come from a clock change or a hand-edited preference, but the
+    // failure mode is silent, so each pass waits at most MAX_SNOOZE_TIMER_MS
+    // and then re-checks the real clock.
+    const schedule = (): void => {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        setSnoozedUntil(undefined);
+        return;
+      }
+      timer = setTimeout(schedule, Math.min(remaining, MAX_SNOOZE_TIMER_MS));
+    };
+    schedule();
+    return (): void => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    };
+  }, [snoozedUntil]);
+
+  const snooze = useCallback((): void => {
+    const until = new Date(Date.now() + SNOOZE_MS).toISOString();
+    setSnoozedUntil(until);
+    window.dispatchEvent(
+      new CustomEvent(MOBILE_APP_PROMO_SNOOZED_EVENT, { detail: until }),
+    );
     const savePreferences = window.api?.savePreferences;
     if (typeof savePreferences === 'function') {
-      void savePreferences({
-        mobileInstallCueDismissed: true,
-        mobileInstallCueSnoozedUntil: LEGACY_SNOOZE_FOREVER,
-      }).catch(() => {
-        // The in-memory dismissal still applies for this app session; a
-        // failed persistence write may let the prompt return after restart.
-      });
+      void savePreferences({ mobileInstallCueSnoozedUntil: until }).catch(
+        () => {
+          // The in-memory one-day snooze still applies for this app session;
+          // a failed persistence write may allow it to return after restart.
+        },
+      );
     }
   }, []);
 
-  const resolved = resolveMobileAppPromo({
-    account,
-    activated,
-    activationResolved,
-    dismissed,
-  });
-  // Dev-only preview: skips the account, activation and stored-dismissal
-  // gates; a close hides it for the rest of this session.
-  if (isMobileAppPromptPreviewEnabled()) {
-    return {
-      ...resolved,
-      showPromotional: !dismissedInSession && resolved.links.length > 0,
-      dismiss,
-    };
-  }
-  return { ...resolved, dismiss };
+  return {
+    ...resolveMobileAppPromo({
+      account,
+      activated,
+      activationResolved,
+      snoozedUntil,
+    }),
+    snooze,
+  };
 }

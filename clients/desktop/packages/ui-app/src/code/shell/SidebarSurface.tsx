@@ -1,7 +1,6 @@
 'use client';
 
 import {
-  SearchEmptyState,
   TextLink,
   SidebarProjectsViewMenuItems,
   type SidebarProjectsView,
@@ -20,7 +19,6 @@ import {
 import {
   SidebarAutoDeleteProvider,
   SidebarAutoDeleteNotice,
-  useSidebarAutoDeleteArmed,
   useSidebarAutoDeleteMenu,
 } from './SidebarAutoDelete';
 
@@ -96,6 +94,7 @@ import {
   isSpaceNotificationMuted,
   type PipelineStatusPopoverEntry,
   type TerminalPopoverRow,
+  EmptyStateRow,
   type WorkspaceSectionHeaderContextAction,
 } from '@canopy/ui-shared/components';
 import { SidebarMoreControl } from '@canopy/ui-shared';
@@ -164,12 +163,8 @@ import {
   SIDEBAR_VIEWPORT_ATTR,
   SIDEBAR_VIEWPORT_SELECTOR,
   SidebarChrome,
-  NO_CHATS_YET_LABEL,
-  NO_PROJECTS_YET_LABEL,
-  SidebarNoneFoundRow,
   STICKY_WORKSPACE_SLOT_SELECTOR,
   SHARED_WITH_YOU_SECTION_LABEL,
-  useBotFirstSectionLines,
 } from './sidebar';
 import { createPortal } from 'react-dom';
 import {
@@ -217,15 +212,14 @@ import { useArchiveScheduleImpact } from './sidebar/use-archive-schedule-impact'
 /**
  * How many chats the hoisted Chats section lists before "Show all".
  *
- * THE cap, not a copy of desktop's: the desktop host imports this rather
- * than declaring its own, so the shared section and the host that caps its
- * own rows cannot drift apart. An earlier revision had two constants and
+ * THE cap, not a copy of desktop's: `SidebarChatsSection` re-exports this
+ * rather than declaring its own, so the shared section and the host that caps
+ * its own rows cannot drift apart. An earlier revision had two constants and
  * a comment claiming they were shared, which they were not — this file's
  * symbol was never exported from the package barrel, so the host could not
  * have imported it.
  */
 export const CHATS_SECTION_VISIBLE_ENTRIES = 5;
-
 import type {
   UseWorktreeRowOverrides,
   WorkspaceBranchGrouping,
@@ -483,13 +477,6 @@ export interface SidebarSurfaceProps {
   readonly contentState: 'waiting' | 'loading' | 'empty' | 'ready';
   /** Reserve Chats while loading, before the host has rows or callbacks. */
   readonly loadingChatsSection?: boolean;
-  /**
-   * The rail is ready but its Chats section's own data has not arrived. Chats
-   * shows its skeleton, holding the section's place, while Projects already
-   * lists its rows: a project list the host has is never hidden behind a
-   * skeleton while another section loads.
-   */
-  readonly chatsSectionRowsLoading?: boolean;
   /**
    * Header chrome presentation. `'full'` (the default) renders the command
    * entry points — the New Task button and the More menu — alongside the
@@ -1111,7 +1098,7 @@ export interface SidebarSurfaceProps {
   /**
    * Rendered beneath the workspace list, in every content state INCLUDING
    * `empty` — the affordance a host hangs here is typically the one that
-   * populates an empty sidebar, so the "No projects yet" row must not
+   * populates an empty sidebar, so the "Nothing here yet." placeholder must not
    * replace it (REG-2814).
    */
   readonly listFooter?: ReactNode;
@@ -1289,9 +1276,9 @@ export interface SidebarSurfaceProps {
   /**
    * One line an EMPTY Chats section lists under its header, for a host whose
    * rail would otherwise show a header over nothing (a web guest with no
-   * chats yet, CAN-2989). Unset, an organization lists `None found` and any
-   * other context `No chats yet`; while Bots is on, both list "Talk to any
-   * model" (CAN-10441).
+   * chats yet, CAN-2989). Unset keeps the existing rule: Personal lists no
+   * row, an organization lists `None found`. Set, it lists a host row in any
+   * context and replaces `None found` when the section renders its own rows.
    * Hosts that pass `renderChatsSectionRows` own their empty state instead.
    * Whether the header renders at all still follows `onCreateChatsSectionChat`,
    * `renderChatsSectionRows`, and the list. Unrelated to `chatsSectionEmpty`
@@ -1328,17 +1315,11 @@ export interface SidebarSurfaceProps {
   readonly footer?: ReactNode;
   /**
    * Rendered in place of an empty Personal Projects list that sits under the
-   * Chats catch-all. Not used for an organization, a non-empty list, or the
-   * `'empty'` content state. Omitted ⇒ the shared "No projects yet" row, or
-   * "Add a project" while Bots is on (CAN-10441).
+   * Chats catch-all, where the list otherwise renders nothing. Not used for an
+   * organization, a non-empty list, or the `'empty'` content state. Omitted ⇒
+   * nothing renders (desktop).
    */
   readonly emptyProjectsSlot?: ReactNode;
-  /**
-   * The host could not read its project list (a failed cloud read), so an
-   * empty list is unknown, not empty: no "No projects yet" row. The host
-   * says why in its own row through `additionalRows`.
-   */
-  readonly projectsUnavailable?: boolean;
   /**
    * Rendered at the top of the scrolling list, above Chats and Projects (or
    * Activity), where desktop places its Bots section. Omitted ⇒ nothing
@@ -2158,7 +2139,6 @@ export function SidebarSurface(props: SidebarSurfaceProps): JSX.Element {
 
 function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
   const autoDelete = useSidebarAutoDeleteMenu();
-  const isAutoDeleteArmed = useSidebarAutoDeleteArmed();
   const {
     variant,
     snapshot,
@@ -2168,12 +2148,6 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
     onSelect,
     testIds,
   } = props;
-  // CAN-10441: while Bots is on, an empty Chats or Projects section says
-  // what it is for. A host that names its own line keeps it.
-  const botFirstLines = useBotFirstSectionLines();
-  const chatsSectionEmptyLabel =
-    props.chatsSectionEmptyLabel ?? botFirstLines?.chats;
-  const projectsEmptyLabel = botFirstLines?.projects ?? NO_PROJECTS_YET_LABEL;
   const scopedSnapshot = useMemo((): SidebarSurfaceSnapshot => {
     if (props.context === undefined) return snapshot;
     const workspaces = snapshot.workspaces.filter((workspace): boolean =>
@@ -4042,26 +4016,20 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
     );
     const pinSelect = pinItem?.onSelect;
     const archiveSelect = archiveItem?.onSelect;
-    // An Archive that can't run stays in the hover, greyed out, saying why:
-    // one the menu offers but blocks right now, and one this row's client
-    // doesn't offer at all, so the hover always ends on Archive. A
-    // selection's menu archives through its own Archive item, so the row
-    // claims nothing about archiving then.
+    // An Archive the menu offers but cannot run right now stays in the
+    // hover, greyed out, saying why (a withheld one stays out).
     const archiveBlockedReason =
-      archiveSelect === undefined && !bulkMenu
-        ? menuItems.some(
-            (item) => item.key === 'archive' && item.disabled && item.onSelect,
-          )
-          ? worktreeArchiveBlockedReason({
-              removalLockedBySplitPr: worktree.splitPrLocked === true,
-              removalInProgress: isRowRemovalInProgress(
-                workspace.localId,
-                worktree.localId,
-              ),
-            })
-          : isPairedComputerId(worktree.localId)
-            ? 'Archive it on the computer it runs on'
-            : "Archiving isn't available here"
+      archiveSelect === undefined &&
+      menuItems.some(
+        (item) => item.key === 'archive' && item.disabled && item.onSelect,
+      )
+        ? worktreeArchiveBlockedReason({
+            removalLockedBySplitPr: worktree.splitPrLocked === true,
+            removalInProgress: isRowRemovalInProgress(
+              workspace.localId,
+              worktree.localId,
+            ),
+          })
         : undefined;
     const hoverActions: readonly WorktreeDirectAction[] =
       props.compactWorktreeHoverActions === true
@@ -4083,18 +4051,30 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
                   },
                 ]
               : []),
-            // An armed auto-archive or auto-delete badge already holds the
-            // row's end with the removal; a second Archive beside it would
-            // repeat it (Archive now stays in the right-click menu).
-            ...(isAutoDeleteArmed(workspace.localId, worktree.localId)
-              ? []
-              : archiveSelect
+            ...(archiveSelect
+              ? [
+                  {
+                    key: 'archive',
+                    icon: ArchiveBoxIcon,
+                    label: 'Archive',
+                    onSelect: archiveSelect,
+                    tone: 'neutral' as const,
+                    testId: worktreeTestId(
+                      undefined,
+                      'remote-control-worktree-archive-button',
+                    ),
+                    visibility: 'fine-pointer' as const,
+                  },
+                ]
+              : archiveBlockedReason !== undefined
                 ? [
                     {
                       key: 'archive',
                       icon: ArchiveBoxIcon,
-                      label: 'Archive',
-                      onSelect: archiveSelect,
+                      label: `Archive: ${archiveBlockedReason}`,
+                      tooltip: archiveBlockedReason,
+                      disabled: true,
+                      onSelect: (): void => undefined,
                       tone: 'neutral' as const,
                       testId: worktreeTestId(
                         undefined,
@@ -4103,24 +4083,7 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
                       visibility: 'fine-pointer' as const,
                     },
                   ]
-                : archiveBlockedReason !== undefined
-                  ? [
-                      {
-                        key: 'archive',
-                        icon: ArchiveBoxIcon,
-                        label: `Archive: ${archiveBlockedReason}`,
-                        tooltip: archiveBlockedReason,
-                        disabled: true,
-                        onSelect: (): void => undefined,
-                        tone: 'neutral' as const,
-                        testId: worktreeTestId(
-                          undefined,
-                          'remote-control-worktree-archive-button',
-                        ),
-                        visibility: 'fine-pointer' as const,
-                      },
-                    ]
-                  : []),
+                : []),
           ]
         : directActions;
     const menuControl = (
@@ -4131,6 +4094,14 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
         items={menuItems}
         directActions={hoverActions}
         hideTriggerForFinePointer={props.compactWorktreeHoverActions === true}
+        // Pin keeps its spot (over the resting pin icon) when the row
+        // cannot be archived.
+        reserveTrailingSlot={
+          props.compactWorktreeHoverActions === true &&
+          pinSelect !== undefined &&
+          archiveSelect === undefined &&
+          archiveBlockedReason === undefined
+        }
         // The menu portals outside the masked row, and its label is an
         // attribute replay keeps: a paired computer's task (CAN-8093) is
         // never named in it.
@@ -4173,7 +4144,12 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
       // title reserves room for the hover buttons alone.
       buttonCount:
         props.compactWorktreeHoverActions === true
-          ? hoverActions.length
+          ? hoverActions.length +
+            Number(
+              pinSelect !== undefined &&
+                archiveSelect === undefined &&
+                archiveBlockedReason === undefined,
+            )
           : worktreeActionsMenuButtonCount({
               items: menuItems,
               directActions,
@@ -4315,9 +4291,8 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
       ? []
       : (props.unavailableProjects ?? []);
     // An organization's empty Projects list still reaches the host's empty
-    // state below its Chats section (CAN-3537). An empty Personal list under
-    // Chats lists the same "No projects yet" row as anywhere else: a header
-    // with nothing under it reads as still loading.
+    // state below its Chats section (CAN-3537); an empty Personal list under
+    // Chats renders no row, but still reports that it is empty.
     if (
       suppressContextEmptyState &&
       listWorkspaces.length === 0 &&
@@ -4330,19 +4305,7 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
       ) : (
         <>
           <ProjectsEmptyStateMark onChange={setProjectsListEmpty} />
-          {/* The host's rows, unless the collapsible section already lists
-              them once for the whole section. */}
-          {props.workspacesSectionCollapsible ? null : props.additionalRows}
-          {/* A list the host could not read is not an empty one: its own
-              row (cloud offline) says why, so no "No projects yet". */}
-          {props.projectsUnavailable === true
-            ? null
-            : (props.emptyProjectsSlot ?? (
-                <SidebarNoneFoundRow
-                  data-testid={props.testIds?.empty}
-                  label={projectsEmptyLabel}
-                />
-              ))}
+          {props.emptyProjectsSlot}
         </>
       );
     }
@@ -4464,24 +4427,12 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
           )
         }
         renderContextEmptyState={
-          headerless || readOnly
+          renderContextEmptyState === undefined || headerless
             ? undefined
-            : props.context?.kind === 'organization'
-              ? renderContextEmptyState === undefined
-                ? undefined
-                : (): ReactNode =>
-                    renderContextEmptyState({
-                      chatsListed: suppressContextEmptyState,
-                    })
-              : // Never a bare header outside an organization either, and
-                // never "No projects yet" over a list the host couldn't read.
-                (): ReactNode =>
-                  props.projectsUnavailable === true ? null : (
-                    <SidebarNoneFoundRow
-                      data-testid={props.testIds?.empty}
-                      label={projectsEmptyLabel}
-                    />
-                  )
+            : (): ReactNode =>
+                renderContextEmptyState({
+                  chatsListed: suppressContextEmptyState,
+                })
         }
         additionalRows={
           readOnly || props.workspacesSectionCollapsible || headerless
@@ -4876,13 +4827,9 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
   const hostKeepsChatsSection =
     props.renderChatsSectionRows !== undefined ||
     props.onCreateChatsSectionChat !== undefined;
-  // `'waiting'` is the first moment of a load, before the delayed skeleton
-  // shows: the skeleton already holds its place, invisible, so the Projects
-  // header below never moves down when it appears.
-  const railLoading = contentState === 'loading' || contentState === 'waiting';
   const chatsSectionLoading =
-    (railLoading && (props.loadingChatsSection ?? hostKeepsChatsSection)) ||
-    (contentState === 'ready' && props.chatsSectionRowsLoading === true);
+    contentState === 'loading' &&
+    (props.loadingChatsSection ?? hostKeepsChatsSection);
   const chatsSectionVisible =
     cloudChatsWorkspace !== undefined ||
     (defaultChatsWorkspace !== undefined &&
@@ -5122,33 +5069,14 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
           renderRows={
             cloudChatsWorkspace
               ? ({ collapsed }): ReactNode =>
-                  // The tree owner's headerless list draws nothing while it
-                  // has no chats; the section still says so.
-                  cloudChatsRows.length === 0 ? (
-                    collapsed ? null : (
-                      <SidebarNoneFoundRow
-                        data-testid={
-                          testIds?.chatsSectionEmpty ??
-                          'remote-control-chats-section-empty'
-                        }
-                        label={
-                          chatsSectionEmptyLabel ??
-                          (props.context?.kind === 'organization'
-                            ? undefined
-                            : NO_CHATS_YET_LABEL)
-                        }
-                      />
-                    )
-                  ) : (
-                    renderWorkspaceList(
-                      [{ ...cloudChatsWorkspace, collapsed }],
-                      {
-                        hiddenWorkspacesToggle: `${hiddenWorkspacesToggleId}-chats`,
-                      },
-                      false,
-                      false,
-                      true,
-                    )
+                  renderWorkspaceList(
+                    [{ ...cloudChatsWorkspace, collapsed }],
+                    {
+                      hiddenWorkspacesToggle: `${hiddenWorkspacesToggleId}-chats`,
+                    },
+                    false,
+                    false,
+                    true,
                   )
               : props.renderChatsSectionRows
           }
@@ -5180,16 +5108,13 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
           // Desktop's cap. Chats sits above the project list, so an uncapped
           // list pushes every project below the fold.
           maxEntries={CHATS_SECTION_VISIBLE_ENTRIES}
-          // Never a bare header: an organization's empty Chats reads like its
-          // empty Projects list, anywhere else it has no chats yet, and a host
-          // that names its own line lists that instead (CAN-2989).
-          listsNoneFoundWhenEmpty
-          emptyLabel={
-            chatsSectionEmptyLabel ??
-            (props.context?.kind === 'organization'
-              ? undefined
-              : NO_CHATS_YET_LABEL)
+          // An organization's empty Chats reads like its empty Projects list;
+          // a host that names its own line lists that instead (CAN-2989).
+          listsNoneFoundWhenEmpty={
+            props.context?.kind === 'organization' ||
+            props.chatsSectionEmptyLabel !== undefined
           }
+          emptyLabel={props.chatsSectionEmptyLabel}
           // No fallback to `onCreateWorktree`. Creating a chat in this bucket
           // is NOT creating a worktree: the Chats workspace is cowork, and
           // both the desktop adapter and the portal's relay of it reject a
@@ -5396,12 +5321,7 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
     <>
       {chatsSectionLoading && (
         // Reserve the section before the snapshot supplies its rows and actions.
-        <div
-          className={
-            contentState === 'waiting' ? 'contents invisible' : 'contents'
-          }
-          aria-hidden={contentState === 'waiting' ? true : undefined}
-        >
+        <>
           {props.scrollOwner === 'host' ? null : (
             <div aria-hidden="true" className="h-1" />
           )}
@@ -5411,11 +5331,10 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
           {!props.renderProjectsBand && (
             <div aria-hidden="true" className="h-3" />
           )}
-        </div>
+        </>
       )}
-      {contentState === 'ready' && !chatsSectionLoading && chatsSection}
+      {contentState === 'ready' && chatsSection}
       {contentState === 'ready' &&
-        !chatsSectionLoading &&
         chatsSection &&
         !props.renderProjectsBand && (
           // Desktop leaves 12px between the Chats section and the
@@ -5477,31 +5396,18 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
             above keeps the scroller as its parent. */}
       <div className="contents" data-testid={testIds?.workspacesSection}>
         {props.workspacesSectionCollapsible &&
-        workspacesSectionCollapsed ? null : railLoading ? (
-          // Invisible while `'waiting'`: the skeleton's place is held from
-          // the first render, so nothing shifts when it shows.
-          <div
-            className={contentState === 'waiting' ? 'invisible' : undefined}
-            aria-hidden={contentState === 'waiting' ? true : undefined}
-          >
-            <SidebarProjectsSkeleton
-              testId={testIds?.loading}
-              rowStatusPlacement={props.chatsRowStatusPlacement}
-            />
-          </div>
+        workspacesSectionCollapsed ? null : contentState ===
+          'waiting' ? null : contentState === 'loading' ? (
+          <SidebarProjectsSkeleton
+            testId={testIds?.loading}
+            rowStatusPlacement={props.chatsRowStatusPlacement}
+          />
         ) : contentState === 'empty' &&
-          // A list the host could not read is unknown, not empty: the list
-          // below lists the host's own row (cloud offline) instead.
-          props.projectsUnavailable !== true &&
           (props.pendingProjects?.length ?? 0) === 0 &&
           (props.unavailableProjects?.length ?? 0) === 0 ? (
-          // The same row every empty sidebar section lists (CAN-3550): row
-          // height, and the label where a project name starts. The header's
-          // "+" is revealed while the list is empty, so it is the next step.
-          <SidebarNoneFoundRow
-            data-testid={testIds?.empty}
-            label={projectsEmptyLabel}
-          />
+          <div className="px-2">
+            <EmptyStateRow testId={testIds?.empty} title="Nothing here yet." />
+          </div>
         ) : (
           <div
             // The host rail's sticky band is TRANSPARENT (the macOS
@@ -5563,10 +5469,7 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
             )}
           </div>
         )}
-        {props.workspacesSectionCollapsible &&
-          !workspacesSectionCollapsed &&
-          !railLoading &&
-          props.additionalRows}
+        {props.workspacesSectionCollapsible && props.additionalRows}
       </div>
       {props.trailingSections}
       {props.listFooter}
@@ -5792,25 +5695,12 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
         </p>
       )}
       {chatSearchResults.length === 0 ? (
-        // While chats are still syncing an empty result is not an answer
-        // yet: the syncing line above says so on its own.
-        props.chatSearch.hydrating === true ? null : (
-          <SearchEmptyState
-            testId="remote-control-sidebar-chat-search-empty"
-            title={
-              <>
-                No chats match &ldquo;
-                <span className={REPLAY_MASK_CLASS}>
-                  {chatSearchQuery.trim()}
-                </span>
-                &rdquo;.
-              </>
-            }
-            actionLabel="Clear search"
-            onAction={() => setChatSearchQuery('')}
-            actionTestId="remote-control-sidebar-chat-search-clear"
-          />
-        )
+        <p
+          data-testid="remote-control-sidebar-chat-search-empty"
+          className="px-3 py-2 text-s fg-secondary"
+        >
+          No chats match &ldquo;{chatSearchQuery.trim()}&rdquo;.
+        </p>
       ) : (
         <ul className="flex flex-col gap-0.5">
           {chatSearchResults.map((result) => (

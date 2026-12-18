@@ -55,15 +55,7 @@ import {
   type MessageCompressor,
 } from './message-codec';
 
-/**
- * Why the relay connection refused a frame. `too-large` frames are over the
- * relay's limit and never go, on this connection or any other.
- */
-export type RelayFrameSendFailure = 'disconnected' | 'queue-full' | 'too-large';
-
-const WITH_FAILURE_REASON: RelayFrameSendOptions = {
-  includeFailureReason: true,
-};
+export type RelayFrameSendFailure = 'disconnected' | 'queue-full';
 
 export interface RelayFrameSendOptions {
   readonly includeFailureReason: true;
@@ -1070,15 +1062,9 @@ export class SecureSession {
     if (this.holdsFrames) this.retain(counter, envelope);
     if (this.closedReason !== null) return false;
     if (this.stateValue !== 'active') return true;
-    const sent = this.transport.sendFrame(
-      this.peerDeviceId,
-      envelope,
-      WITH_FAILURE_REASON,
-    );
-    if (sent === true) return true;
+    if (this.transport.sendFrame(this.peerDeviceId, envelope)) return true;
     if (this.handingOver) return false;
-    // A resume would send the same frame again: only a new session helps.
-    if (sent !== 'too-large' && this.suspendAfterFailedSend()) return true;
+    if (this.suspendAfterFailedSend()) return true;
     this.close('transport_error');
     return false;
   }
@@ -1484,16 +1470,10 @@ export class SecureSession {
     if (!lingering) this.setState('active');
     for (const frame of Array.from(this.retained)) {
       if (!lingering && (this.stateValue !== 'active' || this.isClosed)) break;
-      const sent = this.transport.sendFrame(
-        this.peerDeviceId,
-        frame.envelope,
-        WITH_FAILURE_REASON,
-      );
-      if (sent !== true) {
+      if (!this.transport.sendFrame(this.peerDeviceId, frame.envelope)) {
         // A lingering session keeps them for the next resume.
         if (lingering) return true;
-        if (sent === 'too-large' || !this.suspendAfterFailedSend())
-          this.close('transport_error');
+        if (!this.suspendAfterFailedSend()) this.close('transport_error');
         break;
       }
     }
@@ -1789,9 +1769,7 @@ export class RemoteSessionManager {
         const error = new Error(
           sent === 'queue-full'
             ? 'Relay send queue is full.'
-            : sent === 'too-large'
-              ? 'The connection request is too large for the relay.'
-              : 'Not connected to the relay.',
+            : 'Not connected to the relay.',
         );
         reject(
           sent === 'disconnected'

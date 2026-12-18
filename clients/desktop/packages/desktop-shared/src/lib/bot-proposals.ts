@@ -495,8 +495,6 @@ export interface BotSettingsView {
   resumeAfterUsageLimits: boolean;
   /** CAN-10216: what starts the Bot from Linear, GitHub or a webhook. */
   triggers: BotTriggerSettings;
-  /** CAN-10495: whether the Bot answers Telegram messages that name it. */
-  answersTelegram: boolean;
 }
 
 /** CAN-9953: the person's Always allow Bot changes, for every Bot. */
@@ -504,10 +502,7 @@ export interface BotAlwaysAllowView {
   enabled: boolean;
 }
 
-/**
- * One part of a custom Bot's settings, saved on its own. The Orchestrator
- * takes `botMode` only, with a mode (CAN-10427).
- */
+/** One part of a custom Bot's settings, saved on its own. */
 export type BotSettingsSaveRequest =
   | { botId: string; kind: 'instructions'; content: string; revision: string }
   | {
@@ -534,8 +529,6 @@ export type BotSettingsSaveRequest =
     }
   /** CAN-10216: one change to the Bot's triggers. */
   | { botId: string; kind: 'triggers'; change: BotTriggerChange }
-  /** CAN-10495: Answer Telegram messages. */
-  | { botId: string; kind: 'answersTelegram'; answersTelegram: boolean }
   /** CAN-9953: Settings' Always allow Bot changes, for every Bot. */
   | { kind: 'always_allow'; enabled: boolean };
 
@@ -555,7 +548,6 @@ export type BotSettingsSaveResponse =
   | { kind: 'always_allow'; enabled: boolean }
   /** CAN-10216: every trigger as saved. */
   | { kind: 'triggers'; triggers: BotTriggerSettings }
-  | { kind: 'answersTelegram'; answersTelegram: boolean }
   /**
    * CAN-9525: a retention, plugins or Work at once save refused because the settings file
    * couldn't be read (it may hold a share record). Nothing was written.
@@ -587,8 +579,8 @@ export interface BotsApi extends BotsEventsApi, BotShareApi {
   /** CAN-9953: whether Always allow Bot changes is on. Rejects on failure. */
   loadAlwaysAllow(): Promise<BotAlwaysAllowView>;
   /**
-   * Saves one part of a custom Bot's settings (the Orchestrator's own mode
-   * too), or Always allow Bot changes. Rejects on failure.
+   * Saves one part of a custom Bot's settings, or Always allow Bot changes.
+   * Rejects on failure.
    */
   saveSettings(
     request: BotSettingsSaveRequest,

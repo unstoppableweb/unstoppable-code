@@ -119,11 +119,6 @@ export function useSidebarOrgProjectPlaceholders(
 ): {
   setupDialog: ReactNode;
   placeholderRows: SidebarOrgProjectPlaceholder[];
-  /**
-   * The organization's catalog could not be read (offline or unavailable):
-   * an empty list then says so instead of reading as `None found`.
-   */
-  catalogUnavailable: boolean;
   linkedPersonalWorkspaceIds: readonly string[];
   /** Catalog projects a Personal checkout links to: on this computer (CAN-3469). */
   linkedProjectIds: readonly string[];
@@ -644,9 +639,6 @@ export function useSidebarOrgProjectPlaceholders(
     clearSetupRequest();
   }, [setupRequest, organizationId, startPlaceholderSetup, clearSetupRequest]);
   return {
-    catalogUnavailable:
-      context?.kind === 'organization' &&
-      (catalogError === 'unavailable' || catalogError === 'offline'),
     setupDialog:
       setupProject &&
       context?.kind === 'organization' &&

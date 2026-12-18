@@ -32,7 +32,6 @@ import { isPathInside } from '../path-safety';
 import {
   createCoreInvocableInventoryRuntime,
   InvocableInventoryRefusalError,
-  type CoreInvocableInventoryHost,
   type InvocableInventoryDisabledPolicy,
 } from './invocable-inventory-handlers';
 import {
@@ -92,9 +91,6 @@ export interface DataRootInvocableInventoryOptions {
   readonly environment?: Readonly<Record<string, string | undefined>>;
   /** Host OS, supplied by the composing process (platform boundary). */
   readonly os: NodeJS.Platform;
-  /** `chatList` (CAN-9911); read per call, so the composer may attach it later. */
-  readonly listForChat?: () => CoreInvocableInventoryHost['listForChat'];
-  readonly resolveForChat?: () => CoreInvocableInventoryHost['resolveForChat'];
   readonly now?: () => number;
   readonly logWarn?: (message: string, error: unknown) => void;
 }
@@ -2340,17 +2336,6 @@ export function createDataRootInvocableInventoryRuntime(
       return inherited.fingerprint;
     },
     resolveSelection,
-    listForChat: async (params, load) => {
-      const listForChat = options.listForChat?.();
-      if (!listForChat)
-        throw new Error('The chat inventory list is not attached.');
-      return listForChat(params, load);
-    },
-    resolveForChat: async (params, ops) => {
-      const resolveForChat = options.resolveForChat?.();
-      if (!resolveForChat) throw new Error('The chat inventory resolve is not attached.'); // prettier-ignore
-      return resolveForChat(params, ops);
-    },
     now: options.now,
     logWarn: options.logWarn,
   });

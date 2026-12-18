@@ -225,7 +225,6 @@ export function settleHomeSeedFallback(): void {
     // Inherited, like the seed, and clears the record.
     composer.selectWorkspace(record.unavailableWorkspaceId, {
       preserveDraft: true,
-      keepBotTarget: true,
     });
     return;
   }

@@ -33,12 +33,6 @@ export type GitRepositoryWrite =
    * non-interactive and bounded at 10 seconds, which contacts `origin`.
    */
   | { readonly kind: 'fetch-origin-branch'; readonly branch: string }
-  /**
-   * `fetch origin`, as main's worktree repair fetches before reading branch
-   * facts, within the origin fetch refspec; non-interactive and bounded at
-   * 10 seconds (CAN-10303).
-   */
-  | { readonly kind: 'fetch-origin-bounded' }
   /** `check-ref-format --branch <name>` */
   | { readonly kind: 'check-branch-name'; readonly name: string }
   /** `for-each-ref --format=%(refname) refs/heads/<name>/` */

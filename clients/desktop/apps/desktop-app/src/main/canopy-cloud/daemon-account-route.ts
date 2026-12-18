@@ -211,20 +211,7 @@ interface Owner {
   outcome: 'pending' | 'reconciled' | 'unreconciled';
   /** This sign-in's credential if the owner's last custody read served it. */
   heldDigest: string | null | undefined;
-  /** Why the owner's last custody read or write could not reconcile. */
-  cause?: UnreconciledCause;
 }
-
-/**
- * Why a handover ended unreconciled, as main's log names it (CAN-10418). A
- * closed set: the log never carries the entry, the key or an error message.
- */
-type UnreconciledCause =
-  | 'custody_unavailable'
-  | 'endpoint_mismatch'
-  | 'contention'
-  | 'timed_out'
-  | 'failed';
 
 /**
  * A sign-in sent against an empty custody that may still land at its fence.
@@ -297,8 +284,6 @@ export function createDaemonCloudAccountRoute(options: {
   /** Known client rejection only; acceptance must come from the daemon's probe. */
   readonly credentialRejected?: (apiKey: string) => boolean;
   readonly endpointAuthority: () => string;
-  /** Why a handover did not reach the daemon, once per cause (CAN-10418). */
-  readonly warn?: (message: string) => void;
 }): {
   observe(session: DaemonCloudAccountSession): void;
   /** The app's sign-in changed: bring every observed daemon up to date. */
@@ -374,8 +359,6 @@ export function createDaemonCloudAccountRoute(options: {
    * refuses a write for another one.
    */
   const landable = new Set<LandableWrite>();
-  /** The cause last logged; any reconciliation clears it, so a recurrence logs. */
-  let warnedCause: UnreconciledCause | undefined;
 
   function inTransit<T>(
     client: DaemonCloudAccountClient,
@@ -761,7 +744,6 @@ export function createDaemonCloudAccountRoute(options: {
     read: () => Promise<ClientCloudAccountEntry>,
   ): Promise<void> {
     let ending: { readonly heldDigest: string | null | undefined } | undefined;
-    let failure: unknown;
     try {
       // A commit during the read may have outdated it, and `following` then
       // counted this owner as matching: read again.
@@ -779,53 +761,11 @@ export function createDaemonCloudAccountRoute(options: {
         owner.intent = intent;
         ending = await provisionSignIn(owner, signIn, intent);
       }
-    } catch (error) {
+    } catch {
       // Not served, not reachable or refused: the app's own sign-in is
       // unaffected, and the next get tries again.
-      failure = error;
     }
     settle(owner, ending?.heldDigest, ending ? 'reconciled' : 'unreconciled');
-    report(owner, ending !== undefined, failure);
-  }
-
-  /**
-   * Logs why the current owner's handover did not reach the daemon, once per
-   * cause until one reconciles: the next gets retry it silently. A replaced or
-   * aborted owner logs nothing; its successor reports for itself.
-   */
-  function report(owner: Owner, reconciled: boolean, failure: unknown): void {
-    if (owner.held.owner !== owner) return;
-    if (reconciled) {
-      warnedCause = undefined;
-      return;
-    }
-    if (!alive(owner)) return;
-    const cause =
-      owner.cause ??
-      (failure instanceof RequestTimedOut ? 'timed_out' : 'failed');
-    if (cause === warnedCause) return;
-    warnedCause = cause;
-    const detail =
-      cause === 'failed'
-        ? `: ${failure instanceof CanopyClientError ? failure.payload.kind : failure instanceof Error ? failure.name : typeof failure}`
-        : '';
-    options.warn?.(
-      `[cloud-account] this sign-in did not reach the daemon (${cause}${detail}); the next connection retries`,
-    );
-  }
-
-  /** Records why `view` cannot be reconciled; false when it can be read. */
-  function unreadable(
-    owner: Owner,
-    view: CloudAccountCustodyView,
-    endpointAuthority: string,
-  ): boolean {
-    if (readable(view, endpointAuthority)) return false;
-    owner.cause =
-      view.state === 'unavailable'
-        ? 'custody_unavailable'
-        : 'endpoint_mismatch';
-    return true;
   }
 
   /**
@@ -847,7 +787,7 @@ export function createDaemonCloudAccountRoute(options: {
     for (;;) {
       try {
         view ??= await readCustody(owner, endpointAuthority);
-        if (!alive(owner) || unreadable(owner, view, endpointAuthority))
+        if (!alive(owner) || !readable(view, endpointAuthority))
           return undefined;
         // Nothing to clear on a daemon that holds no credential, unless this
         // is an unsettled explicit sign-out or a sign-in this app sent is in
@@ -877,17 +817,14 @@ export function createDaemonCloudAccountRoute(options: {
             return { heldDigest: served(view, signIn) };
           fence = fenceOf(view);
         }
-        if (attempts === PROVISION_ATTEMPTS) {
-          owner.cause = 'contention';
-          return undefined;
-        }
+        if (attempts === PROVISION_ATTEMPTS) return undefined;
         attempts += 1;
         intent.fence = fence;
         const result = await provision(owner, signIn, endpointAuthority, fence);
         view = result.custody;
         // A reply whose custody could not be read reconciled nothing,
         // whatever its status.
-        if (!alive(owner) || unreadable(owner, view, endpointAuthority))
+        if (!alive(owner) || !readable(view, endpointAuthority))
           return undefined;
         // The status is this write's; the custody is read after the daemon's
         // verification, so another client may have replaced it with the same

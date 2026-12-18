@@ -15,7 +15,6 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { realpath, stat } from 'node:fs/promises';
 import { join, resolve } from 'path';
 import { scriptRunFileStem } from '@canopy/core-runtime/node/script/run-log-stem';
-import { codeReviewStatePath } from '@canopy/core-runtime/node/review';
 import {
   installWorktreeRowSource,
   worktreeCheckoutName,
@@ -716,9 +715,10 @@ export function getOrphanedWorktreeCleanupFilePath(): string {
 }
 
 /**
- * The registry of shared runs whose comments are polled, with each run's seen
- * revision (CAN-397). core-daemon is its only reader and writer (CAN-10301
- * A2); main names the path only for the storage-ownership row.
+ * Main-owned registry of shared runs the comment poller watches, plus the
+ * last-seen `commentRevision` per run (CAN-397). Kept in the data dir — never
+ * inside a git worktree checkout — and deliberately separate from the
+ * renderer-owned chat-tabs file so a background poll never races a chat save.
  */
 export function getSharedRunCommentsFilePath(): string {
   return join(getDataDir(), 'shared-run-comments.json');
@@ -1404,7 +1404,7 @@ export function getCodeReviewStateFilePath(
   workspaceId: string,
   worktreeId: string,
 ): string {
-  return codeReviewStatePath(getWorktreeDataDir(workspaceId, worktreeId));
+  return join(getWorktreeDataDir(workspaceId, worktreeId), 'code-review.json');
 }
 
 /** Persistent annotations/comment threads attached to ordinary file tabs. */
@@ -1519,14 +1519,6 @@ export function getAccountProxyCredentialStorePath(): string {
  */
 export function getAccountProxyLocalDir(): string {
   return join(getDataDir(), 'account-proxy-local');
-}
-
-/**
- * Accounts pinned to single chats (CAN-10365), by chat, each scoped to the
- * proxy connection and credential it names. Electron main is its only writer.
- */
-export function getAccountProxyChatPinsPath(): string {
-  return join(getDataDir(), 'account-proxy-chat-pins.json');
 }
 
 export function getAccountProxyLocalRuntimeDir(): string {
@@ -2069,17 +2061,15 @@ export function getMemoryReportsDir(): string {
 }
 
 /**
- * A code workspace's notes (Markdown files and `index.json`). The storage
- * ownership rows claim the folder through this helper; core-daemon is its one
- * writer (CAN-9912, packages/core-runtime's daemon-workspace-text-items), and
- * Electron main must not import it. Cowork notes live in the managed subdir
- * of the Cowork working folder instead.
+ * Machine-local, workspace-global Notes storage for code workspaces
+ * (markdown files + `index.json`). Cowork workspaces do NOT use this — their
+ * notes live in the brand-managed subdir of the cowork working folder.
  */
 export function getWorkspaceNotesDir(workspaceId: string): string {
   return join(getWorkspaceDir(workspaceId), 'notes');
 }
 
-/** Prompts sibling of {@link getWorkspaceNotesDir}; same owner and caveat. */
+/** Prompts sibling of {@link getWorkspaceNotesDir}; same cowork caveat. */
 export function getWorkspacePromptsDir(workspaceId: string): string {
   return join(getWorkspaceDir(workspaceId), 'prompts');
 }
@@ -2220,11 +2210,6 @@ export function getWorkspaceWorkEntryAutoDeleteFilePath(
 /** Attention is app metadata, never stored in a checkout. */
 export function getAutoDeleteAttentionFilePath(): string {
   return join(getDataDir(), 'auto-delete-attention.json');
-}
-
-/** Settings → Git "Archive on merge": the merges it has handled. */
-export function getArchiveOnMergeFilePath(): string {
-  return join(getDataDir(), 'archive-on-merge.json');
 }
 
 export function getWorkspaceChatTabsFilePath(

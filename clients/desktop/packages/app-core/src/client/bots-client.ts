@@ -21,7 +21,6 @@ import type {
   RemoteSuggestedBotsReply,
   RemoteSuggestedBotsRequest,
 } from '@canopy/protocol/remote-control/suggested-bots';
-import type { RemoteBotTriggersReadReply } from '@canopy/protocol/remote-control/bot-triggers-read';
 
 import type { Unsubscribe } from '../events/domain-events';
 import type { OrchestratorSettingsDraftClient } from './orchestrator-settings';
@@ -40,21 +39,10 @@ import type { OrchestratorSettingsDraftClient } from './orchestrator-settings';
  */
 export type BotsSnapshot =
   | { readonly status: 'unavailable' }
-  /**
-   * Bots are on, but the registry could not be read. Distinct from
-   * `unavailable` so a host keeps the Bots section and says so, and the
-   * snapshot hook keeps the rows it last read.
-   */
-  | { readonly status: 'failed' }
   | {
       readonly status: 'ready';
       readonly bots: readonly BotRecord[];
       readonly writable: boolean;
-      /**
-       * The Bots last read, kept after a later read failed: still listed,
-       * with the failure said beside them. Never set by a host.
-       */
-      readonly stale?: true;
     };
 
 /**
@@ -346,22 +334,9 @@ export interface BotsClient {
     request: RemoteSuggestedBotsRequest,
   ): Promise<RemoteSuggestedBotsReply['bots'] | null>;
   /**
-   * A custom Bot's triggers as the paired computer stores them (CAN-10466),
-   * for read-only Bot settings: the webhook only says whether its URL is
-   * set. `unsupported` when the computer didn't announce the read (it is
-   * older); null when it can't say now (offline, or the read failed). Never
-   * rejects. Absent where the host reads triggers another way.
-   */
-  botTriggers?(botId: string): Promise<BotTriggersRead | null>;
-  /**
    * Notify after the snapshot may have changed: a registry revision, the
    * `bots` experiment turning on or off, or the paired computer's
    * connection changing. Consumers re-read through `list()`.
    */
   subscribe(listener: () => void): Unsubscribe;
 }
-
-/** A paired computer's answer to a Bot's triggers read (CAN-10466). */
-export type BotTriggersRead =
-  | RemoteBotTriggersReadReply
-  | { readonly status: 'unsupported' };

@@ -119,8 +119,7 @@ export function worktreeRepairRootTarget(
   return { workspaceId: request.workspaceId, worktreeId: request.worktreeId };
 }
 
-/** A row whose creation waits on its source-root repair: repair completes it. */
-export function isRetainedWorktreeCreation(row: WorktreeRepairRow): boolean {
+function isRetainedCreation(row: WorktreeRepairRow): boolean {
   return (
     row.creation?.state === 'recovery-required' &&
     row.creation.phase === 'source-root-repair' &&
@@ -141,9 +140,7 @@ export async function repairWorktree<
 ): Promise<WorktreeRepairOutcome> {
   const repairedRow = await ports.readRow();
   const retainedCreation =
-    repairedRow && isRetainedWorktreeCreation(repairedRow)
-      ? repairedRow
-      : undefined;
+    repairedRow && isRetainedCreation(repairedRow) ? repairedRow : undefined;
   const retainedOperationId = retainedCreation?.creation?.operationId;
   const assertRetainedIncarnation = async (): Promise<void> => {
     if (!retainedCreation || !retainedOperationId) return;

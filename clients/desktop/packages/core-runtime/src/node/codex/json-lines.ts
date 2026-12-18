@@ -7,21 +7,12 @@ interface PendingInput {
   final: boolean;
 }
 
-/** A frame grew past the `maxFrameChars` its stream was created with. */
-export class JsonLineFrameTooLongError extends Error {
-  constructor(maxFrameChars: number) {
-    super(`A JSONL frame is longer than ${maxFrameChars} characters.`);
-    this.name = 'JsonLineFrameTooLongError';
-  }
-}
-
 class JsonLineTransform extends Transform {
   private readonly decoder = new StringDecoder('utf8');
   private fragments: string[] = [];
-  private fragmentChars = 0;
   private pending: PendingInput | null = null;
 
-  constructor(private readonly maxFrameChars: number) {
+  constructor() {
     super({ readableObjectMode: true });
   }
 
@@ -54,7 +45,6 @@ class JsonLineTransform extends Transform {
     callback: (error?: Error | null) => void,
   ): void {
     this.fragments = [];
-    this.fragmentChars = 0;
     const pending = this.pending;
     this.pending = null;
     // Destroying while readable pressure holds a transform must settle the
@@ -72,42 +62,21 @@ class JsonLineTransform extends Transform {
     let start = 0;
     let end: number;
     while ((end = text.indexOf('\n', start)) !== -1) {
-      if (this.fragmentChars + end - start > this.maxFrameChars) {
-        this.refuseFrame(callback);
-        return;
-      }
       this.fragments.push(text.slice(start, end));
       const line = this.fragments.join('');
       this.fragments = [];
-      this.fragmentChars = 0;
       start = end + 1;
       if (!this.push(line)) {
         this.pending = { text: text.slice(start), callback, final };
         return;
       }
     }
-    if (start < text.length) {
-      // Checked before the fragment is kept, so an over-long frame is never
-      // buffered in full.
-      if (this.fragmentChars + text.length - start > this.maxFrameChars) {
-        this.refuseFrame(callback);
-        return;
-      }
-      this.fragments.push(text.slice(start));
-      this.fragmentChars += text.length - start;
-    }
+    if (start < text.length) this.fragments.push(text.slice(start));
     if (final && this.fragments.length > 0) {
       this.push(this.fragments.join(''));
       this.fragments = [];
-      this.fragmentChars = 0;
     }
     callback();
-  }
-
-  private refuseFrame(callback: TransformCallback): void {
-    this.fragments = [];
-    this.fragmentChars = 0;
-    callback(new JsonLineFrameTooLongError(this.maxFrameChars));
   }
 }
 
@@ -115,14 +84,9 @@ class JsonLineTransform extends Transform {
  * JSONL frames end at LF bytes, not Unicode line/paragraph separators. Node's
  * readline also splits U+2028/U+2029, which are legal inside JSON strings.
  * Keep partial frames as fragments so large resume histories are copied once.
- * With `maxFrameChars`, a frame longer than that fails the stream with
- * {@link JsonLineFrameTooLongError} before it is buffered in full.
  */
-export function createJsonLineStream(
-  input: Readable,
-  options: { maxFrameChars?: number } = {},
-): Transform {
-  const lines = new JsonLineTransform(options.maxFrameChars ?? Infinity);
+export function createJsonLineStream(input: Readable): Transform {
+  const lines = new JsonLineTransform();
   const onError = (error: Error): void => {
     lines.destroy(error);
   };

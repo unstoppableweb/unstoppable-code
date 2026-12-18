@@ -168,21 +168,13 @@ export class CloudCopyConsentStore {
     return this.read()[localId] ?? null;
   }
 
-  set(
-    localId: string,
-    consent: CloudCopyConsent,
-    beforeCommit?: () => void,
-  ): void {
+  set(localId: string, consent: CloudCopyConsent): void {
     const stored = this.storedForWrite();
-    this.write(
-      { ...stored.entries, [localId]: consent },
-      stored.damagedBytes,
-      beforeCommit,
-    );
+    this.write({ ...stored.entries, [localId]: consent }, stored.damagedBytes);
   }
 
   /** Forgets every consent for a cloud copy, as removing it does. */
-  clearByRemoteId(remoteId: string, beforeCommit?: () => void): void {
+  clearByRemoteId(remoteId: string): void {
     const stored = readEntries(this.filePath);
     // A newer file is left as it is; unpublish has already removed the copy.
     if (stored === 'newer') return;
@@ -197,7 +189,7 @@ export class CloudCopyConsentStore {
       ),
     );
     if (Object.keys(kept).length !== Object.keys(entries).length)
-      this.write(kept, stored.damagedBytes, beforeCommit);
+      this.write(kept, stored.damagedBytes);
   }
 
   private storedForWrite(): StoredEntries {
@@ -214,9 +206,7 @@ export class CloudCopyConsentStore {
   private write(
     entries: Record<string, unknown>,
     damagedBytes: Buffer | undefined,
-    beforeCommit?: () => void,
   ): void {
-    beforeCommit?.();
     fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
     if (damagedBytes)
       writeFileAtomicallySync(damagedCopyPath(this.filePath), damagedBytes, {

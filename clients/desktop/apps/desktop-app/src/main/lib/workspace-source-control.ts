@@ -28,12 +28,6 @@ import { w5LifecycleReceiptCaller, type W5WireCall } from './w5-wire-call';
 import { mkdir, readdir, rename, rm, stat } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { restoreWorkspaceRootInstructions } from '@canopy/core-runtime/node/workspace/workspace-instructions';
-import {
-  repairWorkspaceRoot,
-  validateWorkspaceRoot,
-  workspaceRootRepairManifest,
-  type WorkspaceRootReadPorts,
-} from '@canopy/core-runtime/node/workspace/root-files';
 import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import {
   isHookTriggerName,
@@ -92,6 +86,7 @@ import {
 } from './workspace-persistence';
 import { resolveWorkspaceReferenceRepoPath } from './workspace-reference-repo';
 import { safeRemoveWorktree } from './safe-remove-worktree';
+import { settleAll } from '@canopy/desktop-shared/node/lib/detached-work';
 
 const WORKSPACE_ROOT_RESTORE_SKIP = new Set<string>([
   '.git',
@@ -474,25 +469,69 @@ async function repairExistingWorkspaceRootWorktreesWithoutOperationLock(
   }
 }
 
-// The desktop's root-file reads and writes, for core-runtime's validation
-// and repair (CAN-10303), which the daemon binds over its own ports.
-const electronRootReadPorts: WorkspaceRootReadPorts = {
-  gitignoreContainsReposEntry: (root) => gitignoreContainsReposEntry(root),
-  gitignoreExists: (root) => pathExists(join(root, '.gitignore')),
-  configFileName: (root) => basename(getCanopyJsonPath(root)),
-  readConfig: (root) => readCanopyJson(root),
-  isInstructionReadable: (root, name) =>
-    isProjectInstructionFileReadable(root, name).catch(() => false),
-};
-
 export async function validateWorkspaceRootWorktree(
   workspaceId: string,
   worktreeId: string,
 ): Promise<WorkspaceWorktreeRepairIssue[]> {
-  return validateWorkspaceRoot(
-    electronRootReadPorts,
-    getWorkspaceWorktreeRootRepoDir(workspaceId, worktreeId),
-  );
+  const worktreeRoot = getWorkspaceWorktreeRootRepoDir(workspaceId, worktreeId);
+  const issues: WorkspaceWorktreeRepairIssue[] = [];
+
+  if (!(await gitignoreContainsReposEntry(worktreeRoot))) {
+    const gitignorePath = join(worktreeRoot, '.gitignore');
+    issues.push({
+      code: (await pathExists(gitignorePath))
+        ? 'invalid-gitignore'
+        : 'missing-gitignore',
+      message: '.gitignore must include "repos/" for nested project repos',
+      blocking: true,
+    });
+  }
+
+  // The brand's project config file name (CAN-9604).
+  const configFile = basename(getCanopyJsonPath(worktreeRoot));
+  try {
+    const manifest = await readCanopyJson(worktreeRoot);
+    if (manifest === null) {
+      issues.push({
+        code: 'missing-canopy-json',
+        message: `${configFile} is missing from the project root`,
+        blocking: true,
+      });
+    }
+  } catch (error) {
+    issues.push({
+      code: 'invalid-canopy-json',
+      message:
+        error instanceof Error ? error.message : `${configFile} is invalid`,
+      blocking: true,
+    });
+  }
+
+  const [hasAgentsMd, hasClaudeMd] = await settleAll([
+    isProjectInstructionFileReadable(worktreeRoot, 'AGENTS.md').catch(
+      () => false,
+    ),
+    isProjectInstructionFileReadable(worktreeRoot, 'CLAUDE.md').catch(
+      () => false,
+    ),
+  ]);
+  if (!hasAgentsMd && !hasClaudeMd) {
+    issues.push({
+      code: 'missing-claude-md',
+      message: 'AGENTS.md is missing from the project root',
+      blocking: false,
+    });
+  }
+
+  if (!hasAgentsMd) {
+    issues.push({
+      code: 'invalid-agents-md',
+      message: 'AGENTS.md must mirror CLAUDE.md',
+      blocking: false,
+    });
+  }
+
+  return issues;
 }
 
 export async function repairWorkspaceRootWorktree(
@@ -500,33 +539,26 @@ export async function repairWorkspaceRootWorktree(
   worktreeId: string,
   restoreClaudeMd: boolean,
 ): Promise<WorkspaceWorktreeRepairIssue[]> {
-  return repairWorkspaceRoot<CanopyJsonFile>(
-    {
-      ...electronRootReadPorts,
-      readSettings: async () => {
-        const config = await readWorkspaceConfig(workspaceId);
-        return {
-          ...(config.sourceRepoPath !== undefined && {
-            sourceRepoPath: config.sourceRepoPath,
-          }),
-          repairManifest: buildRepairManifest(config),
-        };
-      },
-      resolveReferenceRepoPath: (sourceRepoPath) =>
-        resolveWorkspaceReferenceRepoPath(sourceRepoPath),
-      readReferenceManifest: (referenceRepoPath) =>
-        readCanopyJson(referenceRepoPath).catch(() => null),
-      writeRootFiles: (root, manifest, restore, referenceRepoPath) =>
-        writeWorkspaceRootFiles(
-          root,
-          manifest,
-          restore,
-          join(referenceRepoPath, 'CLAUDE.md'),
-        ),
-    },
-    getWorkspaceWorktreeRootRepoDir(workspaceId, worktreeId),
-    restoreClaudeMd,
+  const config = await readWorkspaceConfig(workspaceId);
+  if (!config.sourceRepoPath) {
+    throw new Error('Project does not have a source repository');
+  }
+  const referenceRepoPath = await resolveWorkspaceReferenceRepoPath(
+    config.sourceRepoPath,
   );
+
+  const manifest =
+    (await readCanopyJson(referenceRepoPath).catch(() => null)) ??
+    buildRepairManifest(config);
+  const worktreeRoot = getWorkspaceWorktreeRootRepoDir(workspaceId, worktreeId);
+
+  await writeWorkspaceRootFiles(
+    worktreeRoot,
+    manifest,
+    restoreClaudeMd,
+    join(referenceRepoPath, 'CLAUDE.md'),
+  );
+  return validateWorkspaceRootWorktree(workspaceId, worktreeId);
 }
 
 export async function buildWorkspaceManifest(
@@ -602,7 +634,24 @@ export async function buildWorkspaceManifest(
 }
 
 function buildRepairManifest(config: WorkspaceConfigFile): CanopyJsonFile {
-  return workspaceRootRepairManifest(config.repos);
+  const manifestRepos: CanopyJsonRepoEntry[] = [];
+
+  for (const repo of config.repos) {
+    if (repo.source !== 'manifest' || !repo.manifestUrl) {
+      continue;
+    }
+
+    manifestRepos.push({
+      id: repo.id,
+      name: repo.name,
+      url: repo.manifestUrl,
+    });
+  }
+
+  return {
+    version: 1,
+    repos: manifestRepos,
+  };
 }
 
 async function writeWorkspaceRootFiles(

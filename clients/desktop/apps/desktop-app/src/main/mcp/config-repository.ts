@@ -525,14 +525,7 @@ export class McpConfigRepository {
       entry: McpServerIndexEntry;
     },
     validateCurrent?: () => Promise<void>,
-    options: {
-      indexOnly?: boolean;
-      /**
-       * Checked with `validateCurrent` only until the first file is
-       * published; after that the write completes, so both files agree.
-       */
-      beforeFirstPublication?: () => void | Promise<void>;
-    } = {},
+    options: { indexOnly?: boolean } = {},
   ): Promise<McpServerFile> {
     return this.withDiskMutation(async () => {
       this.assertAdmission();
@@ -556,20 +549,12 @@ export class McpConfigRepository {
         await validateCurrent?.();
         this.assertAdmission();
       };
-      const first = options.beforeFirstPublication;
-      const unpublished = first
-        ? async (): Promise<void> => {
-            await admitted();
-            await first();
-          }
-        : admitted;
       if (!options.indexOnly) {
-        await unpublished();
-        await this.writeText(this.paths.server(id), output.text, unpublished);
+        await admitted();
+        await this.writeText(this.paths.server(id), output.text, admitted);
       }
-      const indexAdmitted = options.indexOnly ? unpublished : admitted;
-      await indexAdmitted();
-      await this.writeText(this.paths.index(), indexText, indexAdmitted);
+      await admitted();
+      await this.writeText(this.paths.index(), indexText, admitted);
       return output.file;
     });
   }

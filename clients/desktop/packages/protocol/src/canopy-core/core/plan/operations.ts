@@ -35,10 +35,6 @@ import {
   PlanGetResultSchema,
   PlanImportParamsSchema,
   PlanImportResultSchema,
-  PlanCommentsRefreshParamsSchema,
-  PlanCommentsRefreshResultSchema,
-  PlanCommentsSaveParamsSchema,
-  PlanCommentsSaveResultSchema,
   PlanListParamsSchema,
   PlanListResultSchema,
   PlanRecordWriteParamsSchema,
@@ -266,30 +262,6 @@ export const CORE_PLAN_STORE_INSTRUCTION_DEFINITIONS =
       ...plan,
       params: PlanRecordWriteParamsSchema,
       result: PlanRecordWriteResultSchema,
-      error: PlanInstructionErrorSchema,
-      idempotency: 'keyed',
-      requiredGrants: [PLAN_GRANTS.write],
-    }),
-  });
-
-/**
- * Comment merges (CAN-9910): the daemon serves them, and Electron main sends
- * them on its plan write session, like the other tracked-plans writes.
- */
-export const CORE_PLAN_COMMENT_INSTRUCTION_DEFINITIONS =
-  defineCanopyInstructionRegistry('core', {
-    'core.plan.comments.save': defineCanopyInstruction({
-      ...plan,
-      params: PlanCommentsSaveParamsSchema,
-      result: PlanCommentsSaveResultSchema,
-      error: PlanInstructionErrorSchema,
-      idempotency: 'keyed',
-      requiredGrants: [PLAN_GRANTS.write],
-    }),
-    'core.plan.comments.refresh': defineCanopyInstruction({
-      ...plan,
-      params: PlanCommentsRefreshParamsSchema,
-      result: PlanCommentsRefreshResultSchema,
       error: PlanInstructionErrorSchema,
       idempotency: 'keyed',
       requiredGrants: [PLAN_GRANTS.write],

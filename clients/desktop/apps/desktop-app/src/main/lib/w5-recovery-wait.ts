@@ -9,7 +9,11 @@ import {
   type CanopyRuntimeDescriptorSource,
   type CanopyDaemonProcessInspector,
 } from '@canopy/core-client/node';
-import { getW5RecoveryPlatform } from '../canopy-runtime/w5-recovery-platform';
+import {
+  createPlatformEndpointServices,
+  hostPlatformOperatingSystem,
+  hostPlatformServices,
+} from '@canopy/core-platform';
 import {
   readW5RecoveryDescriptor,
   requirePrivateW5RecoveryRuntime,
@@ -21,7 +25,9 @@ export async function waitForW5RecoveryDaemonRelease(
   signal: AbortSignal,
 ): Promise<void> {
   await requirePrivateW5RecoveryRuntime(dataRoot);
-  const { platform } = await getW5RecoveryPlatform();
+  const platform = hostPlatformServices(
+    createPlatformEndpointServices(hostPlatformOperatingSystem()),
+  );
   const descriptor: CanopyRuntimeDescriptorSource = {
     read: () => readW5RecoveryDescriptor(dataRoot),
     readToken: (): Promise<never> =>

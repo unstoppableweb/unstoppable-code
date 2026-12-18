@@ -17,7 +17,6 @@ import {
   withImmediateTransaction,
   type CodeGraphDatabase,
 } from '../store/database';
-import { codeGraphSeedSchema } from '../store/seed-schema';
 import { CodeGraphStore } from '../store/graph-store';
 import {
   acquireCodeGraphWriterLease,
@@ -193,15 +192,12 @@ async function seedWorktreeDatabase(
     });
     if (cloned !== null) return cloned;
   }
-  return seedCodeGraphDatabase(
-    {
-      targetDbPath: request.dbPath,
-      sources: preparation.seedSources,
-      customLanguagesFingerprint: preparation.customLanguagesFingerprint,
-      ...facts,
-    },
-    codeGraphSeedSchema,
-  );
+  return seedCodeGraphDatabase({
+    targetDbPath: request.dbPath,
+    sources: preparation.seedSources,
+    customLanguagesFingerprint: preparation.customLanguagesFingerprint,
+    ...facts,
+  });
 }
 
 export interface CodeGraphBuildExecutionOptions {
@@ -539,18 +535,15 @@ export async function executeCodeGraphEagerSeed(
       };
     }
 
-    const result = await seedCodeGraphDatabase(
-      {
-        targetDbPath: request.targetDbPath,
-        sources,
-        customLanguagesFingerprint:
-          request.source.bases[0]?.identity.customLanguagesFingerprint ?? '',
-        markCompletedFromSources: true,
-        openFilesBlockReplacement,
-        flushRequiresWriteHandle,
-      },
-      codeGraphSeedSchema,
-    );
+    const result = await seedCodeGraphDatabase({
+      targetDbPath: request.targetDbPath,
+      sources,
+      customLanguagesFingerprint:
+        request.source.bases[0]?.identity.customLanguagesFingerprint ?? '',
+      markCompletedFromSources: true,
+      openFilesBlockReplacement,
+      flushRequiresWriteHandle,
+    });
     // An unflushed seed installed nothing. Answer a failure, not `existing`,
     // so the caller still tries its fallback.
     for (const outcome of result.outcomes) {

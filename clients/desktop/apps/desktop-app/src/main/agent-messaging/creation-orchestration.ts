@@ -1012,24 +1012,6 @@ async function create(
               ? { selectedRepoId: started.selectedRepoId }
               : {}),
           };
-        } else if (trusted.kind === 'app_advisor' && source && !granted) {
-          // A chat a Bot's own turn starts never begins on Full access while
-          // that Bot, or a Bot that started its turn, is below Autopilot:
-          // Full access there would lift the Bot's limit without the person
-          // choosing it (CAN-10431). The person can still switch it.
-          const [{ botModeStartedChatMode }, { resolvePersistedApprovalMode }] =
-            await Promise.all([
-              import('../app-advisor/bot-mode-gate'),
-              import('../lib/approval-mode-resolution'),
-            ]);
-          const mode =
-            seed.approvalMode ??
-            (await resolvePersistedApprovalMode(projectId, taskId));
-          const startMode = await botModeStartedChatMode(mode, {
-            ...source,
-            chatTurn: true,
-          });
-          if (startMode !== mode) seed = { ...seed, approvalMode: startMode };
         }
       } else if (newChatSeed) {
         // A pipeline's own bot settings; never project defaults.

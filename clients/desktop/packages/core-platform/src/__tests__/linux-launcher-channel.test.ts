@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { migrationFirstFrame } from '@canopy/core-transport/node/migration-channel';
-import { openMigrationChannel } from '@canopy/core-transport/node/migration-records';
 import {
   channelPeer,
   connectLinuxLauncherChannel,
@@ -452,30 +451,6 @@ static pid_t fork_once(void) {
         AbortSignal.timeout(5000),
       ),
     ).rejects.toThrow();
-    expect(linuxChannelPeer(channel)).toEqual({ state: 'refused' });
-  });
-
-  // CAN-5865 Unit B: Linux stays on v1; this qualifies only the record layer
-  // over a real stream socket, with the echo child reflecting every byte.
-  it('refuses its own v2 records reflected over the socket, and closes for good', async () => {
-    const { channel } = await launch();
-    const records = await openMigrationChannel(
-      channel,
-      'daemon',
-      () => linuxChannelPeer(channel).state === 'connected',
-      AbortSignal.timeout(5000),
-      {
-        version: 'v2',
-        auth: { secret: 'a'.repeat(64), dataRootHash: 'b'.repeat(64) },
-      },
-    );
-    await records.write(Buffer.from('reflected'));
-    await expect(records.read(AbortSignal.timeout(5000))).rejects.toThrow(
-      'Migration records refused.',
-    );
-    await expect(records.write(Buffer.from('x'))).rejects.toThrow(
-      'Migration channel closed.',
-    );
     expect(linuxChannelPeer(channel)).toEqual({ state: 'refused' });
   });
 

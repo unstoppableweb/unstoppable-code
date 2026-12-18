@@ -133,16 +133,6 @@ export interface ApprovalSessionHandle {
     previousMode?: ApprovalMode,
   ): Promise<void>;
   invalidatePending?(): void;
-  /**
-   * The Bot mode refusal for one tool call of this session's chat, or null
-   * to proceed (CAN-10173); absent where no Bot mode binds the session.
-   * With a `toolUseId`, a call the mode holds becomes an approval request.
-   */
-  botModeToolRefusal?(
-    tool: string,
-    input: unknown,
-    toolUseId?: string,
-  ): Promise<string | null> | null;
   dispose(): void;
 }
 

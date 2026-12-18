@@ -70,7 +70,10 @@ export const PENDING_UNIFICATIONS: readonly PendingUnification[] = [
     name: 'List rows',
     count: 'about 229 local *Row components in 195 files',
     shared: ['ListRow (5 files)'],
-    copies: [`${DESKTOP}/worktree/OrgProjectPlaceholderRow.tsx`],
+    copies: [
+      `${DESKTOP}/worktree/WorktreeItem.tsx`,
+      `${DESKTOP}/worktree/OrgProjectPlaceholderRow.tsx`,
+    ],
     planned:
       'ListRow with sizes, a link form, disabled and trailing actions, then a ratchet',
     note: 'ListRow only renders as a button today; that gap is why most local rows exist.',

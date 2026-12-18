@@ -18,7 +18,6 @@ import {
   withVerifiedUnscopedInstalledItemScope,
   withVerifiedInstalledItemScope,
 } from '../installed-items/installed-item-admission';
-import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window';
 import { registerIpcHandler } from './register';
 
 export function registerInstalledItemHandlers(): () => void {
@@ -56,7 +55,7 @@ export function registerInstalledItemHandlers(): () => void {
   });
   registerIpcHandler(
     INSTALLED_ITEM_CHANNELS.SET_STATUS,
-    async (event, request: unknown) => {
+    async (_event, request: unknown) => {
       const parsed = SetInstalledItemStatusRequestSchema.parse(request);
       const { expectedWorkspaceRevision, expectedAccountEpoch, ...operation } =
         parsed;
@@ -78,10 +77,7 @@ export function registerInstalledItemHandlers(): () => void {
         await import('../installed-items/installed-item-service');
       return installedItemService.setStatus(
         context === undefined ? operation : { ...operation, context },
-        // A Remote Control bridge window keeps the in-process fallback.
-        resolveRemoteBridgeSender(event.sender) === null
-          ? { ...admission, windowCall: true }
-          : admission,
+        admission,
       );
     },
   );

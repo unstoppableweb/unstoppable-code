@@ -17,7 +17,6 @@ import {
   CanopyCloudClientError,
   requestCanopyCloudJson,
   resolveCanopyCloudCredentialContext,
-  resolveCanopyCloudCredentialContextWithCapability,
   type CanopyCloudCredentialContext,
 } from '../canopy-cloud/client';
 import {
@@ -32,7 +31,6 @@ import type { CapturedCredential } from '../pipelines/daemon-shared-route';
 import { sharedAutomationDaemon } from './daemon-shared-route';
 
 const PREFIX = '/api/v1/curated-automations';
-const CATALOG_CAPABILITY = 'automation-catalog-v1';
 export const CURATED_AUTOMATION_CACHE_TTL_MS = 5 * 60_000;
 class InvalidCatalogResponseError extends Error {}
 
@@ -146,19 +144,6 @@ function queryString(input: ListCuratedAutomationsRequest): string {
   return query.toString();
 }
 
-/**
- * The account a catalog read is asked under. CAN-9910: with the daemon's
- * cloud account selected (every production build) the daemon checks the
- * catalog capability on each read and re-probes the account there, so main
- * neither discovers nor stores capabilities. Unselected E2E builds keep the
- * hosted check, as they keep the hosted read.
- */
-export function curatedCatalogContext(): Promise<CanopyCloudCredentialContext> {
-  return daemonCloudAccount
-    ? resolveCanopyCloudCredentialContext({ preserveAccountReadErrors: true })
-    : resolveCanopyCloudCredentialContextWithCapability(CATALOG_CAPABILITY);
-}
-
 /** Recommendations consume only the current account's cached default listing. */
 export async function readCachedCuratedAutomations(): Promise<CuratedAutomationListResponse | null> {
   const context = await resolveCanopyCloudCredentialContext();
@@ -172,8 +157,8 @@ export async function readCachedCuratedAutomations(): Promise<CuratedAutomationL
 
 export async function listCuratedAutomations(
   input: ListCuratedAutomationsRequest = {},
-  // CAN-9910: the account context the handler resolved (curatedCatalogContext),
-  // so the read and its fence are that one account.
+  // CAN-9910: the context the caller's capability check used, so the check
+  // and the read are one account.
   captured?: CanopyCloudCredentialContext,
 ): Promise<ListCuratedAutomationsResult> {
   const query = queryString(input);
@@ -182,14 +167,9 @@ export async function listCuratedAutomations(
   const cached = (await catalogCache.read()).find(
     (page) => page.query === cacheKey,
   );
-  // With the daemon selected, a fresh page answers only while the stored
-  // account lists the catalog capability; otherwise the read goes to the
-  // daemon, which checks it. Unselected builds checked it in main already.
   if (
     !input.forceRefresh &&
     cached &&
-    (!daemonCloudAccount ||
-      context.capabilities?.includes(CATALOG_CAPABILITY)) &&
     Date.now() - cached.fetchedAt < CURATED_AUTOMATION_CACHE_TTL_MS
   ) {
     await assertCurrentCuratedCatalogCredentials(context);

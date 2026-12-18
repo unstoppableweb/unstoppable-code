@@ -21,7 +21,6 @@ import {
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 import { useCanopyOrgProjectsEnabled } from '@/hooks/useCanopyOrgProjectsEnabled';
 import { useHomeLinkProjectPreview } from './homeLinkProjectPreview';
-import { useHomeBotTarget } from './homeBotTarget';
 
 /**
  * Home composer's project picker. Unlike the old Create Task modal's
@@ -76,9 +75,6 @@ export function HomeWorkspacePicker({
   );
   // A pasted link's proposed project, shown in place of the selection.
   const linkPreview = useHomeLinkProjectPreview();
-  // CAN-10441: the Orchestrator, ahead of Chats and projects, while Bots is
-  // on. While it is the target the trigger shows it, not the project.
-  const bot = useHomeBotTarget();
   const openAddWorkspaceModal = useNavigationStore(
     (s) => s.openAddWorkspaceModal,
   );
@@ -145,8 +141,7 @@ export function HomeWorkspacePicker({
 
   if (
     !shouldShowHomeWorkspacePicker(scope, workspaceId, seedFallbackActive) &&
-    !linkPreview &&
-    bot.target === null
+    !linkPreview
   ) {
     return null;
   }
@@ -157,12 +152,8 @@ export function HomeWorkspacePicker({
     if (
       current.workspaceId === id &&
       (target.status === 'idle' || target.status === 'inactive')
-    ) {
-      // Choosing the project already behind the bot target only moves the
-      // target back to it; the draft and its project stay as they are.
-      current.setBotTargetChoice('project');
+    )
       return;
-    }
     if (
       target.status !== 'idle' &&
       target.status !== 'inactive' &&
@@ -223,10 +214,8 @@ export function HomeWorkspacePicker({
 
   // Offered while no code project is chosen: nothing selected, or the
   // context's Chats. With a project chosen, its clear control does the same.
-  // While the bot is the target there is no clear control, so Chats stays
-  // one click away whatever project is behind it.
   const noProjectOffered =
-    workspaceId === null || workspaceId === defaultCoworkId || bot.selected;
+    workspaceId === null || workspaceId === defaultCoworkId;
 
   return (
     <div data-testid="home-workspace-picker">
@@ -270,21 +259,6 @@ export function HomeWorkspacePicker({
             ? undefined
             : chooseNoProject
         }
-        {...(bot.target === null
-          ? {}
-          : {
-              botOption: {
-                target: bot.target,
-                selected: bot.selected,
-                onSelect: (): void => {
-                  // A Chats setup still running was the earlier choice.
-                  noProjectRequest.current += 1;
-                  noProjectInProgress.current = false;
-                  setNoProjectPending(false);
-                  useHomeComposerStore.getState().setBotTargetChoice('bot');
-                },
-              },
-            })}
         onAddWorkspace={openAddWorkspaceModal}
         testIdPrefix="home-workspace"
         capsule

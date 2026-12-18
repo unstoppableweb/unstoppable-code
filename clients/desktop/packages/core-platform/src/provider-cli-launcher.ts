@@ -9,7 +9,6 @@ import type {
 } from '@canopy/core-runtime';
 import {
   PROVIDER_CLI_MAX_OUTPUT_BYTES,
-  parseProviderLaunchEnvironment,
   type MarketplaceProviderName,
   type ProviderLaunchPort,
   type ProviderLaunchRequest,
@@ -131,15 +130,10 @@ export function createProviderCliLauncher(options: {
     assertAvailable: (providers) => providers.forEach(executable),
     shutdown: async () => processes?.shutdown(),
     launch: async (
-      { provider, args, timeoutMs, signal, environment }: ProviderLaunchRequest,
+      { provider, args, timeoutMs, signal }: ProviderLaunchRequest,
       file: string = executable(provider),
       extra: Record<string, string> = {},
     ) => {
-      // CAN-9911 A1: only GIT_LFS_SKIP_SMUDGE=1; anything else refuses the launch.
-      const requested =
-        environment === undefined
-          ? {}
-          : parseProviderLaunchEnvironment(environment);
       processes ??= createExecutionProcessServices({
         os,
         ...(jobs && { windowsLauncher: jobs }),
@@ -153,7 +147,6 @@ export function createProviderCliLauncher(options: {
             os,
             binDir: dirname(file),
           }),
-          ...requested,
           ...extra,
         },
         stdin: 'pipe',

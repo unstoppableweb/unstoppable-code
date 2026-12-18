@@ -62,7 +62,7 @@ export function instructionsGrantAutonomy(instructions: string): boolean {
 export interface AutopilotIntroInput {
   /** `canopy-desktop-bot-modes`. */
   readonly enabled: boolean;
-  /** False for the Orchestrator: the intro's seen stamp is a custom Bot setting. */
+  /** False for the Orchestrator, which stores no mode of its own. */
   readonly customBot: boolean;
   /** When the card was first shown, or `null` if never. */
   readonly seenAt: string | null;

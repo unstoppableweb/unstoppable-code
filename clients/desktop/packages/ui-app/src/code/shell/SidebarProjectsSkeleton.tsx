@@ -154,24 +154,3 @@ export function SidebarRailSkeleton({
     </>
   );
 }
-
-/**
- * Activity mode before its first read: chat rows only, with no section
- * header, since the view's own headings arrive with the entries.
- */
-export function SidebarActivitySkeleton(): JSX.Element {
-  return (
-    <Skeleton loading label="Loading activity">
-      <div className="flex flex-col gap-px">
-        {SAMPLE_CHATS.map((title) => (
-          <WorkEntryRow
-            key={title}
-            title={title}
-            entryId={title}
-            testId={`sidebar-skeleton-activity-${title}`}
-          />
-        ))}
-      </div>
-    </Skeleton>
-  );
-}

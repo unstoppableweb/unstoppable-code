@@ -535,10 +535,9 @@ export const desktopWorkspaceAttachmentsHost: CoreWorkspaceAttachmentsHost = {
 
 /**
  * The one `core.workspace.item` owner's handlers. The desktop runtime passes
- * the note and prompt providers (core-workspace-note-items-host), which serve
- * Cowork and Bot scopes. When using the default desktop hosts, eligible
- * code-workspace attachment operations and every code-workspace note and
- * prompt operation route to the daemon (CAN-9912).
+ * the note and prompt providers (core-workspace-note-items-host). When using
+ * the default desktop hosts, eligible code-workspace attachment operations
+ * route to the daemon (CAN-9912) while notes and prompts stay in process.
  */
 export function createCoreWorkspaceItemsAdapter(
   options: Partial<CoreWorkspaceItemHandlerOptions> = {},
@@ -549,6 +548,6 @@ export function createCoreWorkspaceItemsAdapter(
     attachments: options.attachments ?? desktopWorkspaceAttachmentsHost,
   });
   if (options.scopes === undefined && options.attachments === undefined)
-    return withDaemonWorkspaceItems(handlers, desktopWorkspaceItemScopeHost);
+    return withDaemonWorkspaceItems(handlers);
   return handlers;
 }

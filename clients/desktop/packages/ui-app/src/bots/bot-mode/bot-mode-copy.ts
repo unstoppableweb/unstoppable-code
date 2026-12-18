@@ -109,6 +109,18 @@ export function botModeSourceCopy(
   }
 }
 
+/** The "use the default" row's label for a Bot. */
+export function botModeUseDefaultLabel(
+  fallback: EffectiveBotMode,
+  org: BotModeOrgScope | null,
+): string {
+  const owner =
+    fallback.source === 'org-default' && org !== null
+      ? `${org.name}’s`
+      : 'your';
+  return `Use ${owner} default (${botModeLabel(fallback.mode)})`;
+}
+
 /**
  * The approval-streak card's words for each class (CAN-10160): what was
  * approved, after "You approved N of N", and what Autopilot would let the

@@ -18,7 +18,7 @@ import {
 } from './electron-daemon-connection';
 import { getElectronDaemonHealth } from './electron-daemon-health';
 import { markDesktopW5ReadCacheDirty } from './w5-read-cache-server';
-import { markDaemonPluginDefaultsUnsettled } from '../lib/workspace-plugin-defaults';
+import { reconcileDaemonPluginDefaults } from '../lib/workspace-plugin-defaults';
 import { publishSidebarItemGroupsChangedElsewhere } from '../lib/sidebar-item-groups';
 
 const owner = new AbortController();
@@ -72,18 +72,14 @@ async function session(): Promise<DaemonWorktreeSettingsClient> {
 
 /**
  * After a save the daemon took or may have applied: the files it may have
- * written stop being served from main's read cache, a Cowork or default
- * plugins save's plugin layer is marked unsettled (advancing the defaults
- * revision when the save may change it), the windows refresh the
- * sidebar groups the daemon may have written, and the desktop structure is
- * scheduled, before the IPC answers. The W5 commit-event bridge refreshes
- * registries and reconciles plugin defaults when the event arrives; main
- * runs no reconcile of its own (CAN-10387).
+ * written stop being served from main's read cache, the windows refresh a
+ * worktree update's sidebar groups, and the desktop structure is scheduled,
+ * before the IPC answers. The W5 commit-event bridge
+ * still refreshes registries when the event arrives.
  */
-export function afterSave({
+export async function afterSave({
   operation,
   workspaceId,
-  mayChangePluginDefaults,
 }: DaemonWorktreeSettingsSave): Promise<void> {
   markDesktopW5ReadCacheDirty(
     operation === 'core.workspace.retention.update'
@@ -96,18 +92,10 @@ export function afterSave({
         ? [{ kind: 'manifest', workspaceId }]
         : [{ kind: 'worktrees', workspaceId }],
   );
-  if (
-    operation === 'core.workspace.cowork.update' ||
-    operation === 'core.workspace.plugins.update'
-  )
-    markDaemonPluginDefaultsUnsettled(
-      workspaceId,
-      operation === 'core.workspace.plugins.update' ||
-        mayChangePluginDefaults === true,
-    );
+  if (operation === 'core.workspace.plugins.update')
+    await reconcileDaemonPluginDefaults(workspaceId);
   // The daemon may have reconciled or written the sidebar groups (CAN-9912
-  // Q5, B-1). A Cowork save's Work Entry stamp is published by the route's
-  // `workEntriesMayHaveChanged`, refused saves included (CAN-10387).
+  // Q5, B-1).
   if (
     operation === 'core.worktree.update' ||
     operation === 'core.worktree.reorder' ||
@@ -119,8 +107,6 @@ export function afterSave({
       ? 'structural.cowork-workspace'
       : 'structural.workspace-metadata',
   );
-  // Settled: callers await this hook, as they did its earlier reconcile.
-  return Promise.resolve();
 }
 
 /**
@@ -146,7 +132,6 @@ export function registerDesktopDaemonWorktreeSettingsRoute(
         (await readWorktreeRevisionEvidence(workspaceId, worktreeId))
           ?.eligibility ?? null,
       afterSave,
-      workEntriesMayHaveChanged: publishSidebarItemGroupsChangedElsewhere,
       track,
     }),
   );

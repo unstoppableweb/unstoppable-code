@@ -161,17 +161,9 @@ const BOT_MODE_EXCEPTABLE_CLASSES: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * The action key prefix of a Bot's native or MCP tool call held for approval
- * (CAN-10415): `native:<tool name>`. The gate never looks such a key up as
- * an exception.
- */
-export const BOT_NATIVE_ACTION_KEY_PREFIX = 'native:';
-
-/**
  * Whether Always allow may cover `actionKey` of `actionClass`. An untrusted
  * RunCheck plan follows the shell row, so its key is never exceptable
- * whatever class it is stored with; nor is a native call's (CAN-10415),
- * which the gate grants only once per Approve.
+ * whatever class it is stored with.
  */
 export function isBotModeExceptable(
   actionClass: string,
@@ -179,8 +171,7 @@ export function isBotModeExceptable(
 ): boolean {
   return (
     BOT_MODE_EXCEPTABLE_CLASSES.has(actionClass) &&
-    !actionKey.endsWith('.untrusted') &&
-    !actionKey.startsWith(BOT_NATIVE_ACTION_KEY_PREFIX)
+    !actionKey.endsWith('.untrusted')
   );
 }
 

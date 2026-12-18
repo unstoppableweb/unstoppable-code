@@ -21,7 +21,6 @@ import type * as ClaudeModAdmissionLaunchModule from '@canopy/desktop-shared/nod
 import type * as SessionManagerModule from '@canopy/desktop-shared/node/agent/session/session-manager';
 import type * as LedgerToolsRuntimeModule from '../canopy-tools/ledger-tools-runtime';
 import type * as PreferencesStoreModule from '../lib/preferences-store';
-import type * as HelperWorkerContextModule from '@canopy/desktop-shared/node/lib/helper-worker-context';
 import { subscribeCommittedPreferences } from '../lib/preferences-committed';
 import {
   flushPreferencesWrites,
@@ -263,8 +262,8 @@ jest.mock('../mcp/pending-requests', () => ({
   resolveRequest: jest.fn(),
   rejectRequest: jest.fn(),
 }));
-jest.mock('@canopy/desktop-shared/node/code-graph/lifecycle', () => ({
-  getCodeGraphWorktreeLifecycle: (): { hasGraph: jest.Mock } => ({
+jest.mock('@canopy/desktop-shared/node/code-graph/service', () => ({
+  getCodeGraphWorktreeService: (): { hasGraph: jest.Mock } => ({
     hasGraph: jest.fn(() => false),
   }),
 }));
@@ -4048,121 +4047,6 @@ describe('CAN-9909 A3 main follows the provider auth owner', () => {
       jest.dontMock('../lib/paths');
     }
   });
-
-  // CAN-10353: a daemon that outlived its app offers the provider auth state
-  // only to its launching desktop's proven peer, so the relaunched app adopts
-  // the owner credential and reconnects with the adopted proof.
-  describe('on a surviving daemon', () => {
-    const snapshot = { epoch: 'e', revision: 1 };
-    function providerAuthSession(offers: boolean): {
-      client: {
-        manifest: { has: () => boolean };
-        identity: { runtimeId: string; daemonEpoch: string };
-        signal: AbortSignal;
-        query: jest.Mock;
-      };
-    } {
-      return {
-        client: {
-          manifest: { has: (): boolean => offers },
-          identity: { runtimeId: 'daemon', daemonEpoch: 'epoch' },
-          signal: new AbortController().signal,
-          query: jest.fn().mockResolvedValue(snapshot),
-        },
-      };
-    }
-    async function withRoute(
-      get: jest.Mock,
-      getDaemonOwnerSession: jest.Mock,
-      run: (route: typeof DaemonProviderAuthRouteModule) => Promise<void>,
-    ): Promise<void> {
-      try {
-        await jest.isolateModulesAsync(async () => {
-          jest.doMock('../canopy-runtime/electron-daemon-access', () => ({
-            onElectronDaemonConnectionsDisposed: jest.fn(() => jest.fn()),
-            getElectronDaemonFilesContext: jest.fn().mockResolvedValue({
-              canonicalDataRoot: '/data',
-              authorityId: 'desktop',
-            }),
-            getElectronDaemonConnections: jest.fn(() => ({ get })),
-          }));
-          jest.doMock('../canopy-runtime/electron-daemon-health', () => ({
-            getElectronDaemonHealth: jest.fn(() => ({
-              isLatched: (): boolean => false,
-              setConsumerEnabled: jest.fn(),
-            })),
-          }));
-          jest.doMock('../canopy-runtime/electron-daemon-owner', () => ({
-            getDaemonOwnerSession,
-          }));
-          jest.doMock('../lib/paths', () => ({
-            getDataDir: (): string => '/data',
-            isSameDataRoot: (): Promise<boolean> => Promise.resolve(true),
-          }));
-          jest.doMock('../canopy-runtime/electron-daemon-connection', () => ({
-            daemonUnreachableReason: (): null => null,
-          }));
-          await run(
-            jest.requireActual<typeof DaemonProviderAuthRouteModule>(
-              '../auth/daemon-provider-auth-route',
-            ),
-          );
-        });
-      } finally {
-        jest.dontMock('../canopy-runtime/electron-daemon-access');
-        jest.dontMock('../canopy-runtime/electron-daemon-health');
-        jest.dontMock('../canopy-runtime/electron-daemon-owner');
-        jest.dontMock('../canopy-runtime/electron-daemon-connection');
-        jest.dontMock('../lib/paths');
-      }
-    }
-    const replacing = (get: jest.Mock): unknown[] =>
-      get.mock.calls.map(
-        ([, , options]: [unknown, unknown, { replacing?: unknown[] }?]) =>
-          options?.replacing,
-      );
-
-    it('reconnects with the adopted proof when the pool hands back a session opened before the adoption', async () => {
-      const unoffered = providerAuthSession(false);
-      // A concurrent call's session, whose handshake predates the adoption.
-      const preAdoption = providerAuthSession(false);
-      const adopted = providerAuthSession(true);
-      const get = jest
-        .fn()
-        .mockResolvedValueOnce(unoffered)
-        .mockResolvedValueOnce(preAdoption)
-        .mockResolvedValueOnce(adopted);
-      const getDaemonOwnerSession = jest.fn().mockResolvedValue({});
-      await withRoute(get, getDaemonOwnerSession, async (route) => {
-        await expect(route.readProviderAuthStateOnDaemon()).resolves.toBe(
-          snapshot,
-        );
-        expect(getDaemonOwnerSession).toHaveBeenCalledTimes(1);
-        expect(replacing(get)).toEqual([undefined, [unoffered], [preAdoption]]);
-        expect(adopted.client.query).toHaveBeenCalledWith(
-          'core.providerAuth.state.get',
-          {},
-        );
-      });
-    });
-
-    it('remembers a daemon that withholds provider auth from the adopted proof', async () => {
-      const get = jest.fn(() => Promise.resolve(providerAuthSession(false)));
-      const getDaemonOwnerSession = jest.fn().mockResolvedValue({});
-      await withRoute(get, getDaemonOwnerSession, async (route) => {
-        await expect(route.readProviderAuthStateOnDaemon()).rejects.toThrow(
-          route.ProviderAuthOwnerUnavailableError,
-        );
-        expect(get).toHaveBeenCalledTimes(3);
-        await expect(route.readProviderAuthStateOnDaemon()).rejects.toThrow(
-          route.ProviderAuthOwnerUnavailableError,
-        );
-        // Neither another adoption nor another replacement for that daemon.
-        expect(getDaemonOwnerSession).toHaveBeenCalledTimes(1);
-        expect(get).toHaveBeenCalledTimes(4);
-      });
-    });
-  });
 });
 
 // CAN-9909 A3: with the provider auth owner unavailable (or a failed probe) a
@@ -4337,147 +4221,5 @@ describe('CAN-9909 A3 an inconclusive Claude auth answer is never a sign-out', (
         authState: 'unauthenticated',
       });
     });
-  });
-});
-
-// CAN-9909 board #259: the worktree summary picks the terminal-worker helper
-// from the effective worker mode, not the saved one. With Claude workers off a
-// saved 'terminal' takes the summary's own SDK query, which loads no settings
-// MCP server; with workers on, the structured helper is told to stay strict
-// if it falls back.
-describe('CAN-9909 #259 worktree summary follows the effective worker mode', () => {
-  const generated = { title: 'T', description: 'D', highlights: ['h'] };
-
-  async function summarize(workersOn: boolean): Promise<{
-    runStructuredHelper: jest.Mock;
-    summary: unknown;
-  }> {
-    const runStructuredHelper = jest.fn(() =>
-      Promise.resolve({ value: generated, usage: {} }),
-    );
-    // Queued only for the SDK case, so nothing is left for a later test.
-    if (!workersOn)
-      mockQuery.mockImplementationOnce(() => [
-        {
-          type: 'result',
-          subtype: 'success',
-          is_error: false,
-          structured_output: generated,
-        },
-      ]);
-    // An isolated registry reuses the suite-wide mock instances, so the saved
-    // preference and the work owner are stubbed on them rather than re-mocked
-    // (mod admission already resolves to no launch there).
-    const store = jest.requireMock<typeof PreferencesStoreModule>(
-      '../lib/preferences-store',
-    );
-    const noWorkOwner = jest
-      .spyOn(
-        jest.requireMock<typeof WorkOwnerModule>('../agents/work-owner'),
-        'resolveInvocationWorkOwner',
-      )
-      .mockResolvedValue(undefined);
-    const savedTerminal = jest
-      .spyOn(store, 'readPreferencesFile')
-      .mockResolvedValue({
-        ...store.DEFAULT_PREFERENCES,
-        canopyBackgroundProcessesMode: 'terminal',
-      });
-    let summary: unknown;
-    try {
-      await jest.isolateModulesAsync(async () => {
-        const { CLIENT_FEATURE_FLAGS } =
-          await import('@canopy/protocol/feature-flags');
-        jest.doMock('../feature-flags', () => ({
-          ...jest.requireActual<Record<string, unknown>>('../feature-flags'),
-          getFeatureFlagService: (): {
-            isEnabled: (key: string) => boolean;
-          } => ({
-            isEnabled: (key: string): boolean =>
-              workersOn &&
-              key === CLIENT_FEATURE_FLAGS.canopyDesktopClaudeTuiWorkers.key,
-          }),
-        }));
-        jest.doMock('../helper-runs/helper-runs', () => ({
-          runHelperThroughWorker: (request: {
-            launch: () => Promise<unknown>;
-          }): Promise<unknown> =>
-            jest
-              .requireActual<
-                typeof HelperWorkerContextModule
-              >('@canopy/desktop-shared/node/lib/helper-worker-context')
-              .runInHelperWorker(
-                { helperRunId: 'summary-1', kind: 'worktree_summary' },
-                request.launch,
-              ),
-        }));
-        jest.doMock('../ollama/helper-invocation', () => ({
-          resolveHelperInvocation: jest.fn(() =>
-            Promise.resolve({
-              providerType: 'claude',
-              harness: 'claude',
-              sdkModel: 'claude-sonnet-4-6',
-              aiCreditsRouted: false,
-              waitForQuotaRecovery: false,
-            }),
-          ),
-        }));
-        jest.doMock('../integration/structured-helper-dispatch', () => ({
-          runStructuredHelper,
-          structuredHelperReadOnlyPermission: (): object => ({}),
-          codexStructuredHelperRunner: {},
-        }));
-        const { generateWorktreeSummary } =
-          await import('../lib/worktree-summary-generator');
-        const result = await generateWorktreeSummary({
-          cwd: '/repo',
-          model: 'claude-sonnet-4-6',
-          thinkingLevel: 'off',
-          isFullRefresh: true,
-          previousSummary: null,
-          chatExcerpts: 'chat',
-          gitDiff: '',
-          currentTurnCount: 1,
-          isMultiRepo: false,
-        });
-        summary = result.summary;
-      });
-    } finally {
-      savedTerminal.mockRestore();
-      noWorkOwner.mockRestore();
-      for (const name of [
-        '../feature-flags',
-        '../helper-runs/helper-runs',
-        '../ollama/helper-invocation',
-        '../integration/structured-helper-dispatch',
-      ])
-        jest.dontMock(name);
-    }
-    return { runStructuredHelper, summary };
-  }
-
-  it('takes the strict SDK query when workers are off but terminal is saved', async () => {
-    const calls = mockQuery.mock.calls.length;
-    const { runStructuredHelper, summary } = await summarize(false);
-    expect(runStructuredHelper).not.toHaveBeenCalled();
-    expect(mockQuery.mock.calls).toHaveLength(calls + 1);
-    expect(mockQuery.mock.calls[calls]?.[0].options).toMatchObject({
-      strictMcpConfig: true,
-    });
-    expect(summary).toMatchObject({ title: 'T', description: 'D' });
-  });
-
-  it('keeps strictMcpConfig on the structured helper when workers are on', async () => {
-    const calls = mockQuery.mock.calls.length;
-    const { runStructuredHelper, summary } = await summarize(true);
-    expect(runStructuredHelper).toHaveBeenCalledTimes(1);
-    expect(runStructuredHelper).toHaveBeenCalledWith(
-      expect.objectContaining({
-        kind: 'worktree_summary',
-        strictMcpConfig: true,
-      }),
-    );
-    expect(mockQuery.mock.calls).toHaveLength(calls);
-    expect(summary).toMatchObject({ title: 'T', description: 'D' });
   });
 });

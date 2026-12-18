@@ -16,13 +16,11 @@ import {
   echoes,
   echoesDecoded,
   hasCloudAccountCredential,
-  isGuestCloudAccount,
   type CloudAccountAuthority,
   type CloudAccountAuthorityRead,
   type DaemonCloudAccountServices,
   type DaemonCloudEndpoint,
 } from '@canopy/core-runtime/node/cloud-account/daemon';
-import type { LabsExperimentsService } from '@canopy/core-runtime/node/labs';
 import {
   SHARED_BOT_READER_VERSION,
   SHARED_BOT_READER_VERSION_HEADER,
@@ -30,7 +28,6 @@ import {
   type ReviewedSharedBotVersion,
   type SharedBotDetail,
 } from '@canopy/protocol/bots';
-import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import type { DaemonBotsCoreBundle } from './bots';
 
 /*
@@ -110,24 +107,6 @@ export interface DaemonBotShareCredential {
    * dialog read's deadline counts from here, the account read included.
    */
   readonly startedAt?: number;
-  /**
-   * A guest credential: its Labs choices are the device's local ones, not
-   * the account's. Absent counts as a signed-in account.
-   */
-  readonly guest?: boolean;
-}
-
-/**
- * The Labs check `send()` makes for each request, for the credential it is
- * about to send: Bots on, as the daemon's live Labs holds it for that
- * credential's account.
- */
-export interface DaemonBotShareLabsGate {
-  isEnabled(credential: DaemonBotShareCredential): boolean;
-  refresh(
-    credential: DaemonBotShareCredential,
-    endsAt?: number,
-  ): Promise<boolean>;
 }
 
 /**
@@ -328,7 +307,7 @@ function isPublishedLink(
 export function createDaemonBotShareClient(
   cloudAccount: Pick<DaemonCloudAccountServices, 'authority'>,
   cloud: DaemonCloudEndpoint,
-  labs: DaemonBotShareLabsGate,
+  labs: Pick<DaemonBotsCoreBundle['gate'], 'isEnabled' | 'refresh'>,
   fetcher: typeof globalThis.fetch = globalThis.fetch,
   getAccountEpoch?: () => number,
 ): BotShareClient<DaemonBotShareCredential> {
@@ -393,21 +372,18 @@ export function createDaemonBotShareClient(
             )
           : await readAccountBy(cloudAccount.authority, init.endsAt);
       if (current === null) throw noAnswerInTime();
-      const enabled = await labs
-        .refresh(credential, init.endsAt)
-        .catch((): boolean => false);
+      const enabled = await labs.refresh().catch((): boolean => false);
+      if (!enabled || !labs.isEnabled())
+        throw new DaemonBotShareCloudError('Bots are turned off in Labs.', 403);
       // The credential this operation read is still the current, live one:
       // a key replaced since (even for the same account), an effective
       // credential refusal (expired session, rejected or forbidden provenance),
-      // or an account/custody invalidation sends nothing. Checked before the
-      // Labs answer, so an account change never reads as Bots off.
+      // or an account/custody invalidation sends nothing.
       if (wasInvalidated() || !isCredentialAdmitted(current, credential))
         throw new DaemonBotShareCloudError(
           'The cloud account changed. Try again.',
           401,
         );
-      if (!enabled || !labs.isEnabled(credential))
-        throw new DaemonBotShareCloudError('Bots are turned off in Labs.', 403);
       const left =
         init.endsAt === undefined
           ? Number.POSITIVE_INFINITY
@@ -428,7 +404,7 @@ export function createDaemonBotShareClient(
           'The cloud account changed. Try again.',
           401,
         );
-      if (!labs.isEnabled(credential))
+      if (!labs.isEnabled())
         throw new DaemonBotShareCloudError('Bots are turned off in Labs.', 403);
       // The probe fence for this request's answer, taken as it is sent: a
       // probe result that landed before the send can't make its 401 stale.
@@ -656,16 +632,6 @@ const NO_CLOUD_CLIENT: BotShareClient<DaemonBotShareCredential> = {
 
 export interface DaemonBotsShareWritesOptions {
   readonly botsBundle: Pick<DaemonBotsCoreBundle, 'core' | 'gate'>;
-  /**
-   * The daemon's own Labs service, read live before each Cloud request:
-   * the gate's file is main's mirror of it and can lag a Bots off. Bots
-   * counts as on only for the credential's own account, once that
-   * account's choices are known.
-   */
-  readonly labs: Pick<
-    LabsExperimentsService,
-    'isExperimentEnabledForAccount' | 'retryChoiceLoadForAccount'
-  >;
   readonly cloudAccount: Pick<DaemonCloudAccountServices, 'authority'>;
   /** Null when this build has no Cloud (local-only): signed out, always. */
   readonly cloud: DaemonCloudEndpoint | null;
@@ -703,34 +669,6 @@ export function createDaemonBotsShareWrites(
       ? undefined
       : authority.onCustodyInvalidated?.(onAccountInvalidated);
   const getAccountEpoch = (): number => accountEpoch;
-  // Each request (a read's retries included) also needs the live Labs
-  // service on for the credential's own account with its choices known.
-  // Labs moves to a new account asynchronously, so right after a switch it
-  // can still hold the previous account; that, choices still loading, a
-  // failed load with nothing cached, or a service that can't be read counts
-  // as off and sends nothing.
-  const liveOn = (credential: DaemonBotShareCredential): boolean => {
-    try {
-      return options.labs.isExperimentEnabledForAccount(
-        BOTS_EXPERIMENT_ID,
-        credential.guest === true ? null : credential.account.id,
-      );
-    } catch {
-      return false;
-    }
-  };
-  const requestGate: DaemonBotShareLabsGate = {
-    isEnabled: (credential) => gate.isEnabled() && liveOn(credential),
-    refresh: async (credential, endsAt) => {
-      const retry = credential.guest
-        ? undefined
-        : options.labs.retryChoiceLoadForAccount(credential.account.id);
-      if (retry)
-        await settledBy(retry, endsAt ?? Date.now() + REQUEST_TIMEOUT_MS);
-      // Refresh the mirror after any wait, then check live Labs again at send.
-      return (await gate.refresh()) && liveOn(credential);
-    },
-  };
   const handlers = createBotShareHandlers<
     BotShareCall,
     DaemonBotShareCredential
@@ -783,7 +721,6 @@ export function createDaemonBotsShareWrites(
       return {
         account: { id: read.record.accountId },
         apiKey: read.record.apiKey,
-        guest: isGuestCloudAccount(read.record),
         credentialGeneration: read.credentialGeneration,
         probe,
         accountEpoch: startingEpoch,
@@ -796,7 +733,7 @@ export function createDaemonBotsShareWrites(
         : createDaemonBotShareClient(
             options.cloudAccount,
             cloud,
-            requestGate,
+            gate,
             options.fetch,
             getAccountEpoch,
           ),

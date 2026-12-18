@@ -4,11 +4,9 @@ import {
   LIVE_SHARE_COMMENT_GRANTS,
   LIVE_SHARE_HOST_GRANTS,
   type CanopyCallerDescriptor,
-  type LiveShareHostEndedShare,
   type LiveShareHostFileWatchItem,
   type LiveShareHostScope,
   type LiveShareHostShare,
-  type LiveShareHostShareEndParams,
   type LiveShareHostSharePutParams,
   type LiveShareViewerIdentity,
 } from '@canopy/protocol/canopy-core';
@@ -132,38 +130,6 @@ export function removeLiveShareHostShareInDaemon(
     async (s) =>
       (await s.instruction('core.liveShareHost.share.remove', { shareId }))
         .removed,
-  );
-}
-
-/** Ends an archived or deleted entry's share (or a project's), CAN-10455. */
-export function endLiveShareHostSharesInDaemon(
-  params: LiveShareHostShareEndParams,
-): Promise<LiveShareHostShare[]> {
-  return onLiveShareSession(
-    async (s) =>
-      (await s.instruction('core.liveShareHost.share.end', params)).ended,
-  );
-}
-
-export function listLiveShareHostEndedSharesInDaemon(): Promise<
-  LiveShareHostEndedShare[]
-> {
-  return onLiveShareSession(
-    async (s) =>
-      (await s.query('core.liveShareHost.endedShares.list', {})).endedShares,
-  );
-}
-
-export function settleLiveShareHostEndedShareInDaemon(
-  shareId: string,
-): Promise<boolean> {
-  return onLiveShareSession(
-    async (s) =>
-      (
-        await s.instruction('core.liveShareHost.endedShares.settle', {
-          shareId,
-        })
-      ).settled,
   );
 }
 

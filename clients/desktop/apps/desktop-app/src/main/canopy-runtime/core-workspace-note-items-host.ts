@@ -1,10 +1,5 @@
 import { readFile, readdir, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
-import {
-  assertStorageWriteAllowed,
-  STORAGE_OWNERSHIP,
-} from '@canopy/core-runtime/storage';
 import type {
   WorkspaceNoteItem,
   WorkspaceNoteReadResponse,
@@ -23,6 +18,7 @@ import {
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { guardBotEntry } from '../bots/bot-entry-guard';
 import { isPathInside } from '../lib/path-safety';
+import { getWorkspaceNotesDir, getWorkspacePromptsDir } from '../lib/paths';
 import {
   assertCoworkItemWriteAllowed,
   forgetItemDate,
@@ -34,18 +30,28 @@ import {
   savePrompt as saveCoworkPrompt,
 } from '../lib/standalone-workspace-files';
 import {
+  deleteWorkspaceNote,
+  deleteWorkspacePrompt,
+  listWorkspaceNotes,
+  listWorkspacePrompts,
+  readWorkspaceNote,
+  readWorkspacePrompt,
+  saveWorkspaceNote,
+  saveWorkspacePrompt,
+  assertWorkspaceItemWriteAllowed,
+} from '../lib/workspace-items';
+import { isWorkEntryWorkspace } from '../lib/workspace-registry';
+import {
   createWorkspaceItemsCallSlot,
-  desktopWorkspaceItemScopeHost,
   workEntryHomeDir,
 } from './core-workspace-items-adapter';
 
 /*
- * The desktop host behind the `note` and `prompt` item kinds for Cowork and
- * Bot scopes (CAN-4735), whose store module stays their reader and writer;
- * this host maps its results onto host-free entries. A code workspace's notes
- * and prompts are the daemon's (CAN-9912): `withDaemonWorkspaceItems` sends
- * every request for them there, and this host refuses any that still reaches
- * it, so Electron main never writes them.
+ * The desktop host behind the `note` and `prompt` item kinds. The existing
+ * Code and Cowork store modules stay the readers and writers; this host maps
+ * their results onto host-free entries and runs the side effects the IPC
+ * channels ran (shared-container selection rewrites and publication), so
+ * every caller of the operations triggers them.
  */
 
 /** The `workspace-items:save-*` request fields the canonical params cannot carry. */
@@ -97,56 +103,32 @@ function isWorkEntry(scope: CoreWorkspaceItemAdmittedScope): boolean {
   return scope.scopeClass === 'workEntry';
 }
 
-/** The storage ownership row of each kind's code-workspace store. */
-const CODE_STORE = {
-  note: 'workspace_notes',
-  prompt: 'workspace_prompts',
-} as const satisfies Record<CoreWorkspaceTextItemKind, string>;
-
 /**
  * Storage ownership admission for a workspace's notes or prompts (CAN-4735),
  * before a write reads the store. Cowork items live in the Cowork folder, a
- * different store; a Bot's live in its home, admitted by neither yet. A code
- * workspace's store is the daemon's (CAN-9912), so its rows refuse main.
+ * different store; a Bot's live in its home, admitted by neither yet.
  */
 export function admitTextItemWrite(
   workspaceId: string,
   kind: CoreWorkspaceTextItemKind,
 ): void {
-  // The same classification the handlers and the daemon route use.
-  const scopeClass = desktopWorkspaceItemScopeHost.classify({
-    workspaceId,
-    worktreeId: null,
-  });
-  if (scopeClass === 'code')
-    assertStorageWriteAllowed(
-      CODE_STORE[kind],
-      'electron_main',
-      STORAGE_OWNERSHIP,
-    );
+  if (!isWorkEntryWorkspace(workspaceId)) assertWorkspaceItemWriteAllowed(kind);
   else if (!isBotProjectId(workspaceId)) assertCoworkItemWriteAllowed();
 }
 
-/** A code workspace's notes and prompts are served by the daemon, never here. */
-function servedByDaemon(kind: CoreWorkspaceTextItemKind): CanopyOperationError {
-  return new CanopyOperationError({
-    kind: 'capability_unavailable',
-    code: 'core.workspace.item.kindUnavailable',
-    message: `This workspace's ${folder(kind)} are kept by the background service.`,
-    retry: { kind: 'never' },
-  });
-}
-
-/** A Cowork or Bot scope's notes or prompts folder; a legacy chat-project ID resolves to its Cowork workspace. */
-function textItemStoreDir(
+/** The scope's notes or prompts folder; a legacy chat-project ID resolves to its Cowork workspace. */
+export function textItemStoreDir(
   scope: CoreWorkspaceItemAdmittedScope,
   kind: CoreWorkspaceTextItemKind,
 ): string {
-  if (!isWorkEntry(scope)) throw servedByDaemon(kind);
-  return getCoworkManagedSubdir(
-    workEntryHomeDir(scope.workspaceId),
-    folder(kind),
-  );
+  if (isWorkEntry(scope))
+    return getCoworkManagedSubdir(
+      workEntryHomeDir(scope.workspaceId),
+      folder(kind),
+    );
+  return kind === 'note'
+    ? getWorkspaceNotesDir(scope.workspaceId)
+    : getWorkspacePromptsDir(scope.workspaceId);
 }
 
 /** A Cowork note or prompt meta in the shape the channels return. */
@@ -179,6 +161,10 @@ async function legacyList(
   kind: CoreWorkspaceTextItemKind,
 ): Promise<WorkspaceNoteItem[]> {
   const { workspaceId } = scope;
+  if (!isWorkEntry(scope))
+    return kind === 'note'
+      ? listWorkspaceNotes(workspaceId)
+      : listWorkspacePrompts(workspaceId);
   const dir = textItemStoreDir(scope, kind);
   const metas =
     kind === 'note'
@@ -193,12 +179,15 @@ async function legacyRead(
   name: string,
 ): Promise<WorkspaceNoteReadResponse> {
   const { workspaceId } = scope;
-  const dir = textItemStoreDir(scope, kind);
+  if (!isWorkEntry(scope))
+    return kind === 'note'
+      ? readWorkspaceNote(workspaceId, name)
+      : readWorkspacePrompt(workspaceId, name);
   const { meta, content } =
     kind === 'note'
       ? await readCoworkNote(workspaceId, name)
       : await readCoworkPrompt(workspaceId, name);
-  return { meta: coworkItem(meta, dir), content };
+  return { meta: coworkItem(meta, textItemStoreDir(scope, kind)), content };
 }
 
 /** Changes with any write to or replacement of the file; null when unknown. */
@@ -266,6 +255,28 @@ async function saveCoworkItem(
       ? await saveCoworkNote(workspaceId, title, content, itemId)
       : await saveCoworkPrompt(workspaceId, title, content, itemId);
   return coworkItem(meta, textItemStoreDir(scope, kind));
+}
+
+async function saveCodeItem(
+  scope: CoreWorkspaceItemAdmittedScope,
+  kind: CoreWorkspaceTextItemKind,
+  { itemId, title, content, originWorktreeId }: TextItemWrite,
+): Promise<WorkspaceNoteItem> {
+  const request = {
+    workspaceId: scope.workspaceId,
+    title,
+    content,
+    ...(originWorktreeId !== null ? { originWorktreeId } : {}),
+  };
+  return kind === 'note'
+    ? saveWorkspaceNote({
+        ...request,
+        ...(itemId !== undefined ? { noteId: itemId } : {}),
+      })
+    : saveWorkspacePrompt({
+        ...request,
+        ...(itemId !== undefined ? { promptId: itemId } : {}),
+      });
 }
 
 /**
@@ -369,7 +380,9 @@ export const desktopWorkspaceTextItemsHost: CoreWorkspaceTextItemsHost = {
           content: input.content,
           originWorktreeId: input.originWorktreeId,
         };
-    const saved = await saveCoworkItem(scope, kind, request);
+    const saved = isWorkEntry(scope)
+      ? await saveCoworkItem(scope, kind, request)
+      : await saveCodeItem(scope, kind, request);
     if (call && legacy) call.saved = saved;
     return saved.id;
   },
@@ -377,14 +390,21 @@ export const desktopWorkspaceTextItemsHost: CoreWorkspaceTextItemsHost = {
     admitTextItemWrite(scope.workspaceId, kind);
   },
   async delete(scope, kind, name) {
-    const dir = textItemStoreDir(scope, kind);
-    const target = join(dir, `${name}.md`);
-    if (!isPathInside(dir, target)) throw new Error(`Invalid ${kind} id`);
-    // A custom Bot's delete runs its entry guard on the item first
-    // (CAN-7448); its items sit in its own home (CAN-7410).
-    await guardBotEntry(scope.workspaceId, [dir, target]);
-    await rm(target, { force: true });
-    await forgetItemDate(dir, name);
+    const { workspaceId } = scope;
+    if (isWorkEntry(scope)) {
+      const dir = textItemStoreDir(scope, kind);
+      const target = join(dir, `${name}.md`);
+      if (!isPathInside(dir, target)) throw new Error(`Invalid ${kind} id`);
+      // A custom Bot's delete runs its entry guard on the item first
+      // (CAN-7448); its items sit in its own home (CAN-7410).
+      await guardBotEntry(workspaceId, [dir, target]);
+      await rm(target, { force: true });
+      await forgetItemDate(dir, name);
+      return;
+    }
+    await (kind === 'note'
+      ? deleteWorkspaceNote(workspaceId, name)
+      : deleteWorkspacePrompt(workspaceId, name));
   },
 };
 

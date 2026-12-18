@@ -33,15 +33,6 @@ function repositoryKey(repoPath: string): string {
   return resolve(repoPath);
 }
 
-/**
- * Whether two repository paths name the same repository, by
- * {@link repositoryKey}'s rule. Every repository comparison repair makes
- * goes through it, so admission and the checks around each add agree.
- */
-export function sameRepositoryPath(a: string, b: string): boolean {
-  return repositoryKey(a) === repositoryKey(b);
-}
-
 /** One entry per distinct repository, in config order of each group's owner. */
 export function memberCheckouts(
   repos: readonly MemberCheckoutRepo[],
@@ -320,99 +311,4 @@ export function memberFolderExists(
     }
     return exists;
   };
-}
-
-export interface MemberCheckoutRepairTarget<Repo> {
-  dirName: string;
-  repo: Repo;
-  /**
-   * Each served member with its own folder, `repos/<id>`: it reads that
-   * folder while `dirName` is missing, and repair checks it whenever it
-   * exists (an earlier repair added one per member). `dirName` itself where
-   * the member has no other.
-   */
-  members: { repo: Repo; dirName: string }[];
-}
-
-/**
- * The `repos/` folders repair restores, each with the first of `repos` it
- * serves. With a usable creation record, each member's folder is the one
- * every reader resolves (`recordedMemberCheckoutDirName`), so a shared
- * checkout is added once; with none, as on develop, `repos/<id>` per member.
- */
-export function memberCheckoutRepairTargets<Repo extends MemberCheckoutRepo>(
-  configured: readonly ConfiguredMember[],
-  repos: readonly Repo[],
-  creation: unknown,
-): MemberCheckoutRepairTarget<Repo>[] {
-  const recorded = readRecordedCheckouts(creation);
-  if (recorded === undefined)
-    return repos.map((repo) => ({
-      dirName: repo.id,
-      repo,
-      members: [{ repo, dirName: repo.id }],
-    }));
-  const targets = new Map<string, MemberCheckoutRepairTarget<Repo>>();
-  for (const repo of repos) {
-    const dirName = recordedMemberCheckoutDirName(
-      configured,
-      repo.id,
-      recorded,
-    );
-    // Keyed by repository too, so a malformed record naming one folder for
-    // two repositories still fails at that folder rather than skipping one.
-    const key = JSON.stringify([dirName, repositoryKey(repo.repoPath)]);
-    const member = { repo, dirName: isValidId(repo.id) ? repo.id : dirName };
-    const target = targets.get(key);
-    if (target) target.members.push(member);
-    else targets.set(key, { dirName, repo, members: [member] });
-  }
-  return [...targets.values()];
-}
-
-/** The longest id the daemon's scope reader serves. */
-const MAX_SERVED_ID_LENGTH = 512;
-
-/**
- * Whether the daemon places every folder repair restores as the desktop does
- * (CAN-10303): each folder is a configured member's, made from that member's
- * repository. The daemon's add places a member checkout by its configured id
- * only, and its scope reader refuses a workspace with any member id it can't
- * serve, selected or not, so every configured id must be one it serves.
- */
-export function daemonPlacesRepairTargets(
-  configured: readonly {
-    readonly id: string;
-    readonly repoPath: string | null;
-  }[],
-  targets: readonly {
-    readonly dirName: string;
-    readonly repo: { readonly repoPath: string };
-    readonly members: readonly {
-      readonly dirName: string;
-      readonly repo: { readonly repoPath: string };
-    }[];
-  }[],
-): boolean {
-  if (
-    !configured.every(
-      (repo) => isValidId(repo.id) && repo.id.length <= MAX_SERVED_ID_LENGTH,
-    )
-  )
-    return false;
-  const byId = new Map(configured.map((repo) => [repo.id, repo.repoPath]));
-  const placed = (dirName: string, repoPath: string): boolean => {
-    const configuredPath = byId.get(dirName);
-    return (
-      typeof configuredPath === 'string' &&
-      sameRepositoryPath(configuredPath, repoPath)
-    );
-  };
-  return targets.every(
-    (target) =>
-      placed(target.dirName, target.repo.repoPath) &&
-      target.members.every((member) =>
-        placed(member.dirName, member.repo.repoPath),
-      ),
-  );
 }
