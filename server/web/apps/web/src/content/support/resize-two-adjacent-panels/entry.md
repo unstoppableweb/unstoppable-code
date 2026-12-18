@@ -31,7 +31,7 @@ Drag the divider between two panels to give one more room while keeping both vis
 
 ## If the divider is missing or stops moving
 
-If only one panel fills the area because you opened it in full screen, choose **Exit full screen** at the right end of the panel’s tab bar to bring the other panels back into view. Then look for the divider between the two panels you want to resize.
+If only one panel fills the area because you opened it in full screen, choose **Exit full screen** at the right end of the panel's tab bar to bring the other panels back into view. Then look for the divider between the two panels you want to resize.
 
 A divider can stop moving when a panel reaches its size limit. If you still need more room, try making the app window wider for panels that sit side by side or taller for panels that are stacked. Then try the same divider again.
 

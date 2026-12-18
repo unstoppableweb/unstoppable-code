@@ -35,6 +35,15 @@ export const CORE_ORG_PROJECT_CATALOG_GRANTS = {
   write: 'core.orgProject.catalog.write',
 } as const;
 
+/**
+ * Proven-peer-only grant for `core.orgProject.folder.inspect` (CAN-9912):
+ * params carry a host folder path, so only the launching desktop's proven peer
+ * holds it; windows and attached peers never do.
+ */
+export const CORE_ORG_PROJECT_FOLDER_INSPECTION_GRANTS = {
+  read: 'core.orgProject.folderInspection.read',
+} as const;
+
 export const CORE_ORG_PROJECT_CATALOG_MAX_PROJECTS = 10_000;
 
 const installId = z.string().min(1).max(256);
@@ -158,5 +167,115 @@ export const CORE_ORG_PROJECT_CATALOG_STREAM_DEFINITIONS =
       end: CanopyStreamEndSchema.extend({
         error: CoreOrgProjectCatalogErrorSchema.nullable(),
       }),
+    }),
+  });
+
+/** Wire repository label: no path separators, drive prefixes, or control characters. */
+export const CORE_ORG_PROJECT_FOLDER_REPOSITORY_LABEL_PATTERN =
+  /^(?![A-Za-z]:)[^/\\\p{Cc}]+$/u;
+export const CORE_ORG_PROJECT_FOLDER_MAX_REFUSED_REPOSITORIES = 1000;
+export const CORE_ORG_PROJECT_FOLDER_MAX_REPOSITORY_LABEL_LENGTH = 1024;
+
+export const CoreOrgProjectFolderInspectParamsSchema = z.strictObject({
+  organizationId: z.string().min(1).max(512),
+  path: z.string().min(1).max(32768),
+});
+export type CoreOrgProjectFolderInspectParams = z.output<
+  typeof CoreOrgProjectFolderInspectParamsSchema
+>;
+
+/** Path-free classification of a folder chosen for an organization project. */
+export const CoreOrgProjectFolderInspectResultSchema = z.discriminatedUnion(
+  'kind',
+  [
+    z.strictObject({ kind: z.literal('cowork') }),
+    z.strictObject({
+      kind: z.literal('code'),
+      target: z.union([
+        z.literal('new'),
+        z.strictObject({
+          projectId: z.string().min(1).max(512),
+          projectName: z.string().max(1024),
+        }),
+      ]),
+      repository: z
+        .strictObject({
+          host: z.literal('github.com'),
+          owner: z.string().min(1).max(512),
+          name: z.string().min(1).max(512),
+        })
+        .nullable(),
+      personalWorkspaceId: z.string().min(1).max(512).optional(),
+    }),
+    z.strictObject({
+      kind: z.literal('multi-repo'),
+      repositoryCount: z.number().int().min(1).max(10_000),
+      personalWorkspaceId: z.string().min(1).max(512).optional(),
+    }),
+    z.strictObject({
+      kind: z.literal('refused'),
+      reason: z.enum([
+        'inside-repo',
+        'linked-worktree',
+        'multi-repo',
+        'already-org-project',
+        'overlaps-project',
+        'app-data-folder',
+        'no-access',
+        'ambiguous',
+        'unreadable',
+        'outside-organization',
+      ]),
+      repositories: z
+        .array(
+          z
+            .string()
+            .min(1)
+            .max(CORE_ORG_PROJECT_FOLDER_MAX_REPOSITORY_LABEL_LENGTH)
+            .regex(CORE_ORG_PROJECT_FOLDER_REPOSITORY_LABEL_PATTERN),
+        )
+        .max(CORE_ORG_PROJECT_FOLDER_MAX_REFUSED_REPOSITORIES)
+        .optional(),
+    }),
+  ],
+);
+export type CoreOrgProjectFolderInspectResult = z.output<
+  typeof CoreOrgProjectFolderInspectResultSchema
+>;
+
+/**
+ * Filters `refused.repositories` at the wire boundary so labels containing
+ * path separators, control characters, or disallowed length are omitted
+ * (dropping `repositories` when none remain) rather than failing wire
+ * validation and masking an `outside-organization` refusal as `internal`.
+ */
+export function toWireOrgProjectFolderInspectResult(
+  result: CoreOrgProjectFolderInspectResult,
+): CoreOrgProjectFolderInspectResult {
+  if (result.kind !== 'refused' || result.repositories === undefined) {
+    return result;
+  }
+  const repositories = result.repositories
+    .filter(
+      (label): boolean =>
+        label.length > 0 &&
+        label.length <= CORE_ORG_PROJECT_FOLDER_MAX_REPOSITORY_LABEL_LENGTH &&
+        CORE_ORG_PROJECT_FOLDER_REPOSITORY_LABEL_PATTERN.test(label),
+    )
+    .slice(0, CORE_ORG_PROJECT_FOLDER_MAX_REFUSED_REPOSITORIES);
+  if (repositories.length === 0) {
+    return { kind: 'refused', reason: result.reason };
+  }
+  return { kind: 'refused', reason: result.reason, repositories };
+}
+
+export const CORE_ORG_PROJECT_FOLDER_INSPECTION_QUERY_DEFINITIONS =
+  defineCanopyQueryRegistry('core', {
+    'core.orgProject.folder.inspect': defineCanopyQuery({
+      ...common,
+      idempotency: 'inherent',
+      requiredGrants: [CORE_ORG_PROJECT_FOLDER_INSPECTION_GRANTS.read],
+      params: CoreOrgProjectFolderInspectParamsSchema,
+      result: CoreOrgProjectFolderInspectResultSchema,
     }),
   });

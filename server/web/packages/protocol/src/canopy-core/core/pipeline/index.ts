@@ -10,3 +10,4 @@ export * from './cloud-run-start';
 export * from './definition-revisions';
 export * from './projects';
 export * from './packages';
+export * from './preferences';

@@ -18,7 +18,8 @@
 
 import 'server-only';
 import {
-  deliverBotTriggers,
+  createBotTriggerReconnectWake,
+  deliverBotTriggersOnWake,
   sweepBotTriggerOutbox,
   type BotTriggerAdmission,
   type BotTriggerDeliveryDeps,
@@ -153,7 +154,38 @@ async function productionDeps(): Promise<BotTriggerDeliveryDeps> {
 
 /** A delivery pass for one account, as the receivers' wakes run it. */
 export async function deliverQueuedBotTriggers(userId: number): Promise<void> {
-  await deliverBotTriggers(await productionDeps(), userId);
+  await deliverBotTriggersOnWake(await productionDeps(), userId);
+}
+
+let reconnectWake: ((userIds: readonly number[]) => Promise<void>) | null =
+  null;
+
+/**
+ * The passes a relay computer-connected notice asks for (CAN-10425), as its
+ * route runs them after answering. One queue per process.
+ */
+export async function wakeBotTriggersOnReconnect(
+  userIds: readonly number[],
+): Promise<void> {
+  if (reconnectWake === null) {
+    const [
+      { loggerFor },
+      { forgetObservedComputers },
+      { PRISMA_BOT_TRIGGER_DELIVERY_STORE },
+    ] = await Promise.all([
+      import('@/lib/logger'),
+      import('@/lib/mcp-server/remotes/direct/runtime'),
+      import('@/lib/bot-triggers/delivery-store'),
+    ]);
+    const logger = loggerFor('bot-trigger-delivery');
+    reconnectWake ??= createBotTriggerReconnectWake({
+      store: PRISMA_BOT_TRIGGER_DELIVERY_STORE,
+      forgetPresence: forgetObservedComputers,
+      run: deliverQueuedBotTriggers,
+      log: (event, fields) => logger.info(event, fields),
+    });
+  }
+  await reconnectWake(userIds);
 }
 
 /**

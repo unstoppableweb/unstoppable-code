@@ -6,7 +6,7 @@ import type {
   SharedPlanDetail,
 } from '@canopy/protocol/plans';
 import type { CurrentCanopyApiUser } from '@/lib/canopy-api-auth';
-import { getCanopyApiUserForWebSession } from '@/lib/plans/plan-web-session';
+import { resolveGatedWebSessionViewer } from '@/lib/plans/plan-web-session';
 import {
   createPlanCommentThread,
   replyToPlanCommentThread,
@@ -30,6 +30,11 @@ export interface PlanCommentActionResult {
    * state and stops refetching.
    */
   notFound?: true;
+  /**
+   * The viewer's two-factor proof has expired (CAN-10296): nothing was read or
+   * written. The view reloads, so the protected route asks them to verify.
+   */
+  twoFactorRequired?: true;
 }
 
 // The failures `toResult` maps onto a user-facing message below: deliberate
@@ -49,20 +54,47 @@ function isMappedActionError(
   );
 }
 
+const TWO_FACTOR_REQUIRED = Symbol('two-factor-required');
+
+// The protected route's gate, in its order (resolveGatedWebSessionViewer): a
+// session, an ACTIVE non-guest account, then the two-factor proof. The plan
+// stream applies the same.
 function withUser<T>(
   fn: (user: CurrentCanopyApiUser) => Promise<T>,
-): Promise<T | null> {
+): Promise<T | null | typeof TWO_FACTOR_REQUIRED> {
   return withServerActionLog(
     'plans/actions',
     async () => {
-      const user = await getCanopyApiUserForWebSession(await headers());
-      if (!user) {
-        return null;
+      const viewer = await resolveGatedWebSessionViewer(await headers());
+      switch (viewer.status) {
+        case 'signed-out':
+          return null;
+        case 'two-factor-required':
+          return TWO_FACTOR_REQUIRED;
+        case 'ok':
+          return fn(viewer.user);
       }
-      return fn(user);
     },
     { isExpected: isMappedActionError },
   );
+}
+
+/** Runs one plan action for the session's viewer and maps its outcome. */
+async function runAction(
+  fn: (user: CurrentCanopyApiUser) => Promise<SharedPlanDetail>,
+): Promise<PlanCommentActionResult> {
+  try {
+    const detail = await withUser(fn);
+    if (detail === TWO_FACTOR_REQUIRED) {
+      return { ok: false, twoFactorRequired: true };
+    }
+    if (detail === null) {
+      return { ok: false, error: 'You are not signed in' };
+    }
+    return toResult(detail);
+  } catch (error) {
+    return toResult(null, error);
+  }
 }
 
 function toResult(
@@ -94,17 +126,9 @@ export async function createPlanCommentThreadAction(
   body: string,
   anchor?: PlanCommentAnchor,
 ): Promise<PlanCommentActionResult> {
-  try {
-    const detail = await withUser((user) =>
-      createPlanCommentThread(user, planId, { body, anchor }),
-    );
-    if (detail === null) {
-      return { ok: false, error: 'You are not signed in' };
-    }
-    return toResult(detail);
-  } catch (error) {
-    return toResult(null, error);
-  }
+  return runAction((user) =>
+    createPlanCommentThread(user, planId, { body, anchor }),
+  );
 }
 
 /** Server action: reply to an existing comment thread from the web. */
@@ -113,17 +137,9 @@ export async function replyToPlanCommentThreadAction(
   threadId: string,
   body: string,
 ): Promise<PlanCommentActionResult> {
-  try {
-    const detail = await withUser((user) =>
-      replyToPlanCommentThread(user, planId, threadId, body),
-    );
-    if (detail === null) {
-      return { ok: false, error: 'You are not signed in' };
-    }
-    return toResult(detail);
-  } catch (error) {
-    return toResult(null, error);
-  }
+  return runAction((user) =>
+    replyToPlanCommentThread(user, planId, threadId, body),
+  );
 }
 
 /**
@@ -134,15 +150,7 @@ export async function replyToPlanCommentThreadAction(
 export async function refreshSharedPlanDetailAction(
   planId: string,
 ): Promise<PlanCommentActionResult> {
-  try {
-    const detail = await withUser((user) => getSharedPlan(user, planId));
-    if (detail === null) {
-      return { ok: false, error: 'You are not signed in' };
-    }
-    return toResult(detail);
-  } catch (error) {
-    return toResult(null, error);
-  }
+  return runAction((user) => getSharedPlan(user, planId));
 }
 
 /** Server action: open or resolve a comment thread from the web. */
@@ -151,15 +159,7 @@ export async function setPlanCommentThreadStatusAction(
   threadId: string,
   status: 'open' | 'resolved',
 ): Promise<PlanCommentActionResult> {
-  try {
-    const detail = await withUser((user) =>
-      setPlanCommentThreadStatus(user, planId, threadId, status),
-    );
-    if (detail === null) {
-      return { ok: false, error: 'You are not signed in' };
-    }
-    return toResult(detail);
-  } catch (error) {
-    return toResult(null, error);
-  }
+  return runAction((user) =>
+    setPlanCommentThreadStatus(user, planId, threadId, status),
+  );
 }

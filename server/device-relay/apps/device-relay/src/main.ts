@@ -1,4 +1,5 @@
 import { safeErrorMeta } from '@canopy/backend-logging';
+import { deviceRelayComputerConnectedUrl } from '@canopy/protocol/device-relay';
 
 import { parseDeviceRelayEnvironment } from './config';
 import { createLogger, type Logger } from './logger';
@@ -25,7 +26,13 @@ export async function main(
     maxConnectionAgeMs: config.maxConnectionAgeMs,
     ...(config.revocations === undefined
       ? {}
-      : { revocations: config.revocations }),
+      : {
+          revocations: config.revocations,
+          computerConnected: {
+            url: deviceRelayComputerConnectedUrl(config.revocations.url),
+            secret: config.revocations.secret,
+          },
+        }),
     liveShareEnabled: config.liveShareEnabled,
     logger,
   });

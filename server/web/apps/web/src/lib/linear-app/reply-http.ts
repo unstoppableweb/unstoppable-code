@@ -12,9 +12,11 @@
 import 'server-only';
 import {
   BotTriggerReplyRequestSchema,
+  botIconAvatarPath,
   type BotTriggerReplyOutcome,
   type BotTriggerReplyResult,
 } from '@canopy/protocol/bots/bot-trigger-reply';
+import { botIconAvatarPng } from '@/lib/bots/bot-icon-avatar';
 import {
   getCurrentCanopyApiUser,
   isGuestPrincipal,
@@ -23,7 +25,7 @@ import { isBotTriggersEnabledFor } from '@/lib/feature-flags/bot-triggers';
 import { jsonError } from '@/lib/session-user';
 import { parseJsonBody } from '@/lib/teams/route-support';
 import { getLinearAppToken } from './app-token';
-import { readLinearAppConfig } from './config';
+import { linearAppWebOrigin, readLinearAppConfig } from './config';
 import { postLinearReply, type LinearReplyDeps } from './reply';
 
 const NO_STORE = { 'cache-control': 'private, no-store' } as const;
@@ -65,6 +67,14 @@ const PRISMA_REPLY_DEPS: LinearReplyDeps = {
       select: { id: true },
     })) !== null,
   token: (organizationId) => getLinearAppToken(organizationId),
+  // The picture the route serves for the pair, drawn here first so a URL
+  // goes out only for one that draws.
+  iconUrl: async (icon) => {
+    const origin = linearAppWebOrigin();
+    if (origin === null) return null;
+    await botIconAvatarPng(icon);
+    return `${origin}${botIconAvatarPath(icon)}`;
+  },
   fetch: (input, init) => fetch(input, init),
 };
 
@@ -121,5 +131,5 @@ export async function handleLinearReplyPost(
   const input = BotTriggerReplyRequestSchema.safeParse(body.body);
   if (!input.success) return jsonError(400, 'Send one reply.');
   if (!replyCallAllowed(user.id)) return answer('too_many_requests');
-  return answer(await postLinearReply(user.id, input.data, PRISMA_REPLY_DEPS));
+  return answer(await postLinearReply(user, input.data, PRISMA_REPLY_DEPS));
 }

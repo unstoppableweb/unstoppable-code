@@ -2,7 +2,7 @@
 title: 'Update the app'
 description: 'Install updates from the sidebar prompt, choose when the app restarts, check for a new version in Settings, and retry a failed update.'
 date: 2026-10-05
-updated: 2026-11-11
+updated: 2026-12-17
 author: aaron-quirk
 category: troubleshooting
 keywords:
@@ -33,17 +33,21 @@ Restarting closes the app, so let running work finish first, or queue the update
 
 ## Check for updates yourself
 
-1. Open **Settings** and go to **General**.
-2. In the **Updates** section, find the **Version** row. It shows the version you have now.
+1. Open **Settings**. Under **System**, select **About**.
+2. In the **Version and updates** section, find the **Version** row. It shows the version you have now.
 3. Select **Check for updates**.
 
 The app tells you when it is up to date. When an update is ready to install, an **Update ready** row appears below it with **Install when idle** and **Restart to update**.
 
-![The Updates section of General settings with the Version row, a Check for updates button, and the Download updates automatically switch turned on](/support/troubleshooting/update-the-app/updates-settings.png)
-
 ## Choose whether updates download automatically
 
-In the same **Updates** section, **Download updates automatically** is on by default. Turn it off if you would rather confirm each download. The sidebar then shows **Update available** and waits for you.
+In the same **Version and updates** section, the **Automatic updates** menu sets what happens when a new version is out:
+
+- **Download and notify** downloads the update in the background, then shows **Restart to update**. This is the default.
+- **Notify only** checks for updates but waits for you. The sidebar shows **Update available**, and the download starts when you select it.
+- **Off** checks only when you select **Check for updates**.
+
+On Linux, the menu offers **Notify only** and **Off**, because you update through your package manager or the [download page](/download).
 
 ## If you installed with Homebrew
 
@@ -57,7 +61,7 @@ brew upgrade --cask --greedy unstoppableweb/tap/unstoppable-code
 
 If the sidebar shows **Update failed**, select it to try again. To see what went wrong, hold the pointer over the prompt.
 
-If it fails again, check your internet connection, then select **Check for updates** in **Settings**. You can also download the latest build from the [download page](/download).
+If it fails again, check your internet connection, then select **Check for updates** in **Settings** under **About**. You can also download the latest build from the [download page](/download).
 
 Still stuck? [Contact support](/support/troubleshooting/contact-support).
 

@@ -1,7 +1,8 @@
 ---
 title: 'Choose which harness runs a model'
-description: 'Pick whether Claude, Codex, or Cursor runs a model, set the default for each model in Settings, and switch a chat that has already started.'
+description: 'Pick whether Claude, Codex, or another harness runs a model from the model picker or your AI gateway settings, and switch a chat that has started.'
 date: 2026-11-03
+updated: 2026-12-17
 author: drew-steadman
 category: agents-and-models
 keywords:
@@ -14,11 +15,11 @@ heroImage: /support/agents-and-models/choose-which-harness-runs-a-model/hero.png
 draft: false
 ---
 
-A harness is the agent program that runs a model and its tools: Claude, Codex, or Cursor. Some models can run on more than one harness. For example, many hosted models that run on AI credits can run on Claude or on Codex. You choose the harness for each model, and you can carry a Claude chat over to Codex, or a Codex chat over to Claude.
+A harness is the agent program that runs a model and its tools, such as Claude, Codex, Cursor, GitHub Copilot, OpenCode, or Antigravity. Some models can run on more than one harness. For example, many hosted models that run on AI credits can run on Claude or on Codex. You choose the harness for each model, and you can move a chat that has started to another harness.
 
 ## Before you start
 
-- To use the Cursor harness, connect Cursor first. See [Connect your AI models](/support/agents-and-models/connect-claude-codex-or-a-local-model).
+- To use a harness other than Claude or Codex, connect it first in **Settings** under **Providers**. See [Connect your AI models](/support/agents-and-models/connect-claude-codex-or-a-local-model).
 
 ## Change the harness from the model picker
 
@@ -26,30 +27,36 @@ A harness is the agent program that runs a model and its tools: Claude, Codex, o
 2. Hover over the model. The harness icon at the right of its row turns into **•••**. Select it.
 3. Under **Harness**, choose the harness that should run the model.
 
-The choice is saved for that model, so new chats that use it start on the harness you picked. The same menu can also show **Usage billing**, where you choose whether this chat runs on your subscription or on **AI Credits**.
+The choice is saved for that model, so new chats that use it start on the harness you picked. The same menu can also show **Usage billing**, where you choose whether this chat runs on your subscription or on **AI Credits**. For a model that can run on one harness only, the menu has no **Harness** choice, and it opens only when it can offer **Usage billing**.
 
-## Set the default harness for each model
+Settings has no separate page for default harnesses. The model picker is where you set them.
 
-1. Open **Settings** and go to **Default harness**, in the **Agents** group.
-2. Each column is a harness: **Claude**, **Codex**, and **Cursor**. Each model sits in the column of the harness that runs it.
-3. Drag a model to another column. Or hover over it, select **•••**, and choose **Move to Claude**, **Move to Codex**, or **Move to Cursor**.
+## Set the harness for an AI gateway model
 
-To go back to the recommended harness, choose **Reset to recommended** in the same menu. A model with a lock beside it can run on one harness only, and its tooltip says which one, such as **Managed by Claude**.
+Models from your AI gateway run on Claude or Codex. To change one:
 
-Chats you've already started keep the harness they started with. Your change applies to new chats.
+1. Open **Settings** and select **AI gateway** under **Personal**, or under your organization's name for its gateway.
+2. Under **Models**, select **Edit** on the model.
+3. Under **Harness**, choose **Claude** or **Codex**, then select **Save**.
+
+See [Connect an AI gateway](/support/agents-and-models/connect-an-ai-gateway).
 
 ## Switch a chat that has already started
 
-Before a chat's first message, you can pick any model. After that, the chat is tied to its harness, so a different harness means a new chat.
+Before a chat's first message, you can pick any model. After that, picking a model that needs another harness depends on the harness:
 
-**Between Claude and Codex.** When you pick a model that needs the other harness, the app asks whether to start a new chat with the model you picked. Select **Start new chat**. The new chat gets a summary of what you've done so far. Your files aren't changed, and the old chat stays open.
+**Claude, Codex, Cursor, GitHub Copilot, and Antigravity.** The app asks **Switch this chat to** followed by the model's name. Select **Switch chat** to keep the chat: the new model picks up the conversation so far. Your files aren't changed.
+
+**Between Claude and Codex**, the same dialog also offers **Start new chat**. The new chat gets a summary of what you've done so far, and the old chat stays open.
+
+**OpenCode and local models.** These can't take over a started chat. The app asks, for example, **Start a new chat with the Claude harness?** Select **Start a new chat** to begin fresh. The old chat stays as it is. Some OpenCode models are unavailable in a started chat, and the picker says "Start a new chat to change its execution harness."
 
 Wait for the agent to finish its turn and for any queued messages to send before you switch. If the agent is still working, the picker explains what to finish first.
 
-**Cursor and local models.** A summary can't be carried to or from Cursor or Ollama. When you pick a model that needs a different harness, the app asks, for example, **Start a new chat with the Claude harness?** Select **Start a new chat** to begin fresh. The old chat stays as it is.
+A model on the same harness, such as a Codex model on your AI gateway in a Codex chat, switches without asking. For long Codex chats, a new chat can be safer. See [Move a chat to another provider](/support/agents-and-models/move-a-chat-to-another-provider).
 
 ## Next steps
 
-- [Choose a model and effort level](/support/agents-and-models/choose-a-model-and-effort)
+- [Move a chat to another provider](/support/agents-and-models/move-a-chat-to-another-provider)
 - [Set default models](/support/agents-and-models/set-default-models)
 - [Connect your AI models](/support/agents-and-models/connect-claude-codex-or-a-local-model)

@@ -55,7 +55,7 @@ With Waku, the free path is the GPL build plus whatever free tier your installed
 
 ## Teams
 
-The Unstoppable Code support article [Invite your team](https://unstoppable.ai/support/accounts-and-billing/invite-your-team) describes creating a team from Personal, bringing projects into it, and inviting teammates by email. Organization admins can manage spend from there. The app itself stays free; team cost shows up where the models do, usually through credits or provider accounts.
+The Unstoppable Code support article [Invite your team](https://unstoppable.ai/support/remote-and-teams/invite-your-team) describes creating a team from Personal, bringing projects into it, and inviting teammates by email. Organization admins can manage spend from there. The app itself stays free; team cost shows up where the models do, usually through credits or provider accounts.
 
 Waku's pinned sources describe one-person installs. There is no Waku account or Waku-hosted team layer in the README or docs at the pin. A team using Waku each installs the app, each authenticates their own agent CLIs, and each pays those vendors as individuals or through whatever shared billing the vendor offers.
 
@@ -77,7 +77,7 @@ Pick Waku if you want the app's source under GPLv3, you are fine standing up you
 
 - [Is Unstoppable Code free?](https://unstoppable.ai/support/accounts-and-billing/is-unstoppable-code-free) (checked 2026-12-10)
 - [Connect Claude, Codex, or a local model](https://unstoppable.ai/support/agents-and-models/connect-claude-codex-or-a-local-model) (checked 2026-12-10)
-- [Invite your team](https://unstoppable.ai/support/accounts-and-billing/invite-your-team) (checked 2026-12-10)
+- [Invite your team](https://unstoppable.ai/support/remote-and-teams/invite-your-team) (checked 2026-12-10)
 - [Waku README at pinned commit 10bcd72](https://github.com/egoist/waku/blob/10bcd728c9b2f07d664cfece3c8c870d3418ddd2/README.md) (checked 2026-12-10)
 - [GPLv3 LICENSE at pinned commit](https://github.com/egoist/waku/blob/10bcd728c9b2f07d664cfece3c8c870d3418ddd2/LICENSE) (checked 2026-12-10)
 - [Provider runtime docs at pinned commit](https://github.com/egoist/waku/blob/10bcd728c9b2f07d664cfece3c8c870d3418ddd2/docs/providers.md) (checked 2026-12-10)

@@ -6,8 +6,4 @@ export type RuntimeState =
   | 'error'
   | 'unknown';
 
-export type ProjectChatAddress = {
-  projectId: string;
-  taskId: string;
-  chatId: string;
-};
+export type { ProjectChatAddress } from '@canopy/protocol/app-advisor-watchers/chat-watchers';

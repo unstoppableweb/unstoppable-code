@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { VoiceDeliveryCueSchema } from './speech';
 
 /**
  * `core.voice.agent.*` and `core.voice.handoff.*` (CAN-8468): voice mode's
@@ -81,6 +82,11 @@ export type VoiceAgentReplyParams = z.output<
 export const VoiceAgentReplySchema = z.strictObject({
   say: SpokenTextSchema,
   handoff: VoiceAgentHandoffSchema.nullable(),
+  /**
+   * How `say` opens: a delivery cue for the cloud voice, which the host
+   * passes with the first phrase. `say` itself never carries markup.
+   */
+  delivery: VoiceDeliveryCueSchema.optional(),
 });
 export type VoiceAgentReply = z.output<typeof VoiceAgentReplySchema>;
 

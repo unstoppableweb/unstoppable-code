@@ -99,6 +99,8 @@ export interface CanopyFramedConnection {
   send(
     message: CanopyJsonRpcMessage,
     options?: {
+      /** Synchronous handoff after local checks. A throw prevents the write. */
+      readonly beforeWrite?: () => void;
       readonly headers?: Readonly<Record<string, string>>;
       readonly background?: boolean;
       readonly keepalive?: boolean;

@@ -25,7 +25,10 @@ import {
   DeviceRelayTokenClaimsSchema,
   encodeDeviceRelayDataFrame,
   DEVICE_RELAY_FEATURE_LIVE_SHARE,
+  DEVICE_RELAY_LIVE_SHARE_MAX_FRAME_BYTES,
   DEVICE_RELAY_LIVE_SHARE_MAX_PAYLOAD_BYTES,
+  DEVICE_RELAY_MAX_DATA_PAYLOAD_BYTES,
+  DEVICE_RELAY_MAX_FRAME_BYTES,
   decodeDeviceRelayLiveShareDataFrame,
   encodeDeviceRelayLiveShareDataFrame,
   type DeviceRelayDeviceInfo,
@@ -2233,6 +2236,150 @@ describe('device relay revoked tokens', () => {
   }, 40_000);
 });
 
+// CAN-10425: a controllable desktop registering tells the web app, so Bot
+// trigger events queued while it was away are delivered right away.
+describe('computer connected notices', () => {
+  const NOTICE_URL =
+    'https://web.example.test/api/internal/device-relay/computer-connected';
+  const NOTICE_SECRET = 's'.repeat(40);
+
+  interface NoticePost {
+    url: string;
+    authorization: string | null;
+    body: unknown;
+  }
+
+  function noticeSink(status = 202): {
+    posts: NoticePost[];
+    fetch: typeof fetch;
+  } {
+    const posts: NoticePost[] = [];
+    const fetch = (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ): Promise<Response> => {
+      posts.push({
+        url:
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url,
+        authorization: new Headers(init?.headers).get('authorization'),
+        body:
+          typeof init?.body === 'string' ? JSON.parse(init.body) : undefined,
+      });
+      return Promise.resolve(new Response(null, { status }));
+    };
+    return { posts, fetch };
+  }
+
+  it('names each account whose controllable desktop registers or replaces its socket, batched, and never other devices or user ids in logs', async () => {
+    const sink = noticeSink();
+    const relay = await startRelay({
+      computerConnected: {
+        url: NOTICE_URL,
+        secret: NOTICE_SECRET,
+        fetch: sink.fetch,
+        // Wide enough for every connect below to land in one batch.
+        flushMs: 2_000,
+      },
+    });
+    const computer = createTestDevice('Computer');
+    await connect(relay.port, 'user-1', computer);
+    await connect(relay.port, 'user-1', createTestDevice('Second computer'));
+    await connect(relay.port, 'user-2', createTestDevice('Other computer'));
+    // Not a computer web can deliver to: no notice.
+    await connect(relay.port, 'user-3', {
+      ...createTestDevice('Phone'),
+      kind: 'mobile',
+    });
+    await connect(relay.port, 'user-4', {
+      ...createTestDevice('Hosted'),
+      kind: 'hosted',
+      acceptsRemoteControl: false,
+    });
+    await connect(relay.port, 'user-5', {
+      ...createTestDevice('Locked computer'),
+      acceptsRemoteControl: false,
+    });
+    await waitFor(() => sink.posts.length > 0);
+    await delay(200);
+    expect(sink.posts).toEqual([
+      {
+        url: NOTICE_URL,
+        authorization: `Bearer ${NOTICE_SECRET}`,
+        body: { userIds: ['user-1', 'user-2'] },
+      },
+    ]);
+
+    // The computer comes back on a new socket while the old one lingers.
+    await connect(relay.port, 'user-1', computer);
+    await waitFor(() => sink.posts.length > 1);
+    expect(sink.posts[1].body).toEqual({ userIds: ['user-1'] });
+    const logged = JSON.stringify(relay.logger.entries);
+    expect(logged).not.toContain('user-1');
+    expect(logged).not.toContain(NOTICE_SECRET);
+  });
+
+  it('logs a refused notice without retrying it, and main points it at the revocations sibling', async () => {
+    const sink = noticeSink(503);
+    const relay = await startRelay({
+      computerConnected: {
+        url: NOTICE_URL,
+        secret: NOTICE_SECRET,
+        fetch: sink.fetch,
+        flushMs: 20,
+      },
+    });
+    await connect(relay.port, 'user-1', createTestDevice('Computer'));
+    await waitFor(() => sink.posts.length > 0);
+    await delay(100);
+    expect(sink.posts).toHaveLength(1);
+    expect(JSON.stringify(relay.logger.entries)).toContain(
+      'device relay computer connected notice refused',
+    );
+
+    const requests: { method?: string; url?: string }[] = [];
+    const web = createServer((request, response) => {
+      requests.push({ method: request.method, url: request.url });
+      response.statusCode = request.method === 'POST' ? 202 : 200;
+      response.setHeader('content-type', 'application/json');
+      response.end(
+        request.method === 'POST'
+          ? ''
+          : JSON.stringify({ revocations: [], nextAfter: null }),
+      );
+    });
+    await new Promise<void>((resolve) =>
+      web.listen(0, '127.0.0.1', () => resolve()),
+    );
+    try {
+      const address = web.address();
+      if (address === null || typeof address === 'string')
+        throw new Error('no port');
+      const started = await main(
+        {
+          DEVICE_RELAY_TOKEN_SECRET: TEST_TOKEN_SECRET,
+          PORT: '0',
+          DEVICE_RELAY_REVOCATIONS_URL: `http://127.0.0.1:${address.port}/api/internal/device-relay/revocations`,
+          DEVICE_RELAY_REVOCATIONS_SECRET: NOTICE_SECRET,
+        },
+        { on: () => undefined },
+        createMemoryLogger(),
+      );
+      servers.push(started);
+      await connect(started.port, 'user-9', createTestDevice('Computer'));
+      await waitFor(() => requests.some((r) => r.method === 'POST'));
+      expect(requests.find((r) => r.method === 'POST')?.url).toBe(
+        '/api/internal/device-relay/computer-connected',
+      );
+    } finally {
+      await new Promise<void>((resolve) => web.close(() => resolve()));
+    }
+  }, 20_000);
+});
+
 // CAN-10166: live share is the relay's one cross-account route. A viewer's
 // socket, opened with a token minted for one grant, reaches only the host
 // device that grant names, and only while that host advertises live share.
@@ -2518,6 +2665,77 @@ describe('live share viewers', () => {
       type: 'peer.offline',
       deviceId: hostDevice.deviceId,
     });
+  });
+
+  it('carries a full data payload both ways between a host and its viewer, and refuses a larger one without closing anyone', async () => {
+    // One byte of extra socket room, so the host's oversized live-share
+    // frame reaches the relay's own payload check instead of the socket limit.
+    const relay = await startLiveShareRelay(undefined, {
+      limits: { maxFrameBytes: DEVICE_RELAY_LIVE_SHARE_MAX_FRAME_BYTES + 1 },
+    });
+    const hostDevice = createTestDevice('Owner host');
+    const ownerLaptop = createTestDevice('Owner laptop');
+    const viewerDevice = createTestDevice('Viewer desktop');
+    const host = await connectHost(relay.port, 'owner-1', hostDevice);
+    const laptop = await connect(relay.port, 'owner-1', ownerLaptop);
+    const viewer = await connectViewer(relay.port, 'viewer-1', viewerDevice, {
+      grantId: GRANT,
+      hostUserId: 'owner-1',
+      hostDeviceId: hostDevice.deviceId,
+    });
+    await host.client.next('live-share.peer.online');
+    // A desktop's largest sealed session fragment fills an ordinary frame,
+    // so the host's live-share frame carrying it is over 64 KiB.
+    const full = payloadOf(DEVICE_RELAY_MAX_DATA_PAYLOAD_BYTES, 4);
+    expect(DEVICE_RELAY_LIVE_SHARE_MAX_PAYLOAD_BYTES).toBe(full.byteLength);
+
+    host.client.sendBinary(
+      encodeDeviceRelayLiveShareDataFrame(GRANT, viewerDevice.deviceId, full),
+    );
+    const atViewer = await viewer.client.nextBinary();
+    expect(atViewer.byteLength).toBe(DEVICE_RELAY_MAX_FRAME_BYTES);
+    expect(decodeDeviceRelayDataFrame(atViewer)).toEqual({
+      deviceId: hostDevice.deviceId,
+      payload: full,
+    });
+    viewer.client.sendBinary(
+      encodeDeviceRelayDataFrame(hostDevice.deviceId, full),
+    );
+    const atHost = await host.client.nextBinary();
+    expect(atHost.byteLength).toBe(DEVICE_RELAY_LIVE_SHARE_MAX_FRAME_BYTES);
+    expect(decodeDeviceRelayLiveShareDataFrame(atHost)).toEqual({
+      grantId: GRANT,
+      deviceId: viewerDevice.deviceId,
+      payload: full,
+    });
+
+    // One byte more is refused as malformed on every leg (the host's
+    // live-share frame, the viewer's frame and the host's ordinary frame),
+    // and nothing closes.
+    const over = payloadOf(DEVICE_RELAY_MAX_DATA_PAYLOAD_BYTES + 1);
+    host.client.sendBinary(
+      encodeDeviceRelayLiveShareDataFrame(GRANT, viewerDevice.deviceId, over),
+    );
+    expect(await host.client.next('error')).toMatchObject({
+      code: 'invalid_message',
+    });
+    viewer.client.sendBinary(
+      encodeDeviceRelayDataFrame(hostDevice.deviceId, over),
+    );
+    expect(await viewer.client.next('error')).toMatchObject({
+      code: 'invalid_message',
+    });
+    host.client.sendBinary(
+      encodeDeviceRelayDataFrame(ownerLaptop.deviceId, over),
+    );
+    expect(await host.client.next('error')).toMatchObject({
+      code: 'invalid_message',
+    });
+    await delay(50);
+    expect(host.client.pendingBinaryCount()).toBe(0);
+    expect(laptop.client.pendingBinaryCount()).toBe(0);
+    for (const open of [host.client, viewer.client, laptop.client])
+      expect(open.socket.readyState).toBe(WebSocket.OPEN);
   });
 
   it('never shows a live-share peer to a host that has not advertised support', async () => {

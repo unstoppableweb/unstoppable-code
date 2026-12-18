@@ -2,7 +2,7 @@
 title: 'Connect your tools to Work'
 description: 'Install plugins and MCP servers from Customize, set them as defaults for a Work project, and turn them on or off for a single chat.'
 date: 2026-10-22
-updated: 2026-11-05
+updated: 2026-12-17
 author: drew-steadman
 category: work-without-code
 keywords:
@@ -29,11 +29,11 @@ Connect the apps you use to Work in Unstoppable Code, and the agent can use thei
 1. In the sidebar, select **Customize**.
 2. Choose the **Plugins** tab or the **MCP servers** tab, then select the tool you want.
 3. Select **Install**. For an MCP server you added earlier but never signed in to, the button reads **Connect** instead.
-4. If the service asks you to log in, a **Log in to connect** panel opens beside the page. Finish logging in there. If the service needs your usual browser, select **Open in browser** instead.
+4. If the service asks you to sign in, your default browser opens its sign-in page. Finish signing in there.
 
-When the tool is ready, the button changes to **Try it**, which puts an example prompt that uses the tool in a chat's message box. If the tool still needs you to log in, the chat asks you to authorize it first. Select **Authorize** to log in beside the chat, then send your prompt.
+When the tool is ready, the button changes to **Try it**, which puts an example prompt that uses the tool in a chat's message box. If the tool still needs you to sign in, the chat asks you to authorize it first. Select **Authorize** to sign in beside the chat, then send your prompt.
 
-Installing a plugin does not turn it on for your Work chats yet. Make it a project default, or turn it on in a chat. An MCP server you install while signed in is usually saved to your account, and your chats can use account connections without that step.
+Installing a plugin does not turn it on for your Work chats yet. Make it a project default, or turn it on in a chat. An MCP server you install while signed in is usually saved to your account, and your chats can use account connections without that step, except in an organization's projects (see below).
 
 ## Make it a default for a project
 
@@ -44,30 +44,34 @@ Project defaults are the tools every chat in a Work project uses.
 3. Choose the plugins, skills, and MCP servers this project should use. Choosing a plugin here does not install it, so install it from **Customize** first.
 4. Select **Save**.
 
-Your choices apply to every chat in the project, including existing chats, starting with their next message. Chats also get your global defaults and the connections saved to your account.
+Your choices apply to every chat in the project, including existing chats, starting with their next message. Chats also get your global defaults and the connections saved to your account. In an organization's project, your own connections load only if you add them to that project. See [Use your servers in an organization project](/support/agents-and-models/connect-an-mcp-server#use-your-servers-in-an-organization-project).
 
 ## Turn a tool on or off for one chat
 
 To use a plugin in one chat only:
 
 1. In the message box, select **+** or type `@`.
-2. Under **Plugins**, choose the plugin. It turns on for this chat, and a mention of it is added to your message. Plugins already on for the chat show **Enabled**.
+2. Under **Plugins**, choose the plugin. It turns on for this chat, and a mention of it is added to your message. Plugins already on for the chat show **Turned on**.
 
 The **Plugins** group lists only installed plugins that work with the chat's current model.
 
 To see or change what a chat uses, open the **Plugins** card in the activity panel on the right side of the chat. It lists the chat's plugins, including project defaults. Select **Remove** beside one to turn it off for this chat only. Other chats in the project keep it.
 
-## Log in to an MCP server from a chat
+## Sign in to an MCP server from a chat
 
-Some MCP servers, including those that come with a plugin, need you to log in before the agent can use them.
+Some MCP servers, including those that come with a plugin, need you to sign in before the agent can use them.
 
 1. Open the **MCP servers** card in the activity panel.
-2. Find the server and select **Log in**. If an earlier login failed, the button reads **Reconnect** instead.
-3. Finish logging in to the service in your browser.
+2. Find the server and select **Log in**. If an earlier sign-in failed, the button reads **Reconnect** instead.
+3. Finish signing in to the service in your browser.
+
+Unless the service lets you pick an account, it connects whichever account your browser is already signed in to, and the app doesn't show which account or workspace that is. Sign in to the right account in your browser first, and check the account name on the service's page before you allow access. For a server saved to your account, your browser must also be signed in to the same Unstoppable Code account as the app. When you use **Authorize** beside the chat instead, sign in there to the account you want.
+
+Some connections in an organization's projects are shared by the organization and sign in as the organization, not as you. The **MCP servers** card shows them as **Shared by your organization**. For more, see [Connect an MCP server](/support/agents-and-models/connect-an-mcp-server).
 
 ## Use your tools on every desktop
 
-When you're signed in to Unstoppable Code, you can save an MCP server connection to your account. Open **Settings** and select **MCP servers**. Servers saved to your account are listed under **Account connections**, and your Work chats can use them on every desktop where you're signed in. To save a server from this desktop, select **Make available in cloud** beside it. In the **MCP servers** card, these servers show as **Account connection**.
+When you're signed in to Unstoppable Code, an MCP server can live in your account instead of on one computer. Open the server's details in **Customize**. **Placement** shows **Cloud account** for a server saved to your account, which your Work chats can use on every desktop where you're signed in, and **This device** for one that stays on this computer. For a server you added yourself, select **Move to cloud** to save it to your account. In the **MCP servers** card, these servers show as **Account connection**.
 
 ## Ask for what you need
 
@@ -75,5 +79,5 @@ Once a tool is connected, ask for what you want in plain words, and the agent us
 
 ## Next steps
 
-- [Choose an approval mode](/support/agents-and-models/choose-an-approval-mode) to decide what the agent may do in your apps without asking.
+- [Choose an approval mode](/support/privacy-and-security/choose-an-approval-mode) to decide what the agent may do in your apps without asking.
 - [Organize a Work project](/support/work-without-code/organize-a-work-project).

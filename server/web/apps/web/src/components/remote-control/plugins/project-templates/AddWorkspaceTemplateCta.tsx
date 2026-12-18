@@ -21,6 +21,7 @@ import {
 import { CALLBACK_URL_PARAM } from '@/lib/callback-url';
 import { reportShareHandoffCtaClick } from '@/lib/share-analytics/handoff-beacon';
 import { installWorkspaceTemplateAction } from '@/lib/marketplace/template-actions';
+import { useTwoFactorReload } from '@/hooks/use-two-factor-reload';
 import { DESKTOP_APP_FALLBACK_WEB_PATH } from '@/lib/smart-links/registry';
 import { markWorkspaceTemplateInstallHandoff } from './install-handoff';
 import { workspaceTemplateInstallResumePath } from './install-resume-path';
@@ -86,6 +87,7 @@ export function AddWorkspaceTemplateCta({
   const [completedWorkspaceExternalId, setCompletedWorkspaceExternalId] =
     useState<string | null>(null);
   const startedRef = useRef(false);
+  const reloadForTwoFactor = useTwoFactorReload();
   const currentWorkspaceExternalId =
     installedWorkspaceExternalId ?? completedWorkspaceExternalId;
 
@@ -133,6 +135,12 @@ export function AddWorkspaceTemplateCta({
         setPending(false);
         if (result.reason === 'signed-out') {
           resumeAfterSignIn();
+          return;
+        }
+        if (result.reason === 'two-factor-required') {
+          // A pending two-factor proof (CAN-10454): nothing was installed;
+          // verify, then press Install again.
+          reloadForTwoFactor();
           return;
         }
         if (result.reason === 'account-not-active') {
@@ -184,6 +192,7 @@ export function AddWorkspaceTemplateCta({
   }, [
     contentHash,
     openWorkspace,
+    reloadForTwoFactor,
     resumeAfterSignIn,
     router,
     shareId,

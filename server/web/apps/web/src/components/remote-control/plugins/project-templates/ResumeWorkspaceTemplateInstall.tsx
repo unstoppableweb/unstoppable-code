@@ -10,7 +10,9 @@ import {
 } from '@canopy/protocol';
 import { LoadingSpinner } from '@canopy/ui-shared';
 import { SHARE_CTA_LINK_CLASS } from '@/components/share/share-cta-styles';
+import { TWO_FACTOR_PAGE } from '@/lib/account-api-contracts';
 import { CALLBACK_URL_PARAM } from '@/lib/callback-url';
+import { useTwoFactorReload } from '@/hooks/use-two-factor-reload';
 import { installWorkspaceTemplateAction } from '@/lib/marketplace/template-actions';
 import {
   clearWorkspaceTemplateInstallHandoff,
@@ -135,6 +137,22 @@ export function ResumeWorkspaceTemplateInstall({
     [router],
   );
 
+  /**
+   * Sends a pending two-factor proof to the verify step, returning here
+   * (CAN-10454). This route is outside the protected layout, so a reload
+   * would never reach that step. Through the reload hook, so an answer that
+   * lands after the visitor left this screen moves nothing.
+   */
+  const goToTwoFactor = useTwoFactorReload(
+    useCallback(() => {
+      router.replace(
+        `${TWO_FACTOR_PAGE}?${CALLBACK_URL_PARAM}=${encodeURIComponent(
+          workspaceTemplateInstallResumePath(shareId, contentHash),
+        )}`,
+      );
+    }, [contentHash, router, shareId]),
+  );
+
   const run = useCallback(async (): Promise<void> => {
     if (inFlightRef.current) return;
     // Only a visitor who actually pressed Install on the lander gets an install
@@ -213,6 +231,11 @@ export function ResumeWorkspaceTemplateInstall({
             )}`,
           );
           return;
+        case 'two-factor-required':
+          // A pending two-factor proof (CAN-10454): nothing was installed.
+          // The handoff marker is kept, so the install runs once after.
+          goToTwoFactor();
+          return;
         case 'failed':
           setState({ status: 'error', message: result.error });
           return;
@@ -238,7 +261,7 @@ export function ResumeWorkspaceTemplateInstall({
       // clear it would make `Try again` permanently inert.
       inFlightRef.current = false;
     }
-  }, [contentHash, landerPath, openWorkspace, router, shareId]);
+  }, [contentHash, goToTwoFactor, landerPath, openWorkspace, router, shareId]);
 
   useEffect(() => {
     // Once per mount. `Try again` calls `run` directly instead of clearing the

@@ -2628,6 +2628,28 @@ describe('deadlines and statuses', () => {
     );
   });
 
+  it('ends a follow-up the computer no longer has quietly after the grace, clearing its pending mark', async () => {
+    // The owner didn't address the bot in a follow-up, so a lost one posts
+    // nothing: several in one thread would otherwise each post "Mention me
+    // again" back to back.
+    if (row !== null) row.source = 'follow_up';
+    statuses = [{ state: 'not_found' }];
+    clock = START + SLACK_REPLY_NOT_FOUND_GRACE_MS - 1;
+    expect(await deliver()).toBe('nack');
+    clock = START + SLACK_REPLY_NOT_FOUND_GRACE_MS;
+    expect(await deliver()).toBe('ack');
+    expect(outcome()).toBe('follow_up_lost');
+    expect(posts.filter((post) => post.method === 'postMessage')).toEqual([]);
+    // Its 👀 comes off with no ✅, as for a follow-up that needed no reply.
+    expect(
+      posts
+        .filter((post) => post.method.endsWith('Reaction'))
+        .map((post) => [post.method, post.args.name]),
+    ).toEqual([['removeReaction', 'eyes']]);
+    expect(row?.finalKind).toBeNull();
+    expect(row?.finalPostedAt).toBeNull();
+  });
+
   it('expires a row first seen 3 h past sent_at with no post and no session', async () => {
     clock = START + SLACK_REPLY_EXPIRY_MS;
     expect(await deliver()).toBe('ack');

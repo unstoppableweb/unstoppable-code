@@ -8,6 +8,7 @@ import type { RemoteControlChatTabPluginSelections } from '@canopy/protocol/remo
 import { isCapabilityUnavailable } from '@canopy/protocol/capability-bundle';
 import type { RemoteControlSessionShellState } from '@/components/remote-control/remote-control-types';
 import { fetchBackendUrl } from '@/lib/backend-api/base';
+import { withDeadline } from '@/lib/remote-control/safe-fetch';
 import type { WebCoreConnection } from '@/lib/web-core-client/web-core-connection';
 import { parsePluginSelectionsInput } from '@/lib/capabilities/cloud-chat-capabilities';
 import { fetchCloudCapabilityCatalog } from '@/lib/cloud-client/cloud-capability-catalog';
@@ -110,6 +111,28 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * How long each request the runner makes inside the chat's lock may take,
+ * body included. A request past it rejects, so the run fails retryably and
+ * releases the lock instead of queueing every later run for the chat behind
+ * a hung request (CAN-10299).
+ */
+export const TRY_IT_REQUEST_TIMEOUT_MS = 15_000;
+
+/** One backend request under the runner's deadline, with its JSON body when `ok`. */
+function requestBackend(
+  path: string,
+  init: RequestInit,
+  readBody = true,
+): Promise<{ ok: boolean; status: number; body: unknown }> {
+  return withDeadline(TRY_IT_REQUEST_TIMEOUT_MS, undefined, async (signal) => {
+    const response = await fetchBackendUrl(path, { ...init, signal });
+    const body: unknown =
+      response.ok && readBody ? await response.json() : null;
+    return { ok: response.ok, status: response.status, body };
+  });
+}
+
 /** The same small narrowing helper handles GET summaries and PUT responses. */
 export function tryItCapabilityFields(value: unknown): {
   selections: RemoteControlChatTabPluginSelections;
@@ -205,10 +228,11 @@ async function resolveSelections(
   accountKey: string,
 ): Promise<RemoteControlChatTabPluginSelections | null | 'unknown'> {
   const capability = record.capability;
-  const catalog = await fetchCloudCapabilityCatalog({
-    scope: accountKey,
-    forceRefresh: true,
-  });
+  // The catalog load is shared with other readers, so the deadline ends this
+  // run's wait without aborting it.
+  const catalog = await withDeadline(TRY_IT_REQUEST_TIMEOUT_MS, undefined, () =>
+    fetchCloudCapabilityCatalog({ scope: accountKey, forceRefresh: true }),
+  );
   if (!catalog) return 'unknown';
   const next: RemoteControlChatTabPluginSelections = {
     ...current,
@@ -217,13 +241,10 @@ async function resolveSelections(
     ),
   };
   if (capability.kind === 'mcp') {
-    const response = await fetchBackendUrl('/cloud/mcp-connections', {
+    const response = await requestBackend('/cloud/mcp-connections', {
       cache: 'no-store',
     });
-    const connections = accountMcpConnectionsOf(
-      response.status,
-      response.ok ? await response.json() : null,
-    );
+    const connections = accountMcpConnectionsOf(response.status, response.body);
     if (connections === null) return 'unknown';
     const ref = tryItAccountMcpSelection(capability, connections);
     if (
@@ -444,6 +465,61 @@ export function runWebTryItContinuation(
   return promise;
 }
 
+/**
+ * Whether an owned-chat GET's status says this account can no longer reach
+ * the chat: forbidden, not found or gone. Every other status, server errors
+ * included, leaves the chat's fate unknown.
+ */
+function isChatGoneStatus(status: number): boolean {
+  return status === 403 || status === 404 || status === 410;
+}
+
+/**
+ * A setup-required record waits in its own chat for account setup. Once that
+ * chat is deleted, New Task shows its notice with nothing to act on, so the
+ * record fails as handoff-blocked, as a pending record does, and the notice
+ * offers a retry (CAN-10281). A chat the shell still lists, a shell not yet
+ * loaded, or a probe that does not answer that the chat is gone keeps it.
+ */
+async function retireOrphanedSetup(
+  sourceChatId: string,
+  record: WebTryItContinuation,
+  accountKey: string,
+  ports: WebTryItRunnerPorts,
+): Promise<void> {
+  const owner = ports.current();
+  if (
+    (record.destinationChatId ?? sourceChatId) !== sourceChatId ||
+    owner.shell === null ||
+    owner.sharedChatIds.has(sourceChatId) ||
+    owner.shell.chatSummaries.some(
+      (chat) => cloudExternalIdOf(chat.chatId) === sourceChatId,
+    )
+  )
+    return;
+  const expected = JSON.stringify(record);
+  let status: number;
+  try {
+    ({ status } = await requestBackend(
+      `/cloud/chats/${encodeURIComponent(sourceChatId)}`,
+      { cache: 'no-store' },
+      false,
+    ));
+  } catch {
+    // Unanswered: the record stays as it is for the next run.
+    return;
+  }
+  if (!isChatGoneStatus(status)) return;
+  await afterCurrentTask();
+  const now = ports.current();
+  if (pageHidden || !now.signedIn || now.accountKey !== accountKey) return;
+  updateTryItContinuation(sourceChatId, record.requestId, (saved) =>
+    JSON.stringify(saved) === expected
+      ? { ...saved, status: 'failed', failure: 'handoff-blocked' }
+      : saved,
+  );
+}
+
 async function run(
   sourceChatId: string,
   ports: WebTryItRunnerPorts,
@@ -451,6 +527,15 @@ async function run(
   let record = readTryItContinuation(sourceChatId);
   const owner = ports.current();
   const accountKey = owner.accountKey;
+  if (
+    record?.status === 'setup-required' &&
+    accountKey &&
+    owner.signedIn &&
+    record.destinationAccountKey === accountKey
+  ) {
+    await retireOrphanedSetup(sourceChatId, record, accountKey, ports);
+    return;
+  }
   if (
     !record ||
     !accountKey ||
@@ -514,23 +599,25 @@ async function run(
       return;
     }
     const destination = record.destinationChatId ?? sourceChatId;
-    const response = await fetchBackendUrl(
+    // The conversation was never read when it is `gone`: a fresh run reads it
+    // once the chat's scope is there, so nothing stages from this one and its
+    // body is not needed.
+    const response = await requestBackend(
       `/cloud/chats/${encodeURIComponent(destination)}`,
       { cache: 'no-store' },
+      receipt !== 'gone',
     );
     if (!current()) return;
     if (!response.ok) {
-      if (![403, 404, 410].includes(response.status)) {
+      if (!isChatGoneStatus(response.status)) {
         await fail('send-failed');
         return;
       }
       await fail('handoff-blocked');
       return;
     }
-    // The conversation was never read: a fresh run reads it once the chat's
-    // scope is there, so nothing stages from this one.
     if (receipt === 'gone') return;
-    const body: unknown = await response.json();
+    const body = response.body;
     const summary = ports
       .current()
       .shell?.chatSummaries.find(
@@ -604,7 +691,7 @@ async function run(
       },
       capability,
     );
-    const staged = await fetchBackendUrl(
+    const staged = await requestBackend(
       `/cloud/chats/${encodeURIComponent(destination)}/capabilities`,
       {
         method: 'PUT',
@@ -617,7 +704,7 @@ async function run(
       await fail('send-failed');
       return;
     }
-    const accepted = tryItCapabilityFields(await staged.json());
+    const accepted = tryItCapabilityFields(staged.body);
     if (!accepted || !targetSelected(record.capability, accepted, selections)) {
       await fail('capability-unavailable');
       return;

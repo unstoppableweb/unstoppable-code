@@ -37,9 +37,33 @@ export const MESSAGING_DESKTOP_SETUP_PATH = '/api/v1/messaging/desktop-setup';
  */
 export const MESSAGING_DESKTOP_SETUP_PAIRING_TIMEOUT_MS = 60_000;
 
-const channelSchema = z.enum(MESSAGING_CHANNEL_IDS);
+/**
+ * Bot triggers (CAN-10271): Linear and a Bot's webhook reach Bots through a
+ * computer paired for agents. A setup target, not a messaging channel: it
+ * pairs and turns on Allow incoming, and never listens for a channel.
+ */
+export const BOT_TRIGGERS_DESKTOP_SETUP_TARGET = 'bot-triggers';
 
-/** The channel being set up, and this computer: relay device and install. */
+/** What a desktop may set itself up for: each messaging channel, and Bot triggers. */
+export const MESSAGING_DESKTOP_SETUP_TARGETS = [
+  ...MESSAGING_CHANNEL_IDS,
+  BOT_TRIGGERS_DESKTOP_SETUP_TARGET,
+] as const;
+export type MessagingDesktopSetupTarget =
+  (typeof MESSAGING_DESKTOP_SETUP_TARGETS)[number];
+
+export function isMessagingDesktopSetupTarget(
+  value: unknown,
+): value is MessagingDesktopSetupTarget {
+  return MESSAGING_DESKTOP_SETUP_TARGETS.some((target) => target === value);
+}
+
+const channelSchema = z.enum(MESSAGING_DESKTOP_SETUP_TARGETS);
+
+/**
+ * The channel (or Bot triggers) being set up, and this computer: relay
+ * device and install. The field keeps its name for older desktops.
+ */
 export const messagingDesktopSetupPrepareRequestSchema = z.strictObject({
   channel: channelSchema,
   deviceId: z.string().regex(DEVICE_ID_PATTERN),

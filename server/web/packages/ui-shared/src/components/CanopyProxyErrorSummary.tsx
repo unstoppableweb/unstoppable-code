@@ -81,10 +81,16 @@ export function useCanopyProxyErrorCopy(
   error: CanopyProxyError,
   shown = true,
 ): ReturnType<typeof createCanopyProxyAppError>['copy'] {
-  const { code, correlationId } = error;
+  const { code, correlationId, reason } = error;
   const appError = useMemo(
-    () => createCanopyProxyAppError({ code, correlationId, message: null }),
-    [code, correlationId],
+    () =>
+      createCanopyProxyAppError({
+        code,
+        correlationId,
+        message: null,
+        ...(reason ? { reason } : {}),
+      }),
+    [code, correlationId, reason],
   );
   const recorded = useRef<string | null>(null);
   useEffect(() => {

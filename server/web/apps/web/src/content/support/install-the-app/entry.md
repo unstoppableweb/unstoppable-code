@@ -71,7 +71,7 @@ To read the script before you run it, use `wget` instead of `curl`, or fix an er
 2. Select the box next to "I agree to the Terms of Service and Privacy Policy".
 3. Select **Agree & continue**.
 
-You don't need an account to start. You can log in later.
+You don't need an account to start. You can sign in later.
 
 The app also checks for Git, which it needs to work with your projects. If Git is missing, a **Git installation is required** screen opens. Follow the section for your computer below.
 
@@ -105,7 +105,7 @@ The first time the app opens with no projects, it shows **Let's get started**:
 
 ## Get the mobile app
 
-The [download page](/download) also links to the iOS app on the [App Store](https://apps.apple.com/us/app/unstoppable-ai/id6786961568) and the Android app on [Google Play](https://play.google.com/store/apps/details?id=com.unstoppabledomains.canopy). To see what you can do from your phone, read about the [mobile app](/products/mobile-app) and [Remote Control](/products/remote-control).
+The [download page](/download) also links to the iOS app on the [App Store](https://apps.apple.com/us/app/unstoppable-ai/id6786961568) and the Android app on [Google Play](https://play.google.com/store/apps/details?id=com.unstoppabledomains.canopy). To see what you can do from your phone, read about the [mobile app](/products/mobile-app) and [Remote control](/products/remote-control).
 
 ## Next steps
 

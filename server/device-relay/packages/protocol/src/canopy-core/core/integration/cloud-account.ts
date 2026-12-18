@@ -3,7 +3,17 @@ import { z } from 'zod';
 import {
   defineCanopyInstruction,
   defineCanopyInstructionRegistry,
+  defineCanopyQuery,
+  defineCanopyQueryRegistry,
 } from '../../definitions';
+import {
+  CanopyErrorPayloadSchema,
+  CanopyQueryRetryDirectiveSchema,
+} from '../../errors';
+import {
+  DESKTOP_SIGN_IN_OPTIONS_VERSION,
+  DESKTOP_SIGN_IN_PROVIDER_IDS,
+} from '../../../canopy-server/desktop-sign-in';
 import {
   inherentOperationErrorSchema,
   keyedOperationErrorSchema,
@@ -227,3 +237,77 @@ export const CORE_CLOUD_ACCOUNT_INSTRUCTION_DEFINITIONS =
       ],
     }),
   });
+
+export const CoreCloudAccountEndpointGetParamsSchema = z.strictObject({});
+export const CoreCloudAccountEndpointGetResultSchema = z.strictObject({
+  /** The build's Cloud origin, no trailing slash; null when it has no Cloud. */
+  baseUrl: z.string().min(1).max(2048).nullable(),
+});
+
+export const CoreCloudAccountSignInMethodsGetParamsSchema = z.strictObject({});
+/**
+ * What that Cloud offers the in-app account screen (CAN-10018). `legacy` is
+ * a server without the capability, one that could not be reached, or no
+ * Cloud at all; it keeps the browser login through the website.
+ */
+export const CoreCloudAccountSignInMethodsGetResultSchema =
+  z.discriminatedUnion('kind', [
+    z.strictObject({
+      kind: z.literal('direct'),
+      options: z.strictObject({
+        version: z.literal(DESKTOP_SIGN_IN_OPTIONS_VERSION),
+        providers: z
+          .array(z.enum(DESKTOP_SIGN_IN_PROVIDER_IDS))
+          .max(DESKTOP_SIGN_IN_PROVIDER_IDS.length),
+        emailPassword: z.boolean(),
+        signUpClosed: z.boolean(),
+      }),
+    }),
+    z.strictObject({ kind: z.literal('legacy') }),
+  ]);
+
+export type CoreCloudAccountEndpointGetResult = z.output<
+  typeof CoreCloudAccountEndpointGetResultSchema
+>;
+export type CoreCloudAccountSignInMethodsGetResult = z.output<
+  typeof CoreCloudAccountSignInMethodsGetResultSchema
+>;
+
+/** Neither read names a failure: a server that cannot answer reads `legacy`. */
+const CloudAccountReadErrorSchema = CanopyErrorPayloadSchema.extend({
+  code: z.never().optional(),
+  retry: CanopyQueryRetryDirectiveSchema,
+});
+
+/**
+ * Credential-free reads of the build's Cloud (CAN-9905): the endpoint the
+ * daemon was built with, and that server's sign-in methods. Neither reads
+ * the account or sends a credential, so any reader may ask.
+ */
+export const CORE_CLOUD_ACCOUNT_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
+  'core',
+  {
+    'core.integration.cloudAccount.endpoint.get': defineCanopyQuery({
+      plane: 'core',
+      domain: 'integration',
+      version: 1,
+      placement: 'core-only',
+      params: CoreCloudAccountEndpointGetParamsSchema,
+      result: CoreCloudAccountEndpointGetResultSchema,
+      error: CloudAccountReadErrorSchema,
+      idempotency: 'inherent',
+      requiredGrants: ['core.integration.read'],
+    }),
+    'core.integration.cloudAccount.signInMethods.get': defineCanopyQuery({
+      plane: 'core',
+      domain: 'integration',
+      version: 1,
+      placement: 'core-only',
+      params: CoreCloudAccountSignInMethodsGetParamsSchema,
+      result: CoreCloudAccountSignInMethodsGetResultSchema,
+      error: CloudAccountReadErrorSchema,
+      idempotency: 'inherent',
+      requiredGrants: ['core.integration.read'],
+    }),
+  },
+);

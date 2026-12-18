@@ -19,6 +19,7 @@ const mockGates = {
   slack: jest.fn<Promise<boolean>, [unknown]>(),
   telegram: jest.fn<Promise<boolean>, [unknown]>(),
   webhook: jest.fn<Promise<boolean>, [unknown]>(),
+  'bot-triggers': jest.fn<Promise<boolean>, [unknown]>(),
 };
 
 jest.mock('@/lib/logger', () => {
@@ -52,9 +53,14 @@ jest.mock('@/lib/telegram/settings', () => ({
 jest.mock('@/lib/messaging-channels/webhook/offered', () => ({
   webhookOffered: (user: unknown) => mockGates.webhook(user),
 }));
+jest.mock('@/lib/feature-flags/bot-triggers', () => ({
+  isBotTriggersEnabledFor: (user: unknown) => mockGates['bot-triggers'](user),
+}));
 
-import type { MessagingChannelId } from '@canopy/protocol/messaging-channels';
-import { messagingDesktopSetupRequestSchema } from '@canopy/protocol/messaging-channels/desktop-setup';
+import {
+  messagingDesktopSetupRequestSchema,
+  type MessagingDesktopSetupTarget,
+} from '@canopy/protocol/messaging-channels/desktop-setup';
 import { desktopSetupChannelOffered } from '../channel-gates';
 import { messagingDesktopSetupResponse, readDesktopSetupBody } from '../http';
 import {
@@ -162,7 +168,7 @@ const request = (): Request =>
     method: 'POST',
   });
 
-function body(channel: MessagingChannelId, repair = false) {
+function body(channel: MessagingDesktopSetupTarget, repair = false) {
   return { channel, deviceId: DEVICE_ID, installId: INSTALL_ID, repair };
 }
 
@@ -172,7 +178,7 @@ beforeEach(() => {
 });
 
 describe('one setup for every channel', () => {
-  it.each(['slack', 'telegram', 'webhook'] as const)(
+  it.each(['slack', 'telegram', 'webhook', 'bot-triggers'] as const)(
     'prepares and pairs a fresh computer for %s and answers its remote id',
     async (channel) => {
       const state = world();
@@ -229,8 +235,10 @@ describe('one setup for every channel', () => {
 describe('refusals', () => {
   it("refuses a channel the account doesn't have, or one with no setup, before reading anything else", async () => {
     mockGates.telegram.mockResolvedValue(false);
+    // Bot triggers (CAN-10271) behind its own release flag.
+    mockGates['bot-triggers'].mockResolvedValue(false);
     const state = world();
-    for (const channel of ['telegram', 'discord'] as const) {
+    for (const channel of ['telegram', 'discord', 'bot-triggers'] as const) {
       expect(
         await prepareDesktopSetup(request(), body(channel), deps(state)),
       ).toEqual({ ok: false, refusal: 'not_enabled' });

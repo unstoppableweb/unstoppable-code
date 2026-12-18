@@ -50,7 +50,10 @@ import dynamic from 'next/dynamic';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import type { CloudCapabilityPruneNotice } from '@/lib/cloud-client/capability-unavailability';
 import { CapabilityPruneNotice } from '@canopy/ui-app/capability';
-import { SidebarOfflineRow } from '@canopy/ui-app/sidebar';
+import {
+  CLOUD_PROJECTS_OFFLINE_LABEL,
+  SidebarOfflineRow,
+} from '@canopy/ui-app/sidebar';
 import {
   ChatAppNameProvider,
   ChatDetailProvider,
@@ -540,6 +543,11 @@ export interface ChatPageProps {
   /** Account-service identity used to suppress attribution for the viewer. */
   readonly viewerUserId?: string;
   /**
+   * Bot triggers (`canopy-desktop-bot-triggers`, CAN-10466), resolved on the
+   * server: a Bot's read-only Triggers tab in Remote Control. Default off.
+   */
+  readonly botTriggersEnabled?: boolean;
+  /**
    * Whether this account reaches a paired computer, resolved on the server
    * (CAN-5985): direct Remote Control over the device relay, the only route
    * since Portal retired (CAN-5986). Omitted: no Remote Control.
@@ -819,6 +827,7 @@ export function ChatPage({
   billing = null,
   account,
   viewerUserId,
+  botTriggersEnabled = false,
   layoutTier,
   suggestedPrompts,
   curatedBlueprints = [],
@@ -3566,6 +3575,7 @@ export function ChatPage({
                                   {...(viewerUserId === undefined
                                     ? {}
                                     : { viewerUserId })}
+                                  botTriggersEnabled={botTriggersEnabled}
                                   providerUsageHost={remote.providerUsage}
                                   newTaskHeading={newTaskHeading}
                                   suggestedPrompts={suggestedPrompts}
@@ -3590,11 +3600,13 @@ export function ChatPage({
                                   sidebarAdditionalRows={
                                     cloud.webCoreOffline ? (
                                       <SidebarOfflineRow
-                                        // The whole cloud leg, not only chats as on desktop.
-                                        label="Cloud projects are offline"
+                                        label={CLOUD_PROJECTS_OFFLINE_LABEL}
                                         data-testid="sidebar-cloud-projects-offline"
                                       />
                                     ) : undefined
+                                  }
+                                  sidebarProjectsUnavailable={
+                                    cloud.webCoreOffline
                                   }
                                   onTargetChange={
                                     handleRemoteControlTargetChange

@@ -71,6 +71,7 @@ export const LINEAR_WEBHOOK_ORG_RATE = {
 export function createLinearDeliveryWake(
   schedule: (task: () => Promise<void>) => void,
   run: (userId: number) => Promise<void>,
+  onUnscheduled: (userId: number) => void,
 ): (userId: number) => void {
   const again = new Map<number, boolean>();
   return (userId) => {
@@ -93,6 +94,7 @@ export function createLinearDeliveryWake(
     } catch {
       // Nothing was scheduled; the sweep delivers instead.
       again.delete(userId);
+      onUnscheduled(userId);
     }
   };
 }
@@ -153,16 +155,24 @@ export const DEFAULT_LINEAR_WEBHOOK_DEPS: LinearWebhookDeps = {
       const ack = await import('./session-ack');
       await ack.acknowledgeLinearAgentSession(payload, { receivedAt });
     }),
-  wake: createLinearDeliveryWake(after, async (userId) => {
-    try {
-      const delivery = await import('./delivery');
-      await delivery.deliverQueuedBotTriggers(userId);
-    } catch (error) {
-      loggerFor('linear-webhook').warn('Linear trigger wake failed', {
-        errorName: error instanceof Error ? error.name : 'unknown',
-      });
-    }
-  }),
+  wake: createLinearDeliveryWake(
+    after,
+    async (userId) => {
+      try {
+        const delivery = await import('./delivery');
+        await delivery.deliverQueuedBotTriggers(userId);
+      } catch (error) {
+        loggerFor('linear-webhook').warn('Linear trigger wake failed', {
+          userId,
+          errorName: error instanceof Error ? error.name : 'unknown',
+        });
+      }
+    },
+    (userId) =>
+      loggerFor('linear-webhook').warn('Linear trigger wake unscheduled', {
+        userId,
+      }),
+  ),
   withinRate: createLinearOrganizationRate(),
   now: () => new Date(),
 };

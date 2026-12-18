@@ -11,7 +11,7 @@ import { LOCAL_BACKEND_API_BASE } from '@/lib/backend-api/config';
 /**
  * Split-deployment override for the Better Auth client's base URL.
  *
- * Verified against the installed `better-auth@1.7.15` rather than the docs,
+ * Verified against the installed `better-auth@1.7.16` rather than the docs,
  * because this is the one place a wrong assumption locks every user out:
  * `getClientConfig()` calls `getBaseURL(options.baseURL, options.basePath)`,
  * and `withPath()` returns `url` **unchanged whenever it already has a path**.

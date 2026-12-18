@@ -2,7 +2,7 @@
 title: 'Start your first task'
 description: 'Describe the work, let an agent do it in its own worktree, review the changes, open a pull request, then archive or delete the worktree.'
 date: 2026-10-19
-updated: 2026-11-03
+updated: 2026-12-17
 author: drew-steadman
 category: getting-started
 keywords:
@@ -26,7 +26,7 @@ A task is a piece of work you hand to an agent, such as a bug fix or a new featu
 
 ## Describe the task
 
-1. Select **New task** at the top of the sidebar, or press ⌘N (Ctrl+N on Windows).
+1. Select **New task** at the top of the sidebar, or press ⌘N (Ctrl+N on Windows and Linux).
 2. Choose your project in the project picker above the message box. **New worktree** beside it means the task gets a fresh worktree.
 3. Describe what you want done in plain words, such as "Add a CSV export button to the reports page."
 4. Optional: the task starts as a chat with the agent. To change how it runs, select **+** and choose an option:
@@ -41,7 +41,7 @@ A task is a piece of work you hand to an agent, such as a bug fix or a new featu
 
 The app creates the worktree and names its branch from your description, so you don't have to. The worktree appears under your project in the sidebar. The agent works in the chat, and you can follow each step there.
 
-To change how branch names are made, open **Settings**, go to **Git**, and find the **Branch naming** section.
+To change how branch names are made, open **Settings**, select **Git**, and edit **Branch names** under **Writing instructions**.
 
 ## Review and follow up
 
@@ -57,7 +57,7 @@ When you're happy with the changes, select **Create PR** at the top of the workt
 When you're done, open the worktree's menu in the sidebar and choose one:
 
 - **Archive** removes the worktree from disk and keeps its chats until you delete the archive.
-- **Delete** removes the worktree and its chat from the sidebar. When the app can save a copy, you can restore it for 7 days by default.
+- **Delete** removes the worktree and its chat from the sidebar. When the app can save a copy, you can restore it for the number of days the confirmation shows.
 
 Archive asks you to confirm first. Delete asks too when the worktree still has changes.
 
@@ -65,4 +65,4 @@ To bring a worktree back, select **Archived and deleted** under your project in 
 
 ## Next steps
 
-To control what the agent may do without asking, see [Choose an approval mode](/support/agents-and-models/choose-an-approval-mode). For the terms used here, see the [Glossary](/support/getting-started/glossary).
+To control what the agent may do without asking, see [Choose an approval mode](/support/privacy-and-security/choose-an-approval-mode). For the terms used here, see the [Glossary](/support/getting-started/glossary).

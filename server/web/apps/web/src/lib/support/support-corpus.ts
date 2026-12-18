@@ -28,6 +28,19 @@ export function findPublishedSupportArticle(
   );
 }
 
+/**
+ * The published article with `slug` in any category. Slugs are unique across
+ * the silo, so this finds an article whose category changed.
+ */
+export function findPublishedSupportArticleBySlug(
+  slug: string,
+  articles: readonly SupportArticle[] = SUPPORT_ARTICLES,
+): SupportArticle | undefined {
+  return publishedSupportArticles(articles).find(
+    (article) => article.slug === slug,
+  );
+}
+
 export function publishedSupportArticlesByCategory(
   category: string,
   articles: readonly SupportArticle[] = SUPPORT_ARTICLES,
@@ -47,6 +60,17 @@ export function publishedSupportCategories(
   ].sort();
 }
 
+/** How much a query term counts where it appears; the body counts least. */
+const SEARCH_FIELD_WEIGHTS = { title: 8, keywords: 4, description: 2 };
+
+/**
+ * Articles that contain every query term, best match first: a term in the
+ * title outranks one in the keywords, then the description, then only the
+ * body, so a focused article comes before a long one that mentions the term
+ * in passing. Terms match as substrings, as the search always has. Ties keep
+ * title order: `publishedSupportArticles` sorts by title, and the sort below
+ * is stable.
+ */
 export function searchSupportArticles(
   query: string,
   articles: readonly SupportArticle[] = SUPPORT_ARTICLES,
@@ -54,17 +78,28 @@ export function searchSupportArticles(
   const terms = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
   if (terms.length === 0) return [];
 
-  return publishedSupportArticles(articles).filter((article) => {
-    const searchable = [
-      article.title,
-      article.description,
-      article.body,
-      ...(article.keywords ?? []),
-    ]
+  const matches: { article: SupportArticle; score: number }[] = [];
+  for (const article of publishedSupportArticles(articles)) {
+    const title = article.title.toLocaleLowerCase();
+    const keywords = (article.keywords ?? []).join('\n').toLocaleLowerCase();
+    const description = article.description.toLocaleLowerCase();
+    const searchable = [title, description, keywords, article.body]
       .join('\n')
       .toLocaleLowerCase();
-    return terms.every((term) => searchable.includes(term));
-  });
+    if (!terms.every((term) => searchable.includes(term))) continue;
+    const score = terms.reduce(
+      (total, term) =>
+        total +
+        (title.includes(term) ? SEARCH_FIELD_WEIGHTS.title : 0) +
+        (keywords.includes(term) ? SEARCH_FIELD_WEIGHTS.keywords : 0) +
+        (description.includes(term) ? SEARCH_FIELD_WEIGHTS.description : 0),
+      0,
+    );
+    matches.push({ article, score });
+  }
+  return matches
+    .sort((left, right) => right.score - left.score)
+    .map(({ article }) => article);
 }
 
 export function supportSitemapPaths(

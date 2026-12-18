@@ -2,6 +2,7 @@
 title: 'Is Unstoppable Code open source?'
 description: 'Yes, for the apps. The desktop and mobile app source is on GitHub under the MIT License. Our hosted services stay closed source.'
 date: 2026-11-04
+updated: 2026-12-17
 author: drew-steadman
 category: getting-started
 keywords:
@@ -21,7 +22,7 @@ Yes, for the apps. The source code for the Unstoppable Code desktop and mobile a
 
 The source lives in the [unstoppable-code repository](https://github.com/unstoppableweb/unstoppable-code) on GitHub. It holds two apps:
 
-- **The desktop app** for macOS and Windows.
+- **The desktop app** for macOS, Windows, and Linux.
 - **The mobile app** for iOS and Android.
 
 We publish source for releases and, between releases, as development snapshots of our latest code. Release source has a tag, and snapshots don't. Source publishing runs on its own schedule, so the newest tagged source can be an earlier version than the app you download.

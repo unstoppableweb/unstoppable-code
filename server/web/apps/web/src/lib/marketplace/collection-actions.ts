@@ -1,7 +1,7 @@
 'use server';
 
 import { headers } from 'next/headers';
-import { getCanopyApiUserForWebSession } from '@/lib/plans/plan-web-session';
+import { resolveGatedWebSessionViewer } from '@/lib/plans/plan-web-session';
 import {
   CollectionServiceError,
   saveSharedCollectionCopy,
@@ -11,6 +11,8 @@ import { withServerActionLog } from '@/lib/observability/server-action';
 export interface SaveSharedCollectionActionResult {
   ok: boolean;
   error?: string;
+  /** The viewer's two-factor proof is pending; nothing was saved (CAN-10454). */
+  twoFactorRequired?: true;
 }
 
 export async function saveSharedCollectionAction(
@@ -18,9 +20,12 @@ export async function saveSharedCollectionAction(
   contentHash: string,
   packageDigest: string,
 ): Promise<SaveSharedCollectionActionResult> {
-  const user = await getCanopyApiUserForWebSession(await headers());
-  if (!user || user.isAnonymous)
+  const viewer = await resolveGatedWebSessionViewer(await headers());
+  if (viewer.status === 'two-factor-required')
+    return { ok: false, twoFactorRequired: true };
+  if (viewer.status === 'signed-out' || viewer.user.isAnonymous)
     return { ok: false, error: 'Log in to save a copy.' };
+  const { user } = viewer;
   try {
     await withServerActionLog(
       'marketplace/collection-actions',

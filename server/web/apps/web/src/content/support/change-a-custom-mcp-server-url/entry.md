@@ -32,7 +32,7 @@ When a custom MCP server changes address, update its URL in Unstoppable Code. Yo
 
 ## Test the new address
 
-1. Reopen the same server’s configuration editor.
+1. Reopen the same server's configuration editor.
 2. Under **Config to validate**, select the name of the configuration you want to test.
 3. Select **Test connection**. The dialog shows **Connected** or **Couldn't connect**.
 

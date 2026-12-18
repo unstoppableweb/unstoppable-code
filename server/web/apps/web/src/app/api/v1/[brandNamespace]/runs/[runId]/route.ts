@@ -6,6 +6,7 @@ import {
   getSharedRunForViewer,
   serializeRunError,
 } from '@/lib/runs/run-service';
+import { parseRunReplyView, runReply } from '@/lib/runs/run-comments-view';
 
 interface RunRouteContext {
   params: Promise<{ brandNamespace: string; runId: string }>;
@@ -28,7 +29,10 @@ export const GET = v1Route(
 
     const { runId } = await params;
     try {
-      return Response.json(await getSharedRunForViewer(authResult.user, runId));
+      // `?view=comments` answers only the comment state (CAN-10309).
+      const view = parseRunReplyView(request);
+      const detail = await getSharedRunForViewer(authResult.user, runId);
+      return Response.json(runReply(detail, view));
     } catch (error) {
       const response = serializeRunError(error);
       if (response) return response;

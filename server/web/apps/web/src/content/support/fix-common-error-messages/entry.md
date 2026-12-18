@@ -1,0 +1,149 @@
+---
+title: 'Fix common error messages'
+description: 'What common messages in chats, workflows, connectors, and the command-line tool mean, and what to do about each one.'
+date: 2026-12-17
+author: drew-steadman
+category: troubleshooting
+keywords:
+  - error message
+  - the reply came back empty
+  - your sign-in has expired
+  - you're out of credits
+  - request exceeded the size limit
+  - couldn't start the background service
+heroImage: /support/troubleshooting/fix-common-error-messages/hero.png
+draft: false
+---
+
+This page lists messages you might see in a chat, a workflow, or the command-line tool, what each one means, and what to do. Search the page for the words you see. Each entry links to the article that explains the feature in more detail.
+
+## The app and its background service
+
+### Couldn't start the background service
+
+Also shown as "Couldn't reach the background service". The desktop app runs a background service that loads your files and saves your projects. Until it's back, files and folders may not load, and projects can't be added or changed. Select the button the notice shows, **Restart app** or **Try again**. If the notice comes back, select **Copy diagnostics** and include the copied text when you [contact support](/support/troubleshooting/contact-support). A title that starts with "Still couldn't" means the last try failed too.
+
+The notice can name a cause:
+
+- "Files left by an earlier run are blocking it." Run the command the notice shows in a terminal, then restart the app.
+- "The app's data folder is shared with another account." Remove the other account's access to that folder, then restart the app.
+
+On a work computer, security software can stop the service from starting. See [Allow the app on a managed computer](/support/privacy-and-security/allow-the-app-on-a-managed-computer).
+
+### Something's stuck in the background
+
+The app lost its background service for the rest of this run, so you can't add or change projects. Restart the app.
+
+## Chats and models
+
+### Sending paused
+
+The composer holds new messages for one of two reasons, which the line after the title names:
+
+- "Unstoppable Code is at its limit of 10 concurrent chat turns, so wait for one to finish before sending another." The number is your cap on active chat turns. Wait for a turn to finish, or select **Open performance settings** to raise the cap. See [Cap how many chats and workflow runs run at once](/support/troubleshooting/cap-active-chats-and-workflow-runs).
+- "Memory pressure is high, so sends resume when active work finishes." Memory use on your computer is very high. See [Pause new work when your computer is low on memory](/support/troubleshooting/pause-new-work-when-memory-is-low).
+
+A third wording, "Sends resume when active work finishes.", means the same as the first.
+
+### Claude usage limit reached
+
+Also shown as "Codex usage limit reached". Your Claude or ChatGPT subscription hit one of its usage windows. Wait for the reset time the notice shows, continue with another provider, or use AI credits. See [AI credits and usage limits](/support/accounts-and-billing/ai-credits-and-usage-limits). If you use several accounts through the Multi-account proxy, see [Use several subscription accounts](/support/accounts-and-billing/use-several-subscription-accounts).
+
+### You're out of credits
+
+The chat runs on AI credits and your balance is empty. Your message is saved. Select **Buy credits** to add more, then send it again, or choose another provider. If an organization pays for your credits, ask an org admin to raise your spending limit. See [AI credits and usage limits](/support/accounts-and-billing/ai-credits-and-usage-limits).
+
+### This chat reached its credits limit
+
+This chat used all the credits it was allowed. Buying more credits doesn't raise the limit for this chat, and trying again stops the same way. Start a new chat, which starts with a fresh limit.
+
+### You're no longer in this organization
+
+The chat bills to an organization you left, so its credits can't pay for it. Ask an org admin to add you back.
+
+### Your sign-in has expired
+
+A sign-in that the action needed has ended. It may be your Unstoppable Code account, GitHub (for example, when a push fails), or a connector. Sign in again to the service you were using, then retry. For your Unstoppable Code account, see [Log in to your account](/support/accounts-and-billing/sign-in-to-your-account).
+
+### AI Credits request exceeded the size limit
+
+One request from the chat was larger than 8 MiB. This limit counts the bytes the app sends, not tokens, so long chats with many screenshots or large tool results reach it sooner. It applies to chats that run on AI credits or on an AI gateway, even though the message names AI credits. It cannot be changed. Sending the same message again builds the same request, so start a new chat. To keep it from happening again, see [AI gateway limits, context windows, and caching](/support/agents-and-models/ai-gateway-limits-context-windows-and-caching).
+
+### invalid_encrypted_content in a Codex chat
+
+An error that mentions `invalid_encrypted_content` can happen after a Codex chat moves to another provider, for example from your ChatGPT sign-in to an AI gateway, once the chat has been compacted. The chat's saved history can carry content that only the first provider can read. Start a new chat on the provider you want. See [Move a chat to another provider](/support/agents-and-models/move-a-chat-to-another-provider).
+
+### The reply came back empty
+
+The agent's turn ended without any reply, tool result, or file change. This notice appears in the desktop app. Choose what to do:
+
+- **Resume** has the agent pick up where it stopped.
+- **Try again** sends your message again. It's off when the turn already ran tools, because it could repeat work that's done.
+- **Report this** sends us a report about the empty reply.
+
+It can also appear when the agent had nothing to say, for example after a message that needed no answer. Then close the notice. Nothing is lost. If the notice goes away on its own, the reply arrived late and nothing needs doing.
+
+If messages still wait in the queue after a turn ends, select **Try again** on the waiting message. See [Steer or queue a message](/support/agents-and-models/steer-or-queue-a-message).
+
+### claude.ai connectors unavailable in this chat
+
+Also shown as "claude.ai connectors may be unavailable in this chat". The connectors you added on claude.ai only load when Claude runs on your own Claude sign-in. Chats that run through the Multi-account proxy, on AI credits, on an AI gateway, or with an API key can't use them. Select **Manage connections** to add the same tools to the app instead. See [Connect an MCP server](/support/agents-and-models/connect-an-mcp-server).
+
+### Agent send acceptance could not be confirmed
+
+The full message is "Agent send acceptance could not be confirmed; do not resend this input." An agent or a workflow step sent a message to another chat, and the app couldn't confirm that the chat took it. It may have arrived anyway, so don't resend it right away. Open the other chat and check its transcript and its queue. If the message is there, don't send it again. If the chat is busy, wait for its turn to end and check again. Send the message again only if it still hasn't arrived. See [Continue a chat when something finishes](/support/workflows/get-notified-with-watchers#when-a-message-cant-be-confirmed).
+
+## Approvals and files
+
+### Command blocked by a safety rule
+
+The app could not check what the command would do, so it can't be approved from a prompt. A common cause is a script passed inline with `<<` (a heredoc), whose lines look like separate shell commands. Ask the agent to save the script to a file and run the file instead. See [How approval rules apply across projects and chats](/support/privacy-and-security/approvals-across-projects-and-chats).
+
+### Ambiguous MCP server/tool identity; denied by default
+
+A tool from an MCP server has two underscores in a row in its name, so the app can't tell the server from the tool, and it denies the call instead of asking. See [How approval rules apply across projects and chats](/support/privacy-and-security/approvals-across-projects-and-chats) for what you can do.
+
+### A chat can't send a message to another chat
+
+The agent's refusal ends with "so this chat cannot message it". The agent tried to send a message to a chat that runs with broader approvals than its own, such as a more permissive mode, extra allow rules, or fewer deny rules. The message would start a turn under the other chat's approvals, so the app blocks it. The refusal names modes as "Ask", "Auto", and "Full Access".
+
+If the refusal says a chat's tool approvals "could not be read in full", and ends with "so it cannot message chat" and an ID, a rule, setting, or folder they depend on could not be found, and the app blocks the message to be safe. See [How approval rules apply across projects and chats](/support/privacy-and-security/approvals-across-projects-and-chats).
+
+### Couldn't open file
+
+In the desktop app, a file link in a chat that runs on your computer didn't open. The file may have moved or been deleted, it may be outside the folders the chat works in, or the path may match more than one file. Check that the file still exists at the path in the link, or open it from your file browser. In the desktop app, links that start with `file://` or another app's link format show as plain text, not as links.
+
+### This file isn't in the task's folder
+
+This appears in cloud chats that you open in the desktop app. The link points outside the folders the chat works in, which the app does not open. On the website, the same link shows as plain text, with no message.
+
+A link that shows **File not found**, in the desktop app or on the website, points inside those folders, but no file is there.
+
+## Workflows
+
+### This step needs the desktop app
+
+The workflow ran from the command-line tool, and one of its steps, such as sending a message to an agent's chat, only runs inside the desktop app. Start the workflow from the app, or have another tool start it with a workflow webhook, which runs it in the desktop app. See [Run workflows from outside the app](/support/workflows/run-workflows-from-outside-the-app).
+
+### Previous run is still active
+
+The **Runs** tab shows it as "The previous run was still going, so this one was skipped". A scheduled time arrived while the last run of the same workflow was still going, so the app skipped that time. See [Run a workflow on a schedule](/support/workflows/run-a-workflow-on-a-schedule).
+
+### Workflow not found
+
+The workflow behind a run was deleted, so the run can't be retried or started over. A paused run of a deleted workflow can still be resumed. See [Turn off schedules, cancel runs, and delete workflows](/support/workflows/pause-cancel-and-delete-workflow-runs).
+
+## Connectors and the command-line tool
+
+### Login came back from a different service
+
+The full message ends with "Connect again." or "Log in again." The sign-in page sent its answer from a different service than the one the connector uses, so the app didn't accept it. Select **Connect** again and finish on the page the app opens. If it keeps happening, the connector's sign-in may be set up wrong, so contact whoever runs it. See [Connect an MCP server](/support/agents-and-models/connect-an-mcp-server).
+
+### Couldn't find a running Unstoppable Code
+
+The full message is "Couldn't find a running Unstoppable Code. Open Unstoppable Code, then try again." The command-line tool needs the desktop app for this command. Open the app and run the command again. See [Use the command-line tool](/support/remote-and-teams/use-the-command-line-tool).
+
+## Related articles
+
+- [Contact support](/support/troubleshooting/contact-support)
+- [Feature guide](/support/getting-started/feature-guide)

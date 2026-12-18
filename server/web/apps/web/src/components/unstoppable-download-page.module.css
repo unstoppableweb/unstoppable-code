@@ -660,11 +660,6 @@
   fill: currentColor;
 }
 
-.qrFinderRing {
-  fill: none;
-  stroke: currentColor;
-}
-
 .qrRow > [data-control]:focus-visible + .qrFollow .qrPop {
   opacity: 1;
   transform: translateX(-50%);

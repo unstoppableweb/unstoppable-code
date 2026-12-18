@@ -18,7 +18,8 @@ Pin a task in Work in Unstoppable Code when you expect to come back to it. For e
 
 ## Before you start
 
-- Open a local Work project in the desktop app. If you need a project, see [Create a Work project](/support/work-without-code/create-a-work-project).
+- **Desktop app only.** Pinning is in the desktop app's sidebar.
+- Open a local Work project. If you need a project, see [Create a Work project](/support/work-without-code/create-a-work-project).
 
 ## Pin the task
 

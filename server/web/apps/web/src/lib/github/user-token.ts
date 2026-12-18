@@ -99,7 +99,7 @@ export interface GitHubUserTokenDependencies {
 /** Reread offsets, in ms after a failed refresh. */
 export const GITHUB_TOKEN_REREAD_SCHEDULE_MS = [100, 300, 700, 1_500] as const;
 
-/** Better Auth 1.7.15 refreshes an access token this close to its expiry. */
+/** Better Auth 1.7.16 refreshes an access token this close to its expiry. */
 const ACCESS_TOKEN_EXPIRY_MARGIN_MS = 5_000;
 const GITHUB_PROVIDER_ID = 'github';
 

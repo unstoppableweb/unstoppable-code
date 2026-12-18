@@ -48,5 +48,5 @@ Unstoppable Code crops the image from the center to fit a rounded square. If the
 
 ## Next steps
 
-- [Invite your team](/support/accounts-and-billing/invite-your-team)
+- [Invite your team](/support/remote-and-teams/invite-your-team)
 - [Explore Unstoppable for Teams](/products/teams)

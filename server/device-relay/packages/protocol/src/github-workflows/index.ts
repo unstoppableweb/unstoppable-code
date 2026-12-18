@@ -179,3 +179,7 @@ export interface GitHubWorkflowJobSnapshot {
   completedAt?: string;
   observedAt: string;
 }
+
+/** Upper bounds for a persisted definition graph; larger graphs are dropped. */
+export const MAX_GITHUB_WORKFLOW_GRAPH_JOBS = 200;
+export const MAX_GITHUB_WORKFLOW_GRAPH_NAMES = 500;

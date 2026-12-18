@@ -296,6 +296,10 @@ export function useRemoteControlFileTree({
     promise: Promise<void>;
   } | null>(null);
   const mutationInFlightRef = useRef<string | null>(null);
+  // A finished change's follow-up, run with the latest render (CAN-10297).
+  const changeFollowUpRef = useRef<(scope: string, wasAsleep: boolean) => void>(
+    () => undefined,
+  );
   const latestDownloadRequestIdRef = useRef(0);
   const directorySequenceRef = useRef(0);
   const latestReadySequenceRef = useRef(0);
@@ -875,6 +879,7 @@ export function useRemoteControlFileTree({
     if (mutationInFlightRef.current === rootActivationKey)
       throw new Error('Wait for the current file change to finish.');
     const generation = activation.generation;
+    const scope = `${targetKey}\n${rootId}`;
     const wasAsleep = showNotAwake;
     mutationInFlightRef.current = rootActivationKey;
     setMutationPendingKey(rootActivationKey);
@@ -895,19 +900,34 @@ export function useRemoteControlFileTree({
         setMutationPendingKey(null);
       }
     }
-    if (!isCurrentRoot(rootId, generation)) return;
-    ++indexSequenceRef.current;
-    pendingIndexRef.current = null;
-    setIndexState(null);
-    if (wasAsleep)
-      void wakeRef.current(
-        rootId,
-        contextRef.current?.directory ?? relativeDir,
-        true,
-      );
-    else relist();
-    if (indexWantedRef.current) void fetchIndex();
+    // Every hide and show bumps the activation, and a show's own read may
+    // predate the change, so the follow-up keys on the worktree and root
+    // instead: it runs with the latest render whenever they are active again,
+    // and a real worktree or root switch, or a hidden panel, drops it
+    // (CAN-10297).
+    changeFollowUpRef.current(scope, wasAsleep);
   };
+  useEffect(() => {
+    changeFollowUpRef.current = (scope, wasAsleep): void => {
+      if (
+        rootId === undefined ||
+        scope !== `${targetKey}\n${rootId}` ||
+        !isCurrentRoot(rootId, activation.generation)
+      )
+        return;
+      ++indexSequenceRef.current;
+      pendingIndexRef.current = null;
+      setIndexState(null);
+      if (wasAsleep)
+        void wakeRef.current(
+          rootId,
+          contextRef.current?.directory ?? relativeDir,
+          true,
+        );
+      else relist();
+      if (indexWantedRef.current) void fetchIndex();
+    };
+  });
   const mutationPending = mutationPendingKey === rootActivationKey;
   const mutations: FilesTabMutations | undefined =
     client !== undefined &&

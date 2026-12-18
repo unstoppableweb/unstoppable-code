@@ -2,6 +2,7 @@
 title: "Clear the built-in browser's cache for a profile"
 description: 'Clear the HTTP cache for a built-in browser profile from Settings > Browser without signing out of your sites.'
 date: 2026-12-10
+updated: 2026-12-17
 author: mike-standing
 category: projects-and-repos
 keywords:
@@ -14,11 +15,11 @@ heroImage: /support/projects-and-repos/clear-the-built-in-browser-cache/hero.png
 draft: false
 ---
 
-Unstoppable Code includes a built-in browser you can open inside the desktop app, and each profile keeps its own cookies, site data, and cache. Clearing a profile's cache removes the saved copies of pages and files the browser kept to load them faster, without signing you out of any site. Reach for it when a site shows stale content, a logged-in page misbehaves after an update, or you want to free some disk space.
+Unstoppable Code includes a built-in browser you can open inside the desktop app, and each profile keeps its own cookies, site data, and cache. Clearing a profile's cache removes the saved copies of pages and files the browser kept to load them faster, without signing you out of any site. Reach for it when a site shows stale content, a signed-in page misbehaves after an update, or you want to free some disk space.
 
 ## Before you start
 
-- The built-in browser and its profiles live in the Unstoppable Code desktop app, so this only works there.
+- **Desktop app only.** The built-in browser and its profiles live in the desktop app.
 - Profiles are stored per computer, so you clear a profile on each computer where you use it.
 - A profile only runs one cleanup at a time. If one is already running or the app is measuring the profile's storage, wait for it to finish before starting another.
 

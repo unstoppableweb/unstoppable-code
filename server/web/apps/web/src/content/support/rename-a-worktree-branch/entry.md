@@ -15,7 +15,7 @@ heroImage: /support/projects-and-repos/rename-a-worktree-branch/hero.png
 draft: false
 ---
 
-Rename a worktree's local Git branch when you need a name that describes the task or follows your team's naming rules. A worktree is a separate checkout of your repository where you can work on a branch in its own folder.
+Rename a worktree's local Git branch when you need a name that describes the task or follows your team's naming rules. A worktree is a separate copy of your repository on its own branch, in its own folder.
 
 ## Before you start
 

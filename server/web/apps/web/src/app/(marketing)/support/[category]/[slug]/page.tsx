@@ -2,7 +2,7 @@ import { cache, type JSX } from 'react';
 import type { Metadata } from 'next';
 import Image from 'next/image';
 import Link from 'next/link';
-import { notFound } from 'next/navigation';
+import { notFound, permanentRedirect } from 'next/navigation';
 import { ArticleBody } from '@/components/blog/article-body';
 import { JsonLd } from '@/components/blog/json-ld';
 import { SupportContactCta } from '@/components/support/support-contact-cta';
@@ -13,7 +13,10 @@ import type { SupportCategory } from '@/content/support/categories';
 import { formatBlogDate } from '@/lib/blog/blog-presentation';
 import { resolveMarketingChromeFlags } from '@/lib/marketing-chrome-flags';
 import { getRequestOrigin } from '@/lib/request-origin';
-import { findPublishedSupportArticle } from '@/lib/support/support-corpus';
+import {
+  findPublishedSupportArticle,
+  findPublishedSupportArticleBySlug,
+} from '@/lib/support/support-corpus';
 import {
   buildSupportArticleJsonLd,
   buildSupportBreadcrumbJsonLd,
@@ -120,7 +123,14 @@ export default async function SupportArticlePage({
   ]);
   const supportOrigin = supportCanonicalOrigin(brand, requestOrigin);
   const loaded = loadSupportArticle(categoryId, slug);
-  if (loaded === undefined) notFound();
+  if (loaded === undefined) {
+    // An article that moved to another category keeps its old URL working.
+    // Slugs are unique across categories (the generator enforces it), so any
+    // category segment with a published slug redirects to its canonical URL.
+    const moved = findPublishedSupportArticleBySlug(slug);
+    if (moved !== undefined) permanentRedirect(supportArticlePath(moved));
+    notFound();
+  }
   const { article, category } = loaded;
   const author = resolveSupportAuthor(article.author);
   const lastUpdated = article.updated ?? article.date;

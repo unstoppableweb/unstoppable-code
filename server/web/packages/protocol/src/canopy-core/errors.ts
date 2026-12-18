@@ -199,6 +199,26 @@ export function canopyJsonValueSchemaWithin(
 }
 
 /**
+ * JSON-safe data nested at most `depth` deep, of any size: the caller bounds
+ * the bytes of the whole payload it carries in one pass (CAN-9909 Codex
+ * reconstruction seeds), so no item is serialized twice.
+ */
+export function canopyJsonValueSchemaNestedWithin(
+  depth: number,
+): z.ZodCustom<CanopyJsonValue> {
+  const limits: JsonValueLimits = {
+    depth,
+    collectionSize: Number.POSITIVE_INFINITY,
+  };
+  return markJsonValueSchema(
+    z.custom<CanopyJsonValue>(
+      (value) => isJsonValue(value, 0, new Set(), limits),
+      'Expected JSON-safe data',
+    ),
+  );
+}
+
+/**
  * A JSON-safe object of at most `maxBytes`, typed as `T`: a shape another
  * protocol module defines and its reader checks (CAN-9910 Bot sharing's
  * documents and cloud rows). The catalog shows it as JSON.

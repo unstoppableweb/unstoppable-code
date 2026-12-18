@@ -26,6 +26,7 @@ import {
   type BotsMenuProject,
 } from './bot-sidebar-menus';
 import { Dot } from '@canopy/ui-shared/primitives/Badge';
+import { SidebarOfflineRow } from '../code/shell/sidebar/SidebarOfflineRow';
 import { BOT_SHARE_COPY, BOTS_COPY, NEW_BOT_COPY } from './bots-copy';
 import {
   SuggestedBotRow,
@@ -399,6 +400,12 @@ export function BotsSidebarSection({
               className="flex flex-col gap-px"
               data-testid="sidebar-bots-rows"
             >
+              {model.failed === true && (
+                <SidebarOfflineRow
+                  label={BOTS_COPY.listFailed}
+                  data-testid="sidebar-bots-failed"
+                />
+              )}
               {model.rows.map((bot) => (
                 <div key={bot.botId} className="flex flex-col gap-px">
                   <BotSidebarRow

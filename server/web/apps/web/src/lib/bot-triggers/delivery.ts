@@ -20,6 +20,10 @@
 //    identity's events is still live. The lease is the
 //    claim's identity: every settle matches it, so a late settle after the
 //    lease lapsed and another pass took the events changes nothing.
+//    A pass that sends nothing for an identity reports why (`waiting` with
+//    the admission's reason, `offline`, `leased` or `empty`); a wake logs
+//    that report as one line, the sweep only counts it into its totals, so
+//    a computer that stays offline adds no line per minute (CAN-10411).
 // 4. One `bot-triggers:deliver` call. `accepted` and `duplicate` mark the
 //    event delivered and clear its content; `refused`, or a computer that
 //    can't take the call, keeps it queued and holds it for
@@ -27,6 +31,12 @@
 //    an event missing from the answer, a timeout or a dropped session leaves
 //    the lease to lapse (unknown outcome). An event whose content can't be
 //    opened or doesn't fit the call is dropped `invalid`.
+//
+// A computer reconnecting to the relay (CAN-10425) sends the account a pass
+// at once: the relay's notice names the accounts, and
+// `createBotTriggerReconnectWake` runs a pass for each that has queued
+// events, after forgetting its cached presence so the pass reads the relay
+// again. The lease and the computer's dedupe keep it to one delivery.
 //
 // The sweep expires queued events past retention, deletes settled rows
 // after `tombstoneMs`, then runs a pass for every account with queued
@@ -42,6 +52,7 @@ import {
   type BotTriggerDeliveryEvent,
 } from '@canopy/protocol/bots/bot-trigger-delivery';
 import type { BotTriggerSource } from '@canopy/protocol/bots';
+import type { ChannelLinkRefusalReason } from '@/lib/messaging-channels/core/link-evaluation';
 import { openBotTriggerEnvelope } from './outbox';
 
 const DAY_MS = 24 * 60 * 60_000;
@@ -55,6 +66,8 @@ export const BOT_TRIGGER_DELIVERY_LIMITS = {
   queuedCap: 500,
   sweepAccountBatch: 50,
   sweepConcurrency: 4,
+  /** Accounts a process holds for reconnect passes; more wait for the sweep. */
+  reconnectPendingMax: 10_000,
 } as const;
 
 export interface BotTriggerIdentity {
@@ -132,11 +145,21 @@ export interface BotTriggerDeliveryStore {
   deleteSettled(before: Date): Promise<number>;
   /** Accounts with queued events and an id above `after`, ascending. */
   accountsWithQueued(after: number, limit: number): Promise<readonly number[]>;
+  /** Those of `userIds` with queued events, ascending. */
+  accountsWithQueuedAmong(
+    userIds: readonly number[],
+  ): Promise<readonly number[]>;
 }
+
+/** Code literals only, so a wait reason never carries input into a log. */
+export type BotTriggerWaitReason =
+  | 'source'
+  | 'unconfigured'
+  | ChannelLinkRefusalReason;
 
 export type BotTriggerAdmission =
   | { readonly kind: 'send'; readonly relayDeviceId: string }
-  | { readonly kind: 'wait'; readonly reason: string }
+  | { readonly kind: 'wait'; readonly reason: BotTriggerWaitReason }
   | {
       readonly kind: 'drop';
       readonly reason: Exclude<BotTriggerDeliveryDropReason, 'invalid'>;
@@ -170,6 +193,31 @@ export interface BotTriggerDeliveryDeps {
   now(): Date;
   /** Ids, counts and outcomes only. */
   log(event: string, fields: Record<string, string | number>): void;
+}
+
+/**
+ * Why a pass sent nothing for one identity: admission said wait, presence
+ * didn't list the computer (or couldn't be read), another pass holds the
+ * lease, or nothing queued is still claimable (all past retention, or
+ * settled by another pass since the identities were read).
+ */
+export type BotTriggerPassStop =
+  | { readonly stop: 'waiting'; readonly reason: BotTriggerWaitReason }
+  | { readonly stop: 'offline' | 'leased' | 'empty' };
+
+export interface BotTriggerStopCounts {
+  readonly waiting: number;
+  readonly offline: number;
+  readonly leased: number;
+  readonly empty: number;
+}
+
+function countStops(
+  stops: readonly BotTriggerPassStop[],
+  counts = { waiting: 0, offline: 0, leased: 0, empty: 0 },
+): BotTriggerStopCounts {
+  for (const { stop } of stops) counts[stop] += 1;
+  return counts;
 }
 
 function eventOf(
@@ -218,6 +266,12 @@ async function sendClaim(
     }
   }
   const fields = { userId: claim.userId, events: events.length };
+  if (invalid.length > 0)
+    deps.log('bot_trigger.dropped', {
+      userId: claim.userId,
+      reason: 'invalid',
+      count: invalid.length,
+    });
   const settle = (settlement: Partial<BotTriggerSettlement>) =>
     deps.store.settle(claim, {
       delivered: [],
@@ -274,7 +328,8 @@ async function sendClaim(
 export async function deliverBotTriggers(
   deps: BotTriggerDeliveryDeps,
   userId: number,
-): Promise<void> {
+): Promise<readonly BotTriggerPassStop[]> {
+  const stops: BotTriggerPassStop[] = [];
   const limits = BOT_TRIGGER_DELIVERY_LIMITS;
   const overflow = await deps.store.capQueued(userId, limits.queuedCap);
   if (overflow > 0)
@@ -294,8 +349,14 @@ export async function deliverBotTriggers(
       });
       continue;
     }
-    if (admission.kind === 'wait') continue;
-    if (!(await deps.isOnline(userId, admission.relayDeviceId))) continue;
+    if (admission.kind === 'wait') {
+      stops.push({ stop: 'waiting', reason: admission.reason });
+      continue;
+    }
+    if (!(await deps.isOnline(userId, admission.relayDeviceId))) {
+      stops.push({ stop: 'offline' });
+      continue;
+    }
     const now = deps.now();
     const claim = await deps.store.claim({
       userId,
@@ -305,12 +366,33 @@ export async function deliverBotTriggers(
       recordedAfter: new Date(now.getTime() - limits.retentionMs),
       limit: BOT_TRIGGER_DELIVERY_BATCH_MAX,
     });
-    if (claim === null || claim.rows.length === 0) continue;
+    if (claim === null || claim.rows.length === 0) {
+      stops.push({ stop: claim === null ? 'leased' : 'empty' });
+      continue;
+    }
     await sendClaim(deps, admission.relayDeviceId, claim);
   }
+  return stops;
 }
 
-export interface BotTriggerSweepTotals {
+/** A pass a wake asked for: one log line when it sent nothing somewhere. */
+export async function deliverBotTriggersOnWake(
+  deps: BotTriggerDeliveryDeps,
+  userId: number,
+): Promise<void> {
+  const stops = await deliverBotTriggers(deps, userId);
+  if (stops.length === 0) return;
+  const reasons = new Set<BotTriggerWaitReason>();
+  for (const stop of stops)
+    if (stop.stop === 'waiting') reasons.add(stop.reason);
+  deps.log('bot_trigger.pass_stopped', {
+    userId,
+    ...countStops(stops),
+    ...(reasons.size > 0 ? { reasons: [...reasons].sort().join(',') } : {}),
+  });
+}
+
+export interface BotTriggerSweepTotals extends BotTriggerStopCounts {
   readonly expired: number;
   readonly deleted: number;
   readonly accounts: number;
@@ -330,6 +412,7 @@ export async function sweepBotTriggerOutbox(
   );
   let accounts = 0;
   let failed = 0;
+  const stops = { waiting: 0, offline: 0, leased: 0, empty: 0 };
   let after = 0;
   while (deps.now() < deadline) {
     const batch = await deps.store.accountsWithQueued(
@@ -342,13 +425,18 @@ export async function sweepBotTriggerOutbox(
       for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
         if (deps.now() >= deadline) return;
         accounts += 1;
-        await deliverBotTriggers(deps, next).catch((error: unknown) => {
-          failed += 1;
-          deps.log('bot_trigger.pass_failed', {
-            userId: next,
-            errorName: error instanceof Error ? error.name : 'unknown',
-          });
-        });
+        await deliverBotTriggers(deps, next).then(
+          (stopped) => {
+            countStops(stopped, stops);
+          },
+          (error: unknown) => {
+            failed += 1;
+            deps.log('bot_trigger.pass_failed', {
+              userId: next,
+              errorName: error instanceof Error ? error.name : 'unknown',
+            });
+          },
+        );
       }
     };
     await Promise.all(
@@ -356,5 +444,93 @@ export async function sweepBotTriggerOutbox(
     );
     after = batch[batch.length - 1] ?? after;
   }
-  return { expired, deleted, accounts, failed };
+  return { expired, deleted, accounts, failed, ...stops };
+}
+
+export interface BotTriggerReconnectWakeDeps {
+  readonly store: Pick<BotTriggerDeliveryStore, 'accountsWithQueuedAmong'>;
+  /** Drops the account's cached presence, so its next read is fresh. */
+  forgetPresence(userId: number): void;
+  /** One delivery pass for the account. */
+  run(userId: number): Promise<void>;
+  /** Ids, counts and outcomes only. */
+  log(event: string, fields: Record<string, string | number>): void;
+}
+
+/**
+ * Reconnect passes for one process (CAN-10425). Each call takes the accounts
+ * a relay notice named, keeps those with queued events, and resolves once
+ * every pending pass has run. Pending accounts are deduped and capped, and at
+ * most `sweepConcurrency` passes run at once, so a relay restart that
+ * reconnects every computer can't flood the process.
+ */
+export function createBotTriggerReconnectWake(
+  deps: BotTriggerReconnectWakeDeps,
+): (userIds: readonly number[]) => Promise<void> {
+  const limits = BOT_TRIGGER_DELIVERY_LIMITS;
+  const pending = new Set<number>();
+  let active = 0;
+  let idle: { promise: Promise<void>; resolve: () => void } | null = null;
+  const take = (): number | undefined => {
+    const [next] = pending;
+    if (next !== undefined) pending.delete(next);
+    return next;
+  };
+  // A worker runs passes until nothing is pending. Every call tops the pool
+  // back up, so accounts noticed while one pass runs don't queue behind it.
+  const worker = async (): Promise<void> => {
+    active += 1;
+    try {
+      for (let next = take(); next !== undefined; next = take()) {
+        const userId = next;
+        try {
+          // Any read started from here on opens the relay again, so it sees
+          // the computer that just registered.
+          deps.forgetPresence(userId);
+          await deps.run(userId);
+        } catch (error) {
+          deps.log('bot_trigger.pass_failed', {
+            userId,
+            errorName: error instanceof Error ? error.name : 'unknown',
+          });
+        }
+      }
+    } finally {
+      active -= 1;
+      if (active === 0 && idle !== null) {
+        const { resolve } = idle;
+        idle = null;
+        resolve();
+      }
+    }
+  };
+  return async (userIds) => {
+    const queued = await deps.store.accountsWithQueuedAmong([
+      ...new Set(userIds),
+    ]);
+    let dropped = 0;
+    for (const userId of queued) {
+      if (pending.has(userId)) continue;
+      if (pending.size >= limits.reconnectPendingMax) dropped += 1;
+      else pending.add(userId);
+    }
+    if (queued.length > 0)
+      deps.log('bot_trigger.reconnect_woken', {
+        noticed: userIds.length,
+        queued: queued.length,
+        dropped,
+      });
+    const start = Math.min(limits.sweepConcurrency - active, pending.size);
+    for (let n = 0; n < start; n += 1) void worker();
+    // Pending accounts always have a worker, so idle means all have run.
+    if (active === 0) return;
+    if (idle === null) {
+      let resolve = (): void => {};
+      const promise = new Promise<void>((done) => {
+        resolve = done;
+      });
+      idle = { promise, resolve };
+    }
+    await idle.promise;
+  };
 }

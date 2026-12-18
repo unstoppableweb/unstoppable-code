@@ -79,6 +79,7 @@ import {
 } from './run-package';
 import { Heading } from '@canopy/ui-shared/primitives/Heading';
 import { Dot } from '@canopy/ui-shared/primitives/Badge';
+import { useTwoFactorReload } from '@/hooks/use-two-factor-reload';
 
 // Theme-aware prose container mirroring the shared chat/plan renderers so
 // headings, lists, code, and dark mode all read correctly.
@@ -112,19 +113,29 @@ export function SharedRunView({
   const [newComment, setNewComment] = useState('');
 
   const runId = initialDetail.externalId;
+  const reloadForTwoFactor = useTwoFactorReload();
 
   // Stable across renders (only touches state setters), so callbacks that close
   // over it — `refetch`, the per-message composer, child `onResult` — can
   // safely depend on it without being re-created every render.
-  const applyResult = useCallback((result: RunCommentActionResult): boolean => {
-    if (result.ok && result.detail) {
-      setDetail(result.detail);
-      setError(null);
-      return true;
-    }
-    setError(result.error ?? "Couldn't add your comment.");
-    return false;
-  }, []);
+  const applyResult = useCallback(
+    (result: RunCommentActionResult): boolean => {
+      if (result.ok && result.detail) {
+        setDetail(result.detail);
+        setError(null);
+        return true;
+      }
+      // A pending two-factor proof (CAN-10454): reload, so the protected route
+      // asks the viewer to verify instead of showing a stale run.
+      if (result.twoFactorRequired === true) {
+        reloadForTwoFactor();
+        return false;
+      }
+      setError(result.error ?? "Couldn't add your comment.");
+      return false;
+    },
+    [reloadForTwoFactor],
+  );
 
   // Pull fresh authoritative detail through the durable read path. Drives both
   // the live `run.detail` subscription and the manual Refresh button.

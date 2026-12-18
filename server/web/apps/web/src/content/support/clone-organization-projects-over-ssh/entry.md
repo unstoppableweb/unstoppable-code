@@ -21,6 +21,8 @@ Switching the dropdown only changes how new organization projects are cloned. Pr
 
 ## Before you start
 
+- **Sign-in required.** Organization projects belong to your Unstoppable Code account. See [Log in to your account](/support/accounts-and-billing/sign-in-to-your-account).
+- **Desktop app only.** The setting changes how this computer clones projects.
 - Set up an SSH key with your GitHub account. See [Connecting to GitHub with SSH](https://docs.github.com/en/authentication/connecting-to-github-with-ssh) in GitHub's docs. If the key is missing or the wrong account is loaded, SSH clones will fail.
 - Sign in to the organization that owns the projects you want to pull. See [Settings worth reviewing once](/support/getting-started/settings-worth-reviewing) for a tour of the other options on the same page.
 

@@ -2,6 +2,7 @@
 title: 'Start work from Slack'
 description: 'Mention @unstoppable in a Slack thread or message it directly, and Orchestrator on your computer starts the work and answers in the thread.'
 date: 2026-12-08
+updated: 2026-12-17
 author: drew-steadman
 category: messaging-and-webhooks
 keywords:
@@ -39,7 +40,7 @@ If **Connect Slack** says your workspace is new, select **Add it to Slack first.
 
 - **In a channel,** mention `@unstoppable` with your request. The answer arrives in a thread under your message.
 - **In a direct message,** message `@unstoppable` and the answer arrives in a thread. Slack shows its agent view for direct messages only on paid Slack plans; the messages work on any plan.
-- **Keep talking without mentioning it.** After a reply, your next messages in that thread are answered for 30 minutes without another mention. Send `stop` to end it early.
+- **Keep talking without mentioning it.** After a reply, your next messages in that thread are answered for 30 minutes without another mention. To end it early, send `@unstoppable stop` in the thread.
 
 Orchestrator can read the thread it was mentioned in and open the files and screenshots posted there, so "@unstoppable fix the bug in this screenshot" works as written. Only your own messages start work on your computer. Teammates who want to ask their own computers connect their own Slack accounts.
 
@@ -72,4 +73,4 @@ If the computer is offline, `@unstoppable` replies that it can't answer yet. Ope
 
 ## Next steps
 
-To choose what agents may do without asking, so fewer requests wait for approval, see [Choose an approval mode](/support/agents-and-models/choose-an-approval-mode).
+To choose what agents may do without asking, so fewer requests wait for approval, see [Choose an approval mode](/support/privacy-and-security/choose-an-approval-mode).

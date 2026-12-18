@@ -47,7 +47,7 @@ Traycer's Bring Your Own Agent route lets you push agent work through a provider
 
 ## Team pricing and admin tools
 
-Unstoppable Code lets you create a team from Personal, bring projects into it and invite teammates by email. Organization admins can manage spend from inside the app. There is no per-seat price for the desktop app itself in the public pricing help, so a team's bill is still the model work each teammate does, through their own provider plan, shared AI credits, or Ollama. [Invite your team](https://unstoppable.ai/support/accounts-and-billing/invite-your-team) and [Is Unstoppable Code free?](https://unstoppable.ai/support/accounts-and-billing/is-unstoppable-code-free)
+Unstoppable Code lets you create a team from Personal, bring projects into it and invite teammates by email. Organization admins can manage spend from inside the app. There is no per-seat price for the desktop app itself in the public pricing help, so a team's bill is still the model work each teammate does, through their own provider plan, shared AI credits, or Ollama. [Invite your team](https://unstoppable.ai/support/remote-and-teams/invite-your-team) and [Is Unstoppable Code free?](https://unstoppable.ai/support/accounts-and-billing/is-unstoppable-code-free)
 
 Traycer's README documents workspace features for teams, including shareable boards, real-time editing, ticket assignment and member invites. Privacy Mode is described as default on for Team plans and opt-in for individuals, so a team can keep prompts out of Traycer's improvement logging without a per-user change. The exact seat prices for Team plans are not documented in the pinned feature map, so an admin lining up a monthly bill should confirm with Traycer directly. [Traycer README: Collaboration](https://github.com/traycerai/traycer/blob/cb194ceb419a2e53224a1425331a3cc9796355fa/README.md#collaboration-features) · [Traycer README: Privacy](https://github.com/traycerai/traycer/blob/cb194ceb419a2e53224a1425331a3cc9796355fa/README.md#privacy)
 
@@ -70,7 +70,7 @@ Pick Traycer if you want one desktop that can Bring Your Own Agent across a long
 - [Is Unstoppable Code free?](https://unstoppable.ai/support/accounts-and-billing/is-unstoppable-code-free) (checked 2026-12-12)
 - [Connect Claude, Codex, or a local model](https://unstoppable.ai/support/agents-and-models/connect-claude-codex-or-a-local-model) (checked 2026-12-12)
 - [Pick which agent runs a model](https://unstoppable.ai/support/agents-and-models/choose-which-harness-runs-a-model) (checked 2026-12-12)
-- [Invite your team](https://unstoppable.ai/support/accounts-and-billing/invite-your-team) (checked 2026-12-12)
+- [Invite your team](https://unstoppable.ai/support/remote-and-teams/invite-your-team) (checked 2026-12-12)
 - [Traycer README at pinned commit cb194ce](https://github.com/traycerai/traycer/blob/cb194ceb419a2e53224a1425331a3cc9796355fa/README.md) (checked 2026-12-12)
 - [Unstoppable Code homepage FAQ](https://unstoppable.ai/) (checked 2026-12-12)
 

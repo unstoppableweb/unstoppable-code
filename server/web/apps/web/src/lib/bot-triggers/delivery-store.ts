@@ -175,4 +175,12 @@ export const PRISMA_BOT_TRIGGER_DELIVERY_STORE: BotTriggerDeliveryStore = {
       ORDER BY user_id LIMIT ${limit}`;
     return rows.map((row) => row.user_id);
   },
+  async accountsWithQueuedAmong(userIds) {
+    if (userIds.length === 0) return [];
+    const rows = await prisma.$queryRaw<{ user_id: number }[]>`
+      SELECT DISTINCT user_id FROM bot_trigger_outbox_events
+      WHERE state = 'queued' AND user_id = ANY(${[...userIds]}::int[])
+      ORDER BY user_id`;
+    return rows.map((row) => row.user_id);
+  },
 };

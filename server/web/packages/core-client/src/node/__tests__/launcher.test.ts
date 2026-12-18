@@ -3,6 +3,11 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { canopyDaemonDataFolderExitCode } from '@canopy/core-transport';
+import {
+  createCanopyStartupClaimPort,
+  type CanopyStartupClaimPort as RealStartupClaimPort,
+  type CanopyStartupProcessInspection,
+} from '@canopy/core-transport/node';
 import type { CanopyErrorPayload } from '@canopy/protocol/canopy-core';
 
 import {
@@ -1207,7 +1212,7 @@ it('passes a live cleanup cancellation signal to release only after group cleanu
   expect(release).toHaveBeenCalledWith(world.handle, expect.any(AbortSignal));
 });
 
-it('reports not_launcher on an already-running daemon and never recycles it', async () => {
+it('reports not_launcher on an already-running daemon or a spawn without the channel, and never recycles a running one', async () => {
   const world = new ScriptedDaemon();
   world.publish(7);
   expect(
@@ -1219,6 +1224,28 @@ it('reports not_launcher on an already-running daemon and never recycles it', as
   ).toMatchObject({ started: false, migration: 'not_launcher' });
   expect(world.events).not.toContain('spawn');
   expect(world.events.join(' ')).not.toMatch(/terminate|commit|acquire/);
+  // CAN-5865: a spawned child is the launcher's only if it got the channel;
+  // a host that dropped it (a declined migration) spawned a plain child.
+  const daemon = { executable: '/private/bin/canopy', migrationChannel: true };
+  for (const channel of [false, true]) {
+    const spawning = new ScriptedDaemon();
+    const supervisor: CanopyDaemonSupervisor = {
+      ...spawning.supervisor,
+      spawnDaemon: async (command) => {
+        const child = await spawning.supervisor.spawnDaemon(command);
+        return channel ? { ...child, migrationChannel: true } : child;
+      },
+    };
+    const ports = {
+      descriptor: spawning.descriptor,
+      claim: spawning.claim,
+      supervisor,
+    };
+    expect(await run(launch(spawning, { daemon, ports }))).toMatchObject({
+      started: true,
+      migration: channel ? 'launcher' : 'not_launcher',
+    });
+  }
 });
 
 describe('the W5 handoff contract (GB12)', () => {
@@ -1414,7 +1441,7 @@ describe('the W5 handoff contract (GB12)', () => {
 
   it.each<[string, Overrides, string]>([
     [
-      'on Windows, which has no claim to hold',
+      'on Windows, where the pre-spawn step waits for L7a',
       { platform: 'win32' },
       'capability_unavailable',
     ],
@@ -1764,20 +1791,137 @@ describe('over the real daemon host descriptor source', () => {
       descriptor: { pid: 900 },
     });
     expect(secrets).toEqual(['c'.repeat(64)]);
-    // Windows has no startup claim: it spawns once the descriptor goes.
-    const claimed =
-      platform === 'win32' ? [] : ['acquire:held', 'acquire:acquired'];
     expect(events).toEqual([
       'inspect:7',
       'unlink',
       'inspect:7',
       'withdraw',
-      ...claimed,
+      'acquire:held',
+      'acquire:acquired',
       'spawn',
       'inspect:900',
       'commit',
     ]);
   });
+});
+
+// CAN-10274: Windows serializes launchers across processes through the same
+// claim as POSIX; each port stands in for one launching process.
+describe('launchers sharing a data root through real startup claims', () => {
+  let root = '';
+  beforeEach(async () => {
+    jest.useRealTimers();
+    root = await realpath(await mkdtemp(join(tmpdir(), 'launcher-claim-')));
+    await mkdir(join(root, 'runtime'), { mode: 0o700 });
+  });
+  afterEach(() => rm(root, { recursive: true, force: true, maxRetries: 10 }));
+
+  it.each(['darwin', 'win32'] as const)(
+    'recovers a crashed holder and spawns one daemon that adopts the claim, on %s',
+    async (platform) => {
+      const world = new ScriptedDaemon();
+      const launchers = new Map([
+        [101, 'launcher-a'],
+        [102, 'launcher-b'],
+        [103, 'crashed-launcher'],
+      ]);
+      const inspectProcess = (
+        pid: number,
+      ): Promise<CanopyStartupProcessInspection> => {
+        const startIdentity = launchers.get(pid) ?? world.live.get(pid);
+        return Promise.resolve(
+          startIdentity === undefined
+            ? { kind: 'dead' }
+            : { kind: 'alive', startIdentity },
+        );
+      };
+      const portFor = (pid: number, dataRoot = root): RealStartupClaimPort =>
+        createCanopyStartupClaimPort({
+          dataRoot,
+          owner: {
+            pid,
+            startIdentity: launchers.get(pid) ?? `start-${pid}`,
+          },
+          inspectProcess,
+        });
+      // A launcher that died holding the claim, before any spawn.
+      expect(await portFor(103).tryAcquire()).toMatchObject({
+        kind: 'acquired',
+      });
+      launchers.delete(103);
+
+      // Like a real daemon, the child opens its claim at the `--data-root` it
+      // was handed, adopts the claim, publishes, then releases it.
+      const adoptions: string[] = [];
+      const daemons: Promise<void>[] = [];
+      world.child = (pid): void => {
+        const spawn = world.spawns.at(-1);
+        const args = spawn?.args ?? [];
+        const flag = args.indexOf('--data-root');
+        const dataRoot = flag < 0 ? '' : (args[flag + 1] ?? '');
+        const handle = spawn?.claimHandle;
+        daemons.push(
+          (async (): Promise<void> => {
+            let daemon: RealStartupClaimPort;
+            try {
+              daemon = portFor(pid, dataRoot);
+            } catch {
+              // A daemon that cannot open its claim exits instead of hanging.
+              adoptions.push('unopened');
+              return world.exit(pid);
+            }
+            const startup = handle
+              ? await daemon.adopt(handle)
+              : { kind: 'unclaimed' };
+            adoptions.push(startup.kind);
+            if (!('handle' in startup)) return world.exit(pid);
+            world.publish(pid);
+            expect(await daemon.release(startup.handle)).toBe('released');
+          })(),
+        );
+      };
+      const claimOf = (pid: number): CanopyStartupClaimPort => {
+        const port = portFor(pid);
+        return {
+          tryAcquire: (signal) =>
+            port.tryAcquire(signal, { recoverDeparted: true }),
+          release: (handle, signal) => port.release(handle, signal),
+        };
+      };
+      const launchAs = (
+        pid: number,
+      ): Promise<CanopyDaemonLaunchResult<string>> =>
+        launch(world, {
+          dataRoot: root,
+          platform,
+          timeoutMs: 10_000,
+          probeIntervalMs: 10,
+          ports: {
+            descriptor: world.descriptor,
+            supervisor: world.supervisor,
+            claim: claimOf(pid),
+          },
+        });
+      const results = await Promise.all([launchAs(101), launchAs(102)]);
+      await Promise.all(daemons);
+
+      expect(world.count('spawn')).toBe(1);
+      expect(world.spawns[0]?.claimHandle).toMatchObject({ dataRoot: root });
+      expect(adoptions).toEqual(['acquired']);
+      expect(results.map(({ started }) => started).sort()).toEqual([
+        false,
+        true,
+      ]);
+      for (const { descriptor } of results)
+        expect(descriptor).toEqual(descriptorFor(900));
+      // The daemon released the claim: nothing blocks the next launch.
+      const next = portFor(102);
+      const after = await next.tryAcquire();
+      expect(after).toMatchObject({ kind: 'acquired' });
+      if ('handle' in after) await next.release(after.handle);
+    },
+    30_000,
+  );
 });
 
 describe('a lease reconnecting through a slow graceful stop', () => {

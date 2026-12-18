@@ -96,18 +96,25 @@ function useCloudSpeechAvailable(voice: VoiceFeaturesClient): boolean {
       return undefined;
     }
     let cancelled = false;
+    let latest = 0;
     const read = (): void => {
+      // Only the newest read answers: one started before an account change
+      // may settle after it, for the account that left.
+      const mine = (latest += 1);
+      const apply = (next: boolean): void => {
+        if (!cancelled && mine === latest) setAvailable(next);
+      };
       void cloud.status().then(
-        (next) => {
-          if (!cancelled) setAvailable(next.available);
-        },
-        () => {
-          if (!cancelled) setAvailable(false);
-        },
+        (next) => apply(next.available),
+        () => apply(false),
       );
     };
     read();
-    const unsubscribe = cloud.subscribe(read);
+    // A change may be a sign-in change: offer no paid voice until it answers.
+    const unsubscribe = cloud.subscribe(() => {
+      setAvailable(false);
+      read();
+    });
     return (): void => {
       cancelled = true;
       unsubscribe();

@@ -2,6 +2,7 @@
 title: 'Implement a plan'
 description: 'Turn an approved plan into code: have the agent implement it in the chat, run it as a workflow such as Implementation (Autopilot), or copy it.'
 date: 2026-11-04
+updated: 2026-12-17
 author: drew-steadman
 category: planning-and-review
 keywords:
@@ -49,7 +50,7 @@ If you closed the prompt, select the **Plan ready** chip beside **+** to bring i
 
 While the plan is being implemented, and after it succeeds, **Open** takes the place of **Execute** and goes to the chat or run doing the work. To run the plan again, select the three-dot icon (**More actions**), then **Run again as workflow** or **Implement again in chat**. Both are turned off while the plan is being implemented.
 
-In the desktop plan panel, any numbered selection turns off both implementation actions and their retries, even if the number matches **Latest**. Switch back to **Latest** to use them when the plan is ready. **Open** still goes to the existing chat or run when available. Web Remote Control has separate Implement and **Workflow** buttons on the **Plans** card and no revision picker.
+In the desktop plan panel, any numbered selection turns off both implementation actions and their retries, even if the number matches **Latest**. Switch back to **Latest** to use them when the plan is ready. **Open** still goes to the existing chat or run when available. In Remote control on the web, the **Plans** card has separate Implement and **Workflow** buttons and no revision picker.
 
 ## Built-in workflows for plans
 
@@ -72,7 +73,7 @@ If a workflow run fails or is stopped, the plan shows "Workflow failed" or "Work
 
 ## Cursor plans
 
-You can read, comment on, and share a plan from a Cursor chat. The app can't implement it or run it as a workflow, so the prompt shows **Implementation unavailable**, and **Workflow** and **Implement** are turned off in **Execute**. Select **Copy** instead.
+In Cursor chats, the **+** menu names Plan mode **Read-only mode**. You can read, comment on, and share a plan from a Cursor chat. The app can't implement it or run it as a workflow, so the prompt shows **Implementation unavailable**, and **Workflow** and **Implement** are turned off in **Execute**. Select **Copy** instead.
 
 ## Next steps
 

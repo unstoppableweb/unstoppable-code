@@ -477,6 +477,8 @@ function directComposite(
     botsArchiveSupport: () => 'supported',
     // CAN-9877: ...and the organization's suggested Bots, for the Bots list.
     suggestedBotsSupported: () => true,
+    // CAN-10466: ...and a custom Bot's triggers, for its read-only settings.
+    botTriggersSupported: () => true,
     // ...and the schedule impact read a chat close checks first.
     archiveScheduleImpactSupported: () => true,
     // ...and a chat's workflow run, for its workflow card (CAN-9286).
@@ -1347,6 +1349,8 @@ async function runEverything(): Promise<Recorder> {
     expectedAccountId: 'account-1',
   });
   bots.subscribe(() => undefined)();
+  // CAN-10466: a custom Bot's triggers, as its read-only settings read them.
+  await bots.botTriggers?.(CUSTOM_BOT_ID);
   // The schedules a chat close would break, read through the composite as
   // the panel grid does before it closes a chat.
   recorder.current = 'archiveScheduleImpact';

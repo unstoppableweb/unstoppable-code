@@ -2,7 +2,7 @@
 title: 'Download the speech model for dictation'
 description: 'Get the one-time speech model that Unstoppable Code dictation needs on macOS and Linux, and check that speech becomes text.'
 date: '2026-12-01'
-updated: '2026-12-03'
+updated: 2026-12-17
 author: 'drew-steadman'
 category: 'troubleshooting'
 heroImage: '/support/troubleshooting/download-the-speech-model-from-the-composer/hero.png'
@@ -13,12 +13,14 @@ Dictation runs on your computer with a speech model. Unstoppable Code downloads 
 
 ## Before you start
 
-Use the desktop app on macOS or Linux. Connect to the internet for the download and open a chat with a microphone control.
+- **Desktop app only.** Dictation runs on your computer.
+- **macOS and Linux only.** Dictation is not available on Windows.
+- Connect to the internet for the download, and open a chat with a microphone control.
 
 ## Start the download
 
 1. Select the microphone beside the message box.
-2. The message box shows **Getting voice ready** with the download's progress.
+2. The message box shows "Getting voice ready" with the download's progress, such as "Getting voice ready, 40%".
 3. When the download finishes, the app starts listening. Speak a short sentence. Your words appear at the cursor in light italics as you speak.
 4. Select **Keep** (the check). Check the text in the message box before you send it.
 
@@ -26,6 +28,8 @@ Use the desktop app on macOS or Linux. Connect to the internet for the download 
 
 To stop the download, select **Discard** (the X) or press Esc. Select the microphone again when you're ready, and the download picks up where it stopped.
 
-If the download fails, check **Settings** → **Dictation** for the error. Select the microphone again to retry, or download the model from **Settings** → **Dictation**, then return to the message box and select the microphone.
+If the download fails, check **Settings** › **Dictation** for the error. Select the microphone again to retry, or download the model from **Settings** › **Dictation**, then return to the message box and select the microphone.
 
-[Unstoppable Code release notes](/changelog)
+## Next steps
+
+- [Use the composer](/support/agents-and-models/use-the-composer)

@@ -62,7 +62,7 @@ If you use AI credits instead of your own subscription, requests do pass through
 
 Activity sharing is how you get your past runs on another computer, or share a session with your team. It's useful, and it's also completely optional. Every kind of activity (usage details, the implementation plans agents write, session summaries and transcripts) starts at **Off** for everyone. Off means the data stays on your computer. The one exception: an organization can require sharing for work you do in it, and the app tells you when it does.
 
-When you do turn something on, secrets such as API keys are stripped out before anything leaves the app, and transcripts and implementation plans are encrypted in transit and at rest. That's standard server-side encryption with keys we manage, which is different from the end-to-end kind Remote Control uses below. You can see and change every choice in **Settings → Privacy**. The [activity sharing guide](/support/accounts-and-billing/choose-what-activity-you-share) walks through each row.
+When you do turn something on, secrets such as API keys are stripped out before anything leaves the app, and transcripts and implementation plans are encrypted in transit and at rest. That's standard server-side encryption with keys we manage, which is different from the end-to-end kind Remote Control uses below. You can see and change every choice in **Settings → Privacy**. The [activity sharing guide](/support/privacy-and-security/choose-what-activity-you-share) walks through each row.
 
 ## Remote Control, sealed end to end
 

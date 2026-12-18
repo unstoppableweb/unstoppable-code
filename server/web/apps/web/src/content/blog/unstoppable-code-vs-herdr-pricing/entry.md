@@ -47,7 +47,7 @@ Herdr's whole model is local. The binary runs in your terminal on your machine, 
 
 ## Team pricing and admin tools
 
-Unstoppable Code lets you create a team from Personal, bring projects into it and invite teammates by email. Organization admins can manage spend from inside the app, and there is no per-seat price for the desktop app itself in the public pricing help, so a team's bill is still the model work each teammate does, through their own provider plan, shared AI credits, or Ollama. [Invite your team](https://unstoppable.ai/support/accounts-and-billing/invite-your-team) and [Is Unstoppable Code free?](https://unstoppable.ai/support/accounts-and-billing/is-unstoppable-code-free)
+Unstoppable Code lets you create a team from Personal, bring projects into it and invite teammates by email. Organization admins can manage spend from inside the app, and there is no per-seat price for the desktop app itself in the public pricing help, so a team's bill is still the model work each teammate does, through their own provider plan, shared AI credits, or Ollama. [Invite your team](https://unstoppable.ai/support/remote-and-teams/invite-your-team) and [Is Unstoppable Code free?](https://unstoppable.ai/support/accounts-and-billing/is-unstoppable-code-free)
 
 Herdr is a single-user command-line tool at the pin. The README mentions a plugin marketplace, but marketplace pricing is undocumented in the provided source. There are no per-seat prices, admin roles or shared-spend features to document here, which fits the project's scope. For teams, the practical cost picture is the per-developer cost of the agent each person already runs. [Herdr README](https://github.com/herdrdev/herdr/blob/e8d7d9705a7a2c89cef4dd42079379f05685af87/README.md)
 
@@ -70,7 +70,7 @@ Pick Herdr if you already work in `tmux` or a similar terminal multiplexer, you 
 - [Is Unstoppable Code free?](https://unstoppable.ai/support/accounts-and-billing/is-unstoppable-code-free) (checked 2026-12-12)
 - [Connect Claude, Codex, or a local model](https://unstoppable.ai/support/agents-and-models/connect-claude-codex-or-a-local-model) (checked 2026-12-12)
 - [Choose which agent runs a model](https://unstoppable.ai/support/agents-and-models/choose-which-harness-runs-a-model) (checked 2026-12-12)
-- [Invite your team](https://unstoppable.ai/support/accounts-and-billing/invite-your-team) (checked 2026-12-12)
+- [Invite your team](https://unstoppable.ai/support/remote-and-teams/invite-your-team) (checked 2026-12-12)
 - [Herdr README at pinned commit e8d7d97](https://github.com/herdrdev/herdr/blob/e8d7d9705a7a2c89cef4dd42079379f05685af87/README.md) (checked 2026-12-12)
 - [Agent resume source for Herdr](https://github.com/herdrdev/herdr/blob/e8d7d9705a7a2c89cef4dd42079379f05685af87/src/agent_resume.rs) (checked 2026-12-12)
 - [Connecting machines docs for Herdr](https://herdr.dev/docs/connecting-machines/) (checked 2026-12-12)

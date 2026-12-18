@@ -117,16 +117,22 @@ export const PRISMA_BOT_WEBHOOK_STORE: BotWebhookStore = {
 
 const withinRate = createLinearOrganizationRate(BOT_WEBHOOK_RATE);
 
-const wake = createLinearDeliveryWake(after, async (userId) => {
-  try {
-    const delivery = await import('@/lib/linear-app/delivery');
-    await delivery.deliverQueuedBotTriggers(userId);
-  } catch (error) {
-    loggerFor('bot-webhook').warn('Bot webhook wake failed', {
-      errorName: error instanceof Error ? error.name : 'unknown',
-    });
-  }
-});
+const wake = createLinearDeliveryWake(
+  after,
+  async (userId) => {
+    try {
+      const delivery = await import('@/lib/linear-app/delivery');
+      await delivery.deliverQueuedBotTriggers(userId);
+    } catch (error) {
+      loggerFor('bot-webhook').warn('Bot webhook wake failed', {
+        userId,
+        errorName: error instanceof Error ? error.name : 'unknown',
+      });
+    }
+  },
+  (userId) =>
+    loggerFor('bot-webhook').warn('Bot webhook wake unscheduled', { userId }),
+);
 
 export const DEFAULT_BOT_WEBHOOK_DEPS: BotWebhookDeps = {
   store: PRISMA_BOT_WEBHOOK_STORE,

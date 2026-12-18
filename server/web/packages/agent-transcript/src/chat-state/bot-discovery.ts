@@ -1,5 +1,1 @@
-export type BotChatAddress = {
-  botId: string;
-  taskId: string;
-  chatId: string;
-};
+export type { BotChatAddress } from '@canopy/protocol/app-advisor-watchers/chat-watchers';

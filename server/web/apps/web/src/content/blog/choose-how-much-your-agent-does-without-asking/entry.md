@@ -68,9 +68,9 @@ The same layer covers Claude and Codex in worktree, cowork and App Advisor chats
 
 Tommy Irish built the approval layer and its cards, modes and settings.
 
-**Update (2026-10-06):** Version 1.7.1 made Full Access the default mode, and version 1.8.0 renamed Auto to Accept edits and Full to Full access. See [Choose an approval mode](/support/agents-and-models/choose-an-approval-mode) for the current controls.
+**Update (2026-10-06):** Version 1.7.1 made Full Access the default mode, and version 1.8.0 renamed Auto to Accept edits and Full to Full access. See [Choose an approval mode](/support/privacy-and-security/choose-an-approval-mode) for the current controls.
 
-**Update (2026-11-13):** Saved deny rules also apply in Full access, browser uploads still ask unless a saved rule allows them, and Accept edits includes reading project files. The support article [Choose an approval mode](/support/agents-and-models/choose-an-approval-mode) describes the modes as they work now.
+**Update (2026-11-13):** Saved deny rules also apply in Full access, browser uploads still ask unless a saved rule allows them, and Accept edits includes reading project files. The support article [Choose an approval mode](/support/privacy-and-security/choose-an-approval-mode) describes the modes as they work now.
 
 **Update (2026-11-14):** The approval notice now reads Agents can act without asking.
 

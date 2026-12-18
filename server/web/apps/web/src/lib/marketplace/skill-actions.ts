@@ -1,7 +1,11 @@
 'use server';
 
 import { headers } from 'next/headers';
-import { getCanopyApiUserForWebSession } from '@/lib/plans/plan-web-session';
+import { resolveGatedWebSessionViewer } from '@/lib/plans/plan-web-session';
+import {
+  TWO_FACTOR_REQUIRED_RESULT,
+  type UninstallShareActionResult,
+} from '@/lib/marketplace/share-action-results';
 import type { SkillDependency } from '@/lib/skills/skill-dependency-extractor';
 import {
   saveSharedSkillCopy,
@@ -26,16 +30,24 @@ export interface SaveSharedSkillActionResult {
    * never produce stale setup guidance.
    */
   dependencies?: SkillDependency[];
+  /** The viewer's two-factor proof is pending; nothing was saved (CAN-10454). */
+  twoFactorRequired?: true;
 }
 
 /** Save a public skill's pinned snapshot using the current browser session. */
 export async function saveSharedSkillAction(
   skillExternalId: string,
 ): Promise<SaveSharedSkillActionResult> {
-  const user = await getCanopyApiUserForWebSession(await headers());
-  if (!user || user.isAnonymous) {
+  // CAN-10454: no caller in the app today, but a server action is reachable as
+  // a raw POST, so it applies the same gate as its siblings.
+  const viewer = await resolveGatedWebSessionViewer(await headers());
+  if (viewer.status === 'two-factor-required') {
+    return { ok: false, twoFactorRequired: true };
+  }
+  if (viewer.status === 'signed-out' || viewer.user.isAnonymous) {
     return { ok: false, error: 'You are not signed in' };
   }
+  const { user } = viewer;
 
   try {
     const saved = await withServerActionLog(
@@ -55,13 +67,17 @@ export async function saveSharedSkillAction(
 /**
  * CAN-2361 v2 kebab Uninstall: removes the current user's saved copy of this
  * share's pinned version. Resolves whether a copy was removed; signed-out and
- * unknown-share cases quietly resolve false.
+ * unknown-share cases quietly resolve false, and a pending two-factor proof
+ * resolves its typed result with nothing removed (CAN-10454).
  */
 export async function uninstallSharedSkillAction(
   skillExternalId: string,
-): Promise<boolean> {
-  const user = await getCanopyApiUserForWebSession(await headers());
-  if (!user || user.isAnonymous) return false;
+): Promise<UninstallShareActionResult> {
+  const viewer = await resolveGatedWebSessionViewer(await headers());
+  if (viewer.status === 'two-factor-required')
+    return TWO_FACTOR_REQUIRED_RESULT;
+  if (viewer.status === 'signed-out' || viewer.user.isAnonymous) return false;
+  const { user } = viewer;
   try {
     return await withServerActionLog(
       LOG_SCOPE,

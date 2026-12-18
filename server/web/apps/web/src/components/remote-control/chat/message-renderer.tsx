@@ -40,6 +40,7 @@ import {
   Markdown,
   extractExitPlanModePlan,
   TRANSCRIPT_MARKDOWN_OPTIONS,
+  useTranscriptBlockWindow,
   UserBubble as SharedUserBubble,
   WakeTurnBoundary,
   SteeringTitle,
@@ -476,6 +477,10 @@ function AssistantMessage({
   const proseOptions = useTranscriptProseOptions();
   const isStreaming =
     message.status === 'streaming' || message.status === 'pending';
+  const blockWindow = useTranscriptBlockWindow(
+    message.role === 'assistant' && !isStreaming ? message : undefined,
+    message.content,
+  );
   const isFailed = message.status === 'failed';
   const isCancelled = message.status === 'cancelled';
   const isHarnessNotice =
@@ -571,6 +576,7 @@ function AssistantMessage({
           }
           return (
             <div
+              ref={blockWindow}
               className={PROSE_CLASSES}
               data-testid="remote-control-chat-message-content"
             >

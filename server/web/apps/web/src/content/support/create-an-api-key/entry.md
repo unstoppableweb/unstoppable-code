@@ -2,6 +2,7 @@
 title: 'Create an API key for other tools'
 description: 'Create a personal Unstoppable Code API key on the Account page, copy it when it appears, use it in another tool, and revoke it when you no longer need it.'
 date: 2026-12-11
+updated: 2026-12-17
 author: michael-campagnolo
 category: accounts-and-billing
 keywords:
@@ -24,10 +25,10 @@ An API key lets another tool make requests through your Unstoppable Code account
 
 ## Create and copy a key
 
-1. Open your [account page](/account) and scroll past **Sign-in** to **API keys**.
+1. Open your [account page](/account). In the desktop app, open **Settings** and select **Account**. Scroll past **Login and security** to **API keys**.
 2. Select **Create key**. In the **Name** field, enter a name you'll recognize later, such as `Local reporting script`.
 3. Select **Create key** in the dialog. When **API key created** appears, select **Copy**. The button briefly reads **Copied**.
-4. Paste the value into the tool’s Unstoppable Code API key field. Select **Done** in the account page dialog.
+4. Paste the value into the tool's Unstoppable Code API key field. Select **Done** in the account page dialog.
 
 ## If you lose the key
 

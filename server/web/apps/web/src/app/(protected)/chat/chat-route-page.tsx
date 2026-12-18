@@ -17,6 +17,7 @@ import { isCloudGitEnabled } from '@/lib/cloud/cloud-git-enabled';
 import { getAccountAppearance } from '@/lib/account/appearance-service';
 import { resolveConnectProvidersOnboarding } from '@/lib/account/connect-providers-onboarding';
 import { isCloudProviderKeysEnabled } from '@/lib/feature-flags/ai-gateway';
+import { isBotTriggersEnabledFor } from '@/lib/feature-flags/bot-triggers';
 import { DEFAULT_CHAT_DETAIL } from '@canopy/protocol/chat-detail';
 import { resolveBillingChrome } from '@/lib/billing/billing-chrome';
 import {
@@ -229,6 +230,7 @@ export async function renderSignedInChatPage({
     connectProviders,
     providerKeysEnabled,
     sharedArtifactsEnabled,
+    botTriggersEnabled,
   ] = await Promise.all([
     accountUser === null
       ? Promise.resolve(null)
@@ -255,6 +257,11 @@ export async function renderSignedInChatPage({
     // a view-only host port, so a chat visual's and the file viewer's Share
     // control render disabled here: creation is desktop-only.
     Promise.resolve(accountUser !== null && !accountUser.isAnonymous),
+    // Bot triggers (CAN-10466): a Bot's read-only Triggers tab in Remote
+    // Control, behind the same release switch as desktop's.
+    accountUser === null
+      ? Promise.resolve(false)
+      : isBotTriggersEnabledFor(accountUser),
   ]);
   // The browser's web core connection (CAN-6091), no longer behind a rollout
   // flag (CAN-6924): signed-in users only, and only with the realtime push
@@ -294,6 +301,7 @@ export async function renderSignedInChatPage({
       billing={billing}
       connectProviders={connectProviders}
       providerKeysEnabled={providerKeysEnabled}
+      botTriggersEnabled={botTriggersEnabled}
       viewerUserId={accountUser?.externalId}
       remoteControlRoutes={remoteControlRoutes}
       account={{

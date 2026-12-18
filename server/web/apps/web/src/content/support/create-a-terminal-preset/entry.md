@@ -2,6 +2,7 @@
 title: 'Create a terminal preset'
 description: 'Save a shell and command in Unstoppable Code, then run the command when you open a terminal from the preset.'
 date: 2026-11-28
+updated: 2026-12-17
 author: tommy-irish
 category: projects-and-repos
 keywords:
@@ -26,11 +27,11 @@ Save a terminal preset for a command you run often, such as starting a developme
 
 1. Open **Settings** using the gear beside your name.
 2. Go to **Terminal**.
-3. Under **Presets**, select **Add preset**.
+3. Under **Presets**, select **New preset**, the first row in the list. The **New preset** dialog opens.
 4. Enter a **Name** you can recognize in the terminal menu, such as `Dev server`.
 5. Choose a **Shell**, or keep the one already selected.
 6. Enter your startup command in **Command**. Use the same command you would type at the shell prompt.
-7. Select **Save preset**. The preset appears under **Saved presets** with its switch on.
+7. Select **Save preset**. The preset appears in the **Presets** list with its switch on.
 
 ## Run the preset
 
@@ -41,8 +42,8 @@ Save a terminal preset for a command you run often, such as starting a developme
 ## If the preset doesn't work
 
 - **Save preset** is unavailable when either **Name** or **Command** is blank. Fill in both fields.
-- For a missing menu entry, check the preset’s switch under **Saved presets** in **Settings** › **Terminal**. Turn it on.
-- If the terminal opens and the command fails, read the shell output. Try the command in the same shell in your local project. Select **Edit** next to the preset to change its **Shell** or **Command**. Save the change with **Save preset**, then open a new terminal from the updated preset.
+- For a missing menu entry, check the preset's switch in the **Presets** list in **Settings** › **Terminal**. Turn it on.
+- If the terminal opens and the command fails, read the shell output. Try the command in the same shell in your local project. Select the pencil button next to the preset, named **Edit** followed by the preset's name, to change its **Shell** or **Command**. Save the change with **Save preset**, then open a new terminal from the updated preset.
 
 ## Next steps
 

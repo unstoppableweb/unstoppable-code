@@ -14,7 +14,7 @@ heroImage: /support/projects-and-repos/copy-a-worktree-file-path/hero.png
 draft: false
 ---
 
-Copy a file's relative path to tell someone where to find it in the repository. A worktree is a separate working directory for a repository.
+Copy a file's relative path to tell someone where to find it in the repository. A worktree is a separate copy of your repository on its own branch.
 
 ## Before you start
 

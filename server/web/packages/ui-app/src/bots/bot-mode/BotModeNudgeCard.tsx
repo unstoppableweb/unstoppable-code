@@ -15,11 +15,13 @@ export interface BotModeNudgeCardProps {
   readonly action: BotModeNudgeClass;
   /** Approvals in the streak; every one counted was an Approve. */
   readonly count: number;
-  /** Switch was pressed: the typed AUTOPILOT confirmation shows. */
+  /** Switch was pressed: the Autopilot confirmation shows. */
   readonly confirming: boolean;
   readonly saving: boolean;
   readonly saveFailed: boolean;
   readonly onSwitch: () => void;
+  /** The confirmation's Cancel: back to the offer. */
+  readonly onCancel: () => void;
   /** The confirmation's button: saves Autopilot. */
   readonly onConfirm: () => void;
   readonly onNotNow: () => void;
@@ -30,7 +32,7 @@ export interface BotModeNudgeCardProps {
 /**
  * Bot modes S10 (CAN-10160): after a streak of approvals of one kind, offers
  * to let the Bot do it on its own. Switch turns Autopilot on only through
- * the same typed confirmation as the Bot mode dialog.
+ * the same confirmation as the Bot mode dialog.
  */
 export function BotModeNudgeCard({
   botName,
@@ -40,6 +42,7 @@ export function BotModeNudgeCard({
   saving,
   saveFailed,
   onSwitch,
+  onCancel,
   onConfirm,
   onNotNow,
   onSettings,
@@ -96,6 +99,8 @@ export function BotModeNudgeCard({
         <span>{copy.ask}</span>
         {confirming ? (
           <AutopilotConfirm
+            confirm="button"
+            onCancel={onCancel}
             onConfirm={saving ? null : onConfirm}
             confirmLabel={`Switch to ${autopilot}`}
             testIdPrefix="bot-mode-nudge"

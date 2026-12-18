@@ -2,6 +2,7 @@
 title: 'Share a plan with your team'
 description: 'Share a tracked plan with a team or your organization, then send the link. Teammates read and comment on it in a browser, without the desktop app.'
 date: 2026-11-04
+updated: 2026-12-17
 author: drew-steadman
 category: planning-and-review
 keywords:
@@ -18,8 +19,8 @@ Share a plan so your teammates can review it before any code is written. Agreein
 
 ## Before you start
 
-- **Login required.** Shared plans are stored with your Unstoppable Code account. See [Log in to your account](/support/accounts-and-billing/sign-in-to-your-account).
-- You need an organization to share with. To start one and invite people, see [Invite your team](/support/accounts-and-billing/invite-your-team).
+- **Sign-in required.** Shared plans are stored with your Unstoppable Code account. See [Log in to your account](/support/accounts-and-billing/sign-in-to-your-account).
+- You need an organization to share with. To start one and invite people, see [Invite your team](/support/remote-and-teams/invite-your-team).
 - Have a tracked plan. See [Plan a change with Plan mode](/support/planning-and-review/plan-a-change-with-plan-mode).
 
 ## Share the plan

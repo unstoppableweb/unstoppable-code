@@ -1,7 +1,13 @@
 'use client';
 
 import { CompositeListRow } from '@canopy/ui-shared/components';
-import { Heading, ErrorState, ListRow } from '@canopy/ui-shared/components';
+import {
+  DelayedLoadingPlaceholder,
+  EmptyState,
+  Heading,
+  ErrorState,
+  ListRow,
+} from '@canopy/ui-shared/components';
 import {
   memo,
   useCallback,
@@ -29,6 +35,7 @@ import {
   isSidebarActivityEntryMuted,
   type SidebarActivityHost,
 } from './sidebar-activity-host';
+import { SidebarActivitySkeleton } from './SidebarProjectsSkeleton';
 import {
   SIDEBAR_MORE_LEAD_SELECTOR,
   SIDEBAR_VIEWPORT_SELECTOR,
@@ -324,14 +331,14 @@ export function SidebarActivityModeView({
   }, [unrepliedVisible]);
 
   if (status === 'loading' || status === 'idle') {
+    // Delayed like every other first load: a quick read shows nothing, a
+    // slow one shows rows in place of a line of text.
     return (
-      <p
-        role="status"
-        data-testid="sidebar-activity-loading"
-        className="px-3 py-2 text-s fg-secondary"
-      >
-        Loading activity…
-      </p>
+      <div data-testid="sidebar-activity-loading">
+        <DelayedLoadingPlaceholder>
+          <SidebarActivitySkeleton />
+        </DelayedLoadingPlaceholder>
+      </div>
     );
   }
   if (status === 'error' || snapshot === null) {
@@ -355,15 +362,13 @@ export function SidebarActivityModeView({
     snapshot.unreplied.length === 0
   ) {
     return (
-      <div
-        data-testid="sidebar-activity-empty"
-        className="flex flex-col items-center gap-1 px-3 py-6 text-center"
-      >
-        <p className="text-s fg-primary">No activity</p>
-        <p className="text-xs fg-secondary">
-          Unread, draft, and unreplied chats appear here
-        </p>
-      </div>
+      <EmptyState
+        testId="sidebar-activity-empty"
+        inset="none"
+        tone="quiet"
+        title="No activity"
+        subtitle="Unread, draft, and unreplied chats appear here."
+      />
     );
   }
 

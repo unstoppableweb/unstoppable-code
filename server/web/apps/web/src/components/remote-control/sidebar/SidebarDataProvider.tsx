@@ -25,6 +25,10 @@ import {
   type SidebarSelection,
   type SidebarSurfaceProps,
 } from '@canopy/ui-app';
+import {
+  CLOUD_PROJECTS_OFFLINE_LABEL,
+  SidebarOfflineRow,
+} from '@canopy/ui-app/sidebar';
 import type { WorkspaceContextOrganization } from '@canopy/protocol/workspace-context';
 import type { AccountMenuUser } from '@/components/account-menu-items';
 import type { BillingChrome } from '@/lib/billing/billing-chrome';
@@ -488,7 +492,12 @@ function chatRouteOpensNewTask(
 function contentState(
   snapshot: RemoteControlSessionShellState | null,
   anyLegPending: boolean,
+  cloudOffline: boolean,
 ): SidebarSurfaceProps['contentState'] {
+  // A cloud read that failed is "contents unavailable", not "no projects":
+  // the rail lists its offline row (with Reconnect) instead of the empty one,
+  // whatever the other leg lists.
+  if (cloudOffline) return 'ready';
   if (snapshot === null) return anyLegPending ? 'loading' : 'empty';
   return snapshot.workspaces.length > 0 ||
     snapshot.standaloneChats.some((chat) => chat.archived !== true)
@@ -706,6 +715,7 @@ export function SidebarDataProvider({
     orgProjectsEnabled:
       canopyOrgProjectsEnabled ?? workspaceContextOrganizations.enabled,
   });
+  const cloudOffline = cloudEnabled && cloud.degraded;
   const anyLegPending =
     (cloudEnabled && cloud.state === null && !cloud.degraded) ||
     session.loading ||
@@ -714,7 +724,7 @@ export function SidebarDataProvider({
     (): SidebarValueInput => ({
       snapshot,
       activitySources,
-      contentState: contentState(snapshot, anyLegPending),
+      contentState: contentState(snapshot, anyLegPending, cloudOffline),
       selection,
       policy: {
         kind: 'navigation-only',
@@ -740,6 +750,18 @@ export function SidebarDataProvider({
           closeDrawer: store.closeDrawer,
         }),
         headerSlot: brand ? <SidebarBrandRow brand={brand} /> : undefined,
+        // Every route, as `/chat` and desktop do: the last-listed rows stay,
+        // and the row says why nothing new arrives.
+        additionalRows: cloudOffline ? (
+          <SidebarOfflineRow
+            label={CLOUD_PROJECTS_OFFLINE_LABEL}
+            onReconnect={cloud.retry}
+            data-testid="sidebar-cloud-projects-offline"
+            reconnectTestId="sidebar-cloud-projects-reconnect"
+          />
+        ) : undefined,
+        // Offline, an empty list is unknown rather than empty.
+        projectsUnavailable: cloudOffline,
         contextRowSlot:
           account && contextSwitcherAvailable ? (
             <WebSidebarContextSwitcher
@@ -758,6 +780,8 @@ export function SidebarDataProvider({
       activitySources,
       anyLegPending,
       billing,
+      cloud.retry,
+      cloudOffline,
       brand,
       connectDevice,
       contextOrganizations,

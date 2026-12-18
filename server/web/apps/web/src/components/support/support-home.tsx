@@ -21,14 +21,20 @@ export interface SupportHomeProps {
   query: string;
   /** Matches for `query`; ignored when `query` is empty. */
   results: readonly SupportArticle[];
+  /** Articles a new reader should open first; shown only while browsing. */
+  startHere: readonly SupportArticle[];
 }
 
-/** `/support` landing page: search, category browsing, then contact. */
+/**
+ * `/support` landing page: search, a short start-here path, category
+ * browsing, then contact.
+ */
 export function SupportHome({
   categories,
   contactEmail,
   query,
   results,
+  startHere,
 }: SupportHomeProps): JSX.Element {
   return (
     <div className={marketingStyles.pageHero} data-testid="support-index">
@@ -65,6 +71,24 @@ export function SupportHome({
               testId="support-search-result-list"
             />
           )}
+        </section>
+      )}
+      {query === '' && startHere.length > 0 && (
+        <section
+          aria-labelledby="support-start-here-heading"
+          className={styles.section}
+          data-testid="support-start-here"
+        >
+          <h2
+            className={`${styles.sectionHeading ?? ''} text-lg font-medium`}
+            id="support-start-here-heading"
+          >
+            Start here
+          </h2>
+          <SupportArticleList
+            articles={startHere}
+            testId="support-start-here-list"
+          />
         </section>
       )}
       <section

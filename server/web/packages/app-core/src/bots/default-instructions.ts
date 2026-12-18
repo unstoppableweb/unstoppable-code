@@ -16,6 +16,10 @@ import {
   BOT_DESCRIPTION_MAX_LENGTH,
   BOT_NAME_MAX_LENGTH,
 } from '@canopy/protocol/canopy-core/core';
+import {
+  BOT_TEMPLATE_GROUND_RULES,
+  type BotTemplate,
+} from '@canopy/protocol/bots/bot-templates';
 
 export interface BotDefaultInstructionsInput {
   name: string;
@@ -90,4 +94,19 @@ export function renderBotDefaultInstructions(
       `Role description: ${quoted(description, BOT_DESCRIPTION_MAX_LENGTH)}`,
     );
   return `${[intro.join('\n'), ...ORCHESTRATION_PARAGRAPHS].join('\n\n')}\n`;
+}
+
+/**
+ * The instructions a new Bot made from a template starts with (CAN-10486):
+ * the default instructions for the form's name and description, then a Job
+ * section with the template's paragraphs and the shared ground rules. The
+ * only composer of template instructions, so a template adds to the
+ * orchestration paragraphs and never replaces them.
+ */
+export function renderBotTemplateInstructions(
+  template: Pick<BotTemplate, 'job'>,
+  input: BotDefaultInstructionsInput,
+): string {
+  const job = [...template.job, ...BOT_TEMPLATE_GROUND_RULES].join('\n\n');
+  return `${renderBotDefaultInstructions(input)}\n## Job\n\n${job}\n`;
 }

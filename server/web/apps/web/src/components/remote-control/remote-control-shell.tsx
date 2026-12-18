@@ -66,6 +66,7 @@ import {
 } from 'react';
 import type { SharedMultiRepoCreationStatus } from '@canopy/protocol/org-projects';
 import type {
+  BotTriggersRead,
   CanopyCapabilities,
   CanopyClient,
   WorktreeCreateOptions,
@@ -205,6 +206,10 @@ import {
 } from './remote-control-bot-chat';
 import { useBotsLabsEnabled } from '@/components/bots/bots-labs';
 import { useWebSuggestedBots } from '@/components/bots/use-web-suggested-bots';
+import {
+  botPinNames,
+  WebBotTriggersTab,
+} from '@/components/bots/web-bot-triggers-tab';
 import { LifecycleJournalQuarantineHost } from '@canopy/ui-app/lifecycle-journal';
 import {
   ProjectDeletionDiscardHost,
@@ -488,6 +493,11 @@ interface RemoteControlShellProps {
   remoteAuthorityId?: string | null;
   /** The viewer's external id; the computer's account is named by it too. */
   viewerUserId?: string;
+  /**
+   * Bot triggers for this account (CAN-10466), resolved on the server: a
+   * custom Bot's settings show its triggers read-only. Default off.
+   */
+  botTriggersEnabled?: boolean;
   /** The direct computer's Usage panel quota controls (CAN-7433). */
   providerUsageHost?: DirectProviderUsageControls;
   visibleStatus: RemoteControlConnectionStatus;
@@ -635,6 +645,8 @@ interface RemoteControlShellProps {
    * Rows after the projects list: `/chat` shows the cloud projects' offline
    * row here while the web core is offline (CAN-6093).
    */
+  /** The cloud list could not be read: an empty list is unknown. */
+  sidebarProjectsUnavailable?: boolean;
   sidebarAdditionalRows?: ReactNode;
   /**
    * What the sidebar lists when it differs from `state`: `/chat` drops the
@@ -1151,6 +1163,7 @@ function RemoteControlShellContent({
   sessionCapabilities,
   remoteAuthorityId = null,
   viewerUserId,
+  botTriggersEnabled = false,
   providerUsageHost,
   scriptActions = null,
   onSendCommand,
@@ -1173,6 +1186,7 @@ function RemoteControlShellContent({
   sidebarHiddenWorktreeIds,
   sidebarFooterCallout,
   sidebarAdditionalRows,
+  sidebarProjectsUnavailable,
   sidebarState,
   sidebarFooter,
   sidebarContextRow,
@@ -4913,7 +4927,7 @@ function RemoteControlShellContent({
     : 'Add a project first';
   // Cowork workspaces count as sidebar content (CAN-1986): a synced cowork
   // workspace must render its section (even before its first chat) instead of
-  // the "Nothing here yet." empty hint.
+  // the "No projects yet" empty row.
   const hasWorkspace = state.workspaces.length > 0;
   const chatsWorkspacePresent = state.workspaces.some(
     (workspace) => workspace.localId === chatsWorkspaceId,
@@ -4925,7 +4939,7 @@ function RemoteControlShellContent({
   // A first-workspace provision that has not landed yet (or failed and is
   // awaiting the composer's retry) reads as syncing, so the first-run rail
   // shows the waiting/loading treatment until the real "My project" row
-  // arrives instead of claiming "Nothing here yet.". `'declined'` is excluded:
+  // arrives instead of claiming "No projects yet". `'declined'` is excluded:
   // no workspace is coming, and the way forward is adding one by hand.
   const firstWorkspaceProvisionOutstanding =
     workspaceProvisioning?.status === 'pending' ||
@@ -5471,6 +5485,16 @@ function RemoteControlShellContent({
   const botsClient =
     canopyClient.capabilities.bots === true ? canopyClient.bots : undefined;
   const botsArchive = useBotArchive(botsClient, botsSnapshot);
+  // A custom Bot's triggers, read only, in its settings (CAN-10466): behind
+  // the release switch, from a computer whose client reads them.
+  const botTriggersRead = useMemo(():
+    | ((botId: string) => Promise<BotTriggersRead | null>)
+    | undefined => {
+    if (!botTriggersEnabled || botsClient?.botTriggers === undefined)
+      return undefined;
+    const client = botsClient;
+    return (botId) => client.botTriggers?.(botId) ?? Promise.resolve(null);
+  }, [botTriggersEnabled, botsClient]);
   // Another computer: drop a confirmation asked of the last one.
   const { close: closeBotArchive } = botsArchive;
   useEffect(() => {
@@ -6240,10 +6264,15 @@ function RemoteControlShellContent({
   );
   // The controlled computer's background clones (CAN-7433). Only `/chat`
   // holds a live direct client, so only `/chat` shows them.
+  const listedWorkspaceIds = useMemo(
+    () => new Set(state.workspaces.map((workspace) => workspace.localId)),
+    [state.workspaces],
+  );
   const pendingProjects = useWebPendingProjects({
     client: canopyClient,
     authorityId: remoteAuthorityId,
     context: workspaceContextOrganizations.workspaceContext,
+    listedWorkspaceIds,
     onError: reportPendingProjectError,
   });
 
@@ -6442,6 +6471,7 @@ function RemoteControlShellContent({
         ) : undefined,
       footer: sidebarFooter,
       additionalRows: sidebarAdditionalRows,
+      projectsUnavailable: sidebarProjectsUnavailable,
       contextRowSlot: sidebarContextRow,
       renderArchivedSection: sidebarArchivedSection,
       renderCoworkArchivedSection: pairedArchiveAvailable
@@ -6915,6 +6945,21 @@ function RemoteControlShellContent({
             snapshot={botsSnapshot}
             botId={shownBot.botId}
             projects={botsListProjects}
+            {...(botTriggersRead === undefined
+              ? {}
+              : {
+                  triggers: (slack: ReactNode | null): ReactNode => (
+                    <WebBotTriggersTab
+                      key={shownBot.botId}
+                      read={botTriggersRead}
+                      botId={shownBot.botId}
+                      botName={shownBot.name}
+                      hasPinnedProjects={shownBot.pins.length > 0}
+                      repositories={botPinNames(shownBot, botsListProjects)}
+                      slack={slack}
+                    />
+                  ),
+                })}
             onClose={(): void => setBotSettingsBotId(null)}
           />
         </WebSlackConnectionSlotProvider>

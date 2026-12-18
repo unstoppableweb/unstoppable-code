@@ -87,6 +87,8 @@ export const DirectComputerSchema = z.object({
   botsArchive: z.enum(['supported', 'unsupported', 'unknown']).optional(),
   /** It lists the organization's suggested Bots (CAN-9877). */
   suggestedBots: z.boolean().optional(),
+  /** It reads a custom Bot's triggers for Bot settings (CAN-10466). */
+  botTriggers: z.boolean().optional(),
   archiveScheduleImpact: z.boolean().optional(),
   codexPersistentEffort: z.boolean().optional(),
   /** The computer serves a chat's workflow run by its ids (CAN-9286). */

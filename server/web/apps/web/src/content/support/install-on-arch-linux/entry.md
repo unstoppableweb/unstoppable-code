@@ -1,6 +1,6 @@
 ---
 title: 'Install on Arch Linux'
-description: 'Install Unstoppable Code on Arch Linux from the signed pacman repository, keep it updated with pacman, and set up a keyring for your login.'
+description: 'Install Unstoppable Code on Arch Linux from the signed pacman repository, keep it updated with pacman, and set up a keyring for your sign-in.'
 date: 2026-10-26
 updated: 2026-12-07
 author: nick-shatilo
@@ -21,7 +21,7 @@ Unstoppable Code has a signed pacman repository for Arch Linux. You trust its si
 
 - You need Arch Linux on x86_64, fully updated. Arch is a rolling release, so only a current system is supported. Partial upgrades (`pacman -Sy <package>` without `-u`) are not supported.
 - You need an account that can run `sudo`.
-- To save your login, you need a keyring that provides the Secret Service, such as GNOME Keyring, KWallet or KeePassXC. See **Set up a keyring** below.
+- To save your sign-in, you need a keyring that provides the Secret Service, such as GNOME Keyring, KWallet or KeePassXC. See **Set up a keyring** below.
 
 Arch Linux ARM and distributions based on Arch, such as Manjaro or EndeavourOS, are not supported.
 
@@ -156,13 +156,13 @@ sudo pacman -Rns unstoppable-code-desktop unstoppable-code-keyring
 sudo sed -i '/^\[unstoppable-code\]$/,/^Server = /d' /etc/pacman.conf
 ```
 
-Your settings, chats and workspaces stay on your computer. To delete them too, remove `~/.unstoppable-code`, `~/.unstoppable-code-secure`, `~/.config/Unstoppable Code` and `~/.config/unstoppable-code-desktop-flags.conf`. This deletes the workspaces the app created.
+Your settings, chats and projects stay on your computer. To delete them too, remove `~/.unstoppable-code`, `~/.unstoppable-code-secure`, `~/.config/Unstoppable Code` and `~/.config/unstoppable-code-desktop-flags.conf`. This deletes the projects the app created.
 
 ## Set up a keyring
 
-The app saves your login to a keyring, never as plain text. Without one, it cannot save your login.
+The app saves your sign-in to a keyring, never as plain text. Without one, it cannot save your sign-in.
 
-- **GNOME:** GNOME Keyring is installed and unlocked when you log in.
+- **GNOME:** GNOME Keyring is installed and unlocked when you sign in to your computer.
 - **KDE Plasma:** KWallet is installed with Plasma. Keep it enabled in System Settings.
 - **KeePassXC:** turn on **Secret Service Integration** in its settings, and keep your database unlocked while the app runs.
 - **Hyprland or Sway:** set up GNOME Keyring as below.
@@ -181,7 +181,7 @@ exec-once = dbus-update-activation-environment --systemd --all
 
 Sway on Arch already does this, as long as your config includes `/etc/sway/config.d/*`.
 
-To unlock the keyring when you log in, give it the same password as your account and add these lines to the PAM file of your login program, such as `/etc/pam.d/login`, `/etc/pam.d/greetd` or `/etc/pam.d/sddm`. Put each line after the other lines of its type:
+To unlock the keyring when you sign in to your computer, give it the same password as your account and add these lines to the PAM file of your login program, such as `/etc/pam.d/login`, `/etc/pam.d/greetd` or `/etc/pam.d/sddm`. Put each line after the other lines of its type:
 
 ```text
 auth       optional     pam_gnome_keyring.so

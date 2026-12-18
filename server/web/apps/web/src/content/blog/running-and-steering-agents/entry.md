@@ -22,7 +22,7 @@ Everything here is in the desktop app, and the descriptions match version 1.21.0
 
 ## Decide what the agent may do on its own
 
-In Claude and Codex chats, every tool call an agent makes passes through one approval layer: shell commands, file writes, Model Context Protocol (MCP) tool calls and network requests. MCP servers are the tools and data sources you connect to the app. A mode sets how often that layer asks you. [Choose how much your agent does without asking](/blog/categories/ai-agents/article/choose-how-much-your-agent-does-without-asking) describes the layer Tommy Irish built in version 1.5.0. The modes have been renamed since, and [Choose an approval mode](/support/agents-and-models/choose-an-approval-mode) covers them as they are now:
+In Claude and Codex chats, every tool call an agent makes passes through one approval layer: shell commands, file writes, Model Context Protocol (MCP) tool calls and network requests. MCP servers are the tools and data sources you connect to the app. A mode sets how often that layer asks you. [Choose how much your agent does without asking](/blog/categories/ai-agents/article/choose-how-much-your-agent-does-without-asking) describes the layer Tommy Irish built in version 1.5.0. The modes have been renamed since, and [Choose an approval mode](/support/privacy-and-security/choose-an-approval-mode) covers them as they are now:
 
 - **Ask** asks before tool calls that no saved rule already answers.
 - **Accept edits** lets the agent read and edit files in the project, and asks about everything else.

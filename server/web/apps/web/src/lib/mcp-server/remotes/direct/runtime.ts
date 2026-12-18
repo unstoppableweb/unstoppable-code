@@ -381,6 +381,15 @@ async function observeComputers(
   return peers;
 }
 
+/**
+ * Drops this process's cached presence for the account, so the next read
+ * opens the relay again. A reconnect notice (CAN-10425) calls it: the
+ * cached read may predate the computer's registration.
+ */
+export function forgetObservedComputers(userId: number): void {
+  presenceCache.delete(userId);
+}
+
 export interface HostedRemoteRuntime {
   pool: HostedSessionPool;
   pairer: HostedRootPairer;

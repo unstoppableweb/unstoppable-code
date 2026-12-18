@@ -48,13 +48,17 @@ export interface CanopyDaemonLaunchOptions<T> {
    * startup claim, which the child then adopts, and before `spawnDaemon`. Its
    * own budget replaces the launch deadline meanwhile; caller abort still
    * applies. A failure spawns nothing and releases the claim once `run`
-   * settles. Needs a startup claim, so Windows refuses it.
+   * settles. Windows refuses it until the W5 pre-spawn step ships there
+   * (L7a), even with a startup claim.
    */
   readonly beforeSpawn?: CanopyDaemonBeforeSpawn;
   readonly ports: {
     readonly descriptor: CanopyRuntimeDescriptorSource;
     readonly supervisor: CanopyDaemonSupervisor;
-    /** Required off Windows, where the first-instance pipe serializes startup instead. */
+    /**
+     * Required off Windows. A Windows host without one falls back to the
+     * in-process spawn lease (CAN-10258), which never spans processes.
+     */
     readonly claim?: CanopyStartupClaimPort;
   };
   /** Connects and initializes; `unavailable` means not ready yet and is retried. */
@@ -108,7 +112,10 @@ export interface CanopyDaemonLaunchResult<T> {
   readonly descriptor: CanopyRuntimeDescriptor;
   /** Whether this host spawned the daemon it attached to, an adopted one included. */
   readonly started: boolean;
-  /** Present only for a host requesting the inherited channel; never implies endpoint access. */
+  /**
+   * Present only for a host requesting the inherited channel; `launcher` only
+   * when the attached child received it. Never implies endpoint access.
+   */
   readonly migration?: 'launcher' | 'not_launcher';
 }
 
@@ -203,7 +210,7 @@ function validateBeforeSpawn(
   if (windows)
     throw canopyConnectError(
       'capability_unavailable',
-      'A pre-spawn step needs a startup claim, which Windows lacks.',
+      'A pre-spawn step is not supported on Windows yet.',
     );
 }
 
@@ -234,7 +241,7 @@ function validate<T>(options: CanopyDaemonLaunchOptions<T>): LaunchConfig {
       ...trustedSwitches(daemon),
     ],
     versions,
-    claim: windows ? undefined : ports.claim,
+    claim: ports.claim,
     timeoutMs: validateCanopyTimeout(options.timeoutMs ?? 30_000),
     probeMs: validateCanopyTimeout(options.probeIntervalMs ?? 100),
     cleanupMs: validateCanopyTimeout(options.cleanupTimeoutMs ?? 5_000),
@@ -243,12 +250,13 @@ function validate<T>(options: CanopyDaemonLaunchOptions<T>): LaunchConfig {
 }
 
 /**
- * Windows has no startup claim, so overlapping launches in one process each
- * spawned a daemon and the loser exited on the held pipe (CAN-10258). Per data
- * root, only the launch holding this in-process lease may spawn; others keep
- * probing until their own deadline and attach to whichever daemon publishes.
- * Like a claim, the lease is released only when no child exists, the child is
- * committed, or the child's exit is confirmed.
+ * Fallback for a Windows host without a startup claim port: overlapping
+ * launches in one process each spawned a daemon and the loser exited on the
+ * held pipe (CAN-10258). Per data root, only the launch holding this
+ * in-process lease may spawn; others keep probing until their own deadline and
+ * attach to whichever daemon publishes. Like a claim, the lease is released
+ * only when no child exists, the child is committed, or the child's exit is
+ * confirmed.
  */
 const unclaimedSpawnLeases = new Map<string, symbol>();
 /** Leases kept until restart because a spawn could not confirm its cleanup. */
@@ -483,10 +491,13 @@ async function launch<T>(
         value,
         descriptor,
         started,
+        // The child's own channel, not the request: a declined migration
+        // spawns a plain child (CAN-5865), and an adopted kept child carries it.
         ...(options.daemon.migrationChannel && {
-          migration: started
-            ? ('launcher' as const)
-            : ('not_launcher' as const),
+          migration:
+            serving?.migrationChannel === true
+              ? ('launcher' as const)
+              : ('not_launcher' as const),
         }),
       };
     } catch (error) {
@@ -544,8 +555,8 @@ async function launch<T>(
           const result = await attach(state.descriptor);
           if (result) return result;
         } else if (child) {
-          // Without a claim, a sibling launcher's daemon may hold the endpoint
-          // our child lost; probe for its descriptor until the deadline.
+          // Without a claim (a Windows lease host), a sibling launcher's daemon
+          // may hold the endpoint our child lost; probe until the deadline.
           if (exitSeen && claim) {
             observeExit(await child.exited);
             throw exitedBeforeReady(exitResult);

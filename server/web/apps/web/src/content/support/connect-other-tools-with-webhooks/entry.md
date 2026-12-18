@@ -2,6 +2,7 @@
 title: 'Connect other tools with webhooks'
 description: 'Let Shortcuts, n8n, Zapier, Home Assistant, CI, or a script message Orchestrator on your computer or run a workflow there and get the results back.'
 date: 2026-12-08
+updated: 2026-12-17
 author: drew-steadman
 category: messaging-and-webhooks
 keywords:
@@ -128,4 +129,4 @@ To stop a tool, open **Manage** and revoke its token. It stops working right awa
 
 ## Next steps
 
-To run work on a timer instead of from another tool, see [Schedule recurring tasks in Work](/support/work-without-code/schedule-recurring-tasks-in-work). To choose what agents may do without asking, see [Choose an approval mode](/support/agents-and-models/choose-an-approval-mode).
+To run work on a timer instead of from another tool, see [Schedule recurring tasks in Work](/support/work-without-code/schedule-recurring-tasks-in-work). To choose what agents may do without asking, see [Choose an approval mode](/support/privacy-and-security/choose-an-approval-mode). To start work when a commit or pull request event happens in a project, use a hook instead of a webhook. See [React to code events with hooks](/support/workflows/react-to-code-events-with-hooks).

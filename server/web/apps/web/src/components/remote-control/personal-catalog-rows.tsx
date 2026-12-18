@@ -100,10 +100,9 @@ export function PersonalCatalogRows({
           setError(false);
         }
       } catch {
-        if (!controller.signal.aborted) {
-          setProjects([]);
-          setError(true);
-        }
+        // The rows last read stay: one failed poll is not an empty catalog.
+        // The notice below says the list could not be refreshed.
+        if (!controller.signal.aborted) setError(true);
       }
     }, 30_000);
     poll.start();

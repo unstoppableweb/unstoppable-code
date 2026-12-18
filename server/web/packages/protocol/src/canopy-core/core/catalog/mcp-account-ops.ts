@@ -58,6 +58,18 @@ const AccountMcpConnectionSchema = z.object({
   isDefault: z.boolean().optional(),
 });
 
+/** A PENDING row's refused sign-in code (CAN-4451), the only `lastError` sent (CAN-9913). */
+export function mcpAccountSignInError(
+  status: unknown,
+  lastError: unknown,
+): string | null {
+  return status === 'PENDING' &&
+    typeof lastError === 'string' &&
+    /^[a-z0-9_-]{1,64}$/i.test(lastError)
+    ? lastError
+    : null;
+}
+
 /** Summary omits routeId and enabledTools (non-secret metadata). */
 const AccountMcpConnectionSummarySchema = AccountMcpConnectionSchema.omit({
   routeId: true,
@@ -106,6 +118,23 @@ const McpAccountConnectionIdSchema = z
 const McpAccountIdParamsSchema = z.strictObject({
   id: McpAccountConnectionIdSchema,
   _meta: CanopyQueryRequestMetadataSchema.optional(),
+});
+
+/**
+ * Minor schema revision 2 of `core.catalog.mcpAccount.get` (protocol rule
+ * 5): a caller that sends `revision: 2` may receive a PENDING row's sign-in
+ * code in `lastError`; without it the result is the version-1 row. Main's
+ * sign-in await sends it only to a daemon that advertises it (CAN-9913).
+ */
+export const CORE_CATALOG_MCP_ACCOUNT_GET_SIGN_IN_REVISION = 2;
+export const CORE_CATALOG_MCP_ACCOUNT_SCHEMA_REVISIONS: Readonly<
+  Record<string, number>
+> = {
+  'core.catalog.mcpAccount.get': CORE_CATALOG_MCP_ACCOUNT_GET_SIGN_IN_REVISION,
+};
+
+const McpAccountGetParamsSchema = McpAccountIdParamsSchema.extend({
+  revision: z.literal(CORE_CATALOG_MCP_ACCOUNT_GET_SIGN_IN_REVISION).optional(),
 });
 
 const McpAccountRemoveParamsSchema = z.strictObject({
@@ -264,7 +293,7 @@ function accountInstruction<Params extends z.ZodType, Result extends z.ZodType>(
 export const CORE_CATALOG_MCP_ACCOUNT_QUERY_DEFINITIONS =
   defineCanopyQueryRegistry('core', {
     'core.catalog.mcpAccount.get': accountQuery(
-      McpAccountIdParamsSchema,
+      McpAccountGetParamsSchema,
       AccountMcpConnectionSchema,
       inherentOperationErrorSchema([
         ...ACCOUNT_ERROR_CODES,
@@ -290,9 +319,10 @@ export const CORE_CATALOG_MCP_ACCOUNT_QUERY_DEFINITIONS =
 
 /**
  * The daemon-served writes. Credential-bearing `start` and `update` with
- * secrets a person typed, account-bound `await`, and MCP reference rewriting
- * are not core operations: they stay Electron main IPC paths over its cloud
- * credential context and config writers (CAN-9911 S12). `copyDeviceServer`
+ * secrets a person typed and MCP reference rewriting are not core
+ * operations: they stay Electron main IPC paths over its cloud credential
+ * context and config writers (CAN-9911 S12). A sign-in `await` polls `get`
+ * here, whose PENDING row carries its sign-in code (CAN-9913). `copyDeviceServer`
  * (CAN-10237) is the one credential-bearing start here: the daemon reads the
  * secrets from its own MCP server store, so none crosses the socket.
  */

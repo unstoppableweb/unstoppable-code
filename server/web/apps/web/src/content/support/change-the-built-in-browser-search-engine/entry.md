@@ -2,6 +2,7 @@
 title: 'Change the built-in browser search engine'
 description: 'Choose which search engine the Unstoppable Code browser uses when you type search words in the address bar.'
 date: 2026-12-04
+updated: 2026-12-17
 author: mike-standing
 category: projects-and-repos
 keywords:
@@ -19,7 +20,7 @@ The built-in browser in Unstoppable Code uses Google by default. You can switch 
 
 ## Before you start
 
-- Open the [Unstoppable Code desktop app](/download). This setting is for the browser inside the desktop app.
+- **Desktop app only.** This setting is for the browser inside the [desktop app](/download).
 - Have a **Browser** tab open so you can try the new search engine after you choose it.
 
 ## Choose a search engine
@@ -29,6 +30,15 @@ The built-in browser in Unstoppable Code uses Google by default. You can switch 
 3. In **Search engine**, open the dropdown for address bar searches.
 4. Choose a provider such as **DuckDuckGo**. There's no separate save step. You can switch back to **Google** from the same dropdown.
 5. Return to the **Browser** tab. Type a phrase such as `CSS grid examples` in the address bar and press Enter. The results open on the search engine you selected. Enter a full web address in the same bar to visit that page directly.
+
+## Add your own search engine
+
+1. In **Search engine**, open the dropdown and choose **Add your own…**.
+2. In the **Add search engine** dialog, enter a **Name**.
+3. In **URL**, enter the engine's search address with `%s` where the search words go, such as `https://example.com/search?q=%s`.
+4. Select **Add search engine**.
+
+Once you add one, the dropdown groups engines under **Built in** and **Your search engines**.
 
 ## If a search opens an address or is blocked
 

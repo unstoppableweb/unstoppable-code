@@ -16,7 +16,7 @@ heroImage: /blog/unstoppable-code-vs-atlas-team-sharing/cover.webp
 draft: false
 ---
 
-**Pick Unstoppable Code if you want to invite teammates by email into a shared team, bring projects into it and have admins manage spend. Pick Atlas for a shared timeline of teammates' synced agent sessions and comments that land in a developer's live session. Its team chat includes channels and DMs.** [Invite your team](https://unstoppable.ai/support/accounts-and-billing/invite-your-team) · [Atlas README at pinned commit](https://github.com/tryatlas/atlas/blob/4612e370b6b82be31b0e395ddcc5de883ac503d1/README.md)
+**Pick Unstoppable Code if you want to invite teammates by email into a shared team, bring projects into it and have admins manage spend. Pick Atlas for a shared timeline of teammates' synced agent sessions and comments that land in a developer's live session. Its team chat includes channels and DMs.** [Invite your team](https://unstoppable.ai/support/remote-and-teams/invite-your-team) · [Atlas README at pinned commit](https://github.com/tryatlas/atlas/blob/4612e370b6b82be31b0e395ddcc5de883ac503d1/README.md)
 
 ## The short answer
 
@@ -27,7 +27,7 @@ draft: false
 
 ## How a team gets set up
 
-In Unstoppable Code, start in the Personal workspace to create a team where organization admins can manage spend, then bring projects into the team and invite teammates by email. [Invite your team](https://unstoppable.ai/support/accounts-and-billing/invite-your-team)
+In Unstoppable Code, start in the Personal workspace to create a team where organization admins can manage spend, then bring projects into the team and invite teammates by email. [Invite your team](https://unstoppable.ai/support/remote-and-teams/invite-your-team)
 
 In Atlas, turn on Cloud capture for the project and use Git to sync sessions to the team timeline. [Session capture](https://docs.tryatlas.cc/docs/source-control/capture#local-or-cloud)
 
@@ -55,7 +55,7 @@ With an Atlas account, teammates can use channels and DMs or make calls.
 
 ## Sources
 
-- [Invite your team](https://unstoppable.ai/support/accounts-and-billing/invite-your-team), 2026-12-11.
+- [Invite your team](https://unstoppable.ai/support/remote-and-teams/invite-your-team), 2026-12-11.
 - [Is Unstoppable Code free](https://unstoppable.ai/support/accounts-and-billing/is-unstoppable-code-free), 2026-12-11.
 - [Atlas README at pinned commit](https://github.com/tryatlas/atlas/blob/4612e370b6b82be31b0e395ddcc5de883ac503d1/README.md), 2026-12-11.
 - [Session capture docs for Atlas](https://docs.tryatlas.cc/docs/source-control/capture#local-or-cloud), 2026-12-11.

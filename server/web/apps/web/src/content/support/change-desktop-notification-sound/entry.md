@@ -2,6 +2,7 @@
 title: 'Change the desktop notification sound'
 description: 'Choose a sound for desktop notifications in Unstoppable Code, or keep the alerts visible and silence their sound.'
 date: 2026-12-05
+updated: 2026-12-17
 author: mike-standing
 category: getting-started
 keywords:
@@ -15,7 +16,7 @@ heroImage: /support/getting-started/change-desktop-notification-sound/hero.png
 draft: false
 ---
 
-Change the default sound for desktop notifications in Unstoppable Code. Choose **None** to silence alerts that use this setting. A workflow can still send its own audible notification.
+Change the default sound for desktop notifications in Unstoppable Code. The one sound plays for every kind of notification. Choose **None** to silence them.
 
 ## Before you start
 

@@ -2,6 +2,7 @@
 title: 'Rename a terminal tab'
 description: 'Give a terminal tab in your Unstoppable Code task a name you can recognize later.'
 date: '2026-12-01'
+updated: 2026-12-17
 author: 'drew-steadman'
 category: 'projects-and-repos'
 heroImage: '/support/projects-and-repos/rename-a-terminal-tab/hero.png'
@@ -23,8 +24,11 @@ Open a task with a terminal tab in the Unstoppable Code desktop app. Terminal ta
 
 The name can also appear when you view the terminal on the web.
 
-## If you don’t see Rename
+## If you don't see Rename
 
-The menu offers **Rename…** on terminals grouped under the task, so check that you opened the tab inside that task before looking for the command. If you get an error after the terminal closes, reopen a terminal in the task and name the new tab.
+Open the context menu on the terminal's own tab, in the task where the terminal runs. The menu offers **Rename…** there. If you get an error after the terminal closes, reopen a terminal in the task and name the new tab.
 
-[Unstoppable Code release notes](/changelog)
+## Next steps
+
+- [Search a terminal](/support/projects-and-repos/search-the-terminal)
+- [Send terminal output to chat](/support/projects-and-repos/send-terminal-output-to-chat)

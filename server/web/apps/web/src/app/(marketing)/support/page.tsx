@@ -19,6 +19,7 @@ import { SUPPORT_INDEX_PATH } from '@/lib/support/support-paths';
 import {
   normalizeSupportSearchQuery,
   supportCategoryTiles,
+  supportStartHereArticles,
 } from '@/lib/support/support-presentation';
 import { requireMarketingBrandForCurrentRequest } from '@/lib/unstoppable-marketing-brand';
 
@@ -78,6 +79,7 @@ export default async function SupportIndexPage({
         contactEmail={supportContactEmail(brand)}
         query={query}
         results={query === '' ? [] : searchSupportArticles(query)}
+        startHere={supportStartHereArticles()}
       />
     </UnstoppableMarketingShell>
   );

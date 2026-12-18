@@ -2,6 +2,7 @@
 title: 'Hide files from file search and @ mentions'
 description: 'Add a glob in Files settings to keep generated or bulky folders out of the Cmd+P file picker and @ file mentions.'
 date: 2026-12-08
+updated: 2026-12-17
 author: michael-campagnolo
 category: projects-and-repos
 keywords:
@@ -24,7 +25,7 @@ Big generated, build, or vendor folders crowd the file picker and @ file mention
 
 ## Add a pattern
 
-1. Open **Settings** using the gear beside your name.
+1. Open **Settings**.
 2. Select **Files** in the settings sidebar.
 3. Scroll to **Do not index**. The section description reads "Matching files stay in the file explorer but are hidden from Cmd+P and @ file mentions."
 4. Select **Add pattern** at the bottom of the group. An **Add pattern** dialog opens.
@@ -35,11 +36,11 @@ The pattern then appears in a row inside the **Do not index** group, shown in mo
 
 ## Pick which built-in patterns are on
 
-The **Built-in patterns** row covers "Dependency folders, caches and build output." Select the dropdown next to that row to open a multi-select list of built-in patterns. Check the ones you want hidden and uncheck any you want searchable again. Your choice saves at once.
+The **Built-in patterns** row covers "Dependency folders, caches and build output." Select the menu beside that row to open the list of built-in patterns. Check the ones you want hidden and uncheck any you want searchable again. Your choice saves at once.
 
 ## Remove a custom pattern
 
-Each custom row shows the pattern and a remove button with the label **Remove {pattern}**. Select the remove button to drop that pattern. Hidden files it was matching appear in the file picker and @ file mentions again.
+Each custom row shows the pattern with a **Remove** button beside it. Select **Remove** to drop that pattern. Hidden files it was matching appear in the file picker and @ file mentions again.
 
 ## Check what's hidden
 

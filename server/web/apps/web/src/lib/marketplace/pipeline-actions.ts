@@ -1,7 +1,11 @@
 'use server';
 
 import { headers } from 'next/headers';
-import { getCanopyApiUserForWebSession } from '@/lib/plans/plan-web-session';
+import { resolveGatedWebSessionViewer } from '@/lib/plans/plan-web-session';
+import {
+  TWO_FACTOR_REQUIRED_RESULT,
+  type UninstallShareActionResult,
+} from '@/lib/marketplace/share-action-results';
 import {
   PipelineServiceError,
   saveSharedPipelineCopy,
@@ -18,15 +22,22 @@ function isMappedActionError(error: unknown): boolean {
 export interface SaveSharedPipelineActionResult {
   ok: boolean;
   error?: string;
+  /** The viewer's two-factor proof is pending; nothing was saved (CAN-10454). */
+  twoFactorRequired?: true;
 }
 
 /** Save a public pipeline snapshot using the current browser session. */
 export async function saveSharedPipelineAction(
   pipelineExternalId: string,
 ): Promise<SaveSharedPipelineActionResult> {
-  const user = await getCanopyApiUserForWebSession(await headers());
-  if (!user || user.isAnonymous)
+  // CAN-10454: no caller in the app today, but a server action is reachable as
+  // a raw POST, so it applies the same gate as its siblings.
+  const viewer = await resolveGatedWebSessionViewer(await headers());
+  if (viewer.status === 'two-factor-required')
+    return { ok: false, twoFactorRequired: true };
+  if (viewer.status === 'signed-out' || viewer.user.isAnonymous)
     return { ok: false, error: 'You are not signed in' };
+  const { user } = viewer;
 
   try {
     await withServerActionLog(
@@ -46,9 +57,12 @@ export async function saveSharedPipelineAction(
 /** CAN-2361 v2 kebab Uninstall — see the skills counterpart. */
 export async function uninstallSharedPipelineAction(
   pipelineExternalId: string,
-): Promise<boolean> {
-  const user = await getCanopyApiUserForWebSession(await headers());
-  if (!user || user.isAnonymous) return false;
+): Promise<UninstallShareActionResult> {
+  const viewer = await resolveGatedWebSessionViewer(await headers());
+  if (viewer.status === 'two-factor-required')
+    return TWO_FACTOR_REQUIRED_RESULT;
+  if (viewer.status === 'signed-out' || viewer.user.isAnonymous) return false;
+  const { user } = viewer;
   try {
     return await withServerActionLog(
       LOG_SCOPE,

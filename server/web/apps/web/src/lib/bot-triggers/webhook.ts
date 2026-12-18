@@ -12,7 +12,8 @@
 //   passing the live token checks with the Bot triggers flag. Its body (at
 //   most 64 KiB, read as text) is recorded once in the Bot trigger outbox for
 //   the token's account, and a delivery pass is woken. Every refusal has a
-//   fixed body that repeats nothing from the request.
+//   fixed body that repeats nothing from the request. A JSON body's string
+//   `title` and `https:` `url` name the event (CAN-10406).
 // - Delivery (`admitWebhookTriggerDelivery`) re-checks the token on every
 //   pass: a revoked or missing token drops its queued calls.
 //
@@ -22,6 +23,7 @@
 
 import 'server-only';
 import { createHash, randomUUID } from 'node:crypto';
+import { BotTriggerDeliveryEventSchema } from '@canopy/protocol/bots/bot-trigger-delivery';
 import {
   BOT_WEBHOOK_CALL_PATH_PREFIX,
   type AccountBotWebhookReadResult,
@@ -47,8 +49,17 @@ import {
 import type { BotTriggerAdmission, BotTriggerIdentity } from './delivery';
 import { recordBotTriggerEvent, type BotTriggerOutboxStore } from './outbox';
 
-/** The title every call's event shows. */
+/** The title of a call whose body names none. */
 export const BOT_WEBHOOK_CALL_TITLE = 'Webhook call';
+
+/** The longest title a body gives its event, in code points. */
+const TITLE_MAX = 200;
+
+// Control characters, lone surrogates and format characters (direction
+// overrides, zero-width spaces), except the joiner and tag characters emoji
+// are built from: a title can't hide, look blank or reorder the row.
+const HIDDEN_CHARACTERS =
+  /[\p{Cc}\p{Cs}]|(?![\u200D\u{E0020}-\u{E007F}])\p{Cf}/gu;
 
 /** Active Bot webhook URLs one account may hold. */
 export const BOT_WEBHOOKS_PER_ACCOUNT_MAX = 100;
@@ -217,6 +228,57 @@ export const BOT_WEBHOOK_INVALID_URL = refusal(
   'This webhook URL is unknown or no longer works.',
 );
 
+function titleOf(value: unknown): string {
+  if (typeof value !== 'string') return BOT_WEBHOOK_CALL_TITLE;
+  const points = Array.from(
+    value.replace(HIDDEN_CHARACTERS, ' ').replace(/\s+/g, ' ').trim(),
+  );
+  if (points.length === 0) return BOT_WEBHOOK_CALL_TITLE;
+  return points.length > TITLE_MAX
+    ? `${points.slice(0, TITLE_MAX).join('').trimEnd()}…`
+    : points.join('');
+}
+
+/**
+ * An `https:` link without a user name or password that the delivery
+ * contract takes, or null: a link it refused would drop the whole call.
+ */
+function linkOf(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  try {
+    const url = new URL(value);
+    return url.username === '' &&
+      url.password === '' &&
+      BotTriggerDeliveryEventSchema.shape.url.safeParse(url.href).success
+      ? url.href
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A call's event: the title and link a JSON object body names in `title`
+ * and `url`, read as plain text, and the body itself unchanged.
+ */
+export function webhookCallEnvelope(text: string): {
+  readonly title: string;
+  readonly url: string | null;
+  readonly text: string;
+} {
+  let body: unknown = null;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    // Not JSON: the call keeps the default title.
+  }
+  const fields: Record<string, unknown> =
+    typeof body === 'object' && body !== null && !Array.isArray(body)
+      ? { ...body }
+      : {};
+  return { title: titleOf(fields.title), url: linkOf(fields.url), text };
+}
+
 export type BotWebhookBody =
   | { readonly kind: 'text'; readonly text: string }
   | { readonly kind: 'too_large' };
@@ -290,7 +352,7 @@ export async function receiveBotWebhookCall(
     // One item per webhook: catching up runs only its latest call.
     itemKey: `webhook:${webhookId}`,
     occurredAt: now,
-    envelope: { title: BOT_WEBHOOK_CALL_TITLE, url: null, text: body.text },
+    envelope: webhookCallEnvelope(body.text),
   });
   if (recorded === 'recorded') deps.wake(token.userId);
   return { status: 202, body: { status: 'accepted' } };

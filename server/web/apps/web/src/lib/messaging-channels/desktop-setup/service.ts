@@ -26,14 +26,13 @@
 // ---------------------------------------------------------------------------
 
 import 'server-only';
-import type { MessagingChannelId } from '@canopy/protocol/messaging-channels';
 import {
   MESSAGING_DESKTOP_SETUP_PAIRING_TIMEOUT_MS,
-  type MessagingDesktopSetupPrepareRequest,
   type MessagingDesktopSetupPrepareResponse,
   type MessagingDesktopSetupRefusal,
   type MessagingDesktopSetupRequest,
   type MessagingDesktopSetupResponse,
+  type MessagingDesktopSetupTarget,
 } from '@canopy/protocol/messaging-channels/desktop-setup';
 import {
   getCurrentCanopyApiUser,
@@ -103,7 +102,7 @@ export interface DesktopSetupDeps {
   ) => ReturnType<typeof getCurrentCanopyApiUser>;
   /** Whether the channel is offered to this account. */
   readonly channelOffered: (
-    channel: MessagingChannelId,
+    channel: MessagingDesktopSetupTarget,
     user: CurrentCanopyApiUser,
   ) => Promise<boolean>;
   readonly loadAdmissionUser: typeof loadHostedAdmissionUser;
@@ -175,7 +174,7 @@ function isRefusableAccount(user: CurrentCanopyApiUser): boolean {
 
 /** This computer, as both calls name it. */
 export interface DesktopSetupTarget {
-  readonly channel: MessagingChannelId;
+  readonly channel: MessagingDesktopSetupTarget;
   readonly deviceId: string;
   readonly installId: string;
 }

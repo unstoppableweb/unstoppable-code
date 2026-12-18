@@ -220,6 +220,20 @@ export const APP_ERROR_CATALOG = {
     },
     summary: 'Local connection to the model gateway interrupted',
   },
+  // CAN-10317: a model gateway refused a request body over its size limit,
+  // usually a chat's images and files. Resending the same history fails the
+  // same way, so the recovery is a new chat. Names no payer: the limit is the
+  // same for AI Credits and an organization's own AI gateway.
+  'external.request_too_large': {
+    kind: 'external',
+    recovery: 'fix_first',
+    copy: {
+      title: 'This chat is too large to send.',
+      description:
+        'Its history, including images and files, is over the size limit for one request. Continue in a new chat.',
+    },
+    summary: 'Model gateway request over the size limit',
+  },
   // Only for a change refused before sending. A lost reply proves less.
   'external.preference_change_unsent': {
     kind: 'external',
@@ -252,6 +266,19 @@ export const APP_ERROR_CATALOG = {
         "Restart the app to get things working again. Until then, you can't add or change projects.",
     },
     summary: 'Background service unavailable',
+  },
+  // CAN-10254: the paired computer's background service refused a call from
+  // this controller. Only a relaunch there reconnects it, so the copy sends
+  // the person to that computer and this one offers no Restart app.
+  'external.remote_background_service_unavailable': {
+    kind: 'external',
+    recovery: 'fix_first',
+    copy: {
+      title: "Something's stuck in the background on the paired computer.",
+      description:
+        "Restart the app on the paired computer. Until then, you can't add or change projects there.",
+    },
+    summary: 'Paired computer background service unavailable',
   },
   'external.rate_limited': {
     kind: 'external',
@@ -320,6 +347,17 @@ export const APP_ERROR_CATALOG = {
       description: 'Check the project before trying again.',
     },
     summary: 'Project change may have been saved',
+  },
+  // A branch rename main sent to the daemon without a definite answer
+  // (CAN-10399). Check first: it may already have renamed the branch.
+  'external.worktree_branch_rename_maybe_done': {
+    kind: 'external',
+    recovery: 'fix_first',
+    copy: {
+      title: 'The branch rename may have finished.',
+      description: 'Check the branch before trying again.',
+    },
+    summary: 'Branch rename may have finished',
   },
   'external.worktree_branch_name_taken': {
     kind: 'external',
@@ -705,8 +743,9 @@ export function getAppErrorDefinition(code: AppErrorCode): AppErrorDefinition {
  *   Start over), which goes back to the paired computer. The one code-keyed
  *   local action today is Restart app for
  *   `external.background_service_unavailable` (DesktopErrorBanner,
- *   AddRepoModal): it would relaunch this computer for the other one's
- *   outage.
+ *   AddRepoModal, ChatProjectSettingsModal): it would relaunch this computer
+ *   for the other one's outage, so the controlling desktop's main shows that
+ *   code as `external.remote_background_service_unavailable` instead.
  * - Copy. It must read true on either computer. "Sign in again", "Buy more
  *   credits", "Check your connection", "Free up space", "Set a default
  *   browser" and "Reload" all point at the computer showing them, so the
@@ -722,6 +761,9 @@ const REMOTE_DISPLAY_APP_ERROR_CODES: ReadonlySet<string> =
     'input.remote_summary_refresh_refused',
     'input.remote_ignored_file_refused',
     'input.remote_delivery_change_refused',
+    // Mapped here from the host's `external.background_service_unavailable`,
+    // whose Restart app would act on this computer (CAN-10254).
+    'external.remote_background_service_unavailable',
     // About the request; branch rename reads it as a name conflict.
     'input.not_accepted',
     // About the shared state or service; Start over or Try again reruns the

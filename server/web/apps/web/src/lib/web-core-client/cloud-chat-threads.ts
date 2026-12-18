@@ -1028,14 +1028,19 @@ const pins = new Map<string, number>();
 const kept = new Set<string>();
 const evictable = (key: string): boolean => !pins.has(key) && !kept.has(key);
 
-/** Closes the oldest hidden threads over the limit. */
+/**
+ * Closes the oldest hidden threads over the limit. As a reset: a turn the
+ * thread saw run stays marked interrupted, so a hidden pane whose Explorer
+ * shows again still counts it as running and rebinds it, and the next thread
+ * settles it (CAN-10298).
+ */
 function evictHidden(): boolean {
   let hidden = [...threads.keys()].filter(evictable).length;
   let evicted = false;
   for (const [key, oldest] of threads) {
     if (hidden <= WEB_CORE_CLOUD_CHAT_THREAD_LIMIT) break;
     if (!evictable(key)) continue;
-    oldest.thread.close();
+    oldest.thread.close('reset');
     threads.delete(key);
     hidden -= 1;
     evicted = true;

@@ -639,6 +639,9 @@ export interface BrowserSearchEngine {
   readonly urlTemplate: string;
 }
 
+/** Runs automatic Workflow Advisor monitoring covers (CAN-10327). */
+export type PipelineAdvisorAutomaticRuns = 'all' | 'failed';
+
 export interface PreferencesData extends TerminalDrawerPreferences {
   /** Last confirmed native account per billed provider, main-owned (CAN-4200). */
   nativeProviderAccounts?: Partial<
@@ -792,6 +795,14 @@ export interface PreferencesData extends TerminalDrawerPreferences {
    * `resolveBotMode` (`@canopy/protocol/bots/bot-mode`).
    */
   defaultBotMode?: BotMode;
+  /**
+   * CAN-10427: the Orchestrator's own Bot mode, as a custom Bot's lives in
+   * its settings file. Absent when not chosen; a stored value that is not a
+   * mode reads as absent. Only the Bot mode dialog's save writes it (main's
+   * `bots:settings:save`); every caller-supplied preferences save drops it
+   * (`CONFIG_DOCUMENT_DROPPED_KEYS`).
+   */
+  appAdvisorBotMode?: BotMode;
   defaultWorktreeProvider: AgentProviderType;
   defaultWorktreeModelByProvider: ModelDefaultsByProvider;
   /**
@@ -873,6 +884,14 @@ export interface PreferencesData extends TerminalDrawerPreferences {
    * runs from pipeline details remain available.
    */
   pipelineAdvisorEnabled: boolean;
+  /**
+   * Which runs automatic Workflow Advisor monitoring covers while
+   * {@link pipelineAdvisorEnabled} is on (CAN-10327). `all` reviews every run
+   * as it starts, periodically while it runs and when it ends; `failed`
+   * reviews a run once, only when it ends in failure. Manual runs from a run's
+   * details are available in every mode. Defaults to `all`.
+   */
+  pipelineAdvisorAutomaticRuns: PipelineAdvisorAutomaticRuns;
   /**
    * Whether Slack requests from the person's own Slack link may start
    * Orchestrator turns on this computer (CAN-7604). Off by default. Set on
@@ -1654,6 +1673,13 @@ export interface PreferencesData extends TerminalDrawerPreferences {
    * snoozed. Absent until the signed-in user dismisses a promotion.
    */
   mobileInstallCueSnoozedUntil?: string;
+  /**
+   * Set once the signed-in user closes the desktop mobile-install prompt. The
+   * prompt is shown once: after this is `true` it never returns. A present
+   * `mobileInstallCueSnoozedUntil` from the earlier one-day snooze also counts
+   * as closed. Absent until the user closes it.
+   */
+  mobileInstallCueDismissed?: boolean;
   /**
    * Read-only legacy input for CAN-4008/#5222's independent plan-mode migration.
    * Remove after that converter is integrated; never use for checklist UI.

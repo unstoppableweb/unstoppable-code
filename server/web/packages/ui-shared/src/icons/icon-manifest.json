@@ -1078,6 +1078,13 @@
       "class": "direct",
       "note": "Lucide history, 2px stroke. Replaces history; regular 20px, compact 14px."
     },
+    "hourglass": {
+      "source": "lucide",
+      "name": "hourglass",
+      "fill": 0,
+      "class": "direct",
+      "note": "Lucide hourglass, 2px stroke. A Bot task waiting for a free slot (CAN-10389); regular 20px, compact 14px."
+    },
     "images1": {
       "source": "lucide",
       "name": "image",

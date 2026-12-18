@@ -1,38 +1,42 @@
 ---
 title: 'Turn on phone notifications'
-description: 'Turn on the On your phone switch from the Account Notifications page so the Unstoppable Code mobile app can alert you when an agent needs you.'
+description: 'Check that On your phone is on in your account notification settings, so the mobile app alerts you when an agent needs you or a chat finishes.'
 date: 2026-12-11
+updated: 2026-12-17
 author: michael-campagnolo
-category: accounts-and-billing
+category: remote-and-teams
 keywords:
   - phone notifications
   - push notifications
   - mobile app alerts
-  - account notification settings
+  - not getting phone notifications
   - stop phone notifications
-  - sign in to mobile app
-heroImage: /support/accounts-and-billing/turn-on-phone-notifications/hero.png
+heroImage: /support/remote-and-teams/turn-on-phone-notifications/hero.png
 draft: false
 ---
 
-Turn on mobile alerts from your account’s **Notifications** tab so your phone can notify you when an agent needs your input.
+The mobile app can alert you when an agent needs your input, when a chat is blocked or fails, and when a chat finishes while you're away from your computer. One account-wide switch, **On your phone**, controls these alerts. It's on unless you turned it off.
 
 ## Before you start
 
-Install the [mobile app](/products/mobile-app) on your phone or tablet. Sign in to the same account you use in your browser and allow notifications on the device. If you want to receive alerts on a phone as well as a tablet, use the same account on both devices and allow notifications on each one.
+- Install the mobile app from the [App Store](https://apps.apple.com/us/app/unstoppable-ai/id6786961568) or [Google Play](https://play.google.com/store/apps/details?id=com.unstoppabledomains.canopy). Sign in with the same account you use on your computer, and allow notifications on the device. To get alerts on a phone and a tablet, do this on each one.
+- Alerts about your chats come from the activity your desktop app shares with your account. If **Share activity** is **Off**, which is where it starts, your phone gets no alerts about those chats. See [Choose what activity you share](/support/privacy-and-security/choose-what-activity-you-share).
 
-## Turn on phone alerts
+## Check that phone alerts are on
 
-1. Open your [account page](/account) in a browser.
-2. Select **Notifications** and find **Show notifications**.
-3. Turn on **On your phone**. The switch saves automatically and applies to your account.
+1. Open your notification settings in one of these places:
+   - In a browser, open your [account page](/account) and select **Notifications**.
+   - In the desktop app, open **Settings** and select **Notifications**.
+2. Under **Show notifications**, find **On your phone**.
+3. Check that the switch is on. A change saves by itself and applies to your whole account.
 
-To stop new phone alerts for the account, turn the same switch off.
+The mobile app's **Push notifications** switch changes the same setting. To stop phone alerts for the account, turn **On your phone** off in any of these places.
 
 ## If the switch is missing or a change fails
 
-If the **On your phone** row shows **Retry**, select it to load your saved setting again. If the switch returns to its previous position after you change it, try changing it again.
+If your saved setting can't load, the **On your phone** row shows an error and **Try again** instead of the switch. Select **Try again** to load it again. If the switch goes back to its earlier position after you change it, change it again.
 
 ## Next steps
 
-[Log in to your account](/support/accounts-and-billing/sign-in-to-your-account)
+- [Use Remote control from a browser or phone](/support/remote-and-teams/use-remote-control)
+- [Log in to your account](/support/accounts-and-billing/sign-in-to-your-account)

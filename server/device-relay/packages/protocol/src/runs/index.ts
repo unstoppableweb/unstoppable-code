@@ -438,6 +438,59 @@ export interface SharedRunDetail extends SharedRunRef {
 /** Back-compat alias: the viewer shape is the run detail. */
 export type SharedRunViewer = SharedRunDetail;
 
+/**
+ * The `view` query value that asks a run read or a comment write to answer
+ * only the run's comment state (CAN-10309). The whole detail carries a diff of
+ * up to 5 MiB plus the transcript, which a capped client (the daemon's cloud
+ * account requests) refuses on a big run, so a comment write that landed reads
+ * as uncertain. Without the query every route answers the whole detail, as
+ * before.
+ */
+export const SHARED_RUN_COMMENTS_VIEW = 'comments';
+
+/** The longest anchor preview, in UTF-16 code units. */
+export const SHARED_RUN_COMMENT_ANCHOR_PREVIEW_LENGTH = 256;
+
+/**
+ * A run's comment state, as a route answers it with `?view=comments`
+ * (CAN-10309): the detail's `commentThreads`, `commentRevision` and
+ * `viewerUserId`, and in `messages` only the messages a matched thread is
+ * anchored to, each with its anchor preview as `text`
+ * (`sharedRunCommentAnchorPreview`). Its fields keep the detail's names, so a
+ * reader of these fields reads both answers, and a server without the view,
+ * which ignores the query, answers the whole detail.
+ */
+export interface SharedRunCommentsView {
+  messages: { messageId: string; text: string }[];
+  commentThreads: SharedRunCommentThread[];
+  commentRevision: number;
+  viewerUserId: string | null;
+}
+
+/**
+ * A message's anchor preview: whitespace runs collapsed to one space and
+ * trimmed, cut at `SHARED_RUN_COMMENT_ANCHOR_PREVIEW_LENGTH` code units
+ * without splitting a surrogate pair. Empty when the message has no visible
+ * text. Applying it to its own result changes nothing, so a reader that
+ * previews `text` again gets the same preview.
+ */
+export function sharedRunCommentAnchorPreview(text: string): string {
+  let preview = '';
+  let gap = false;
+  for (const char of text) {
+    if (/\s/.test(char)) {
+      gap = preview.length > 0;
+      continue;
+    }
+    const next = gap ? ` ${char}` : char;
+    if (preview.length + next.length > SHARED_RUN_COMMENT_ANCHOR_PREVIEW_LENGTH)
+      break;
+    preview += next;
+    gap = false;
+  }
+  return preview;
+}
+
 // ===========================================================================
 // Unshare (delete) result.
 //

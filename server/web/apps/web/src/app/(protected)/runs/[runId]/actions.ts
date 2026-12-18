@@ -7,7 +7,7 @@ import type {
   SharedRunDetail,
 } from '@canopy/protocol/runs';
 import type { CurrentCanopyApiUser } from '@/lib/canopy-api-auth';
-import { getCanopyApiUserForWebSession } from '@/lib/plans/plan-web-session';
+import { resolveGatedWebSessionViewer } from '@/lib/plans/plan-web-session';
 import {
   createRunCommentThread,
   parseRunCommentThreadStatus,
@@ -23,6 +23,11 @@ export interface RunCommentActionResult {
   ok: boolean;
   detail?: SharedRunDetail;
   error?: string;
+  /**
+   * The viewer's two-factor proof is pending (CAN-10454): nothing was read or
+   * written. The view reloads, so the protected route asks them to verify.
+   */
+  twoFactorRequired?: true;
 }
 
 // The failures `toResult` maps onto a user-facing message below: deliberate
@@ -43,20 +48,45 @@ function isMappedActionError(
   );
 }
 
+const TWO_FACTOR_REQUIRED = Symbol('two-factor-required');
+
+// The protected route's gate, in its order: a session, an ACTIVE non-guest
+// account, then the two-factor proof (CAN-10454).
 function withUser<T>(
   fn: (user: CurrentCanopyApiUser) => Promise<T>,
-): Promise<T | null> {
+): Promise<T | null | typeof TWO_FACTOR_REQUIRED> {
   return withServerActionLog(
     'runs/actions',
     async () => {
-      const user = await getCanopyApiUserForWebSession(await headers());
-      if (!user) {
+      const viewer = await resolveGatedWebSessionViewer(await headers());
+      if (viewer.status === 'two-factor-required') {
+        return TWO_FACTOR_REQUIRED;
+      }
+      if (viewer.status === 'signed-out') {
         return null;
       }
-      return fn(user);
+      return fn(viewer.user);
     },
     { isExpected: isMappedActionError },
   );
+}
+
+/** Runs one run action for the session's viewer and maps its outcome. */
+async function runAction(
+  fn: (user: CurrentCanopyApiUser) => Promise<SharedRunDetail>,
+): Promise<RunCommentActionResult> {
+  try {
+    const detail = await withUser(fn);
+    if (detail === TWO_FACTOR_REQUIRED) {
+      return { ok: false, twoFactorRequired: true };
+    }
+    if (detail === null) {
+      return { ok: false, error: 'You are not signed in' };
+    }
+    return toResult(detail);
+  } catch (error) {
+    return toResult(null, error);
+  }
 }
 
 function toResult(
@@ -78,17 +108,9 @@ export async function createRunCommentThreadAction(
   body: string,
   anchor?: SharedRunCommentAnchor,
 ): Promise<RunCommentActionResult> {
-  try {
-    const detail = await withUser((user) =>
-      createRunCommentThread(user, runId, { body, anchor }),
-    );
-    if (detail === null) {
-      return { ok: false, error: 'You are not signed in' };
-    }
-    return toResult(detail);
-  } catch (error) {
-    return toResult(null, error);
-  }
+  return runAction((user) =>
+    createRunCommentThread(user, runId, { body, anchor }),
+  );
 }
 
 /** Server action: reply to an existing run comment thread from the web. */
@@ -97,17 +119,9 @@ export async function replyToRunCommentThreadAction(
   threadId: string,
   body: string,
 ): Promise<RunCommentActionResult> {
-  try {
-    const detail = await withUser((user) =>
-      replyToRunCommentThread(user, runId, threadId, body),
-    );
-    if (detail === null) {
-      return { ok: false, error: 'You are not signed in' };
-    }
-    return toResult(detail);
-  } catch (error) {
-    return toResult(null, error);
-  }
+  return runAction((user) =>
+    replyToRunCommentThread(user, runId, threadId, body),
+  );
 }
 
 /** Server action: open or resolve a run comment thread from the web. */
@@ -116,22 +130,19 @@ export async function setRunCommentThreadStatusAction(
   threadId: string,
   status: SharedRunCommentThreadStatus,
 ): Promise<RunCommentActionResult> {
+  // Server Actions are reachable as raw POSTs independent of the declared TS
+  // parameter type, so validate at the boundary exactly like the REST route
+  // does rather than trusting the signature. Without this, an out-of-contract
+  // value reached the service and was only incidentally coerced to 'OPEN'.
+  let parsedStatus: ReturnType<typeof parseRunCommentThreadStatus>;
   try {
-    // Server Actions are reachable as raw POSTs independent of the declared TS
-    // parameter type, so validate at the boundary exactly like the REST route
-    // does rather than trusting the signature. Without this, an out-of-contract
-    // value reached the service and was only incidentally coerced to 'OPEN'.
-    const parsedStatus = parseRunCommentThreadStatus(status);
-    const detail = await withUser((user) =>
-      setRunCommentThreadStatus(user, runId, threadId, parsedStatus),
-    );
-    if (detail === null) {
-      return { ok: false, error: 'You are not signed in' };
-    }
-    return toResult(detail);
+    parsedStatus = parseRunCommentThreadStatus(status);
   } catch (error) {
     return toResult(null, error);
   }
+  return runAction((user) =>
+    setRunCommentThreadStatus(user, runId, threadId, parsedStatus),
+  );
 }
 
 /**
@@ -144,13 +155,5 @@ export async function setRunCommentThreadStatusAction(
 export async function refreshSharedRunDetailAction(
   runId: string,
 ): Promise<RunCommentActionResult> {
-  try {
-    const detail = await withUser((user) => getSharedRunForViewer(user, runId));
-    if (detail === null) {
-      return { ok: false, error: 'You are not signed in' };
-    }
-    return toResult(detail);
-  } catch (error) {
-    return toResult(null, error);
-  }
+  return runAction((user) => getSharedRunForViewer(user, runId));
 }

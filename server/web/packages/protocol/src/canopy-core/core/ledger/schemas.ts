@@ -369,6 +369,16 @@ export function isSameLedgerGlobalOwner(
   return ledgerGlobalOwnerKey(left) === ledgerGlobalOwnerKey(right);
 }
 
+const LEDGER_SIGNED_OUT_ACCOUNT_KEY = 'signed_out';
+const LEDGER_ACCOUNT_KEY_PREFIX = 'account:';
+
+/** `signed_out`, or `account:<accountId>` for a signed-in account. */
+export function ledgerGlobalAccountKey(accountId: string | null): string {
+  return accountId === null
+    ? LEDGER_SIGNED_OUT_ACCOUNT_KEY
+    : `${LEDGER_ACCOUNT_KEY_PREFIX}${accountId}`;
+}
+
 export type LedgerGlobalOwnerParseResult =
   | { readonly ok: true; readonly owner: LedgerGlobalOwner }
   | { readonly ok: false; readonly reason: 'malformed_owner' };

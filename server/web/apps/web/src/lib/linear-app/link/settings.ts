@@ -166,22 +166,29 @@ export async function readAccountLinearLinks(
   offered: boolean,
 ): Promise<AccountLinearLinks> {
   const prisma = await loadPrisma();
-  const [unavailableReason, computers, rows] = await Promise.all([
-    offered
-      ? unavailableReasonFor(userId)
-      : Promise.resolve('not_offered' as const),
-    // Left out when they can't be read, so a tab never reads "not paired"
-    // from a failed read.
-    offered ? pairedComputers(userId).catch(() => null) : Promise.resolve([]),
-    prisma.channelAccountLink.findMany({
-      where: { userId, channel: 'linear', unlinkedAt: null },
-      select: {
-        ...CHANNEL_LINK_EVALUATION_SELECT,
-        realmName: true,
-      },
-      orderBy: { linkedAt: 'desc' },
-    }),
-  ]);
+  const [unavailableReason, computers, pendingAttempts, rows] =
+    await Promise.all([
+      offered
+        ? unavailableReasonFor(userId)
+        : Promise.resolve('not_offered' as const),
+      // Left out when they can't be read, so a tab never reads "not paired"
+      // from a failed read.
+      offered ? pairedComputers(userId).catch(() => null) : Promise.resolve([]),
+      // Whether a Connect is still open in the browser (CAN-10457); left out
+      // when it can't be read, so a waiting tab never reads "over" from a
+      // failed count.
+      PRISMA_LINEAR_LINK_STORE.countPendingAttempts(userId, new Date()).catch(
+        () => null,
+      ),
+      prisma.channelAccountLink.findMany({
+        where: { userId, channel: 'linear', unlinkedAt: null },
+        select: {
+          ...CHANNEL_LINK_EVALUATION_SELECT,
+          realmName: true,
+        },
+        orderBy: { linkedAt: 'desc' },
+      }),
+    ]);
   // One install read per workspace; one that fails leaves `appInstalled`
   // out, which reads as installed, so the read still answers.
   const realms = [...new Set(rows.map((row) => row.realm))];
@@ -238,6 +245,9 @@ export async function readAccountLinearLinks(
     unavailableReason,
     links: viewed.filter((link) => link !== null),
     ...(computers === null ? {} : { computers: [...computers] }),
+    ...(pendingAttempts === null
+      ? {}
+      : { connectPending: pendingAttempts > 0 }),
   };
 }
 

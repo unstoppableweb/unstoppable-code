@@ -16,6 +16,7 @@ import { MarkdownImage } from './MarkdownImage';
 import { MarkdownMermaid } from './MarkdownMermaid';
 import { MAX_MERMAID_BLOCKS } from './markdown-mermaid-policy';
 import { parseFileLinkLineSuffix } from '../lib/file-link-line-suffix';
+import { MARKDOWN_PARSE_FLAGS } from '../lib/markdown-parse-flags';
 import './markdown-overflow.css';
 import {
   MAX_MATH_EXPRESSIONS_PER_DOCUMENT,
@@ -384,10 +385,7 @@ export const DEFAULT_MARKDOWN_OVERRIDES: MarkdownToJSX.Overrides = {
  */
 export const DEFAULT_MARKDOWN_OPTIONS: MarkdownToJSX.Options = {
   wrapper: Fragment,
-  forceBlock: true,
-  disableFrontmatter: true,
-  disableParsingRawHTML: true,
-  enforceAtxHeadings: true,
+  ...MARKDOWN_PARSE_FLAGS,
   sanitizer: sanitizeMarkdownUrl,
   overrides: DEFAULT_MARKDOWN_OVERRIDES,
 };

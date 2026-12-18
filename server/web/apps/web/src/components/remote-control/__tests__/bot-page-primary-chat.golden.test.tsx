@@ -5,9 +5,13 @@
 // open while the Primary changes many times. Each change re-reads the
 // transcript, and the settled-read history keeps only recent reads.
 
-import { act } from 'react';
+import { act, type JSX } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import type { BotsClient, CanopyClient } from '@canopy/app-core';
+import type {
+  BotsClient,
+  BotTriggersRead,
+  CanopyClient,
+} from '@canopy/app-core';
 import { CanopyClientProvider } from '@canopy/app-state';
 import { BotRecordSchema } from '@canopy/protocol/canopy-core/core';
 import {
@@ -20,7 +24,9 @@ import {
   botRowMenuItems,
   type BotRowStatus,
   type BotsSidebarSuggestions,
+  ReadOnlyBotSettingsDialog,
 } from '@canopy/ui-app/bots';
+import { WebBotTriggersTab } from '@/components/bots/web-bot-triggers-tab';
 import {
   useWebSuggestedBots,
   type WebSuggestedBotsInput,
@@ -656,4 +662,130 @@ it('lists each Bot once in the Bots section and opens it from its row, with no c
   if (!(target instanceof HTMLElement)) throw new Error('No Bot row');
   act(() => target.click());
   expect(opened).toEqual([BOT_ID]);
+});
+
+// CAN-10466: a custom Bot's settings on the web show its triggers read-only,
+// in the same sub-tabs as desktop, from what the paired computer stores.
+it("shows a custom Bot's triggers read-only, without its webhook URL (CAN-10466)", async () => {
+  const replies: ((reply: BotTriggersRead | null) => void)[] = [];
+  const asked: string[] = [];
+  const read = (botId: string): Promise<BotTriggersRead | null> => {
+    asked.push(botId);
+    return new Promise((resolve) => replies.push(resolve));
+  };
+  const okReply: BotTriggersRead = {
+    status: 'ok',
+    triggers: {
+      linear: {
+        events: { assigned: true, mentioned: false, labelled: true },
+        label: 'Helper Bot',
+      },
+      github: null,
+      webhook: { events: { call: true }, urlSet: true },
+    },
+  };
+  const find = (id: string): HTMLElement | null =>
+    document.querySelector(`[data-testid="${id}"]`);
+  const click = (id: string): void => {
+    const target = find(id);
+    if (target === null) throw new Error(`No ${id}`);
+    act(() => target.click());
+  };
+  act(() => {
+    root.render(
+      <ReadOnlyBotSettingsDialog
+        snapshot={{ status: 'ready', bots: [bot], writable: false }}
+        botId={BOT_ID}
+        projects={[]}
+        triggers={(slack) => (
+          <WebBotTriggersTab
+            read={read}
+            botId={BOT_ID}
+            botName={bot.name}
+            hasPinnedProjects={false}
+            repositories={[]}
+            slack={slack}
+          />
+        )}
+        onClose={() => undefined}
+      />,
+    );
+  });
+  click('bot-settings-settings-tab-triggers');
+  expect(asked).toEqual([BOT_ID]);
+  expect(find('bot-settings-triggers-skeleton')).not.toBeNull();
+  await act(async () => replies[0]?.(okReply));
+  // Desktop's sub-tabs in desktop's order (Slack isn't shown here).
+  expect(
+    [
+      ...document.querySelectorAll(
+        '[data-testid^="bot-settings-triggers-tab-"]',
+      ),
+    ].map((tab) => tab.getAttribute('data-testid')),
+  ).toEqual([
+    'bot-settings-triggers-tab-linear',
+    'bot-settings-triggers-tab-github',
+    'bot-settings-triggers-tab-webhook',
+  ]);
+  click('bot-settings-triggers-tab-linear');
+  expect(find('bot-settings-triggers-read-only')?.textContent).toContain(
+    'Change this Bot’s triggers in the app on your computer.',
+  );
+  // The stored events, shown but not changed here; no Remove or Change label.
+  const assigned = find('bot-settings-triggers-linear-event-assigned');
+  const mentioned = find('bot-settings-triggers-linear-event-mentioned');
+  expect(assigned?.getAttribute('aria-checked')).toBe('true');
+  expect(mentioned?.getAttribute('aria-checked')).toBe('false');
+  expect(assigned).toHaveProperty('disabled', true);
+  expect(find('bot-settings-triggers-linear-more')).toBeNull();
+  // A source not set up says where to set it up, with no button.
+  click('bot-settings-triggers-tab-github');
+  expect(find('bot-settings-triggers-github-empty')?.textContent).toContain(
+    'Set it up in the app on your computer.',
+  );
+  expect(find('bot-settings-triggers-github-setup')).toBeNull();
+  // The webhook says only that its URL is set.
+  click('bot-settings-triggers-tab-webhook');
+  expect(find('bot-settings-triggers-webhook-url-read-only')?.textContent).toBe(
+    'A URL is set. Copy it in the app on your computer.',
+  );
+  expect(find('bot-settings-triggers-webhook-url')).toBeNull();
+  expect(find('bot-settings-triggers-webhook-available-soon')).toBeNull();
+  // Focus reads again; a computer with triggers off says so.
+  act(() => window.dispatchEvent(new Event('focus')));
+  expect(asked).toHaveLength(2);
+  await act(async () => replies[1]?.({ status: 'off' }));
+  expect(find('bot-settings-triggers-off')?.textContent).toBe(
+    'Bot triggers are off on your computer.',
+  );
+});
+
+it("drops a Bot's triggers read that answers after another Bot shows (CAN-10466)", async () => {
+  const replies = new Map<string, (reply: BotTriggersRead | null) => void>();
+  const read = (botId: string): Promise<BotTriggersRead | null> =>
+    new Promise((resolve) => replies.set(botId, resolve));
+  const tab = (botId: string): JSX.Element => (
+    <WebBotTriggersTab
+      read={read}
+      botId={botId}
+      botName="Helper"
+      hasPinnedProjects={false}
+      repositories={[]}
+      slack={null}
+    />
+  );
+  act(() => root.render(tab('bot_a')));
+  act(() => root.render(tab('bot_b')));
+  await act(async () => replies.get('bot_a')?.({ status: 'off' }));
+  expect(
+    container.querySelector('[data-testid="bot-settings-triggers-off"]'),
+  ).toBeNull();
+  expect(
+    container.querySelector('[data-testid="bot-settings-triggers-skeleton"]'),
+  ).not.toBeNull();
+  // A computer that can't say shows the read's failure with Retry.
+  await act(async () => replies.get('bot_b')?.(null));
+  expect(
+    container.querySelector('[data-testid="bot-settings-triggers-load-error"]'),
+  ).not.toBeNull();
 });

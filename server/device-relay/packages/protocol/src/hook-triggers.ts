@@ -29,6 +29,8 @@ export const HOOK_TRIGGERS = [
 
 export type HookTriggerName = (typeof HOOK_TRIGGERS)[number];
 
+export type HookScope = 'project' | 'workspace-root' | 'workspace-repo';
+
 export const HOOK_TRIGGER_DISPLAY_LABELS: Readonly<
   Record<HookTriggerName, string>
 > = {

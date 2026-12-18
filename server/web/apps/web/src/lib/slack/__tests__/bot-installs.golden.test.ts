@@ -104,7 +104,9 @@ import {
 } from '@/lib/bot-triggers/outbox';
 import {
   BOT_TRIGGER_DELIVERY_LIMITS,
+  createBotTriggerReconnectWake,
   deliverBotTriggers,
+  deliverBotTriggersOnWake,
   sweepBotTriggerOutbox,
   type BotTriggerComputerConnector,
   type BotTriggerDeliveryDeps,
@@ -2414,6 +2416,9 @@ describe('Linear webhook wake and workspace rate (CAN-10230)', () => {
         midPass();
         midPass = () => {};
       },
+      () => {
+        throw new Error('scheduled wakes never report unscheduled');
+      },
     );
     // A burst before the pass starts is one pass: it reads every queued row.
     wake(7);
@@ -2431,17 +2436,21 @@ describe('Linear webhook wake and workspace rate (CAN-10230)', () => {
     wake(7);
     expect(tasks).toHaveLength(3);
     let attempts = 0;
+    const unscheduled: number[] = [];
     const refused = createLinearDeliveryWake(
       () => {
         attempts += 1;
         throw new Error('outside a request');
       },
       async () => undefined,
+      (userId) => unscheduled.push(userId),
     );
     refused(7);
-    // A wake that could not be scheduled never blocks the next one.
+    // A wake that could not be scheduled never blocks the next one, and
+    // each one says so (CAN-10411).
     refused(7);
     expect(attempts).toBe(2);
+    expect(unscheduled).toEqual([7, 7]);
   });
 
   it('caps one workspace per minute, before any read, but never a revoke', async () => {
@@ -2741,6 +2750,14 @@ function deliveryHarness() {
         .filter((id) => id > after)
         .sort((a, b) => a - b)
         .slice(0, limit),
+    accountsWithQueuedAmong: async (userIds) =>
+      [
+        ...new Set(
+          rows
+            .filter((r) => r.state === 'queued' && userIds.includes(r.userId))
+            .map((r) => r.userId),
+        ),
+      ].sort((a, b) => a - b),
   };
   const outbox: BotTriggerOutboxStore = {
     insertOnce: async (record) => {
@@ -2822,6 +2839,12 @@ function deliveryHarness() {
     },
   };
   let presence: boolean[] = [true];
+  // Off unless a test turns it on: like the pod's presence cache, a read is
+  // kept and answered again until it is forgotten.
+  const presenceCache: { on: boolean; held: boolean | null } = {
+    on: false,
+    held: null,
+  };
   const presenceReads: string[] = [];
   const events: string[] = [];
   const deps: BotTriggerDeliveryDeps = {
@@ -2840,8 +2863,11 @@ function deliveryHarness() {
         identity,
       ),
     isOnline: async (_userId, relayDeviceId) => {
+      if (presenceCache.on && presenceCache.held !== null)
+        return presenceCache.held;
       presenceReads.push(relayDeviceId);
       const online = presence.length > 1 ? presence.shift() : presence[0];
+      if (presenceCache.on) presenceCache.held = online === true;
       return online === true;
     },
     connector,
@@ -2898,6 +2924,10 @@ function deliveryHarness() {
     pass: () => deliverBotTriggers(deps, 7),
     setPresence: (values: boolean[]) => {
       presence = values;
+    },
+    presenceCache,
+    forgetPresence: () => {
+      presenceCache.held = null;
     },
     advance: (ms: number) => {
       clock += ms;
@@ -3140,6 +3170,10 @@ describe('Bot trigger delivery (CAN-10230)', () => {
       deleted: 0,
       accounts: 1,
       failed: 0,
+      waiting: 0,
+      offline: 1,
+      leased: 0,
+      empty: 0,
     });
     expect(h.rows[0]).toMatchObject({
       state: 'dropped',
@@ -3167,8 +3201,250 @@ describe('Bot trigger delivery (CAN-10230)', () => {
     h.advance(BOT_TRIGGER_DELIVERY_LIMITS.tombstoneMs + 1);
     await expect(
       sweepBotTriggerOutbox(h.deps, new Date(DELIVERY_NOW)),
-    ).resolves.toEqual({ expired: 480, deleted: 502, accounts: 0, failed: 0 });
+    ).resolves.toEqual({
+      expired: 480,
+      deleted: 502,
+      accounts: 0,
+      failed: 0,
+      waiting: 0,
+      offline: 0,
+      leased: 0,
+      empty: 0,
+    });
     expect(h.rows).toEqual([]);
+  });
+});
+
+describe('Bot trigger pass stops (CAN-10411)', () => {
+  const stopped = (): unknown[] =>
+    logs
+      .filter((line) => line.message === 'bot_trigger.pass_stopped')
+      .map((line) => line.meta);
+
+  afterEach(() => {
+    const recorded = inspect(logs, { depth: 8 });
+    for (const sentinel of [DELIVERY_TITLE, 'sentinel-delivery-text'])
+      expect(recorded).not.toContain(sentinel);
+  });
+
+  it('logs one line per wake that sent nothing, naming why, and nothing when it sent', async () => {
+    const h = deliveryHarness();
+    await h.install();
+    await h.record(1);
+    const wake = () => deliverBotTriggersOnWake(h.deps, 7);
+    const none = { waiting: 0, offline: 0, leased: 0, empty: 0 };
+
+    // The relay can't see the computer (the 2026-12-17 staging mention).
+    h.setPresence([false]);
+    await wake();
+    h.link.evaluation = { ok: false, reason: 'desktop_unpaired' };
+    await wake();
+    expect(stopped()).toEqual([
+      { userId: 7, ...none, offline: 1 },
+      { userId: 7, ...none, waiting: 1, reasons: 'desktop_unpaired' },
+    ]);
+
+    // Another pass holds the lease.
+    h.link.evaluation = {
+      ok: true,
+      desktop: {
+        remoteId: 'remote-1',
+        relayDeviceId: DELIVERY_DEVICE,
+        storedName: null,
+      },
+    };
+    h.setPresence([true]);
+    let release = (): void => {};
+    h.computer.hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const first = wake();
+    await new Promise((resolve) => setImmediate(resolve));
+    await wake();
+    release();
+    await first;
+    expect(stopped()).toHaveLength(3);
+    expect(stopped()[2]).toEqual({ userId: 7, ...none, leased: 1 });
+    expect(h.states()).toEqual(['delivered']);
+
+    // Everything queued is past retention but not yet expired.
+    h.computer.hold = null;
+    await h.record(2);
+    h.advance(BOT_TRIGGER_DELIVERY_LIMITS.retentionMs + 1);
+    await wake();
+    expect(stopped()[3]).toEqual({ userId: 7, ...none, empty: 1 });
+    expect(h.calls).toHaveLength(1);
+  });
+
+  it('counts stops into the sweep totals with no line per stop, and logs invalid drops', async () => {
+    const h = deliveryHarness();
+    await h.install();
+    await h.record(1);
+    h.setPresence([false]);
+    const sweep = () =>
+      sweepBotTriggerOutbox(h.deps, new Date(DELIVERY_NOW + LINEAR_DAY_MS));
+    await expect(sweep()).resolves.toMatchObject({ accounts: 1, offline: 1 });
+    await expect(sweep()).resolves.toMatchObject({ accounts: 1, offline: 1 });
+    expect(stopped()).toEqual([]);
+
+    // An envelope bound to another row can't be opened: dropped, and said.
+    await h.record(2);
+    h.rows[0].envelopeEnc = h.rows[1].envelopeEnc;
+    h.setPresence([true]);
+    await deliverBotTriggersOnWake(h.deps, 7);
+    expect(
+      logs.filter(
+        (line) =>
+          line.message === 'bot_trigger.dropped' &&
+          inspect(line.meta).includes("reason: 'invalid'"),
+      ),
+    ).toEqual([
+      {
+        level: 'info',
+        message: 'bot_trigger.dropped',
+        meta: { userId: 7, reason: 'invalid', count: 1 },
+      },
+    ]);
+    expect(h.states()).toEqual(['dropped', 'delivered']);
+    expect(stopped()).toEqual([]);
+  });
+});
+
+describe('Bot trigger reconnect wake (CAN-10425)', () => {
+  afterEach(() => {
+    const recorded = inspect(logs, { depth: 8 });
+    for (const sentinel of [DELIVERY_TITLE, 'sentinel-delivery-text'])
+      expect(recorded).not.toContain(sentinel);
+  });
+
+  const reconnectWake = (h: ReturnType<typeof deliveryHarness>) => {
+    const passes: number[] = [];
+    const wake = createBotTriggerReconnectWake({
+      store: h.deps.store,
+      forgetPresence: h.forgetPresence,
+      run: (userId) => {
+        passes.push(userId);
+        return deliverBotTriggersOnWake(h.deps, userId);
+      },
+      log: h.deps.log,
+    });
+    return { wake, passes };
+  };
+
+  it('delivers an event recorded while the computer was offline as soon as it reconnects, once', async () => {
+    const h = deliveryHarness();
+    await h.install();
+    h.presenceCache.on = true;
+    // The relay restarts: the event's own wake finds no computer, and the
+    // pod keeps that read.
+    h.setPresence([false]);
+    await h.record(1);
+    await deliverBotTriggersOnWake(h.deps, 7);
+    expect(h.calls).toEqual([]);
+
+    // The computer registers again and the relay sends its notice: only
+    // the account with queued events gets a pass, and it reads presence
+    // again instead of the stale read.
+    h.setPresence([true]);
+    const { wake, passes } = reconnectWake(h);
+    const noticedAt = h.deps.now().getTime();
+    // Delivered in the notice's own pass, with no sweep and no clock moving.
+    await wake([8, 7, 7]);
+    expect(passes).toEqual([7]);
+    expect(h.presenceReads).toEqual([DELIVERY_DEVICE, DELIVERY_DEVICE]);
+    expect(h.calls.map((call) => call.keys)).toEqual([['linear:comment:1']]);
+    expect(h.states()).toEqual(['delivered']);
+    expect(h.ledger).toEqual(['linear:comment:1']);
+    expect(h.events).toContain('bot_trigger.reconnect_woken');
+
+    // A second computer, a flap and the sweep send nothing more.
+    await wake([7]);
+    await sweepBotTriggerOutbox(h.deps, new Date(noticedAt + LINEAR_DAY_MS));
+    expect(passes).toEqual([7]);
+    expect(h.calls).toHaveLength(1);
+  });
+
+  it('keeps one sender when reconnect notices race the sweep, and leaves an unknown outcome to its lease', async () => {
+    const h = deliveryHarness();
+    await h.install();
+    await h.record(1);
+    await h.record(2);
+    const { wake } = reconnectWake(h);
+
+    let release = (): void => {};
+    h.computer.hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const sweep = sweepBotTriggerOutbox(
+      h.deps,
+      new Date(DELIVERY_NOW + LINEAR_DAY_MS),
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    // Two computers of the account register while the sweep's call runs.
+    await Promise.all([wake([7]), wake([7])]);
+    release();
+    await sweep;
+    expect(h.calls).toHaveLength(1);
+    expect(h.states()).toEqual(['delivered', 'delivered']);
+
+    // The relay restarts mid-call: the outcome is unknown, so the lease
+    // holds the events and the reconnect pass sends nothing until it lapses.
+    h.computer.hold = null;
+    await h.record(3);
+    h.computer.mode = 'timeout_after_record';
+    await deliverBotTriggers(h.deps, 7);
+    h.computer.mode = 'accept';
+    await wake([7]);
+    expect(h.calls).toHaveLength(2);
+    h.advance(BOT_TRIGGER_DELIVERY_LIMITS.leaseMs + 1);
+    await wake([7]);
+    expect(h.calls.map((call) => call.keys)).toEqual([
+      ['linear:comment:1', 'linear:comment:2'],
+      ['linear:comment:3'],
+      ['linear:comment:3'],
+    ]);
+    expect(h.ledger).toEqual([
+      'linear:comment:1',
+      'linear:comment:2',
+      'linear:comment:3',
+    ]);
+    expect(h.states()).toEqual(['delivered', 'delivered', 'delivered']);
+  });
+
+  it('runs at most four passes at once per process, tops up for later notices, and each pending account once', async () => {
+    let running = 0;
+    let most = 0;
+    const passes: number[] = [];
+    const gates: (() => void)[] = [];
+    const wake = createBotTriggerReconnectWake({
+      store: { accountsWithQueuedAmong: async (ids) => [...ids] },
+      forgetPresence: () => {},
+      run: async (userId) => {
+        passes.push(userId);
+        running += 1;
+        most = Math.max(most, running);
+        await new Promise<void>((resolve) => gates.push(resolve));
+        running -= 1;
+      },
+      log: () => {},
+    });
+    const turn = () => new Promise((resolve) => setImmediate(resolve));
+    // One account's pass is running when the rest of a relay restart's
+    // notices arrive: they still get four passes at once.
+    const first = wake([1]);
+    await turn();
+    expect(running).toBe(1);
+    const second = wake([2, 3, 4, 5, 6, 7]);
+    const third = wake([7]);
+    await turn();
+    expect(running).toBe(BOT_TRIGGER_DELIVERY_LIMITS.sweepConcurrency);
+    for (let n = 0; n < 20; n += 1) {
+      await turn();
+      for (const open of gates.splice(0)) open();
+    }
+    await Promise.all([first, second, third]);
+    expect(most).toBe(BOT_TRIGGER_DELIVERY_LIMITS.sweepConcurrency);
+    expect([...passes].sort()).toEqual([1, 2, 3, 4, 5, 6, 7]);
   });
 });
 
@@ -3357,6 +3633,38 @@ describe('Bot webhook URL (CAN-10218)', () => {
       body: BODY,
     });
     expect(s.h.states()).toEqual(['delivered']);
+  });
+
+  it('names the event by a JSON body’s title and https url, as plain text, else as a webhook call (CAN-10406)', async () => {
+    const s = webhookSetup();
+    const { secret } = await s.rotate();
+    const titled = JSON.stringify({
+      title: ' Deploy \u202efailed\n sentinel-webhook-body ',
+      url: 'https://ci.example.test/runs/1?step=a b',
+    });
+    const bodies = [
+      titled,
+      JSON.stringify({ title: 'x'.repeat(300), url: 'http://ci.example.test' }),
+      JSON.stringify({ title: 7, url: 'https://user:pw@ci.example.test' }),
+      JSON.stringify({ title: '\u200b ', url: 'javascript:alert(1)' }),
+      '["not an object"]',
+    ];
+    for (const text of bodies) await s.call(secret, { kind: 'text', text });
+    await s.pass();
+    expect(
+      s.h.calls[0].events.map(({ title, url, body }) => ({ title, url, body })),
+    ).toEqual([
+      {
+        title: 'Deploy failed sentinel-webhook-body',
+        url: 'https://ci.example.test/runs/1?step=a%20b',
+        body: titled,
+      },
+      { title: `${'x'.repeat(200)}…`, url: null, body: bodies[1] },
+      { title: 'Webhook call', url: null, body: bodies[2] },
+      { title: 'Webhook call', url: null, body: bodies[3] },
+      { title: 'Webhook call', url: null, body: bodies[4] },
+    ]);
+    expect(s.h.states()).toEqual(Array(5).fill('delivered'));
   });
 
   it('keeps one call per idempotency key, and a fresh key per call without one', async () => {

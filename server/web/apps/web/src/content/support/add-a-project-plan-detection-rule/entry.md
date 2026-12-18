@@ -19,6 +19,7 @@ Plan detection checks file paths from assistant turns in a chat. When a path mat
 ## Before you start
 
 - **Desktop app only.** Project plan rules live in the project settings.
+- **Code projects only.** The **Plans** tab is in a Code project's settings.
 - Rules apply to files that plan detection sees after you save the rule.
 
 ## Add a project rule

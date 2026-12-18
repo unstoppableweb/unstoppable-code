@@ -35,10 +35,7 @@ import {
   type SidebarChatSearchHost,
   type SidebarSurfaceProps,
 } from '@canopy/ui-app';
-import {
-  Notice,
-  SharedContainerOwnerDepartureNotices,
-} from '@canopy/ui-shared/components';
+import { SharedContainerOwnerDepartureNotices } from '@canopy/ui-shared/components';
 import { useRemoteControlOrgProjectCatalog } from '../org-project-catalog-context';
 import { PersonalCatalogRows } from '../personal-catalog-rows';
 import { DEFAULT_COWORK_WORKSPACE_ID } from '@canopy/protocol/ui-labels';
@@ -106,7 +103,7 @@ export function AppSidebar({ variant }: AppSidebarProps): JSX.Element {
   // the host's full inventory, so the host's own empty/ready verdict does not
   // apply. Its waiting/loading states still do: the catalog cannot settle
   // before the shell does, and reporting `empty` while either is in flight
-  // flashes "Nothing here yet." over rows that are about to arrive.
+  // flashes "No projects yet" over rows that are about to arrive.
   const orgContentState: SidebarSurfaceProps['contentState'] =
     context === null
       ? value.contentState
@@ -137,8 +134,10 @@ export function AppSidebar({ variant }: AppSidebarProps): JSX.Element {
     () =>
       context === null || organizationName === undefined
         ? undefined
-        : (): ReactNode => <OrgContextEmptyState />,
-    [context, organizationName],
+        : (): ReactNode => (
+            <OrgContextEmptyState unavailable={catalogUnavailable} />
+          ),
+    [context, organizationName, catalogUnavailable],
   );
   const personalCatalogVisible =
     contextEnabled && workspaceContext.kind === 'personal';
@@ -302,10 +301,8 @@ export function AppSidebar({ variant }: AppSidebarProps): JSX.Element {
     />
   );
   if (catalogUnavailable) {
-    return renderSurface(
-      undefined,
-      <Notice>Couldn&apos;t load projects. Check your connection.</Notice>,
-    );
+    // The list's own empty state says the catalog could not be read.
+    return renderSurface();
   }
   // The paired desktop's Personal projects are already listed, so the web
   // list's emptiness says nothing is missing (desktop shows no such hint).

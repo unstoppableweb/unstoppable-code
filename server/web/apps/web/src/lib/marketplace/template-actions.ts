@@ -2,9 +2,12 @@
 
 import { headers } from 'next/headers';
 import { WORKSPACE_TEMPLATE_SHARE_LABEL_LOWER } from '@canopy/protocol';
-import { getFreshSessionUser } from '@/lib/account/auth-gate-service';
 import { getBrandForCurrentRequest } from '@/lib/brand';
-import { getCanopyApiUserForWebSession } from '@/lib/plans/plan-web-session';
+import { resolveGatedWebSessionViewer } from '@/lib/plans/plan-web-session';
+import {
+  TWO_FACTOR_REQUIRED_RESULT,
+  type UninstallShareActionResult,
+} from '@/lib/marketplace/share-action-results';
 import {
   installWorkspaceTemplateShare,
   uninstallWorkspaceTemplateShare,
@@ -42,6 +45,9 @@ function isMappedActionError(error: unknown): boolean {
 export type InstallWorkspaceTemplateFailureReason =
   | 'signed-out'
   | 'account-not-active'
+  // The viewer's two-factor proof is pending: nothing was installed, and the
+  // client reloads into the protected route's verify step (CAN-10454).
+  | 'two-factor-required'
   | 'content-changed'
   | 'failed';
 
@@ -71,10 +77,18 @@ export async function installWorkspaceTemplateAction(
   // also interleaves badly here: `getFreshSessionUser` lazily activates PENDING
   // signups, so a user activated by the SECOND read would still be reported
   // `account-not-active`.
-  const sessionUser = await getFreshSessionUser(requestHeaders);
-  const user = sessionUser
-    ? await getCanopyApiUserForWebSession(requestHeaders, { sessionUser })
-    : null;
+  // The gate checks the account, then the two-factor proof, in the protected
+  // route's order (CAN-10454); a signed-out answer keeps the session it read.
+  const viewer = await resolveGatedWebSessionViewer(requestHeaders);
+  if (viewer.status === 'two-factor-required') {
+    return {
+      ok: false,
+      error: 'Complete two-factor verification to continue.',
+      reason: 'two-factor-required',
+    };
+  }
+  const sessionUser = viewer.sessionUser;
+  const user = viewer.status === 'ok' ? viewer.user : null;
   if (!user || user.isAnonymous) {
     // Anonymous guests group with signed-out: they hold a session, but not one
     // that can own an installed workspace.
@@ -153,9 +167,12 @@ export async function installWorkspaceTemplateAction(
 
 export async function uninstallWorkspaceTemplateAction(
   shareExternalId: string,
-): Promise<boolean> {
-  const user = await getCanopyApiUserForWebSession(await headers());
-  if (!user || user.isAnonymous) return false;
+): Promise<UninstallShareActionResult> {
+  const viewer = await resolveGatedWebSessionViewer(await headers());
+  if (viewer.status === 'two-factor-required')
+    return TWO_FACTOR_REQUIRED_RESULT;
+  if (viewer.status === 'signed-out' || viewer.user.isAnonymous) return false;
+  const { user } = viewer;
   try {
     return await withServerActionLog(
       LOG_SCOPE,

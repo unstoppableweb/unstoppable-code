@@ -22,7 +22,7 @@ Dismissed a one-time tip too fast and now want it back? Unstoppable Code keeps a
 
 ## Bring the tips back
 
-1. Open **Settings** and select **About** under the **Advanced** group.
+1. Open **Settings** and select **About** under the **System** group.
 2. Scroll to the **Version and updates** section.
 3. Next to **Tips**, select **Show tips again**.
 

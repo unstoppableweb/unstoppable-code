@@ -15,7 +15,7 @@ heroImage: /blog/unstoppable-code-vs-t3-code-team-sharing/cover.webp
 draft: false
 ---
 
-**Pick Unstoppable Code if you want to bring projects into a team, invite teammates by email, and let organization admins manage spend. Pick T3 Code if you want teammates connected to the same server to see the same threads, with Labs guest links to share individual threads and host approval for guest messages. T3 Connect links hosts and clients through the same account. Tier limits count linked hosts.** [Unstoppable Code team sharing](https://unstoppable.ai/support/accounts-and-billing/invite-your-team) · [T3 Code guest links](https://github.com/pingdotgg/t3code/blob/875b1eff54d1a4af0b972639e110c19ce2bde12e/docs/user/guest-links.md)
+**Pick Unstoppable Code if you want to bring projects into a team, invite teammates by email, and let organization admins manage spend. Pick T3 Code if you want teammates connected to the same server to see the same threads, with Labs guest links to share individual threads and host approval for guest messages. T3 Connect links hosts and clients through the same account. Tier limits count linked hosts.** [Unstoppable Code team sharing](https://unstoppable.ai/support/remote-and-teams/invite-your-team) · [T3 Code guest links](https://github.com/pingdotgg/t3code/blob/875b1eff54d1a4af0b972639e110c19ce2bde12e/docs/user/guest-links.md)
 
 ## The short answer
 
@@ -26,7 +26,7 @@ draft: false
 
 ## How Unstoppable Code teams work
 
-Create a team from the Personal workspace and bring in the projects you want to share. Teammates receive invitations by email ([Invite your team](https://unstoppable.ai/support/accounts-and-billing/invite-your-team)).
+Create a team from the Personal workspace and bring in the projects you want to share. Teammates receive invitations by email ([Invite your team](https://unstoppable.ai/support/remote-and-teams/invite-your-team)).
 
 ## How T3 Code shares threads
 
@@ -40,7 +40,7 @@ T3 Connect caps linked hosts per account at three on the free tier, ten with a l
 
 ## Admin spend and account scope
 
-Organization admins can manage team spend ([Invite your team](https://unstoppable.ai/support/accounts-and-billing/invite-your-team)). Teammates can also sign in with their own Claude or ChatGPT subscription. The local desktop app runs without a paid Unstoppable Code subscription.
+Organization admins can manage team spend ([Invite your team](https://unstoppable.ai/support/remote-and-teams/invite-your-team)). Teammates can also sign in with their own Claude or ChatGPT subscription. The local desktop app runs without a paid Unstoppable Code subscription.
 
 T3 Code is free, and its repository source is MIT licensed. Users pay their own model providers directly ([T3 Code FAQ](https://github.com/pingdotgg/t3code/blob/875b1eff54d1a4af0b972639e110c19ce2bde12e/docs/user/faq.md)).
 
@@ -60,7 +60,7 @@ T3 Connect allows three linked hosts on the free tier, ten on T3 Chat Pro and on
 
 ## Sources
 
-- [Unstoppable Code: Invite your team](https://unstoppable.ai/support/accounts-and-billing/invite-your-team), 2026-12-11.
+- [Unstoppable Code: Invite your team](https://unstoppable.ai/support/remote-and-teams/invite-your-team), 2026-12-11.
 - [T3 Code guest links](https://github.com/pingdotgg/t3code/blob/875b1eff54d1a4af0b972639e110c19ce2bde12e/docs/user/guest-links.md), 2026-12-11.
 - [T3 Connect architecture](https://github.com/pingdotgg/t3code/blob/875b1eff54d1a4af0b972639e110c19ce2bde12e/docs/internals/06_t3-connect.md), 2026-12-11.
 - [Unstoppable Code: Is Unstoppable Code free?](https://unstoppable.ai/support/accounts-and-billing/is-unstoppable-code-free), 2026-12-11.

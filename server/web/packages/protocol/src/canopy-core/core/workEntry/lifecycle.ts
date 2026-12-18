@@ -4,9 +4,12 @@ import {
   BOT_PRIMARY_SCOPE_ID,
   BOT_PROJECT_ID_PREFIX,
 } from '../../../chat-targets';
+import { CanopyQueryRequestMetadataSchema } from '../../common';
 import {
   defineCanopyInstruction,
   defineCanopyInstructionRegistry,
+  defineCanopyQuery,
+  defineCanopyQueryRegistry,
 } from '../../definitions';
 import {
   CanopyErrorPayloadSchema,
@@ -155,6 +158,33 @@ export const CoreWorkEntryArchiveResultSchema = z.strictObject({
   warnings: z.array(z.string()),
 });
 
+/**
+ * `core.workEntry.list` (CAN-9912 L6 W5): the registry's rows and revision,
+ * read only. A row is what the registry codec keeps, so its display fields
+ * and derived summary pass through unchanged for the caller's projection.
+ */
+export const CORE_WORK_ENTRY_READ_GRANT = 'core.workEntry.read';
+export const CoreWorkEntryListParamsSchema = z.strictObject({
+  workspaceId: WorkEntryWorkspaceIdSchema,
+  _meta: CanopyQueryRequestMetadataSchema.optional(),
+});
+// As loose as the registry codec: the caller's own codec checks each row.
+export const CoreWorkEntryListRowSchema = z.looseObject({
+  id: z.string(),
+  createdAt: z.string(),
+});
+export const CoreWorkEntryListResultSchema = z.strictObject({
+  entries: z.array(CoreWorkEntryListRowSchema),
+  firstTaskCommitted: z.literal(true).optional(),
+  revision: WorkEntryRegistryRevisionSchema,
+});
+export type CoreWorkEntryListParams = z.output<
+  typeof CoreWorkEntryListParamsSchema
+>;
+export type CoreWorkEntryListResult = z.output<
+  typeof CoreWorkEntryListResultSchema
+>;
+
 export type CoreWorkEntryCreateParams = z.output<
   typeof CoreWorkEntryCreateParamsSchema
 >;
@@ -262,6 +292,32 @@ const FolderMissingErrorSchema = CanopyErrorPayloadSchema.extend({
   // Unbounded, as `CoworkFolderMissingSchema.folderName` is.
   details: z.strictObject({ folderName: z.string().min(1) }),
 });
+
+const LIST_CODES = [
+  'core.workEntry.notWorkEntryWorkspace',
+  'core.workEntry.workspaceUnavailable',
+  'core.workEntry.registryUnreadable',
+] as const;
+
+/** The registry read core-daemon serves Electron main (CAN-9912 L6 W5). */
+export const CORE_WORK_ENTRY_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
+  'core',
+  {
+    'core.workEntry.list': defineCanopyQuery({
+      plane: 'core',
+      domain: 'workEntry',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: [CORE_WORK_ENTRY_READ_GRANT],
+      params: CoreWorkEntryListParamsSchema,
+      result: CoreWorkEntryListResultSchema,
+      error: CanopyErrorPayloadSchema.extend({
+        code: z.enum(LIST_CODES).optional(),
+      }),
+    }),
+  },
+);
 
 /** Spec-first (CAN-4727 L7a); L7b composes them into the desktop dispatcher. */
 export const CORE_WORK_ENTRY_INSTRUCTION_DEFINITIONS =

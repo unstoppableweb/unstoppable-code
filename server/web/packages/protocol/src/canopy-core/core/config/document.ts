@@ -98,6 +98,8 @@ export const CONFIG_DOCUMENT_DROPPED_KEYS = [
   'globalApprovalRules',
   'accountProxyLocalRoutingStrategy',
   'terminalSettingsRevision',
+  // CAN-10427: written only by the Bot mode dialog's save in main.
+  'appAdvisorBotMode',
 ] as const;
 
 /**

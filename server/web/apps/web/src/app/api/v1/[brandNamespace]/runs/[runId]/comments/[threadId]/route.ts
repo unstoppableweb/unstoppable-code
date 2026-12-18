@@ -7,6 +7,7 @@ import {
   replyToRunCommentThread,
   setRunCommentThreadStatus,
 } from '@/lib/runs/run-comments';
+import { parseRunReplyView, runReply } from '@/lib/runs/run-comments-view';
 import { serializeRunError } from '@/lib/runs/run-service';
 
 interface RunCommentThreadRouteContext {
@@ -21,7 +22,10 @@ function jsonError(status: number, error: string): Response {
   return Response.json({ error }, { status });
 }
 
-/** Reply to an existing comment thread on a shared run (CAN-397). */
+/**
+ * Reply to an existing comment thread on a shared run (CAN-397). It answers
+ * the run detail, or with `?view=comments` only its comment state.
+ */
 export const POST = v1Route(
   '[brandNamespace]/runs/[runId]/comments/[threadId]',
   async (
@@ -38,15 +42,16 @@ export const POST = v1Route(
 
     const { runId, threadId } = await params;
     try {
+      // `?view=comments` answers only the comment state (CAN-10309).
+      const view = parseRunReplyView(request);
       const body = parseRunCommentJsonBody(await request.text());
-      return Response.json(
-        await replyToRunCommentThread(
-          authResult.user,
-          runId,
-          threadId,
-          body.body,
-        ),
+      const detail = await replyToRunCommentThread(
+        authResult.user,
+        runId,
+        threadId,
+        body.body,
       );
+      return Response.json(runReply(detail, view));
     } catch (error) {
       const response = serializeRunError(error);
       if (response) return response;
@@ -55,7 +60,7 @@ export const POST = v1Route(
   },
 );
 
-/** Open or resolve a comment thread on a shared run (CAN-397). */
+/** Open or resolve a comment thread on a shared run (CAN-397), answering as the reply does. */
 export const PATCH = v1Route(
   '[brandNamespace]/runs/[runId]/comments/[threadId]',
   async (
@@ -72,15 +77,16 @@ export const PATCH = v1Route(
 
     const { runId, threadId } = await params;
     try {
+      // `?view=comments` answers only the comment state (CAN-10309).
+      const view = parseRunReplyView(request);
       const body = parseRunCommentJsonBody(await request.text());
-      return Response.json(
-        await setRunCommentThreadStatus(
-          authResult.user,
-          runId,
-          threadId,
-          parseRunCommentThreadStatus(body.status),
-        ),
+      const detail = await setRunCommentThreadStatus(
+        authResult.user,
+        runId,
+        threadId,
+        parseRunCommentThreadStatus(body.status),
       );
+      return Response.json(runReply(detail, view));
     } catch (error) {
       const response = serializeRunError(error);
       if (response) return response;

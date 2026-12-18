@@ -19,7 +19,7 @@ Attach a file to a chat in Unstoppable Code when you want the agent to read it a
 
 ## Before you start
 
-- Open a Code project in the [Unstoppable Code desktop app](/download) and select a worktree.
+- Open a project in the [Unstoppable Code desktop app](/download). In a Code project, select a worktree.
 - Open the chat you want to send the file to. The message box at the bottom of the chat is the [composer](/support/agents-and-models/use-the-composer).
 
 ## Attach from the message box

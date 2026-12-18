@@ -35,6 +35,7 @@ import {
 } from '@/components/landing/landing-layout';
 import { geistMono } from '@/components/landing/landing-fonts';
 import { UnstoppableSolidMark } from '@/components/unstoppable-full-logo';
+import { StyledQrCode } from '@canopy/ui-shared/components/StyledQrCode';
 import { clientLoggerFor } from '@/lib/client-logger';
 import { downloadIntentHref } from '@/lib/downloads/download-contract';
 import { reportInPlaceDownloadConversion } from '@/lib/download-conversion';
@@ -525,76 +526,6 @@ function RowIntro({
 }
 
 /**
- * A store listing's QR code drawn as the page's own mark (Daniil,
- * 2026-12-02: "stylize qr code, like on my reference"): dots on the tile,
- * rounded finder squares, and the logo in a cleared centre. The server
- * encodes the short link at error correction Q (`store-qr-codes.ts`); this
- * only draws the modules it sends. The finders are drawn as shapes, the
- * logo's 7-module clearing stays under 6% of the code, and dots are 0.46 of
- * a module (a decode harness read every Q code at 1x, 1.5x and 2x).
- */
-function StyledQr({
-  matrix,
-  label,
-}: {
-  matrix: StoreQrMatrix;
-  label: string;
-}): JSX.Element {
-  const n = matrix.size;
-  const dark = (x: number, y: number): boolean =>
-    matrix.modules.charCodeAt(y * n + x) === 49;
-  const inFinder = (x: number, y: number): boolean =>
-    (x < 7 && y < 7) || (x >= n - 7 && y < 7) || (x < 7 && y >= n - 7);
-  const clear = 7;
-  const c0 = Math.floor((n - clear) / 2);
-  const inLogo = (x: number, y: number): boolean =>
-    x >= c0 && x < c0 + clear && y >= c0 && y < c0 + clear;
-  const dots: JSX.Element[] = [];
-  for (let y = 0; y < n; y += 1) {
-    for (let x = 0; x < n; x += 1) {
-      if (dark(x, y) && !inFinder(x, y) && !inLogo(x, y)) {
-        dots.push(
-          <circle cx={x + 0.5} cy={y + 0.5} key={`${x}-${y}`} r={0.46} />,
-        );
-      }
-    }
-  }
-  const finder = (fx: number, fy: number): JSX.Element => (
-    <g key={`f-${fx}-${fy}`}>
-      <rect
-        className={styles.qrFinderRing}
-        height={6}
-        rx={1.75}
-        strokeWidth={1}
-        width={6}
-        x={fx + 0.5}
-        y={fy + 0.5}
-      />
-      <rect height={3} rx={0.9} width={3} x={fx + 2} y={fy + 2} />
-    </g>
-  );
-  // The logo at 5.5 modules, centred in its clearing (its paths are 24 wide).
-  const logo = 5.5;
-  const offset = c0 + (clear - logo) / 2;
-  return (
-    <svg
-      aria-label={label}
-      className={styles.qrImage}
-      role="img"
-      viewBox={`0 0 ${n} ${n}`}
-    >
-      {dots}
-      {finder(0, 0)}
-      {finder(n - 7, 0)}
-      {finder(0, n - 7)}
-      <g transform={`translate(${offset} ${offset}) scale(${logo / 24})`}>
-        <UnstoppableSolidMark />
-      </g>
-    </svg>
-  );
-}
-
-/**
  * "Scan QR code" (Daniil, 2026-12-02: "just the scan qr list item, so
  * hovering on it we will show qr code"): hovering or focusing the row shows
  * the store's code just above the cursor, and it follows the cursor (Daniil,
@@ -666,10 +597,15 @@ function QrRow({
       <div className={styles.qrFollow} ref={followRef}>
         <div className={styles.qrPop} role="tooltip">
           <div className={styles.qrTile}>
-            <StyledQr
-              label={`QR code for the app on ${storeName}`}
-              matrix={matrix}
-            />
+            {/* The shared styled code (dots, rounded finders, the mark in a
+                cleared centre); the server encodes the short link at Q. */}
+            <div className={styles.qrImage}>
+              <StyledQrCode
+                center={<UnstoppableSolidMark />}
+                label={`QR code for the app on ${storeName}`}
+                matrix={matrix}
+              />
+            </div>
           </div>
         </div>
       </div>

@@ -1,6 +1,6 @@
 import * as yaml from 'js-yaml';
+import { splitMarkdownFrontmatter } from '@canopy/ui-shared/lib/markdown-frontmatter-split';
 
-const FRONTMATTER_RE = /^---\r?\n(?:([\s\S]*?)\r?\n)?---(?=\r?\n|$)/;
 const UNSAFE_FRONTMATTER_KEYS = new Set([
   '__proto__',
   'constructor',
@@ -134,21 +134,19 @@ export function parseFrontmatterAndBody(raw: string): {
   frontmatter: Record<string, unknown>;
   body: string;
 } {
-  const match = raw.match(FRONTMATTER_RE);
+  const split = splitMarkdownFrontmatter(raw);
   let frontmatter: Record<string, unknown> = {};
-  let body = raw;
 
-  if (match) {
+  if (split.frontmatter !== null) {
     try {
-      const parsed = yaml.load(match[1] ?? '');
+      const parsed = yaml.load(split.frontmatter);
       frontmatter = isFrontmatterRecord(parsed)
         ? sanitizeFrontmatterRecord(parsed)
         : {};
     } catch {
       // Keep the body-stripping behavior, but ignore malformed metadata.
     }
-    body = raw.slice(match[0].length).replace(/^\r?\n/, '');
   }
 
-  return { frontmatter, body };
+  return { frontmatter, body: split.body };
 }

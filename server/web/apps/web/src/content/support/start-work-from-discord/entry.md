@@ -2,6 +2,7 @@
 title: 'Start work from Discord'
 description: 'Mention the Unstoppable Code bot, message it, or use /ask in Discord, and Orchestrator on your computer starts the work and answers there.'
 date: 2026-12-08
+updated: 2026-12-17
 author: drew-steadman
 category: messaging-and-webhooks
 keywords:
@@ -19,7 +20,7 @@ Connect Discord, and you can ask Orchestrator on your computer for help from any
 ## Before you start
 
 - **Sign-in required.** Your Discord account is linked to your Unstoppable Code account.
-- The computer that does the work needs the desktop app open and online, and it must already be set up for agents. If **Connect Discord** says to connect a computer for agents first, do that in **Settings** under **External agents**.
+- The computer that does the work needs the desktop app open and online, and it must already be set up for agents. If **Connect Discord** says to connect a computer for agents first, open the account menu in the sidebar and select **External agents**, which opens in your browser. Select **Connect** next to your computer, then choose **Allow** on that computer. A computer is listed there once you turn on **Remote control** in its **Settings**.
 - To use the bot in a server, add it to that server. You need permission to manage the server.
 
 ## Add the bot to a server
@@ -76,4 +77,4 @@ If the computer is offline, the bot replies that it can't answer yet, and the re
 
 ## Next steps
 
-To choose what agents may do without asking, so fewer requests wait for approval, see [Choose an approval mode](/support/agents-and-models/choose-an-approval-mode).
+To choose what agents may do without asking, so fewer requests wait for approval, see [Choose an approval mode](/support/privacy-and-security/choose-an-approval-mode).

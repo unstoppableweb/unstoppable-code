@@ -555,7 +555,16 @@ export function createWebProjectReadPort(
                     repos:
                       repository === null || repository === undefined
                         ? []
-                        : [{ name: repository.fullName, source: 'github' }],
+                        : [
+                            {
+                              name: repository.fullName,
+                              source: 'github',
+                              // Lowercase owner/name, as desktop reads it from
+                              // a checkout's origin.
+                              githubRepository:
+                                repository.fullName.toLowerCase(),
+                            },
+                          ],
                   }
                 : { kind: 'cowork' },
           },

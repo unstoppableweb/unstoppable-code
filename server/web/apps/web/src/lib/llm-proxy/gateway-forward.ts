@@ -16,8 +16,10 @@ import {
   isGuestAllowedModelId,
   parseWorkspaceContext,
   serializeWorkspaceContext,
+  GATEWAY_REQUEST_TOO_LARGE_REASON,
   type AiCreditsNoBillingSourceReason,
   type CanopyProxyErrorCode,
+  type CanopyProxyErrorReason,
 } from '@canopy/protocol';
 import { loggerFor } from '@/lib/logger';
 import {
@@ -327,7 +329,7 @@ function proxyFailureBody(options: {
   code: HostedProxyErrorCode;
   message: string;
   correlationId: string;
-  reason?: AiCreditsNoBillingSourceReason;
+  reason?: CanopyProxyErrorReason;
 }): string {
   return JSON.stringify({
     error: {
@@ -502,17 +504,23 @@ export function strictToolSchemaRouteUnsupportedResponse(
   );
 }
 
-/** Build the marked 413 returned when a request body cannot be buffered. */
+/**
+ * Build the marked 400 returned when a request body cannot be buffered. Not
+ * 413: Codex retries a 413 five times with the same body (CAN-10317).
+ */
 function bufferedRequestTooLargeResponse(requestId: string): Response {
   return withCorrelation(
     new Response(
       proxyFailureBody({
         code: 'invalid_request',
         correlationId: requestId,
+        // Names the size limit, so the desktop offers a new chat from a
+        // summary instead of a retry that fails the same way (CAN-10317).
+        reason: GATEWAY_REQUEST_TOO_LARGE_REASON,
         message: 'The request is too large to send to this model.',
       }),
       {
-        status: 413,
+        status: 400,
         headers: { 'content-type': 'application/json' },
       },
     ),

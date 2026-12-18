@@ -8,6 +8,8 @@ import {
 } from '@canopy/protocol';
 import { shareInstallEntityNoun } from '@canopy/ui-app/sharing/share-install-copy';
 import { InstalledShareMenu as SharedInstalledShareMenu } from '@canopy/ui-shared/components/InstalledShareMenu';
+import type { UninstallShareActionResult } from '@/lib/marketplace/share-action-results';
+import { useTwoFactorReload } from '@/hooks/use-two-factor-reload';
 
 /**
  * Three-dots menu next to the State-B "Try now" primary (CAN-2361 v2), on the
@@ -22,8 +24,11 @@ interface InstalledShareMenuProps {
   entity: DesktopShareDeepLinkEntity;
   externalId: string;
   scheme: string;
-  /** Server action deleting the saved copy; resolves whether one was removed. */
-  uninstallAction: () => Promise<boolean>;
+  /**
+   * Server action deleting the saved copy: whether one was removed, or a
+   * pending two-factor proof with nothing removed (CAN-10454).
+   */
+  uninstallAction: () => Promise<UninstallShareActionResult>;
   /** Navigation seam for tests (jsdom cannot stub window.location). */
   navigate?: (url: string) => void;
 }
@@ -40,6 +45,7 @@ export function InstalledShareMenu({
   navigate = assignHref,
 }: InstalledShareMenuProps): JSX.Element {
   const router = useRouter();
+  const reloadForTwoFactor = useTwoFactorReload();
   return (
     <SharedInstalledShareMenu
       manageLabel="Manage in the app"
@@ -67,8 +73,10 @@ export function InstalledShareMenu({
         // (nothing matched, signed out, revoked share); the shared menu keeps
         // its confirm open with an error rather than refreshing past it.
         const removed = await uninstallAction();
-        if (removed) router.refresh();
-        return removed;
+        if (removed === true) router.refresh();
+        // A pending two-factor proof: verify first, then uninstall.
+        else if (removed !== false) reloadForTwoFactor();
+        return removed === true;
       }}
     />
   );

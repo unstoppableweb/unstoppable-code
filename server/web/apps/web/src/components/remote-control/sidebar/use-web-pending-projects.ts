@@ -28,6 +28,11 @@ interface WebPendingProjectsOptions {
   /** The direct computer's authority id, or `null` with none. */
   readonly authorityId: string | null;
   readonly context: WorkspaceContext | undefined;
+  /**
+   * The projects the rail lists. A succeeded clone keeps its row until its
+   * project is among them, so the row never blinks out before the project.
+   */
+  readonly listedWorkspaceIds: ReadonlySet<string>;
   /** Reports a rejected Dismiss, as desktop's toast does. */
   readonly onError: (message: string) => void;
 }
@@ -51,6 +56,7 @@ export function useWebPendingProjects({
   client,
   authorityId,
   context,
+  listedWorkspaceIds,
   onError,
 }: WebPendingProjectsOptions): readonly SidebarPendingProject[] {
   const enabled = client.capabilities.cloneJobs === true;
@@ -109,7 +115,8 @@ export function useWebPendingProjects({
 
   const visible = pendingCloneRowsVisible(context);
   return useMemo(
-    () => pendingProjectsFromCloneJobs(jobs, actions, visible),
-    [jobs, actions, visible],
+    () =>
+      pendingProjectsFromCloneJobs(jobs, actions, visible, listedWorkspaceIds),
+    [jobs, actions, visible, listedWorkspaceIds],
   );
 }

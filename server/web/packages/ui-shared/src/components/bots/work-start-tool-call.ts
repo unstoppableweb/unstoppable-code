@@ -14,6 +14,12 @@ export interface WorkStart {
   readonly actionType: string;
   /** Task title, message preview, branch or workflow name, when given. */
   readonly title: string | null;
+  /**
+   * The title is a name the work was given (a Task or chat's `title`, a
+   * worktree receipt's applied `name`), not a message preview, branch or
+   * reference standing in for one (CAN-10391).
+   */
+  readonly titleGiven: boolean;
   /** The owning project (a code or Cowork project), when known. */
   readonly projectId: string | null;
   /** The owning Bot, for a Bot's own Task. */
@@ -163,15 +169,21 @@ export function readWorkStartToolCall(
     ['pipelineName', 'name', 'title'],
   );
 
-  const title =
+  // A worktree's name is the one its receipt says was applied (CAN-10391):
+  // the action's asked title may not have been set.
+  const givenTitle =
     kind === 'workflow-run'
+      ? null
+      : kind === 'worktree'
+        ? firstString([worktree, receipt], ['name', 'title'])
+        : firstString([action], ['title']);
+  const title =
+    givenTitle ??
+    (kind === 'workflow-run'
       ? (pipelineName ?? pipelineId)
       : kind === 'worktree'
-        ? (firstString([worktree, receipt, action], ['name', 'title']) ??
-          branch ??
-          firstString([action], ['reference', 'url', 'link']))
-        : (firstString([action], ['title']) ??
-          preview(
+        ? (branch ?? firstString([action], ['reference', 'url', 'link']))
+        : preview(
             firstString([action], ['initialMessage', 'message', 'text']),
           ));
 
@@ -185,6 +197,7 @@ export function readWorkStartToolCall(
     kind,
     actionType,
     title,
+    titleGiven: givenTitle !== null,
     projectId,
     botId,
     taskId,

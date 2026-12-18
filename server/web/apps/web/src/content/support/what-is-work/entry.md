@@ -2,7 +2,7 @@
 title: 'What is Work in Unstoppable Code?'
 description: 'A Work project holds chats, shared instructions, notes, prompts, attachments, and connected tools, with no repository, worktrees, or pull requests.'
 date: 2026-10-22
-updated: 2026-10-23
+updated: 2026-12-17
 author: drew-steadman
 category: work-without-code
 keywords:
@@ -17,7 +17,7 @@ draft: false
 
 Work in Unstoppable Code is for tasks that are not code, such as writing, research, planning, and reports. A Work project keeps your chats and what they share in one place, so you don't explain the same background in every new chat.
 
-**Desktop app only.** You create and organize Work projects in the desktop app. From [Remote Control](/products/remote-control) in a browser or the mobile app, you can continue their chats or start new ones.
+**Desktop app only.** You create and organize Work projects in the desktop app. From [Remote control](/products/remote-control) in a browser or the mobile app, you can continue their chats or start new ones.
 
 In the app, Work projects use the **Cowork** label. You make one by choosing the **Cowork** project type. The [Work page](/work) shows what Work is built for.
 
@@ -39,11 +39,9 @@ The **Chats** section above your projects is a built-in Work project, for chats 
 
 A Work project has no git repository, so it has no worktrees, branches, or pull requests. Tools that need a repository, such as Plan mode and hooks, are for Code projects. When a task involves a codebase, use a Code project instead. [Start your first project](/support/getting-started/start-your-first-project) lists the project types.
 
-## Work projects and Work mode
+## Work projects and Code projects
 
-Work mode is a separate app setting that uses plain language and keeps developer controls one step away. See [Choose Code or Work mode](/support/getting-started/choose-code-or-work-mode).
-
-The two don't depend on each other. You can create and use a Work project in either mode, and switching modes doesn't change your projects.
+The app has no separate Work mode. You choose Work by the kind of project you add, and Work projects sit in the sidebar beside your Code projects. See [Choose a Code or Work project](/support/getting-started/choose-code-or-work-mode).
 
 ## Put Work to use
 

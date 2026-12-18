@@ -34,9 +34,16 @@ import {
   accountLinearLabelEnsureInputSchema,
   accountLinearLinksSchema,
 } from '@canopy/protocol/settings/account-linear-link';
-import { BotTriggerReplyRequestSchema } from '@canopy/protocol/bots/bot-trigger-reply';
+import { BOT_ICON_NAMES } from '@canopy/protocol/bot-glyph';
 import {
+  BotTriggerReplyRequestSchema,
+  botIconAvatarPath,
+} from '@canopy/protocol/bots/bot-trigger-reply';
+import { GET as getBotIcon } from '@/app/api/v1/bots/icons/[name]/[file]/route';
+import {
+  linearReplyBody,
   linearReplyCommentId,
+  linearReplyCredit,
   postLinearReply,
   type LinearReplyDeps,
   type LinearReplyRow,
@@ -1484,7 +1491,13 @@ describe('A Bot’s answer posted back to Linear by the app (CAN-10221)', () => 
       id: z.string().optional(),
       issueId: z.string().optional(),
       input: z
-        .object({ id: z.string(), issueId: z.string(), body: z.string() })
+        .strictObject({
+          id: z.string(),
+          issueId: z.string(),
+          body: z.string(),
+          createAsUser: z.string().min(1).optional(),
+          displayIconUrl: z.string().optional(),
+        })
         .optional(),
     }),
   });
@@ -1500,7 +1513,12 @@ describe('A Bot’s answer posted back to Linear by the app (CAN-10221)', () => 
   interface FakeComment {
     readonly issueId: string;
     readonly body: string;
+    /** The author Linear records: the app's user, credit or not. */
     readonly userId: string;
+    /** The display credit, `createAsUser`, when the create carried one. */
+    readonly credit?: string;
+    /** The avatar, `displayIconUrl`, when the create carried one. */
+    readonly avatar?: string;
   }
 
   interface FakeLinearComments {
@@ -1541,6 +1559,15 @@ describe('A Bot’s answer posted back to Linear by the app (CAN-10221)', () => 
               { errors: [{ message: 'Entity not found' }] },
               { status: 400 },
             );
+          // Linear: an avatar needs a credit to go with it.
+          if (
+            input.displayIconUrl !== undefined &&
+            input.createAsUser === undefined
+          )
+            return Response.json(
+              { errors: [{ message: 'Argument Validation Error' }] },
+              { status: 400 },
+            );
           if (comments.has(input.id)) {
             state.duplicates += 1;
             return Response.json(
@@ -1552,6 +1579,12 @@ describe('A Bot’s answer posted back to Linear by the app (CAN-10221)', () => 
             issueId: input.issueId,
             body: input.body,
             userId: 'app-user',
+            ...(input.createAsUser === undefined
+              ? {}
+              : { credit: input.createAsUser }),
+            ...(input.displayIconUrl === undefined
+              ? {}
+              : { avatar: input.displayIconUrl }),
           });
           if (state.mode === 'lose-reply')
             return new Response('', { status: 502 });
@@ -1602,6 +1635,7 @@ describe('A Bot’s answer posted back to Linear by the app (CAN-10221)', () => 
       rows?: Map<string, LinearReplyRow>;
       linked?: boolean;
       installed?: boolean | 'throws';
+      iconUrl?: LinearReplyDeps['iconUrl'];
     } = {},
   ): LinearReplyDeps {
     const rows = options.rows ?? new Map([[`7/${KEY}`, DELIVERED]]);
@@ -1620,9 +1654,15 @@ describe('A Bot’s answer posted back to Linear by the app (CAN-10221)', () => 
               scopes: ['read', 'write'],
             };
       },
+      iconUrl:
+        options.iconUrl ??
+        (async (icon) => `https://web.test${botIconAvatarPath(icon)}`),
       fetch: linear.fetch,
     };
   }
+
+  /** The account posting, as the request's key resolves it. */
+  const OWNER = { id: 7, name: 'Sam Lee', email: 'sam@example.com' };
 
   const TEXT =
     'Design Review replied:\n\n> Looks good. cc @design-review, see https://linear.app/acme/profiles/sam';
@@ -1630,9 +1670,9 @@ describe('A Bot’s answer posted back to Linear by the app (CAN-10221)', () => 
   it('posts one comment by the app on the event’s issue, ever, with handles broken', async () => {
     const linear = linearComments();
     const deps = replyDeps(linear);
-    expect(await postLinearReply(7, { dedupeKey: KEY, text: TEXT }, deps)).toBe(
-      'posted',
-    );
+    expect(
+      await postLinearReply(OWNER, { dedupeKey: KEY, text: TEXT }, deps),
+    ).toBe('posted');
     const id = linearReplyCommentId(7, KEY);
     expect(id).toMatch(
       /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
@@ -1646,7 +1686,11 @@ describe('A Bot’s answer posted back to Linear by the app (CAN-10221)', () => 
     // A resend after a lost answer, or another window: Linear refuses the
     // taken id, and reading it back finds the comment.
     expect(
-      await postLinearReply(7, { dedupeKey: KEY, text: 'Another text' }, deps),
+      await postLinearReply(
+        OWNER,
+        { dedupeKey: KEY, text: 'Another text' },
+        deps,
+      ),
     ).toBe('posted');
     expect(linear.duplicates).toBe(1);
     expect(linear.comments.size).toBe(1);
@@ -1658,7 +1702,11 @@ describe('A Bot’s answer posted back to Linear by the app (CAN-10221)', () => 
     const lost = linearComments();
     lost.mode = 'lose-reply';
     expect(
-      await postLinearReply(7, { dedupeKey: KEY, text: TEXT }, replyDeps(lost)),
+      await postLinearReply(
+        OWNER,
+        { dedupeKey: KEY, text: TEXT },
+        replyDeps(lost),
+      ),
     ).toBe('posted');
     expect(lost.comments.size).toBe(1);
     // The app can't see the issue (a private team's), or it was deleted:
@@ -1667,7 +1715,7 @@ describe('A Bot’s answer posted back to Linear by the app (CAN-10221)', () => 
     refused.mode = 'refuse';
     expect(
       await postLinearReply(
-        7,
+        OWNER,
         { dedupeKey: KEY, text: TEXT },
         replyDeps(refused),
       ),
@@ -1675,11 +1723,15 @@ describe('A Bot’s answer posted back to Linear by the app (CAN-10221)', () => 
     const down = linearComments();
     down.mode = 'down';
     expect(
-      await postLinearReply(7, { dedupeKey: KEY, text: TEXT }, replyDeps(down)),
+      await postLinearReply(
+        OWNER,
+        { dedupeKey: KEY, text: TEXT },
+        replyDeps(down),
+      ),
     ).toBe('unreachable');
     expect(
       await postLinearReply(
-        7,
+        OWNER,
         { dedupeKey: KEY, text: TEXT },
         replyDeps(linearComments(), { installed: 'throws' }),
       ),
@@ -1689,7 +1741,7 @@ describe('A Bot’s answer posted back to Linear by the app (CAN-10221)', () => 
     limited.mode = 'rate-limited';
     expect(
       await postLinearReply(
-        7,
+        OWNER,
         { dedupeKey: KEY, text: TEXT },
         replyDeps(limited),
       ),
@@ -1700,7 +1752,7 @@ describe('A Bot’s answer posted back to Linear by the app (CAN-10221)', () => 
     unreadable.mode = 'refuse-all';
     expect(
       await postLinearReply(
-        7,
+        OWNER,
         { dedupeKey: KEY, text: TEXT },
         replyDeps(unreadable),
       ),
@@ -1714,7 +1766,7 @@ describe('A Bot’s answer posted back to Linear by the app (CAN-10221)', () => 
     });
     expect(
       await postLinearReply(
-        7,
+        OWNER,
         { dedupeKey: KEY, text: TEXT },
         replyDeps(squatted),
       ),
@@ -1724,7 +1776,11 @@ describe('A Bot’s answer posted back to Linear by the app (CAN-10221)', () => 
   it('answers only for this account’s delivered Linear event, while its link and the app hold', async () => {
     const linear = linearComments();
     const send = (deps: LinearReplyDeps, userId = 7): Promise<string> =>
-      postLinearReply(userId, { dedupeKey: KEY, text: TEXT }, deps);
+      postLinearReply(
+        { ...OWNER, id: userId },
+        { dedupeKey: KEY, text: TEXT },
+        deps,
+      );
     const only = (row: Partial<LinearReplyRow>): Map<string, LinearReplyRow> =>
       new Map([[`7/${KEY}`, { ...DELIVERED, ...row }]]);
     // Another account's key, a queued or dropped row, a GitHub row and a
@@ -1763,5 +1819,263 @@ describe('A Bot’s answer posted back to Linear by the app (CAN-10221)', () => 
       Array.from({ length: 31 }, () => allowed(7)).filter(Boolean),
     ).toHaveLength(30);
     expect(allowed(8)).toBe(true);
+  });
+
+  it('credits the comment to the owner’s Bot, with only its answer as the body, and keeps one comment per event (CAN-10413)', async () => {
+    const linear = linearComments();
+    const deps = replyDeps(linear);
+    const id = linearReplyCommentId(7, KEY);
+    const sergii = {
+      id: 7,
+      name: 'Sergii Iurevych',
+      email: 'sergii@example.com',
+    };
+    expect(
+      await postLinearReply(
+        sergii,
+        { dedupeKey: KEY, text: 'Looks good.', botNames: ['Design Review'] },
+        deps,
+      ),
+    ).toBe('posted');
+    expect(linear.comments.get(id)).toEqual({
+      issueId: ISSUE,
+      body: 'Looks good.',
+      userId: 'app-user',
+      credit: "Sergii's Design Review",
+    });
+    // A resend with a renamed Bot or account: Linear keeps the first.
+    expect(
+      await postLinearReply(
+        { ...sergii, name: 'Serge' },
+        { dedupeKey: KEY, text: 'Looks good.', botNames: ['Design'] },
+        deps,
+      ),
+    ).toBe('posted');
+    expect(linear.duplicates).toBe(1);
+    expect(linear.comments.get(id)?.credit).toBe("Sergii's Design Review");
+    // A lost create with a credit still reads back as the app's.
+    const lost = linearComments();
+    lost.mode = 'lose-reply';
+    expect(
+      await postLinearReply(
+        sergii,
+        { dedupeKey: KEY, text: 'Looks good.', botNames: ['Design Review'] },
+        replyDeps(lost),
+      ),
+    ).toBe('posted');
+    // An older computer sends no names: no credit, its own heading stays.
+    const older = linearComments();
+    expect(
+      await postLinearReply(
+        sergii,
+        { dedupeKey: KEY, text: TEXT },
+        replyDeps(older),
+      ),
+    ).toBe('posted');
+    expect(older.comments.get(id)?.credit).toBeUndefined();
+    // Several Bots: credited to the owner's Bots, or not at all without a
+    // first name; the sections in the text name them.
+    const several = {
+      dedupeKey: KEY,
+      text: TEXT,
+      botNames: ['Design Review', 'Copy Editor'],
+    };
+    const owners = linearComments();
+    expect(await postLinearReply(sergii, several, replyDeps(owners))).toBe(
+      'posted',
+    );
+    expect(owners.comments.get(id)?.credit).toBe("Sergii's Bots");
+    const nameless = linearComments();
+    expect(
+      await postLinearReply(
+        { ...sergii, name: '' },
+        several,
+        replyDeps(nameless),
+      ),
+    ).toBe('posted');
+    expect(nameless.comments.get(id)?.credit).toBeUndefined();
+
+    // The credit: the account's first name, cleaned and capped.
+    const credit = (name: string, bots?: string[]): string | null =>
+      linearReplyCredit(
+        { ...sergii, name, email: 'jdoe.1987@example.com' },
+        bots,
+      );
+    expect(credit('Sergii Iurevych', ['Design Review'])).toBe(
+      "Sergii's Design Review",
+    );
+    expect(
+      credit('  Ser\u200bgii\u202e  Iurevych', ['Design\nReview\u0007']),
+    ).toBe("Sergii's Design Review");
+    // No first name, or an email address used as a name: the Bot alone.
+    for (const name of [
+      '',
+      '   ',
+      '\u202e\u200b',
+      'sergii@example.com Iurevych',
+      // A name made from the email address.
+      'JDoe.1987',
+    ])
+      expect(credit(name, ['Design Review'])).toBe('Design Review');
+    // Several Bots: their sections name them; no first name, no credit.
+    expect(credit('Sergii Iurevych', ['Design Review', 'Copy Editor'])).toBe(
+      "Sergii's Bots",
+    );
+    expect(credit('', ['Design Review', 'Copy Editor'])).toBeNull();
+    // A Bot name with nothing visible left still credits a Bot.
+    expect(credit('Sergii', ['\u200b\u0000'])).toBe("Sergii's Bot");
+    expect(credit('', ['\u2060'])).toBe('Bot');
+    expect(credit('Sergii', ['\u200b', 'Copy Editor'])).toBe("Sergii's Bots");
+    expect(credit('Sergii', undefined)).toBeNull();
+    // A BOM is dropped, never a space; "Surname, Given" loses its comma.
+    expect(credit('Ser\ufeffgii', ['Design Review'])).toBe(
+      "Sergii's Design Review",
+    );
+    expect(credit('Iurevych, Sergii', ['Design Review'])).toBe(
+      "Iurevych's Design Review",
+    );
+    // Capped by characters, not UTF-16 units: 32 for the first name, 64
+    // for a Bot's.
+    expect(credit('A'.repeat(40), ['🤖'.repeat(70)])).toBe(
+      `${'A'.repeat(32)}'s ${'🤖'.repeat(64)}`,
+    );
+    // The names are display text in the request, never a Bot id.
+    const valid = { schemaVersion: 1, dedupeKey: KEY, text: TEXT };
+    expect(
+      BotTriggerReplyRequestSchema.safeParse({
+        ...valid,
+        botNames: ['Design Review'],
+      }).success,
+    ).toBe(true);
+    for (const body of [
+      { ...valid, botNames: [] },
+      { ...valid, botNames: [''] },
+      { ...valid, botNames: ['x'.repeat(201)] },
+      { ...valid, botNames: Array.from({ length: 51 }, () => 'Bot') },
+      { ...valid, botId: 'bot_1' },
+    ])
+      expect(BotTriggerReplyRequestSchema.safeParse(body).success).toBe(false);
+  });
+
+  it('shows a lone Bot’s icon as the comment’s avatar, a picture keyed by icon and colour only, and never lets the icon fail or hold a reply (CAN-10458)', async () => {
+    const id = linearReplyCommentId(7, KEY);
+    const bug = { name: 'bug', color: 'categorical-4' } as const;
+    const lone = {
+      dedupeKey: KEY,
+      text: 'Looks good.',
+      botNames: ['Design Review'],
+      botIcon: bug,
+    };
+    const linear = linearComments();
+    expect(await postLinearReply(OWNER, lone, replyDeps(linear))).toBe(
+      'posted',
+    );
+    expect(linear.comments.get(id)).toEqual({
+      issueId: ISSUE,
+      body: 'Looks good.',
+      userId: 'app-user',
+      credit: "Sam's Design Review",
+      avatar: 'https://web.test/api/v1/bots/icons/bug/categorical-4.png',
+    });
+    // No avatar without one Bot's credit, without an icon, or when the
+    // picture has no URL, fails or is slow: the app's logo, same comment.
+    const avatarOf = async (
+      input: Parameters<typeof postLinearReply>[1],
+      iconUrl?: LinearReplyDeps['iconUrl'],
+    ): Promise<string | undefined> => {
+      const comments = linearComments();
+      expect(
+        await postLinearReply(
+          OWNER,
+          input,
+          replyDeps(comments, iconUrl === undefined ? {} : { iconUrl }),
+        ),
+      ).toBe('posted');
+      expect(comments.comments.get(id)?.body).toBe(linearReplyBody(input.text));
+      return comments.comments.get(id)?.avatar;
+    };
+    expect(
+      await avatarOf({ ...lone, botNames: ['Design Review', 'Copy Editor'] }),
+    ).toBeUndefined();
+    expect(
+      await avatarOf({ dedupeKey: KEY, text: 'Looks good.', botIcon: bug }),
+    ).toBeUndefined();
+    expect(await avatarOf({ ...lone, botIcon: undefined })).toBeUndefined();
+    expect(await avatarOf(lone, async () => null)).toBeUndefined();
+    expect(
+      await avatarOf(lone, async () => {
+        throw new Error('sharp failed');
+      }),
+    ).toBeUndefined();
+    jest.useFakeTimers({ doNotFake: ['queueMicrotask', 'nextTick'] });
+    try {
+      const slow = avatarOf(lone, () => new Promise(() => undefined));
+      await jest.advanceTimersByTimeAsync(2_000);
+      expect(await slow).toBeUndefined();
+    } finally {
+      jest.useRealTimers();
+    }
+
+    // The request: only a known icon and colour token; anything else, from
+    // a newer computer too, reads as no icon and never refuses the reply.
+    const requestIcon = (botIcon: unknown): unknown =>
+      BotTriggerReplyRequestSchema.parse({
+        schemaVersion: 1,
+        dedupeKey: KEY,
+        text: 'Looks good.',
+        botNames: ['Design Review'],
+        botIcon,
+      }).botIcon;
+    expect(requestIcon(bug)).toEqual(bug);
+    for (const botIcon of [
+      { name: 'not-an-icon', color: 'neutral' },
+      { name: 'bug', color: '#c70002' },
+      { name: 'bug', color: 'categorical-4', botId: 'bot_1' },
+      { kind: 'emoji', emoji: '🐛' },
+      'bug',
+    ])
+      expect(requestIcon(botIcon)).toBeUndefined();
+
+    // The picture: public, one per pair, a 256-pixel PNG kept for a year.
+    const get = (name: string, file: string): Promise<Response> =>
+      getBotIcon(new Request(`https://web.test/api/v1/bots/icons/x/y`), {
+        params: Promise.resolve({ name, file }),
+      });
+    const ok = await get('bug', 'categorical-4.png');
+    expect(ok.status).toBe(200);
+    expect(ok.headers.get('content-type')).toBe('image/png');
+    expect(ok.headers.get('cache-control')).toBe(
+      'public, max-age=31536000, immutable',
+    );
+    const png = Buffer.from(await ok.arrayBuffer());
+    expect(png.subarray(0, 8)).toEqual(
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    );
+    expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([256, 256]);
+    // The same pair draws the same picture; another colour another one.
+    expect(
+      Buffer.from(await (await get('bug', 'categorical-4.png')).arrayBuffer()),
+    ).toEqual(png);
+    expect(
+      Buffer.from(await (await get('bug', 'neutral.png')).arrayBuffer()),
+    ).not.toEqual(png);
+    // Every icon a Bot may have draws as its bare artwork, which runs no
+    // hooks: Next's server React can't run the app icon's.
+    for (const name of BOT_ICON_NAMES)
+      expect((await get(name, 'neutral.png')).status).toBe(200);
+    // Anything else: one 404, echoing nothing.
+    for (const [name, file] of [
+      ['not-an-icon', 'neutral.png'],
+      ['bug', 'categorical-9.png'],
+      ['bug', 'categorical-4'],
+      ['bug', 'categorical-4.svg'],
+      ['bug', '%3Cscript%3E.png'],
+      ['<script>alert(1)</script>', 'neutral.png'],
+      ['bot_01m989c9m0zc6vwdz24r4730bx', 'neutral.png'],
+    ] as const) {
+      const refused = await get(name, file);
+      expect(refused.status).toBe(404);
+      expect(await refused.text()).toBe('Not found');
+    }
   });
 });

@@ -21,7 +21,9 @@
 // Follow-ups: a follow-up row whose turn answers with exactly the no-reply
 // marker posts nothing (or only its task handoff note), clears the pending
 // mark and never confirms the final slot, so the follow-up window is not
-// extended. A mention or DM row never honors the marker.
+// extended. A mention or DM row never honors the marker. A follow-up the
+// computer no longer has, or whose reply it can't read, ends quietly after
+// the not-found grace (`follow_up_lost`).
 //
 // Pending signals: after a reply the bot only clears the pending mark (the
 // reply is the signal). A follow-up gets the mark only here (CAN-9846), once
@@ -293,6 +295,7 @@ export function channelReplyOutcomes(): readonly string[] {
     'install_disabled',
     'expired',
     'no_reply_needed',
+    'follow_up_lost',
     'ambient_quiet',
     'ambient_superseded',
     'ambient_stopped',
@@ -1390,6 +1393,14 @@ async function runClaimed<K, N, C, T extends ChannelTarget>(
         binding.now().getTime() < sentAt + CHANNEL_REPLY_NOT_FOUND_GRACE_MS
       ) {
         return retry(`turn_${result.state}`);
+      }
+      // A follow-up didn't address the bot, so one the computer no longer
+      // has (not found, or its reply unreadable) posts nothing; several lost
+      // in one thread would each say "Mention me again". The outcome is
+      // stored and logged with the completion, so a drop stays visible.
+      if (row.source === 'follow_up') {
+        await run.clearPendingMark();
+        return complete('follow_up_lost');
       }
       return run.postFinal(
         'not_found',

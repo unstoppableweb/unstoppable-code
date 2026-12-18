@@ -71,6 +71,11 @@ export interface PortableCloneJob {
   readonly id: string;
   readonly repoName: string;
   readonly workspaceName: string | null;
+  /**
+   * The project a succeeded clone added, once known. A portable id, not a
+   * path; an older host omits it, which reads as unknown.
+   */
+  readonly workspaceId?: string | null;
   readonly status: CloneJobStatus;
   readonly error: string | null;
   readonly background: boolean;
@@ -91,7 +96,7 @@ export function toPortableCloneJob(value: unknown): PortableCloneJob | null {
   }
   const job: Record<string, unknown> = { ...value };
   const { id, repoName, workspaceName, status, error, background } = job;
-  const { cancellable } = job;
+  const { cancellable, workspaceId } = job;
   if (
     typeof id !== 'string' ||
     id.length === 0 ||
@@ -108,6 +113,10 @@ export function toPortableCloneJob(value: unknown): PortableCloneJob | null {
     id,
     repoName,
     workspaceName,
+    // Lenient: a malformed id is dropped, not the whole job.
+    ...(typeof workspaceId === 'string' && workspaceId.length > 0
+      ? { workspaceId }
+      : {}),
     status,
     error,
     background,

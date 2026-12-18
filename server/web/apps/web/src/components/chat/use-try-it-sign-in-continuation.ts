@@ -568,10 +568,16 @@ export function useTryItSignInContinuation(
           .join('|');
   useEffect(() => {
     if (account !== 'signed-in' || !accountKey) return;
-    // Settled records never run, so they never need the runner chunk.
+    // Settled records never run, so they never need the runner chunk. A
+    // setup-required record waits in its chat, and runs only once that chat
+    // is gone so it can leave New Task's notice (CAN-10281).
+    const loadedShell = latest.current.shell;
     const candidates = [...records.values()].filter(
       (record) =>
-        record.status !== 'completed' && record.status !== 'setup-required',
+        record.status !== 'completed' &&
+        (record.status !== 'setup-required' ||
+          (loadedShell !== null &&
+            !summaryFor(loadedShell, record.sourceChatId))),
     );
     if (candidates.length === 0) return;
     let cancelled = false;

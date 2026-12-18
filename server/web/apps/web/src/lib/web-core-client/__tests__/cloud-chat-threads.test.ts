@@ -573,8 +573,16 @@ describe("an unbound chat's older page projects as its bound thread does (CAN-69
     reply,
   ];
   /** What only a bound thread holds: its store order and row revisions. */
-  const unordered = (rows: readonly RemoteControlChatMessage[]) =>
-    rows.map(({ presentationOrder: _order, updatedAtMs: _at, ...row }) => row);
+  const unordered = (
+    rows: readonly RemoteControlChatMessage[],
+  ): Record<string, unknown>[] =>
+    rows.map((row) =>
+      Object.fromEntries(
+        Object.entries(row).filter(
+          ([key]) => key !== 'presentationOrder' && key !== 'updatedAtMs',
+        ),
+      ),
+    );
 
   it('gives the same messages as the bound thread for the same page', async () => {
     const connection = fakeConnection({ messages });
@@ -1789,6 +1797,51 @@ describe("a running chat's turn across a web core reconnect (CAN-10266)", () => 
       expect(runningOrMarked(thread)).toBe(kept);
       closeAllWebCoreCloudChatThreads();
     }
+  });
+
+  it('marks a running turn the hidden-thread limit evicts as interrupted, and the next thread clears it (CAN-10298)', async () => {
+    const store = liveStore();
+    const connection = fakeConnection();
+    retainWebCoreCloudChatThread(connection, 1, target, store, false);
+    await flush();
+    expect(store.getState().threads[target.key]).toMatchObject({
+      status: 'streaming',
+      turnActive: true,
+    });
+
+    // Newer hidden threads push the running chat's thread out of the cache:
+    // with them it is one over the limit.
+    for (let index = 1; index < WEB_CORE_CLOUD_CHAT_THREAD_LIMIT; index += 1)
+      retainWebCoreCloudChatThread(
+        connection,
+        1,
+        { ...target, key: `cloud:other-${index}`, chatId: `other-${index}` },
+        store,
+        false,
+      );
+    expect(peekWebCoreCloudChatThread(target, store)).not.toBeNull();
+    retainWebCoreCloudChatThread(
+      connection,
+      1,
+      { ...target, key: 'cloud:other-last', chatId: 'other-last' },
+      store,
+      false,
+    );
+    expect(peekWebCoreCloudChatThread(target, store)).toBeNull();
+    // Handed back to the host's idle, but still counted as running, so a
+    // hidden pane whose Explorer shows again rebinds it.
+    expect(store.getState().threads[target.key]).toMatchObject({
+      status: 'idle',
+      turnActive: false,
+      turnInterrupted: true,
+    });
+    expect(runningOrMarked(store.getState().threads[target.key])).toBe(true);
+
+    retainWebCoreCloudChatThread(connection, 1, target, store, false);
+    await flush();
+    const thread = store.getState().threads[target.key];
+    expect(thread).toMatchObject({ status: 'streaming', turnActive: true });
+    expect(thread?.turnInterrupted).toBeUndefined();
   });
 
   it('marks nothing when a thread closes for any other reason', async () => {

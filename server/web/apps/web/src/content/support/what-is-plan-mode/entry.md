@@ -2,6 +2,7 @@
 title: 'What is Plan mode?'
 description: 'Plan mode has the agent write a plan for your review before it changes code. The app tracks each plan, its revisions, and what you do with it.'
 date: 2026-11-04
+updated: 2026-12-17
 author: drew-steadman
 category: planning-and-review
 keywords:
@@ -46,13 +47,15 @@ When you're happy with a plan, you choose how it becomes code:
 - **Workflow** runs the plan through a workflow, a saved series of steps that runs as one job. The built-in **Implementation (Autopilot)** workflow refines the plan, implements it, and tests the result. It suits bigger changes.
 - **Copy** copies the plan's Markdown so you can use it anywhere.
 
-When the plan is ready, the chat names the revision, for example **Implement Revision 1?**, or asks **Implement this plan?** if the number isn't known. It offers **Yes, implement this plan** or **Run it as a workflow**. The plan's **Execute** menu offers the same two ways to start. In the desktop plan panel, only **Latest** can be used to start implementation. Any numbered selection turns off both actions, even when it matches the latest number. **Open** still takes you to an existing chat or run when available.
+When the plan is ready, the chat names the revision, for example **Implement Revision 1?**, or asks **Implement this plan?** if the number isn't known. It offers **Yes, implement this plan** or **Run it as a workflow**. The plan's **Execute** menu offers the same two ways to start, from the **Latest** revision.
 
-There's no separate approve step. Implementing a plan or running it as a workflow marks it approved. The plan's status then follows the work: **Pending** while it waits for you, **Implementing in chat** or **Implementing in workflow** while the work runs, and **Finished in chat** or **Implemented in workflow** when it succeeds. If the work fails or is stopped, the plan shows **Approved**, with a note such as "Workflow failed" or "Chat failed". If you turn off Plan mode while a plan is waiting, it shows **Dismissed**.
+There's no separate approve step. Implementing a plan or running it as a workflow marks it approved, and the plan's status then follows the work. [Implement a plan](/support/planning-and-review/implement-a-plan) lists each status.
 
 ## Which agents can plan
 
-Plan mode works in Claude, Codex, Cursor, and Ollama chats. You can read, comment on, and share a plan from a Cursor chat, but you can't implement it or run it as a workflow from the app. Use **Copy** instead.
+Plan mode works in Claude, Codex, and Ollama chats. In Cursor, Copilot, and OpenCode chats, the same item in the **+** menu is named **Read-only mode**. It also has the agent plan without changing files.
+
+You can read, comment on, and share a plan from a Cursor chat, but you can't implement it or run it as a workflow from the app. Use **Copy** instead.
 
 ## Put Plan mode to work
 

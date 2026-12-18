@@ -1,4 +1,7 @@
-import type { CanopyProxyError } from '../llm-gateway';
+import {
+  isGatewayRequestTooLarge,
+  type CanopyProxyError,
+} from '../llm-gateway';
 import { createAppError, type CreateAppErrorOptions } from './create';
 import type { AppErrorCode } from './catalog';
 import type { AppError } from './types';
@@ -40,8 +43,11 @@ export function createCanopyProxyAppError(
       break;
     case 'invalid_request':
       // The proxy also uses this for generated requests and missing routes;
-      // its code alone is not evidence of user-correctable input.
-      code = 'app.unexpected';
+      // its code alone is not evidence of user-correctable input. Only the
+      // size refusal's reason is (CAN-10317).
+      code = isGatewayRequestTooLarge(error)
+        ? 'external.request_too_large'
+        : 'app.unexpected';
       break;
     default:
       code = 'external.service_unavailable';

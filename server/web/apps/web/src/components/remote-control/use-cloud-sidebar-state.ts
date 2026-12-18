@@ -21,7 +21,7 @@
  * resolve out of order, and the chain pauses entirely while the tab is hidden.
  * Failures retain the last known rows and flip `degraded`.
  */
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useFirstScreen } from '@/components/first-screen/first-screen';
 import {
   firstScreenBody,
@@ -73,6 +73,12 @@ export interface CloudSidebarValue {
    * tick retries), so the sidebar degrades instead of blanking.
    */
   degraded: boolean;
+}
+
+/** The cloud leg as the rail reads it: its value, and a way to read again now. */
+export interface CloudSidebarLeg extends CloudSidebarValue {
+  /** Reads the cloud rows now, the rail's Reconnect while the leg is offline. */
+  readonly retry: () => void;
 }
 
 /** `path` is backend-relative — see `lib/backend-api/base.ts`. */
@@ -142,7 +148,7 @@ export function useCloudSidebarState(
      */
     readonly seed?: RemoteControlSessionShellState | null;
   } = {},
-): CloudSidebarValue {
+): CloudSidebarLeg {
   const seed = options.seed ?? null;
   // Only an active leg has a chain to restart; holding the key constant
   // otherwise keeps `off` and `standby` from rerunning the effect at all.
@@ -288,5 +294,9 @@ export function useCloudSidebarState(
     };
   }, [mode, revision, refreshKey]);
 
-  return value;
+  const retry = useCallback(
+    (): void => setRevision((current) => current + 1),
+    [],
+  );
+  return useMemo(() => ({ ...value, retry }), [value, retry]);
 }

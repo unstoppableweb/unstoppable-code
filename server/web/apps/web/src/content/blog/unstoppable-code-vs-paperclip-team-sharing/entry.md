@@ -15,7 +15,7 @@ heroImage: /blog/unstoppable-code-vs-paperclip-team-sharing/cover.webp
 draft: false
 ---
 
-**Pick Paperclip if you want to give a teammate read-only access to a board. Pick Unstoppable Code if you want to move a personal coding project into a team and invite your teammate by email in the same step.** [Paperclip invitations](https://docs.paperclip.ing/how-to/add-a-human-teammate/) · [Unstoppable Code invitations](https://unstoppable.ai/support/accounts-and-billing/invite-your-team)
+**Pick Paperclip if you want to give a teammate read-only access to a board. Pick Unstoppable Code if you want to move a personal coding project into a team and invite your teammate by email in the same step.** [Paperclip invitations](https://docs.paperclip.ing/how-to/add-a-human-teammate/) · [Unstoppable Code invitations](https://unstoppable.ai/support/remote-and-teams/invite-your-team)
 
 ## The Short Answer
 
@@ -25,7 +25,7 @@ draft: false
 | Get the invitation to them | Send a single-use link privately.                       | Enter their email address and the app sends the invitation. |
 | Deal with a missed invite  | Create a fresh link if the first one expired.           | An existing account holder can also accept on the website.  |
 
-[Paperclip’s guide to adding a teammate](https://docs.paperclip.ing/how-to/add-a-human-teammate/) · [Invite your team](https://unstoppable.ai/support/accounts-and-billing/invite-your-team)
+[Paperclip’s guide to adding a teammate](https://docs.paperclip.ing/how-to/add-a-human-teammate/) · [Invite your team](https://unstoppable.ai/support/remote-and-teams/invite-your-team)
 
 It’s Friday morning. A new engineer starts Monday and you want her to sit in on the Monday afternoon release meeting. You put “Invite Maya” on your list and figure you might as well get it done now.
 
@@ -49,11 +49,11 @@ Maya opens the link, signs in and accepts. She gets the role you chose when you 
 
 Suppose you want Maya to open the checkout project during the meeting so you can walk her through the code. You’ve been working on it in **Personal** alongside a few projects you want to keep there.
 
-Sign in to Unstoppable Code and open **Personal** at the top of the sidebar. Choose **Invite teammates** and name the team. Under **Projects to include**, select just the checkout project. Enter Maya’s work email and click **Create team and invite**. [Invite your team](https://unstoppable.ai/support/accounts-and-billing/invite-your-team)
+Sign in to Unstoppable Code and open **Personal** at the top of the sidebar. Choose **Invite teammates** and name the team. Under **Projects to include**, select just the checkout project. Enter Maya’s work email and click **Create team and invite**. [Invite your team](https://unstoppable.ai/support/remote-and-teams/invite-your-team)
 
-Here’s the part I’d double-check after creating the team. The project move and the email each get a row on the checklist. You could have a check next to Maya’s invitation and still need to click **Try projects again**. If the app can’t tell whether the invitation went out, **Check again** looks up the result without sending a second email. [Unstoppable Code’s setup checklist](https://unstoppable.ai/support/accounts-and-billing/invite-your-team)
+Here’s the part I’d double-check after creating the team. The project move and the email each get a row on the checklist. You could have a check next to Maya’s invitation and still need to click **Try projects again**. If the app can’t tell whether the invitation went out, **Check again** looks up the result without sending a second email. [Unstoppable Code’s setup checklist](https://unstoppable.ai/support/remote-and-teams/invite-your-team)
 
-Maya clicks **Accept invitation** in the email. If she already has an account and can’t find the email, she can open the sidebar switcher on the website, find your organization under **Invitations** and click **Accept** there. [How teammates join](https://unstoppable.ai/support/accounts-and-billing/invite-your-team)
+Maya clicks **Accept invitation** in the email. If she already has an account and can’t find the email, she can open the sidebar switcher on the website, find your organization under **Invitations** and click **Accept** there. [How teammates join](https://unstoppable.ai/support/remote-and-teams/invite-your-team)
 
 Have her select the organization in the desktop app and open **Add project → From my org** to add the checkout project. Put the exact project name in the agenda so she knows which one to look for. [Start your first project](https://unstoppable.ai/support/getting-started/start-your-first-project)
 
@@ -61,7 +61,7 @@ Have her select the organization in the desktop app and open **Add project → F
 
 ## Which one should you pick?
 
-For a release meeting where Maya’s following the discussion on the board, I’d send a [Paperclip Viewer link](https://docs.paperclip.ing/how-to/add-a-human-teammate/) once she’s online. If she’ll be walking through the checkout code with you, I’d spend Friday [setting up the Unstoppable Code team](https://unstoppable.ai/support/accounts-and-billing/invite-your-team) and checking that the project moved.
+For a release meeting where Maya’s following the discussion on the board, I’d send a [Paperclip Viewer link](https://docs.paperclip.ing/how-to/add-a-human-teammate/) once she’s online. If she’ll be walking through the checkout code with you, I’d spend Friday [setting up the Unstoppable Code team](https://unstoppable.ai/support/remote-and-teams/invite-your-team) and checking that the project moved.
 
 ## Frequently Asked Questions
 

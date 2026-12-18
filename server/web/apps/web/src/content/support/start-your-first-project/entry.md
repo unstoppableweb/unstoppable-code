@@ -2,7 +2,7 @@
 title: 'Start your first project'
 description: 'Add a project from a folder, a remote repository, or from scratch, and import your projects from Claude and Codex.'
 date: 2026-10-05
-updated: 2026-11-05
+updated: 2026-12-17
 author: aaron-quirk
 category: getting-started
 keywords:
@@ -24,9 +24,9 @@ A project is the folder or repository your agents work in. Add one, and you can 
 ## Add a project
 
 1. In the sidebar, select **Add project** (the plus button next to **Projects**).
-2. Choose a starting point. The dialog, **Add project to Personal**, opens on **Clone repository**, or on **Use a folder** in Work mode.
+2. Choose a starting point. The dialog, **Add project to Personal**, opens on **Clone repository**.
    - **Clone repository** downloads a repository and adds it. Pick a repository from your GitHub account, or enter its address under **Repository URL**. If you've connected GitHub, switch between the two under **Source** (**GitHub** or **URL**). **Downloads to** shows where the copy goes. To download it somewhere else, select **Change**. Then select **Clone and add**.
-   - **Existing folder** (**Use a folder** in Work mode) adds a folder that is already on your computer. Drop the folder on the dialog, or select **Choose folder** and pick it. A folder with a git repository becomes a Code project, and a folder without one becomes a **Cowork** project.
+   - **Existing folder** adds a folder that is already on your computer. Drop the folder on the dialog, or select **Choose folder** and pick it. A folder with a git repository becomes a Code project, and a folder without one becomes a **Cowork** project.
    - **Create new** starts an empty project. Choose a project type, enter a **Project name**, then select **Create project**.
 
 ![The Add project to Personal dialog with three starting points, Clone repository, Existing folder, and Create new. Clone repository is selected, with an address under Repository URL, the Downloads to folder with a Change button, and a Clone and add button](/support/getting-started/start-your-first-project/add-project.png)
@@ -50,7 +50,7 @@ When the sidebar shows an organization, the dialog usually starts with **From my
 
 ## Import from Claude and Codex
 
-If you already use Claude Code, Claude Desktop, or Codex, you can bring those projects and chats with you. Open **Settings** and go to **General**. In the **Get started** section, find the **Import projects** row and select **Import from Claude and Codex**. Your source folders stay where they are. The first time you open the app, its **Let's get started** page offers the same import, as described in [Install the desktop app](/support/getting-started/install-the-app).
+If you already use Claude Code, Claude Desktop, or Codex, you can bring those projects and chats with you. Open **Settings** and select **Advanced**. In the **This computer** section, find the **Import projects** row and select its button. The button names the apps it found, such as **Import from Claude and Codex**. Your source folders stay where they are. The first time you open the app, its **Let's get started** page offers the same import, as described in [Install the desktop app](/support/getting-started/install-the-app).
 
 ## Start a task
 
@@ -58,6 +58,4 @@ With a project added, select **New task** at the top of the sidebar, choose the 
 
 ## Next steps
 
-To change how much of the app's developer controls you see, [choose Code or Work mode](/support/getting-started/choose-code-or-work-mode).
-
-Agents need a model to run. See [Connect your AI models](/support/agents-and-models/connect-claude-codex-or-a-local-model). To control what an agent may do without asking, see [Choose an approval mode](/support/agents-and-models/choose-an-approval-mode).
+Agents need a model to run. See [Connect your AI models](/support/agents-and-models/connect-claude-codex-or-a-local-model). To control what an agent may do without asking, see [Choose an approval mode](/support/privacy-and-security/choose-an-approval-mode).

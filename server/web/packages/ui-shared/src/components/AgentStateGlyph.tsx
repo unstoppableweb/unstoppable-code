@@ -1,14 +1,19 @@
 import type { JSX } from 'react';
 import { useContinuousMotion } from '../lib/continuous-motion';
+import { HourglassIcon } from '../icons/AppIcons';
 import { Dot } from '../primitives/Badge';
 import { ThinkingSpinner } from '../primitives/ThinkingSpinner';
 import { Tooltip } from '../primitives/Tooltip';
 
 /**
  * What an agent is doing, as a row or tab shows it (turn-state D15): a turn
- * is running, or only background work is.
+ * is running, or only background work is. `held`: a Bot's task waits for a
+ * free slot and starts by itself (CAN-10389); it takes the spinner's place.
  */
-export type AgentState = 'working' | 'background';
+export type AgentState = 'working' | 'background' | 'held';
+
+/** The held state's tooltip and accessible name (CAN-10389). */
+export const HELD_TASK_GLYPH_LABEL = 'Waiting for a free slot';
 
 export function backgroundTasksLabel(count: number): string {
   return count === 1
@@ -48,7 +53,7 @@ const SLOT_CLASS_NAMES = {
 /**
  * The accent spinner while a turn runs; a pulsing grey dot while only
  * background work does (a grey ring under reduced motion), so the two differ
- * in shape, not only in ink.
+ * in shape, not only in ink. A held Bot task draws a still grey hourglass.
  */
 export function AgentStateGlyph({
   state,
@@ -62,9 +67,18 @@ export function AgentStateGlyph({
   // The blink pauses offscreen and in hidden windows, as the spinner does.
   const pulseRef = useContinuousMotion<HTMLSpanElement>(state === 'background');
   const label =
-    state === 'working' ? 'Working' : backgroundTasksLabel(backgroundTasks);
+    state === 'working'
+      ? 'Working'
+      : state === 'held'
+        ? HELD_TASK_GLYPH_LABEL
+        : backgroundTasksLabel(backgroundTasks);
   const spinner =
-    state === 'working' ? (
+    state === 'held' ? (
+      // The hourglass fills the spinner's own 12px box, so the two swap 1:1.
+      <span className="inline-flex h-3 w-3 items-center justify-center fg-tertiary">
+        <HourglassIcon size="xs" />
+      </span>
+    ) : state === 'working' ? (
       <span className="inline-flex h-3 w-3 items-center justify-center">
         <ThinkingSpinner tone={unread ? 'unread' : 'accent'} sizePx={sizePx} />
       </span>

@@ -33,7 +33,7 @@ Open a file's diff from an agent reply to see how the file changed during that t
 
 ## If Turn changes is missing
 
-Go back to the reply and open the file from its summary. If the app has no saved comparison for that turn, you can still review the file’s current branch diff.
+Go back to the reply and open the file from its summary. If the app has no saved comparison for that turn, you can still review the file's current branch diff.
 
 ## Next steps
 

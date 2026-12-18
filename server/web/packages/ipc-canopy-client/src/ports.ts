@@ -199,6 +199,11 @@ export interface IpcCanopyClientPorts {
    */
   readonly suggestedBotsSupported?: () => boolean;
   /**
+   * Whether the computer's open session reads a custom Bot's triggers
+   * (`features.botTriggers`, CAN-10466), read at call time.
+   */
+  readonly botTriggersSupported?: () => boolean;
+  /**
    * Whether the computer's open session announced the archive schedule
    * impact read (`features.archiveScheduleImpact`), read at call time. With
    * the port, the client serves `archiveScheduleImpact`; without it, the

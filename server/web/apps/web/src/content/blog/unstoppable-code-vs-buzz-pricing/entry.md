@@ -47,7 +47,7 @@ Buzz doesn't advertise a free path in its README. The source is free to read and
 
 ## Team pricing and admin tools
 
-Unstoppable Code lets you create a team from Personal, bring projects into it, and invite teammates by email. Organization admins can manage spend from inside the app. There is no per-seat price for the desktop app itself in the public pricing help, so a team's bill is still the model work each teammate does, through their own provider plan, shared AI credits, or Ollama. [Invite your team](https://unstoppable.ai/support/accounts-and-billing/invite-your-team) and [Is Unstoppable Code free?](https://unstoppable.ai/support/accounts-and-billing/is-unstoppable-code-free)
+Unstoppable Code lets you create a team from Personal, bring projects into it, and invite teammates by email. Organization admins can manage spend from inside the app. There is no per-seat price for the desktop app itself in the public pricing help, so a team's bill is still the model work each teammate does, through their own provider plan, shared AI credits, or Ollama. [Invite your team](https://unstoppable.ai/support/remote-and-teams/invite-your-team) and [Is Unstoppable Code free?](https://unstoppable.ai/support/accounts-and-billing/is-unstoppable-code-free)
 
 Buzz is self-hosted, so what a team pays is what the team's infrastructure costs. The architecture notes in the README describe a relay running on a single node with Compose or on a VPS, with a one-click Railway deploy for the quick path. Multi-tenant hosted deployments use shared Postgres plus Redis plus S3 or MinIO, with per-community scoping. Those are the line items a team's bill-payer sees: compute for the relay, a managed or self-run Postgres instance alongside Redis plus object storage, and the LLM provider keys each agent uses. There is no documented seat price, because there is no vendor in the middle. [Buzz README architecture notes](https://github.com/block/buzz/blob/832ff39a3cd0ee568ef76ca80148d37e056e9acd/README.md)
 
@@ -70,6 +70,6 @@ Pick Buzz if your team wants to run the entire agent stack end to end on Apache 
 - [Is Unstoppable Code free?](https://unstoppable.ai/support/accounts-and-billing/is-unstoppable-code-free) (checked 2026-12-12)
 - [Connect Claude, Codex, or a local model](https://unstoppable.ai/support/agents-and-models/connect-claude-codex-or-a-local-model) (checked 2026-12-12)
 - [Pick which agent runs a model](https://unstoppable.ai/support/agents-and-models/choose-which-harness-runs-a-model) (checked 2026-12-12)
-- [Invite your team](https://unstoppable.ai/support/accounts-and-billing/invite-your-team) (checked 2026-12-12)
+- [Invite your team](https://unstoppable.ai/support/remote-and-teams/invite-your-team) (checked 2026-12-12)
 - [Unstoppable Code homepage FAQ](https://unstoppable.ai/) (checked 2026-12-12)
 - [Buzz README at pinned commit 832ff39](https://github.com/block/buzz/blob/832ff39a3cd0ee568ef76ca80148d37e056e9acd/README.md) (checked 2026-12-12)

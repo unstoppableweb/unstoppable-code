@@ -21,7 +21,7 @@ draft: false
 | Point them to the work              | Open the ticket and choose them in the assignee dropdown.             | Send them the ticket and project name.                                           |
 | Check that the handoff worked       | Look for their name in the board’s ticket list.                       | Ask them to confirm the project is open and the task is under the right project. |
 
-[Traycer collaboration guide](https://docs.traycer.ai/extension/tasks/collaboration) · [Invite your team](https://unstoppable.ai/support/accounts-and-billing/invite-your-team) · [Start your first project](https://unstoppable.ai/support/getting-started/start-your-first-project)
+[Traycer collaboration guide](https://docs.traycer.ai/extension/tasks/collaboration) · [Invite your team](https://unstoppable.ai/support/remote-and-teams/invite-your-team) · [Start your first project](https://unstoppable.ai/support/getting-started/start-your-first-project)
 
 ## Assign the ticket on a Traycer Epic board
 
@@ -35,9 +35,9 @@ Once they have access, open the bug ticket and use its assignee dropdown to sele
 
 Say your team already assigned the Save bug in its issue tracker. The next step is getting the new owner into the project that contains the form. Send the ticket link with the project’s exact name. If there’s a similarly named project for the API, those few extra words save a trip into the wrong codebase.
 
-For a project that’s still in **Personal**, sign in to the desktop app, select **Invite teammates** from the **Personal** context and choose the project under **Projects to include**. Add your teammate’s email address and choose **Create team and invite**. The results show separate rows for the project move and the invitation. Check both before you send the handoff note. [Invite your team](https://unstoppable.ai/support/accounts-and-billing/invite-your-team)
+For a project that’s still in **Personal**, sign in to the desktop app, select **Invite teammates** from the **Personal** context and choose the project under **Projects to include**. Add your teammate’s email address and choose **Create team and invite**. The results show separate rows for the project move and the invitation. Check both before you send the handoff note. [Invite your team](https://unstoppable.ai/support/remote-and-teams/invite-your-team)
 
-After accepting the email invitation, your teammate can open **Add project** in the desktop app and, under **From my org**, add the project you included when you created the team. They can then select **New task** and choose that project. [Invite your team](https://unstoppable.ai/support/accounts-and-billing/invite-your-team) · [Start your first project](https://unstoppable.ai/support/getting-started/start-your-first-project)
+After accepting the email invitation, your teammate can open **Add project** in the desktop app and, under **From my org**, add the project you included when you created the team. They can then select **New task** and choose that project. [Invite your team](https://unstoppable.ai/support/remote-and-teams/invite-your-team) · [Start your first project](https://unstoppable.ai/support/getting-started/start-your-first-project)
 
 The person handing off the issue can make this easier by saying how far the work got. “Reproduced on the account settings form. No patch yet” tells the new owner to start with the failing behavior. If a patch already exists, include the branch name in the issue and say which part still needs work. In either case, leave the acceptance criteria in the ticket so the person taking over can check the result against the original request.
 
@@ -55,4 +55,4 @@ The person handing off the issue can make this easier by saying how far the work
 ## Sources
 
 - Traycer extension documentation, checked December 14, 2026. [Collaboration](https://docs.traycer.ai/extension/tasks/collaboration) · [Epic Mode](https://docs.traycer.ai/extension/tasks/epic) · [Pinned collaboration source](https://github.com/traycerai/traycer/blob/a763642fbc0f25e06f5a4d7204afa315c92368b6/mintlify/extension/tasks/collaboration.mdx)
-- Unstoppable Code help, checked December 14, 2026. [Invite your team](https://unstoppable.ai/support/accounts-and-billing/invite-your-team) · [Start your first project](https://unstoppable.ai/support/getting-started/start-your-first-project)
+- Unstoppable Code help, checked December 14, 2026. [Invite your team](https://unstoppable.ai/support/remote-and-teams/invite-your-team) · [Start your first project](https://unstoppable.ai/support/getting-started/start-your-first-project)

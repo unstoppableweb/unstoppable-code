@@ -2,6 +2,7 @@
 title: 'Change the app theme'
 description: 'Choose a color palette and switch between light, dark, and system appearance in the Unstoppable Code desktop app.'
 date: 2026-12-01
+updated: 2026-12-17
 author: aaron-quirk
 category: getting-started
 keywords:
@@ -19,20 +20,20 @@ Change the theme in Unstoppable Code to pick a color palette for the interface. 
 
 ## Before you start
 
-- These steps apply to version 1.27.0 of the Unstoppable Code desktop app. If you need to install it, use the [download page](/download).
+- **Desktop app only.** The web app doesn't have themes. If you need to install the desktop app, use the [download page](/download).
 
 ## Choose a theme
 
 1. Open **Settings** using the gear at the bottom of the sidebar.
-2. Select **Display**.
-3. Under **Appearance**, open the **Theme** dropdown. The dot next to each name shows that palette's accent color.
+2. Select **Appearance**, in the **App** group.
+3. Open the **Theme** dropdown. The dot next to each name shows that palette's accent color.
 4. Choose **Default**, **Cobalt**, **Dusk**, **Lime**, **Ocean**, **Retro**, **Neo**, or **Forest**.
 
 The palette changes immediately. Reopen the dropdown to try another one. To restore the app's original palette, select **Default**.
 
 ## Set light or dark mode
 
-1. Under **Appearance**, open the **Color mode** dropdown.
+1. On the same **Appearance** page, open the **Color mode** dropdown. It sits above **Theme**.
 2. Choose how the app should display your palette.
    - **Light** keeps the app in light mode.
    - **Dark** keeps the app in dark mode.
@@ -48,4 +49,4 @@ The app saves your theme and color mode separately. For example, you can choose 
 
 ## Next steps
 
-See [Settings worth reviewing once](/support/getting-started/settings-worth-reviewing) for other display options.
+See [Settings worth reviewing once](/support/getting-started/settings-worth-reviewing) for other settings worth a look.

@@ -51,7 +51,58 @@ export interface CloudSpeechModel {
    * (`providerMetadata.gateway.cost`). Confirmed for ElevenLabs speech.
    */
   readonly gatewayReportsCost: boolean;
+  /**
+   * The provider markup for each delivery cue the model performs, put
+   * before the phrase it colors. Only cues confirmed through the gateway are
+   * listed; a model without one speaks every phrase plainly.
+   */
+  readonly deliveryTags?: Readonly<Partial<Record<VoiceDeliveryCue, string>>>;
 }
+
+/**
+ * How a spoken line is delivered, apart from its words: a small
+ * allowlist, never free text, so nothing a model writes becomes a provider
+ * instruction. The words stay clean everywhere (captions, the chat, the
+ * local voice); a cue reaches only a cloud model whose catalog entry maps
+ * it, and at most one opens a phrase.
+ *
+ * - `warm`: a greeting, a friendly welcome back.
+ * - `curious`: a real follow-up question.
+ * - `thoughtful`: weighing something ("Hmm, let me think it through.").
+ * - `amused`: a brief chuckle when the person is joking. Never about a
+ *   problem, a mistake or the person.
+ * - `reassuring`: calm after something went wrong or the person is stressed.
+ */
+export const VOICE_DELIVERY_CUES = [
+  'warm',
+  'curious',
+  'thoughtful',
+  'amused',
+  'reassuring',
+] as const;
+export type VoiceDeliveryCue = (typeof VOICE_DELIVERY_CUES)[number];
+export const VoiceDeliveryCueSchema = z.enum(VOICE_DELIVERY_CUES);
+
+export function isVoiceDeliveryCue(value: unknown): value is VoiceDeliveryCue {
+  return (
+    typeof value === 'string' &&
+    (VOICE_DELIVERY_CUES as readonly string[]).includes(value)
+  );
+}
+
+/**
+ * ElevenLabs v4 and v3 audio tags
+ * (https://elevenlabs.io/docs/overview/capabilities/text-to-speech/best-practices),
+ * each heard through the gateway with the catalog's voices: performed, never
+ * read aloud. Tags are billed as characters like the words.
+ */
+const ELEVENLABS_DELIVERY_TAGS = {
+  warm: '[warmly]',
+  curious: '[curious]',
+  thoughtful: '[thoughtful]',
+  amused: '[chuckles]',
+  reassuring: '[reassuring]',
+} as const satisfies Record<VoiceDeliveryCue, string>;
 
 export const CLOUD_SPEECH_MODELS = [
   {
@@ -75,8 +126,115 @@ export const CLOUD_SPEECH_MODELS = [
     sampleRate: 24_000,
     usdPerCharacter: null,
     gatewayReportsCost: true,
+    deliveryTags: ELEVENLABS_DELIVERY_TAGS,
   },
 ] as const satisfies readonly CloudSpeechModel[];
+
+/**
+ * The text cloud synthesis speaks for `text` delivered with `cue`: the
+ * model's tag before the words, or the words alone when the model maps no
+ * such cue or there is none. Rendered only where the request is made, so the
+ * markup never reaches captions, the chat or the local voice. The tag counts
+ * toward {@link CLOUD_SPEECH_MAX_TEXT} and is billed like the words: split
+ * and count the rendered text, never the words alone.
+ */
+export function renderCloudSpeechText(
+  model: CloudSpeechModel,
+  text: string,
+  cue: VoiceDeliveryCue | undefined,
+): string {
+  if (model.deliveryTags === undefined) return text;
+  // A model that performs tags would also perform a direction in the words
+  // (a chat reply read aloud that says "[laughs]"): only the typed cue may
+  // direct it. Text that is nothing but one keeps it, as before.
+  const stripped = withoutStageDirections(text);
+  const words = stripped.length > 0 ? stripped : text;
+  const tag = cue === undefined ? undefined : model.deliveryTags[cue];
+  return tag === undefined ? words : `${tag} ${words}`;
+}
+
+/** What a direction may start with, before its sound or manner. */
+const DIRECTION_LEAD =
+  'starts|begins|soft|softly|quiet|quietly|nervous|nervously|slight|small|little|short|long|deep|big|loud|loudly';
+/**
+ * A sound a speech direction names: never a word of ordinary prose, so it
+ * counts in parentheses too ("(sighs)").
+ */
+const DIRECTION_SOUND = [
+  'laugh(?:s|ing|ter)?',
+  'chuckl(?:e|es|ing)',
+  'giggl(?:e|es|ing)',
+  'snort(?:s|ing)?',
+  'sigh(?:s|ing)?',
+  'exhal(?:e|es|ing)',
+  'inhal(?:e|es|ing)',
+  'gasp(?:s|ing)?',
+  'cough(?:s|ing)?',
+  'clears throat',
+  'sob(?:s|bing)?',
+  'wheez(?:e|es|ing)',
+  'groan(?:s|ing)?',
+  'yawn(?:s|ing)?',
+].join('|');
+/**
+ * A manner, or a sound that is also an ordinary word ("Whisper", "pause"):
+ * a direction only in square brackets.
+ */
+const DIRECTION_MANNER = [
+  'whisper(?:s|ing)?',
+  'cr(?:y|ies|ying)',
+  'sings?|singing',
+  'shout(?:s|ing)?',
+  'pause',
+  'sarcastic(?:ally)?',
+  'mischievous(?:ly)?',
+  'excited(?:ly)?',
+  'thoughtful(?:ly)?',
+  'warmly',
+  'curious(?:ly)?',
+  'reassuring(?:ly)?',
+  'sympathetic(?:ally)?',
+].join('|');
+/** What may follow it: a manner ("softly"), alone or after a comma. */
+const DIRECTION_TRAIL =
+  'softly|quietly|loudly|warmly|nervously|harder|a little|out loud|to (?:self|myself|himself|herself|themselves)';
+const directionBody = (words: string): string =>
+  `\\s*(?:(?:${DIRECTION_LEAD})\\s+)?(?:${words})(?:,?\\s+(?:${DIRECTION_TRAIL}))*\\s*`;
+const STAGE_DIRECTION = new RegExp(
+  `\\[${directionBody(`${DIRECTION_SOUND}|${DIRECTION_MANNER}`)}\\]|\\(${directionBody(DIRECTION_SOUND)}\\)`,
+  'giu',
+);
+/** Stands in for a removed direction while the gaps it left are joined. */
+const REMOVED = '\u0000';
+
+/**
+ * `text` without speech directions in brackets ("[laughs]", "[short pause]",
+ * "[whispers]") or, for a sound, parentheses ("(sighs softly)"), which a
+ * tag-capable voice performs and the local voice reads out. Only
+ * directions: a bracket of anything else ("[sic]", "[main]", "(Whisper)",
+ * "[1]") stays as written, and only the space a direction leaves is tidied.
+ */
+export function withoutStageDirections(text: string): string {
+  if (text.includes(REMOVED)) return text;
+  const parts = text.replace(STAGE_DIRECTION, REMOVED).split(REMOVED);
+  if (parts.length === 1) return text;
+  // Only the gaps directions left are tidied: "Sure [laughs]." reads
+  // "Sure.", "a [laughs] b" reads "a b", and the rest stays as written.
+  let joined = parts[0] ?? '';
+  for (const part of parts.slice(1)) {
+    const left = joined.replace(/[ \t]+$/u, '');
+    const right = part.replace(/^[ \t]+/u, '');
+    const gap =
+      left.length === 0 ||
+      right.length === 0 ||
+      /^[,.!?\s]/u.test(right) ||
+      /\s$/u.test(left)
+        ? ''
+        : ' ';
+    joined = `${left}${gap}${right}`;
+  }
+  return joined.trim();
+}
 
 /**
  * Whether a request to `model` can be priced: the gateway reports its cost,

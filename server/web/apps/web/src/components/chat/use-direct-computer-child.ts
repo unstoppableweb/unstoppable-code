@@ -185,6 +185,11 @@ export function useDirectComputerChild({
           .getState()
           ?.computers.find((listed) => listed.deviceId === deviceId)
           ?.suggestedBots === true,
+      botTriggersSupported: () =>
+        client
+          .getState()
+          ?.computers.find((listed) => listed.deviceId === deviceId)
+          ?.botTriggers === true,
       archiveScheduleImpactSupported: () =>
         client
           .getState()

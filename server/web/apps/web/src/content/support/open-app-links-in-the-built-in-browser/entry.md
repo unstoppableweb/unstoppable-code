@@ -2,6 +2,7 @@
 title: 'Open app links in the built-in browser'
 description: 'Open web links from a Code worktree in the built-in browser, and check why a link might open in your system browser.'
 date: 2026-12-07
+updated: 2026-12-17
 author: michael-campagnolo
 category: projects-and-repos
 keywords:
@@ -18,16 +19,16 @@ Use the built-in browser to open web links from a Code worktree in the Unstoppab
 
 ## Before you start
 
-- [Install the desktop app](/support/getting-started/install-the-app).
-- Use [Code mode](/support/getting-started/choose-code-or-work-mode) and select a worktree on this computer. A worktree is the checkout where you and your agent work on a task.
+- **Desktop app only.** [Install the desktop app](/support/getting-started/install-the-app) if you need it.
+- **Code projects only.** Select a worktree on this computer. A worktree is a separate copy of your repository on its own branch, where you and your agent work on a task.
 
 ## Open links from a worktree
 
 1. Select the **Settings** gear in the sidebar.
 2. Select **Browser**.
-3. Enable **Open links in the built-in browser**. For a public website, check that **Only allow local sites** is off.
-4. Select **Back**.
-5. Click a website link in the worktree chat without holding Command or Ctrl, then look for the page in the worktree's **Browser** panel.
+3. Check that **Open links in the built-in browser** is on. It is on by default. For a public website, also check that **Only allow local sites** is off.
+4. Close **Settings** and return to the worktree.
+5. Select a website link in the worktree chat without holding Command or Ctrl, then look for the page in the worktree's **Browser** panel.
 
 To send website links from your worktree chat to your system browser again, return to **Browser** in **Settings** and turn off **Open links in the built-in browser**.
 

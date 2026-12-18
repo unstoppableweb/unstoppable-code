@@ -2,6 +2,7 @@
 title: 'Open a worktree in your editor'
 description: 'Open a local worktree in VS Code, Cursor, or another detected editor from the Unstoppable Code desktop app.'
 date: 2026-12-04
+updated: 2026-12-17
 author: mike-standing
 category: projects-and-repos
 keywords:
@@ -15,11 +16,12 @@ heroImage: /support/projects-and-repos/open-a-worktree-in-your-editor/hero.png
 draft: false
 ---
 
-Open a worktree in your editor when you want to read or edit the same files your agent is working on. A worktree is a checkout of a repository in its own folder, so you can open the files for one task while keeping another task's files separate.
+Open a worktree in your editor when you want to read or edit the same files your agent is working on. A worktree is a separate copy of your repository on its own branch, in its own folder, so you can open the files for one task while keeping another task's files separate.
 
 ## Before you start
 
-- Use the [Unstoppable Code desktop app](/download) in [Code mode](/support/getting-started/choose-code-or-work-mode).
+- **Desktop app only.** Use the [Unstoppable Code desktop app](/download).
+- **Code projects only.** Worktrees belong to Code projects.
 - Have a local Code project ready. See [Start your first project](/support/getting-started/start-your-first-project) if you still need to add the project that contains the worktree.
 - Install your editor locally.
 

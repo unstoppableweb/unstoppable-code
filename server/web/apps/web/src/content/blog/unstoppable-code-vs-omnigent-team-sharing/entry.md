@@ -65,8 +65,8 @@ In the duplicate-charge example, use Omnigent if the engineer who owns the retry
 - Unstoppable Code [activity sharing help][activity], [team invitation help][invite] and [stable desktop release v1.31.0][release] with its [hosted services guide][hosted], checked December 14, 2026.
 - Omnigent [Pair Programming][pair] and [Shared Server][deploy] guides, checked December 14, 2026, plus the [README collaboration section][setup] and [permissions dialog source][permissions] at the inspected revision.
 
-[activity]: https://unstoppable.ai/support/accounts-and-billing/choose-what-activity-you-share
-[invite]: https://unstoppable.ai/support/accounts-and-billing/invite-your-team
+[activity]: https://unstoppable.ai/support/privacy-and-security/choose-what-activity-you-share
+[invite]: https://unstoppable.ai/support/remote-and-teams/invite-your-team
 [release]: https://github.com/unstoppableweb/unstoppable-code/releases/tag/source-desktop/v1.31.0
 [hosted]: https://github.com/unstoppableweb/unstoppable-code/blob/e289900dde79801c7c9d6ac3ba14a21b7c74d15e/HOSTED-SERVICES.md
 [pair]: https://omnigent.ai/docs/collaborate

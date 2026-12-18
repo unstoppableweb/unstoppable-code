@@ -18,6 +18,7 @@ import {
   DEVICE_RELAY_FEATURE_LIVE_SHARE,
   DEVICE_RELAY_LIVE_SHARE_DATA_FRAME_KIND,
   DEVICE_RELAY_LIVE_SHARE_MAX_PAYLOAD_BYTES,
+  DEVICE_RELAY_MAX_DATA_PAYLOAD_BYTES,
   DEVICE_RELAY_CONNECT_PATH,
   DEVICE_RELAY_SHUTDOWN_REASON,
   DEVICE_RELAY_MIN_DATA_PAYLOAD_BYTES,
@@ -59,6 +60,11 @@ import {
   type RevocationMatch,
   type RevocationPullOptions,
 } from './revocations';
+import {
+  COMPUTER_CONNECTED_BYTES,
+  createComputerConnectedNotice,
+  type ComputerConnectedOptions,
+} from './computer-connected';
 import { deviceIdForPublicKey, verifyDeviceRelayToken } from './token';
 
 export const DEVICE_RELAY_HEALTH_PATH = '/healthz';
@@ -140,6 +146,11 @@ export interface DeviceRelayServerOptions {
    * revoked viewer's socket closes promptly.
    */
   liveShareEnabled?: boolean;
+  /**
+   * Where to tell the web app that a controllable computer registered
+   * (CAN-10425). Unset, the relay sends nothing.
+   */
+  computerConnected?: ComputerConnectedOptions;
 }
 
 export interface DeviceRelayServer {
@@ -341,6 +352,10 @@ export async function createDeviceRelayServer(
           LIVE_SHARE_GRANT_REVOCATIONS,
         )
       : null;
+  const computerConnected =
+    options.computerConnected === undefined
+      ? null
+      : createComputerConnectedNotice(options.computerConnected, logger);
   const memoryBudgetBytes =
     options.memoryBudgetBytes ?? DEFAULT_DEVICE_RELAY_MEMORY_BUDGET_BYTES;
   const limits = resolveDeviceRelayLimits(
@@ -357,7 +372,8 @@ export async function createDeviceRelayServer(
     },
     // The revoked-token lists are held beside the connection buffers.
     (revocationList === null ? 0 : REVOCATION_LIST_BYTES) +
-      (grantRevocationList === null ? 0 : REVOCATION_LIST_BYTES),
+      (grantRevocationList === null ? 0 : REVOCATION_LIST_BYTES) +
+      (computerConnected === null ? 0 : COMPUTER_CONNECTED_BYTES),
   );
   const helloTimeoutMs = options.helloTimeoutMs ?? DEFAULT_HELLO_TIMEOUT_MS;
   const maxMissedPongs = options.maxMissedPongs ?? DEFAULT_MAX_MISSED_PONGS;
@@ -951,6 +967,13 @@ export async function createDeviceRelayServer(
     });
     for (const peer of peerDevices) connection.announced.add(peer.deviceId);
     broadcastToPeers(session, { type: 'peer.online', peer: session.device });
+    // The token's kind, not the hello's: web's own presence reads and pooled
+    // sessions are hosted or browser and never accept remote control.
+    if (
+      deviceKindOrDefault(connection.claims) === 'desktop' &&
+      session.device.acceptsRemoteControl
+    )
+      computerConnected?.connected(session.userId);
     if (servesLiveShare(connection)) introduceHost(connection, session);
     logger.info('device relay device connected', {
       deviceId,
@@ -1126,7 +1149,8 @@ export async function createDeviceRelayServer(
       : null;
     if (
       frame === null ||
-      frame.payload.byteLength < DEVICE_RELAY_MIN_DATA_PAYLOAD_BYTES
+      frame.payload.byteLength < DEVICE_RELAY_MIN_DATA_PAYLOAD_BYTES ||
+      frame.payload.byteLength > DEVICE_RELAY_LIVE_SHARE_MAX_PAYLOAD_BYTES
     ) {
       replyError(connection, 'invalid_message', 'Malformed data frame.');
       return;
@@ -1170,9 +1194,12 @@ export async function createDeviceRelayServer(
       return;
     }
     const frame = decodeDeviceRelayDataFrame(data);
+    // While live share is on the socket takes a host's larger frames, so an
+    // ordinary one is held to its own limit here.
     if (
       frame === null ||
-      frame.payload.byteLength < DEVICE_RELAY_MIN_DATA_PAYLOAD_BYTES
+      frame.payload.byteLength < DEVICE_RELAY_MIN_DATA_PAYLOAD_BYTES ||
+      frame.payload.byteLength > DEVICE_RELAY_MAX_DATA_PAYLOAD_BYTES
     ) {
       replyError(connection, 'invalid_message', 'Malformed data frame.');
       return;
@@ -1634,6 +1661,7 @@ export async function createDeviceRelayServer(
     clearInterval(connectionCounts);
     revocationList?.stop();
     grantRevocationList?.stop();
+    computerConnected?.stop();
     webSocketServer.close();
     throw error;
   }
@@ -1654,6 +1682,7 @@ export async function createDeviceRelayServer(
     clearInterval(connectionCounts);
     revocationList?.stop();
     grantRevocationList?.stop();
+    computerConnected?.stop();
     const open = Array.from(connections);
     const allClosed = Promise.all(
       open.map(

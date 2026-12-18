@@ -2,6 +2,7 @@
 title: 'Open Unstoppable Code when you sign in'
 description: 'Turn on launch-at-login in the desktop app so Unstoppable Code opens on its own when you sign in to your Mac or Windows PC.'
 date: 2026-12-08
+updated: 2026-12-17
 author: mike-standing
 category: getting-started
 keywords:
@@ -19,14 +20,14 @@ Have the Unstoppable Code desktop app open on its own each time you sign in to y
 
 ## Before you start
 
-- The setting lives in the desktop app. It does not appear on Linux.
+- **macOS and Windows only.** The setting is in the desktop app and does not appear on Linux.
 - It is per user on this computer. Sign in with the account you want the app to open for.
 
 ## Turn it on
 
 1. Open **Settings** from the gear next to your name in the sidebar.
 2. In Settings, select **Advanced**, then find **This computer**.
-3. Turn on the launch-at-login switch in that group. Your choice saves right away.
+3. Turn on **Open Unstoppable Code when you log in to your Mac** (on Windows, **Open Unstoppable Code when you log in to Windows**). Your choice saves right away.
 
 To turn it off later, open the same page and turn the switch off.
 
@@ -39,4 +40,4 @@ To turn it off later, open the same page and turn the switch off.
 
 ## Next steps
 
-Once the app opens at sign-in, [log in to your account](/support/accounts-and-billing/sign-in-to-your-account), then [start your first project](/support/getting-started/start-your-first-project).
+Once the app opens at sign-in, [sign in to your account](/support/accounts-and-billing/sign-in-to-your-account), then [start your first project](/support/getting-started/start-your-first-project).

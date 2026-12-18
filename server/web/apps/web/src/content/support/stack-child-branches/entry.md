@@ -2,6 +2,7 @@
 title: 'Stack child branches under their parent'
 description: 'Nest a worktree under the one its branch came from with Stack child branches in Settings > Git. Turn it off to see every worktree in a flat sidebar list.'
 date: 2026-12-12
+updated: 2026-12-17
 author: mike-standing
 category: projects-and-repos
 keywords:
@@ -15,18 +16,20 @@ heroImage: /support/projects-and-repos/stack-child-branches/hero.png
 draft: false
 ---
 
-Stacking groups related worktrees in the sidebar.
+Stacking groups related worktrees in the sidebar. A worktree is a separate copy of your repository on its own branch. When you build one change on top of another, such as a follow-up branch made from a feature branch, stacking nests the follow-up under the feature so you can see which work depends on which.
 
 ## Before you start
 
-- Open the Unstoppable Code desktop app and open a project with more than one worktree.
-- The setting is saved per computer and applies to every project you open.
+- **Desktop app only.** The setting is saved per computer.
+- **Code projects only.** Work projects don't use worktrees.
+- Open a project with more than one worktree.
+- The setting applies to every project you open.
 
 ## Turn stacking on or off
 
 1. Open **Settings** and select **Git**.
 2. Scroll to the **Repositories and branches** section.
-3. Turn **Stack child branches** on to nest children under their parent. Prefer a flat list? Turn stacking off.
+3. **Stack child branches** is on by default, which nests children under their parent. Prefer a flat list? Turn it off.
 
 ## When a worktree counts as a child
 

@@ -12,6 +12,10 @@ import {
   defineCanopyQueryRegistry,
 } from '../../definitions';
 import {
+  REMOTE_CONTROL_PR_MERGE_QUEUE_PHASES,
+  REMOTE_CONTROL_PULL_REQUEST_CHECK_EXECUTION_STATES,
+} from '../../../remote-control/shell';
+import {
   inherentOperationErrorSchema,
   keyedOperationErrorSchema,
 } from '../shared';
@@ -111,6 +115,8 @@ export const ArchiveChatGetParamsSchema = z.strictObject({
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
 
+export type ArchiveChatGetParams = z.output<typeof ArchiveChatGetParamsSchema>;
+
 export const ArchiveChatGetResultSchema = z.strictObject({
   workspaceId: ID,
   archiveId: ID,
@@ -120,6 +126,64 @@ export const ArchiveChatGetResultSchema = z.strictObject({
   messages: z.array(ArchiveChatMessageSchema),
 });
 export type ArchiveChatGetResult = z.output<typeof ArchiveChatGetResultSchema>;
+
+const CHECKS = z.enum(['passing', 'failing', 'pending', 'neutral', 'none']);
+const COUNT = z.number().int().nonnegative();
+const TEXT = z.string();
+const LABEL = { name: TEXT, color: TEXT, description: TEXT.nullable() };
+const CHECK = {
+  name: TEXT,
+  status: CHECKS,
+  executionState: z.enum(REMOTE_CONTROL_PULL_REQUEST_CHECK_EXECUTION_STATES),
+  detailsUrl: TEXT.nullable(),
+};
+const QUEUE = {
+  required: z.boolean(),
+  inQueue: z.boolean(),
+  position: z.number().int().nullable(),
+  phase: z.enum(REMOTE_CONTROL_PR_MERGE_QUEUE_PHASES),
+  estimatedSecondsToMerge: z.number(),
+  observedAt: TEXT,
+};
+
+/** A branch's pull request as GitHub reports it now: the desktop's `PrStatusData`. */
+export const ArchivePullRequestStatusSchema = z.strictObject({
+  prNumber: z.number().int().positive(),
+  prUrl: TEXT,
+  state: z.enum(['open', 'closed', 'merged', 'draft']),
+  title: TEXT,
+  checkStatus: CHECKS,
+  checkDetails: z.array(
+    z.strictObject(CHECK).partial({ executionState: true }),
+  ),
+  reviewStatus: z.enum(['approved', 'changes_requested', 'pending', 'none']),
+  reviewers: z.array(
+    z.strictObject({
+      login: TEXT,
+      state: z.enum(['approved', 'changes_requested', 'pending']),
+    }),
+  ),
+  hasConflicts: z.boolean(),
+  commentCount: COUNT,
+  updatedAt: TEXT,
+  ...z
+    .object({
+      headSha: TEXT,
+      body: TEXT,
+      labels: z.array(z.strictObject(LABEL)),
+      mergeable: z.boolean().nullable(),
+      mergeableState: TEXT.nullable(),
+      unresolvedReviewThreadCount: COUNT,
+      mergeQueue: z.strictObject(QUEUE).partial(),
+      openedAt: TEXT,
+      mergedAt: TEXT,
+      baseRefName: TEXT,
+      additions: COUNT,
+      deletions: COUNT,
+      changedFiles: COUNT,
+    })
+    .partial().shape,
+});
 
 export const ArchiveContainerUpdateParamsSchema = z.strictObject({
   workspaceId: ID,
@@ -173,8 +237,9 @@ const BASE = {
 
 // Served by the desktop dispatcher over Electron main's archived containers
 // (CAN-6007), and by the web core over its retained items (CAN-6109). Like the
-// restore, they stay out of the shared registries; the daemon serves only
-// container.list, for Electron main's routed reads (CAN-4098).
+// restore, they stay out of the shared registries; the daemon serves
+// container.list (CAN-4098) and chat.get (CAN-9908) for Electron main's routed
+// reads.
 export const CORE_ARCHIVE_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   'core',
   {
@@ -203,6 +268,39 @@ export const CORE_ARCHIVE_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
     }),
   },
 );
+
+// Daemon only (CAN-9912): an archived worktree's pull requests, live from
+// GitHub. The web core keeps no branches and answers capability_unavailable.
+export const CORE_ARCHIVE_PULL_REQUEST_QUERY_DEFINITIONS =
+  defineCanopyQueryRegistry('core', {
+    'core.archive.container.pullRequests.refresh': defineCanopyQuery({
+      ...BASE,
+      idempotency: 'inherent',
+      requiredGrants: [ARCHIVE_GRANTS.read],
+      params: z.strictObject({
+        workspaceId: ID,
+        archiveId: ID,
+        _meta: CanopyQueryRequestMetadataSchema.optional(),
+      }),
+      result: z.strictObject({
+        workspaceId: ID,
+        archiveId: ID,
+        repos: z.array(
+          z.strictObject({
+            repoId: ID,
+            repoName: TEXT,
+            status: ArchivePullRequestStatusSchema.nullable(),
+          }),
+        ),
+        fetchedAt: TIMESTAMP,
+      }),
+      error: inherentOperationErrorSchema([
+        'core.archive.workspace.invalid',
+        'core.archive.container.notFound',
+        FOREIGN_AUTHORITY,
+      ]),
+    }),
+  });
 
 export const CORE_ARCHIVE_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {

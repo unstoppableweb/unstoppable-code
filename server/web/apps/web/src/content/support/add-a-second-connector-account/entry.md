@@ -1,29 +1,53 @@
 ---
 title: 'Add a second account to a connector'
-description: 'Connect another account to a supported MCP server, name each account, and choose which account to use by default.'
+description: 'Connect another account to a supported MCP server, make sure the right account signs in, name each account, and choose the default.'
 date: '2026-12-01'
+updated: 2026-12-17
 author: 'drew-steadman'
 category: 'agents-and-models'
+keywords:
+  - add another account
+  - second linear workspace
+  - connector uses the wrong account
+  - switch connector account
+  - default connector account
 heroImage: '/support/agents-and-models/add-a-second-connector-account/hero.png'
 draft: false
 ---
 
-Connect a second account to use the same supported connector for work and personal sign-ins. Name both accounts. You can then choose a default.
+Connect a second account to the same supported connector, such as a work account and a personal one. Each account gets a name you choose, and one of them is the default.
 
 ## Before you start
 
-Use the desktop app, version 1.24.0 or later. Start with a supported connector that already has an account connection. You’ll need access to the second account in your browser.
+- Use the desktop app, with a supported connector that already has an account connection.
+- Many services let you choose an account when their sign-in page opens. If yours doesn't, it connects whichever account your default browser is signed in to. So sign in to the second account there first, and sign out of the first if the service has no account switcher. The app doesn't show which account or workspace was used.
 
-## Connect and label the account
+## Connect and name the account
 
-1. Open **Customize** → **MCP servers** to find the connector you already connected.
-2. Under **Accounts**, select **Add account**.
-3. Finish signing in to the second account in your browser. Check the service’s account name before authorizing the connection.
-4. Return to Unstoppable Code. Open the new account row’s menu and select **Rename**. Give it a name you can recognize.
-5. To change the default, open that account’s menu and select **Make default**. Check which row now appears first.
+1. Select **Customize** in the sidebar, go to **MCP servers**, and open the connector.
+2. Under **Accounts**, select **Add another account**.
+3. Under **Account name**, enter a name you'll recognize, such as the workspace name, and select **Continue**.
+4. Your default browser opens the service's sign-in page. Check the account or workspace name on the page before you allow access.
+5. Return to Unstoppable Code. The new account appears under **Accounts**.
 
-## If you can’t add the account
+New chats use the default account unless a project or chat picks another. To change the default, open an account's menu and select **Make default**. To change a name, select **Rename**.
 
-Finish any pending sign-in in your browser before trying to add another. If **Add account** is missing, check whether the connector already has an account connection. A supported connector with only a device connection may offer **Add a cloud account**, which lets you sign in before you try to add another account. Some connectors are desktop-only.
+## Choose which account to use
 
-[Unstoppable Code release notes](/changelog) · [Connect an MCP server](/support/agents-and-models/connect-an-mcp-server)
+- **Projects and chats.** Each account is listed by its name wherever you pick plugins and servers, such as a project's **Plugins** settings. Pick the one you want.
+- **Scheduled workflows and workflow steps.** A scheduled workflow, or a workflow step that sends a message, shows **Send as** for each connector where you have more than one account. Choose the account there. A scheduled run never falls back to the default account, and a run stops if its account was removed.
+
+## If the wrong account connected
+
+If the new account turns out to be one you already had, open its menu and select **Remove…**, then **Remove account**. Its sign-in is deleted, and projects and chats set to use it stop using it. If it was the default, another account becomes the default. Removing it doesn't take back the access you approved at the service; do that in the service's own settings if you want to.
+
+In your browser, sign out of that account at the service and sign in to the one you want. Then select **Add another account** again.
+
+## If you can't add the account
+
+- Finish any sign-in that is still waiting. Until it finishes, **Accounts** asks you to finish signing in to the new account in your browser, or to remove it to cancel.
+- If **Add another account** is missing and the connector only has a connection on this device, select **Add a cloud account** to add its first account connection. Some connectors are available only on this device.
+
+## Next steps
+
+- [Connect an MCP server](/support/agents-and-models/connect-an-mcp-server)

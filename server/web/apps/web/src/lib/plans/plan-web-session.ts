@@ -15,7 +15,9 @@ import { ensurePersonalOrganization } from '@/lib/teams/personal-organization';
 import { prisma } from '@/lib/prisma';
 import {
   getFreshSessionUser,
+  hasSatisfiedTwoFactorGate,
   type CurrentAccountUser,
+  type CurrentSessionUser,
 } from '@/lib/account/auth-gate-service';
 import type { CurrentCanopyApiUser } from '@/lib/canopy-api-auth';
 import { projectUserOrganizationContext } from '@/lib/account/user-organization-context';
@@ -72,6 +74,54 @@ export async function getCanopyApiUserForWebSession(
   }
 
   return getCanopyApiUserById(sessionUser.id);
+}
+
+/**
+ * A server action's viewer, checked in the protected route's order (CAN-10454):
+ * - `signed-out`: no session, or one `getCanopyApiUserForWebSession` refuses
+ *   (not ACTIVE, a guest, or a row it can no longer load). `sessionUser` is the
+ *   session that was read, if any, for callers that tell those apart.
+ * - `two-factor-required`: an active account whose two-factor proof is still
+ *   pending. The action reads and writes nothing, and the client reloads into
+ *   the protected route's verify step.
+ * - `ok`: the viewer, with the session it was resolved from.
+ */
+export type GatedWebSessionViewer =
+  | {
+      readonly status: 'signed-out';
+      readonly sessionUser: CurrentSessionUser | null;
+    }
+  | { readonly status: 'two-factor-required' }
+  | {
+      readonly status: 'ok';
+      readonly user: CurrentCanopyApiUser;
+      readonly sessionUser: CurrentSessionUser;
+    };
+
+/**
+ * {@link getCanopyApiUserForWebSession} plus the two-factor step-up, for
+ * server actions: the session is read once, then the account (ACTIVE, not a
+ * guest), then the two-factor proof, as `gateProtectedRoute` checks them. The
+ * bridge itself stays without the step-up: it also serves API routes and pages
+ * whose answers must not change (CAN-10454).
+ */
+export async function resolveGatedWebSessionViewer(
+  requestOrHeaders: Request | Headers,
+): Promise<GatedWebSessionViewer> {
+  const sessionUser = await getFreshSessionUser(requestOrHeaders);
+  if (!sessionUser) {
+    return { status: 'signed-out', sessionUser: null };
+  }
+  const user = await getCanopyApiUserForWebSession(requestOrHeaders, {
+    sessionUser,
+  });
+  if (!user) {
+    return { status: 'signed-out', sessionUser };
+  }
+  if (!hasSatisfiedTwoFactorGate({ requestOrHeaders, user: sessionUser })) {
+    return { status: 'two-factor-required' };
+  }
+  return { status: 'ok', user, sessionUser };
 }
 
 /**

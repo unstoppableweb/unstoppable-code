@@ -224,6 +224,7 @@ export const BACKGROUND_SERVICE_LAUNCH_OPERATIONS = [
 export const BACKGROUND_SERVICE_LAUNCH_PRIVACY_CAUSES = [
   'foreign_trustee',
   'foreign_owner',
+  'elevated_default_owner',
   'null_dacl',
   'broad_mode',
   'extended_acl',

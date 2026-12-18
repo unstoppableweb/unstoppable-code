@@ -158,6 +158,7 @@ import {
   IconGlobe2,
   IconHammer2,
   IconHistory,
+  IconHourglass,
   IconImages1,
   IconInputForm,
   IconKanbanView,
@@ -314,6 +315,18 @@ export type AppIconProps = Omit<SVGProps<SVGSVGElement>, 'strokeWidth'> & {
 type AppGlyph = ComponentType<AppIconBaseProps>;
 export type AppIcon = (props: AppIconProps) => JSX.Element;
 
+/** Each app icon's artwork, for a renderer that runs no hooks. */
+const ICON_GLYPHS = new WeakMap<object, AppGlyph>();
+
+/**
+ * The artwork behind an app icon: the same SVG without the sizing wrapper,
+ * whose hooks a server-side renderer outside React's own can't run (the
+ * cloud's Bot icon pictures, CAN-10458). Undefined for an adapted logo.
+ */
+export function appIconGlyph(icon: object): AppGlyph | undefined {
+  return ICON_GLYPHS.get(icon);
+}
+
 /**
  * A step resolves to its pixels and exact-size flag. With no size, width or
  * height (`unsizedDefault` set), the icon's default decides the flag; a
@@ -399,6 +412,7 @@ function createAppIcon(Glyph: AppGlyph): AppIcon {
     );
   }
 
+  ICON_GLYPHS.set(AppIcon, Glyph);
   return AppIcon;
 }
 
@@ -613,6 +627,8 @@ export const GraphIcon = /* @__PURE__ */ createAppIcon(IconAgents);
 export const Hammer2Icon = /* @__PURE__ */ createAppIcon(IconHammer2);
 export const HookIcon = /* @__PURE__ */ createAppIcon(IconWebhooks);
 export const HistoryIcon = /* @__PURE__ */ createAppIcon(IconHistory);
+/** A Bot task waiting for a free slot (CAN-10389). */
+export const HourglassIcon = /* @__PURE__ */ createAppIcon(IconHourglass);
 export const InfoIcon = /* @__PURE__ */ createAppIcon(IconCircleInfo);
 /** Success: a checkmark in the info icon's ring, for the notice family. */
 export const CircleCheckIcon = /* @__PURE__ */ createAppIcon(IconCircleCheck);
@@ -959,7 +975,8 @@ export const SparkleIcon = /* @__PURE__ */ createAppIcon(IconSparkle);
 /**
  * A Bot's mode (CAN-10158), as Sergii picked them in the CAN-10149
  * prototype: Lucide `book-search`, `person-walking-stick`, `person-walking`
- * and `cpu-ai`, unmodified. Autopilot is drawn in the danger tone.
+ * and `cpu-ai`, unmodified. The chat-header badge draws Autopilot in the
+ * danger tone; offers and the picker draw it in the accent (CAN-10414).
  */
 export const BotModeReadOnlyIcon =
   /* @__PURE__ */ createAppIcon(IconBotModeReadOnly);

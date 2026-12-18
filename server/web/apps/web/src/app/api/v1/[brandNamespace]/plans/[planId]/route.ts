@@ -1,3 +1,4 @@
+import { planCommentPage } from '@/lib/plans/plan-comment-page';
 import { v1Route } from '@/lib/observability/api-route';
 import { getCurrentCanopyApiUser } from '@/lib/canopy-api-auth';
 import { requireBrandForRoute } from '@/lib/brand';
@@ -29,7 +30,13 @@ export const GET = v1Route(
 
     const { planId } = await params;
     try {
-      return Response.json(await getSharedPlan(authResult.user, planId));
+      const plan = await getSharedPlan(authResult.user, planId);
+      const query = new URL(request.url).searchParams;
+      return Response.json(
+        query.get('view') === 'comments'
+          ? planCommentPage(plan.commentThreads, query.get('cursor'))
+          : plan,
+      );
     } catch (error) {
       const response = serializePlanError(error);
       if (response) return response;

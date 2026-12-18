@@ -972,31 +972,31 @@ Version: 0.4.0
 License: MIT
 
 @better-auth/core
-Version: 1.7.15
+Version: 1.7.16
 License: MIT
 
 @better-auth/drizzle-adapter
-Version: 1.7.15
+Version: 1.7.16
 License: MIT
 
 @better-auth/kysely-adapter
-Version: 1.7.15
+Version: 1.7.16
 License: MIT
 
 @better-auth/memory-adapter
-Version: 1.7.15
+Version: 1.7.16
 License: MIT
 
 @better-auth/mongo-adapter
-Version: 1.7.15
+Version: 1.7.16
 License: MIT
 
 @better-auth/prisma-adapter
-Version: 1.7.15
+Version: 1.7.16
 License: MIT
 
 @better-auth/telemetry
-Version: 1.7.15
+Version: 1.7.16
 License: MIT
 
 @better-auth/utils
@@ -1339,104 +1339,208 @@ License: MIT
 Version: 0.35.5
 License: Apache-2.0
 
+@img/sharp-darwin-arm64
+Version: 0.35.6
+License: Apache-2.0
+
 @img/sharp-darwin-x64
 Version: 0.35.5
+License: Apache-2.0
+
+@img/sharp-darwin-x64
+Version: 0.35.6
 License: Apache-2.0
 
 @img/sharp-freebsd-wasm32
 Version: 0.35.5
 License: Apache-2.0
 
+@img/sharp-freebsd-wasm32
+Version: 0.35.6
+License: Apache-2.0
+
 @img/sharp-libvips-darwin-arm64
 Version: 1.3.4
+License: LGPL-3.0-or-later
+
+@img/sharp-libvips-darwin-arm64
+Version: 1.3.5
 License: LGPL-3.0-or-later
 
 @img/sharp-libvips-darwin-x64
 Version: 1.3.4
 License: LGPL-3.0-or-later
 
+@img/sharp-libvips-darwin-x64
+Version: 1.3.5
+License: LGPL-3.0-or-later
+
 @img/sharp-libvips-linux-arm64
 Version: 1.3.4
+License: LGPL-3.0-or-later
+
+@img/sharp-libvips-linux-arm64
+Version: 1.3.5
 License: LGPL-3.0-or-later
 
 @img/sharp-libvips-linux-arm
 Version: 1.3.4
 License: LGPL-3.0-or-later
 
+@img/sharp-libvips-linux-arm
+Version: 1.3.5
+License: LGPL-3.0-or-later
+
 @img/sharp-libvips-linux-ppc64
 Version: 1.3.4
+License: LGPL-3.0-or-later
+
+@img/sharp-libvips-linux-ppc64
+Version: 1.3.5
 License: LGPL-3.0-or-later
 
 @img/sharp-libvips-linux-riscv64
 Version: 1.3.4
 License: LGPL-3.0-or-later
 
+@img/sharp-libvips-linux-riscv64
+Version: 1.3.5
+License: LGPL-3.0-or-later
+
 @img/sharp-libvips-linux-s390x
 Version: 1.3.4
+License: LGPL-3.0-or-later
+
+@img/sharp-libvips-linux-s390x
+Version: 1.3.5
 License: LGPL-3.0-or-later
 
 @img/sharp-libvips-linux-x64
 Version: 1.3.4
 License: LGPL-3.0-or-later
 
+@img/sharp-libvips-linux-x64
+Version: 1.3.5
+License: LGPL-3.0-or-later
+
 @img/sharp-libvips-linuxmusl-arm64
 Version: 1.3.4
+License: LGPL-3.0-or-later
+
+@img/sharp-libvips-linuxmusl-arm64
+Version: 1.3.5
 License: LGPL-3.0-or-later
 
 @img/sharp-libvips-linuxmusl-x64
 Version: 1.3.4
 License: LGPL-3.0-or-later
 
+@img/sharp-libvips-linuxmusl-x64
+Version: 1.3.5
+License: LGPL-3.0-or-later
+
 @img/sharp-linux-arm64
 Version: 0.35.5
+License: Apache-2.0
+
+@img/sharp-linux-arm64
+Version: 0.35.6
 License: Apache-2.0
 
 @img/sharp-linux-arm
 Version: 0.35.5
 License: Apache-2.0
 
+@img/sharp-linux-arm
+Version: 0.35.6
+License: Apache-2.0
+
 @img/sharp-linux-ppc64
 Version: 0.35.5
+License: Apache-2.0
+
+@img/sharp-linux-ppc64
+Version: 0.35.6
 License: Apache-2.0
 
 @img/sharp-linux-riscv64
 Version: 0.35.5
 License: Apache-2.0
 
+@img/sharp-linux-riscv64
+Version: 0.35.6
+License: Apache-2.0
+
 @img/sharp-linux-s390x
 Version: 0.35.5
+License: Apache-2.0
+
+@img/sharp-linux-s390x
+Version: 0.35.6
 License: Apache-2.0
 
 @img/sharp-linux-x64
 Version: 0.35.5
 License: Apache-2.0
 
+@img/sharp-linux-x64
+Version: 0.35.6
+License: Apache-2.0
+
 @img/sharp-linuxmusl-arm64
 Version: 0.35.5
+License: Apache-2.0
+
+@img/sharp-linuxmusl-arm64
+Version: 0.35.6
 License: Apache-2.0
 
 @img/sharp-linuxmusl-x64
 Version: 0.35.5
 License: Apache-2.0
 
+@img/sharp-linuxmusl-x64
+Version: 0.35.6
+License: Apache-2.0
+
 @img/sharp-wasm32
 Version: 0.35.5
+License: Apache-2.0 AND LGPL-3.0-or-later AND MIT
+
+@img/sharp-wasm32
+Version: 0.35.6
 License: Apache-2.0 AND LGPL-3.0-or-later AND MIT
 
 @img/sharp-webcontainers-wasm32
 Version: 0.35.5
 License: Apache-2.0
 
+@img/sharp-webcontainers-wasm32
+Version: 0.35.6
+License: Apache-2.0
+
 @img/sharp-win32-arm64
 Version: 0.35.5
+License: Apache-2.0 AND LGPL-3.0-or-later
+
+@img/sharp-win32-arm64
+Version: 0.35.6
 License: Apache-2.0 AND LGPL-3.0-or-later
 
 @img/sharp-win32-ia32
 Version: 0.35.5
 License: Apache-2.0 AND LGPL-3.0-or-later
 
+@img/sharp-win32-ia32
+Version: 0.35.6
+License: Apache-2.0 AND LGPL-3.0-or-later
+
 @img/sharp-win32-x64
 Version: 0.35.5
+License: Apache-2.0 AND LGPL-3.0-or-later
+
+@img/sharp-win32-x64
+Version: 0.35.6
 License: Apache-2.0 AND LGPL-3.0-or-later
 
 @isaacs/cliui
@@ -1548,39 +1652,87 @@ Version: 0.1.100
 License: MIT
 
 @next/env
-Version: 16.4.5
+Version: 16.5.2
+License: MIT
+
+@next/safe-image-optimization-darwin-arm64
+Version: 0.0.5
+License: MIT
+
+@next/safe-image-optimization-darwin-x64
+Version: 0.0.5
+License: MIT
+
+@next/safe-image-optimization-freebsd-wasm
+Version: 0.0.5
+License: MIT
+
+@next/safe-image-optimization-linux-arm64-gnu
+Version: 0.0.5
+License: MIT
+
+@next/safe-image-optimization-linux-arm64-musl
+Version: 0.0.5
+License: MIT
+
+@next/safe-image-optimization-linux-riscv64-gnu
+Version: 0.0.5
+License: MIT
+
+@next/safe-image-optimization-linux-x64-gnu
+Version: 0.0.5
+License: MIT
+
+@next/safe-image-optimization-linux-x64-musl
+Version: 0.0.5
+License: MIT
+
+@next/safe-image-optimization-webcontainers-wasm
+Version: 0.0.5
+License: MIT
+
+@next/safe-image-optimization-win32-arm64-msvc
+Version: 0.0.5
+License: MIT
+
+@next/safe-image-optimization-win32-x64-msvc
+Version: 0.0.5
+License: MIT
+
+@next/safe-image-optimization
+Version: 0.0.5
 License: MIT
 
 @next/swc-darwin-arm64
-Version: 16.4.5
+Version: 16.5.2
 License: MIT
 
 @next/swc-darwin-x64
-Version: 16.4.5
+Version: 16.5.2
 License: MIT
 
 @next/swc-linux-arm64-gnu
-Version: 16.4.5
+Version: 16.5.2
 License: MIT
 
 @next/swc-linux-arm64-musl
-Version: 16.4.5
+Version: 16.5.2
 License: MIT
 
 @next/swc-linux-x64-gnu
-Version: 16.4.5
+Version: 16.5.2
 License: MIT
 
 @next/swc-linux-x64-musl
-Version: 16.4.5
+Version: 16.5.2
 License: MIT
 
 @next/swc-win32-arm64-msvc
-Version: 16.4.5
+Version: 16.5.2
 License: MIT
 
 @next/swc-win32-x64-msvc
-Version: 16.4.5
+Version: 16.5.2
 License: MIT
 
 @noble/ciphers
@@ -1896,7 +2048,7 @@ Version: 9.9.0
 License: MIT
 
 @swc/helpers
-Version: 0.5.23
+Version: 0.5.24
 License: Apache-2.0
 
 @tanstack/react-virtual
@@ -2320,11 +2472,11 @@ Version: 2.10.0
 License: Apache-2.0
 
 better-auth
-Version: 1.7.15
+Version: 1.7.16
 License: MIT
 
 better-call
-Version: 1.4.4
+Version: 1.4.5
 License: MIT
 
 better-result
@@ -3748,7 +3900,7 @@ Version: 0.4.6
 License: MIT
 
 next
-Version: 16.4.5
+Version: 16.5.2
 License: MIT
 
 node-addon-api
@@ -4239,6 +4391,10 @@ semver
 Version: 7.8.5
 License: ISC
 
+semver
+Version: 7.8.6
+License: ISC
+
 server-only
 Version: 0.0.1
 License: MIT
@@ -4257,6 +4413,10 @@ License: MIT
 
 sharp
 Version: 0.35.5
+License: Apache-2.0
+
+sharp
+Version: 0.35.6
 License: Apache-2.0
 
 shebang-command

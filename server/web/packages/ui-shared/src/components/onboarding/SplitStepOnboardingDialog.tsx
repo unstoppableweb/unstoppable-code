@@ -12,6 +12,7 @@ import { DialogModal } from '../../primitives/DialogModal';
 import { Heading } from '../../primitives/Heading';
 import { OverlayScrollArea } from '../../primitives/OverlayScrollArea';
 import { HAIRLINE_INSET_RING_CLASS } from '../../lib/row-chips';
+import { REPLAY_MASK_CLASS } from '../../lib/replay-privacy';
 import { formatShortcut } from '../../lib/shortcuts';
 import { CtaLabel } from './CtaLabel';
 import {
@@ -62,8 +63,15 @@ export interface OnboardingStepView {
   readonly index: number;
   readonly count: number;
   readonly title: string;
+  /**
+   * The title is a name the person typed (the Orchestrator's): session
+   * replay masks it.
+   */
+  readonly privateTitle?: boolean;
+  /** A short line right under the title, such as the bot's role. */
+  readonly subtitle?: string;
   readonly description: string;
-  /** The mark over the title: the brand's, or an open agent's. */
+  /** The mark over the title: the brand's, a step's own, or an agent's. */
   readonly mark: ReactNode;
   /** More under the description, such as the welcome step's points. */
   readonly detail?: ReactNode;
@@ -513,8 +521,15 @@ export function SplitStepOnboardingDialog({
                 className={`flex max-w-91 flex-col gap-2 pt-8 [&_h1]:text-pretty ${STEP_ENTER_CLASS}`}
               >
                 <Heading id={titleId} level={1} variant="display">
-                  {step.title}
+                  {step.privateTitle === true ? (
+                    <span className={REPLAY_MASK_CLASS}>{step.title}</span>
+                  ) : (
+                    step.title
+                  )}
                 </Heading>
+                {step.subtitle !== undefined && (
+                  <p className="text-s fg-tertiary">{step.subtitle}</p>
+                )}
                 {step.description !== '' && (
                   <p className="pt-1 text-s fg-secondary text-pretty">
                     {step.description}

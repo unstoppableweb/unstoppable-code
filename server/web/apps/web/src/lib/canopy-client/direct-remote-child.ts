@@ -464,6 +464,11 @@ export interface DirectRemoteChildInput {
    */
   readonly suggestedBotsSupported?: () => boolean;
   /**
+   * Whether the computer's open session reads a custom Bot's triggers
+   * (`features.botTriggers`, CAN-10466), read at call time.
+   */
+  readonly botTriggersSupported?: () => boolean;
+  /**
    * Whether the computer's open session reads the schedules a chat archive
    * would break (`features.archiveScheduleImpact`), read at call time.
    */
@@ -534,6 +539,9 @@ export function createDirectRemoteChild(
     ...(input.suggestedBotsSupported === undefined
       ? {}
       : { suggestedBotsSupported: input.suggestedBotsSupported }),
+    ...(input.botTriggersSupported === undefined
+      ? {}
+      : { botTriggersSupported: input.botTriggersSupported }),
     openExternalUrl:
       input.openExternalUrl ??
       ((url) => {

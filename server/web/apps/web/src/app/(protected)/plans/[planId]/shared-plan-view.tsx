@@ -1,7 +1,13 @@
 'use client';
 
 import { DocumentProse } from '@canopy/ui-shared/components/Markdown';
-import { useCallback, useRef, useState, type JSX } from 'react';
+import {
+  useCallback,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type JSX,
+} from 'react';
 import { MessageSquare, RefreshCw } from 'lucide-react';
 import { SelectionCommentPopover } from './selection-comment-popover';
 import type {
@@ -111,6 +117,16 @@ export function SharedPlanView({
   // answers `notFound` swaps the plan for the empty state for good (CAN-5904).
   const [noLongerShared, setNoLongerShared] = useState(false);
   const noLongerSharedRef = useRef(false);
+  // A result that lands after the viewer left this view must not reload the
+  // page they navigated to (CAN-10296). A layout effect clears it in the
+  // navigation's commit; a passive cleanup would run too late.
+  const mountedRef = useRef(false);
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   // Stable across renders (only touches state setters), so callbacks that close
   // over it — `refetch`, anchor composer handlers, the child `onResult` — can
@@ -125,6 +141,13 @@ export function SharedPlanView({
       if (result.notFound === true) {
         noLongerSharedRef.current = true;
         setNoLongerShared(true);
+        return false;
+      }
+      // An expired 2FA proof (CAN-10296): reload, as the stream's 401 does, so
+      // the protected route asks the viewer to verify instead of showing a
+      // stale plan.
+      if (result.twoFactorRequired === true) {
+        if (mountedRef.current) window.location.reload();
         return false;
       }
       setError(result.error ?? "Couldn't add your comment.");

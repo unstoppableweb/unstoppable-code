@@ -2,6 +2,7 @@
 
 import type { JSX, ReactNode } from 'react';
 import { Dot } from '../../primitives/Badge';
+import { HourglassIcon } from '../../icons/AppIcons';
 import { StatusGlyph } from '../../primitives/StatusGlyph';
 import type { StatusGlyphState } from '../../lib/status-glyph';
 import { Button } from '../../primitives/Button';
@@ -18,7 +19,9 @@ import { REPLAY_BLOCK_CLASS } from '../../lib/replay-privacy';
  * background job of the agent does. `replied`: the turn ended and nothing is
  * known to run; the agent may come back. `done` and `failed` are real
  * terminal states (a workflow run). `started` and `queued` are what the
- * start receipt said when the host has nothing live to read.
+ * start receipt said when the host has nothing live to read. `held`: a Bot's
+ * task waiting for a free slot, before its first turn; `stopped`: the latest
+ * turn was stopped rather than finished (CAN-10389).
  */
 export type WorkCardStatus =
   | 'working'
@@ -28,7 +31,9 @@ export type WorkCardStatus =
   | 'needs-you'
   | 'failed'
   | 'started'
-  | 'queued';
+  | 'queued'
+  | 'held'
+  | 'stopped';
 
 const STATUS_LABEL: Record<WorkCardStatus, string> = {
   working: 'Working',
@@ -39,6 +44,8 @@ const STATUS_LABEL: Record<WorkCardStatus, string> = {
   failed: 'Failed',
   started: 'Started',
   queued: 'Queued',
+  held: 'Waiting',
+  stopped: 'Stopped',
 };
 
 /**
@@ -61,6 +68,9 @@ function statusGlyphState(
       return 'needs-you';
     case 'failed':
       return 'failed';
+    case 'stopped':
+      return 'cancelled';
+    case 'held':
     case 'started':
     case 'queued':
       return 'queued';
@@ -89,6 +99,11 @@ function WorkCardStatusBlock({
       <span className="flex size-3.5 items-center justify-center">
         {status === 'needs-you' ? (
           <Dot tone="attention" />
+        ) : status === 'held' ? (
+          // The same hourglass the task's sidebar row shows (CAN-10389).
+          <span className="inline-flex fg-tertiary">
+            <HourglassIcon size="sm" />
+          </span>
         ) : (
           <StatusGlyph
             state={statusGlyphState(status, unread)}

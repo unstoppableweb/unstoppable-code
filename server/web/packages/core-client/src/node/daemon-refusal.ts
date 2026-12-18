@@ -135,6 +135,7 @@ const RECOVERY_REFUSALS = [
 const PRIVACY_CAUSES = [
   'foreign_trustee',
   'foreign_owner',
+  'elevated_default_owner',
   'null_dacl',
   'broad_mode',
   'extended_acl',

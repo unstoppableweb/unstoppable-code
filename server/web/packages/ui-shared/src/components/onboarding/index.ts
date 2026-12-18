@@ -14,7 +14,9 @@ export {
 export { StepDots } from './StepDots';
 export { type OnboardingDirection } from './motion';
 export {
+  DEFAULT_BUBBLE_TUNING,
   RoleBubbles,
+  type BubbleTuning,
   type ChoiceBubble,
   type RoleBubblesProps,
 } from './RoleBubbles';
@@ -40,3 +42,8 @@ export {
   type OnboardingDataChoicesProps,
 } from './OnboardingDataChoices';
 export { CtaLabel } from './CtaLabel';
+export {
+  ONBOARDING_BOT_IDENTITY_LABELS,
+  OnboardingBotIdentity,
+  type OnboardingBotIdentityProps,
+} from './OnboardingBotIdentity';

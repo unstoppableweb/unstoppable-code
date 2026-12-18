@@ -15,6 +15,7 @@ import { DownloadIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { InstalledShareMenu } from '@/components/share/installed-share-menu';
 import { OpenInAppCta } from '@/components/share/open-in-app-cta';
 import { DESKTOP_APP_FALLBACK_WEB_PATH } from '@/lib/smart-links/registry';
+import type { UninstallShareActionResult } from '@/lib/marketplace/share-action-results';
 
 export interface PublicShareHeaderActionsProps {
   entity: DesktopShareDeepLinkEntity;
@@ -32,7 +33,7 @@ export interface PublicShareHeaderActionsProps {
   copyValue?: string;
   copyLabel?: string;
   /** Removes the saved copy; set with `hasSavedCopy`. */
-  uninstallAction?: () => Promise<boolean>;
+  uninstallAction?: () => Promise<UninstallShareActionResult>;
 }
 
 /**

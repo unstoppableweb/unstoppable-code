@@ -2,33 +2,35 @@
 title: 'AI credits and usage limits'
 description: 'Buy AI credits, bill a chat to credits, and choose what happens when you reach a Claude or Codex usage limit.'
 date: 2026-10-05
-updated: 2026-11-14
+updated: 2026-12-17
 author: aaron-quirk
 category: accounts-and-billing
 keywords:
-  - AI credits
   - buy AI credits
-  - Claude usage limit
-  - Codex usage limit
-  - resume after limit reset
+  - claude usage limit reached
+  - codex usage limit reached
+  - 5-hour or weekly limit
+  - rate limit resume after reset
+  - out of credits
 heroImage: /support/accounts-and-billing/ai-credits-and-usage-limits/hero.png
 draft: false
 ---
 
 AI credits are credits on your Unstoppable Code account. They pay for hosted models and can keep a chat going when your Claude or Codex usage limit runs out. This article explains how they work next to your own subscription and what to do when you reach a limit.
 
-## Two ways to pay for agents
+## Three ways to pay for agents
 
-Agents can run on your own subscription or on AI credits:
+Agents can run on your own subscription, on AI credits, or through an AI gateway:
 
 - Your own Claude or ChatGPT subscription. The provider sets your usage limits and resets them on its own schedule. See [Bring your own subscription](/products/bring-your-own-subscription).
 - AI credits on your Unstoppable Code account. Use them for hosted models, or to keep working when a provider limit runs out.
+- An AI gateway that you or your organization set up. The gateway bills its owner directly, so its models never use AI credits or your subscription's limits. See [Connect an AI gateway](/support/agents-and-models/connect-an-ai-gateway).
 
-Local models that you run with Ollama use neither.
+Local models that you run with Ollama use none of these.
 
 ## Buy AI credits
 
-Select **Buy credits** wherever the app offers it. If you're not signed in, the app asks you to log in first. It then opens billing, in **Settings** or in your browser. Finish the purchase in your browser, then return to the app. It picks up new credits shortly after they land. If it has not caught up, select **Check again**.
+Select **Buy credits** wherever the app offers it. If you're not signed in, the app asks you to sign in first. It then opens billing, in **Settings** or in your browser. Finish the purchase in your browser, then return to the app. It picks up new credits shortly after they land. If it has not caught up, select **Check again**.
 
 When credits you buy from a chat's usage-limit notice arrive, the chat switches to them if its model can use AI credits. A card above the message box confirms it, with a title such as "500 AI Credits added." Once the chat's next turn starts, the card reads **Using AI Credits**. After the chat continues on AI credits, select **Switch to subscription** on that card to go back to your subscription.
 
@@ -38,13 +40,13 @@ If you're part of an organization, your admin controls your spend quota. When it
 
 ## Check your usage
 
-Open the account menu in the sidebar and select **Usage**. The page shows the usage limits for each provider account and when they reset. When your account has an AI credits balance, it appears there too. The [controls and governance](/products/controls-and-governance) page shows what it tracks.
+Open the account menu in the sidebar and select **Usage**. The page shows the usage limits for each provider account and when they reset. When your account has an AI credits balance, it appears there too. AI gateway usage isn't shown, because the gateway bills its owner. For what each view counts, including Codex credits and the Multi-account proxy, see [Track usage and costs](/support/accounts-and-billing/track-usage-and-costs).
 
 ![The Usage page, which reads Limits for each account, with a Claude group and a Codex group, each showing the plan, usage bars and reset times for the 5-hour and 7-day windows, and the signed-in account with Change account](/support/accounts-and-billing/ai-credits-and-usage-limits/usage-page.png)
 
-**Settings** also shows an **AI Credits** row under **Models**, with a status of **Available**, **No spendable credits**, or **Unable to check**.
+When you're signed in, your balance is also on the **AI Credits** page in **Settings**, under **Balance**.
 
-In a personal chat paid for by AI credits, the composer also shows **{N} AI Credits**. Open that usage control to see the same balance in its **AI Credits** section. It refreshes after credit-funded turns. This is your whole personal wallet. A known zero still shows. Organization chats and balances that cannot be verified show no composer balance.
+In a personal chat paid for by AI credits, the composer also shows your balance, such as **500 AI Credits**. It refreshes after each turn on credits. Organization chats don't show it.
 
 ## Bill a chat to AI credits
 
@@ -54,20 +56,26 @@ While it's on, the picker hides models that AI credits can't pay for. If you hav
 
 ## When you reach a provider limit
 
-The chat shows **Claude usage limit reached** or **Codex usage limit reached** and tells you when your limit resets. You can wait, or keep going with another provider:
+The chat shows **Claude usage limit reached** or **Codex usage limit reached** and, when your provider says, when your limit resets. You can wait, or keep going with another provider:
 
-- **Resume at** followed by the reset time, such as **Resume at 3:00 PM**, to wait. The chat resumes automatically at that time. If the app can't find a reset time, it resumes the chat right away.
-- **Continue with** followed by a provider, such as **Continue with Codex**, when exactly one other provider can keep this chat going right now. The chat moves to that provider.
-- **Switch provider** to see every provider in a list: Claude, Codex, and credits on your Unstoppable Code account. Each row shows whether it's ready. Select **Use** to move the chat, or **Connect** to log in to a provider first. If a provider can't run the chat's model, its row names the model the chat continues on, and the app asks whether to switch this chat or start a new one.
+- To wait, select **Resume at** followed by the reset time, such as **Resume at 3:00 PM**. The chat resumes automatically at that time. If your provider doesn't say when the limit resets, the notice says so and offers **Resume when** followed by the provider, such as **Resume when Claude is back**. The app then checks your usage from time to time and resumes the chat once the limit clears. It stops checking after 7 days.
+- When exactly one other provider can run the chat right now, select **Continue**, then **Continue with** that provider, such as **Continue with Codex**. Select **Choose provider** in the same menu to see the full list instead.
+- Otherwise, select **Switch provider** to see every provider in a list: Claude, Codex, credits on your Unstoppable Code account, and any AI gateway you can use. Each row shows whether it's ready. Select **Continue** to move the chat, or **Connect** to sign in to a provider first. If a provider can't run the chat's model, its row names the model the chat continues on, and the app asks whether to switch this chat or start a new one.
+
+Resume works in your project chats. Orchestrator and Bot chats don't resume on their own: send a message after your limit resets to continue.
 
 When the chat moves to credits you already have, your interrupted message is sent again on credits right away. If you have no credits, the credits row offers **Buy credits**. When your credits arrive, the chat switches to them if its model can use them, and a card confirms it, such as "500 AI Credits added." Select **Continue** on that card to send your interrupted message again.
 
-The card also says how long the chat uses credits. When you choose credits for the chat, the card says **This chat stays on AI Credits until you switch back.** Your provider's limit resetting doesn't change that. To go back to your subscription, select **Switch to subscription** on the card, or turn off **Use AI Credits** in the chat's model menu. When the chat uses credits only until your limit resets, the card names the plan and time it goes back to instead, such as **Back to Claude Pro at 5:30 PM**.
+The card also says how long the chat uses credits. When you move the chat to credits from a limit notice and the reset time is known, the card names the plan and time the chat goes back to, such as **Back to Claude Pro at 5:30 PM**. When the reset time isn't known, it says **This chat stays on AI Credits until you switch back.** When you turned on **Use AI Credits** yourself, the chat stays on credits until you turn it off, and the card shows when your provider resets. To go back to your subscription at any time, select **Switch to subscription** on the card, or turn off **Use AI Credits** in the chat's model menu.
 
-To use credits automatically whenever you reach a provider limit, open **Settings**, select **Models**, and under **Usage limits** set **When a usage limit is reached** to **Use credits automatically**. Choose **Wait** to go back to waiting for your limit to reset.
+To use credits automatically whenever you reach a provider limit, sign in, open **Settings**, and select **AI Credits**. Under **Balance**, set **When a usage limit is reached** to **Use credits automatically**. Choose **Wait** to go back to waiting for your limit to reset. The setting applies to this computer. Claude chats on credits can't use claude.ai connectors.
+
+This setting covers only your own Claude or Codex sign-in. Chats that run through the [Multi-account proxy](/support/accounts-and-billing/use-several-subscription-accounts) never move to credits on their own. They wait for another proxy account instead.
 
 ## Related articles
 
 - To see what's free and what you might pay for, see [Is Unstoppable Code free?](/support/accounts-and-billing/is-unstoppable-code-free).
 - To connect or change a provider account, see [Connect your AI models](/support/agents-and-models/connect-claude-codex-or-a-local-model).
-- To log in or create an account, see [Log in to your account](/support/accounts-and-billing/sign-in-to-your-account).
+- To sign in or create an account, see [Log in to your account](/support/accounts-and-billing/sign-in-to-your-account).
+- To see your limits, credits, and costs in one place, see [Track usage and costs](/support/accounts-and-billing/track-usage-and-costs).
+- If a long chat stops with "AI Credits request exceeded the size limit.", see [AI gateway limits, context windows, and caching](/support/agents-and-models/ai-gateway-limits-context-windows-and-caching).

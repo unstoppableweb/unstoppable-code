@@ -47,7 +47,7 @@ Agent of Empires does not document a bundled local-model path in the pinned READ
 
 ## Team pricing and admin tools
 
-Unstoppable Code lets you create a team from Personal, bring projects into it and invite teammates by email. Organization admins can manage spend from inside the app. There is no per-seat price for the desktop app itself in the public pricing help, so a team's bill is still the model work each teammate does, through their own provider plan, shared AI credits, or Ollama. [Invite your team](https://unstoppable.ai/support/accounts-and-billing/invite-your-team) and [Is Unstoppable Code free?](https://unstoppable.ai/support/accounts-and-billing/is-unstoppable-code-free)
+Unstoppable Code lets you create a team from Personal, bring projects into it and invite teammates by email. Organization admins can manage spend from inside the app. There is no per-seat price for the desktop app itself in the public pricing help, so a team's bill is still the model work each teammate does, through their own provider plan, shared AI credits, or Ollama. [Invite your team](https://unstoppable.ai/support/remote-and-teams/invite-your-team) and [Is Unstoppable Code free?](https://unstoppable.ai/support/accounts-and-billing/is-unstoppable-code-free)
 
 Agent of Empires is community-run. The README names Mozilla.ai as a sponsor, lists Tuesday office hours on Discord at 09:00 ET, and points to `MAINTAINERS.md` for area owners and merge rules. Team seats, admin spend controls or any hosted dashboard pricing are not described in the pinned README. [Agent of Empires README](https://github.com/agent-of-empires/agent-of-empires/blob/17610e675cf55ffedb306352f7906e8741336aca/README.md)
 
@@ -70,7 +70,7 @@ Pick Agent of Empires if you prefer a terminal-first tool you install on Linux o
 - [Is Unstoppable Code free?](https://unstoppable.ai/support/accounts-and-billing/is-unstoppable-code-free) (checked 2026-12-12)
 - [Connect Claude, Codex, or a local model](https://unstoppable.ai/support/agents-and-models/connect-claude-codex-or-a-local-model) (checked 2026-12-12)
 - [Pick which agent runs a model](https://unstoppable.ai/support/agents-and-models/choose-which-harness-runs-a-model) (checked 2026-12-12)
-- [Invite your team](https://unstoppable.ai/support/accounts-and-billing/invite-your-team) (checked 2026-12-12)
+- [Invite your team](https://unstoppable.ai/support/remote-and-teams/invite-your-team) (checked 2026-12-12)
 - [Agent of Empires README at pinned commit 17610e6](https://github.com/agent-of-empires/agent-of-empires/blob/17610e675cf55ffedb306352f7906e8741336aca/README.md) (checked 2026-12-12)
 - [aoe-agent index.ts at pinned commit 17610e6](https://github.com/agent-of-empires/agent-of-empires/blob/17610e675cf55ffedb306352f7906e8741336aca/acp-worker/aoe-agent/src/index.ts) (checked 2026-12-12)
 - [Official Agent of Empires site](https://www.agent-of-empires.com/) (checked 2026-12-12)

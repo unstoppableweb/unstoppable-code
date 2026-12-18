@@ -47,7 +47,7 @@ Kilo Code's documented free-ish path at the pin is the account default: a provid
 
 ## Team pricing and admin tools
 
-Unstoppable Code lets you create a team from Personal, bring projects into it and invite teammates by email. Organization admins can manage spend from inside the app. There is no per-seat price for the desktop app itself in the public pricing help, so a team's bill is still the model work each teammate does, through their own provider plan, shared AI credits, or Ollama. [Invite your team](https://unstoppable.ai/support/accounts-and-billing/invite-your-team) and [Is Unstoppable Code free?](https://unstoppable.ai/support/accounts-and-billing/is-unstoppable-code-free)
+Unstoppable Code lets you create a team from Personal, bring projects into it and invite teammates by email. Organization admins can manage spend from inside the app. There is no per-seat price for the desktop app itself in the public pricing help, so a team's bill is still the model work each teammate does, through their own provider plan, shared AI credits, or Ollama. [Invite your team](https://unstoppable.ai/support/remote-and-teams/invite-your-team) and [Is Unstoppable Code free?](https://unstoppable.ai/support/accounts-and-billing/is-unstoppable-code-free)
 
 Kilo Code's README at the pin names a Cloud Agent at `app.kilo.ai/cloud` and AI code reviews on pull requests at `app.kilo.ai/code-reviews`, alongside the VS Code extension, JetBrains plugin and `@kilocode/cli`. Team seats, admin spend controls or pricing tiers for those surfaces are undocumented in the provided source. [Kilo Code README](https://github.com/Kilo-Org/kilocode/blob/6d09546fb0d9dc844e1711e3ea51733bb1659ed8/README.md)
 

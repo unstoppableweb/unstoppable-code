@@ -1,5 +1,6 @@
 import {
   DEVICE_RELAY_DATA_FRAME_OVERHEAD_BYTES,
+  DEVICE_RELAY_LIVE_SHARE_MAX_FRAME_BYTES,
   DEVICE_RELAY_MAX_FRAME_BYTES,
   DEVICE_RELAY_MIN_DATA_PAYLOAD_BYTES,
 } from '@canopy/protocol/device-relay';
@@ -25,7 +26,10 @@ import {
  *   while the connection is not draining.
  */
 export interface DeviceRelayLimits {
-  /** Largest message accepted, frame header included. */
+  /**
+   * Largest message accepted, frame header included: a live-share host's
+   * frame while live share is on, which is 36 bytes over an ordinary one.
+   */
   maxFrameBytes: number;
   /** Fragments one message may arrive in. */
   maxFragments: number;
@@ -145,7 +149,10 @@ export function deriveDeviceRelayLimits(
 ): DeviceRelayLimits {
   const maxQueuedBytes = Math.floor(memoryBudgetBytes / 4);
   const shape = {
-    maxFrameBytes: DEVICE_RELAY_MAX_FRAME_BYTES,
+    maxFrameBytes:
+      maxLiveShareViewersPerHost > 0
+        ? DEVICE_RELAY_LIVE_SHARE_MAX_FRAME_BYTES
+        : DEVICE_RELAY_MAX_FRAME_BYTES,
     maxFragments: DEFAULT_MAX_FRAGMENTS,
     maxBufferedChunks: DEFAULT_MAX_BUFFERED_CHUNKS,
     maxDevicesPerAccount: DEFAULT_MAX_DEVICES_PER_ACCOUNT,

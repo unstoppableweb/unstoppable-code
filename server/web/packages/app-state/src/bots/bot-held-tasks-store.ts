@@ -31,7 +31,8 @@ const sameTask = (a: BotHeldTask, b: BotHeldTask): boolean =>
   a.botId === b.botId &&
   a.projectId === b.projectId &&
   a.taskId === b.taskId &&
-  a.workAtOnce === b.workAtOnce;
+  a.workAtOnce === b.workAtOnce &&
+  a.firstMessage === b.firstMessage;
 
 function sameSnapshot(
   a: BotHeldTasksSnapshot,

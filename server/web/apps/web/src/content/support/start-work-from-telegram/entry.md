@@ -72,4 +72,4 @@ If the computer is offline, the bot replies that it can't answer yet, and the me
 
 ## Next steps
 
-To choose what agents may do without asking, so fewer requests wait for approval, see [Choose an approval mode](/support/agents-and-models/choose-an-approval-mode).
+To choose what agents may do without asking, so fewer requests wait for approval, see [Choose an approval mode](/support/privacy-and-security/choose-an-approval-mode).

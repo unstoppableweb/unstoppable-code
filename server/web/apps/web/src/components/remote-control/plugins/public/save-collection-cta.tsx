@@ -2,6 +2,7 @@
 
 import { useState, useTransition, type JSX } from 'react';
 import type { SaveSharedCollectionActionResult } from '@/lib/marketplace/collection-actions';
+import { useTwoFactorReload } from '@/hooks/use-two-factor-reload';
 import { ControlButton, ErrorBanner } from '@canopy/ui-shared/components';
 
 export function SaveCollectionCta({
@@ -12,6 +13,7 @@ export function SaveCollectionCta({
   const [pending, startTransition] = useTransition();
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const reloadForTwoFactor = useTwoFactorReload();
   return (
     <div className="flex flex-col gap-2">
       <ControlButton
@@ -26,6 +28,8 @@ export function SaveCollectionCta({
             try {
               const result = await save();
               if (result.ok) setSaved(true);
+              // A pending two-factor proof (CAN-10454): verify first.
+              else if (result.twoFactorRequired === true) reloadForTwoFactor();
               else setError(result.error ?? "Couldn't save this collection.");
             } catch {
               setError("Couldn't save this collection.");

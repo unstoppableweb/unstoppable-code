@@ -1,10 +1,15 @@
 import { z } from 'zod';
-import { CanopyRequestMetadataSchema } from '../../common';
+import {
+  CanopyQueryRequestMetadataSchema,
+  CanopyRequestMetadataSchema,
+} from '../../common';
 import {
   CanopyStreamCursorSchema,
   CanopyStreamEndSchema,
   defineCanopyInstruction,
   defineCanopyInstructionRegistry,
+  defineCanopyQuery,
+  defineCanopyQueryRegistry,
   defineCanopyStream,
   defineCanopyStreamRegistry,
 } from '../../definitions';
@@ -30,7 +35,16 @@ import {
 // readers, but no longer computes it while the core answers.
 //
 // The grant is the overrides grant: only Electron main's own session holds it.
+//
+// CAN-4706: the desktop CLI reads the saved overrides with
+// `core.model.harnessAssignments.overrides.get` under its own read-only grant
+// and builds its snapshot over its own catalog. It never publishes a catalog:
+// the core holds one host's facts, and they are Electron main's.
 // ---------------------------------------------------------------------------
+
+/** Read-only: every caller but a renderer window holds it, the desktop CLI included. */
+export const CORE_MODEL_HARNESS_ASSIGNMENTS_READ_GRANT =
+  'core.model.harnessAssignments.read' as const;
 
 const MAX_MODELS = CORE_MODEL_HARNESS_OVERRIDES_MAX_ENTRIES;
 
@@ -173,6 +187,36 @@ const readError = inherentOperationErrorSchema([
   'core.model.harnessOverrides.unreadable',
 ]);
 
+/**
+ * The saved overrides as stored, uncapped as the file has always been; a file
+ * from a newer app version reads as none. The caller normalizes them over its
+ * own catalog aliases.
+ */
+export const CoreModelHarnessSavedOverridesSchema = z.strictObject({
+  overrides: z.record(ModelIdSchema, CoreModelHarnessSchema),
+});
+export type CoreModelHarnessSavedOverrides = z.output<
+  typeof CoreModelHarnessSavedOverridesSchema
+>;
+
+export const CORE_MODEL_HARNESS_ASSIGNMENTS_QUERY_DEFINITIONS =
+  defineCanopyQueryRegistry('core', {
+    // Reads the file and nothing else: no catalog, no policy, no write.
+    'core.model.harnessAssignments.overrides.get': defineCanopyQuery({
+      plane: 'core',
+      domain: 'model',
+      version: 1,
+      placement: 'core-only',
+      idempotency: 'inherent',
+      requiredGrants: [CORE_MODEL_HARNESS_ASSIGNMENTS_READ_GRANT],
+      params: z.strictObject({
+        _meta: CanopyQueryRequestMetadataSchema.optional(),
+      }),
+      result: CoreModelHarnessSavedOverridesSchema,
+      error: readError,
+    }),
+  });
+
 const changeParams = {
   modelId: ModelIdSchema,
   _meta: CanopyRequestMetadataSchema.optional(),
@@ -251,6 +295,7 @@ export const CORE_MODEL_HARNESS_ASSIGNMENTS_STREAM_DEFINITIONS =
 
 /** Every operation the daemon serves for model harness assignments. */
 export const CORE_MODEL_HARNESS_ASSIGNMENTS_OPERATIONS: readonly string[] = [
+  ...Object.keys(CORE_MODEL_HARNESS_ASSIGNMENTS_QUERY_DEFINITIONS),
   ...Object.keys(CORE_MODEL_HARNESS_ASSIGNMENTS_INSTRUCTION_DEFINITIONS),
   ...Object.keys(CORE_MODEL_HARNESS_ASSIGNMENTS_STREAM_DEFINITIONS),
 ];

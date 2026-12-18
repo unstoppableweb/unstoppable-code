@@ -2,6 +2,7 @@
 title: 'Plan a change with Plan mode'
 description: 'Turn on Plan mode, describe the change, then read the plan, its diagrams, and its revisions before any code changes. You can also import a plan file.'
 date: 2026-11-04
+updated: 2026-12-17
 author: drew-steadman
 category: planning-and-review
 keywords:
@@ -23,7 +24,7 @@ Have the agent write a plan first, so you can agree on the approach before it ch
 
 ## Ask for a plan
 
-1. In a chat in a Code project, select **+** and choose **Plan mode**. You can also type `/plan`. A **Plan** chip appears beside **+** while Plan mode is on.
+1. In a chat in a Code project, select **+** and choose **Plan mode**. You can also type `/plan`. A **Plan** chip appears beside **+** while Plan mode is on. In Cursor, Copilot, and OpenCode chats, the item is named **Read-only mode**.
 2. Describe the change you want, then send.
 
 If you type a long, multi-step request first, the composer may show **Plan first?** Select **Plan first** to turn on Plan mode and keep your draft.

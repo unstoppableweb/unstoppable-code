@@ -1,0 +1,22 @@
+diff --git a/dist/plugins/anonymous/index.mjs b/dist/plugins/anonymous/index.mjs
+index 2182a4e2246ebc555e8a4f0dfc781bf6ffbef8b5..c2319b2507dfe4651c92cbc23f41c6af7d576a6d 100644
+--- a/dist/plugins/anonymous/index.mjs
++++ b/dist/plugins/anonymous/index.mjs
+@@ -22,7 +22,16 @@
+ * instead. Returns `null` when there is no anonymous session to link.
+ */
+ async function resolveAnonymousSession(ctx) {
+-	const cookieSession = await getSessionFromCtx(ctx, { disableRefresh: true });
++	// Canopy patch: read the request's cookie session without its cookie side
++	// effects. A stale cookie must not expire the session this request created.
++	const cookieSession = await getSessionFromCtx({
++		...ctx,
++		responseHeaders: new Headers(),
++		context: {
++			...ctx.context,
++			responseHeaders: new Headers()
++		}
++	}, { disableRefresh: true });
+ 	if (cookieSession?.user.isAnonymous) return {
+ 		session: cookieSession.session,
+ 		user: {
