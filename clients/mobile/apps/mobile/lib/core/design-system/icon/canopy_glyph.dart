@@ -161,6 +161,7 @@ enum CanopyGlyph {
   hammer2('assets/icons/canopy/hammer-2.svg'),
   hermesAgent('assets/icons/canopy/hermes-agent.svg', isBrandMark: true),
   history('assets/icons/canopy/history.svg'),
+  hourglass('assets/icons/canopy/hourglass.svg'),
   ibmBob('assets/icons/canopy/ibm-bob.svg', isBrandMark: true),
   images1('assets/icons/canopy/images-1.svg'),
   inputForm('assets/icons/canopy/input-form.svg'),
