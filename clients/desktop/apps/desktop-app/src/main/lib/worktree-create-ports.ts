@@ -1,10 +1,7 @@
-import { channel } from 'node:diagnostics_channel';
-import { lstat, mkdir, rm } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import { performance } from 'node:perf_hooks';
 import { readDesktopLocalSandboxEnabled } from '@canopy/core-platform/local-sandbox/labs-choice';
 import { LocalSandboxStateError } from '@canopy/core-platform/local-sandbox/state-files';
-import { newWorktreeId } from '@canopy/core-runtime/node/w5/worktree-identity';
 import {
   captureNewWorktreeKeys,
   runWithCapturedWorktreeKeys,
@@ -12,13 +9,21 @@ import {
 import type {
   MultiRepoWorktreeCreateHostPorts,
   SingleRepoWorktreeCreatePorts,
-  WorktreeClaim,
   WorktreeCreateLifecyclePort,
   WorktreeCreateReservationPorts,
   WorktreeCreateBranchFacts,
   WorktreeCreateGitPort,
   WorktreeCreateTarget,
 } from '@canopy/core-runtime/node/worktree/create-orchestration';
+import {
+  createWorktreeCreateReservationPorts,
+  reserveWorktreeMetadataDir as reserveCoreWorktreeMetadataDir,
+  selectUnusedRestoredWorktreeUuid as selectUnusedRestoredUuid,
+  type MetadataWorktreeClaim,
+  type ReservedWorktreeMetadataDir,
+  type WorktreeMetadataNaming,
+} from '@canopy/core-runtime/node/worktree/create-reservation-ports';
+import { claimWorktreeMetadataDirectory } from './worktree-metadata-reservation';
 import {
   readRecordedCheckouts,
   recordedMemberCheckoutDirName,
@@ -35,7 +40,6 @@ import {
   type WorkspaceWorktreeRepairIssue,
   type WorktreeData,
 } from '@canopy/desktop-shared/types';
-import { isWorktreeUuid } from '@canopy/protocol/uuid';
 import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import { addCreatedWorktree } from '../canopy-runtime/worker-git-worktree-adapter';
 import { generateUniqueAnimalName, isClaimableWorktreeId } from './animals';
@@ -74,11 +78,6 @@ import {
   applyWorktreeCreationReservation,
   applyWorktreeSetupRecord,
 } from './worktree-creation-decision-port';
-import {
-  claimWorktreeMetadataDirectory,
-  removeEmptyWorktreeMetadataDirectory,
-  type WorktreeMetadataIdentity,
-} from './worktree-metadata-reservation';
 import { canonicalizePossiblyMissingPath } from './worktree-registration-removal';
 
 /*
@@ -90,28 +89,8 @@ import { canonicalizePossiblyMissingPath } from './worktree-registration-removal
  * service's own branch reads and lifecycle hooks are passed in.
  */
 
-const MAX_RESERVATION_ATTEMPTS = 8;
-
 /** A claimed worktree's metadata directory, which only its create removes. */
-export interface DesktopWorktreeClaim extends WorktreeClaim {
-  readonly metadataDir: string;
-  readonly metadataIdentity?: WorktreeMetadataIdentity;
-}
-
-interface ReservedWorktreeMetadataDir {
-  id: string;
-  displayName: string;
-  metadataDir: string;
-  metadataIdentity?: WorktreeMetadataIdentity;
-}
-
-function isNodeErrorCode(error: unknown, code: string): boolean {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    Reflect.get(error, 'code') === code
-  );
-}
+export type DesktopWorktreeClaim = MetadataWorktreeClaim;
 
 /** Select a restore identity without confusing a legacy row's missing field with absence. */
 export function selectUnusedRestoredWorktreeUuid(
@@ -119,13 +98,37 @@ export function selectUnusedRestoredWorktreeUuid(
   offeredUuid: unknown,
   worktrees: readonly WorktreeData[],
 ): string | undefined {
-  if (!isWorktreeUuid(offeredUuid)) return undefined;
-  return worktrees.some((worktree) => worktree.uuid === offeredUuid)
-    ? undefined
-    : offeredUuid;
+  return selectUnusedRestoredUuid(offeredUuid, worktrees);
 }
 
-export async function reserveWorktreeMetadataDir(
+/** The desktop's worktree naming: animal names and its storage paths. */
+function desktopMetadataNaming(workspaceId: string): WorktreeMetadataNaming {
+  return {
+    workspaceId,
+    generateName: generateUniqueAnimalName,
+    isStorageClean: (worktreeId) =>
+      isRestoredWorktreeStorageClean(workspaceId, worktreeId),
+    prepareMetadataDir: async (worktreeId, displayName) => {
+      const metadataDir = runWithCapturedWorktreeKeys(
+        captureNewWorktreeKeys(workspaceId, worktreeId, displayName),
+        () => getWorktreeDataDir(workspaceId, worktreeId),
+      );
+      await mkdir(dirname(metadataDir), { recursive: true });
+      // The claim reuses this path: its root can change with the registry.
+      return {
+        metadataDir,
+        claim: (onReserved, captureIdentity) =>
+          claimWorktreeMetadataDirectory(
+            metadataDir,
+            onReserved,
+            captureIdentity,
+          ),
+      };
+    },
+  };
+}
+
+export function reserveWorktreeMetadataDir(
   workspaceId: string,
   candidateNames: Set<string>,
   preferredUuid?: string,
@@ -134,48 +137,15 @@ export async function reserveWorktreeMetadataDir(
   onReserved?: () => void,
   captureIdentity = false,
 ): Promise<ReservedWorktreeMetadataDir> {
-  let reservedUuid = preferredUuid;
-  for (let attempt = 0; attempt < MAX_RESERVATION_ATTEMPTS; attempt += 1) {
-    // A client's name claim names the checkout folder on the first attempt
-    // only; once it is taken the generator names the worktree instead.
-    const displayName =
-      attempt === 0 &&
-      claimedName !== undefined &&
-      !candidateNames.has(claimedName)
-        ? claimedName
-        : generateUniqueAnimalName(candidateNames);
-    const id = reservedUuid ?? newWorktreeId();
-    const preferred = reservedUuid !== undefined;
-    reservedUuid = undefined;
-    // A restored or claimed identity never adopts leftover owned storage.
-    if (
-      (restoring || preferred) &&
-      !(await isRestoredWorktreeStorageClean(workspaceId, id))
-    )
-      continue;
-    const metadataDir = runWithCapturedWorktreeKeys(
-      captureNewWorktreeKeys(workspaceId, id, displayName),
-      () => getWorktreeDataDir(workspaceId, id),
-    );
-    await mkdir(dirname(metadataDir), { recursive: true });
-    try {
-      const metadataIdentity = await claimWorktreeMetadataDirectory(
-        metadataDir,
-        onReserved,
-        captureIdentity,
-      );
-      return { id, displayName, metadataDir, metadataIdentity };
-    } catch (error) {
-      if (isNodeErrorCode(error, 'EEXIST')) {
-        // A writer can still win the metadata mkdir after the clean probe.
-        candidateNames.add(displayName);
-        continue;
-      }
-      throw error instanceof Error ? error : new Error(String(error));
-    }
-  }
-
-  throw new Error('Failed to reserve a unique worktree id after 8 attempts');
+  return reserveCoreWorktreeMetadataDir(
+    desktopMetadataNaming(workspaceId),
+    candidateNames,
+    preferredUuid,
+    restoring,
+    claimedName,
+    onReserved,
+    captureIdentity,
+  );
 }
 
 async function isRegisteredCreationCheckoutPath(
@@ -203,19 +173,6 @@ async function isRegisteredCreationCheckoutPath(
   return false;
 }
 
-const reservationTiming = channel('canopy:worktree-reservation-timing');
-
-function toClaim(reserved: ReservedWorktreeMetadataDir): DesktopWorktreeClaim {
-  return {
-    worktreeId: reserved.id,
-    displayName: reserved.displayName,
-    metadataDir: reserved.metadataDir,
-    ...(reserved.metadataIdentity
-      ? { metadataIdentity: reserved.metadataIdentity }
-      : {}),
-  };
-}
-
 /**
  * Each member whose folder in the reserved row's recorded checkouts is not
  * its own id, by the rule every reader shares.
@@ -231,13 +188,6 @@ function recordedMemberCheckoutDirs(
     if (dirName !== id) dirs.set(id, dirName);
   }
   return dirs;
-}
-
-interface ReservationAttempt {
-  sandboxEnabled: boolean;
-  timing?: { settingsReadMs: number; listLockHeldMs: number };
-  /** The row this attempt reserved. */
-  reserved?: WorktreeData;
 }
 
 export interface WorktreeCreateReservationBinding {
@@ -267,213 +217,57 @@ export function worktreeCreateReservationPorts(
   DesktopW5LifecycleTypes,
   DesktopWorktreeClaim
 > {
-  const { workspaceId } = binding;
-  const restoring = isWorktreeUuid(binding.restoreWorktreeUuid);
-  // One reservation attempt's settings read, timing and write marker.
-  let writeStarted = false;
-  let attempt: ReservationAttempt | undefined;
-  const { buildWorktree, isCandidateUsable } = binding;
-  return {
-    claim: {
-      readTaken: async () => {
-        // A keyed create reads without tombstone cleanup, so a refused create
-        // writes nothing before its key is released (CAN-7251).
-        const persisted = await readWorkspaceWorktrees(
-          workspaceId,
-          binding.readWithoutRemovalCleanup
-            ? { persistRemovalCleanup: false }
-            : undefined,
-        );
-        return {
-          listedWorktreeIds: new Set(persisted.map(({ uuid }) => uuid)),
-          listedNames: persisted.map((worktree) => worktreeNameOf(worktree)),
-          reservedNames: await collectReservedWorktreeNames(
-            workspaceId,
-            getWorkspaceWorktreesRootDir(workspaceId),
-            persisted,
-            restoring ? undefined : binding.gitProbe,
-          ),
-        };
-      },
-      isClaimableName: isClaimableWorktreeId,
-      claim: async (request, onAcquired) => {
-        const { restoreWorktreeId } = request;
-        if (restoreWorktreeId === undefined)
-          return toClaim(
-            await reserveWorktreeMetadataDir(
-              workspaceId,
-              request.candidateNames,
-              request.preferredWorktreeId,
-              false,
-              request.claimedName,
-              onAcquired,
-              request.captureIdentity,
-            ),
-          );
-        return withW5RepositoryLocks(
-          w5CompositionLocks({ lists: [workspaceId] }),
-          async () => {
-            const current = await readWorkspaceWorktrees(workspaceId, {
-              persistRemovalCleanup: false,
-            });
-            const currentNames = await collectReservedWorktreeNames(
-              workspaceId,
-              getWorkspaceWorktreesRootDir(workspaceId),
-              current,
-            );
-            for (const name of currentNames) request.candidateNames.add(name);
-            const preferredUuid = selectUnusedRestoredWorktreeUuid(
-              workspaceId,
-              restoreWorktreeId,
-              current,
-            );
-            return toClaim(
-              await reserveWorktreeMetadataDir(
+  const { workspaceId, boundaryCommit, memberRepos, isCandidateUsable } =
+    binding;
+  return createWorktreeCreateReservationPorts<DesktopW5LifecycleTypes>({
+    ...desktopMetadataNaming(workspaceId),
+    keyed: binding.keyed,
+    readWithoutRemovalCleanup: binding.readWithoutRemovalCleanup,
+    restoreWorktreeUuid: binding.restoreWorktreeUuid,
+    readList: (options) => readWorkspaceWorktrees(workspaceId, options),
+    readListDetailed: () => readWorkspaceWorktreesDetailed(workspaceId),
+    collectReservedNames: (rows, probe) =>
+      collectReservedWorktreeNames(
+        workspaceId,
+        getWorkspaceWorktreesRootDir(workspaceId),
+        rows,
+        probe ? binding.gitProbe : undefined,
+      ),
+    nameOf: worktreeNameOf,
+    isClaimableName: isClaimableWorktreeId,
+    withListLock: (body) =>
+      withW5RepositoryLocks(w5CompositionLocks({ lists: [workspaceId] }), body),
+    buildWorktree: binding.buildWorktree,
+    withCapturedKeys: (worktreeId, displayName, body) =>
+      runWithCapturedWorktreeKeys(
+        captureNewWorktreeKeys(workspaceId, worktreeId, displayName),
+        body,
+      ),
+    ...(isCandidateUsable ? { isCandidateUsable } : {}),
+    isRegisteredCheckoutPath: isRegisteredCreationCheckoutPath,
+    readSandboxEnabled: () => readDesktopLocalSandboxEnabled(getDataDir()),
+    commitBoundary: (reserve) =>
+      commitW5BoundaryStep(
+        boundaryCommit,
+        boundaryCommit ? w5CompositionLocks({ lists: [workspaceId] }) : [],
+        reserve,
+      ),
+    // Inside a containing commit, only once that commit applies.
+    ...(memberRepos
+      ? {
+          afterReserved: (row: WorktreeData): Promise<void> =>
+            afterW5Commit(() => {
+              publishCreatedWorktreeCheckoutDirs(
                 workspaceId,
-                request.candidateNames,
-                preferredUuid,
-                true,
-                undefined,
-                onAcquired,
-                request.captureIdentity,
-              ),
-            );
-          },
-        );
-      },
-      remove: (claim) =>
-        rm(claim.metadataDir, { recursive: true, force: true }),
-      removeEmpty: (claim) =>
-        removeEmptyWorktreeMetadataDirectory(
-          claim.metadataDir,
-          claim.metadataIdentity,
-        ),
-      removeIfUnregistered: async (claim) => {
-        let unregistered = false;
-        try {
-          const current = await readWorkspaceWorktreesDetailed(workspaceId);
-          // A partial read leaves out rows it cannot read, which could be
-          // this reservation's.
-          unregistered =
-            (current.authority === 'ok' || current.authority === 'absent') &&
-            !current.worktrees.some((entry) => entry.uuid === claim.worktreeId);
-        } catch {
-          // Unknown registry state must retain potentially registered metadata.
+                row.uuid,
+                recordedMemberCheckoutDirs(memberRepos, row),
+              );
+            }),
         }
-        if (unregistered)
-          await rm(claim.metadataDir, { recursive: true, force: true });
-      },
-    },
-    row: {
-      build: async (claim) => {
-        const capturedKeys = captureNewWorktreeKeys(
-          workspaceId,
-          claim.worktreeId,
-          claim.displayName,
-        );
-        const worktree = await runWithCapturedWorktreeKeys(
-          capturedKeys,
-          async () => {
-            const createdWorktree = buildWorktree(
-              claim.worktreeId,
-              claim.displayName,
-            );
-            if (createdWorktree.creation) {
-              for (const checkout of createdWorktree.creation.checkouts) {
-                // A metadata reservation proves nothing about an existing
-                // checkout.
-                const exists = await lstat(checkout.checkoutPath).then(
-                  () => true,
-                  (error: unknown) => {
-                    if (isNodeErrorCode(error, 'ENOENT')) return false;
-                    throw error;
-                  },
-                );
-                if (
-                  exists ||
-                  (await isRegisteredCreationCheckoutPath(
-                    checkout.repositoryPath,
-                    checkout.checkoutPath,
-                  ))
-                )
-                  return undefined;
-              }
-            }
-            return createdWorktree;
-          },
-        );
-        return worktree ?? 'occupied';
-      },
-      ...(isCandidateUsable ? { isCandidateUsable } : {}),
-    },
-    step: {
-      commit: async (reserve) => {
-        writeStarted = false;
-        attempt = undefined;
-        const dataRoot = getDataDir();
-        const timing = reservationTiming.hasSubscribers
-          ? { settingsReadMs: 0, listLockHeldMs: 0 }
-          : undefined;
-        const settingsStartedAt = timing ? performance.now() : 0;
-        const sandboxEnabled = await readDesktopLocalSandboxEnabled(dataRoot);
-        if (timing)
-          timing.settingsReadMs = performance.now() - settingsStartedAt;
-        const current: ReservationAttempt = { sandboxEnabled, timing };
-        attempt = current;
-        const { boundaryCommit } = binding;
-        const reserved = await commitW5BoundaryStep(
-          boundaryCommit,
-          boundaryCommit ? w5CompositionLocks({ lists: [workspaceId] }) : [],
-          reserve,
-        );
-        if (reserved.status === 'collision') return reserved;
-        if (timing) reservationTiming.publish(timing);
-        const row = current.reserved;
-        const { memberRepos } = binding;
-        // Inside a containing commit, only once that commit applies.
-        if (memberRepos && row)
-          await afterW5Commit(() => {
-            publishCreatedWorktreeCheckoutDirs(
-              workspaceId,
-              row.uuid,
-              recordedMemberCheckoutDirs(memberRepos, row),
-            );
-          });
-        return reserved;
-      },
-      writeStarted: () => writeStarted,
-      isLocalSandboxRefusal: (error) => error instanceof LocalSandboxStateError,
-    },
-    decisions: {
-      applyWorktreeCreationReservation: async (
-        reservedWorkspaceId,
-        decision,
-        preconditions,
-      ) => {
-        const current = attempt;
-        const reserved = await applyWorktreeCreationReservation(
-          reservedWorkspaceId,
-          decision,
-          preconditions,
-          () => {
-            writeStarted = true;
-          },
-          {
-            localSandboxEnabled: current?.sandboxEnabled,
-            persistCollisionCleanup: binding.keyed ? false : undefined,
-            onListLockHeld: current?.timing
-              ? (elapsedMs): void => {
-                  if (current.timing) current.timing.listLockHeldMs = elapsedMs;
-                }
-              : undefined,
-          },
-        );
-        if (current && reserved.status === 'reserved')
-          current.reserved = decision.worktree;
-        return reserved;
-      },
-    },
-  };
+      : {}),
+    isLocalSandboxRefusal: (error) => error instanceof LocalSandboxStateError,
+    applyReservation: applyWorktreeCreationReservation,
+  });
 }
 
 /** A checkout's host paths: the repository and the checkout Git adds. */

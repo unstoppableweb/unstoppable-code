@@ -420,8 +420,14 @@ export const desktopWorkerGitWorktreeHealthHost: WorkerGitWorktreeHealthHost<Des
         worktreePath: resolveWorktreeCwd(workspaceId, worktreeId),
       };
     },
-    sources: ({ workspaceId, worktreeId, worktreePath }) =>
-      desktopWorktreeHealthSources(workspaceId, worktreeId, worktreePath),
+    // The call's signal ends the check's Git probe and repository listing.
+    sources: ({ workspaceId, worktreeId, worktreePath }, { signal }) =>
+      desktopWorktreeHealthSources(
+        workspaceId,
+        worktreeId,
+        worktreePath,
+        signal,
+      ),
     observe: (_worktree, issue) => {
       const capture = healthCapture.getStore();
       if (!capture) return;
@@ -543,7 +549,7 @@ export const desktopWorkerGitDiffHost: WorkerGitDiffHost<string> = {
     return repoPath;
   },
   reads: (repoPath, { signal }) => desktopChangeSetReads(repoPath, signal),
-  patchReads: (repoPath) => gitPatchReads(repoPath),
+  patchReads: (repoPath, { signal }) => gitPatchReads(repoPath, signal),
   observe: (_repoPath, sample) => {
     const capture = changeSetCapture.getStore();
     if (capture) capture.sample = sample;

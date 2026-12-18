@@ -100,7 +100,9 @@ import {
 import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import {
+  useWorkCardFolds,
   useWorkCardStackSlots,
+  WorkCardFoldContext,
   workCardStackRow,
   WorkCardStackContext,
 } from './work-card-stack';
@@ -1401,10 +1403,16 @@ const TurnGroupContent = memo(function TurnGroupContent({
   // Started work keeps its card in view too, and so does a Bot's Decided
   // row with its Override (CAN-10156), and a held call's "Waiting for you"
   // row (CAN-10159).
-  const keepsOwnRow = useBotApprovalRows(
-    useBotDecisionRows(useWorkStartRows(useBotProposalRows(chatId))),
-  );
   const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
+  // One card per task in this turn (CAN-10391): read from all of its
+  // messages, whatever the fold shows, so folding never changes which call
+  // holds the card.
+  const workCardFolds = useWorkCardFolds(group.assistantMessages, botsEnabled);
+  const keepsOwnRow = useBotApprovalRows(
+    useBotDecisionRows(
+      useWorkStartRows(useBotProposalRows(chatId), workCardFolds),
+    ),
+  );
   const needsCollapsedMessages =
     group.isComplete &&
     (isCollapsed ||
@@ -1536,7 +1544,11 @@ const TurnGroupContent = memo(function TurnGroupContent({
         : [],
     [botsEnabled, cleanSegments, rendersVisualOnly],
   );
-  const workCardSlots = useWorkCardStackSlots(workCardRows, botsEnabled);
+  const workCardSlots = useWorkCardStackSlots(
+    workCardRows,
+    botsEnabled,
+    workCardFolds,
+  );
   // The body's rows as drawn now, after this turn's fold: back-to-back
   // agent-sent steers from one sender share a line and a footer. The prompt
   // above and the rows after the turn are never part of a body run, so the
@@ -2326,63 +2338,66 @@ const TurnGroupContent = memo(function TurnGroupContent({
           Questions never fold into a tool-step group, so they stay keyed at
           this level. */}
       <WorkCardStackContext.Provider value={workCardSlots}>
-        <AgentSentRunsProvider
-          rows={agentSentBodyRows}
-          messageText={userMessageCopyText}
-        >
-          {/* One keyed list, the line after the last reply at its end, so
+        <WorkCardFoldContext.Provider value={workCardFolds}>
+          <AgentSentRunsProvider
+            rows={agentSentBodyRows}
+            messageText={userMessageCopyText}
+          >
+            {/* One keyed list, the line after the last reply at its end, so
               that line is matched with the run that replaces it. */}
-          {[...cleanSegments, null].map((segment, index) =>
-            segment === null ? (
-              liveLineAfterSteps ? (
-                cleanLiveLine
-              ) : null
-            ) : segment.kind === 'message' ? (
-              renderMessageItem(segment.message)
-            ) : !groupToolCalls ? (
-              <div
-                key={`clean-steps-${segment.key}`}
-                className={STEP_GROUP_BODY_CLASS}
-                data-testid="chat-tool-step-detailed"
-              >
-                {segment.messages.map(renderMessageItem)}
-                {segment === lastCleanSegment &&
-                  liveLineInSteps &&
-                  cleanLiveLine}
-              </div>
-            ) : (
-              <CleanToolStepGroup
-                key={lineKeyAfter(index)}
-                segment={segment}
-                live={!group.isComplete && index === cleanSegments.length - 1}
-                outcomeEvidence={outcomeEvidence}
-                deniedToolUseIds={cleanDeniedToolUseIds}
-                workingLabel={
-                  showChoosingModel ? 'Choosing a model…' : undefined
-                }
-                forceExpanded={segment.messages.some((message) => {
-                  const id = stepPieceOf(message).source.id;
-                  return (
-                    (searchMessageId !== undefined && id === searchMessageId) ||
-                    (revealMessageId !== undefined && id === revealMessageId)
-                  );
-                })}
-                forceExpandedFor={searchMessageId ?? revealMessageId}
-                openRequest={
-                  revealRequest !== undefined &&
-                  segment.messages.some(
-                    (message) => message.id === revealRequest.messageId,
-                  )
-                    ? revealRequest
-                    : undefined
-                }
-                isCodeReviewChat={isCodeReviewChat}
-              >
-                {segment.messages.map(renderMessageItem)}
-              </CleanToolStepGroup>
-            ),
-          )}
-        </AgentSentRunsProvider>
+            {[...cleanSegments, null].map((segment, index) =>
+              segment === null ? (
+                liveLineAfterSteps ? (
+                  cleanLiveLine
+                ) : null
+              ) : segment.kind === 'message' ? (
+                renderMessageItem(segment.message)
+              ) : !groupToolCalls ? (
+                <div
+                  key={`clean-steps-${segment.key}`}
+                  className={STEP_GROUP_BODY_CLASS}
+                  data-testid="chat-tool-step-detailed"
+                >
+                  {segment.messages.map(renderMessageItem)}
+                  {segment === lastCleanSegment &&
+                    liveLineInSteps &&
+                    cleanLiveLine}
+                </div>
+              ) : (
+                <CleanToolStepGroup
+                  key={lineKeyAfter(index)}
+                  segment={segment}
+                  live={!group.isComplete && index === cleanSegments.length - 1}
+                  outcomeEvidence={outcomeEvidence}
+                  deniedToolUseIds={cleanDeniedToolUseIds}
+                  workingLabel={
+                    showChoosingModel ? 'Choosing a model…' : undefined
+                  }
+                  forceExpanded={segment.messages.some((message) => {
+                    const id = stepPieceOf(message).source.id;
+                    return (
+                      (searchMessageId !== undefined &&
+                        id === searchMessageId) ||
+                      (revealMessageId !== undefined && id === revealMessageId)
+                    );
+                  })}
+                  forceExpandedFor={searchMessageId ?? revealMessageId}
+                  openRequest={
+                    revealRequest !== undefined &&
+                    segment.messages.some(
+                      (message) => message.id === revealRequest.messageId,
+                    )
+                      ? revealRequest
+                      : undefined
+                  }
+                  isCodeReviewChat={isCodeReviewChat}
+                >
+                  {segment.messages.map(renderMessageItem)}
+                </CleanToolStepGroup>
+              ),
+            )}
+          </AgentSentRunsProvider>
+        </WorkCardFoldContext.Provider>
       </WorkCardStackContext.Provider>
 
       {/* Placement keeps live runs in the drawer. What the turn made, and

@@ -82,6 +82,8 @@ export function BotModeDefaultSettings({
           ) : (
             <BotModeChoices
               label="Default mode for your Bots"
+              autopilotConfirm="typed"
+              autopilotHeading="With Autopilot, your Bots handle these on their own:"
               value={value}
               max={null}
               limitCopy=""

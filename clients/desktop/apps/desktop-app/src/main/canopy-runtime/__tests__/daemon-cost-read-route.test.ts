@@ -1,4 +1,5 @@
 import type { StoredDelegation } from '@canopy/core-runtime/node/chat/delegation/broker';
+import { registerDaemonCodexSeedRouteSuite } from './daemon-codex-seed-route-suite';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import type * as CostReadRoute from '../../lib/daemon-cost-read-route';
 import type * as ObsReadRoute from '../daemon-observability-read-route';
@@ -34,7 +35,28 @@ import type * as PreferenceOutboxModule from '../../lib/preference-outbox';
 import type * as PreferencesDefaultsModule from '@canopy/desktop-shared/node/preferences/defaults';
 import type * as ClaudeModConsentEpochModule from '@canopy/desktop-shared/node/claude/claude-mod-consent-epoch';
 import type * as StarRouteModule from '../daemon-source-repository-star-route';
-import type { GitHubCliStarOutcome } from '@canopy/core-runtime/node/github';
+import type * as CoreIntegrationAdapterModule from '../core-integration-adapter';
+import type * as LinearIntegrationDispatchModule from '../linear-integration-dispatch';
+import type * as CredentialValidateDispatchModule from '../credential-validate-dispatch';
+import type * as CloudEndpointRouteModule from '../../canopy-cloud/daemon-cloud-endpoint-route';
+import type {
+  GitHubCliObservation,
+  GitHubCliStarOutcome,
+} from '@canopy/core-runtime/node/github';
+import type * as CliStatusRouteModule from '../daemon-github-cli-status-route';
+import type * as GitHubAuthModule from '../../lib/github-auth';
+import type { CoreIntegrationGitHubCliStatusReadResult } from '@canopy/protocol/canopy-core';
+
+// Keep one copy of the real protocol schemas across isolated route loads.
+// Rebuilding the catalog for every registry exhausts the Jest worker heap.
+const protocol = jest.requireActual<typeof ProtocolCanopyCoreModule>(
+  '@canopy/protocol/canopy-core',
+);
+const protocolCore = jest.requireActual<object>(
+  '@canopy/protocol/canopy-core/core',
+);
+jest.doMock('@canopy/protocol/canopy-core', () => protocol);
+jest.doMock('@canopy/protocol/canopy-core/core', () => protocolCore);
 
 describe('daemon cost read route', () => {
   /**
@@ -2835,9 +2857,6 @@ describe('fail-closed daemon outage errors pass universal dispatcher schemas (CA
     const coreClient = jest.requireActual<typeof ArchiveListCoreClient>(
       '@canopy/core-client',
     );
-    const protocol = jest.requireActual<typeof ProtocolCanopyCoreModule>(
-      '@canopy/protocol/canopy-core',
-    );
 
     const emptyModule = (): object => ({});
     const mockedModules = [
@@ -2845,7 +2864,6 @@ describe('fail-closed daemon outage errors pass universal dispatcher schemas (CA
       '@canopy/core-runtime/runtime/errors',
       '@canopy/core-runtime/observability',
       '@canopy/core-client',
-      '@canopy/protocol/canopy-core',
       '@canopy/core-platform',
       '../electron-daemon-access',
       '../electron-daemon-health',
@@ -2868,7 +2886,6 @@ describe('fail-closed daemon outage errors pass universal dispatcher schemas (CA
       );
       jest.doMock('@canopy/core-runtime/observability', () => obsRuntime);
       jest.doMock('@canopy/core-client', () => coreClient);
-      jest.doMock('@canopy/protocol/canopy-core', () => protocol);
       jest.doMock('@canopy/core-platform', () => ({
         hostPlatformOperatingSystem: (): 'darwin' => 'darwin',
       }));
@@ -3106,9 +3123,7 @@ describe('search query on the agent host route (CAN-9913 7.9h)', () => {
   const { STORAGE_OWNERSHIP } = jest.requireActual<
     typeof StorageOwnershipModule
   >('@canopy/core-runtime/storage');
-  const { CORE_SEARCH_GRANTS } = jest.requireActual<
-    typeof ProtocolCanopyCoreModule
-  >('@canopy/protocol/canopy-core');
+  const { CORE_SEARCH_GRANTS } = protocol;
 
   const CALLER: ProtocolCanopyCoreModule.CanopyCallerDescriptor = {
     principalId: 'local-desktop-user',
@@ -3702,6 +3717,491 @@ describe('search query on the agent host route (CAN-9913 7.9h)', () => {
       expect(instruction).not.toHaveBeenCalled();
     });
   });
+
+  /**
+   * CAN-9912 L6: settings:github-cli-status reads core-daemon's
+   * core.integration.githubCli.status.read on main's peer session, on every
+   * platform, with no in-process fallback. The legacy response it maps back
+   * to equals the old in-process mapping for every observation, except the
+   * raw token source, which never crosses.
+   */
+  describe('GitHub CLI status route (CAN-9912 L6)', () => {
+    type CliStatusRoute = typeof CliStatusRouteModule;
+    const mockCliGet = jest.fn<
+      Promise<{ client: unknown }>,
+      [unknown, unknown]
+    >();
+    const mockCliFilesContext = jest.fn<Promise<unknown>, []>();
+    const query = jest.fn<Promise<unknown>, [string, unknown, unknown]>();
+    const has = jest.fn<boolean, [string, string]>();
+    let route: CliStatusRoute;
+    let legacyGitHubCliStatus: (typeof GitHubAuthModule)['legacyGitHubCliStatus'];
+    let projectStatus: (
+      observation: GitHubCliObservation,
+    ) => Promise<CoreIntegrationGitHubCliStatusReadResult>;
+    beforeAll(async () => {
+      await jest.isolateModulesAsync(async () => {
+        jest.doMock('../electron-daemon-access', () => ({
+          getElectronDaemonConnections: (): unknown => ({
+            get: (caller: unknown, signal: unknown) =>
+              mockCliGet(caller, signal),
+          }),
+          getElectronDaemonFilesContext: (): Promise<unknown> =>
+            mockCliFilesContext(),
+        }));
+        route = await import('../daemon-github-cli-status-route');
+        ({ legacyGitHubCliStatus } = await import('../../lib/github-auth'));
+        const { projectGitHubCliStatus } =
+          await import('@canopy/core-runtime/node/github');
+        projectStatus = (
+          observation: GitHubCliObservation,
+        ): Promise<CoreIntegrationGitHubCliStatusReadResult> =>
+          Promise.resolve(projectGitHubCliStatus(observation));
+      });
+    });
+    afterAll(() => {
+      jest.dontMock('../electron-daemon-access');
+    });
+    beforeEach(() => {
+      query.mockReset();
+      has.mockReset().mockReturnValue(true);
+      mockCliFilesContext
+        .mockReset()
+        .mockResolvedValue({ authorityId: 'local' });
+      mockCliGet
+        .mockReset()
+        .mockResolvedValue({ client: { query, manifest: { has } } });
+    });
+    const connected = (): CliStatusRoute['readGitHubCliStatusInDaemon'] =>
+      route.readGitHubCliStatusInDaemon;
+
+    it('composes the real desktop owners without installing the daemon-only status query', async () => {
+      const { DESKTOP_QUERY_DEFINITIONS } =
+        await import('../desktop-query-definitions');
+      const dispatcher = createDesktopRuntime();
+      try {
+        expect(Object.keys(DESKTOP_QUERY_DEFINITIONS)).not.toContain(
+          'core.integration.githubCli.status.read',
+        );
+      } finally {
+        await dispatcher.shutdown();
+      }
+    });
+
+    it('is selected on every platform and sends only its own grant', async () => {
+      expect(route.DAEMON_GITHUB_CLI_STATUS_PLATFORMS).toEqual({
+        darwin: true,
+        linux: true,
+        win32: true,
+      });
+      const answer = {
+        state: 'disconnected',
+        githubCli: {
+          login: null,
+          tokenSourceKind: null,
+          environmentVariable: null,
+          hasCredentialStoreLogin: false,
+          unavailableReason: null,
+        },
+      };
+      query.mockResolvedValueOnce(answer);
+      await expect(
+        connected()({
+          platform: () => 'win32',
+          isLatched: () => false,
+          environment: () => ({}),
+        }),
+      ).resolves.toEqual(answer);
+      expect(mockCliGet).toHaveBeenCalledWith(
+        {
+          principalId: 'local-desktop-user',
+          clientInstanceId: 'electron-main:github-cli-status',
+          authorityId: 'local',
+          interfaceKind: 'desktop',
+          grants: ['core.integration.githubCli.status.read'],
+        },
+        expect.any(AbortSignal),
+      );
+      const [name, params] = query.mock.calls[0];
+      expect([name, params]).toEqual([
+        'core.integration.githubCli.status.read',
+        {},
+      ]);
+    });
+
+    it("hands main's own github.com token variables to the daemon, per call", async () => {
+      expect(
+        route.githubCliEnvironmentTokens({
+          GH_TOKEN: 'gh-a',
+          GITHUB_TOKEN: 'gh-b',
+          GH_ENTERPRISE_TOKEN: 'enterprise',
+          GH_CONFIG_DIR: '/x',
+        }),
+      ).toEqual({ GH_TOKEN: 'gh-a', GITHUB_TOKEN: 'gh-b' });
+      expect(
+        route.githubCliEnvironmentTokens({
+          GH_TOKEN: '',
+          GITHUB_TOKEN: 'x'.repeat(16_385),
+        }),
+      ).toBeUndefined();
+      query.mockResolvedValueOnce({});
+      await connected()({
+        platform: () => 'linux',
+        isLatched: () => false,
+        environment: () => ({ GITHUB_TOKEN: 'gh-b', HOME: '/home/u' }),
+      });
+      expect(query.mock.calls[0][1]).toEqual({
+        environmentTokens: { GITHUB_TOKEN: 'gh-b' },
+      });
+    });
+
+    // Audit #434: main's own gh profile, for this status read only.
+    it("hands main's absolute GH_CONFIG_DIR to the daemon, and nothing else", async () => {
+      const absolute =
+        process.platform === 'win32' ? 'C:\\Users\\u\\gh' : '/home/u/gh';
+      expect(
+        route.githubCliStatusHandoff({ GH_CONFIG_DIR: absolute, HOME: '/h' }),
+      ).toEqual({ configDirectory: absolute });
+      for (const GH_CONFIG_DIR of ['', 'relative/gh', `/${'a'.repeat(4096)}`])
+        expect(route.githubCliStatusHandoff({ GH_CONFIG_DIR })).toEqual({});
+      query.mockResolvedValueOnce({});
+      await connected()({
+        platform: () => 'linux',
+        isLatched: () => false,
+        environment: () => ({ GH_CONFIG_DIR: absolute, GH_TOKEN: 'gh-a' }),
+      });
+      expect(query.mock.calls[0][1]).toEqual({
+        environmentTokens: { GH_TOKEN: 'gh-a' },
+        configDirectory: absolute,
+      });
+    });
+
+    it('fails closed as unavailable and never reads in process', async () => {
+      const base = {
+        platform: (): 'linux' => 'linux',
+        isLatched: (): boolean => false,
+        environment: (): Record<string, string> => ({}),
+      };
+      await expect(
+        connected()({ ...base, isLatched: () => true }),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      await expect(
+        connected()({ ...base, platform: () => null }),
+      ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+      mockCliFilesContext.mockRejectedValueOnce(new Error('host down'));
+      await expect(connected()(base)).rejects.toMatchObject({
+        payload: { kind: 'unavailable' },
+      });
+      has.mockReturnValueOnce(false);
+      await expect(connected()(base)).rejects.toMatchObject({
+        payload: { kind: 'unavailable' },
+      });
+      expect(query).not.toHaveBeenCalled();
+      // The daemon's own failure passes through as it answered.
+      const own = new Error('daemon refused');
+      query.mockRejectedValueOnce(own);
+      await expect(connected()(base)).rejects.toBe(own);
+    });
+
+    it('stops waiting at the deadline or on the caller cancel', async () => {
+      jest.useFakeTimers();
+      try {
+        query.mockImplementation(() => new Promise(() => undefined));
+        const base = {
+          platform: (): 'darwin' => 'darwin',
+          isLatched: (): boolean => false,
+        };
+        const pending = connected()(base);
+        const settled = expect(pending).rejects.toMatchObject({
+          payload: { kind: 'unavailable' },
+        });
+        await jest.advanceTimersByTimeAsync(
+          route.GITHUB_CLI_STATUS_REPLY_DEADLINE_MS,
+        );
+        await settled;
+        const controller = new AbortController();
+        const cancelled = connected()(base, controller.signal);
+        controller.abort(new Error('cancelled'));
+        await expect(cancelled).rejects.toMatchObject({
+          payload: { kind: 'unavailable' },
+        });
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('maps back to the old in-process response for every observation', async () => {
+      const entry = (
+        active: boolean,
+        login: string,
+        tokenSource: string,
+      ): { active: boolean; login: string; tokenSource: string } => ({
+        active,
+        login,
+        tokenSource,
+      });
+      const observations: GitHubCliObservation[] = [
+        { kind: 'not-installed' },
+        { kind: 'unparseable-output' },
+        { kind: 'failed' },
+        { kind: 'hosts', entries: [] },
+        { kind: 'hosts', entries: [entry(false, 'octo', 'keyring')] },
+        { kind: 'hosts', entries: [entry(false, 'env', 'GH_TOKEN')] },
+        {
+          kind: 'hosts',
+          entries: [
+            entry(true, 'env-user', 'GITHUB_TOKEN'),
+            entry(false, 'octo', 'keyring'),
+          ],
+        },
+        { kind: 'hosts', entries: [entry(true, 'env-only', 'GH_TOKEN')] },
+        { kind: 'hosts', entries: [entry(true, 'octo', 'keyring')] },
+        { kind: 'hosts', entries: [entry(true, '', 'keyring')] },
+      ];
+      for (const observation of observations) {
+        const legacy = legacyGitHubCliStatus(observation);
+        const mapped = route.legacyGitHubCliStatusFromDaemon(
+          await projectStatus(observation),
+        );
+        expect({ observation, mapped }).toEqual({
+          observation,
+          mapped: legacy,
+        });
+      }
+      // A config file path never crosses: the kind stands in for it.
+      const path = '/home/u/.config/gh/hosts.yml';
+      const fileObservation: GitHubCliObservation = {
+        kind: 'hosts',
+        entries: [entry(true, 'octo', path)],
+      };
+      const mapped = route.legacyGitHubCliStatusFromDaemon(
+        await projectStatus(fileObservation),
+      );
+      expect(mapped).toEqual({
+        ...legacyGitHubCliStatus(fileObservation),
+        tokenSource: 'config-file',
+      });
+      expect(JSON.stringify(mapped)).not.toContain('/home/u');
+    });
+  });
+
+  /**
+   * CAN-9905: main's Linear API token validation forwards to the daemon on
+   * every platform (darwin, linux, win32) with only core.integration.write and
+   * no in-process fallback. Empty/oversized tokens short-circuit locally;
+   * outages, cancellations, and timeouts fail closed as unreachable.
+   */
+  describe('linear token validate route (CAN-9905)', () => {
+    const mockValidateGet = jest.fn<
+      Promise<{ client: unknown }>,
+      [unknown, unknown]
+    >();
+    const mockValidateFilesContext = jest.fn<Promise<unknown>, []>();
+    const instruction = jest.fn<Promise<unknown>, [string, unknown, unknown]>();
+    let adapter: typeof CoreIntegrationAdapterModule;
+    let dispatchLinear: typeof LinearIntegrationDispatchModule;
+    let createDispatcher: typeof DelegationControlCoreRuntime.createCanopyDispatcher;
+    let CORE_INSTRUCTIONS: typeof ProtocolCanopyCoreModule.CORE_INTEGRATION_INSTRUCTIONS;
+
+    beforeAll(async () => {
+      await jest.isolateModulesAsync(async () => {
+        jest.doMock('../electron-daemon-access', () => ({
+          getElectronDaemonConnections: (): unknown => ({
+            get: (caller: unknown, signal: unknown) =>
+              mockValidateGet(caller, signal),
+          }),
+          getElectronDaemonFilesContext: (): Promise<unknown> =>
+            mockValidateFilesContext(),
+        }));
+        ({ createCanopyDispatcher: createDispatcher } =
+          await import('@canopy/core-runtime'));
+        ({ CORE_INTEGRATION_INSTRUCTIONS: CORE_INSTRUCTIONS } =
+          await import('@canopy/protocol/canopy-core'));
+        adapter = await import('../core-integration-adapter');
+        dispatchLinear = await import('../linear-integration-dispatch');
+      });
+    });
+    afterAll(() => {
+      jest.dontMock('../electron-daemon-access');
+    });
+    beforeEach(() => {
+      instruction.mockReset();
+      mockValidateFilesContext
+        .mockReset()
+        .mockResolvedValue({ authorityId: 'local' });
+      mockValidateGet
+        .mockReset()
+        .mockResolvedValue({ client: { instruction } });
+    });
+
+    it('is selected on darwin/linux/win32 and projects daemon verdicts for settings:validate-linear-token', async () => {
+      expect(adapter.DAEMON_LINEAR_TOKEN_VALIDATE_PLATFORMS).toEqual({
+        darwin: true,
+        linux: true,
+        win32: true,
+      });
+      const dispatcher = createDispatcher({
+        profile: 'core',
+        definitions: {
+          queries: {},
+          instructions: {
+            'core.integration.credential.validate':
+              CORE_INSTRUCTIONS['core.integration.credential.validate'],
+          },
+          streams: {},
+        },
+        handlers: {
+          queries: {},
+          instructions: {
+            'core.integration.credential.validate':
+              adapter.createCoreIntegrationAdapter().instructions[
+                'core.integration.credential.validate'
+              ],
+          },
+          streams: {},
+        },
+      });
+      const caller = {
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'renderer:settings',
+        authorityId: 'local',
+        interfaceKind: 'desktop' as const,
+        grants: [],
+      };
+
+      instruction.mockResolvedValueOnce({ valid: true, displayName: 'Ada' });
+      await expect(
+        dispatchLinear.validateLinearTokenForIpc(
+          dispatcher,
+          caller,
+          '  lin_api_test  ',
+        ),
+      ).resolves.toEqual({
+        authenticated: true,
+        displayName: 'Ada',
+        error: null,
+      });
+      expect(mockValidateGet).toHaveBeenCalledWith(
+        {
+          principalId: 'local-desktop-user',
+          clientInstanceId: 'electron-main:linear-token-validate',
+          authorityId: 'local',
+          interfaceKind: 'desktop',
+          grants: ['core.integration.write'],
+        },
+        expect.any(AbortSignal),
+      );
+      expect(instruction.mock.calls[0]?.slice(0, 2)).toEqual([
+        'core.integration.credential.validate',
+        { credentialKind: 'linear.apiToken', secret: 'lin_api_test' },
+      ]);
+
+      instruction.mockResolvedValueOnce({ valid: true });
+      await expect(
+        dispatchLinear.validateLinearTokenForIpc(dispatcher, caller, 'lin_ok'),
+      ).resolves.toEqual({ authenticated: true, displayName: '', error: null });
+
+      instruction.mockResolvedValueOnce({
+        valid: false,
+        errorKind: 'unauthorized',
+      });
+      await expect(
+        dispatchLinear.validateLinearTokenForIpc(dispatcher, caller, 'lin_bad'),
+      ).resolves.toEqual({
+        authenticated: false,
+        displayName: null,
+        error: adapter.INVALID_LINEAR_TOKEN,
+      });
+
+      // Blank and over-cap inputs do not dial the daemon.
+      instruction.mockClear();
+      await expect(
+        dispatchLinear.validateLinearTokenForIpc(dispatcher, caller, '   '),
+      ).resolves.toEqual({
+        authenticated: false,
+        displayName: null,
+        error: null,
+      });
+      await expect(
+        dispatchLinear.validateLinearTokenForIpc(
+          dispatcher,
+          caller,
+          'x'.repeat(16385),
+        ),
+      ).resolves.toEqual({
+        authenticated: false,
+        displayName: null,
+        error: adapter.INVALID_LINEAR_TOKEN,
+      });
+      expect(instruction).not.toHaveBeenCalled();
+    });
+
+    it('fails closed on daemon outage, cancellation, and deadline timeout', async () => {
+      mockValidateFilesContext.mockRejectedValueOnce(new Error('host down'));
+      await expect(
+        adapter.validateLinearTokenOnDaemon('lin_api_1', {
+          signal: new AbortController().signal,
+        }),
+      ).resolves.toEqual({ valid: false, errorKind: 'unreachable' });
+      expect(instruction).not.toHaveBeenCalled();
+
+      // Blank direct call never dials daemon.
+      mockValidateFilesContext.mockClear();
+      await expect(
+        adapter.validateLinearTokenOnDaemon('   ', {
+          signal: new AbortController().signal,
+        }),
+      ).resolves.toEqual({ valid: false, errorKind: 'invalid' });
+      expect(mockValidateFilesContext).not.toHaveBeenCalled();
+
+      // Cancel during connection setup settles immediately.
+      let acquiring: () => void = () => undefined;
+      const started = new Promise<void>((resolve) => {
+        acquiring = resolve;
+      });
+      mockValidateGet.mockImplementationOnce(() => {
+        acquiring();
+        return new Promise(() => undefined);
+      });
+      const controller = new AbortController();
+      const pending = adapter.validateLinearTokenOnDaemon('lin_api_cancel', {
+        signal: controller.signal,
+      });
+      await started;
+      controller.abort(new Error('cancelled'));
+      await expect(pending).resolves.toEqual({
+        valid: false,
+        errorKind: 'unreachable',
+      });
+      expect(instruction).not.toHaveBeenCalled();
+
+      // Stalled daemon reply settles at LINEAR_TOKEN_VALIDATE_REPLY_DEADLINE_MS.
+      jest.useFakeTimers();
+      try {
+        let sent: () => void = () => undefined;
+        const requested = new Promise<void>((resolve) => {
+          sent = resolve;
+        });
+        instruction.mockImplementationOnce(() => {
+          sent();
+          return new Promise(() => undefined);
+        });
+        const stalled = adapter.validateLinearTokenOnDaemon('lin_api_stall', {
+          signal: new AbortController().signal,
+        });
+        await requested;
+        await jest.advanceTimersByTimeAsync(
+          adapter.LINEAR_TOKEN_VALIDATE_REPLY_DEADLINE_MS,
+        );
+        await expect(stalled).resolves.toEqual({
+          valid: false,
+          errorKind: 'unreachable',
+        });
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+  });
 });
 
 const emptyClaudeModsModule = (): object => ({});
@@ -3762,8 +4262,6 @@ describe('Claude Mods daemon route (CAN-9911)', () => {
     '@canopy/core-runtime/storage',
     '@canopy/core-client',
     '@canopy/core-client/outcome',
-    '@canopy/protocol/canopy-core',
-    '@canopy/protocol/canopy-core/core',
     '@canopy/protocol/plans',
     '@canopy/protocol/preferences',
     '@canopy/protocol/telemetry',
@@ -6359,9 +6857,6 @@ describe('core.managedDelegation 8-op vertical slice on core-daemon (CAN-9911)',
     const coreClient = jest.requireActual<typeof ArchiveListCoreClient>(
       '@canopy/core-client',
     );
-    const protocol = jest.requireActual<typeof ProtocolCanopyCoreModule>(
-      '@canopy/protocol/canopy-core',
-    );
 
     let latched = false;
     let filesContextImpl: () => Promise<{ authorityId: string }> = () =>
@@ -6383,7 +6878,6 @@ describe('core.managedDelegation 8-op vertical slice on core-daemon (CAN-9911)',
       '@canopy/core-runtime',
       '@canopy/core-runtime/runtime/errors',
       '@canopy/core-client',
-      '@canopy/protocol/canopy-core',
       '@canopy/core-platform',
       '@canopy/core-runtime/node/agent/session',
       '../../agents/delegation/lifetime-status',
@@ -6395,7 +6889,6 @@ describe('core.managedDelegation 8-op vertical slice on core-daemon (CAN-9911)',
     jest.doMock('@canopy/core-runtime', () => coreRuntime);
     jest.doMock('@canopy/core-runtime/runtime/errors', () => coreRuntimeErrors);
     jest.doMock('@canopy/core-client', () => coreClient);
-    jest.doMock('@canopy/protocol/canopy-core', () => protocol);
     let currentPlatform: 'darwin' | 'linux' | 'win32' = 'darwin';
     jest.doMock('@canopy/core-platform', () => ({
       hostPlatformOperatingSystem: (): 'darwin' | 'linux' | 'win32' =>
@@ -7023,5 +7516,506 @@ describe('chat search index writes on core-daemon (CAN-9199 B1)', () => {
     } finally {
       await service.close();
     }
+  });
+});
+
+// CAN-9909 P4a: Codex reconstruction seeds through core-daemon.
+registerDaemonCodexSeedRouteSuite();
+
+// Kept last in the file: it mocks the Cloud config and Settings modules.
+// CAN-9905: a candidate Cloud API key validates on core-daemon when its Cloud
+// is main's own, and the daemon's account status maps back to the Settings
+// status main's probe builds (CAN-8608). Anything else probes in main.
+describe('Cloud key validate route (CAN-9905)', () => {
+  const BASE = 'https://cloud.example.test';
+  const get = jest.fn<Promise<{ client: unknown }>, [unknown, unknown]>();
+  const filesContext = jest.fn<Promise<unknown>, []>();
+  const query = jest.fn<Promise<unknown>, [string, unknown, unknown]>();
+  const instruction = jest.fn<Promise<unknown>, [string, unknown, unknown]>();
+  const mainProbe = jest.fn<
+    Promise<{ legacy: unknown; outcome: unknown }>,
+    [unknown, unknown]
+  >();
+  let routeSelected = true;
+  let latched = false;
+  let anotherBuild = false;
+  // The validate revision the daemon advertises; undefined is develop's PR1.
+  let revision: number | undefined = 2;
+  let cloud: string | null = BASE;
+  let offered = new Set([
+    'core.integration.cloudAccount.endpoint.get',
+    'core.integration.credential.validate',
+  ]);
+  let adapter: typeof CoreIntegrationAdapterModule;
+  let route: typeof CloudEndpointRouteModule;
+  let validateThroughCore: typeof CredentialValidateDispatchModule.validateCanopyCloudApiKeyThroughCore;
+  let createDispatcher: typeof DelegationControlCoreRuntime.createCanopyDispatcher;
+  let CORE_INSTRUCTIONS: typeof ProtocolCanopyCoreModule.CORE_INTEGRATION_INSTRUCTIONS;
+  const MAIN_STATUS = { authenticated: false, error: 'main probe' };
+
+  beforeAll(async () => {
+    await jest.isolateModulesAsync(async () => {
+      jest.doMock('../electron-daemon-access', () => ({
+        getElectronDaemonConnections: (): unknown => ({
+          get: (caller: unknown, signal: unknown) => get(caller, signal),
+        }),
+        getElectronDaemonFilesContext: (): Promise<unknown> => filesContext(),
+        isAdmittedAnotherBuildDaemon: (): boolean => anotherBuild,
+      }));
+      jest.doMock('../electron-daemon-runtime-client', () => ({
+        ...jest.requireActual<object>('../electron-daemon-runtime-client'),
+        getDaemonDomainRoute: (): unknown => (routeSelected ? {} : null),
+      }));
+      jest.doMock('../electron-daemon-health', () => ({
+        ...jest.requireActual<object>('../electron-daemon-health'),
+        getElectronDaemonHealth: (): unknown => ({
+          isLatched: (): boolean => latched,
+        }),
+      }));
+      jest.doMock('../../canopy-cloud/config', () => ({
+        ...jest.requireActual<object>('../../canopy-cloud/config'),
+        getCanopyCloudBaseUrl: (): string => {
+          if (cloud === null) throw new Error('no Cloud');
+          return cloud;
+        },
+      }));
+      jest.doMock('../../ipc/settings', () => ({
+        probeCanopyCloudApiKey: (
+          secret: unknown,
+          signal: unknown,
+        ): Promise<{ legacy: unknown; outcome: unknown }> =>
+          mainProbe(secret, signal),
+      }));
+      ({ createCanopyDispatcher: createDispatcher } =
+        await import('@canopy/core-runtime'));
+      ({ CORE_INTEGRATION_INSTRUCTIONS: CORE_INSTRUCTIONS } =
+        await import('@canopy/protocol/canopy-core'));
+      adapter = await import('../core-integration-adapter');
+      route = await import('../../canopy-cloud/daemon-cloud-endpoint-route');
+      ({ validateCanopyCloudApiKeyThroughCore: validateThroughCore } =
+        await import('../credential-validate-dispatch'));
+    });
+  });
+  afterAll(() => {
+    for (const path of [
+      '../electron-daemon-access',
+      '../electron-daemon-runtime-client',
+      '../electron-daemon-health',
+      '../../canopy-cloud/config',
+      '../../ipc/settings',
+    ])
+      jest.dontMock(path);
+  });
+  function reset(): void {
+    routeSelected = true;
+    latched = false;
+    anotherBuild = false;
+    revision = 2;
+    cloud = BASE;
+    offered = new Set([
+      'core.integration.cloudAccount.endpoint.get',
+      'core.integration.credential.validate',
+    ]);
+    filesContext.mockReset().mockResolvedValue({ authorityId: 'local' });
+    query.mockReset().mockResolvedValue({ baseUrl: `${BASE}/` });
+    instruction.mockReset();
+    get.mockReset().mockResolvedValue({
+      client: {
+        manifest: {
+          has: (_kind: string, name: string) => offered.has(name),
+          get schemaRevisions(): ReadonlyMap<string, number> {
+            return new Map(
+              revision === undefined
+                ? []
+                : [['core.integration.credential.validate', revision]],
+            );
+          },
+        },
+        query,
+        instruction,
+      },
+    });
+    mainProbe.mockReset().mockResolvedValue({
+      legacy: MAIN_STATUS,
+      outcome: {
+        kind: 'verdict',
+        verdict: { valid: false, errorKind: 'unreachable' },
+      },
+    });
+  }
+  beforeEach(reset);
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  // The real desktop core.integration handler behind a core dispatcher.
+  function coreDispatcher(): CoreIntegrationAdapterModule.CoreIntegrationDispatcher {
+    return createDispatcher({
+      profile: 'core',
+      definitions: {
+        queries: {},
+        instructions: {
+          'core.integration.credential.validate':
+            CORE_INSTRUCTIONS['core.integration.credential.validate'],
+        },
+        streams: {},
+      },
+      handlers: {
+        queries: {},
+        instructions: {
+          'core.integration.credential.validate':
+            adapter.createCoreIntegrationAdapter().instructions[
+              'core.integration.credential.validate'
+            ],
+        },
+        streams: {},
+      },
+    });
+  }
+
+  // The Settings projection over that handler.
+  function validate(secret: string | undefined): Promise<unknown> {
+    const dispatcher = coreDispatcher();
+    return validateThroughCore(
+      {
+        dispatcher: () => dispatcher,
+        caller: () => ({
+          principalId: 'local-desktop-user',
+          clientInstanceId: 'renderer:settings',
+          authorityId: 'local',
+          interfaceKind: 'desktop',
+          grants: [],
+        }),
+      },
+      secret,
+      () => Promise.reject(new Error('over-cap legacy path not expected')),
+    );
+  }
+
+  it('maps an authenticated daemon answer to main status, field for field and in order', async () => {
+    const snapshot = {
+      personalOrganizationId: 'p1',
+      organizations: [
+        { id: 'o1', name: 'Org', createdAt: 'c', updatedAt: 'u' },
+      ],
+      organizationsRefreshed: true,
+      teams: [],
+      enforcedSettings: [],
+      modelGatewayEnforcementUnavailable: false,
+      orgBillingStates: [],
+    };
+    instruction.mockResolvedValueOnce({
+      valid: true,
+      missingCapabilities: ['teams-v1'],
+      cloudStatus: {
+        capabilities: ['pipelines-crud-v1', 'account-v1', 'organizations-v1'],
+        account: { id: 'u1', email: 'ada@example.test' },
+        snapshot,
+        error: 'Canopy Cloud is missing required capabilities: teams-v1',
+      },
+    });
+    const status = await validate('csk_candidate');
+    // The shape main's probe returns: {...snapshot, authenticated, missingCapabilities, account, error}.
+    const expected = {
+      capabilities: ['pipelines-crud-v1', 'account-v1', 'organizations-v1'],
+      ...snapshot,
+      authenticated: true,
+      missingCapabilities: ['teams-v1'],
+      account: { id: 'u1', email: 'ada@example.test' },
+      error: 'Canopy Cloud is missing required capabilities: teams-v1',
+    };
+    expect(status).toEqual(expected);
+    expect(Object.keys(status as object)).toEqual(Object.keys(expected));
+    expect(mainProbe).not.toHaveBeenCalled();
+    expect(get).toHaveBeenCalledWith(
+      {
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'electron-main:cloud-key-validate',
+        authorityId: 'local',
+        interfaceKind: 'desktop',
+        grants: ['core.integration.read', 'core.integration.write'],
+      },
+      expect.any(AbortSignal),
+    );
+    expect(instruction.mock.calls[0]?.slice(0, 2)).toEqual([
+      'core.integration.credential.validate',
+      {
+        credentialKind: 'canopyCloud.apiKey',
+        secret: 'csk_candidate',
+        includeCloudStatus: true,
+      },
+    ]);
+  });
+
+  it('maps a rich account back exactly as main builds it from the same response', async () => {
+    const { parseCanopyAccountSnapshot } =
+      await import('@canopy/protocol/canopy-server/account-snapshot');
+    const { CanopyCloudCredentialStatusSchema } =
+      await import('@canopy/protocol/canopy-core');
+    const payload = {
+      account: { id: 'u1', email: 'ada@example.test', role: 'USER' },
+      capabilities: [
+        'pipelines-crud-v1',
+        'account-v1',
+        'organizations-v1',
+        'teams-v1',
+      ],
+      personalOrganizationId: '6f1c2a8e-1d2b-4c3d-8e9f-0a1b2c3d4e5f',
+      organizations: [
+        {
+          id: 'o1',
+          name: 'Org',
+          role: 'OWNER',
+          createdAt: 'c',
+          updatedAt: 'u',
+          memberCount: 3,
+        },
+      ],
+      teams: [
+        {
+          id: 't1',
+          name: 'Team',
+          organization: {
+            id: 'o1',
+            name: 'Org',
+            createdAt: 'c',
+            updatedAt: 'u',
+          },
+          createdAt: 'c',
+          updatedAt: 'u',
+        },
+      ],
+      enforcedSettings: [
+        {
+          organizationId: 'o1',
+          organizationName: 'Org',
+          policies: [
+            {
+              kind: 'telemetry-sync',
+              scopes: { transcripts: true, plans: false, metadata: true },
+            },
+          ],
+        },
+      ],
+      orgBillingStates: [
+        { organizationId: 'o1', organizationName: 'Org', teamsEntitled: true },
+      ],
+      memorySearchOrganizationExternalIds: [
+        '6f1c2a8e-1d2b-4c3d-8e9f-0a1b2c3d4e5f',
+      ],
+    };
+    // Main's own status for this response (ipc/settings.ts probe).
+    const parsed = parseCanopyAccountSnapshot(payload, []);
+    const main = {
+      ...parsed,
+      authenticated: true,
+      missingCapabilities: [],
+      account: payload.account,
+      error: null,
+    };
+    // The daemon's wire status for it, through the strict result schema.
+    const { capabilities, ...snapshot } = parsed;
+    const wire = CanopyCloudCredentialStatusSchema.parse(
+      JSON.parse(
+        JSON.stringify({
+          capabilities,
+          account: payload.account,
+          snapshot,
+          error: null,
+        }),
+      ),
+    );
+    const mapped = adapter.legacyCloudStatus({ valid: true }, wire);
+    expect(mapped).toEqual(main);
+    expect(JSON.stringify(mapped)).toBe(JSON.stringify(main));
+  });
+
+  it('keeps credentialRejected for a 401 and the empty lists of a failure', async () => {
+    instruction.mockResolvedValueOnce({
+      valid: false,
+      errorKind: 'unauthorized',
+      cloudStatus: {
+        capabilities: ['account-v1'],
+        account: null,
+        credentialRejected: true,
+        error: 'Invalid API key',
+      },
+    });
+    const status = await validate('csk_bad');
+    const expected = {
+      credentialRejected: true,
+      authenticated: false,
+      capabilities: ['account-v1'],
+      missingCapabilities: [
+        'pipelines-crud-v1',
+        'organizations-v1',
+        'teams-v1',
+      ],
+      account: null,
+      organizations: [],
+      teams: [],
+      error: 'Invalid API key',
+    };
+    expect(status).toEqual(expected);
+    expect(Object.keys(status as object)).toEqual(Object.keys(expected));
+  });
+
+  it('probes in main, after only the calls each case reaches, whenever the daemon cannot answer', async () => {
+    const down = (): Promise<never> => Promise.reject(new Error('down'));
+    // [label, arrange, secret, endpoint reads, validate calls]
+    const cases: [string, () => void, string | undefined, number, number][] = [
+      ['stored key', () => undefined, undefined, 0, 0],
+      ['no Cloud', () => void (cloud = null), 'k', 0, 0],
+      ['route off', () => void (routeSelected = false), 'k', 0, 0],
+      ['latched health', () => void (latched = true), 'k', 0, 0],
+      ['files outage', () => filesContext.mockImplementation(down), 'k', 0, 0],
+      ['session outage', () => get.mockImplementation(down), 'k', 0, 0],
+      ['another build', () => void (anotherBuild = true), 'k', 0, 0],
+      ['no validate revision', () => void (revision = undefined), 'k', 0, 0],
+      ['validate revision 1', () => void (revision = 1), 'k', 0, 0],
+      [
+        'endpoint not offered',
+        () => offered.delete('core.integration.cloudAccount.endpoint.get'),
+        'k',
+        0,
+        0,
+      ],
+      [
+        'validate not offered',
+        () => offered.delete('core.integration.credential.validate'),
+        'k',
+        0,
+        0,
+      ],
+      ['endpoint refused', () => query.mockImplementation(down), 'k', 1, 0],
+      [
+        'another Cloud',
+        () => query.mockResolvedValue({ baseUrl: 'https://other.test' }),
+        'k',
+        1,
+        0,
+      ],
+      [
+        'validate refused',
+        () => instruction.mockImplementation(down),
+        'k',
+        1,
+        1,
+      ],
+      [
+        'no status',
+        () => instruction.mockResolvedValue({ valid: true }),
+        'k',
+        1,
+        1,
+      ],
+      [
+        'success without snapshot',
+        () =>
+          instruction.mockResolvedValue({
+            valid: true,
+            cloudStatus: { capabilities: [], account: null, error: null },
+          }),
+        'k',
+        1,
+        1,
+      ],
+    ];
+    for (const [label, arrange, secret, reads, sends] of cases) {
+      reset();
+      arrange();
+      await expect(validate(secret)).resolves.toEqual(MAIN_STATUS);
+      expect([
+        label,
+        mainProbe.mock.calls.length,
+        query.mock.calls.length,
+        instruction.mock.calls.length,
+      ]).toEqual([label, 1, reads, sends]);
+    }
+  });
+
+  it('never sends the key to a same-build daemon whose manifest predates the fixed refusal text', async () => {
+    // A dev restart can reattach to a daemon built from develop (PR1): same
+    // version stamp, both operations offered, but no validate revision 2.
+    revision = undefined;
+    const answer = await route.validateCanopyCloudApiKeyInDaemon(
+      BASE,
+      'csk_candidate',
+      new AbortController().signal,
+    );
+    expect(answer).toBeNull();
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(query).not.toHaveBeenCalled();
+    expect(instruction).not.toHaveBeenCalled();
+    // Settings falls back to main's own probe of the candidate.
+    reset();
+    revision = undefined;
+    await expect(validate('csk_candidate')).resolves.toEqual(MAIN_STATUS);
+    expect(mainProbe).toHaveBeenCalledWith('csk_candidate', expect.anything());
+    expect(instruction).not.toHaveBeenCalled();
+    expect(
+      JSON.stringify([query.mock.calls, instruction.mock.calls]),
+    ).not.toContain('csk_candidate');
+  });
+
+  it('falls back to main when attaching to the daemon outlasts the deadline', async () => {
+    jest.useFakeTimers();
+    get.mockImplementation(() => new Promise<never>(() => undefined));
+    const settled = validate('k');
+    await jest.advanceTimersByTimeAsync(
+      route.DAEMON_CLOUD_KEY_VALIDATE_DEADLINE_MS - 1,
+    );
+    expect(mainProbe).not.toHaveBeenCalled();
+    await jest.advanceTimersByTimeAsync(1);
+    await expect(settled).resolves.toEqual(MAIN_STATUS);
+    expect(mainProbe).toHaveBeenCalledTimes(1);
+    expect(instruction).not.toHaveBeenCalled();
+  });
+
+  it('rejects a call cancelled during the daemon check without probing in main', async () => {
+    const caller = {
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'renderer:settings',
+      authorityId: 'local',
+      interfaceKind: 'desktop' as const,
+      grants: [],
+    };
+    const params = {
+      credentialKind: 'canopyCloud.apiKey' as const,
+      secret: 'k',
+    };
+    // During attach: the key is never sent.
+    const attaching = new AbortController();
+    get.mockImplementation(() => {
+      attaching.abort();
+      return new Promise<never>(() => undefined);
+    });
+    await expect(
+      coreDispatcher().instruction(
+        'core.integration.credential.validate',
+        params,
+        { caller, signal: attaching.signal },
+      ),
+    ).rejects.toBeDefined();
+    expect(instruction).not.toHaveBeenCalled();
+    // During the validate call itself.
+    reset();
+    const sending = new AbortController();
+    instruction.mockImplementationOnce(
+      (_name, _params, options) =>
+        new Promise((_resolve, reject) => {
+          const { signal } = options as { signal: AbortSignal };
+          signal.addEventListener('abort', () => reject(new Error('aborted')));
+          sending.abort();
+        }),
+    );
+    await expect(
+      coreDispatcher().instruction(
+        'core.integration.credential.validate',
+        params,
+        { caller, signal: sending.signal },
+      ),
+    ).rejects.toBeDefined();
+    expect(mainProbe).not.toHaveBeenCalled();
   });
 });

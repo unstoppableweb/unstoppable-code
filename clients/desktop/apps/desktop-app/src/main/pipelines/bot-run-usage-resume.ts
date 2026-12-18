@@ -16,7 +16,8 @@
 // routine started that a clean quit paused. Its rules and ledger live in
 // `bot-run-restart-resume.ts`, loaded on first use (`restart.claim`).
 // CAN-10059: each pass then gives a Bot or Orchestrator chat a clean quit
-// interrupted its one Continue (`restart.chats`).
+// interrupted its one Continue (`restart.chats`); CAN-10390 adds a chat in a
+// task a Bot created.
 
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import type { ExecutionState } from '@canopy/execution-engine/types/pipeline';
@@ -265,25 +266,60 @@ export function startAppBotRunUsageResume(
         );
       },
       // CAN-10059: one Continue through the Bot resume gate's restart
-      // binding; a refusal or failure is logged, never retried.
+      // binding; a refusal or failure is logged, never retried. CAN-10390:
+      // a Bot project's chat or a Bot-created task's (R1), holding the
+      // task's slot while it is in flight (R6).
       chats: (trigger, isStopped) =>
-        botRunRestartResume().resumeRestartChats(
-          { ...restartResumeFileIo(), isClear, botAvailable },
-          trigger,
-          isStopped,
-          async ({ projectId, worktreeId, chatId, ...restart }) => {
-            const result = await (await import('../ipc/usage-limited-chats'))
-              .handleResumeUsageLimitedChats(
-                { targets: [{ projectId, worktreeId, chatId }] },
-                getWindow,
-                { restart },
-              )
-              .catch((error: unknown) =>
-                error instanceof Error ? error.message : String(error),
-              );
-            logMainProcessInfo('Bot chat restart resume', { chatId, result });
-          },
-        ),
+        botRunRestartResume()
+          .resumeRestartChats(
+            {
+              ...restartResumeFileIo(),
+              isClear,
+              botAvailable,
+              botOf: async (chat) =>
+                (
+                  await import('../bots/bot-work-limit')
+                ).restartChatBotProjectId(chat),
+            },
+            trigger,
+            isStopped,
+            async ({ projectId, worktreeId, chatId, ...restart }) => {
+              const task = JSON.stringify([projectId, worktreeId]);
+              restartInFlight.set(task, {
+                projectId,
+                worktreeId,
+                until: Infinity,
+              });
+              const result = await (await import('../ipc/usage-limited-chats'))
+                .handleResumeUsageLimitedChats(
+                  { targets: [{ projectId, worktreeId, chatId }] },
+                  getWindow,
+                  { restart },
+                )
+                .catch((error: unknown) =>
+                  error instanceof Error ? error.message : String(error),
+                );
+              logMainProcessInfo('Bot chat restart resume', {
+                chatId,
+                result,
+              });
+              if (typeof result === 'object' && result.resumedCount === 1)
+                restartInFlight.set(task, {
+                  projectId,
+                  worktreeId,
+                  until: Date.now() + RESTART_SLOT_GRACE_MS,
+                });
+              else {
+                restartInFlight.delete(task);
+                void (
+                  await import('../bots/bot-work-limit')
+                ).kickBotHeldStarts();
+              }
+            },
+          )
+          .finally(() => {
+            if (trigger === 'any') restartFirstPassDone = true;
+          }),
     },
   });
 }
@@ -306,7 +342,9 @@ function isRestartResume(value: unknown): value is typeof RestartResume {
     'updateRestartResumeLedger' in value &&
     typeof value.updateRestartResumeLedger === 'function' &&
     'resumeRestartChats' in value &&
-    typeof value.resumeRestartChats === 'function'
+    typeof value.resumeRestartChats === 'function' &&
+    'unclaimedRestartChats' in value &&
+    typeof value.unclaimedRestartChats === 'function'
   );
 }
 
@@ -326,7 +364,53 @@ const restartResumeFileIo = (): Pick<
   'dataDir' | 'write'
 > => ({ dataDir: getDataDir(), write: writeFileAtomically });
 
-/** CAN-10059 C1: this quit's interrupted Bot chats, until its window. */
+/**
+ * CAN-10390 R6: an admitted Continue's task reads `interrupted` (settled)
+ * until its turn starts; it keeps its slot this long meanwhile.
+ */
+const RESTART_SLOT_GRACE_MS = 60_000;
+interface RestartTask {
+  readonly projectId: string;
+  readonly worktreeId: string;
+}
+/** R6: tasks whose Continue is in flight, keyed by task, held until when. */
+const restartInFlight = new Map<string, RestartTask & { until: number }>();
+/** R6: this launch's startup pass decided every recorded chat. */
+let restartFirstPassDone = false;
+/**
+ * R6 backstop: unclaimed records hold a slot only this soon after main
+ * loaded, even if the startup pass never finishes.
+ */
+const restartRecordsHoldUntil = Date.now() + 10 * 60_000;
+
+/**
+ * CAN-10390 R6, read by the Bot work limit's count (main registers it with
+ * `setRestartPendingTasks` at startup): the tasks a clean quit
+ * interrupted that keep their slot now. Until this launch's startup pass ran
+ * (at most ten minutes after main loaded), every unclaimed record; then only
+ * Continues in flight or in their grace. An unreadable ledger counts none, so
+ * a Bot is never blocked by it.
+ */
+export async function restartPendingTasks(): Promise<RestartTask[]> {
+  let unclaimed: RestartTask[] = [];
+  if (!restartFirstPassDone && Date.now() < restartRecordsHoldUntil)
+    try {
+      unclaimed = await botRunRestartResume().unclaimedRestartChats(
+        restartResumeFileIo(),
+      );
+    } catch (error) {
+      logMainProcessWarn('Bot chat restart resume: ledger unreadable', error);
+    }
+  // Read after the ledger: a claim written meanwhile is in flight by now.
+  const now = Date.now();
+  const tasks: RestartTask[] = [...unclaimed];
+  for (const [key, { until, ...task }] of restartInFlight)
+    if (until <= now) restartInFlight.delete(key);
+    else tasks.push(task);
+  return tasks;
+}
+
+/** CAN-10059 C1: this quit's interrupted chats, until its window. */
 const quitChats: RestartResume.RestartChat[] = [];
 
 /** The session host's `noteInterruptedBotChats`: held in memory only. */

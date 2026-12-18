@@ -222,6 +222,14 @@ function call(context: CanopyHandlerContext): CoreWorkspaceGuardedCall {
 /** The seven handlers over `host`; register them only where `host` runs. */
 export function createCoreWorkspaceGuardedHandlers(
   host: CoreWorkspaceGuardedHost,
+  options: {
+    /**
+     * The `core.workspace.cowork.update` schema revision the registering
+     * runtime advertises; absent, none. A `revision` param above it is
+     * refused.
+     */
+    readonly coworkUpdateRevision?: number;
+  } = {},
 ): CoreWorkspaceGuardedHandlers {
   const run = async <Result>(
     operation: CoreWorkspaceGuardedCommandName,
@@ -268,9 +276,14 @@ export function createCoreWorkspaceGuardedHandlers(
         ),
       ),
     'core.workspace.cowork.update': (params, context) => {
-      // The cloud Trash retention's revision (CAN-6093); only the web core
-      // advertises it, so nothing is read for it here.
-      if (params.revision !== undefined)
+      // Revision 2 is the cloud Trash retention (CAN-6093). A runtime
+      // advertising revision 3 (CAN-10387) accepts it, since revisions build
+      // on each other; a desktop Cowork project has no cloud Trash, so its
+      // field is still refused below and no `cloudSettings` is returned.
+      if (
+        params.revision !== undefined &&
+        params.revision > (options.coworkUpdateRevision ?? 1)
+      )
         return Promise.reject(
           new CanopyOperationError({
             kind: 'capability_unavailable',
@@ -285,7 +298,8 @@ export function createCoreWorkspaceGuardedHandlers(
       return run('core.workspace.cowork.update', () => {
         const { defaultModel, deletionRetentionDays, ...settings } =
           params.settings;
-        // The cloud Trash retention, revision 2's field, sent without it.
+        // The cloud Trash retention, revision 2's field: this host's
+        // projects have none, with or without the revision.
         if (deletionRetentionDays !== undefined)
           throw new CanopyOperationError({
             kind: 'capability_unavailable',

@@ -181,6 +181,22 @@ function mayHaveCompleted(error: unknown): boolean {
   return payload?.retry?.kind === 'same_idempotency_key';
 }
 
+/** The refusal a window caller's catalog write gets for a pre-send daemon outage (CAN-9913). */
+export function catalogWriteOutageError(outage: string): CanopyOperationError {
+  // Another data folder doesn't clear on its own, so a retry can't help.
+  const otherRoot = outage === 'data_root_mismatch';
+  return new CanopyOperationError({
+    kind: 'unavailable',
+    message: otherRoot
+      ? "The background service uses another data folder, so this change can't be made now."
+      : 'The background service is unavailable. Try again.',
+    details: { reason: outage },
+    retry: otherRoot
+      ? { kind: 'never' }
+      : { kind: 'after_refresh', resource: 'core.catalog.source' },
+  });
+}
+
 /** A window caller's write refuses a pre-send daemon outage (CAN-9913). */
 function failClosedOn<T>(
   failClosed: boolean | undefined,
@@ -188,18 +204,7 @@ function failClosedOn<T>(
 ): (fallback?: InProcessFallback) => Promise<T> {
   return async (fallback) => {
     if (failClosed !== true || fallback?.outage === undefined) return run();
-    // Another data folder doesn't clear on its own, so a retry can't help.
-    const otherRoot = fallback.outage === 'data_root_mismatch';
-    throw new CanopyOperationError({
-      kind: 'unavailable',
-      message: otherRoot
-        ? "The background service uses another data folder, so this change can't be made now."
-        : 'The background service is unavailable. Try again.',
-      details: { reason: fallback.outage },
-      retry: otherRoot
-        ? { kind: 'never' }
-        : { kind: 'after_refresh', resource: 'core.catalog.source' },
-    });
+    throw catalogWriteOutageError(fallback.outage);
   };
 }
 

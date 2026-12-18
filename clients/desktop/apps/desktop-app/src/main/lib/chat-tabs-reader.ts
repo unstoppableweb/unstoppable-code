@@ -108,6 +108,24 @@ export async function readChatTabsFile(
   );
 }
 
+/**
+ * The tabs file read at or past `revision`, a commit to this scope (CAN-10290
+ * S2b): a daemon commit main's resident copy may not have seen yet.
+ */
+export async function readChatTabsFileAt(
+  projectId: string,
+  worktreeId: string,
+  revision: number,
+): Promise<ChatTabsFile> {
+  validateWorktreeChatScope(projectId, worktreeId);
+  const { getChatStateService } =
+    await import('../services/chat-state-service');
+  return getChatStateService().getCompatibilityTabsAt(
+    { projectId, worktreeId },
+    revision,
+  );
+}
+
 /** Reads the committed tab and queue effort without hydrating the live queue. */
 export async function readLegacyIncompatibleEffort(
   projectId: string,

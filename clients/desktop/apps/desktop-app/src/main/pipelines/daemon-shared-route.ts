@@ -16,7 +16,10 @@ import {
   type PipelineSharedUpdateParams,
   type PipelineSharedListParams,
   type PipelineCuratedListParams,
+  type PipelineSharedInstallPinResolveResult,
+  type PipelineSharedInstallPinVerifyResult,
 } from '@canopy/protocol/canopy-core';
+import type { PipelineShareInstallPin } from '@canopy/protocol/pipelines';
 import type { CuratedPipelineListResponse } from '@canopy/protocol/pipeline-catalog';
 import { BRAND } from '@canopy/brand/current';
 import {
@@ -54,6 +57,12 @@ export const DAEMON_PIPELINE_SHARED_PLATFORMS: Readonly<
 const owner = new AbortController();
 // The desktop Cloud GET budget, for a read the daemon hop itself dropped.
 const READ_RETRY_DELAYS_MS = [400, 1_500] as const;
+/** Custody answers that refuse the read itself, not a dropped hop. */
+const CUSTODY_REFUSALS: ReadonlySet<string> = new Set([
+  'permission_denied',
+  'capability_unavailable',
+  'invalid_argument',
+]);
 
 /**
  * An admission step the daemon hop or provisioning lag interrupted. Nothing
@@ -188,7 +197,11 @@ async function admit(
       (credential.accountId !== undefined &&
         credential.accountId !== expectedCloudAccountId))
   )
-    throw projectError(undefined, false, family);
+    // A strict read's switch is a refusal, never an outage its cached page
+    // could answer.
+    throw credential.strict
+      ? family.refused()
+      : projectError(undefined, false, family);
   const context = await getElectronDaemonFilesContext();
   if (!(await isSameDataRoot(context.canonicalDataRoot, getDataDir())))
     throw projectError(undefined, false, family);
@@ -208,6 +221,16 @@ async function admit(
   );
   // Unset while provisioning reconciles or after the hop dropped; custody
   // still tells an expired desktop credential apart from a lag.
+  // CAN-9910: a daemon still on another credential is retried; for a
+  // strict read, one that outlasts the retries is refused, never an outage
+  // a cached page could answer.
+  const lagged = (): CanopyCloudClientError =>
+    credential?.strict
+      ? new CanopyCloudClientError(
+          'unsupported-capability',
+          `${family.noun} request unavailable.`,
+        )
+      : projectError(undefined, false, family);
   const admitted = await daemonCloudAccountAdmissionIdentity(client);
   const custody = await client
     .query(
@@ -216,6 +239,17 @@ async function admit(
       { signal },
     )
     .catch((error: unknown) => {
+      // CAN-9910: for a strict read, a custody refusal (not a dropped hop)
+      // is final, never an outage, so no cached page answers for it.
+      if (
+        credential?.strict &&
+        error instanceof CanopyClientError &&
+        CUSTODY_REFUSALS.has(error.payload.kind)
+      )
+        throw new CanopyCloudClientError(
+          'unsupported-capability',
+          `${family.noun} request unavailable.`,
+        );
       throw new RetryableHop(projectError(error, false, family));
     });
   // Unavailable custody (locked or unreadable credential storage) is an
@@ -229,12 +263,11 @@ async function admit(
     custody.credentialDigest !== digest ||
     custody.credentialGeneration === null
   )
-    throw new RetryableHop(projectError(undefined, false, family));
+    throw new RetryableHop(lagged());
   if (custody.sessionExpired) throw sessionExpired();
   // Provisioning can lag a desktop account switch: retry later, the
   // desktop's own account decides access.
-  if (admitted !== expectedCloudAccountId)
-    throw new RetryableHop(projectError(undefined, false, family));
+  if (admitted !== expectedCloudAccountId) throw new RetryableHop(lagged());
   const stillCurrent = (): boolean => {
     const current = peekCanopyCloudAccount();
     return (
@@ -313,6 +346,12 @@ interface RouteOptions {
 export interface CapturedCredential {
   digest: string;
   accountId?: string;
+  /**
+   * CAN-9910: a switch, a refused custody read or a custody lag that
+   * outlasts the retries is a refusal, never an outage, for a read whose
+   * caller would otherwise answer it from a cached page.
+   */
+  strict?: boolean;
 }
 
 export async function route<T>(
@@ -325,18 +364,29 @@ export async function route<T>(
   ) => Promise<T>,
   family = PIPELINES,
 ): Promise<T> {
+  // CAN-9910: a strict read keeps a custody lag it saw on an earlier
+  // attempt, so a hop dropped on a later one never turns it into an outage.
+  let lag: CanopyCloudClientError | undefined;
+  const keep = (error: RetryableHop): void => {
+    if (
+      options.credential?.strict &&
+      error.projected.code === 'unsupported-capability'
+    )
+      lag = error.projected;
+  };
   for (const wait of options.write ? [] : READ_RETRY_DELAYS_MS) {
     try {
       return await routeOnce(snapshot, options, send, family);
     } catch (error) {
       if (!(error instanceof RetryableHop)) throw error;
+      keep(error);
       await new Promise((resolve) => setTimeout(resolve, wait));
     }
   }
   try {
     return await routeOnce(snapshot, options, send, family);
   } catch (error) {
-    if (error instanceof RetryableHop) throw error.projected;
+    if (error instanceof RetryableHop) throw lag ?? error.projected;
     throw error;
   }
 }
@@ -388,7 +438,13 @@ async function routeOnce<T>(
     await ensureDaemonPipelineOwnerSettlement();
   }
   if (snapshot !== undefined) await family.assertSnapshot(snapshot);
-  if (!stillCurrent()) throw projectError(undefined, false, family);
+  // CAN-9910: a strict read whose captured credential no longer holds is
+  // refused, never an outage a cached page could answer.
+  const moved = (sent: boolean): Error =>
+    credential?.strict
+      ? family.refused()
+      : projectError(undefined, sent, family);
+  if (!stillCurrent()) throw moved(false);
   let result: T;
   try {
     result = await send(client, binding, signal);
@@ -425,9 +481,18 @@ async function routeOnce<T>(
           details && typeof details === 'object' && !Array.isArray(details)
             ? details.authorizationRefusal
             : undefined;
-        throw reason === 'session-expired'
-          ? sessionExpired()
-          : projectError(undefined, false, family);
+        if (reason === 'session-expired') throw sessionExpired();
+        // CAN-9910: a strict read whose credential moved on the same account
+        // (a renewal, a refusal not yet durable) retries as a lag and ends as
+        // a refusal, never an outage its cached page could answer.
+        if (credential?.strict)
+          throw new RetryableHop(
+            new CanopyCloudClientError(
+              'unsupported-capability',
+              `${family.noun} request unavailable.`,
+            ),
+          );
+        throw projectError(undefined, false, family);
       }
       if (code === `${family.code}.hostUnattached`)
         throw projectError(error, false, family);
@@ -476,7 +541,7 @@ async function routeOnce<T>(
     throw projectError(error, write, family);
   }
   if (write) noteCloudWriteSent();
-  if (!stillCurrent()) throw projectError(undefined, write, family);
+  if (!stillCurrent()) throw moved(write);
   return result;
 }
 
@@ -557,6 +622,41 @@ export const sharedPipelineDaemon = {
       client.query(
         'core.pipeline.shared.get',
         { remoteId, ...binding },
+        { signal },
+      ),
+    ),
+  /** CAN-9910: the current install pin of a shared workflow. */
+  resolveInstallPin: (
+    remoteId: string,
+    snapshot?: string,
+  ): Promise<PipelineSharedInstallPinResolveResult> =>
+    route(snapshot, { write: false }, (client, binding, signal) =>
+      client.query(
+        'core.pipeline.installPin.resolve',
+        { remoteId, ...binding },
+        { signal },
+      ),
+    ),
+  /** CAN-9910: whether a schedule's pin is still the shared workflow's. */
+  verifyInstallPin: (
+    remoteId: string,
+    installPin: PipelineShareInstallPin,
+    snapshot?: string,
+  ): Promise<PipelineSharedInstallPinVerifyResult> =>
+    route(snapshot, { write: false }, (client, binding, signal) =>
+      client.query(
+        'core.pipeline.installPin.verify',
+        {
+          remoteId,
+          installPin: {
+            pipelineContentHash: installPin.pipelineContentHash,
+            distributionMode: installPin.distributionMode,
+            ...(installPin.packageDigest !== undefined && {
+              packageDigest: installPin.packageDigest,
+            }),
+          },
+          ...binding,
+        },
         { signal },
       ),
     ),

@@ -24,16 +24,11 @@ import {
   type RemoteControlPluginCatalog,
 } from '@canopy/desktop-shared/types';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
-import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
-import { appendEnableRef } from '@canopy/desktop-shared/lib/slash-invocable-inventory';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
 import { validateId } from '../lib/validation';
 import { readInvocableChatTarget } from '../remote-projection/chat-plugin-selections';
 import {
-  listChatInvocables,
   listEditorSlashCommands,
-  prepareChatInvocable,
-  resolveChatInvocable,
   type InvocableChatScope,
 } from '../services/editor-service';
 import { RemoteControlServiceError } from '../services/remote-control-service-error';
@@ -41,6 +36,11 @@ import { resolveStandaloneChatTarget } from '../services/standalone-chat-service
 import type { DesktopIpcCallerResolver } from './file-tree';
 import { registerIpcHandler } from './register';
 import { listPluginCatalogInDaemon } from '../lib/daemon-plugin-read-route';
+import {
+  listChatInvocablesInDaemon,
+  resolveChatInvocableInDaemon,
+} from '../lib/daemon-invocable-inventory-route';
+import { CanopyOperationError } from '@canopy/core-runtime';
 import { failClosedReadFallback } from '../lib/daemon-mcp-curated-route';
 
 /** One invocable resolved for a chat; nothing is written. */
@@ -156,6 +156,34 @@ async function resolveChat(
   };
 }
 
+function invocableError(error: unknown): RemoteControlServiceError {
+  const code = error instanceof CanopyOperationError && error.payload.code;
+  if (code === 'core.catalog.invocableInventory.providerMismatch')
+    return new RemoteControlServiceError(
+      'invalid_payload',
+      'providerType does not match the chat.',
+    );
+  if (code === 'core.catalog.invocableInventory.chatNotFound')
+    return new RemoteControlServiceError(
+      'not_found',
+      'The chat was not found.',
+    );
+  if (code === 'core.catalog.invocableInventory.itemUnavailable')
+    return new RemoteControlServiceError(
+      'not_found',
+      'The selected item is no longer available.',
+    );
+  if (code === 'core.catalog.invocableInventory.prepareFailed')
+    return new RemoteControlServiceError(
+      'execution_failed',
+      'Could not enable the selected item.',
+    );
+  return new RemoteControlServiceError(
+    'execution_failed',
+    'The invocable inventory is unavailable.',
+  );
+}
+
 export function registerEditorMenuHandlers(runtime: EditorMenuRuntime): void {
   registerIpcHandler<
     [RemoteControlEditorListSlashCommandsPayload],
@@ -183,13 +211,34 @@ export function registerEditorMenuHandlers(runtime: EditorMenuRuntime): void {
   >(IPC_CHANNELS.editorListInvocables, async (event, payload) => {
     if (!isRecord(payload)) invalid('Invalid invocable list payload.');
     const providerType = readProvider(payload.providerType);
+    // The caller's read of its chat stays here; core-daemon assembles the
+    // menu from main's read-only facts (CAN-9911). Nothing runs in process.
     const chat = await resolveChat(runtime, event, payload.target);
-    return listChatInvocables({
-      scope: chat.scope,
-      tab: chat.tab,
-      session: { caller: runtime.resolveCaller(event) },
-      ...(providerType ? { providerType } : {}),
-    });
+    // As before: the worktree's discovery only for a caller that may read it.
+    const caller = runtime.resolveCaller(event);
+    try {
+      return await listChatInvocablesInDaemon({
+        scope: {
+          workspaceId: chat.scope.projectId,
+          worktreeId: chat.scope.worktreeId,
+        },
+        chatId: chat.tab.id,
+        readWorktreeDiscovery:
+          !chat.scope.standalone &&
+          caller.grants.includes('core.worktree.read'),
+        ...(providerType ? { providerType } : {}),
+      });
+    } catch (error) {
+      const code = error instanceof CanopyOperationError && error.payload.code;
+      if (code === 'core.catalog.invocableInventory.providerMismatch')
+        invalid('providerType does not match the chat.');
+      if (code === 'core.catalog.invocableInventory.chatNotFound')
+        throw new RemoteControlServiceError('not_found', 'The chat was not found.'); // prettier-ignore
+      throw new RemoteControlServiceError(
+        'execution_failed',
+        'The invocable inventory is unavailable.',
+      );
+    }
   });
 
   registerIpcHandler<
@@ -205,34 +254,31 @@ export function registerEditorMenuHandlers(runtime: EditorMenuRuntime): void {
       invalid('Invalid invocable resolve payload.');
     const providerType = readProvider(payload.providerType);
     const chat = await resolveChat(runtime, event, payload.target);
-    const entry = await prepareChatInvocable({
-      tab: chat.tab,
-      entryId: payload.entryId,
-      ...(providerType ? { providerType } : {}),
-    });
-    // The text and the enabling selections use one snapshot, read after
-    // preparation: a provider can name the item by its place in them.
-    const latest: ResolvedChat = {
-      scope: chat.scope,
-      tab: await readChatTab(runtime, event, chat.scope, chat.tab.id),
-    };
-    const resolved = await resolveChatInvocable({ ...latest, entry });
-    if (!resolved.enableRef) {
-      return {
-        insertText: resolved.insertText,
-        invocationKey: resolved.invocationKey,
-      };
+    let resolved: Awaited<ReturnType<typeof resolveChatInvocableInDaemon>>;
+    try {
+      resolved = await resolveChatInvocableInDaemon({
+        scope: {
+          workspaceId: chat.scope.projectId,
+          worktreeId: chat.scope.worktreeId,
+        },
+        chatId: chat.tab.id,
+        entryId: payload.entryId,
+        ...(providerType ? { providerType } : {}),
+      });
+    } catch (error) {
+      throw invocableError(error);
     }
-    const current = normalizePluginSelections(latest.tab.pluginSelections);
+    const { insertText, invocationKey, enable } = resolved;
+    if (!enable) return { insertText, invocationKey };
     return {
-      insertText: resolved.insertText,
-      invocationKey: resolved.invocationKey,
+      insertText,
+      invocationKey,
       enable: {
-        projectId: latest.scope.projectId,
-        worktreeId: latest.scope.worktreeId,
-        tabId: latest.tab.id,
-        pluginSelections: appendEnableRef(current, resolved.enableRef),
-        expectedPluginSelections: current,
+        projectId: chat.scope.projectId,
+        worktreeId: chat.scope.worktreeId,
+        tabId: chat.tab.id,
+        pluginSelections: enable.pluginSelections,
+        expectedPluginSelections: enable.expectedPluginSelections,
       },
     };
   });

@@ -212,6 +212,7 @@ import { recordWorktreeDiscovery } from './worktree-repair';
 import { composeWorktreeRepoRules } from '../repo-rules/host';
 import { selectSessionInstructions } from '../repo-rules/session';
 import { readPreferencesFile } from '../lib/preferences-store';
+import { resolveFreshPinHarness } from '../models/fresh-pin-harness';
 import { requireLaneAwareDefaultSelection } from '../lib/default-model-lane-resolver';
 import { resolveLaneSubstitutedProviderType } from './lane-substituted-provider';
 import { claudeContinuationSession } from './claude-fork-continuation';
@@ -1725,13 +1726,17 @@ export async function prepareWorktreeTurnSession<
     // model that will actually run is the substituted one, so the harness
     // must follow it rather than the lane the chat used to be on.
     (laneSubstitutedProviderType && selectedModel
-      ? getExecutionHarnessForModel(selectedModel)
+      ? resolveFreshPinHarness(selectedModel, { intent: 'turn-routing' })
       : undefined) ??
     persistedDispatchMetadata.executionHarness ??
     (persistedDispatchMetadata.model
-      ? getExecutionHarnessForModel(persistedDispatchMetadata.model)
+      ? resolveFreshPinHarness(persistedDispatchMetadata.model, {
+          intent: 'turn-routing',
+        })
       : undefined) ??
-    (selectedModel ? getExecutionHarnessForModel(selectedModel) : undefined) ??
+    (selectedModel
+      ? resolveFreshPinHarness(selectedModel, { intent: 'turn-routing' })
+      : undefined) ??
     (effectiveProviderType === 'codex' ? 'codex' : 'claude');
   if (
     options.executionHarness !== undefined &&

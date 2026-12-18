@@ -8,7 +8,7 @@ import { useMobileAppPromo } from '@/hooks/useMobileAppPromo';
  * Mobile app install story inside the Remote Control modal.
  *
  * This is a **deliberate download surface**: the user opened the modal looking
- * for exactly this, so it is never suppressed by activation or the snooze. It
+ * for exactly this, so it is never suppressed by activation or the dismissal. It
  * is suppressed when the brand declares no listings, and for signed-out and
  * guest accounts — the two states where the modal is already asking the user to
  * sign in or start a trial, and a second CTA under that ask only splits it. See

@@ -6,6 +6,10 @@ import {
 import {
   CORE_CATALOG_INVOCABLE_INVENTORY_GRANT,
   type CanopyCallerDescriptor,
+  type CatalogInvocableInventoryChatListParams,
+  type CatalogInvocableInventoryChatListResult,
+  type CatalogInvocableInventoryChatResolveParams,
+  type CatalogInvocableInventoryChatResolveResult,
   type CatalogInvocableInventoryLoadParams,
   type CatalogInvocableInventoryLoadResult,
   type CatalogInvocableInventoryRefreshParams,
@@ -29,6 +33,8 @@ import {
   selectDaemonMcpCurated,
 } from './daemon-mcp-curated-route';
 import { logMainProcessWarn } from './main-process-logging';
+import { registerDaemonCatalogOwnerHandler } from './daemon-catalog-selection-route';
+import { ensureDaemonPipelineOwnerSettlement } from '../pipelines/daemon-pipeline-owner';
 import { getDataDir, isSameDataRoot } from './paths';
 
 /**
@@ -74,6 +80,8 @@ const owner = new AbortController();
 const OP_LOAD = 'core.catalog.invocableInventory.load' as const;
 const OP_REFRESH = 'core.catalog.invocableInventory.refresh' as const;
 const OP_RESOLVE = 'core.catalog.invocableInventory.resolve' as const;
+const OP_CHAT_LIST = 'core.catalog.invocableInventory.chatList' as const;
+const OP_CHAT_RESOLVE = 'core.catalog.invocableInventory.chatResolve' as const;
 
 async function acquireSession(
   operation: string,
@@ -88,6 +96,10 @@ async function acquireSession(
   } catch (error) {
     throw markUnreachable(error, 'host_unavailable');
   }
+  // The chat reads ask main for facts: its owner answer is up before the
+  // peer session, as the catalog selection route does it.
+  if (operation === OP_CHAT_LIST || operation === OP_CHAT_RESOLVE)
+    await answerCatalogOwner();
   if (!(await isSameDataRoot(context.canonicalDataRoot, getDataDir()))) {
     noteFallback(operation, 'data_root_mismatch', 'another data root spelling');
     throw daemonUnavailableError('same_request');
@@ -150,7 +162,11 @@ async function runOnDaemon<T>(
       wrapped instanceof CanopyClientError ||
       wrapped instanceof CanopyOperationError
     ) {
-      if (wrapped.payload.kind === 'not_found') {
+      // A chat or row the daemon could not find is the answer, not a lapsed lease.
+      if (
+        wrapped.payload.kind === 'not_found' &&
+        !wrapped.payload.code?.startsWith('core.catalog.invocableInventory.')
+      ) {
         getElectronDaemonHealth().noteFallback(
           'catalog_invocable_inventory',
           'connection_lost',
@@ -183,5 +199,31 @@ export function resolveInvocableSelectionInDaemon(
 ): Promise<CatalogInvocableInventoryResolveResult> {
   return runOnDaemon(OP_RESOLVE, (session) =>
     session.query(OP_RESOLVE, params),
+  );
+}
+
+/** One chat's composer `/` menu, assembled by core-daemon (CAN-9911). */
+export function listChatInvocablesInDaemon(
+  params: CatalogInvocableInventoryChatListParams,
+): Promise<CatalogInvocableInventoryChatListResult> {
+  return runOnDaemon(OP_CHAT_LIST, (session) =>
+    session.query(OP_CHAT_LIST, params),
+  );
+}
+
+async function answerCatalogOwner(): Promise<void> {
+  registerDaemonCatalogOwnerHandler();
+  try {
+    await ensureDaemonPipelineOwnerSettlement();
+  } catch {
+    throw daemonUnavailableError('same_request');
+  }
+}
+
+export function resolveChatInvocableInDaemon(
+  params: CatalogInvocableInventoryChatResolveParams,
+): Promise<CatalogInvocableInventoryChatResolveResult> {
+  return runOnDaemon(OP_CHAT_RESOLVE, (session) =>
+    session.query(OP_CHAT_RESOLVE, params),
   );
 }

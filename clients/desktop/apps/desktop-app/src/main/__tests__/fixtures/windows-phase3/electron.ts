@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { app } from 'electron';
 import {
   hostPlatformServices,
   createPlatformEndpointServices,
 } from '@canopy/core-platform';
+import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 import { CanopyRuntimeDescriptorSchema } from '@canopy/protocol/canopy-core';
 
 // No BrowserWindow: this is actual Electron main, not an Electron mock or a
@@ -29,7 +30,12 @@ async function qualify(): Promise<void> {
     getElectronDaemonConnections,
     getElectronDaemonFilesContext,
     disposeElectronDaemonConnections,
+    noteElectronW5Handoff,
   } = await import('../../../canopy-runtime/electron-daemon-access');
+  // Production main's W5 flip handoff marks startup pending before any attach
+  // (w5-flip-handoff.ts:174); this fixture drives the attach without the
+  // handoff.
+  noteElectronW5Handoff('pending');
   const dataRoot = join(runtimeRoot, 'data');
   const platform = hostPlatformServices(
     createPlatformEndpointServices('win32'),
@@ -83,7 +89,8 @@ async function qualify(): Promise<void> {
         );
       }
     }
-    await rm(runtimeRoot, { recursive: true, force: true });
+    // The qualifier removes runtimeRoot after electron.exe exits: this process
+    // has loaded data/native-artifacts/*.node, which Windows can't delete.
   }
   try {
     const task = 'workspaces/phase3/worktrees/task';
@@ -103,10 +110,17 @@ async function qualify(): Promise<void> {
       type: 'single-repo',
       repos: [],
     });
+    const worktree = { id: 'task', branchName: 'phase3', createdAt: 'now' };
     await seed('workspaces/phase3/worktrees.json', {
       version: 1,
-      worktrees: [{ id: 'task', branchName: 'phase3', createdAt: 'now' }],
+      worktrees: [worktree],
     });
+    // Version-1 rows are addressed by their derived UUID, not their row id (#8555).
+    const worktreeId = deriveWorktreeUuid(
+      'phase3',
+      worktree.id,
+      worktree.createdAt,
+    );
     await seed(`${task}/fixture.json`, { phase3: true });
     const cases: string[] = [];
     for (const started of [true, false]) {
@@ -163,7 +177,7 @@ async function qualify(): Promise<void> {
       }
       identity = descriptor;
       const roots = await session.client.query('worker.filesystem.roots.list', {
-        scope: { workspaceId: 'phase3', worktreeId: 'task' },
+        scope: { workspaceId: 'phase3', worktreeId },
       });
       assert.ok(roots.roots.some(({ fileRootId }) => fileRootId === 'phase3'));
       cases.push(
@@ -189,9 +203,16 @@ async function qualify(): Promise<void> {
         2,
       ),
     );
-  } finally {
-    await cleanup();
+  } catch (error) {
+    // Log a cleanup failure rather than let it replace the error behind it.
+    await cleanup().catch((cleanupError: unknown) => {
+      process.stderr.write(
+        `cleanup after failure also failed: ${cleanupError instanceof Error ? cleanupError.stack : String(cleanupError)}\n`,
+      );
+    });
+    throw error;
   }
+  await cleanup();
 }
 void qualify().then(
   () => app.exit(0),

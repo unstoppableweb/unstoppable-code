@@ -237,6 +237,18 @@ export const STORAGE_OWNERSHIP = [
     ]
   },
   {
+    "id": "codex_reconstruction_seeds",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": "none",
+    "backupPolicy": "none",
+    "admittedWriters": [
+      "packages/core-runtime/src/node/agent/providers/codex/reconstruction-seed-writer.ts"
+    ]
+  },
+  {
     "id": "collection_configs",
     "transitionOwner": "daemon",
     "currentWriters": [
@@ -409,6 +421,19 @@ export const STORAGE_OWNERSHIP = [
     ],
     "schemaVersion": 1,
     "backupPolicy": "none"
+  },
+  {
+    "id": "delegation_records",
+    "transitionOwner": "legacy",
+    "currentWriters": [
+      "electron_main"
+    ],
+    "schemaVersion": "none",
+    "backupPolicy": "none",
+    "admittedWriters": [
+      "packages/core-runtime/src/node/agent/delegation-actor/run-storage.ts",
+      "main/e2e-fixtures/delegation-stream-fixture"
+    ]
   },
   {
     "id": "entry_cost_live",
@@ -595,6 +620,7 @@ export const STORAGE_OWNERSHIP = [
     "id": "mcp_server_configs",
     "transitionOwner": "legacy",
     "currentWriters": [
+      "daemon",
       "electron_main"
     ],
     "schemaVersion": 1,
@@ -610,6 +636,7 @@ export const STORAGE_OWNERSHIP = [
     "id": "mcp_servers_index",
     "transitionOwner": "legacy",
     "currentWriters": [
+      "daemon",
       "electron_main"
     ],
     "schemaVersion": 1,
@@ -738,6 +765,7 @@ export const STORAGE_OWNERSHIP = [
     "id": "pipeline_plugin_preferences",
     "transitionOwner": "legacy",
     "currentWriters": [
+      "daemon",
       "desktop_cli",
       "electron_main"
     ],
@@ -745,7 +773,8 @@ export const STORAGE_OWNERSHIP = [
     "backupPolicy": "none",
     "admittedWriters": [
       "packages/execution-engine/src/node/pipelines/plugin-collection-store.ts"
-    ]
+    ],
+    "daemonAdmitted": true
   },
   {
     "id": "pipeline_project_share_links",
@@ -856,6 +885,47 @@ export const STORAGE_OWNERSHIP = [
     "admittedWriters": [
       "packages/core-runtime/src/node/notifications/campaign-config.ts"
     ]
+  },
+  {
+    "id": "shared_run_comments",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "required_before_flip",
+    "workPackage": "W5",
+    "backupShape": "namespace_backup",
+    "admittedWriters": [
+      "packages/core-runtime/src/node/publication/run-comment-registry.ts"
+    ]
+  },
+  {
+    "id": "skill_suggestions_state",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none"
+  },
+  {
+    "id": "skill_usage",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 1,
+    "backupPolicy": "none"
+  },
+  {
+    "id": "slack_interest_block_list",
+    "transitionOwner": "daemon",
+    "currentWriters": [
+      "daemon"
+    ],
+    "schemaVersion": 2,
+    "backupPolicy": "none"
   },
   {
     "id": "space_notification_policy",
@@ -977,12 +1047,14 @@ export const STORAGE_OWNERSHIP = [
     "id": "work_entries",
     "transitionOwner": "legacy",
     "currentWriters": [
+      "daemon",
       "electron_main"
     ],
     "schemaVersion": 1,
     "backupPolicy": "none",
     "admittedWriters": [
-      "main/lib/work-entry-repository"
+      "main/lib/work-entry-repository",
+      "packages/core-runtime/src/node/work-entries/daemon-host.ts"
     ]
   },
   {
@@ -1036,18 +1108,18 @@ export const STORAGE_OWNERSHIP = [
   },
   {
     "id": "workspace_notes",
-    "transitionOwner": "legacy",
+    "transitionOwner": "daemon",
     "currentWriters": [
-      "electron_main"
+      "daemon"
     ],
     "schemaVersion": 1,
     "backupPolicy": "none"
   },
   {
     "id": "workspace_prompts",
-    "transitionOwner": "legacy",
+    "transitionOwner": "daemon",
     "currentWriters": [
-      "electron_main"
+      "daemon"
     ],
     "schemaVersion": 1,
     "backupPolicy": "none"

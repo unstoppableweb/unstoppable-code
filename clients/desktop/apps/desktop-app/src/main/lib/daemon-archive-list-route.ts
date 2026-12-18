@@ -8,9 +8,12 @@ import {
   CODE_REVIEW_CHAT_PROJECT_ID,
   PIPELINE_EDITOR_PROJECT_ID,
   PLAN_EXPLORE_CHAT_PROJECT_ID,
+  type ArchivedContainerRefreshPullRequestsResponse,
 } from '@canopy/desktop-shared/types';
 import {
   ARCHIVE_GRANTS,
+  type ArchiveChatGetParams,
+  type ArchiveChatGetResult,
   type ArchiveContainerListResult,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
@@ -41,6 +44,12 @@ import { isAppManagedChatWorkspace } from './paths';
  * closes under the read, or a read refused for a lapsed lease is refused as
  * unavailable, and nothing is listed in process (CAN-9913 PR 7.11c). Any
  * other refusal is the answer.
+ *
+ * `core.archive.chat.get` takes the same route, gate and session (CAN-9908):
+ * the daemon reads the archive's committed v2 chat storage without a lease
+ * and writes nothing. An archive whose chats are still legacy files is read
+ * in process, where its first read migrates it: main stays the archive's
+ * only writer. A not_found with an archive code is the answer.
  */
 
 /** Which hosts list archived containers from the daemon. */
@@ -139,29 +148,62 @@ export function archiveReadSessionFailure(
     : error;
 }
 
-async function listOnSession(
-  workspaceId: string,
-): Promise<ArchiveContainerListResult | null> {
+/**
+ * `read` on the archive read session, or null when the daemon does not
+ * advertise `operation` to this peer.
+ */
+async function readOnSession<Result>(
+  operation: `core.archive.${string}`,
+  read: (client: ArchiveReadClient) => Promise<Result>,
+): Promise<Result | null> {
   const session = (await acquireDaemonArchiveReadSession()).client;
   // A daemon that holds no archive read grant for this peer, such as one
   // this app attached to but did not launch, advertises none.
-  if (!session.manifest.has('operations', 'core.archive.container.list'))
-    return null;
+  if (!session.manifest.has('operations', operation)) return null;
   try {
-    return await session.query('core.archive.container.list', {
-      workspaceId,
-    });
+    return await read(session);
   } catch (error) {
     throw archiveReadSessionFailure(session, error);
   }
 }
 
-function isNotFound(error: unknown): boolean {
+/** A not_found the operation does not answer: the session's lease was gone. */
+function isLapsedLease(error: unknown): boolean {
   const payload =
     error instanceof CanopyClientError || error instanceof CanopyOperationError
       ? error.payload
       : undefined;
-  return payload?.kind === 'not_found';
+  return (
+    payload?.kind === 'not_found' &&
+    payload.code !== 'core.archive.container.notFound' &&
+    payload.code !== 'core.archive.chat.notFound'
+  );
+}
+
+/** A routed read's daemon answer, or `inProcess` when the daemon serves none. */
+async function readInDaemon<Result>(
+  workspaceId: string,
+  read: () => Promise<Result | null>,
+  inProcess: () => Promise<Result>,
+): Promise<Result> {
+  if (getElectronDaemonHealth().isLatched()) throw unavailableListError();
+  try {
+    // An archive or restore main is committing lands before the daemon reads.
+    await (
+      await import('./archived-containers')
+    ).waitForArchivedContainerWrites(workspaceId);
+    return (await read()) ?? (await inProcess());
+  } catch (error) {
+    const reason = daemonUnreachableReason(error);
+    if (reason !== null) {
+      getElectronDaemonHealth().noteFallback('archive_list_reads', reason);
+      throw unavailableListError();
+    }
+    if (isLapsedLease(error)) throw unavailableListError();
+    throw error instanceof CanopyClientError
+      ? new CanopyOperationError(error.payload, error)
+      : error;
+  }
 }
 
 /** A project's archived containers: the daemon's answer on a selected host, else `inProcess`. */
@@ -170,48 +212,171 @@ export async function listArchivedContainersInDaemon(
   inProcess: () => Promise<ArchiveContainerListResult>,
 ): Promise<ArchiveContainerListResult> {
   if (!selectDaemonArchiveListRead()) return inProcess();
-  if (getElectronDaemonHealth().isLatched()) throw unavailableListError();
+  // The list never answers not_found, so one means the lease was gone.
+  return readInDaemon(
+    workspaceId,
+    () =>
+      readOnSession('core.archive.container.list', (client) =>
+        client.query('core.archive.container.list', { workspaceId }),
+      ),
+    inProcess,
+  );
+}
+
+/**
+ * Probed after main's in-flight archive writes land, so a capture that just
+ * published its v2 storage is read on the daemon; a legacy archive is read
+ * in process (where main migrates it) even while the daemon is out.
+ */
+async function archiveChatsAreNative(
+  workspaceId: string,
+  archiveId: string,
+): Promise<boolean> {
+  const archives = await import('./archived-containers');
+  return archives
+    .waitForArchivedContainerWrites(workspaceId)
+    .then(() =>
+      archives.archivedContainerChatsAreNative(workspaceId, archiveId),
+    )
+    .catch(() => false);
+}
+
+/** An archived chat: the daemon's answer on a selected host for a v2 archive, else `inProcess`. */
+export async function readArchivedChatInDaemon(
+  params: ArchiveChatGetParams,
+  inProcess: () => Promise<ArchiveChatGetResult>,
+): Promise<ArchiveChatGetResult> {
+  if (!selectDaemonArchiveListRead()) return inProcess();
+  const { workspaceId, archiveId, chatId, limit } = params;
+  if (!(await archiveChatsAreNative(workspaceId, archiveId)))
+    return inProcess();
+  return readInDaemon(
+    workspaceId,
+    () =>
+      readOnSession('core.archive.chat.get', (client) =>
+        client.query('core.archive.chat.get', {
+          workspaceId,
+          archiveId,
+          chatId,
+          limit,
+        }),
+      ),
+    inProcess,
+  );
+}
+
+/** CAN-9912: live pull requests, from the daemon as the list is; else `inProcess`. */
+export function refreshArchivedPullRequestsInDaemon(
+  workspaceId: string,
+  archiveId: string,
+  inProcess: (
+    workspaceId: string,
+    archiveId: string,
+  ) => Promise<ArchivedContainerRefreshPullRequestsResponse>,
+): Promise<ArchivedContainerRefreshPullRequestsResponse> {
+  const operation = 'core.archive.container.pullRequests.refresh';
+  const local = (): Promise<ArchivedContainerRefreshPullRequestsResponse> =>
+    inProcess(workspaceId, archiveId);
+  if (!selectDaemonArchiveListRead() || !isProjectFolderId(workspaceId))
+    return local();
+  type Result = ArchivedContainerRefreshPullRequestsResponse;
+  const read = (): Promise<Result | null> =>
+    readOnSession(operation, async (client) => {
+      const { repos, fetchedAt } = await client.query(operation, {
+        workspaceId,
+        archiveId,
+      });
+      return { repos, fetchedAt };
+    });
+  return readInDaemon(workspaceId, read, local);
+}
+
+/**
+ * An archived chat read main itself makes for its own desktop, such as App
+ * Advisor's archive action (CAN-9908): routed as a window's read is, for a
+ * project folder; anything else is read by `inProcess`.
+ */
+export function readArchivedChatForMain(
+  params: ArchiveChatGetParams,
+  inProcess: () => Promise<ArchiveChatGetResult>,
+): Promise<ArchiveChatGetResult> {
+  return isProjectFolderId(params.workspaceId)
+    ? readArchivedChatInDaemon(params, inProcess)
+    : inProcess();
+}
+
+type ArchivedContainerChatOperation =
+  | 'core.archive.chat.tab.get'
+  | 'core.archive.chat.summaries.list';
+
+/**
+ * An archived container's chat read for a window's local caller (CAN-9912):
+ * the daemon's answer on a selected host, for a project folder whose archive
+ * chats are native v2 storage, else null and the caller reads in process. A
+ * legacy archive stays in main, its only writer, which migrates it on that
+ * read. On the daemon route an outage is refused as unavailable, never read
+ * in process; a tab the daemon cannot project is read in process.
+ */
+export async function readArchivedContainerChatInDaemon<Result>(
+  workspaceId: string,
+  archiveId: string,
+  operation: ArchivedContainerChatOperation,
+  read: (client: ArchiveReadClient) => Promise<Result>,
+): Promise<Result | null> {
+  if (
+    !selectDaemonArchiveListRead() ||
+    !isProjectFolderId(workspaceId) ||
+    !(await archiveChatsAreNative(workspaceId, archiveId))
+  )
+    return null;
   try {
-    // An archive or restore main is committing lands before the daemon reads.
-    await (
-      await import('./archived-containers')
-    ).waitForArchivedContainerWrites(workspaceId);
-    return (await listOnSession(workspaceId)) ?? (await inProcess());
+    return await readInDaemon<Result | null>(
+      workspaceId,
+      () => readOnSession(operation, read),
+      () => Promise.resolve(null),
+    );
   } catch (error) {
-    const reason = daemonUnreachableReason(error);
-    if (reason !== null) {
-      getElectronDaemonHealth().noteFallback('archive_list_reads', reason);
-      throw unavailableListError();
-    }
-    // The list never answers not_found, so one means the session's lease
-    // was gone when the daemon took the read.
-    if (isNotFound(error)) throw unavailableListError();
-    throw error instanceof CanopyClientError
-      ? new CanopyOperationError(error.payload, error)
-      : error;
+    // A stored tab the daemon cannot project is read in process.
+    if (
+      error instanceof CanopyOperationError &&
+      error.payload.code === 'core.archive.chat.unportable'
+    )
+      return null;
+    throw error;
   }
 }
 
-/** The archive adapter with the local desktop caller's list routed to the daemon where selected. */
+/** The archive adapter with the local desktop caller's list and chat reads routed to the daemon where selected. */
 export function withDaemonArchiveListRead(
   adapter: DesktopDomainAdapter,
 ): DesktopDomainAdapter {
   const inProcess = adapter.queries?.['core.archive.container.list'];
-  if (!inProcess) return adapter;
+  const chatInProcess = adapter.queries?.['core.archive.chat.get'];
+  if (!inProcess && !chatInProcess) return adapter;
   return {
     ...adapter,
     queries: {
       ...adapter.queries,
-      'core.archive.container.list': (params, context) => {
-        const { workspaceId } = params;
-        return isDaemonRoutableCaller(context?.caller) &&
-          params.revision === undefined &&
-          isProjectFolderId(workspaceId)
-          ? listArchivedContainersInDaemon(workspaceId, async () =>
-              inProcess(params, context),
-            )
-          : inProcess(params, context);
-      },
+      ...(inProcess && {
+        'core.archive.container.list': (params, context) => {
+          const { workspaceId } = params;
+          return isDaemonRoutableCaller(context?.caller) &&
+            params.revision === undefined &&
+            isProjectFolderId(workspaceId)
+            ? listArchivedContainersInDaemon(workspaceId, async () =>
+                inProcess(params, context),
+              )
+            : inProcess(params, context);
+        },
+      }),
+      ...(chatInProcess && {
+        'core.archive.chat.get': (params, context) =>
+          isDaemonRoutableCaller(context?.caller)
+            ? readArchivedChatForMain(params, async () =>
+                chatInProcess(params, context),
+              )
+            : chatInProcess(params, context),
+      }),
     },
   };
 }

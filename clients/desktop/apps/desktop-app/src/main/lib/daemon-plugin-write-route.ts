@@ -15,6 +15,7 @@ import {
   CORE_CATALOG_PLUGIN_WRITE_CODES,
   CORE_CATALOG_PLUGIN_WRITE_GRANTS,
   CORE_CATALOG_PLUGIN_WRITE_REQUIRED_REVISIONS,
+  CORE_CATALOG_PLUGIN_MARKETPLACE_ADD_SHARE_REVISION,
   withPluginMarketplaceRowRevision,
   type CORE_CATALOG_PLUGIN_WRITE_INSTRUCTION_DEFINITIONS,
   type CORE_CATALOG_SOURCE_INSTRUCTION_DEFINITIONS,
@@ -476,7 +477,14 @@ export function createDaemonPluginWriteRoute(
     addMarketplace: (req, fb, onProgress) =>
       send(
         'core.catalog.pluginMarketplace.add',
-        withMeta(req),
+        {
+          ...withMeta(req),
+          // CAN-9911 A2: an earlier daemon refuses `fromShare`; main adds it.
+          minimumRevision:
+            req.fromShare === undefined
+              ? undefined
+              : CORE_CATALOG_PLUGIN_MARKETPLACE_ADD_SHARE_REVISION,
+        },
         fb,
         ipcFailure,
         onProgress,

@@ -1,7 +1,7 @@
 // Owned daemon root for startup rollback, owned jobs for execution
-// children, the host's power execution state, handle-confined W5 capture
-// reads (confined_read_win.c) and Recycle Bin moves (recycle_item_win.c)
-// (Windows).
+// children, the host's power execution state, the token's default owner,
+// handle-confined W5 capture reads (confined_read_win.c) and Recycle Bin
+// moves (recycle_item_win.c) (Windows).
 //
 // The root is created suspended inside a job of its own
 // (PROC_THREAD_ATTRIBUTE_JOB_LIST) and resumed only once its membership is
@@ -34,7 +34,9 @@
 #endif
 
 #include <windows.h>
+#include <aclapi.h>
 #include <sddl.h>
+#include <winternl.h>
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -555,10 +557,13 @@ static wchar_t *environment_block(wchar_t **entries, size_t count) {
   return block;
 }
 
-static HANDLE open_nul(DWORD access) {
-  SECURITY_ATTRIBUTES inherit = {(DWORD)sizeof inherit, NULL, TRUE};
+// Roots take it non-inheritable and lend inheritance in create_root;
+// execution children take it inheritable for their own handle list.
+static HANDLE open_nul(DWORD access, BOOL inheritable) {
+  SECURITY_ATTRIBUTES attributes = {(DWORD)sizeof attributes, NULL,
+                                    inheritable};
   return CreateFileW(L"NUL", access, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                     &inherit, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                     &attributes, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
 }
 
 // Unnamed and not inheritable. No breakaway flag: a descendant that asks to
@@ -584,6 +589,153 @@ HANDLE owned_child_create_job(void) {
   return job;
 }
 
+// CAN-5865 Unit A: root custody. Hardened descriptors give SYSTEM full
+// access, the user only waits, limited queries and termination (so Task
+// Manager can still end it, Stage 0b R13), and OWNER RIGHTS READ_CONTROL
+// alone, which removes the owner's implicit WRITE_DAC and WRITE_OWNER.
+#define HARDENED_SYSTEM 0x1fffff
+#define HARDENED_PROCESS_USER \
+  (SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE)
+#define HARDENED_THREAD_USER (SYNCHRONIZE | THREAD_QUERY_LIMITED_INFORMATION)
+// Retained root handles: every launcher-side operation works through these
+// (Stage 0b R7). Windows reports the shrunk thread handle as 0x1002: it adds
+// THREAD_RESUME (0x1000), which only resumes.
+#define RETAINED_PROCESS \
+  (SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE)
+#define RETAINED_THREAD THREAD_SUSPEND_RESUME
+#define RETAINED_THREAD_GRANTED (THREAD_SUSPEND_RESUME | 0x1000)
+
+typedef union {
+  TOKEN_USER user;
+  BYTE raw[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+} token_user;
+
+static bool read_token_user(token_user *info) {
+  HANDLE token;
+  DWORD size = 0;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+  bool ok = GetTokenInformation(token, TokenUser, info, (DWORD)sizeof *info,
+                                &size) != 0;
+  CloseHandle(token);
+  return ok;
+}
+
+// LocalFree the result. The owner is the user, as on an ordinary root.
+static PSECURITY_DESCRIPTOR hardened_descriptor(PSID user, DWORD user_mask) {
+  LPWSTR sid = NULL;
+  wchar_t sddl[512];
+  PSECURITY_DESCRIPTOR descriptor = NULL;
+  bool ok = ConvertSidToStringSidW(user, &sid) &&
+            swprintf(sddl, sizeof sddl / sizeof *sddl,
+                     L"O:%lsD:P(A;;0x%lx;;;SY)(A;;0x%lx;;;%ls)(A;;RC;;;OW)",
+                     sid, (unsigned long)HARDENED_SYSTEM,
+                     (unsigned long)user_mask, sid) > 0;
+  if (sid) LocalFree(sid);
+  if (!ok || !ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                 sddl, SDDL_REVISION_1, &descriptor, NULL))
+    return NULL;
+  return descriptor;
+}
+
+// Exactly the three allow ACEs of hardened_descriptor, in any order.
+static bool hardened_dacl(PACL dacl, PSID user, DWORD user_mask) {
+  BYTE system[SECURITY_MAX_SID_SIZE], owner_rights[SECURITY_MAX_SID_SIZE];
+  DWORD system_size = sizeof system, owner_size = sizeof owner_rights;
+  ACL_SIZE_INFORMATION size;
+  if (!dacl ||
+      !GetAclInformation(dacl, &size, (DWORD)sizeof size,
+                         AclSizeInformation) ||
+      size.AceCount != 3 ||
+      !CreateWellKnownSid(WinLocalSystemSid, NULL, system, &system_size) ||
+      !CreateWellKnownSid(WinCreatorOwnerRightsSid, NULL, owner_rights,
+                          &owner_size))
+    return false;
+  PSID sids[3] = {system, user, owner_rights};
+  const DWORD masks[3] = {HARDENED_SYSTEM, user_mask, READ_CONTROL};
+  bool seen[3] = {false, false, false};
+  for (DWORD n = 0; n < 3; n++) {
+    ACCESS_ALLOWED_ACE *ace = NULL;
+    if (!GetAce(dacl, n, (LPVOID *)&ace) ||
+        ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE ||
+        ace->Header.AceFlags != 0)
+      return false;
+    bool matched = false;
+    for (size_t k = 0; k < 3 && !matched; k++)
+      if (!seen[k] && ace->Mask == masks[k] &&
+          EqualSid((PSID)&ace->SidStart, sids[k]))
+        seen[k] = matched = true;
+    if (!matched) return false;
+  }
+  return true;
+}
+
+// `object` needs READ_CONTROL.
+static bool object_hardened(HANDLE object, PSID user, DWORD user_mask) {
+  PACL dacl = NULL;
+  PSECURITY_DESCRIPTOR descriptor = NULL;
+  bool ok = GetSecurityInfo(object, SE_KERNEL_OBJECT,
+                            DACL_SECURITY_INFORMATION, NULL, NULL, &dacl,
+                            NULL, &descriptor) == ERROR_SUCCESS &&
+            hardened_dacl(dacl, user, user_mask);
+  if (descriptor) LocalFree(descriptor);
+  return ok;
+}
+
+typedef NTSTATUS(NTAPI *query_object_fn)(HANDLE, OBJECT_INFORMATION_CLASS,
+                                         PVOID, ULONG, PULONG);
+
+// The handle grants every `required` right and nothing outside `allowed`.
+static bool granted_within(HANDLE handle, ACCESS_MASK required,
+                           ACCESS_MASK allowed) {
+  HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+  query_object_fn query =
+      ntdll ? (query_object_fn)(void *)GetProcAddress(ntdll, "NtQueryObject")
+            : NULL;
+  PUBLIC_OBJECT_BASIC_INFORMATION basic;
+  memset(&basic, 0, sizeof basic);
+  if (!handle || !query ||
+      query(handle, ObjectBasicInformation, &basic, (ULONG)sizeof basic,
+            NULL) < 0)
+    return false;
+  return (basic.GrantedAccess & required) == required &&
+         (basic.GrantedAccess & ~allowed) == 0;
+}
+
+// Fresh READ_CONTROL opens: OWNER RIGHTS grants it. The caller's retained
+// handles keep the PID and TID from naming any other object meanwhile.
+static bool root_hardened(DWORD pid, DWORD tid, PSID user) {
+  HANDLE process = OpenProcess(READ_CONTROL, FALSE, pid);
+  HANDLE thread = OpenThread(READ_CONTROL, FALSE, tid);
+  bool ok = process && thread &&
+            object_hardened(process, user, HARDENED_PROCESS_USER) &&
+            object_hardened(thread, user, HARDENED_THREAD_USER);
+  if (process) CloseHandle(process);
+  if (thread) CloseHandle(thread);
+  return ok;
+}
+
+static void throw_custody(napi_env env, DWORD win32) {
+  napi_value message, error, value;
+  napi_create_string_utf8(env, "Owned child custody could not be confirmed.",
+                          NAPI_AUTO_LENGTH, &message);
+  napi_create_error(env, NULL, message, &error);
+  napi_create_string_utf8(env, "ERR_OWNED_CHILD_CUSTODY", NAPI_AUTO_LENGTH,
+                          &value);
+  napi_set_named_property(env, error, "code", value);
+  napi_create_uint32(env, win32 ? win32 : ERROR_GEN_FAILURE, &value);
+  napi_set_named_property(env, error, "win32", value);
+  napi_throw(env, error);
+}
+
+// The root's inherited handles and, on channel roots only, the hardened
+// process and primary-thread descriptors (NULL on plain roots).
+typedef struct {
+  HANDLE in;
+  HANDLE out;
+  SECURITY_ATTRIBUTES *process;
+  SECURITY_ATTRIBUTES *thread;
+} root_launch;
+
 // Creates the root suspended, in `job`, inheriting only `in` and `out` (the
 // handle list), never any other inheritable handle of the launcher,
 // a hidden console of its own (its console children need no window either),
@@ -597,18 +749,22 @@ HANDLE owned_child_create_job(void) {
 // breakaway fails the call; the root is then created nested inside it, and
 // that enclosing job bounds the daemon's lifetime.
 //
-// `in` may be the read end of the private stdin pipe (CAN-5771), created not
-// inheritable. It is marked inheritable only for the CreateProcessW calls
-// below and cleared again before returning, so a CreateProcessW with
-// bInheritHandles=TRUE and no handle list on another launcher thread can
-// inherit it only inside that window. The launcher's JS thread cannot
-// interleave: this call is synchronous on it, as libuv's spawns are.
-// `launch_error` receives CreateProcessW's own error when it refuses the
+// `in` (the read end of the private stdin pipe, CAN-5771, or NUL) and `out`
+// (NUL) are created not inheritable. Both are marked inheritable only for the
+// CreateProcessW calls below and cleared again on every path, so a
+// CreateProcessW with bInheritHandles=TRUE and no handle list on another
+// launcher thread can inherit them only inside that window. The launcher's JS
+// thread cannot interleave: this call is synchronous on it, as libuv's spawns
+// are. `launch_error` receives CreateProcessW's own error when it refuses the
 // image, such as 1260 (AppLocker), 4551 (App Control) or 225 (Defender).
 static bool create_root(const wchar_t *executable, wchar_t *line,
-                        wchar_t *environment, HANDLE job, HANDLE in,
-                        HANDLE out, PROCESS_INFORMATION *created,
-                        DWORD *launch_error) {
+                        wchar_t *environment, HANDLE job,
+                        const root_launch *launch,
+                        PROCESS_INFORMATION *created, DWORD *launch_error) {
+  HANDLE in = launch->in, out = launch->out;
+  if (!in || !out || in == INVALID_HANDLE_VALUE ||
+      out == INVALID_HANDLE_VALUE || in == out)
+    return false;
   wchar_t directory[MAX_PATH + 1];
   UINT length = GetSystemWindowsDirectoryW(directory, MAX_PATH + 1);
   if (length == 0 || length > MAX_PATH) return false;
@@ -627,7 +783,6 @@ static bool create_root(const wchar_t *executable, wchar_t *line,
   ok = ok && UpdateProcThreadAttribute(attributes, 0,
                                        PROC_THREAD_ATTRIBUTE_JOB_LIST, jobs,
                                        sizeof jobs, NULL, NULL);
-  ok = ok && SetHandleInformation(in, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
   if (ok) {
     STARTUPINFOEXW startup;
     memset(&startup, 0, sizeof startup);
@@ -644,35 +799,47 @@ static bool create_root(const wchar_t *executable, wchar_t *line,
     BOOL in_job = FALSE;
     bool enclosed = IsProcessInJob(GetCurrentProcess(), NULL, &in_job) &&
                     in_job;
-    ok = enclosed && CreateProcessW(executable, line, NULL, NULL, TRUE,
-                                    flags | CREATE_BREAKAWAY_FROM_JOB,
-                                    environment, directory,
-                                    &startup.StartupInfo, created);
-    // Any refusal of the breakaway attempt falls back to nesting; a request
-    // that cannot start at all fails the same way again.
-    if (!ok) {
-      ok = CreateProcessW(executable, line, NULL, NULL, TRUE, flags,
-                          environment, directory, &startup.StartupInfo,
-                          created);
-      if (!ok) *launch_error = GetLastError();
+    ok = SetHandleInformation(in, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) &&
+         SetHandleInformation(out, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+    if (ok) {
+      ok = enclosed && CreateProcessW(executable, line, launch->process,
+                                      launch->thread, TRUE,
+                                      flags | CREATE_BREAKAWAY_FROM_JOB,
+                                      environment, directory,
+                                      &startup.StartupInfo, created);
+      // Any refusal of the breakaway attempt falls back to nesting; a request
+      // that cannot start at all fails the same way again.
+      if (!ok) {
+        ok = CreateProcessW(executable, line, launch->process, launch->thread,
+                            TRUE, flags, environment, directory,
+                            &startup.StartupInfo, created);
+        if (!ok) *launch_error = GetLastError();
+      }
     }
   }
-  // The caller closes `in` next; clearing the flag first shortens the window.
+  // The caller closes both next; clearing the flags first shortens the window.
   SetHandleInformation(in, HANDLE_FLAG_INHERIT, 0);
+  SetHandleInformation(out, HANDLE_FLAG_INHERIT, 0);
   if (initialized) DeleteProcThreadAttributeList(attributes);
   free(attributes);
   return ok;
 }
 
-// A record whose handle cannot be delivered: roll the child back here.
-static napi_value fail_undelivered(napi_env env, instance *inst,
-                                   record *item) {
+// A record whose handle cannot be delivered: roll the child back here. Only
+// a confirmed rollback reports `code`.
+static napi_value fail_rolled_back(napi_env env, instance *inst, record *item,
+                                   const char *code, const char *message) {
   bool cleaned = owned_child_rollback_blocking(item);
   if (cleaned) owned_child_unlink_record(inst, item);
-  throw_code(env, cleaned ? "ERR_OWNED_CHILD_SPAWN" : "ERR_OWNED_CHILD_CLEANUP",
-             cleaned ? "Owned child could not be started."
-                     : "Owned child cleanup did not complete.");
+  throw_code(env, cleaned ? code : "ERR_OWNED_CHILD_CLEANUP",
+             cleaned ? message : "Owned child cleanup did not complete.");
   return NULL;
+}
+
+static napi_value fail_undelivered(napi_env env, instance *inst,
+                                   record *item) {
+  return fail_rolled_back(env, inst, item, "ERR_OWNED_CHILD_SPAWN",
+                          "Owned child could not be started.");
 }
 
 static const char *const STDIO_NAMES[STDIO_COUNT] = {"stdin", "stdout",
@@ -736,12 +903,19 @@ static uint64_t creation_ticks(HANDLE process) {
 
 // The header locates the channel, not admission evidence. Only stdin and the
 // NUL output are inherited (create_root's handle list); neither the server,
-// the stdin writer nor any process/job handle enters the child.
+// the stdin writer nor any process, thread or job handle enters the child.
 //
 // stdin, on a plain spawn as on a channel spawn, is a private anonymous pipe
 // (CAN-5771): the payload (at most 4096 bytes, below the 8192-byte buffer, so
 // the write never blocks) is written and the writer closed before the root is
 // created. The root reads the payload, then EOF; no launcher handle remains.
+//
+// Every root's process and thread handles are shrunk to the retained rights
+// before it runs; a channel root is also created with hardened descriptors,
+// read back before it runs. Neither closes the window inside CreateProcessW,
+// where a racing same-user DuplicateHandle can still copy the full handles
+// (Stage 0b R4, R5): this bounds their lifetime after the call, and refuses
+// fresh opens of a channel root.
 static napi_value spawn_root(napi_env env, napi_callback_info info,
                               bool with_channel) {
   size_t argc = 5;
@@ -780,15 +954,31 @@ static napi_value spawn_root(napi_env env, napi_callback_info info,
   HANDLE in = INVALID_HANDLE_VALUE, writer = NULL;
   bool has_input = with_channel || stdin_type == napi_string;
   if (job && has_input) {
-    // Neither end is inheritable; create_root lends `in` inheritance only
-    // for its own CreateProcessW.
+    // Neither end is inheritable; create_root lends `in` inheritance, as
+    // it does the NUL handles', only for its own CreateProcessW.
     SECURITY_ATTRIBUTES attributes = {(DWORD)sizeof attributes, NULL, FALSE};
     if (!CreatePipe(&in, &writer, &attributes, 8192)) {
       in = INVALID_HANDLE_VALUE;
       writer = NULL;
     }
-  } else if (job) in = open_nul(GENERIC_READ);
-  HANDLE out = job ? open_nul(GENERIC_WRITE) : INVALID_HANDLE_VALUE;
+  } else if (job) in = open_nul(GENERIC_READ, FALSE);
+  HANDLE out = job ? open_nul(GENERIC_WRITE, FALSE) : INVALID_HANDLE_VALUE;
+  token_user owner;
+  memset(&owner, 0, sizeof owner);
+  bool known_owner = job && with_channel && read_token_user(&owner);
+  PSECURITY_DESCRIPTOR process_sd =
+      known_owner ? hardened_descriptor(owner.user.User.Sid,
+                                        HARDENED_PROCESS_USER)
+                  : NULL;
+  PSECURITY_DESCRIPTOR thread_sd =
+      known_owner ? hardened_descriptor(owner.user.User.Sid,
+                                        HARDENED_THREAD_USER)
+                  : NULL;
+  SECURITY_ATTRIBUTES process_sa = {(DWORD)sizeof process_sa, process_sd,
+                                    FALSE};
+  SECURITY_ATTRIBUTES thread_sa = {(DWORD)sizeof thread_sa, thread_sd, FALSE};
+  root_launch launch = {in, out, with_channel ? &process_sa : NULL,
+                        with_channel ? &thread_sa : NULL};
   HANDLE channel = NULL;
   if (job && with_channel) {
     wchar_t name[MIGRATION_NAME_CHARS];
@@ -829,13 +1019,16 @@ static napi_value spawn_root(napi_env env, napi_callback_info info,
   PROCESS_INFORMATION created;
   memset(&created, 0, sizeof created);
   DWORD launch_error = 0;
-  bool started = job && handed && (!with_channel || channel) &&
+  bool started = job && handed &&
+                 (!with_channel || (channel && process_sd && thread_sd)) &&
                  in != INVALID_HANDLE_VALUE &&
                  out != INVALID_HANDLE_VALUE &&
-                 create_root(executable, line, block, job, in, out, &created,
+                 create_root(executable, line, block, job, &launch, &created,
                              &launch_error);
   if (in != INVALID_HANDLE_VALUE) CloseHandle(in);
   if (out != INVALID_HANDLE_VALUE) CloseHandle(out);
+  if (process_sd) LocalFree(process_sd);
+  if (thread_sd) LocalFree(thread_sd);
   free(executable);
   free_vector(args);
   free_vector(environment);
@@ -865,22 +1058,53 @@ static napi_value spawn_root(napi_env env, napi_callback_info info,
                      : "Owned child call is invalid.");
     return NULL;
   }
+  // Each full handle closes only once its reduced copy exists. A failed
+  // process copy keeps the full handle so rollback can still confirm the
+  // never-resumed root's exit; custody then fails and nothing is resumed.
+  HANDLE process = NULL, thread = NULL;
+  bool shrunk = true;
+  if (DuplicateHandle(GetCurrentProcess(), created.hProcess,
+                      GetCurrentProcess(), &process, RETAINED_PROCESS, FALSE,
+                      0)) {
+    CloseHandle(created.hProcess);
+  } else {
+    process = created.hProcess;
+    shrunk = false;
+  }
+  if (!DuplicateHandle(GetCurrentProcess(), created.hThread,
+                       GetCurrentProcess(), &thread, RETAINED_THREAD, FALSE,
+                       0)) {
+    thread = NULL;
+    shrunk = false;
+  }
+  CloseHandle(created.hThread);
   instance *inst = data;
   item->ref_count = 1;
   item->serial = (uint64_t)InterlockedIncrement64(&next_serial);
-  item->process = created.hProcess;
+  item->process = process;
   item->job = job;
   item->channel = channel;
   item->pid = created.dwProcessId;
   item->state = OWNED;
   owned_child_link_record(inst, item);
+  bool custody =
+      shrunk &&
+      granted_within(process, RETAINED_PROCESS, RETAINED_PROCESS) &&
+      granted_within(thread, RETAINED_THREAD, RETAINED_THREAD_GRANTED) &&
+      (!with_channel || root_hardened(created.dwProcessId,
+                                      created.dwThreadId,
+                                      owner.user.User.Sid));
   // Resumed only inside the job; otherwise it is ended before it ever runs.
   BOOL member = FALSE;
-  bool contained = IsProcessInJob(created.hProcess, job, &member) && member &&
-                   ResumeThread(created.hThread) != (DWORD)-1;
-  CloseHandle(created.hThread);
-  napi_value out_value = contained ? make_handle(env, inst, item, NULL)
-                                   : fail_undelivered(env, inst, item);
+  bool contained = custody && IsProcessInJob(process, job, &member) &&
+                   member && ResumeThread(thread) != (DWORD)-1;
+  if (thread) CloseHandle(thread);
+  napi_value out_value =
+      contained ? make_handle(env, inst, item, NULL)
+      : custody ? fail_undelivered(env, inst, item)
+                : fail_rolled_back(env, inst, item, "ERR_OWNED_CHILD_CUSTODY",
+                                   "Owned child custody could not be "
+                                   "confirmed.");
   owned_child_record_release(item);
   return out_value;
 }
@@ -1119,18 +1343,10 @@ static napi_value rollback_undelivered(napi_env env, napi_callback_info info) {
 // The token user alone: owner, and the only allow ACE (generic read and
 // write), as the secured daemon pipe grants. LocalFree the result.
 PSECURITY_DESCRIPTOR owned_child_user_only_descriptor(void) {
-  union {
-    TOKEN_USER user;
-    BYTE raw[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
-  } info;
-  HANDLE token;
-  DWORD size = 0;
+  token_user info;
   LPWSTR sid = NULL;
-  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return NULL;
-  bool ok = GetTokenInformation(token, TokenUser, &info, (DWORD)sizeof info,
-                                &size) &&
+  bool ok = read_token_user(&info) &&
             ConvertSidToStringSidW(info.user.User.Sid, &sid);
-  CloseHandle(token);
   wchar_t sddl[512];
   ok = ok && swprintf(sddl, sizeof sddl / sizeof *sddl,
                       L"O:%lsD:P(A;;0x0012019f;;;%ls)", sid, sid) > 0;
@@ -1273,7 +1489,7 @@ static napi_value launch_child(napi_env env, napi_callback_info info) {
   bool ready = descriptor != NULL;
   for (size_t n = 0; ready && n < STDIO_COUNT; n++) {
     if (n == 0 && !stdin_pipe) {
-      HANDLE nul = open_nul(GENERIC_READ);
+      HANDLE nul = open_nul(GENERIC_READ, TRUE);
       stdio[n] = nul == INVALID_HANDLE_VALUE ? NULL : nul;
     } else {
       item->pipes[n] = create_pipe(names[n], nonce, n, descriptor);
@@ -1563,6 +1779,79 @@ retire:
   return -1;
 }
 
+// Custody evidence for W2 qualification: whether this process, and the peer
+// `held` pins, carry the hardened process DACL. A fact, not admission.
+static napi_value custody_facts(napi_env env, HANDLE held, DWORD pid) {
+  token_user owner;
+  memset(&owner, 0, sizeof owner);
+  bool known = read_token_user(&owner);
+  bool local = known && object_hardened(GetCurrentProcess(),
+                                        owner.user.User.Sid,
+                                        HARDENED_PROCESS_USER);
+  HANDLE fresh = known ? OpenProcess(READ_CONTROL |
+                                         PROCESS_QUERY_LIMITED_INFORMATION,
+                                     FALSE, pid)
+                       : NULL;
+  uint64_t ticks = fresh ? creation_ticks(fresh) : 0;
+  bool peer = ticks && ticks == creation_ticks(held) &&
+              object_hardened(fresh, owner.user.User.Sid,
+                              HARDENED_PROCESS_USER);
+  if (fresh) CloseHandle(fresh);
+  napi_value out;
+  napi_create_object(env, &out);
+  napi_set_named_property(env, out, "local", make_bool(env, local));
+  napi_set_named_property(env, out, "peer", make_bool(env, peer));
+  return out;
+}
+
+// hardenLauncher() -> true once this process carries the hardened process
+// DACL, read back, and a fresh same-user open gets nothing beyond it.
+// Repeatable. Handles opened before the call keep their rights, and one with
+// PROCESS_DUP_HANDLE still upgrades to full access (Stage 0b R6).
+static napi_value harden_launcher(napi_env env, napi_callback_info info) {
+  size_t argc = 0;
+  if (napi_get_cb_info(env, info, &argc, NULL, NULL, NULL) != napi_ok ||
+      argc != 0) {
+    throw_code(env, "ERR_OWNED_CHILD_ARGUMENT", "Owned child call is invalid.");
+    return NULL;
+  }
+  token_user owner;
+  PSECURITY_DESCRIPTOR descriptor = NULL;
+  PACL dacl = NULL;
+  BOOL present = FALSE, defaulted = FALSE;
+  bool ok = read_token_user(&owner) &&
+            (descriptor = hardened_descriptor(owner.user.User.Sid,
+                                              HARDENED_PROCESS_USER)) &&
+            GetSecurityDescriptorDacl(descriptor, &present, &dacl,
+                                      &defaulted) &&
+            present && dacl;
+  DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+  if (ok) {
+    error = SetSecurityInfo(GetCurrentProcess(), SE_KERNEL_OBJECT,
+                            DACL_SECURITY_INFORMATION |
+                                PROTECTED_DACL_SECURITY_INFORMATION,
+                            NULL, NULL, dacl, NULL);
+    ok = error == ERROR_SUCCESS;
+  }
+  if (descriptor) LocalFree(descriptor);
+  if (ok && !object_hardened(GetCurrentProcess(), owner.user.User.Sid,
+                             HARDENED_PROCESS_USER)) {
+    ok = false;
+    error = ERROR_INVALID_SECURITY_DESCR;
+  }
+  if (ok) {
+    HANDLE self = OpenProcess(MAXIMUM_ALLOWED, FALSE, GetCurrentProcessId());
+    // An enabled SeDebugPrivilege would grant more; that refuses too.
+    ok = self &&
+         granted_within(self, 0, HARDENED_PROCESS_USER | READ_CONTROL);
+    error = !self ? GetLastError() : ok ? ERROR_SUCCESS : ERROR_ACCESS_DENIED;
+    if (self) CloseHandle(self);
+  }
+  if (ok) return make_bool(env, true);
+  throw_custody(env, error);
+  return NULL;
+}
+
 static napi_value channel_call(napi_env env, napi_callback_info info, int op) {
   size_t argc = 2;
   napi_value argv[2];
@@ -1629,6 +1918,8 @@ static napi_value channel_call(napi_env env, napi_callback_info info, int op) {
     napi_set_named_property(env, result, "localParentPid", make_int(env, migration_parent_pid(GetCurrentProcess())));
     napi_create_string_utf8(env, view.server ? "daemon" : "launcher", NAPI_AUTO_LENGTH, &side);
     napi_set_named_property(env, result, "role", side);
+    napi_set_named_property(env, result, "custody",
+                            custody_facts(env, view.process, view.pid));
     out = result;
     goto done;
   }
@@ -1713,6 +2004,95 @@ static napi_value set_execution_state(napi_env env, napi_callback_info info) {
   return make_bool(env, SetThreadExecutionState(flags) != 0);
 }
 
+// CAN-10357: an elevated administrator's token on Windows Server gives new
+// objects to BUILTIN\Administrators, which every owner-only check refuses.
+// Makes the token user the default owner, as client Windows and unelevated
+// tokens already have it, then reads it back. The user is always an
+// assignable owner, so no privilege is needed. Process-wide: every later
+// object and every child process started afterwards inherits it. The token
+// is opened for adjustment only when the owner differs, so a token that
+// already matches never reports a failure. Results carry no SID.
+static napi_value ensure_user_default_owner(napi_env env,
+                                            napi_callback_info info) {
+  size_t argc = 0;
+  if (napi_get_cb_info(env, info, &argc, NULL, NULL, NULL) != napi_ok ||
+      argc != 0) {
+    throw_code(env, "ERR_OWNED_CHILD_ARGUMENT", "Owned child call is invalid.");
+    return NULL;
+  }
+  union {
+    TOKEN_USER user;
+    BYTE raw[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+  } user;
+  union {
+    TOKEN_OWNER owner;
+    BYTE raw[sizeof(TOKEN_OWNER) + SECURITY_MAX_SID_SIZE];
+  } owner;
+  const wchar_t *stage = NULL;
+  DWORD error = ERROR_SUCCESS;
+  const wchar_t *previous = NULL;
+  DWORD size = 0;
+  HANDLE token = NULL;
+  TOKEN_OWNER next;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+    token = NULL;
+    stage = L"open_token";
+    error = GetLastError();
+    goto done;
+  }
+  if (!GetTokenInformation(token, TokenUser, &user, (DWORD)sizeof user,
+                           &size)) {
+    stage = L"read_user";
+    error = GetLastError();
+    goto done;
+  }
+  if (!GetTokenInformation(token, TokenOwner, &owner, (DWORD)sizeof owner,
+                           &size)) {
+    stage = L"read_owner";
+    error = GetLastError();
+    goto done;
+  }
+  if (EqualSid(owner.owner.Owner, user.user.User.Sid)) goto done;
+  previous = IsWellKnownSid(owner.owner.Owner, WinBuiltinAdministratorsSid)
+                 ? L"administrators"
+                 : L"other";
+  CloseHandle(token);
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_DEFAULT,
+                        &token)) {
+    token = NULL;
+    stage = L"open_token";
+    error = GetLastError();
+    goto done;
+  }
+  next.Owner = user.user.User.Sid;
+  if (!SetTokenInformation(token, TokenOwner, &next, (DWORD)sizeof next)) {
+    stage = L"set_owner";
+    error = GetLastError();
+    goto done;
+  }
+  if (!GetTokenInformation(token, TokenOwner, &owner, (DWORD)sizeof owner,
+                           &size)) {
+    stage = L"verify";
+    error = GetLastError();
+    goto done;
+  }
+  if (!EqualSid(owner.owner.Owner, user.user.User.Sid)) stage = L"verify";
+done:
+  if (token) CloseHandle(token);
+  napi_value out;
+  if (stage) {
+    out = make_state(env, "failed");
+    set_text(env, out, "stage", stage);
+    napi_set_named_property(env, out, "win32", make_int(env, error));
+  } else if (previous) {
+    out = make_state(env, "set");
+    set_text(env, out, "previous", previous);
+  } else {
+    out = make_state(env, "unchanged");
+  }
+  return out;
+}
+
 NAPI_MODULE_INIT() {
   instance *inst = calloc(1, sizeof *inst);
   if (!inst) {
@@ -1750,6 +2130,10 @@ NAPI_MODULE_INIT() {
       {"rollbackUndelivered", NULL, rollback_undelivered, NULL, NULL, NULL,
        napi_enumerable, inst},
       {"setExecutionState", NULL, set_execution_state, NULL, NULL, NULL,
+       napi_enumerable, NULL},
+      {"ensureUserDefaultOwner", NULL, ensure_user_default_owner, NULL, NULL,
+       NULL, napi_enumerable, NULL},
+      {"hardenLauncher", NULL, harden_launcher, NULL, NULL, NULL,
        napi_enumerable, NULL},
       // Stateless, so it is safe in any thread's env (the W5 worker's too).
       {"migrationFilesystem", NULL, migration_filesystem, NULL, NULL, NULL, napi_enumerable, NULL},

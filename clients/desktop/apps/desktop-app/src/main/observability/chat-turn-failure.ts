@@ -176,9 +176,10 @@ function readProxyError(value: unknown): CanopyProxyError | null {
 function categorizeProxyError(error: CanopyProxyError): ChatTurnFailure {
   switch (error.code) {
     case 'no_billing_source':
-      return error.reason === undefined
-        ? { category: 'no_credits' }
-        : { category: 'no_credits', detail: error.reason };
+      return error.reason === 'organization_pool_unavailable' ||
+        error.reason === 'personal_wallet_empty'
+        ? { category: 'no_credits', detail: error.reason }
+        : { category: 'no_credits' };
     case 'session_budget_exhausted':
       return { category: 'credits_budget_exhausted' };
     case 'model_locked':

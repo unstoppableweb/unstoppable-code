@@ -28,6 +28,9 @@ export const COWORK_HOME_WORKTREE_ID = 'home';
  */
 export const APP_ADVISOR_PROJECT_ID = 'app-advisor';
 
+/** The Default Bot's legacy global slot: its project-level chats key here. */
+export const APP_ADVISOR_WORKTREE_ID = 'global';
+
 /** Public bot ID of the Orchestrator, the default Bot. */
 export const APP_ADVISOR_BOT_ID = 'app_advisor';
 

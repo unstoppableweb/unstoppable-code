@@ -53,9 +53,48 @@ export interface CanopyDaemonMigrationLaunch {
     auth: { readonly secret: string; readonly dataRootHash: string },
     signal: AbortSignal,
   ): Promise<CanopyOwnedDaemonChild>;
+  /**
+   * CAN-5865 Unit A (Windows): hardens the launcher process before each
+   * migration spawn, ahead of any per-launch secret. Resolving anything but
+   * `true`, or rejecting, declines: that launch is an ordinary owned spawn
+   * with no migration channel. Absent, migration launches proceed as before.
+   */
+  hardenLauncher?(signal: AbortSignal): Promise<boolean>;
+}
+
+/** Only an abort escapes; any other refusal declines the migration. */
+async function launcherHardened(
+  migration: CanopyDaemonMigrationLaunch,
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (!migration.hardenLauncher) return true;
+  let hardened = false;
+  try {
+    hardened = (await migration.hardenLauncher(signal)) === true;
+  } catch {
+    hardened = false;
+  }
+  signal.throwIfAborted();
+  return hardened;
 }
 
 /** Trusted host inputs only; never renderer- or operation-supplied. */
+/** Provider folders a launcher resolved for its daemon (CAN-9909). */
+export interface CanopyDaemonProviderHomes {
+  /**
+   * The launcher's HOME, when it has one. Codex and T3 Code fall back to it
+   * before the OS home, and Windows children otherwise get none.
+   */
+  readonly home?: string;
+  /**
+   * The launcher's CODEX_HOME, when it sets one; never synthesized from
+   * HOME, so Codex's own home stays where Codex puts it.
+   */
+  readonly codexHome?: string;
+  /** The brand's Cursor home variable and its effective value. */
+  readonly cursorUserHome: { readonly name: string; readonly value: string };
+}
+
 export interface CanopyDaemonHostLaunchOptions {
   /** Absolute canonical data root. */
   readonly dataRoot: string;
@@ -84,6 +123,13 @@ export interface CanopyDaemonHostLaunchOptions {
   readonly beforeSpawn?: CanopyDaemonBeforeSpawn;
   /** Child allowlist plus explicit storage overrides, resolved against the host cwd. */
   readonly environmentSource: Environment;
+  /**
+   * The provider folders the launcher itself resolved (CAN-9909). The
+   * daemon's launch environment is the single authority for the provider
+   * folders it reads, so these reach it exactly, overriding anything
+   * forwarded from `environmentSource`.
+   */
+  readonly providerHomes?: CanopyDaemonProviderHomes;
   readonly claim?: CanopyStartupClaimPort;
   /** Creates and verifies the private runtime directory before each descriptor read. */
   readonly prepareRuntime: (signal: AbortSignal) => Promise<void>;
@@ -145,6 +191,28 @@ const TOKEN_NAME =
 
 const failure = (message: string): CanopyClientError =>
   canopyConnectError('failed_precondition', message);
+
+/**
+ * A launcher's trimmed override for an owned daemon child, or undefined when
+ * unset or blank. Windows names are case-insensitive, so case variants are
+ * folded and refused when they disagree; POSIX reads the exact name.
+ */
+export function launcherStorageOverride(
+  source: Readonly<Record<string, string | undefined>>,
+  name: string,
+  platform: CanopyDaemonHostLaunchOptions['platform'],
+): string | undefined {
+  const values = Object.entries(source)
+    .filter(
+      ([key, value]) =>
+        (platform === 'win32' ? key.toUpperCase() : key) === name &&
+        value !== undefined,
+    )
+    .map(([, value]) => value);
+  if (new Set(values).size > 1)
+    throw failure('Conflicting storage override environment values.');
+  return values[0]?.trim() || undefined;
+}
 
 const field = (value: unknown, key: string): unknown =>
   typeof value === 'object' && value !== null
@@ -471,11 +539,12 @@ export function createCanopyDaemonHostLaunch(
       if (command.executable !== executable)
         throw failure('Core executable is not the trusted host executable.');
       const { claimHandle } = command;
-      // CAN-5771: Windows plain spawns now accept stdin, but a pipe daemon
-      // refuses startup claims, so fail closed before any secret is minted.
-      if (platform === 'win32' && claimHandle && !options.migration)
-        throw failure('Core executable could not be started.');
-      const migrationAuth = options.migration
+      const migration =
+        options.migration &&
+        (await launcherHardened(options.migration, command.signal))
+          ? options.migration
+          : undefined;
+      const migrationAuth = migration
         ? {
             secret: randomBytes(32).toString('hex'),
             dataRootHash: createHash('sha256').update(dataRoot).digest('hex'),
@@ -521,16 +590,11 @@ export function createCanopyDaemonHostLaunch(
         // The daemon honours it only in dev and test builds (CAN-7524).
         'CANOPY_BUNDLED_RESOURCES_DIR',
       ]) {
-        const values = Object.entries(options.environmentSource)
-          .filter(
-            ([key, value]) =>
-              (platform === 'win32' ? key.toUpperCase() : key) === name &&
-              value !== undefined,
-          )
-          .map(([, value]) => value);
-        if (new Set(values).size > 1)
-          throw failure('Conflicting storage override environment values.');
-        const value = values[0]?.trim();
+        const value = launcherStorageOverride(
+          options.environmentSource,
+          name,
+          platform,
+        );
         // Owned children need not inherit the launcher's working directory.
         if (value) env[name] = paths.resolve(value);
       }
@@ -617,6 +681,54 @@ export function createCanopyDaemonHostLaunch(
           }
         }
       }
+      // CAN-9909: forward the brand's Cursor home relocation
+      // (<BRAND>_CURSOR_USER_HOME) so the daemon's provider carry-over count
+      // reads the same Cursor, agents and Grok roots as its launcher. POSIX
+      // reads the exact upper-case name; Windows folds case variants to the
+      // upper-case name the daemon reads. A name whose raw variants disagree
+      // (even only in surrounding whitespace) or whose value carries a
+      // control character anywhere is omitted rather than blocking startup.
+      // A blank value is omitted; any other is resolved verbatim, untrimmed,
+      // as chat discovery reads it (getBrandEnv).
+      const cursorHomes = new Map<string, Set<string>>();
+      for (const [key, rawValue] of Object.entries(options.environmentSource)) {
+        if (rawValue === undefined) continue;
+        const name = platform === 'win32' ? key.toUpperCase() : key;
+        if (!/^[A-Z][A-Z0-9_]*_CURSOR_USER_HOME$/.test(name)) continue;
+        const values = cursorHomes.get(name) ?? new Set<string>();
+        values.add(rawValue);
+        cursorHomes.set(name, values);
+      }
+      for (const [name, values] of cursorHomes) {
+        const [raw] = values;
+        if (values.size !== 1 || raw === undefined || !isCleanEnvValue(raw))
+          continue;
+        if (raw.trim()) env[name] = paths.resolve(raw);
+      }
+      // CAN-9909: the folders the launcher resolved win, so the daemon reads
+      // exactly the provider homes its launcher reads. CODEX_HOME and the
+      // Cursor home are forwarded verbatim, control characters included, so
+      // the daemon never falls back to another folder than the launcher's; a
+      // blank one is omitted along with anything forwarded under its name.
+      // HOME must be clean (an unclean one is left as the allowlist had it).
+      const homes = options.providerHomes;
+      if (homes) {
+        const { name } = homes.cursorUserHome;
+        if (!/^[A-Z][A-Z0-9_]*_CURSOR_USER_HOME$/.test(name))
+          throw failure('Invalid Cursor home variable name.');
+        for (const [key, value] of [
+          ['HOME', homes.home],
+          ['CODEX_HOME', homes.codexHome],
+          [name, homes.cursorUserHome.value],
+        ] as const) {
+          if (value === undefined) continue;
+          if (key === 'HOME') {
+            if (value.trim() && isCleanEnvValue(value))
+              env[key] = paths.resolve(value);
+          } else if (value.trim()) env[key] = paths.resolve(value);
+          else delete env[key];
+        }
+      }
       const children = options.ownedChildren;
       if (!children)
         throw canopyConnectError(
@@ -625,13 +737,16 @@ export function createCanopyDaemonHostLaunch(
         );
       const spawnRequest = {
         executable,
-        args: command.args,
+        // A declined migration launches without the channel it would name.
+        args: migration
+          ? command.args
+          : command.args.filter((arg) => arg !== '--migration-channel'),
         environment: env,
         ...(handoff ? { stdin: handoff } : {}),
       };
       const child = await (
-        options.migration && migrationAuth
-          ? options.migration.spawn(spawnRequest, migrationAuth, command.signal)
+        migration && migrationAuth
+          ? migration.spawn(spawnRequest, migrationAuth, command.signal)
           : children.spawn(spawnRequest)
       ).catch((error: unknown) => {
         // The closed native reason (not the child error's text) tells a missing addon from a blocked one.
@@ -668,6 +783,7 @@ export function createCanopyDaemonHostLaunch(
       const daemon: CanopySpawnedDaemon = {
         pid: child.pid,
         exited: child.exited,
+        ...(migrationAuth && { migrationChannel: true }),
       };
       const abort = (): void => {
         // The launcher joins this same idempotent cleanup and reports any failure.

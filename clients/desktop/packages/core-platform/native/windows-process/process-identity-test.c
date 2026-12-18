@@ -30,8 +30,10 @@ static ULONGLONG creation;
 static int terminating, terminated, terminate_ok;
 static DWORD exit_wait;
 static HANDLE fake_open(DWORD rights, BOOL inherit, DWORD pid) {
-  assert(rights == (PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE |
-                    (terminating ? PROCESS_TERMINATE : 0)));
+  /* DWORD, not the headers' signed long: /W4 /WX rejects C4389 (signed/unsigned ==). */
+  DWORD expected = PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
+  if (terminating) expected |= PROCESS_TERMINATE;
+  assert(rights == expected);
   assert(!inherit && pid == 4242);
   ++opened;
   return open_error ? NULL : (HANDLE)(ULONG_PTR)42;

@@ -1470,6 +1470,16 @@ export function registerWorkspaceHandlers(
         workspaceId: request.workspaceId,
         source: 'multi_repo',
       });
+      // CAN-10290 S2b: a Bot's create that now waits with no first message
+      // says so, so its window holds back the prompt (main holds it).
+      if (
+        relayed &&
+        !response.needsRepair &&
+        (await (
+          await import('../bots/bot-work-limit')
+        ).botHoldOf(request.workspaceId, response.id))
+      )
+        return { ...response, botHold: true };
       return response;
     },
   );

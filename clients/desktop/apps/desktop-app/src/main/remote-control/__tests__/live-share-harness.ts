@@ -287,6 +287,10 @@ export interface Harness {
   readonly host: InMemoryLiveShareHost;
   readonly transport: LiveShareHostTransport;
   readonly store: ReturnType<typeof createLiveShareHostGrantStore>;
+  /** The data root the grant store writes under, for a restarted store. */
+  readonly dataRoot: string;
+  /** The real `core.liveShareHost.*` module over `store`. */
+  readonly hostModule: ReturnType<typeof createLiveShareHostModule>;
   readonly admitted: LiveShareViewerIdentity[];
   readonly emitWatch: (item: LiveShareHostFileWatchItem) => void;
   readonly pushChat: (item: CoreChatEventsItem) => void;
@@ -547,6 +551,8 @@ export async function createHarness(
     host,
     transport,
     store,
+    dataRoot,
+    hostModule,
     admitted,
     emitWatch: (item) => {
       for (const sink of watchSinks)

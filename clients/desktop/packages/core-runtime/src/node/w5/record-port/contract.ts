@@ -28,6 +28,12 @@ import type { W5Resource } from '../commit-log/commit-log';
  * carry a host path.
  */
 
+/** The grants a W5 qualification host gives its trusted peers. */
+export const W5_RECORD_PORT_GRANTS = [
+  'core.workspaceRecords.read',
+  'core.workspaceRecords.write',
+] as const;
+
 const ROOT_FILES: Readonly<Record<string, W5CaptureFile>> = {
   'index.json': { kind: 'index' },
   'index.json.bak': { kind: 'index-backup' },

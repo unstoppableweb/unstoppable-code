@@ -12,10 +12,10 @@ import type { WorkspaceRepoData } from '@canopy/desktop-shared/types';
 import type { WorkspaceMoveRequest } from '@canopy/core-runtime/node/w5/workspace-metadata/metadata';
 import type { WorkspaceRepositoryCandidate } from '@canopy/core-runtime/node/w5/workspace-metadata/repositories';
 import type { W5BoundaryOptions } from '@canopy/core-runtime/node/w5/boundary-operation';
-import {
-  WorkspaceMetadataRefusedError,
-  type WorkspaceMetadataPatch,
-  type WorkspaceMetadataUpdateRequest,
+import { WorkspaceMetadataRefusedError } from '@canopy/core-runtime/node/w5/workspace-metadata/metadata';
+import type {
+  WorkspaceMetadataPatch,
+  WorkspaceMetadataUpdateRequest,
 } from '../lib/workspace-metadata';
 import type { WorkspaceMetadataRefusal } from '@canopy/core-runtime/node/w5/workspace-metadata/metadata';
 import {

@@ -14,7 +14,7 @@ import { getW5IdentityStore } from './w5-commit-log-file-store';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { W5CommitOptions } from './w5-commit-log-file-store';
 import { commitW5BoundaryStep } from './w5-composition-operation';
-import { isW5CaptureWorkspaceId } from '../w5-commit-log/commit-log-worker-contract';
+import { isW5CaptureWorkspaceId } from '@canopy/core-runtime/node/w5/commit-log/worker-contract';
 import type { W5ReservationInput } from '@canopy/core-runtime/node/w5/commit-log-file-store';
 
 export interface WorkspaceCreationReservationOptions {

@@ -18,8 +18,14 @@ import {
 import { getSkillSuggestionsHelperDir } from '../lib/paths';
 import { isHelperNoBillingSourceError } from '@canopy/desktop-shared/node/agent/helper-no-billing-source';
 import type { LocalMemoryHelperModel } from '../memory/local/helper-model';
-import type { ChainCandidate, PromptCandidate } from './clustering';
-import { meetsGroupThreshold, MIN_CHAIN_CHATS } from './clustering';
+import type {
+  ChainCandidate,
+  PromptCandidate,
+} from '@canopy/core-runtime/node/catalog/skill-suggestions/clustering';
+import {
+  meetsGroupThreshold,
+  MIN_CHAIN_CHATS,
+} from '@canopy/core-runtime/node/catalog/skill-suggestions/clustering';
 import {
   chainMatchId,
   turnMatchId,
@@ -28,7 +34,12 @@ import {
 } from './fingerprint-store';
 import { defaultCoworkWorkspaceIdFor } from './owners';
 import type { SkillSuggestionPartition } from './partition';
-import type { StoredSkillSuggestion } from './registry';
+import type { StoredSkillSuggestion } from '@canopy/core-runtime/node/catalog/skill-suggestions/registry';
+// One overlap rule for main's validation and the daemon's commit re-check.
+import {
+  overlapShare,
+  SCAN_OVERLAP_REJECT_SHARE,
+} from '@canopy/core-runtime/node/catalog/skill-suggestions/scan-writes';
 
 /**
  * Model confirmation for one partition's candidate groups (CAN-385). Loaded
@@ -43,7 +54,6 @@ const MAX_INVENTORY_ITEMS = 200;
 /** Newest resolved suggestions sent so the model input stays bounded. */
 const MAX_PRIOR_SUGGESTIONS = 50;
 const MAX_INVENTORY_DESCRIPTION = 200;
-const OVERLAP_REJECT_SHARE = 0.5;
 
 export interface InventorySkill {
   name: string;
@@ -262,15 +272,6 @@ export function chooseExemplars(
   return exemplars;
 }
 
-function overlapShare(
-  ids: readonly string[],
-  against: readonly string[],
-): number {
-  if (ids.length === 0) return 0;
-  const other = new Set(against);
-  return ids.filter((id) => other.has(id)).length / ids.length;
-}
-
 export interface ValidationContext {
   partition: SkillSuggestionPartition;
   prepared: PreparedScanPrompt;
@@ -385,7 +386,7 @@ export function validateScanOutput(
         kind === 'chain' &&
         entry.kind === 'chain' &&
         JSON.stringify(entry.chainSkills) === JSON.stringify(chainSkills);
-      if (share <= OVERLAP_REJECT_SHARE && !sameChain) continue;
+      if (share <= SCAN_OVERLAP_REJECT_SHARE && !sameChain) continue;
       if (entry.state === 'expired') {
         // Each expired id is reused by at most one accepted group.
         if (!claimedReuseIds.has(entry.id)) reuseId ??= entry.id;

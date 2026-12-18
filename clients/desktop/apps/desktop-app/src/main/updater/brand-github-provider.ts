@@ -1,5 +1,7 @@
 import {
+  CancellationError,
   CancellationToken,
+  HttpError,
   newError,
   type GithubOptions,
 } from 'builder-util-runtime';
@@ -302,6 +304,35 @@ const WINDOWS_INSTALLER_ARCH_SUFFIX =
 const WINDOWS_INSTALLER_UNAVAILABLE_MESSAGE =
   "Couldn't update: this release doesn't include an installer for this device. Check for updates again later, or download the installer from the website.";
 
+/**
+ * CAN-10374: a failed request isn't a missing release. GitHub answers a spent
+ * request quota with 429, or 403 and a rate-limit message.
+ */
+function latestReleaseReadError(error: unknown): Error {
+  if (error instanceof CancellationError) return error;
+  if (
+    error instanceof SyntaxError ||
+    (error instanceof HttpError && error.statusCode === 404)
+  )
+    return newError(
+      'Unable to find the latest update release on GitHub. Please ensure a production release exists.',
+      'ERR_UPDATER_LATEST_VERSION_NOT_FOUND',
+    );
+  if (
+    error instanceof HttpError &&
+    (error.statusCode === 429 ||
+      (error.statusCode === 403 && /rate limit/i.test(error.message)))
+  )
+    return newError(
+      "Couldn't check for updates: GitHub's request limit was reached. Try again later.",
+      'ERR_UPDATER_RATE_LIMITED',
+    );
+  return newError(
+    "Couldn't check for updates: the request to GitHub failed. Try again later.",
+    'ERR_UPDATER_REQUEST_FAILED',
+  );
+}
+
 function extractWindowsAssetBaseName(updateFileUrl: string): string {
   let pathname: string;
   try {
@@ -583,11 +614,8 @@ export class BrandedPrivateGitHubProvider extends BaseGitHubProvider<BrandedPriv
           cancellationToken,
         )) ?? 'null',
       );
-    } catch {
-      throw newError(
-        'Unable to find the latest update release on GitHub. Please ensure a production release exists.',
-        'ERR_UPDATER_LATEST_VERSION_NOT_FOUND',
-      );
+    } catch (error) {
+      throw latestReleaseReadError(error);
     }
 
     let releaseInfo: unknown;

@@ -67,8 +67,16 @@ import {
   desktopPipelineParent,
 } from './daemon-pipeline-children';
 import { getDesktopNodeRuntime } from '../lib/node-runtime';
+import {
+  classifyWithDesktopNodeRuntime,
+  type DesktopNodeRuntime,
+} from './daemon-pipeline-classification';
 import { PIPELINE_OWNER_MCP_ROUTES_MAX } from './pipeline-owner-mcp';
 import { readPreferencesFile } from '../lib/preferences-store';
+import {
+  admitPipelineLaunchFreshPins,
+  freshPinModelRegistrySnapshot,
+} from '../models/fresh-pin-harness';
 import {
   DAEMON_PIPELINE_PLATFORMS,
   daemonPipelineProcessEnvironment,
@@ -141,7 +149,6 @@ import { attachDaemonPipelineOwnerRun } from './daemon-pipeline-model-owner';
 import type { PipelineOwnerRun } from './pipeline-owner-requests';
 import { registerDaemonDefinitionOwnerRequests } from './daemon-definition-owner-requests';
 import { resolveCodexRuntimeEnvironmentProfile } from '../lib/user-environment-runtime';
-import { buildModelRegistrySnapshot } from '@canopy/execution-engine/node/pipelines/executor/model-registry-snapshot';
 import { resolvePipelineMockEnvOverride } from '@canopy/execution-engine/node/e2e-mock-env';
 import {
   getBundledClaudeBinaryPath,
@@ -311,7 +318,7 @@ function modelStepLaunch(
     // Where the app's builtin skills live; the daemon runs from another
     // folder of the same bundle (CAN-5832).
     bundledResourcesDir: path.dirname(getBundledSkillsDir()),
-    modelCatalog: buildModelRegistrySnapshot(),
+    modelCatalog: freshPinModelRegistrySnapshot('pipeline-launch'),
     // Electron main runs `git-commit-push`'s precommit-failure hook (CAN-6012 D3).
     precommitHooks: 'owner',
     ...(codexEnvironment && {
@@ -714,17 +721,20 @@ export async function buildDaemonPipelineLaunch(
       },
     );
   };
-  let desktopNodeRuntime:
-    | Awaited<ReturnType<typeof getDesktopNodeRuntime>>
-    | undefined;
-  let classification = classify(options.runtime);
-  if (!classification.eligible && classification.reason === 'tsx_runtime') {
-    // Classification stays synchronous; validate the lazy host payload before retrying.
-    desktopNodeRuntime = await getDesktopNodeRuntime();
-    classification = classify({ ...options.runtime, ...desktopNodeRuntime });
-  }
+  const firstWalk = classifyWithDesktopNodeRuntime(
+    () => options.runtime,
+    classify,
+  );
+  let desktopNodeRuntime: DesktopNodeRuntime | undefined;
+  let classification: DaemonPipelineClassification;
+  if ('lookup' in firstWalk) {
+    // Only a tsx retry awaits; the second walk and the launch share its continuation.
+    desktopNodeRuntime = await firstWalk.lookup;
+    classification = firstWalk.complete(desktopNodeRuntime);
+  } else classification = firstWalk.classification;
   if (!classification.eligible)
     return { ok: false, reason: classification.reason };
+  admitPipelineLaunchFreshPins(nativeModelSelections);
   const hasChildren = (classification.childPipelines ?? 0) > 0;
   if (hasChildren) {
     const checked = await checkDesktopPipelineChildren(pipeline, options);
@@ -1376,6 +1386,10 @@ async function startPipelineRoute(
       ownerBound: ownerBound && hostActions !== undefined,
       modelSteps: ownsModelRun,
       commitHooks: commitHooksPending,
+      ...(launch.pipelineLaunch.nodeProcess !== undefined &&
+        launch.pipelineLaunch.tsxRuntime !== undefined && {
+          desktopNodeRuntime: true,
+        }),
     });
     const state = await loadExecutionState(executionId, executionsDir);
     if (!state) throw pipelineStartFailedError(new Error(NO_STORED_STATE));
@@ -1452,6 +1466,19 @@ interface DaemonRunMark {
   readonly modelSteps: boolean;
   /** The app runs its commit steps' precommit-failure hooks (CAN-6012 D3). */
   readonly commitHooks: boolean;
+  /**
+   * The launch carried the desktop's own Node/TSX runtime (CAN-9909): the
+   * daemon runs the run's Node and TSX steps with it, also after a control.
+   * Absent on a mark written before this flag, which is then not trusted to
+   * carry one.
+   */
+  readonly desktopNodeRuntime?: true;
+  /**
+   * The mark exists but can't be read as one this app writes (CAN-9909):
+   * its flags are then all false, never trusted, and the run is still the
+   * daemon's.
+   */
+  readonly damaged?: true;
 }
 
 /** `<executionsDir>/<executionId>/host/daemon-run.json`: this app sent the run to the daemon. */
@@ -1474,28 +1501,91 @@ async function markDaemonRun(
 ): Promise<void> {
   const file = daemonRunMarkerPath(executionsDir, executionId);
   await mkdir(path.dirname(file), { recursive: true });
-  await writeFile(file, `${JSON.stringify({ version: 1, ...mark })}\n`, {
-    mode: 0o600,
-  });
+  const { ownerBound, modelSteps, commitHooks, desktopNodeRuntime } = mark;
+  await writeFile(
+    file,
+    `${JSON.stringify({
+      version: 1,
+      ownerBound,
+      modelSteps,
+      commitHooks,
+      ...(desktopNodeRuntime && { desktopNodeRuntime }),
+    })}\n`,
+    { mode: 0o600 },
+  );
 }
 
-/** The run's mark, from its durable file; null when this app never sent it to the daemon. */
+/** The keys `markDaemonRun` writes. */
+const DAEMON_RUN_MARK_KEYS: ReadonlySet<string> = new Set([
+  'version',
+  'ownerBound',
+  'modelSteps',
+  'commitHooks',
+  'desktopNodeRuntime',
+]);
+
+const DAMAGED_DAEMON_RUN_MARK: DaemonRunMark = {
+  ownerBound: false,
+  modelSteps: false,
+  commitHooks: false,
+  damaged: true,
+};
+
+/**
+ * The run's mark, from its durable file; null only when the file is absent,
+ * when this app never sent the run to the daemon. A mark that can't be read
+ * or isn't exactly the shape `markDaemonRun` writes is damaged (CAN-9909).
+ */
 export async function readDaemonRunMark(
   executionsDir: string,
   executionId: string,
 ): Promise<DaemonRunMark | null> {
-  const parsed: unknown = await readFile(
-    daemonRunMarkerPath(executionsDir, executionId),
-    'utf8',
+  let text: string;
+  try {
+    text = await readFile(
+      daemonRunMarkerPath(executionsDir, executionId),
+      'utf8',
+    );
+  } catch (error) {
+    // Only an absent file means unmarked; any other read failure is damage.
+    return typeof error === 'object' &&
+      error !== null &&
+      Reflect.get(error, 'code') === 'ENOENT'
+      ? null
+      : DAMAGED_DAEMON_RUN_MARK;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return DAMAGED_DAEMON_RUN_MARK;
+  }
+  if (
+    typeof parsed !== 'object' ||
+    parsed === null ||
+    Array.isArray(parsed) ||
+    // Only the keys `markDaemonRun` writes: anything else, `damaged`
+    // included, is damage, never a flag to trust.
+    Object.keys(parsed).some((key) => !DAEMON_RUN_MARK_KEYS.has(key))
   )
-    .then((text): unknown => JSON.parse(text))
-    .catch(() => null);
-  if (typeof parsed !== 'object' || parsed === null) return null;
-  const flag = (name: string): boolean => Reflect.get(parsed, name) === true;
+    return DAMAGED_DAEMON_RUN_MARK;
+  const ownerBound: unknown = Reflect.get(parsed, 'ownerBound');
+  const modelSteps: unknown = Reflect.get(parsed, 'modelSteps');
+  const commitHooks: unknown = Reflect.get(parsed, 'commitHooks');
+  const desktopNodeRuntime: unknown = Reflect.get(parsed, 'desktopNodeRuntime');
+  if (
+    Reflect.get(parsed, 'version') !== 1 ||
+    typeof ownerBound !== 'boolean' ||
+    typeof modelSteps !== 'boolean' ||
+    typeof commitHooks !== 'boolean' ||
+    (desktopNodeRuntime !== undefined && desktopNodeRuntime !== true)
+  )
+    return DAMAGED_DAEMON_RUN_MARK;
   return {
-    ownerBound: flag('ownerBound'),
-    modelSteps: flag('modelSteps'),
-    commitHooks: flag('commitHooks'),
+    ownerBound,
+    modelSteps,
+    commitHooks,
+    ...(desktopNodeRuntime === true && { desktopNodeRuntime }),
   };
 }
 

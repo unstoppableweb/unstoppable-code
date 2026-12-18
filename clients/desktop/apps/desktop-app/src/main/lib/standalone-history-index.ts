@@ -1,9 +1,10 @@
-import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import type {
-  StandaloneArchiveListEntry,
-  StandaloneChatMetaFile,
-} from '@canopy/desktop-shared/types';
+import type { StandaloneArchiveListEntry } from '@canopy/desktop-shared/types';
+import {
+  buildHistoryEntry as buildSharedHistoryEntry,
+  listHistoryChatIdsIn,
+} from '@canopy/core-runtime/node/chat/history-index';
 import {
   getWorkspaceChatHistoryRootDir,
   getWorkspaceDerivedDir,
@@ -14,7 +15,6 @@ import {
   readArchiveListing,
   readArchiveMeta,
   readArchiveSummary,
-  type StandaloneArchiveListing,
 } from './standalone-history';
 
 function getHistoryIndexFilePath(projectId: string): string {
@@ -47,122 +47,22 @@ function isArchiveListEntry(
   );
 }
 
-function trimSummaryPreview(summary: string): string | undefined {
-  const trimmed = summary.replace(/\s+/g, ' ').trim();
-  if (!trimmed) return undefined;
-  return trimmed.length > 240 ? `${trimmed.slice(0, 237)}...` : trimmed;
-}
-
-function shouldIndexHistoryEntry(
-  meta: StandaloneChatMetaFile | null,
-  snapshot: StandaloneArchiveListing | null,
-): boolean {
-  if (!meta && !snapshot) {
-    return false;
-  }
-
-  return snapshot !== null || meta?.archived === true;
-}
-
-function getHistoryTitle(
-  chatId: string,
-  meta: StandaloneChatMetaFile | null,
-  snapshot: StandaloneArchiveListing | null,
-): string {
-  return snapshot?.title || meta?.title || meta?.description || chatId;
-}
-
-function getHistoryCreatedAt(
-  meta: StandaloneChatMetaFile | null,
-  snapshot: StandaloneArchiveListing | null,
-): string {
-  return snapshot?.createdAt || meta?.createdAt || new Date().toISOString();
-}
-
-function getHistoryArchivedAt(
-  meta: StandaloneChatMetaFile | null,
-  snapshot: StandaloneArchiveListing | null,
-): string {
-  return (
-    snapshot?.archivedAt ||
-    meta?.archivedAt ||
-    meta?.lastMessageAt ||
-    meta?.createdAt ||
-    new Date().toISOString()
-  );
-}
-
-function getHistoryMessageCount(
-  meta: StandaloneChatMetaFile | null,
-  snapshot: StandaloneArchiveListing | null,
-): number {
-  return snapshot?.messageCount ?? meta?.messageCount ?? 0;
-}
-
-function getOptionalHistoryFields(
-  meta: StandaloneChatMetaFile | null,
-  snapshot: StandaloneArchiveListing | null,
-  summary: string,
-): Partial<
-  Pick<StandaloneArchiveListEntry, 'providerType' | 'summaryPreview'>
-> {
-  const fields: Partial<
-    Pick<StandaloneArchiveListEntry, 'providerType' | 'summaryPreview'>
-  > = {};
-  const summaryPreview = trimSummaryPreview(summary);
-  const providerType = snapshot?.providerType || meta?.providerType;
-
-  if (summaryPreview) {
-    fields.summaryPreview = summaryPreview;
-  }
-  if (providerType) {
-    fields.providerType = providerType;
-  }
-
-  return fields;
-}
-
 export async function listHistoryChatIds(projectId: string): Promise<string[]> {
-  const historyDir = getWorkspaceChatHistoryRootDir(
-    resolveCoworkWorkspaceId(projectId),
+  return listHistoryChatIdsIn(
+    getWorkspaceChatHistoryRootDir(resolveCoworkWorkspaceId(projectId)),
   );
-  try {
-    const dirents = await readdir(historyDir, { withFileTypes: true });
-    return dirents
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => entry.name);
-  } catch {
-    return [];
-  }
 }
 
-async function buildHistoryEntry(
+function buildHistoryEntry(
   projectId: string,
   chatId: string,
 ): Promise<StandaloneArchiveListEntry | null> {
-  // Listing is a catalog read: `readArchiveListing` never admits or migrates
-  // the archive. Migration stays on the explicit open path
-  // (`readArchiveSnapshot`).
-  const [meta, snapshot, summary] = await Promise.all([
-    readArchiveMeta(projectId, chatId),
-    readArchiveListing(projectId, chatId).catch(() => null),
-    readArchiveSummary(projectId, chatId),
-  ]);
-
-  if (!shouldIndexHistoryEntry(meta, snapshot)) {
-    return null;
-  }
-
-  return {
+  return buildSharedHistoryEntry(
     chatId,
-    title: getHistoryTitle(chatId, meta, snapshot),
-    ...getOptionalHistoryFields(meta, snapshot, summary),
-    createdAt: getHistoryCreatedAt(meta, snapshot),
-    archivedAt: getHistoryArchivedAt(meta, snapshot),
-    messageCount: getHistoryMessageCount(meta, snapshot),
-    hasConversationSnapshot: snapshot !== null,
-    legacySummaryOnly: snapshot === null,
-  };
+    () => readArchiveMeta(projectId, chatId),
+    () => readArchiveListing(projectId, chatId),
+    () => readArchiveSummary(projectId, chatId),
+  );
 }
 
 export async function rebuildHistoryIndex(

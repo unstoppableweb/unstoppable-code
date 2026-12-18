@@ -147,13 +147,20 @@ export function readWindowsAclSync(target: string): string {
 
 // LocalSystem and BUILTIN\Administrators can take ownership of any file, so
 // their grants do not widen access. No other trustee is accepted.
-const PRIVILEGED_SIDS = new Set(['S-1-5-18', 'S-1-5-32-544']);
+const ADMINISTRATORS_SID = 'S-1-5-32-544';
+const PRIVILEGED_SIDS = new Set(['S-1-5-18', ADMINISTRATORS_SID]);
 const [ACCESS_ALLOWED, ACCESS_DENIED] = [0, 1];
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 const isSid = (value: unknown): value is string =>
   typeof value === 'string' && /^S-1(-\d+)+$/.test(value);
+const onlyOwnerOrPrivileged = (ace: unknown, user: string): boolean =>
+  isRecord(ace) &&
+  isSid(ace.sid) &&
+  (ace.type === ACCESS_DENIED ||
+    (ace.type === ACCESS_ALLOWED &&
+      (ace.sid === user || PRIVILEGED_SIDS.has(ace.sid))));
 
 /**
  * Anything not provably private fails closed. `accept` admits other accounts'
@@ -191,8 +198,23 @@ export function evaluateWindowsAcl(
   if (directory !== (kind === 'directory')) {
     return fail('insecure', `path is not a ${kind}`, 'wrong_kind');
   }
-  if (owner !== user)
+  if (owner !== user) {
+    // CAN-10357: only the cause differs, naming the one-time repair (an
+    // owner an elevated run on Windows Server left) instead of a shared root.
+    // Only when the owner is the sole fault: a null DACL or another account's
+    // entry keeps `foreign_owner`, so the shared-folder warning still shows.
+    if (
+      owner === ADMINISTRATORS_SID &&
+      dacl === true &&
+      receipt.aces.every((ace) => onlyOwnerOrPrivileged(ace, user))
+    )
+      return fail(
+        'insecure',
+        'owned by Administrators, the elevated default owner',
+        'elevated_default_owner',
+      );
     return fail('insecure', 'owned by another account', 'foreign_owner');
+  }
   if (dacl !== true)
     return fail('insecure', 'null DACL grants everyone', 'null_dacl');
   const accepted = new Set<string>();

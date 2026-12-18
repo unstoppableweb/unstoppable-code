@@ -231,21 +231,25 @@ export function createChatScopeRoute(
   options: ChatScopeRouteOptions = {},
 ): ChatScopeRoute {
   const route = resolveChatScopeRoute(options);
-  const daemon = options.daemon ?? electronDaemonChatScopeWrite;
+  const injected = options.daemon;
   const workspaceType = options.workspaceType ?? getWorkspaceType;
   const registryComplete =
     options.registryComplete ?? hasCompleteWorkspaceRegistryIndex;
   const hasCodeReviewRow =
     options.hasCodeReviewRow ?? hasCodeReviewTargetRowSync;
 
-  const call = async <Name extends ScopeOperation>(
+  const sendScope = async <Name extends ScopeOperation>(
     operation: Name,
     params: ScopeParams<Name>,
   ): Promise<ScopeResult<Name>> => {
     try {
       return await runAgentHostWrite({
         operation,
-        daemon: (attempt) => daemon(operation, params, attempt),
+        // Main's own write is named so the census proves each send (CAN-7837).
+        daemon: (attempt) =>
+          injected
+            ? injected(operation, params, attempt)
+            : electronDaemonChatScopeWrite(operation, params, attempt),
       });
     } catch (error) {
       // A lost reply stays CanopyOutcomeUnknownError: the caller reconciles
@@ -264,7 +268,7 @@ export function createChatScopeRoute(
     scope: ScopeKey,
     fence: 'service' | 'storage',
   ): Promise<string> => {
-    const { fenceId } = await call('core.chat.scope.deletion.begin', {
+    const { fenceId } = await sendScope('core.chat.scope.deletion.begin', {
       scope: daemonServedChatScope(scope),
       fence,
       ttlMs: DAEMON_CHAT_SCOPE_ROUTE_TTL_MS,
@@ -275,7 +279,7 @@ export function createChatScopeRoute(
   /** Ends a fence; answers whether the daemon no longer holds it. */
   const abort = async (fenceId: string): Promise<boolean> => {
     try {
-      await call('core.chat.scope.deletion.abort', {
+      await sendScope('core.chat.scope.deletion.abort', {
         fenceId,
         _meta: meta(),
       });
@@ -299,11 +303,11 @@ export function createChatScopeRoute(
   ): Promise<ScopeResult<'core.chat.scope.deletion.complete'>> => {
     const params = { fenceId, wipe, _meta: meta() };
     try {
-      return await call('core.chat.scope.deletion.complete', params);
+      return await sendScope('core.chat.scope.deletion.complete', params);
     } catch (error) {
       if (!(error instanceof CanopyOutcomeUnknownError)) throw error;
       try {
-        return await call('core.chat.scope.deletion.complete', params);
+        return await sendScope('core.chat.scope.deletion.complete', params);
       } catch (retryError) {
         if (hasScopeCode(retryError, 'queueNotDiscarded')) throw retryError;
         throw error;
@@ -321,7 +325,7 @@ export function createChatScopeRoute(
         hasCodeReviewRow,
       ),
     flush: async (scope) => {
-      await call('core.chat.scope.flush', {
+      await sendScope('core.chat.scope.flush', {
         scope: daemonServedChatScope(scope),
       });
     },

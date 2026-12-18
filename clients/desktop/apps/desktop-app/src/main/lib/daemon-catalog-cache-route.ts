@@ -23,6 +23,10 @@ import {
   getElectronDaemonConnections,
   getElectronDaemonFilesContext,
 } from '../canopy-runtime/electron-daemon-access';
+import {
+  daemonUnreachableReason,
+  markUnreachable,
+} from '../canopy-runtime/electron-daemon-connection';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 import { getDataDir, isSameDataRoot } from './paths';
@@ -70,6 +74,8 @@ export type CatalogCacheSettlement =
       /** Nothing reached the daemon; nothing was written. */
       readonly kind: 'not_sent';
       readonly message: string;
+      /** Pre-send daemon outage reason, when proven before dispatch. */
+      readonly outage?: string;
     }
   | {
       /** Sent, and the reply was lost: either document may be installed. */
@@ -120,21 +126,31 @@ function hostPlatform(): PlatformOperatingSystem | null {
 }
 
 class CatalogCacheNotSentError extends Error {
-  public constructor(message: string) {
+  public readonly outage?: string;
+
+  public constructor(message: string, outage?: string) {
     super(message);
     this.name = 'CatalogCacheNotSentError';
+    if (outage !== undefined) this.outage = outage;
   }
 }
 
 async function defaultSession(): Promise<DaemonCatalogCacheClient> {
   getElectronDaemonHealth().setConsumerEnabled('catalog_cache_writes', true);
-  const context = await getElectronDaemonFilesContext();
+  let context: { authorityId: string; canonicalDataRoot: string };
+  try {
+    context = await getElectronDaemonFilesContext();
+  } catch (error) {
+    // Host setup failed before any connection: an outage, as for plugin writes.
+    throw markUnreachable(error, 'host_unavailable');
+  }
   // The daemon resolves the data root itself; another folder here would
   // publish one root while main reads another. A symlinked spelling of the
   // same folder (`/var` and `/private/var`) is the same root.
   if (!(await isSameDataRoot(context.canonicalDataRoot, getDataDir())))
     throw new CatalogCacheNotSentError(
       "Couldn't save the plugin catalog because the background service uses another data folder. The existing file hasn't changed.",
+      'data_root_mismatch',
     );
   const caller: CanopyCallerDescriptor = {
     principalId: 'local-desktop-user',
@@ -184,8 +200,10 @@ export function createDaemonCatalogCacheRoute(
   ): Promise<DaemonCatalogCacheClient> {
     const platform =
       options.platform === undefined ? hostPlatform() : options.platform;
-    if (!platform || !DAEMON_CATALOG_CACHE_PLATFORMS[platform] || !reachable())
+    if (!platform || !DAEMON_CATALOG_CACHE_PLATFORMS[platform])
       throw new CatalogCacheNotSentError(UNAVAILABLE);
+    if (!reachable())
+      throw new CatalogCacheNotSentError(UNAVAILABLE, 'latched');
     const client = await getSession();
     if (!client.manifest.has('operations', operation))
       throw new CatalogCacheNotSentError(UNAVAILABLE);
@@ -204,12 +222,18 @@ export function createDaemonCatalogCacheRoute(
     try {
       client = await sessionFor(operation);
     } catch (error) {
+      if (error instanceof CatalogCacheNotSentError) {
+        return {
+          kind: 'not_sent',
+          message: error.message,
+          ...(error.outage !== undefined ? { outage: error.outage } : {}),
+        };
+      }
+      const reason = daemonUnreachableReason(error);
       return {
         kind: 'not_sent',
-        message:
-          error instanceof CatalogCacheNotSentError
-            ? error.message
-            : UNAVAILABLE,
+        message: UNAVAILABLE,
+        ...(reason !== null ? { outage: reason } : {}),
       };
     }
     try {

@@ -69,6 +69,7 @@ export async function fetchGitHubTree(
   repo: string,
   token: string | null,
   branch?: string,
+  signal?: AbortSignal,
 ): Promise<{
   tree: GitHubTreeEntry[];
   resolvedBranch: string;
@@ -83,6 +84,8 @@ export async function fetchGitHubTree(
   let lastError: Error | null = null;
 
   for (const b of branches) {
+    // Outside the catch, so an abort skips the fallback branch.
+    signal?.throwIfAborted();
     try {
       const url = `https://api.github.com/repos/${owner}/${repo}/git/trees/${b}?recursive=1`;
       const body = await httpsGet(url, { headers });
@@ -105,17 +108,21 @@ export async function discoverSkillsFromGitHub(
   repo: string,
   branch?: string,
   subPath?: string,
+  signal?: AbortSignal,
 ): Promise<{
   skills: AvailableSkill[];
   resolvedBranch: string;
   hasMarketplace: boolean;
 }> {
+  signal?.throwIfAborted();
   const token = await getGitHubToken();
+  signal?.throwIfAborted();
   const { tree, resolvedBranch } = await fetchGitHubTree(
     owner,
     repo,
     token,
     branch,
+    signal,
   );
 
   // Check if the repo uses marketplace format
@@ -144,6 +151,8 @@ export async function discoverSkillsFromGitHub(
   const seenNames = new Set<string>();
 
   for (const entry of skillMdEntries) {
+    // Outside the per-entry catch, so an abort ends discovery (CAN-9910 D2e).
+    signal?.throwIfAborted();
     try {
       const rawUrl = `https://raw.githubusercontent.com/${owner}/${repo}/${resolvedBranch}/${entry.path}`;
       const content = await httpsGet(rawUrl, { headers: rawHeaders });

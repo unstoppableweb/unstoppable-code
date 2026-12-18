@@ -21,7 +21,8 @@
  *   changes, the one switch for every Bot, under the same checks.
  * - The default Bot is never deleted or read here, and its only edit is its
  *   avatar (CAN-10020): its name is fixed (D3), and its other settings keep
- *   their Orchestrator routes.
+ *   their Orchestrator routes. Its own Bot mode is saved here like any
+ *   Bot's, into the `appAdvisorBotMode` preference (CAN-10427).
  * - CAN-10204: a Bot mode save, with the Bot modes switch on, leaves the
  *   "Mode changed to … by you" row in the Bot's Primary chat before it is
  *   acknowledged (`bots/bot-mode-change-row.ts`). Mode saves of one Bot run
@@ -157,16 +158,29 @@ const saveRequestSchema = z.discriminatedUnion('kind', [
     workAtOnce: z.union([z.literal(1), z.literal(2), z.literal(3)]),
   }),
   // CAN-10151: one Bot mode, or `null` for "use default"; nothing else.
-  z.strictObject({
-    botId: customBotId,
-    kind: z.literal('botMode'),
-    botMode: BotModeSchema.nullable(),
-  }),
+  // CAN-10427: the one kind the Orchestrator has too, with a mode only: its
+  // picker never sends "use default", and its stored mode is never cleared.
+  z
+    .strictObject({
+      botId: BotIdSchema,
+      kind: z.literal('botMode'),
+      botMode: BotModeSchema.nullable(),
+    })
+    .refine(
+      (request) =>
+        request.botId !== APP_ADVISOR_BOT_ID || request.botMode !== null,
+    ),
   // CAN-10174: Resume after usage limits; a boolean only.
   z.strictObject({
     botId: customBotId,
     kind: z.literal('resumeAfterUsageLimits'),
     resumeAfterUsageLimits: z.boolean(),
+  }),
+  // CAN-10495: Answer Telegram messages; a boolean only.
+  z.strictObject({
+    botId: customBotId,
+    kind: z.literal('answersTelegram'),
+    answersTelegram: z.boolean(),
   }),
   // CAN-10161: the one-time Autopilot card showed; main stamps the time.
   z.strictObject({
@@ -232,6 +246,14 @@ export interface BotSettingsHandlerDependencies {
   isBotModesEnabled?: () => boolean;
   /** CAN-10204: the "Mode changed" row after a mode save. */
   recordBotModeChange?: BotModeChangeRecorder;
+  /**
+   * CAN-10427: the Orchestrator's own mode, kept outside any Bot settings
+   * file. Absent, its mode save is refused.
+   */
+  orchestratorBotMode?: {
+    readonly read: () => Promise<BotMode | undefined>;
+    readonly save: (mode: BotMode) => Promise<BotMode | undefined>;
+  };
 }
 
 /** A core refusal is definite; anything else may have written. */
@@ -443,6 +465,7 @@ export function createBotSettingsHandlers(
         botModeIntroSeenAt: settings.botModeIntroSeenAt,
         resumeAfterUsageLimits: settings.resumeAfterUsageLimits,
         triggers: settings.triggers,
+        answersTelegram: settings.answersTelegram,
       };
     }
     const settings = await dependencies
@@ -458,6 +481,7 @@ export function createBotSettingsHandlers(
       botModeIntroSeenAt: settings.botModeIntroSeenAt,
       resumeAfterUsageLimits: settings.resumeAfterUsageLimits,
       triggers: settings.triggers,
+      answersTelegram: settings.answersTelegram,
     };
   };
 
@@ -480,6 +504,16 @@ export function createBotSettingsHandlers(
     botId: BotId,
     botMode: BotMode | null,
   ): Promise<BotSettingsSaveResponse> => {
+    if (botId === APP_ADVISOR_BOT_ID) {
+      const orchestrator = dependencies.orchestratorBotMode;
+      // The request schema already refuses `null` for the Orchestrator.
+      if (!orchestrator || botMode === null)
+        throw new Error('Invalid Bot settings request.');
+      return {
+        kind: 'botMode',
+        botMode: (await orchestrator.save(botMode)) ?? null,
+      };
+    }
     if (dependencies.updateSettings) {
       const saved = await updateReadableSettings(botId, { botMode });
       if (saved === null) return SETTINGS_UNREADABLE;
@@ -531,6 +565,10 @@ export function createBotSettingsHandlers(
     botId: BotId,
   ): Promise<BotMode | null | undefined> => {
     try {
+      if (botId === APP_ADVISOR_BOT_ID) {
+        const orchestrator = dependencies.orchestratorBotMode;
+        return orchestrator ? ((await orchestrator.read()) ?? null) : undefined;
+      }
       if (dependencies.readSettings)
         return (await dependencies.readSettings(botId)).botMode;
       const settings = await dependencies
@@ -723,6 +761,40 @@ export function createBotSettingsHandlers(
           return {
             kind: 'resumeAfterUsageLimits',
             resumeAfterUsageLimits: saved.resumeAfterUsageLimits,
+          };
+        }
+        return SETTINGS_UNREADABLE;
+      }
+      case 'answersTelegram': {
+        if (dependencies.updateSettings) {
+          const saved = await updateReadableSettings(botId, {
+            answersTelegram: next.answersTelegram,
+          });
+          if (saved === null) return SETTINGS_UNREADABLE;
+          return {
+            kind: 'answersTelegram',
+            answersTelegram: saved.answersTelegram,
+          };
+        }
+        const saved = await dependencies.runtime().instruction(
+          'core.bots.settings.save',
+          {
+            botId,
+            kind: 'answersTelegram',
+            answersTelegram: next.answersTelegram,
+          },
+          { caller: PERSON_CALLER },
+        );
+        if (saved.kind === 'refused') {
+          if (saved.reason === 'unsupported_definition_version') {
+            throw new BotDefinitionVersionError(undefined);
+          }
+          return SETTINGS_UNREADABLE;
+        }
+        if (saved.kind === 'answersTelegram') {
+          return {
+            kind: 'answersTelegram',
+            answersTelegram: saved.answersTelegram,
           };
         }
         return SETTINGS_UNREADABLE;

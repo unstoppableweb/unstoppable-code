@@ -3,6 +3,7 @@ import { dirname } from 'node:path';
 
 import { isRecord } from '../w5/commit-log/is-record';
 import { newestDamagedCopy } from '../damaged-copies';
+import { PREFERENCES_FLIP_ENVELOPE_VERSION } from './document';
 import {
   documentGeneration,
   type PreferencesGenerationRead,
@@ -19,8 +20,7 @@ import {
  * it also catches a reset made while the daemon runs.
  */
 
-/** The envelope version the owner flip writes. */
-export const PREFERENCES_FLIP_ENVELOPE_VERSION = 2;
+export { PREFERENCES_FLIP_ENVELOPE_VERSION };
 
 /**
  * The largest backup the restore reads. The primary has no read bound of its

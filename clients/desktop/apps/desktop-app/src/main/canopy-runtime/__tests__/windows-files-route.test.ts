@@ -28,6 +28,8 @@ import { createCanopyDesktopPeerProof } from '@canopy/core-transport';
 import {
   deriveLocalAuthorityIdentity,
   hostLocalAuthorityObservation,
+  type LocalAuthorityObservation,
+  windowsPrincipalObserver,
 } from '@canopy/core-platform';
 import {
   CanopyOperationError,
@@ -134,6 +136,26 @@ import {
   localCaller,
   type RouteHarness,
 } from './daemon-files-route-harness';
+
+// A real win32 daemon loads the staged pipe module before anything else
+// (`pnpm run build:core-daemon`), as the native watch golden does.
+const STAGED = join(__dirname, '../../../../../../dist/core-daemon');
+const WINDOWS_PROCESS_HELPER = join(STAGED, 'canopy-process-identity.exe');
+const WINDOWS_DAEMON_START =
+  process.platform === 'win32'
+    ? {
+        pipeSecurityModule: join(STAGED, 'windows-pipe-security.node'),
+        windowsProcessPath: WINDOWS_PROCESS_HELPER,
+      }
+    : {};
+// win32 has no principal fallback, so derive authority over the daemon's
+// helper as main does (electron-daemon-host.ts).
+const hostObservation = (): LocalAuthorityObservation =>
+  hostLocalAuthorityObservation(
+    process.platform === 'win32'
+      ? windowsPrincipalObserver(WINDOWS_PROCESS_HELPER)
+      : undefined,
+  );
 
 const scope = { workspaceId: 'single', worktreeId: WORKTREE_IDS.single };
 const file = {
@@ -252,14 +274,15 @@ describe('Windows Files route qualification contract', () => {
       'git.mergeBase.get',
       'git.branch.publication.get',
       'git.executable.get',
+      // CAN-10349: the review read's Git reads joined the Windows manifest.
+      'core.review.get',
     ] as const)
       expect(readRouteGuard.READ_ROUTE_TABLE[operation].win32.kind).toBe(
         'eligible',
       );
-    for (const operation of ['git.status.get', 'core.review.get'] as const)
-      expect(readRouteGuard.READ_ROUTE_TABLE[operation].win32.kind).toBe(
-        'blocked',
-      );
+    expect(readRouteGuard.READ_ROUTE_TABLE['git.status.get'].win32.kind).toBe(
+      'blocked',
+    );
     const unexpected = (): Promise<never> =>
       Promise.reject(new Error('unexpected direct read'));
     const direct = jest.fn(unexpected);
@@ -649,6 +672,12 @@ describe('daemon filesystem watch route (CAN-3166)', () => {
     const nativeWatches: RecordedNativeWatch[] = [];
     const attachedRequests: string[] = [];
 
+    // Before the daemon starts: a throw here can't leak a running daemon.
+    const { authorityId } = await deriveLocalAuthorityIdentity(
+      { brandId: 'canopy', dataRoot },
+      hostObservation(),
+    );
+
     const daemon = await startCanopyDaemon({
       dataRoot,
       secureDataRoot: join(dataRoot, 'secure'),
@@ -657,6 +686,7 @@ describe('daemon filesystem watch route (CAN-3166)', () => {
       runtimeMode: 'dev',
       buildVersion: 'can-3166-watch-route',
       environment: process.env,
+      ...WINDOWS_DAEMON_START,
       filesystemWatch: {
         onAttached: (ctx) => {
           attachedRequests.push(ctx.requestId);
@@ -678,11 +708,6 @@ describe('daemon filesystem watch route (CAN-3166)', () => {
         },
       },
     });
-
-    const { authorityId } = await deriveLocalAuthorityIdentity(
-      { brandId: 'canopy', dataRoot },
-      hostLocalAuthorityObservation(),
-    );
 
     const lifetime = createElectronDaemonCallerLifetime();
     const health = createElectronDaemonHealth({
@@ -2985,6 +3010,11 @@ describe('Window saves and file-tree creates (CAN-9912)', () => {
     h = await createRouteHarness();
     const { dataRoot, lifetime } = h;
     const ownerSecret = randomBytes(32);
+    // Before the daemon starts: a throw here can't leak a running daemon.
+    const { authorityId } = await deriveLocalAuthorityIdentity(
+      { brandId: 'canopy', dataRoot },
+      hostObservation(),
+    );
     const daemon = await startCanopyDaemon({
       dataRoot,
       secureDataRoot: join(dataRoot, 'secure'),
@@ -2993,6 +3023,7 @@ describe('Window saves and file-tree creates (CAN-9912)', () => {
       runtimeMode: 'dev',
       buildVersion: 'window-writes',
       environment: process.env,
+      ...WINDOWS_DAEMON_START,
       ownerSecret,
     });
     const owner = await openFenceOwner({
@@ -3000,10 +3031,6 @@ describe('Window saves and file-tree creates (CAN-9912)', () => {
       dataRoot,
       secret: ownerSecret,
     });
-    const { authorityId } = await deriveLocalAuthorityIdentity(
-      { brandId: 'canopy', dataRoot },
-      hostLocalAuthorityObservation(),
-    );
     const client = await connectCanopyClient({
       endpoint: {
         ...daemon.descriptor.endpoint,
@@ -4447,6 +4474,11 @@ describe('Window saves and file-tree creates (CAN-9912)', () => {
         swapped = pause(300).then(async () => {
           const next = join(w.home, 'README.next');
           await writeFile(next, 'replaced elsewhere', 'utf8');
+          // Windows refuses a rename over a file with open handles; moving
+          // the open file aside first keeps the case's intent.
+          if (process.platform === 'win32') {
+            await rename(w.save.realPath, join(w.home, 'README.old'));
+          }
           await rename(next, w.save.realPath);
           gate.resolve();
         });

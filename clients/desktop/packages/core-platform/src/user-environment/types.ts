@@ -48,6 +48,8 @@ export interface UserEnvironmentPort {
     deadlineMs: number,
     options?: { readonly refresh?: boolean },
   ): Promise<UserEnvironment>;
+  /** Ends the resolver; its contract is on createUserEnvironmentResolver (CAN-10348). */
+  dispose?(): void;
 }
 
 export interface UserAccount {
@@ -66,6 +68,8 @@ export interface UserEnvironmentRunRequest {
   readonly maxBytes: number;
   /** POSIX: run in its own process group and SIGKILL the group. */
   readonly processGroup: boolean;
+  /** Abort kills the child (its group with `processGroup`); the run settles as `timeout`. */
+  readonly signal?: AbortSignal;
 }
 
 export type UserEnvironmentRunResult =

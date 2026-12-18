@@ -85,6 +85,7 @@ export type SurfaceLegacy =
   | 'share-status-list'
   | 'guidance-step'
   | 'pairing-code'
+  | 'pairing-code-nested'
   | 'workflow-icon'
   | 'worktree-panel-group'
   | 'workflow-nav-current'
@@ -277,10 +278,17 @@ const SURFACE_LEGACY_CLASS: Readonly<Record<SurfaceLegacy, string>> = {
     'flex list-disc flex-col gap-1 rounded-lg border border-line-attention/30 bg-warning-subtle px-7 py-2 text-xs fg-secondary',
   'guidance-step':
     'mt-px flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-secondary text-xs font-semibold fg-primary',
-  // Raw white on purpose (colors.md, Never: documented exceptions): the QR
-  // tile stays white in every color mode, because phone cameras misread a QR
-  // that a dark surface inverts.
-  'pairing-code': 'rounded-lg bg-white p-2',
+  // Raw white and black on purpose (colors.md, Never: documented exceptions):
+  // the QR tile stays white with black ink in every color mode, because phone
+  // cameras misread a QR that a dark surface inverts. The ink reaches codes
+  // drawn in `currentColor`; image codes carry their own.
+  'pairing-code': 'rounded-lg bg-white p-2 text-black',
+  // The same tile inset 4px inside a sidebar row-radius card (the sidebar
+  // mobile-app prompt): its corners nest, row radius minus the 4px inset. A
+  // small shadow keeps the white tile visible on the card's own white in
+  // light mode.
+  'pairing-code-nested':
+    'rounded-[max(0px,calc(var(--radius-row)-4px))] bg-white p-2 text-black shadow-md',
   'workflow-icon':
     'flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-accent-subtle text-m',
   'worktree-panel-group': 'canopy-panel-group',

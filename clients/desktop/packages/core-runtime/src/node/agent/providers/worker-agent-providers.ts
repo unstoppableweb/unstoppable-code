@@ -9,6 +9,7 @@ import {
 } from '@canopy/protocol/canopy-core';
 
 import { CanopyOperationError } from '../../../runtime/errors';
+import { untilCallAborted } from '../../../runtime/until-call-aborted';
 import type {
   CanopyDispatcherHandlerMap,
   CanopyHandlerContext,
@@ -141,9 +142,11 @@ export function createWorkerAgentProviderHandlers(
         assertWorkerAgentServedSelection(params.scope, host);
         let inventory: WorkerAgentProviderInventory;
         try {
-          inventory = await host.list(
-            { scope: params.scope, probe: params.probe },
-            context,
+          // Probes, usage and policy reads are shared or bounded in the host;
+          // an abandoned call stops waiting for them.
+          inventory = await untilCallAborted(
+            host.list({ scope: params.scope, probe: params.probe }, context),
+            context.signal,
           );
         } catch (error) {
           if (error instanceof CanopyOperationError) throw error;

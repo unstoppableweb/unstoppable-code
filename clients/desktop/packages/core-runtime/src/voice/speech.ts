@@ -1,3 +1,5 @@
+import { withoutStageDirections } from '@canopy/protocol/canopy-core';
+
 /**
  * Voice speech rules (CAN-8312, shared by voice mode in CAN-8468): the voice
  * agent's system prompt and the small parsers around it. Text written to be
@@ -13,8 +15,10 @@ export interface VoiceSystemPromptOptions {
 }
 
 /**
- * Who the voice is: how it sounds, not what it may do. The speech engine
- * takes no direction on tone, so personality lives in the words. The traits
+ * Who the voice is: how it sounds, not what it may do. Personality lives
+ * mostly in the words: a cloud voice can also take a delivery cue (warm,
+ * curious, ...), but the reply picks it from an allowlist in its own field,
+ * and the local voice gets none. The traits
  * are concrete and the sample lines show them, since a model copies
  * examples more reliably than adjectives; the variety rule keeps every reply
  * from opening the same way.
@@ -129,8 +133,11 @@ export function classifyConfirmation(text: string): 'yes' | 'no' | null {
  * Text fit for speech: no markdown, code, links or runs of whitespace, and
  * pauses (dashes, ellipses, semicolons, parentheses) as commas, since a
  * synthesizer joins the words around a dash into one ("is—the" becomes a
- * made-up word) and reads a spaced dash as a letter. The prompt asks the
- * model not to write these; this catches what it writes anyway.
+ * made-up word) and reads a spaced dash as a letter. Speech directions
+ * ("[laughs]", "(sighs softly)") are dropped (`withoutStageDirections`): a
+ * cloud voice would perform them and the local voice would read them out,
+ * and delivery has its own typed cue. Other brackets stay. The prompt asks
+ * the model not to write these; this catches what it writes anyway.
  *
  * The local voice's readings of symbols (`&`, `%`, `$`, clock times, word
  * slashes, `e.g.`, `i.e.`) are not here: desktop's speech worker applies
@@ -139,12 +146,15 @@ export function classifyConfirmation(text: string): 'yes' | 'no' | null {
  * written.
  */
 export function speakable(text: string): string {
+  // Directions go after links ("[laughs](url)" is a link) and before
+  // parentheses turn into commas ("(sighs)" would no longer be one).
+  const linked = text
+    .replace(/```[\s\S]*?```/gu, ' ')
+    .replace(/`([^`]*)`/gu, '$1')
+    .replace(/\[([^\]]*)\]\([^)]*\)/gu, '$1')
+    .replace(/https?:\/\/\S+/gu, 'a link');
   return (
-    text
-      .replace(/```[\s\S]*?```/gu, ' ')
-      .replace(/`([^`]*)`/gu, '$1')
-      .replace(/\[([^\]]*)\]\([^)]*\)/gu, '$1')
-      .replace(/https?:\/\/\S+/gu, 'a link')
+    withoutStageDirections(linked)
       .replace(/[*_#>|~]+/gu, ' ')
       // Curly quotes: its dictionary misses "I\u2019d" ("end") and "it\u2019s".
       .replace(/[\u2018\u2019\u02BC]/gu, "'")

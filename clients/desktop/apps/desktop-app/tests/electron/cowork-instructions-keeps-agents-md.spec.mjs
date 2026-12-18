@@ -242,12 +242,28 @@ test('retains edits on a real revision conflict and reloads only on request', as
 
       // A reload can itself fail. Saving another setting must still retain
       // the user's instruction draft until a later explicit reload succeeds.
+      // Main records the unclassified failure, so the dialog's banner shows it
+      // as a defect with its reference (CAN-10254), never Restart app. The
+      // conflict notice keeps the tab's notice slot until a reload succeeds.
+      const loadFailure = dialog.locator(
+        '[data-app-error-code="app.unexpected"]',
+      );
+      await expect(loadFailure).toHaveCount(0);
       rmSync(path.join(folder, 'AGENTS.md'));
       mkdirSync(path.join(folder, 'AGENTS.md'));
       await dialog.getByRole('button', { name: 'Reload', exact: true }).click();
-      await expect(dialog).toContainText(
-        "Couldn't load this project's instructions",
-      );
+      await expect(loadFailure).toBeVisible();
+      await expect(
+        loadFailure.getByTestId('app-error-details-reference'),
+      ).not.toBeEmpty();
+      await expect(
+        loadFailure.getByRole('button', { name: 'Restart app' }),
+      ).toHaveCount(0);
+      await expect(
+        dialog.getByTestId('chat-project-instructions-save-issue'),
+      ).toBeVisible();
+      await expect(editor).toBeDisabled();
+      await expect(editor).toHaveValue(edit);
       await dialog.getByRole('tab', { name: 'General', exact: true }).click();
       await dialog.locator('#chat-project-name').fill('Renamed instructions');
       await dialog.getByRole('button', { name: 'Save', exact: true }).click();

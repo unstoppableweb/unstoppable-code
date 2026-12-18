@@ -612,8 +612,9 @@ describe('handshake interop with the desktop', () => {
     }
     // The desktop controller shows its own copy for a code safe to show,
     // carrying main's one record so the renderer doesn't record it again.
-    // A code that would act here (Restart app), a forged code and an older
-    // reply without one keep the host's text and carry no app error.
+    // The host's background-service outage, whose Restart app would act
+    // here, becomes the controller's own code (CAN-10254). A forged code and
+    // an older reply without one keep the host's text and carry no app error.
     const report = jest
       .spyOn(appErrorRecording, 'reportMainAppError')
       .mockImplementation((value) => ({
@@ -639,8 +640,14 @@ describe('handshake interop with the desktop', () => {
         },
       },
     });
+    expect(await shown('restart-refusal')).toMatchObject({
+      legacy: 'RpcRemoteError: Host text.',
+      appError: {
+        code: 'external.remote_background_service_unavailable',
+        recordedBy: 'main',
+      },
+    });
     for (const [method, legacy] of [
-      ['restart-refusal', 'Host text.'],
       ['forged-refusal', 'Forged.'],
       ['legacy-refusal', 'Legacy refusal.'],
     ]) {

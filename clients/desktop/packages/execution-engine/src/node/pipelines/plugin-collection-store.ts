@@ -37,10 +37,10 @@ interface PipelinePreferencesFile {
   entries: Record<string, PipelinePreferenceEntry>;
 }
 
-/** The processes that write pipeline preferences: the desktop and the CLI. */
+/** The processes that write pipeline preferences: desktop, CLI and daemon. */
 export type PipelinePreferenceWriter = Extract<
   AdmittedWriterTarget['writer'],
-  'electron_main' | 'desktop_cli'
+  'electron_main' | 'desktop_cli' | 'daemon'
 >;
 
 type PreferencesFileStatus =

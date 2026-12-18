@@ -16,7 +16,8 @@
 // 3. Arms the pairing expectation for that root device (two minutes, single
 //    use, this account), so the hosted pairing the web is about to start is
 //    approved with no prompt.
-// 4. Turns on listening for this channel alone and Allow incoming, waits up
+// 4. Turns on listening for this channel alone (never for Bot triggers,
+//    CAN-10271: a setup target, not a channel) and Allow incoming, waits up
 //    to 15 s for the relay to list this computer as accepting Remote
 //    Control, then asks the web to pair (when it isn't yet, or when this
 //    computer holds no hosted controller) and answers with this computer's
@@ -36,12 +37,16 @@
 // key.
 // ---------------------------------------------------------------------------
 
-import type { MessagingChannelId } from '@canopy/protocol/messaging-channels';
+import {
+  isMessagingChannelId,
+  type MessagingChannelId,
+} from '@canopy/protocol/messaging-channels';
 import {
   MESSAGING_THIS_COMPUTER_SETUP_FAILURES,
   MESSAGING_DESKTOP_REMOTE_ID_PATTERN,
   MESSAGING_DESKTOP_SETUP_PATH,
   MESSAGING_DESKTOP_SETUP_PREPARE_PATH,
+  type MessagingDesktopSetupTarget,
 } from '@canopy/protocol/messaging-channels/desktop-setup';
 import { isDeviceRelayInstallId } from '@canopy/protocol/device-relay';
 import type {
@@ -84,8 +89,8 @@ export interface PostJsonOptions {
 
 /** What a setup needs from main; injected so tests drive it directly. */
 export interface ThisComputerSetupDeps {
-  /** The channel's flag as this computer reads it. */
-  channelEnabled(channel: MessagingChannelId): boolean;
+  /** The channel's (or Bot triggers') flag as this computer reads it. */
+  channelEnabled(channel: MessagingDesktopSetupTarget): boolean;
   /** The signed-in, non-guest account's credential, or null. */
   signedInCredentials(): Promise<CanopyCloudCredentialContext | null>;
   /** This computer's relay device ID (creates the key on first use). */
@@ -177,7 +182,7 @@ export function refusalFromBody<F extends string>(
 
 /** What a channel's own step gets once this computer is set up. */
 export interface ThisComputerSetupContext {
-  readonly channel: MessagingChannelId;
+  readonly channel: MessagingDesktopSetupTarget;
   /** This computer's agent remote id, paired for agents. */
   readonly remoteId: string;
   readonly deviceId: string;
@@ -225,7 +230,7 @@ export function createThisComputerSetupRunner<R>(): (
  * rejects.
  */
 export function runThisComputerSetup<T, F extends string>(
-  channel: MessagingChannelId,
+  channel: MessagingDesktopSetupTarget,
   deps: ThisComputerSetupDeps,
   finish: ThisComputerSetupFinish<T, F>,
 ): Promise<SetupStep<T, F | MessagingThisComputerSetupFailure>> {
@@ -240,7 +245,7 @@ const runPrepare =
  * call for a channel already being set up joins that run.
  */
 export function prepareThisComputerForChannel(
-  channel: MessagingChannelId,
+  channel: MessagingDesktopSetupTarget,
   deps: ThisComputerSetupDeps,
 ): Promise<MessagingThisComputerSetupResult> {
   return runPrepare(channel, async () => {
@@ -255,7 +260,7 @@ export function prepareThisComputerForChannel(
 }
 
 async function runWithDeadline<T, F extends string>(
-  channel: MessagingChannelId,
+  channel: MessagingDesktopSetupTarget,
   deps: ThisComputerSetupDeps,
   finish: ThisComputerSetupFinish<T, F>,
 ): Promise<SetupStep<T, F | MessagingThisComputerSetupFailure>> {
@@ -299,7 +304,7 @@ async function runWithDeadline<T, F extends string>(
 }
 
 async function runSteps<T, F extends string>(
-  channel: MessagingChannelId,
+  channel: MessagingDesktopSetupTarget,
   deps: ThisComputerSetupDeps,
   signal: AbortSignal,
   finish: ThisComputerSetupFinish<T, F>,
@@ -388,8 +393,12 @@ async function runSteps<T, F extends string>(
 
   // 4. This channel's listening and Allow incoming on, then pair. Each step
   // stops once the deadline passed, so nothing turns on after a timeout.
-  await deps.enableChannelListening(channel);
-  throwIfAborted();
+  // Bot triggers listens for no channel: its deliveries are their own
+  // first-party client.
+  if (isMessagingChannelId(channel)) {
+    await deps.enableChannelListening(channel);
+    throwIfAborted();
+  }
   await deps.setAllowIncoming(true);
   throwIfAborted();
   await deps.waitUntilAcceptingRemoteControl(

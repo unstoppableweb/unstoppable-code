@@ -150,7 +150,11 @@ function spokenFailure(error: unknown): unknown {
 }
 
 function agentTurn(reply: VoiceAgentReply): VoiceAgentTurn {
-  return { say: reply.say, handoff: reply.handoff };
+  return {
+    say: reply.say,
+    handoff: reply.handoff,
+    ...(reply.delivery === undefined ? {} : { delivery: reply.delivery }),
+  };
 }
 
 /**

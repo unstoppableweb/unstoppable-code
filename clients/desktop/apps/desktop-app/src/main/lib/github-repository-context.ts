@@ -1,7 +1,7 @@
 import { getRemoteUrl, getRemoteUrlStrict, isGitRepo } from './git';
 import { getWorktreeDir } from './paths';
 import { readWorkspaceConfigDetailed } from './workspace-persistence';
-import { WorkspaceConfigUnreadableError } from './workspace-manifest-repository';
+import { WorkspaceConfigUnreadableError } from '@canopy/core-runtime/node/w5/workspace-manifest-repository';
 import { isCoworkWorkspace } from './workspace-registry';
 import { listWorkspaceWorktreeRepoEntries } from './worktree-repo-entries';
 
@@ -25,9 +25,21 @@ function repositoryFromRemote(remoteUrl: string): string | null {
   return `${segments[0].toLowerCase()}/${segments[1].toLowerCase()}`;
 }
 
-async function repositoryForPath(repoPath: string): Promise<string | null> {
+/** Characters GitHub allows in an owner and a repository name. */
+const GITHUB_REPOSITORY_NAME = /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/;
+
+/**
+ * The lowercase `owner/name` of a checkout's GitHub.com origin, if any. Only
+ * names GitHub allows: agents put it in commands such as `gh -R`.
+ */
+export async function repositoryForPath(
+  repoPath: string,
+): Promise<string | null> {
   const remote = await getRemoteUrl(repoPath).catch(() => null);
-  return remote ? repositoryFromRemote(remote) : null;
+  const repository = remote ? repositoryFromRemote(remote) : null;
+  return repository !== null && GITHUB_REPOSITORY_NAME.test(repository)
+    ? repository
+    : null;
 }
 
 /**

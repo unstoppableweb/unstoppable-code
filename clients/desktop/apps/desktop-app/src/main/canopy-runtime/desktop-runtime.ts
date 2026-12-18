@@ -35,6 +35,7 @@ import {
   wrapAdapterWithDaemonLiveTurnRoute,
 } from './daemon-chat-live-turns-route';
 import { routeChatSessionOperations } from './daemon-chat-sessions-route';
+import { publishCodexReconstructionSeedInDaemon } from './daemon-codex-seed-route';
 import { createCoreMemoryChatsAdapter } from './core-memory-chats-adapter';
 import { createCoworkFolderAdapter } from './cowork-folder-adapter';
 import { createDesktopWorktreeGitAdapter } from './worker-git-worktree-adapter';
@@ -418,7 +419,7 @@ import './daemon-cloud-account-cutover';
 import './daemon-pipeline-reads-cutover';
 import './daemon-pipelines-cutover';
 import { CoreScriptRuns } from '@canopy/core-runtime/node/script/execution';
-import { InitiatedWorkEngine } from '@canopy/core-runtime/node/initiated-work';
+import { InitiatedWorkEngine } from '@canopy/core-runtime/node/initiated-work/engine';
 import {
   createDaemonHookQueueRoute,
   type DesktopHookChatClaims,
@@ -703,7 +704,9 @@ export function installDesktopAgentSessionRuntime(): Promise<void> {
           configureCodexProviderHostPort(createDesktopCodexProviderHostPort());
         }
         if (!hasCodexProviderRuntime()) {
-          configureCodexProviderRuntime(createCodexProviderRuntime());
+          configureCodexProviderRuntime(
+            createCodexProviderRuntime(publishCodexReconstructionSeedInDaemon),
+          );
         }
       },
     )
@@ -2688,6 +2691,14 @@ export function createDesktopRuntime(
           streams: { ...streams, ...input.runtimeHandlers.streams },
         },
         shutdownTimeoutMs,
+        // CAN-9910: a handler still running at the deadline fails phase 3
+        // and is logged.
+        onShutdownAbandoned: (operations) => {
+          input.onShutdownAbandoned(operations);
+          logMainProcessError('Handlers outlived the runtime shutdown', {
+            operations,
+          });
+        },
       }),
   });
   // Startup failure is reported through runtime health.

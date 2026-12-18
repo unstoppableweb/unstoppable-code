@@ -354,8 +354,41 @@ export async function proveInternalRootCold(
   }
 }
 
-/** Inactive until a trusted offline host supplies the complete native composition. */
+function handleBlockedCause(
+  error: unknown,
+): WindowsColdInspectionError | undefined {
+  if (
+    error instanceof InternalRootMigrationRefused &&
+    error.reason === 'cold-proof-unavailable' &&
+    'cause' in error &&
+    error.cause instanceof WindowsColdInspectionError &&
+    error.cause.reason === 'handle-blocked'
+  )
+    return error.cause;
+  return undefined;
+}
+
+/**
+ * Inactive until a trusted offline host supplies the complete native composition.
+ * CAN-10350 (q-81(2)): a handle-blocked snapshot is retried once per call; a
+ * second failure is the repair step and is thrown unchanged.
+ */
 async function proveNativeCold(
+  ...args: Parameters<typeof proveNativeColdOnce>
+): Promise<void> {
+  try {
+    await proveNativeColdOnce(...args);
+  } catch (error) {
+    const blocked = handleBlockedCause(error);
+    if (!blocked) throw error;
+    process.stderr.write(
+      `Migration: cold inspection was blocked by ${JSON.stringify(blocked.image)} (pid ${blocked.pid}); retrying once.\n`,
+    );
+    await proveNativeColdOnce(...args);
+  }
+}
+
+async function proveNativeColdOnce(
   identity: InternalRootIdentity,
   externalFiles: readonly string[],
   brands: readonly ExecutableBrand[],

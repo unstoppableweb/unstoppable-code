@@ -12,9 +12,15 @@ import {
 import {
   GitHubBrokerCredentialResetError,
   GitHubBrokerError,
+  GitHubGraphQlRateLimitError,
 } from './broker/errors';
 import type { GitHubHeaders } from './broker/rate-limit';
 import type { GitHubRateLimitResource } from './broker/quota';
+import {
+  isGraphQlRateLimited,
+  pullRequestSweepBranchCount,
+  validatePullRequestSweepEnvelope,
+} from './pr-sweep';
 
 /** The pull request reads the daemon's `github-api` lease may authorize. */
 export type GitHubReadOperation = Extract<
@@ -67,11 +73,11 @@ export interface GitHubReadClient {
   ): Promise<GitHubReadResponse>;
 }
 
-/** One call a pull request write makes, its path parameters already encoded. */
 export interface GitHubSendRequest {
   readonly method: 'GET' | 'POST' | 'PATCH' | 'PUT';
   readonly path: string;
   readonly body?: Readonly<Record<string, unknown>>;
+  readonly ifNoneMatch?: string;
 }
 
 /**
@@ -94,10 +100,13 @@ export type GitHubReadTransport = (request: {
   readonly audience: GitHubCredentialAudience;
   /** Process-local credential identity to recheck at delivery. */
   readonly githubCliScope?: string;
+  /** Derived stored-PAT `pr-tracking` scope to recheck at delivery. */
+  readonly credentialScope?: string;
   /** With `path`, a write's call; both absent for a GraphQL query. */
   readonly method?: GitHubSendRequest['method'];
   readonly path?: string;
   readonly body?: string;
+  readonly ifNoneMatch?: string;
   readonly signal: AbortSignal;
 }) => Promise<Response>;
 
@@ -113,10 +122,13 @@ export interface DaemonGitHubBroker {
   dispatch<T>(
     operation: GitHubReadOperation,
     read: () => Promise<T>,
-    scope?: { readonly githubCliScope?: string },
+    scope?: {
+      readonly githubCliScope?: string;
+      readonly credentialScope?: string;
+    },
   ): Promise<T>;
-  /** The broker for the dispatch the caller runs in; throws outside one. */
   current(): DaemonGitHubReadBroker;
+  resetCredentials(scope?: 'all' | 'stored'): void;
   shutdown(): void;
 }
 
@@ -133,8 +145,23 @@ export const MERGE_QUEUE_STATE_QUERY_SHA256 =
 const OWNER = '[A-Za-z0-9][A-Za-z0-9-]{0,38}';
 const REPO = '[A-Za-z0-9._-]{1,100}';
 const SEGMENT = '[A-Za-z0-9._~%-]+';
+const QUERY_VALUE = '(?:[A-Za-z0-9._~-]|%[0-9a-fA-F]{2})+';
 const NUMBER = '[1-9][0-9]*';
+const COMMIT_SHA = '[0-9a-fA-F]{40}';
 const REPOSITORY_PATH = `/repos/${OWNER}/${REPO}`;
+const POLLER_POLL_OPERATION = 'core.pullRequest.poller.poll' as const;
+const VALID_IF_NONE_MATCH = /^(?:W\/)?"[!#-~]{1,250}"$/;
+
+export function isValidIfNoneMatch(value: string): boolean {
+  return value.trim().length > 0 && VALID_IF_NONE_MATCH.test(value);
+}
+
+const POLLER_GET_ROUTES: readonly RegExp[] = [
+  `${REPOSITORY_PATH}/pulls\\?head=${QUERY_VALUE}&state=(?:open|all)&per_page=1`,
+  `${REPOSITORY_PATH}/pulls/${NUMBER}`,
+  `${REPOSITORY_PATH}/commits/${COMMIT_SHA}/check-runs\\?per_page=100(?:&page=${NUMBER})?`,
+  `${REPOSITORY_PATH}/(?:pulls/${NUMBER}/(?:reviews|comments)|issues/${NUMBER}/comments)\\?per_page=100&page=${NUMBER}`,
+].map((p) => new RegExp(`^${p}$`));
 const sendRoute = (
   method: GitHubSendRequest['method'],
   path: string,
@@ -208,6 +235,8 @@ function sendAllowed(
   operation: GitHubWriteOperation,
   request: GitHubSendRequest,
 ): boolean {
+  if (request.ifNoneMatch !== undefined) return false;
+  if (request.method === 'GET' && request.body !== undefined) return false;
   if (hasDotSegment(request.path)) return false;
   if (
     !SEND_ROUTES[operation].some(
@@ -221,6 +250,17 @@ function sendAllowed(
     typeof query === 'string' &&
     createHash('sha256').update(query).digest('hex') ===
       MERGE_QUEUE_STATE_QUERY_SHA256
+  );
+}
+
+function pollerGetAllowed(request: GitHubSendRequest): boolean {
+  return (
+    request.method === 'GET' &&
+    request.body === undefined &&
+    (request.ifNoneMatch === undefined ||
+      isValidIfNoneMatch(request.ifNoneMatch)) &&
+    !hasDotSegment(request.path) &&
+    POLLER_GET_ROUTES.some((pattern) => pattern.test(request.path))
   );
 }
 
@@ -292,6 +332,22 @@ function parsed(text: string): unknown {
   }
 }
 
+function parseStrictJson(text: string, status: number, obj: boolean): unknown {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    throw new GitHubBrokerError('invalid_response', 'Malformed JSON.', {
+      status,
+    });
+  }
+  if (obj ? !isRecord(value) : typeof value !== 'object' || value === null)
+    throw new GitHubBrokerError('invalid_response', 'Unexpected JSON.', {
+      status,
+    });
+  return value;
+}
+
 /**
  * The daemon's GitHub broker for pull request reads (CAN-4109). It holds no
  * credential: every HTTP request goes through the host's transport with the
@@ -303,10 +359,16 @@ export type GitHubReadDocuments = Readonly<
   Record<GitHubReadOperation, readonly string[]>
 >;
 
+export type DaemonGitHubCredentialVerifier = (scope: {
+  readonly operation: GitHubReadOperation;
+  readonly githubCliScope?: string;
+  readonly credentialScope?: string;
+}) => Promise<void>;
+
 export function createDaemonGitHubBroker(options: {
   readonly transport: GitHubReadTransport;
   readonly documents: GitHubReadDocuments;
-  /** Spend summaries, which carry no credential. */
+  readonly verifyCredential?: DaemonGitHubCredentialVerifier;
   readonly log: (message: string) => void;
 }): DaemonGitHubBroker {
   const audiences = new WeakMap<
@@ -322,10 +384,15 @@ export function createDaemonGitHubBroker(options: {
   // dispatches, so a cancelled starter must not revoke a joined caller's read.
   const running = new WeakSet<object>();
   const inFlight = new WeakMap<object, number>();
-  const release = (lease: object): void => {
-    if (!running.has(lease) && !inFlight.get(lease)) audiences.delete(lease);
-  };
   const cliScopes = new WeakMap<object, string>();
+  const credentialScopes = new WeakMap<object, string>();
+  const release = (lease: object): void => {
+    if (!running.has(lease) && !inFlight.get(lease)) {
+      audiences.delete(lease);
+      cliScopes.delete(lease);
+      credentialScopes.delete(lease);
+    }
+  };
   const dispatches = new AsyncLocalStorage<object>();
   const outside = (): GitHubBrokerError =>
     new GitHubBrokerError(
@@ -348,7 +415,14 @@ export function createDaemonGitHubBroker(options: {
     if (!attempt) throw outside();
     const audience = audiences.get(attempt.lease);
     if (!audience) throw outside();
-    if (!options.documents[audience.operation].includes(parameters.query))
+    const sweepBranches =
+      audience.operation === POLLER_POLL_OPERATION
+        ? pullRequestSweepBranchCount(parameters.query)
+        : null;
+    if (
+      !options.documents[audience.operation].includes(parameters.query) &&
+      sweepBranches === null
+    )
       throw new GitHubBrokerError(
         'permission_denied',
         `The daemon does not send this GitHub query for ${audience.operation}.`,
@@ -359,16 +433,39 @@ export function createDaemonGitHubBroker(options: {
     const response = await options.transport({
       audience,
       githubCliScope: cliScopes.get(attempt.lease),
+      credentialScope: credentialScopes.get(attempt.lease),
       body: JSON.stringify({
         query: parameters.query,
         variables: parameters.variables ?? {},
       }),
       signal: attempt.signal,
     });
+    const text = await response.text();
+    const headers = headersOf(response);
+    if (
+      audience.operation === POLLER_POLL_OPERATION &&
+      response.status === 200
+    ) {
+      hooks.observe(200, headers);
+      const data = parseStrictJson(text, 200, true);
+      if (isGraphQlRateLimited(data))
+        throw new GitHubGraphQlRateLimitError(headers);
+      if (sweepBranches !== null) {
+        try {
+          validatePullRequestSweepEnvelope(data, sweepBranches);
+        } catch (cause) {
+          throw new GitHubBrokerError('invalid_response', 'Malformed sweep.', {
+            status: 200,
+            cause,
+          });
+        }
+      }
+      return { status: 200, headers, data };
+    }
     const read: GitHubReadResponse = {
       status: response.status,
-      headers: headersOf(response),
-      data: parsed(await response.text()),
+      headers,
+      data: parsed(text),
     };
     hooks.observe(read.status, read.headers);
     if (read.status >= 300) throw new GitHubReadResponseError(read);
@@ -383,10 +480,15 @@ export function createDaemonGitHubBroker(options: {
     if (!attempt) throw outside();
     const audience = audiences.get(attempt.lease);
     if (!audience) throw outside();
-    if (
-      !isGitHubWriteOperation(audience.operation) ||
-      !sendAllowed(audience.operation, request)
-    )
+    const isPollerRead = audience.operation === POLLER_POLL_OPERATION;
+    const allowed = isPollerRead
+      ? pollerGetAllowed(request) &&
+        (!attempt.conditional ||
+          request.ifNoneMatch === undefined ||
+          request.ifNoneMatch === attempt.conditionalEtag)
+      : isGitHubWriteOperation(audience.operation) &&
+        sendAllowed(audience.operation, request);
+    if (!allowed)
       throw new GitHubBrokerError(
         'permission_denied',
         `The daemon does not send this request for ${audience.operation}.`,
@@ -394,19 +496,57 @@ export function createDaemonGitHubBroker(options: {
     attempt.signal.throwIfAborted();
     if (!attempt.isCurrent())
       throw new GitHubBrokerCredentialResetError('credential_reset');
+    const ifNoneMatch =
+      isPollerRead && attempt.conditional
+        ? attempt.conditionalEtag
+        : request.ifNoneMatch;
     const response = await options.transport({
       audience,
+      githubCliScope: cliScopes.get(attempt.lease),
+      credentialScope: credentialScopes.get(attempt.lease),
       method: request.method,
       path: request.path,
+      ...(ifNoneMatch === undefined ? {} : { ifNoneMatch }),
       ...(request.body === undefined
         ? {}
         : { body: JSON.stringify(request.body) }),
       signal: attempt.signal,
     });
+    const text = await response.text();
+    const headers = headersOf(response);
+    if (isPollerRead) {
+      hooks.observe(response.status, headers);
+      if (response.status === 304)
+        return { status: 304, headers, data: undefined };
+      if (response.status === 200) {
+        for (const [k, v] of Object.entries(headers))
+          if (
+            k.toLowerCase() === 'etag' &&
+            (typeof v !== 'string' || !isValidIfNoneMatch(v))
+          )
+            delete headers[k];
+        return {
+          status: 200,
+          headers,
+          data: parseStrictJson(text, 200, false),
+        };
+      }
+      if (response.status >= 400)
+        throw new GitHubReadResponseError({
+          status: response.status,
+          headers,
+          data: parsed(text),
+        });
+      throw new GitHubBrokerError(
+        'invalid_response',
+        `Unexpected status ${response.status}.`,
+        { status: response.status },
+      );
+    }
     const read: GitHubReadResponse = {
       status: response.status,
-      headers: headersOf(response),
-      data: parsed(await response.text()),
+      headers,
+      data: parsed(text),
     };
     hooks.observe(read.status, read.headers);
     return read;
@@ -418,11 +558,22 @@ export function createDaemonGitHubBroker(options: {
     createGitHubBroker<GitHubDaemonClient>({
       credentials: {
         defaultLease,
-        verify: (lease) =>
-          audiences.has(lease) && cliScopes.get(lease) === scope
-            ? Promise.resolve()
-            : Promise.reject(outside()),
-        scopeId: () => (scope === undefined ? 'github-api' : 'github-cli'),
+        verify: async (lease) => {
+          const audience = audiences.get(lease);
+          if (!audience || cliScopes.get(lease) !== scope) throw outside();
+          const cred = credentialScopes.get(lease);
+          await options.verifyCredential?.({
+            operation: audience.operation,
+            ...(scope !== undefined && { githubCliScope: scope }),
+            ...(cred !== undefined && { credentialScope: cred }),
+          });
+        },
+        scopeId: (lease) =>
+          scope !== undefined
+            ? 'github-cli'
+            : credentialScopes.has(lease)
+              ? `github-api:${credentialScopes.get(lease)}`
+              : 'github-api',
         isDefault: (lease) => lease === defaultLease,
       },
       client: {
@@ -437,6 +588,11 @@ export function createDaemonGitHubBroker(options: {
   const storedBroker = brokerFor();
   const cliBrokers = new Map<string, DaemonGitHubReadBroker>();
   let stopped = false;
+  function resetCredentials(scope: 'all' | 'stored' = 'all'): void {
+    storedBroker.resetCredentials();
+    if (scope === 'all')
+      for (const cli of cliBrokers.values()) cli.resetCredentials();
+  }
   function shutdown(): void {
     stopped = true;
     storedBroker.shutdown();
@@ -473,6 +629,15 @@ export function createDaemonGitHubBroker(options: {
         requestOptions: GitHubBrokerRequestOptions<T>,
       ): Promise<GitHubBrokerResult<T>> {
         if (!running.has(lease)) return Promise.reject(outside());
+        if (
+          requestOptions.conditional === true &&
+          audiences.get(lease)?.operation === POLLER_POLL_OPERATION &&
+          !cliScopes.has(lease) &&
+          !credentialScopes.has(lease)
+        )
+          return Promise.reject(
+            new GitHubBrokerError('not_authenticated', 'Missing poller scope.'),
+          );
         inFlight.set(lease, (inFlight.get(lease) ?? 0) + 1);
         return broker
           .execute(run, { ...requestOptions, credential: lease })
@@ -485,10 +650,7 @@ export function createDaemonGitHubBroker(options: {
       getQuotaDiagnostics: () => broker.getQuotaDiagnostics(),
       currentQuota: (resource?: GitHubRateLimitResource) =>
         broker.currentQuota(resource, lease),
-      resetCredentials: () => {
-        storedBroker.resetCredentials();
-        for (const cli of cliBrokers.values()) cli.resetCredentials();
-      },
+      resetCredentials,
       shutdown,
     };
   }
@@ -498,6 +660,8 @@ export function createDaemonGitHubBroker(options: {
       const lease = Object.freeze({});
       if (scope?.githubCliScope !== undefined)
         cliScopes.set(lease, scope.githubCliScope);
+      if (scope?.credentialScope)
+        credentialScopes.set(lease, scope.credentialScope);
       audiences.set(
         lease,
         Object.freeze({
@@ -521,6 +685,7 @@ export function createDaemonGitHubBroker(options: {
       if (!lease || !running.has(lease)) throw outside();
       return bound(lease);
     },
+    resetCredentials,
     shutdown,
   };
 }

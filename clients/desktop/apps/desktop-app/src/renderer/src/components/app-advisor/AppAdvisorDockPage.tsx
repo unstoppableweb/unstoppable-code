@@ -433,14 +433,19 @@ function AppAdvisorDockSlot(): JSX.Element {
         width: box.width,
         height: box.height,
       };
-      const visible = !hasBrowserNativeViewOverlay(document, {
-        left: box.left,
-        top: box.top,
-        right: box.right,
-        bottom: box.bottom,
-        width: box.width,
-        height: box.height,
-      });
+      // A slot with no box is hidden: an open live share hides the pages
+      // it covers, this one included (CAN-10474).
+      const hasBox = box.width > 0 && box.height > 0;
+      const visible =
+        hasBox &&
+        !hasBrowserNativeViewOverlay(document, {
+          left: box.left,
+          top: box.top,
+          right: box.right,
+          bottom: box.bottom,
+          width: box.width,
+          height: box.height,
+        });
       // Published at once, as a Browser page does: until the page is hidden
       // behind its still frame, the above-browser mirror draws the covering
       // overlay (a sidebar menu reaching over the page) over the live page.
@@ -451,7 +456,8 @@ function AppAdvisorDockSlot(): JSX.Element {
         return;
       }
       reported.current = { rect, visible };
-      send(rect, visible, previous.visible && !visible);
+      // No still frame for a slot with no box: nothing shows it.
+      send(rect, visible, previous.visible && !visible && hasBox);
     };
 
     update();

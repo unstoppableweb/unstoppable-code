@@ -200,6 +200,7 @@ import {
   type PlanTurnLease,
 } from '../lib/plan-file-sync';
 import { getChatStateService } from '../services/chat-state-service';
+import { ingestTerminalChatEventIfAdmitted } from '../lib/admitted-chat-state-guards';
 import {
   approvalDefaultsFromPreferences,
   readApprovalPreferencesForSurface,
@@ -2218,18 +2219,19 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
       const terminal = spawnWithClaudeModsSkippedEvent(
         sessionKey,
         () => placedTerminal,
-        (data): void => {
-          void getChatStateService()
-            .ingestProviderEvent({
+        // CAN-9909 Z-P0: never throws into this synchronous callback, and
+        // drops the notice with a warning once the daemon hosts chats.
+        (data): void =>
+          ingestTerminalChatEventIfAdmitted(
+            {
               projectId: request.projectId,
               worktreeId: request.worktreeId,
               chatId: request.chatId,
               mutationId: data.sourceEventId,
               data,
               source: 'terminal',
-            })
-            .then((applied): void => {
-              if (!applied) return;
+            },
+            (): void => {
               getExecutionObservabilityIngest().observeChatEvent(
                 request.projectId,
                 request.worktreeId,
@@ -2242,13 +2244,8 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
                 chatId: request.chatId,
                 data,
               });
-            })
-            .catch((): void => {
-              logMainProcessWarn(
-                '[claude-terminal] Failed to emit skipped Claude Mods notice',
-              );
-            });
-        },
+            },
+          ),
       );
       terminalId = terminal.id;
     } catch (error) {
@@ -4326,6 +4323,8 @@ export class DefaultClaudeTerminalSessionService implements ClaudeTerminalSessio
       chatTurn: TERMINAL_CHAT_TURN,
       cwd: record.cwd,
       terminal: true,
+      // A held call becomes an approval request (CAN-10415).
+      toolUseId: getStringField(body.hookPayload, 'tool_use_id'),
     };
     const modeDenial = await botModeToolRefusal(modeChat, toolName, toolInput);
     if (modeDenial !== null) {

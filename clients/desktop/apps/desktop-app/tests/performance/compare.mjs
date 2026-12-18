@@ -26,6 +26,8 @@ import {
 } from './comparison.mjs';
 import {
   MAX_REPEAT,
+  DELEGATION_HEAVY_HISTORY_WORKLOAD_VERSION,
+  assertDelegationEligibility,
   SCENARIO_SCOPED_CONFIG_KEYS,
   SCENARIO_SCOPED_OPTIONS,
   SCENARIO_SCOPED_SWITCHES,
@@ -171,6 +173,10 @@ export function buildRegressionDiagnosticInvocation(
   scenarioNames,
   pnpmExecPath = process.env.npm_execpath,
 ) {
+  assertDelegationEligibility({
+    scenarios: scenarioNames,
+    mode: 'regression-profile',
+  });
   if (!pnpmExecPath) {
     throw new Error(
       'Automatic diagnostic replay requires npm_execpath; run the comparator through pnpm run perf:desktop:compare',
@@ -406,18 +412,16 @@ const INTERLEAVED_VALUE_OPTIONS = Object.freeze({
 function forwardRunnerOption(argv, index, plan) {
   const raw = argv[index];
   const option = raw.split('=')[0];
-  if (DRIVER_REFUSED_RUNNER_OPTIONS.has(option))
-    throw new Error(
-      `${option} cannot be used with the interleaved driver; it owns the output, build selection and diagnostics of each run`,
-    );
   const args = [raw];
   let nextIndex = index;
   if (!RUNNER_FLAGS.has(option) && !raw.includes('=')) {
     const value = argv[index + 1];
-    if (value === undefined || value.startsWith('--'))
+    if (value !== undefined && !value.startsWith('--')) {
+      args.push(value);
+      nextIndex = index + 1;
+    } else if (!DRIVER_REFUSED_RUNNER_OPTIONS.has(option)) {
       throw new Error(`${option} requires a value`);
-    args.push(value);
-    nextIndex = index + 1;
+    }
   }
   plan.runnerArgs.push(...args);
   plan.runnerOptions.push({ option, args });
@@ -462,11 +466,14 @@ function validatePlan(plan) {
   // would check it, so a refusal comes before the first launch. Each side's
   // store arm is checked too; arms never enter the workload configuration.
   const validate = (scenarios, side) =>
-    parsePerformanceArgs([
-      ...runnerArgsFor(plan, scenarios, side),
-      '--repeat',
-      String(plan.repeat),
-    ]).config;
+    parsePerformanceArgs(
+      [
+        ...runnerArgsFor(plan, scenarios, side),
+        '--repeat',
+        String(plan.repeat),
+      ],
+      { mode: 'pair' },
+    ).config;
   plan.scenarioConfigs = Object.fromEntries(
     plan.scenarios.map((scenario) => [scenario, validate([scenario])]),
   );
@@ -532,6 +539,22 @@ export function parseInterleavedArgs(argv) {
   if (hasFormat4Overrides && plan.scenarios.includes('cowork-switch-parity'))
     throw new Error(
       'cowork-switch-parity requires canonical format 4 on both sides and cannot run with per-side format-4 overrides (--baseline-format4 or --candidate-format4)',
+    );
+  const flags = new Set(plan.runnerOptions.map(({ option }) => option));
+  assertDelegationEligibility({
+    ...plan,
+    mode: 'pair',
+    showWindow: flags.has('--headed'),
+    profiling: ['--diagnose', '--startup-trace', '--git-attribution'].some(
+      (flag) => flags.has(flag),
+    ),
+  });
+  const refused = [...flags].find((flag) =>
+    DRIVER_REFUSED_RUNNER_OPTIONS.has(flag),
+  );
+  if (refused)
+    throw new Error(
+      `${refused} cannot be used with the interleaved driver; it owns the output, build selection and diagnostics of each run`,
     );
   validatePlan(plan);
   return plan;
@@ -836,24 +859,67 @@ function assertBuiltCheckouts(plan, roots) {
  * so a failed sample still reaches the clean-sample check.
  * A launch killed at its exit timeout after writing one is kept with a note.
  */
-export function readLaunchArtifact(output, launch, description) {
+export function readLaunchArtifact(
+  output,
+  launch,
+  description,
+  { scenario } = {},
+) {
   rmSync(output, { force: true });
   const child = launch();
   // The one timeout that keeps its sample: the result was written before the
   // runner hung on exit. Any other error or signal still stops the run.
+  const delegation = scenario === 'delegation-heavy-history';
   const keptAfterTimeout =
-    child.error?.code === 'ETIMEDOUT' && existsSync(output)
+    !delegation && child.error?.code === 'ETIMEDOUT' && existsSync(output)
       ? noteRunnerKilledAfterResult(output, child)
       : null;
-  if (child.error && !keptAfterTimeout)
+  if (!delegation && child.error && !keptAfterTimeout)
     throw new Error(`Could not start a sample run: ${child.error.message}`);
-  if (child.signal && !keptAfterTimeout)
+  if (!delegation && child.signal && !keptAfterTimeout)
     throw new Error(`${description} was stopped by ${child.signal}`);
   if (!existsSync(output))
     throw new Error(
       `${description} wrote no result (exit ${child.status}); stopping.`,
     );
   const artifact = JSON.parse(readFileSync(output, 'utf8'));
+  if (delegation) {
+    const [row] = Array.isArray(artifact?.scenarios) ? artifact.scenarios : [];
+    const proof = row?.monitoring?.raw?.rendererRegistration;
+    if (
+      child.status !== 0 ||
+      child.signal ||
+      child.error ||
+      !Number.isFinite(Date.parse(artifact?.completedAt)) ||
+      !(Date.parse(artifact.startedAt) <= Date.parse(artifact.completedAt)) ||
+      artifact.benchmarkKind !== 'release-like' ||
+      artifact.environment?.platform !== 'linux' ||
+      artifact.environment?.windowVisible !== false ||
+      artifact.scenarios?.length !== 1 ||
+      row?.name !== scenario ||
+      row.status !== 'ok' ||
+      row.error ||
+      row.responsiveness?.passed !== true ||
+      row.counters?.workloadVersion !==
+        DELEGATION_HEAVY_HISTORY_WORKLOAD_VERSION ||
+      row.cleanupConfirmed !== true ||
+      row.cleanupError ||
+      !Number.isFinite(proof?.registeredAt) ||
+      proof.registeredAt < 0 ||
+      !Number.isFinite(proof.domContentLoadedAt) ||
+      proof.domContentLoadedAt <= 0 ||
+      proof.registeredAt > proof.domContentLoadedAt ||
+      !Number.isInteger(proof.selectedContentsId) ||
+      proof.selectedContentsId !== proof.registeredContentsId ||
+      proof.evidence?.renderer?.frameMatches !== true ||
+      proof.evidence?.renderer?.pidMatches !== true ||
+      proof.evidence?.teardown?.status !== 'confirmed' ||
+      proof.evidence.teardown.receiptExists !== true
+    )
+      throw new Error(
+        `${description} did not produce an admissible delegation sample (exit ${child.status}, status ${row?.status}${child.signal ? `, signal ${child.signal}` : ''}${child.error ? `, ${child.error.message}` : ''}); stopping. See ${output}`,
+      );
+  }
   if (
     usesLocalSmokePolicy(artifact) &&
     child.status !== 0 &&
@@ -866,11 +932,11 @@ export function readLaunchArtifact(output, launch, description) {
 }
 
 /** One runner process: one launch of one scenario on one side. */
-function runSideOnce(plan, roots, { side, scenario, output, label }) {
+function runSideOnce(plan, roots, { side, scenario, output, label, progress }) {
   const sideEnvironment = interleavedSideEnvironment(plan, side);
   const loadAverage = os.loadavg().map((value) => roundMetric(value, 2));
   console.log(
-    `[interleave] ${label} ${scenario} ${side} (load average ${loadAverage.join(' ')})`,
+    `[interleave] ${label} ${scenario} ${side} (${progress}, load average ${loadAverage.join(' ')})`,
   );
   const artifact = readLaunchArtifact(
     output,
@@ -899,6 +965,7 @@ function runSideOnce(plan, roots, { side, scenario, output, label }) {
         },
       ),
     `The ${side} ${label} run of ${scenario}`,
+    { scenario },
   );
   return { loadAverage, artifact };
 }
@@ -909,10 +976,28 @@ function runSideOnce(plan, roots, { side, scenario, output, label }) {
  * would otherwise land on whichever side runs first.
  */
 function collectInterleavedSamples(plan, roots, samplesDir, saveBaseline) {
+  const total =
+    (plan.warmup + plan.repeat) * plan.scenarios.length * SIDES.length;
+  const startedAt = performance.now();
+  let completed = 0;
+  const launch = (options) => {
+    // Include the launch about to start, using wall time including setup and teardown.
+    let eta = 'estimating time left';
+    if (completed > 0) {
+      const averageMs = (performance.now() - startedAt) / completed;
+      const minutes = Math.ceil((averageMs * (total - completed)) / 60_000);
+      eta = `~${minutes} min left`;
+    }
+    const progress = `launch ${completed + 1}/${total}, ${eta}`;
+    const result = runSideOnce(plan, roots, { ...options, progress });
+    completed += 1;
+    return result;
+  };
+
   for (let warmup = 0; warmup < plan.warmup; warmup += 1)
     for (const scenario of plan.scenarios)
       for (const side of SIDES)
-        runSideOnce(plan, roots, {
+        launch({
           side,
           scenario,
           output: path.join(
@@ -930,7 +1015,7 @@ function collectInterleavedSamples(plan, roots, samplesDir, saveBaseline) {
           side,
           sample,
           scenario,
-          ...runSideOnce(plan, roots, {
+          ...launch({
             side,
             scenario,
             output: path.join(
@@ -1025,6 +1110,7 @@ function runInterleavedComparison(plan) {
   writeJson(path.join(outputDir, 'comparison.json'), comparison);
   for (const line of formatRepeatedComparisonLines(comparison, {
     profile: plan.profile,
+    matchedGate: process.env.RETAINED_WORKTREES_MATCHED_GATE === 'true',
   }))
     console.log(line);
   for (const line of formatRunnerExitLines(runs)) console.log(line);
@@ -1065,7 +1151,7 @@ function formatMetricLine(record) {
  * observations but applies its separate acceptance policy. Sample numbers are
  * 1-based, as in the driver's log.
  */
-function formatNonOkSampleLines(result) {
+function formatNonOkSampleLines(result, matchedGate) {
   const named = SIDES.flatMap((side) =>
     (result.nonOkSamples?.[side] ?? []).map(
       (entry) =>
@@ -1075,15 +1161,21 @@ function formatNonOkSampleLines(result) {
   return named.length === 0
     ? []
     : [
-        `${result.acceptance ? 'OBSERVED' : 'FAILED'}: ${named.length} sample(s) did not run cleanly`,
+        `${result.acceptance || matchedGate ? 'OBSERVED' : 'FAILED'}: ${named.length} sample(s) did not run cleanly`,
         ...named,
       ];
 }
 
 /** Console report of a repeated-sample comparison. */
-export function formatRepeatedComparisonLines(result, { profile } = {}) {
+export function formatRepeatedComparisonLines(
+  result,
+  { profile, matchedGate = false } = {},
+) {
   if (!result.compatible)
     return [`Incompatible runs: ${result.incompatibilities.join(', ')}`];
+  const prefix = matchedGate
+    ? 'Timing diagnostic only (the Judge step decides the matched gate) | '
+    : '';
   const method = result.method;
   const lines = [
     `Noise-aware comparison: Mann-Whitney U with a Holm correction across each scenario's timing metrics (alpha ${method.alpha}). A verdict needs the p50 and p75 shifts past max(${method.minEffectPercent}%, ${method.minEffectMs} ms or the metric's own floor); p95 and max are diagnostic only. Shift intervals are ${Math.round(method.intervalLevel * 100)}% Hodges-Lehmann intervals.`,
@@ -1101,7 +1193,7 @@ export function formatRepeatedComparisonLines(result, { profile } = {}) {
   );
   for (const scenario of result.scenarios) {
     lines.push(
-      `${scenario.verdict.toUpperCase()} ${scenario.name}: ${scenario.tests} timing metric(s) tested with at least ${scenario.samplesPerSide} sample(s) per side; ${scenario.counts.improved} improved, ${scenario.counts.regressed} regressed`,
+      `${prefix}${scenario.verdict.toUpperCase()} ${scenario.name}: ${scenario.tests} timing metric(s) tested with at least ${scenario.samplesPerSide} sample(s) per side; ${scenario.counts.improved} improved, ${scenario.counts.regressed} regressed`,
     );
     for (const record of scenario.metrics.filter(
       (entry) => entry.verdict !== 'inconclusive',
@@ -1118,15 +1210,19 @@ export function formatRepeatedComparisonLines(result, { profile } = {}) {
     for (const record of movers) lines.push(formatMetricLine(record));
     for (const guidance of scenario.guidance ?? [])
       lines.push(`  Rerun: ${guidance}`);
-    if (scenario.verdict === 'regressed' && profile)
+    if (
+      scenario.verdict === 'regressed' &&
+      profile &&
+      scenario.name !== 'delegation-heavy-history'
+    )
       lines.push(
         `  Profile it: npm run perf:desktop -- --profile ${profile} --scenarios ${scenario.name} --diagnose`,
       );
   }
   lines.push(...formatWorkComparisonLines(result, { limit: 10 }));
-  lines.push(...formatNonOkSampleLines(result));
+  lines.push(...formatNonOkSampleLines(result, matchedGate));
   lines.push(
-    `${result.verdict.toUpperCase()}: ${result.regressedScenarios.length} regressed, ${result.improvedScenarios.length} improved, ${result.inconclusiveScenarios.length} inconclusive scenario(s)`,
+    `${prefix}${result.verdict.toUpperCase()}: ${result.regressedScenarios.length} regressed, ${result.improvedScenarios.length} improved, ${result.inconclusiveScenarios.length} inconclusive scenario(s)`,
   );
   if (result.acceptance)
     lines.push(...formatSmokeAcceptance(result.acceptance));
@@ -1145,6 +1241,13 @@ function runArtifactComparison(parsed) {
   const [baselinePath, currentPath] = parsed.paths;
   const baseline = JSON.parse(readFileSync(baselinePath, 'utf8'));
   const current = JSON.parse(readFileSync(currentPath, 'utf8'));
+  assertDelegationEligibility({
+    mode: 'saved-baseline',
+    scenarios: [baseline, current].flatMap((artifact) => [
+      ...(artifact.requestedScenarios ?? []),
+      ...(artifact.scenarios ?? []).map((row) => row.name),
+    ]),
+  });
   if (
     isRepeatedResult(baseline) ||
     isRepeatedResult(current) ||

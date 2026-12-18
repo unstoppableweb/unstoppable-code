@@ -63,6 +63,7 @@ import {
   type PlanCopyState,
   type TurnTerminalStatus,
   TRANSCRIPT_PROSE_CLASS,
+  useTranscriptBlockWindow,
 } from '@canopy/ui-shared/components';
 import {
   parseCanopyProxyError,
@@ -482,6 +483,12 @@ function ChatMessageViewImpl({
 }: ChatMessageViewProps): JSX.Element | null {
   const receivingContext = useAgentSentReceivingContext(explicitContext);
   const author = useChatMessageAuthor(message);
+  const blockWindow = useTranscriptBlockWindow(
+    message.role === 'assistant' && message.status !== 'streaming'
+      ? message
+      : undefined,
+    message.text ?? '',
+  );
   // Clean chat look: prose and step rows sit 8px apart, as on desktop, where
   // they are separate transcript rows; step rows in a run stay together.
 
@@ -822,6 +829,7 @@ function ChatMessageViewImpl({
               }
               return (
                 <div
+                  ref={blockWindow}
                   data-testid="chat-message-content"
                   className={`${REPLAY_BLOCK_CLASS} ${PROSE_CLASSES}`}
                 >

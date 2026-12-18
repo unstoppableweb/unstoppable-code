@@ -5839,7 +5839,12 @@ export class AutomationsService {
       visibleInCurrentContext: boolean;
     }>
   > {
-    const file = await this.ensureFile();
+    // CAN-9910: committed schedules from the daemon's store, as archive
+    // impact reads them; a save still being written settles first. With the
+    // daemon unavailable the read fails, and the editor treats an unknown
+    // impact as affected and asks before saving.
+    await this.writeQueue;
+    const file = await this.readFileFromDisk();
     if (!resourceContextEnabled()) {
       return file.activities.map((activity) => ({
         activity: cloneActivity(activity),

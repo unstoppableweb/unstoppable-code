@@ -4,11 +4,10 @@ import {
   type CoreWorktreeEffectiveGetParams,
   type CoreWorktreeEffectiveGetResult,
 } from '@canopy/protocol/canopy-core';
-import { normalizeScriptInputMap } from '@canopy/protocol/scripts';
 import { CanopyOperationError } from '../../runtime/errors';
 import {
-  isDisabledHookSource,
   resolveLayeredHookSources,
+  toHookOverridesWith,
   type HookSourceLayerInputs,
   type HookSourceMap,
 } from '../initiated-work/hook-sources';
@@ -21,6 +20,7 @@ import {
   resolveProjectScriptMap,
   resolveWorkspaceRepoScriptMap,
   resolveWorkspaceRootScriptMap,
+  toScriptOverrides,
   type ResolvedScriptMap,
 } from '../script/definitions';
 import { normalizeLegacyScriptFields } from '../script/legacy-script-fields';
@@ -39,8 +39,6 @@ import type {
 } from '../workspace/workspace-config-normalizer';
 import type {
   HookAction,
-  HookInputMap,
-  HookOverrides,
   WorkspaceConfigFile,
 } from '../workspace/workspace-config-types';
 import { worktreeCheckoutRootOfManifest } from '../workspace/worktree-checkout-location';
@@ -48,31 +46,10 @@ import { worktreeCheckoutRootOfManifest } from '../workspace/worktree-checkout-l
 // CAN-9912: core.worktree.effective.get, read as main's
 // resolveWorktreeEffectiveFor: a failed read refuses, never "no overrides".
 
-export function toScriptOverrides(
-  resolved: ResolvedScriptMap,
-): ReturnType<typeof normalizeScriptInputMap> {
-  const overrides: Parameters<typeof normalizeScriptInputMap>[0] = {};
-  for (const [name, field] of Object.entries(resolved)) {
-    if (field?.definition) overrides[name] = field.definition;
-    else if (field?.source.endsWith('-disabled')) overrides[name] = null;
-  }
-  return normalizeScriptInputMap(overrides);
-}
+export { toHookOverridesWith, toScriptOverrides };
 
 type HookInputMapNormalizer =
   WorkspaceConfigNormalizerPort['normalizeHookInputMap'];
-
-export function toHookOverridesWith(
-  resolved: HookSourceMap<HookAction>,
-  normalize: HookInputMapNormalizer,
-): HookOverrides | undefined {
-  const overrides: HookInputMap = {};
-  for (const [triggerName, field] of Object.entries(resolved)) {
-    if (Array.isArray(field.actions)) overrides[triggerName] = field.actions;
-    else if (isDisabledHookSource(field.source)) overrides[triggerName] = null;
-  }
-  return normalize(overrides);
-}
 
 export interface WorktreeEffectiveReaderOptions {
   readonly dataRoot: string;

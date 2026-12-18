@@ -29,6 +29,7 @@ import {
   parkBehindWake,
 } from '@canopy/core-runtime/node/agent/session';
 import { windowAgentInterfacePort } from '../agent-host-adapters/window-agent-interface-port';
+import { resolveFreshPinHarness } from '../models/fresh-pin-harness';
 import {
   beginChatTurnRun,
   deferredReloadEventNamespace,
@@ -42,7 +43,6 @@ import {
   APP_ADVISOR_WORKTREE_ID,
   GLOBAL_INSTRUCTIONS_SNAPSHOT_EVENT_TYPE,
   IPC_CHANNELS,
-  getExecutionHarnessForModel,
   getModelSource,
   getProviderForModel,
   resolveModelAlias,
@@ -580,25 +580,27 @@ export async function dispatchAppAdvisorChatMessage(
       !activeSession &&
       persistedDispatchMetadata.hasConversation === false &&
       persistedDispatchMetadata.executionHarnessExplicitlyChosen !== true
-        ? getExecutionHarnessForModel(selectedModel)
+        ? resolveFreshPinHarness(selectedModel, { intent: 'app-advisor' })
         : undefined;
     const authoritativeExecutionHarness =
       freshModelHarness ??
       // A cross-lane substitution invalidates every remembered harness: the
       // model that will actually run is the substituted one.
       (laneSubstitutedProviderType
-        ? getExecutionHarnessForModel(selectedModel)
+        ? resolveFreshPinHarness(selectedModel, { intent: 'app-advisor' })
         : undefined) ??
       (persistedModel !== undefined
         ? (persistedDispatchMetadata.executionHarness ??
-          getExecutionHarnessForModel(persistedModel))
+          resolveFreshPinHarness(persistedModel, { intent: 'app-advisor' }))
         : undefined) ??
       activeSession?.executionHarness ??
       persistedDispatchMetadata.executionHarness ??
       (persistedDispatchMetadata.model
-        ? getExecutionHarnessForModel(persistedDispatchMetadata.model)
+        ? resolveFreshPinHarness(persistedDispatchMetadata.model, {
+            intent: 'app-advisor',
+          })
         : undefined) ??
-      getExecutionHarnessForModel(selectedModel) ??
+      resolveFreshPinHarness(selectedModel, { intent: 'app-advisor' }) ??
       (selectedProviderType === 'codex' ? 'codex' : 'claude');
     // Only Claude routes every tool through the ambient gates (CAN-9801);
     // any other harness refuses the turn before anything runs. The chat was

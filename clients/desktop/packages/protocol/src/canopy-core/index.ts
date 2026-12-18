@@ -17,3 +17,4 @@ export * from './runtime-descriptor';
 export * from './mcp-availability';
 export * from './chat-plan-review';
 export * from './keyed-write-outcome';
+export * from './execution-budget';

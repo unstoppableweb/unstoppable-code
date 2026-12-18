@@ -174,6 +174,9 @@ function copyEnvironment(source: unknown): Record<string, unknown> | null {
   }
 }
 
+const NOT_GIT_REPOSITORY =
+  /^fatal:\s+(?:not a git repository|gitfile does not point to a valid repository)\b/i;
+
 function isSpawnFailure(error: unknown): boolean {
   const syscall = fieldOf(error, 'syscall');
   return typeof syscall === 'string' && syscall.startsWith('spawn');
@@ -484,21 +487,33 @@ export function createGitReadHostWith(
         deadlineAt,
         signal,
       });
-      if (output.code !== 0 || output.signal !== null)
-        throw new GitReadError('exit_status', {
+      if (output.code !== 0 || output.signal !== null) {
+        const entered = Reflect.get(planned, 'directory') !== undefined;
+        const unsignaledExit128 = output.code === 128 && output.signal === null;
+        const directoryUnentered =
+          unsignaledExit128 &&
+          entered &&
+          output.stderr.startsWith(`fatal: ${GIT_DIRECTORY_ENTRY_FAILURE}`);
+        throw new GitRepositoryReadError('exit_status', {
           exitCode: output.code,
-          signal: output.signal,
           lazyFetchBlocked: lazyFetchRefused(output.stderr),
           // Git could not enter the -C folder: its own outcome, never Git's
           // answer about the folder (CAN-9912).
-          directoryUnentered:
-            output.code === 128 &&
-            Reflect.get(planned, 'directory') !== undefined &&
-            output.stderr.includes(GIT_DIRECTORY_ENTRY_FAILURE),
+          directoryUnentered,
+          notGitRepository:
+            unsignaledExit128 &&
+            entered &&
+            !directoryUnentered &&
+            NOT_GIT_REPOSITORY.test(output.stderr),
         });
+      }
       return output;
     } catch (error) {
       signal.throwIfAborted();
+      if (error instanceof GitRepositoryReadError) {
+        if (stopping.signal.aborted) return failRead('stopped');
+        throw error;
+      }
       const code = codeOf(error);
       // The exit code alone: `rev-parse --verify` exits 1 for an absent object.
       if (code === 'exit_status' && error instanceof GitReadError)

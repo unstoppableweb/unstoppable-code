@@ -79,7 +79,9 @@ export const TRANSITIONAL_WRITER_NAMESPACES: readonly string[] = [
 ];
 
 /** The only rows whose `daemonAdmitted` is honored (Ruling 08:09 C). */
-export const DAEMON_ADMITTED_NAMESPACES: readonly string[] = [];
+export const DAEMON_ADMITTED_NAMESPACES: readonly string[] = Object.freeze([
+  'pipeline_plugin_preferences',
+]);
 
 export type StorageWriteRefusalReason =
   | 'invalid_writer'

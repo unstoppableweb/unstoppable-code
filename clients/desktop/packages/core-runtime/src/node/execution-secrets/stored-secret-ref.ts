@@ -24,3 +24,15 @@ export function storedSecretRef(
     .digest('base64url');
   return `${REF_PREFIX}${digest}`;
 }
+
+// One record holds every environment, so a kept value may move between
+// environments, as duplicating or reorganizing them does.
+export const ENVIRONMENT_SECRET_RECORD = 'config';
+
+/** The `environment` family's slot for one variable of one environment. */
+export function environmentSecretSlot(
+  environmentId: string,
+  key: string,
+): string {
+  return `${environmentId}/${key}`;
+}

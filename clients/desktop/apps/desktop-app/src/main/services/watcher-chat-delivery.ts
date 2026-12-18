@@ -1,5 +1,4 @@
 import {
-  getExecutionHarnessForModel,
   getModelSource,
   getProviderForChatModel,
   getProviderForModel,
@@ -14,6 +13,7 @@ import { assertWritableScope } from '../lib/read-only-scope';
 import { getEffectiveClaudeChatInterfaceMode } from '../lib/claude-tui-chats';
 import { assertChatScopeAcceptsTurns } from '../lib/retired-chat-scope-guard';
 import { validateId } from '../lib/validation';
+import { resolveFreshPinHarness } from '../models/fresh-pin-harness';
 import type { ChatScopeKey } from './chat-state-contracts';
 import type { StoredBotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
 
@@ -260,7 +260,7 @@ async function deliverWithinScope(
   const persistedProvider = persistedOptions.providerType ?? tab.providerType;
   const executionHarness =
     persistedHarness ??
-    (model ? getExecutionHarnessForModel(model) : undefined) ??
+    (model ? resolveFreshPinHarness(model, { intent: 'send' }) : undefined) ??
     (persistedProvider === 'codex' ||
     persistedProvider === 'cursor' ||
     persistedProvider === 'copilot'

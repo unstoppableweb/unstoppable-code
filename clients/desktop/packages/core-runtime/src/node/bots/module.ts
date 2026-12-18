@@ -289,6 +289,7 @@ export function createCoreBotsModule(
               botModeIntroSeenAt: stored.botModeIntroSeenAt,
               resumeAfterUsageLimits: stored.resumeAfterUsageLimits,
               triggers: stored.triggers,
+              answersTelegram: stored.answersTelegram,
             };
           }),
       },
@@ -578,6 +579,31 @@ export function createCoreBotsModule(
                   return {
                     kind: 'resumeAfterUsageLimits',
                     resumeAfterUsageLimits: saved.resumeAfterUsageLimits,
+                  };
+                } catch (error) {
+                  if (error instanceof BotSettingsUnreadableError)
+                    return { kind: 'refused', reason: 'settings_unreadable' };
+                  if (error instanceof BotDefinitionVersionError)
+                    return {
+                      kind: 'refused',
+                      reason: 'unsupported_definition_version',
+                    };
+                  throw error;
+                }
+              }
+              // CAN-10495: Answer Telegram messages. Nothing reads it yet.
+              case 'answersTelegram': {
+                try {
+                  const saved = await settings.update(
+                    params.botId,
+                    { answersTelegram: params.answersTelegram },
+                    { durable: true },
+                  );
+                  // No settings_changed: nothing a Bot session reads changed,
+                  // and main rebuilds the Bot's sessions on that event.
+                  return {
+                    kind: 'answersTelegram',
+                    answersTelegram: saved.answersTelegram,
                   };
                 } catch (error) {
                   if (error instanceof BotSettingsUnreadableError)

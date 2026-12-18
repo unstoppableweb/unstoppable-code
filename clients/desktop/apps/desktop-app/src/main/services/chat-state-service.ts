@@ -64,7 +64,6 @@ import {
   revokeScopeChatSecrets,
 } from '../agent-secrets/lifecycle';
 import { TrackedPlanImplementationInputSchema } from '@canopy/protocol/remote-control/shell';
-import { supersedeToolInterruptions } from '@canopy/agent-transcript/settlement';
 import { isPersistedChatMessageVisible } from '@canopy/agent-transcript/lib/message-sanitization';
 import type {
   ChildStreamCompatibilityPageRequest,
@@ -109,8 +108,12 @@ import {
   observeTerminalInputDelivery,
   retainedTerminalAgentInput,
   retainedTerminalInput,
-  settleTerminalAgentImports,
 } from '../agent-messaging/terminal-input';
+import {
+  applyTrustedEventMetadata,
+  archiveTurnFence,
+  shouldResumeAutoArchivedChat,
+} from '@canopy/desktop-shared/node/lib/chat-trusted-event-metadata';
 import { inputSettingsKey } from '@canopy/desktop-shared/chat-input-delivery';
 import {
   isMcpActivationMessage,
@@ -119,7 +122,7 @@ import {
 import { isPlanProposal } from '@canopy/desktop-shared/plan-review';
 import {
   hasChatContinuationSession,
-  resolveChatModelChangeHarness,
+  resolveChatModelChangeKeptHarness,
   supportsChatHarnessChoice,
   isNativeOpenCodeSelection,
 } from '@canopy/desktop-shared/lib/chat-model-selection';
@@ -156,17 +159,11 @@ import {
   getChatTurnOwnership,
 } from './chat-turn-ownership';
 import {
-  applyTurnEffects,
-  projectTurnRuntime,
-  snapshotTimerRows,
-} from './chat-turn-effects';
-import {
   ChatTurnStateHandoff,
   isBackgroundTurnState,
   type ChatTurnStateChange,
   type ChatTurnStateCommit,
   type ChatTurnStateScope,
-  type ChatTurnStateHandoffSnapshot,
   type ChatTurnStopStage,
 } from './chat-turn-state-handoff';
 export type {
@@ -182,7 +179,6 @@ import {
 import { publishForeignChatActivity } from './foreign-activity-sources';
 import { requestDesktopSessionSnapshotInvalidation } from './desktop-session-snapshot-invalidation';
 import type { AgentSession } from '@canopy/core-runtime/node/agent/session';
-import { settleInputExecution } from './chat-input-delivery-state';
 import type { ChatTurnStopIdentity } from '../lib/chat-turn-cancel';
 import {
   detachInputDelivery,
@@ -236,36 +232,20 @@ import {
 } from './chat-input-delivery-state';
 import type { InputRow } from './chat-input-delivery-state';
 import { reopenAsyncQuestionMutations } from './async-question-reopen';
-import type {
-  ChatInputDeliveryEvent,
-  ChatSteeringCapabilities,
-} from '@canopy/protocol/remote-control/shell';
+import type { ChatInputDeliveryEvent } from '@canopy/protocol/remote-control/shell';
 import { readChatInputDeliveryFailure } from '@canopy/protocol/remote-control/shell/input-delivery';
-import { prepareCodexItemFields } from './chat-transcript-field-preparation';
-import { admittedResultCall } from '@canopy/agent-transcript/lib/admitted-result-call';
 import {
   activeTabCloseSuccessor,
   isEditableChatTab,
 } from '@canopy/agent-transcript/lib/tab-close-successor';
-import { toolResultNeedsRead } from '@canopy/core-runtime/node/chat/storage/chat-transcript-artifacts';
-import { remoteControlToolOccurrenceId } from '@canopy/protocol/remote-control/shell';
 import {
-  PROVIDER_EVENT_ADMISSION_MAX_TOOLS,
-  PROVIDER_EVENT_ADMISSION_MAX_BYTES,
   withCommittedToolVisuals,
   type ToolOccurrenceAdmission,
   type ProviderEventIngestResult,
   type CommittedChatTurnCancellation,
+  type ProviderEventIngestOutcome,
 } from './provider-event-admission';
 import {
-  applyBotSilentTurnStamp,
-  reconcileBotSilentReply,
-} from '@canopy/agent-transcript/lib/bot-silence';
-import {
-  CHILD_TOOLS_ENDED_EVENT_TYPE,
-  applyClaudeTranscriptEvent,
-  applyCodexTranscriptEvent,
-  claudeResultErrorMessage,
   parseAgentTranscriptLines,
   buildHandoffSummaryInput,
   setTranscriptModelResolver,
@@ -313,7 +293,6 @@ import type {
   ApprovalMode,
   ArchivedChatEntry,
   ArchivedChatsFile,
-  ArchivedTurnFence,
   ChatCommand,
   ChatCommandEnvelope,
   ChatCommandExecutionOptions,
@@ -331,7 +310,6 @@ import type {
   ChatTabMetadataPatch,
   ChatTabPluginSelections,
   ChatTabsFile,
-  ChangedFileInfo,
   McpQuestionAnswer,
   ModelHarness,
   PersistedChatMessage,
@@ -343,7 +321,6 @@ import type {
   PersistedPendingQuestion,
   PendingSystemInstruction,
   PlanExitRequestEvent,
-  TurnDiffTreeRef,
 } from '@canopy/desktop-shared/types';
 import { type AgentSentInfo } from '@canopy/protocol/remote-control/shell/external-agent-sender';
 import { buildUserMessage, textDigest } from './chat-user-prompt-record';
@@ -360,6 +337,7 @@ import {
 } from './chat-state-v2-repository';
 import { applyMutation, applySettingsPatch } from './chat-state-reducer';
 import { markerRevisionOf, raiseMarker } from './chat-markers';
+import { resolveFreshPinHarness } from '../models/fresh-pin-harness';
 import {
   CANOPY_ACCEPTED_CLAIMS_CHAT_START_FIELD,
   CANOPY_ACCEPTED_STAGED_PROMPT_FIELD,
@@ -394,8 +372,6 @@ import {
   createPersistedFileTab,
   mergePersistedMessagesById,
 } from '@canopy/desktop-shared/persisted-chat-state';
-import { normalizeOrgMemoryTurn } from '@canopy/desktop-shared/lib/org-memory';
-import { usageLimitInterruptionEndedByTurn } from '@canopy/desktop-shared/lib/usage-limit-interruption';
 import {
   claudeTerminalTurnStates,
   isTerminalBackedClaudeTab,
@@ -448,6 +424,13 @@ import {
   chatStateChangedEventFromCommit,
   projectChatRuntime,
 } from '@canopy/core-runtime/node/chat/state/services/chat-event-projection';
+import { sameChatStateValue } from '@canopy/core-runtime/node/chat/state/lib/same-chat-state-value';
+import {
+  projectReceiptRuntime,
+  reduceProviderEvent,
+  type ProviderEventInput,
+  type ProviderEventTurnPort,
+} from '@canopy/core-runtime/node/chat/state/services/provider-event-reducer';
 import {
   ensureChatTabsRequiredDurability,
   notifyChatTabsMaterialized,
@@ -465,23 +448,10 @@ import {
   closeOpenPersistedTurnTimers,
   settlePersistedForkMessages,
 } from '../lib/persisted-chat-settle';
-import {
-  resolveTurnSuccession,
-  succeedInterruptedTurns,
-} from '../lib/chat-turn-succession';
+import { resolveTurnSuccession } from '../lib/chat-turn-succession';
 import { turnMessages } from '../lib/chat-turn-messages';
-import {
-  recordedTurnEnd,
-  withTurnEnd,
-  withoutTurnEnd,
-  type TurnEnds,
-} from '../lib/chat-turn-ends';
-import {
-  isUserTurnBoundary,
-  unacceptedTurnTimerId,
-  unsentPromptErrorId,
-} from '@canopy/agent-transcript/lib/turn-boundary';
-import { preserveSettledTurnTimers } from '../lib/settled-turn-timer-guard';
+import { recordedTurnEnd, withTurnEnd } from '../lib/chat-turn-ends';
+import { isUserTurnBoundary } from '@canopy/agent-transcript/lib/turn-boundary';
 import {
   hasShutdownRecordForTurn,
   recordInterruptedChats,
@@ -512,6 +482,20 @@ import type {
   TranscriptConsumeOptions,
 } from './chat-state-v2-backend';
 import type { CanonicalChatState } from './chat-state-reducer';
+import {
+  autoArchiveOwnerPatch,
+  createChatTurnHandoffCommits,
+  type ChatTurnHandoffCommits,
+} from '@canopy/core-runtime/node/chat/state/services/chat-turn-handoff-commit';
+import {
+  cancelledTurnEnd,
+  provisionalTurnIds,
+  recordUnacceptedTurnEnd,
+  recordUnacceptedTurnEnds,
+  unacceptedTurnMutationId,
+  unsentPromptErrorRow,
+  type UnacceptedTurnEnd,
+} from '@canopy/core-runtime/node/chat/state/services/chat-unaccepted-turn-ends';
 import { ChatScopeDeletingError } from './chat-scope-lifecycle';
 import {
   chatSendAdmissionCheck,
@@ -538,7 +522,6 @@ import {
   type ChatScopeKey,
   type ChatStateCommit,
   type ChatStateStorageDiagnostic,
-  type ChatStateTransactionContext,
   type ChildStreamWritePreparation,
   type PreparedChildStreamCommit,
 } from './chat-state-contracts';
@@ -556,7 +539,6 @@ import {
   type StageVisualDocument,
   type VisualStagingSidecar,
   type VisualStagingTarget,
-  type VisualToolIdentityResolver,
 } from '@canopy/core-runtime/node/chat/storage/chat-visual-contracts';
 import {
   CHAT_ADDRESS_CHANGED_INSTRUCTION_ID,
@@ -569,18 +551,24 @@ import {
 } from './chat-state-construction-gate';
 import {
   buildTabMetadataPatch,
+  countTurns,
+  createProviderEventRuntime,
   eventMutationId,
+  hasPlaceholderChatTitle,
+  initialChatTitle,
   isFreshArchivedStart,
   isNativeVisualToolResultEvent,
   isSamePersistedValue,
-  mergePromptMessages,
-  transcriptState,
+  retiresSupersededPlanExit,
+  settleTurnEnds,
   unacceptedEndRowIds,
+  UNFINISHED_RUNTIME_STATUSES,
   visualResolverForEvent,
 } from '@canopy/core-runtime/node/chat/state/services/provider-event-helpers';
 export {
   createShowVisualToolKeyResolver,
   isNativeVisualToolResultEvent,
+  preserveProviderVisualReferences,
 } from '@canopy/core-runtime/node/chat/state/services/provider-event-helpers';
 
 setTranscriptModelResolver({
@@ -594,59 +582,24 @@ setTranscriptModelResolver({
       : getModelContextWindow(model),
 });
 
-export interface ProviderEventInput extends ChatScopeKey {
-  chatId: string;
-  data: unknown;
-  providerType?:
-    | 'claude'
-    | 'codex'
-    | 'ollama'
-    | 'cursor'
-    | 'copilot'
-    | 'antigravity'
-    | 'opencode';
-  mutationId?: string;
-  source?: 'provider' | 'terminal';
-  turnUserMessageId?: string;
-  explicitStop?: ChatTurnStopIdentity;
-  /**
-   * Set when the event belongs to a turn that runs with the Bot rules: the
-   * user message that opened it. Its latest `[SILENCE]` reply is then marked
-   * silent in this event's own write (BOTS-05).
-   */
-  botTurnOpeningMessageId?: string;
-  /**
-   * Called once the event's commit holds its place in the scope's commit
-   * order. Its producer may then submit its next event without waiting for
-   * this commit to be durable (group commit); see
-   * `lib/session-event-commit-pipeline.ts`.
-   */
-  onCommitQueued?: () => void;
-  /** A command receipt that becomes durable with this event's commit. */
-  commandResult?: ChatMutationOptions['commandResult'];
-  /**
-   * Runs at the event's commit point, after the transaction's mutations are
-   * built and before they publish; a throw publishes nothing. A remote
-   * sender's prompt holds its pairing check here (CAN-7877). Omitted, the
-   * event commits exactly as before.
-   */
-  beforePublish?: () => void;
-}
+const { runtimeForEvent, canFollowSettledProviderTurn } =
+  createProviderEventRuntime({
+    CANOPY_USER_PROMPT_ACCEPTED_EVENT_TYPE,
+    isClaudeChildFrame,
+    isCodexSubagentFollowupEvent,
+    isCodexSubagentTerminalEvent,
+    isPlanHandoffResult,
+    isRootAgentContinuationEvent,
+    isRootTerminalChatEventData,
+    isSetAutoArchiveRequestedEventData,
+    isUserAbortResult,
+  });
 
 export type HookChatCreateOutcome = 'created' | 'already_exists' | 'removed';
 
-/**
- * `applied` committed a canonical change. `activity-only` committed nothing
- * because the event only refreshed runtime activity, yet it is still a live
- * event for chat-event listeners. `not-applied` is a duplicate, stale-turn, or
- * other rejected event that must not be delivered.
- */
 export type ChatTurnOutcome = 'pending' | 'completed' | 'failed' | 'cancelled';
 
-export type ProviderEventIngestOutcome =
-  | 'applied'
-  | 'activity-only'
-  | 'not-applied';
+export type { ProviderEventIngestOutcome } from './provider-event-admission';
 
 export type { ChatPickupVerdict } from './chat-input-delivery-state';
 
@@ -654,23 +607,7 @@ export type { ChatPickupVerdict } from './chat-input-delivery-state';
 // tool admission for the Portal projection.
 export type { ProviderEventIngestResult } from './provider-event-admission';
 
-interface ProviderEventReduction {
-  mutations: ChatCoreMutation[];
-  activityOnly: boolean;
-  canonicalAdmissionRejectionReason?: string;
-  canonicalAdmissionOwnerTurnUserMessageId?: string;
-  shouldResolveInputHistory: boolean;
-  emptyCompletionDiagnostic?: SessionDiagnosticRecord;
-  /** Canonical mode: the receipt turn this root terminal ends; fenced once committed. */
-  rootTerminalTurnId?: string;
-  terminalAttributionAmbiguous?: boolean;
-  /** Interrupted turns this prompt started instead of resuming. */
-  abandonedTurns?: string[];
-  /** Tool occurrences this event's committed blocks map to, for the Portal. */
-  admissionTools: ToolOccurrenceAdmission[];
-  /** A mapping bound stopped the capture; the excess stays preview-only. */
-  admissionLimited: boolean;
-}
+export type { ProviderEventInput };
 
 type ChatStateRepositoryPort = Pick<
   ChatStateV2Repository,
@@ -690,17 +627,6 @@ function proposalChatKey(
   chatId: string,
 ): string {
   return `${scope.projectId}/${scope.worktreeId}/${chatId}`;
-}
-
-/** A new turn retires the tab's waiting non-proposal plan request. */
-function retiresSupersededPlanExit(tab: PersistedChatTab | undefined): boolean {
-  return (
-    tab?.pendingPlanExit !== undefined &&
-    !isPlanProposal({
-      ...tab.pendingPlanExit,
-      source: tab.pendingPlanExit.source ?? tab.trackedPlanSource,
-    })
-  );
 }
 
 /** Retire only the request; revision tracking remains available during work. */
@@ -937,98 +863,7 @@ type ChatCloseBlockReasonChecker = (
 ) => ChatCloseBlockReason;
 
 const ARCHIVE_BACKEND_CACHE_LIMIT = 16;
-/** Longest a streaming chat's persisted runtime.lastActivityAt may lag. */
-const PROVIDER_ACTIVITY_PERSIST_INTERVAL_MS = 10_000;
 const EMPTY_SHOW_VISUAL_TOOL_NAMES: ReadonlySet<string> = new Set();
-
-/** Restores trusted prior refs and strips any ref supplied by parsed data. */
-export function preserveProviderVisualReferences(
-  previousMessages: readonly PersistedChatMessage[],
-  reducedMessages: readonly PersistedChatMessage[],
-): PersistedChatMessage[] {
-  const refsByMessageAndTool = new Map<
-    string,
-    Map<string, PersistedVisualReference>
-  >();
-  for (const message of previousMessages)
-    for (const block of message.blocks) {
-      if (block.type !== 'tool_result' || !block.visualRef) continue;
-      const refs =
-        refsByMessageAndTool.get(message.id) ??
-        new Map<string, PersistedVisualReference>();
-      refs.set(block.toolUseId, block.visualRef);
-      refsByMessageAndTool.set(message.id, refs);
-    }
-  return reducedMessages.map((message) => {
-    let changed = false;
-    const blocks = message.blocks.map((block) => {
-      if (block.type !== 'tool_result') return block;
-      const trustedRef = refsByMessageAndTool
-        .get(message.id)
-        ?.get(block.toolUseId);
-      if (trustedRef) {
-        if (block.visualRef === trustedRef) return block;
-        changed = true;
-        return { ...block, visualRef: trustedRef };
-      }
-      if (!block.visualRef) return block;
-      const { visualRef: _untrusted, ...safe } = block;
-      void _untrusted;
-      changed = true;
-      return safe;
-    });
-    return changed ? { ...message, blocks } : message;
-  });
-}
-
-/** Carries a handoff snapshot on the chat's runtime patch, adding one if absent. */
-/** The tab's Auto-routed models, which the Portal's live timer chip reads. */
-function tabAutoRoutedModels(
-  current: CanonicalChatState,
-  chatId: string,
-): Readonly<Record<string, string>> | undefined {
-  return current.tabsFile.tabs.find((tab) => tab.id === chatId)
-    ?.autoRoutedModels;
-}
-
-function withTurnSnapshot(
-  mutations: ChatCoreMutation[],
-  current: Pick<CanonicalChatState, 'runtimeByChatId'>,
-  chatId: string,
-  snapshot: ChatTurnStateHandoffSnapshot,
-  project: (runtime: ChatRuntimeState) => ChatRuntimeState = (runtime) => ({
-    ...runtime,
-    turn: snapshot.turn,
-  }),
-): void {
-  const index = mutations.findIndex(
-    (mutation) =>
-      mutation.type === 'runtime.patched' && mutation.chatId === chatId,
-  );
-  const existing = index >= 0 ? mutations[index] : undefined;
-  if (existing?.type === 'runtime.patched') {
-    mutations[index] = { ...existing, runtime: project(existing.runtime) };
-    return;
-  }
-  const runtime = current.runtimeByChatId[chatId] ?? {
-    status: 'idle' as const,
-    queuedMessageIds: [],
-  };
-  mutations.push({
-    type: 'runtime.patched',
-    chatId,
-    runtime: project(runtime),
-  });
-}
-
-function initialChatTitle(text: string): string {
-  const firstLine = text
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .find(Boolean);
-  const title = firstLine ?? 'New chat';
-  return title.slice(0, 40) + (title.length > 40 ? '...' : '');
-}
 
 type CreateChatTabCommand = Extract<ChatCommand, { type: 'chat.create_tab' }>;
 
@@ -1305,11 +1140,6 @@ function explicitChatTitle(title: string | undefined): string | undefined {
   return trimmed ? trimmed.slice(0, CHAT_CUSTOM_TITLE_MAX_LENGTH) : undefined;
 }
 
-function hasPlaceholderChatTitle(title: string): boolean {
-  const normalized = title.trim().toLowerCase();
-  return normalized === '' || normalized === 'new chat';
-}
-
 function initialTitleChatKey(scope: ChatScopeKey, chatId: string): string {
   return JSON.stringify([scope.projectId, scope.worktreeId, chatId]);
 }
@@ -1421,36 +1251,6 @@ function tabWithSendModel(
   return next;
 }
 
-function terminalTranscriptTitle(
-  data: Record<string, unknown>,
-): string | undefined {
-  if (
-    data.type !== 'claude_terminal_transcript_sync' ||
-    !Array.isArray(data.messages)
-  ) {
-    return undefined;
-  }
-  for (const candidate of data.messages) {
-    if (!isPersistedChatMessage(candidate) || candidate.role !== 'user') {
-      continue;
-    }
-    const text = candidate.blocks
-      .filter(
-        (
-          block,
-        ): block is Extract<
-          (typeof candidate.blocks)[number],
-          { type: 'text' }
-        > => block.type === 'text',
-      )
-      .map((block) => block.text)
-      .join('')
-      .trim();
-    if (text) return initialChatTitle(text);
-  }
-  return undefined;
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -1498,46 +1298,6 @@ function withTrustedDeliveryFailure(
   const trusted: ChatInputDeliveryEvent = { ...event };
   delete trusted.failure;
   return failure ? { ...trusted, failure } : trusted;
-}
-
-function isOptionalString(value: unknown): value is string | undefined {
-  return value === undefined || typeof value === 'string';
-}
-
-function isChangedFileInfo(value: unknown): value is ChangedFileInfo {
-  if (!isRecord(value)) return false;
-  return (
-    typeof value.path === 'string' &&
-    typeof value.status === 'string' &&
-    [
-      'added',
-      'modified',
-      'deleted',
-      'renamed',
-      'copied',
-      'unmerged',
-      'type-changed',
-      'untracked',
-      'unknown',
-    ].includes(value.status) &&
-    typeof value.insertions === 'number' &&
-    Number.isFinite(value.insertions) &&
-    typeof value.deletions === 'number' &&
-    Number.isFinite(value.deletions) &&
-    isOptionalString(value.previousPath) &&
-    isOptionalString(value.repoId) &&
-    isOptionalString(value.repoName)
-  );
-}
-
-function isTurnDiffTreeRef(value: unknown): value is TurnDiffTreeRef {
-  return (
-    isRecord(value) &&
-    typeof value.startTree === 'string' &&
-    typeof value.endTree === 'string' &&
-    isOptionalString(value.repoId) &&
-    isOptionalString(value.startHeadCommitSha)
-  );
 }
 
 /**
@@ -1721,259 +1481,7 @@ export class WorktreeSetupEndedError extends Error {
   }
 }
 
-const UNFINISHED_RUNTIME_STATUSES: readonly string[] = [
-  'queued',
-  'starting',
-  'streaming',
-  'awaiting_input',
-  'completing',
-];
-
 const WORKTREE_SETUP_FAILED = 'The worktree could not be set up.';
-
-/**
- * The chat's turn ends after a runtime commit: a turn whose runtime settles
- * records how it ended, and a turn that runs again drops its record. A
- * settled runtime that stays settled records nothing, since a terminal
- * runtime no longer names the turn it settled.
- */
-function settleTurnEnds(
-  ends: TurnEnds | undefined,
-  previous: ChatRuntimeState | undefined,
-  next: ChatRuntimeState,
-  turnUserMessageId: string | undefined,
-  endedAt: number,
-): TurnEnds | undefined {
-  if (UNFINISHED_RUNTIME_STATUSES.includes(next.status)) {
-    return next.activeTurn
-      ? withoutTurnEnd(ends, next.activeTurn.userMessageId)
-      : ends;
-  }
-  const outcome =
-    next.status === 'completed' ||
-    next.status === 'failed' ||
-    next.status === 'cancelled'
-      ? next.status
-      : undefined;
-  if (!outcome || !turnUserMessageId) return ends;
-  const settles =
-    previous === undefined ||
-    !['completed', 'failed', 'cancelled'].includes(previous.status) ||
-    (previous.activeTurn?.userMessageId === turnUserMessageId &&
-      previous.status !== outcome);
-  return settles
-    ? withTurnEnd(ends, turnUserMessageId, outcome, endedAt)
-    : ends;
-}
-
-/**
- * The chat's turn ends as a canonical snapshot places them: each `turn.ended`
- * effect records how its turn ended, and the turn that runs drops its
- * record. The canonical reducer owns turn ends, so these records follow its
- * outbox rather than a runtime status change; only an empty completion,
- * which the runtime fails, records `failed` for a completed end.
- */
-function recordSnapshotTurnEnds(
-  mutations: ChatCoreMutation[],
-  current: CanonicalChatState,
-  chatId: string,
-  snapshot: ChatTurnStateHandoffSnapshot,
-  now: number,
-): void {
-  const tab = current.tabsFile.tabs.find(
-    (candidate) => candidate.id === chatId,
-  );
-  if (!tab) return;
-  const records = new Map<string, ChatTurnRecord>();
-  for (const record of [
-    ...(snapshot.turnRecords ?? []),
-    snapshot.turn.lastEnded,
-    snapshot.turn.current,
-  ])
-    if (record) records.set(record.id, record);
-  // This commit's own runtime and turn ends, when it writes them, are newer.
-  let runtime = current.runtimeByChatId[chatId];
-  let recorded = tab.turnEnds;
-  for (const mutation of mutations)
-    if (mutation.type === 'runtime.patched' && mutation.chatId === chatId)
-      runtime = mutation.runtime;
-    else if (
-      mutation.type === 'tab.metadata_patched' &&
-      mutation.tabId === chatId &&
-      'turnEnds' in mutation.patch
-    )
-      recorded = mutation.patch.turnEnds ?? undefined;
-  const empty = emptyCompletionTurn(runtime);
-  let ends = recorded;
-  for (const effect of snapshot.effects ?? []) {
-    if (effect.type !== 'turn.ended') continue;
-    const record = records.get(effect.turnId);
-    if (record?.userMessageId === undefined) continue;
-    ends = withTurnEnd(
-      ends,
-      record.userMessageId,
-      effect.outcome === 'completed' && record.userMessageId === empty
-        ? 'failed'
-        : effect.outcome,
-      record.endedAtMs ?? now,
-      tab.trackedPlanImplementation?.userMessageId,
-    );
-  }
-  const running = snapshot.turn.current?.userMessageId;
-  if (running !== undefined) ends = withoutTurnEnd(ends, running);
-  if (ends !== recorded)
-    mutations.push({
-      type: 'tab.metadata_patched',
-      tabId: chatId,
-      patch: { turnEnds: ends ?? null },
-    });
-  const inputIds = { ...tab.rootTurnInputIds };
-  for (const record of Array.from(records.values()))
-    if (record.inputIds !== undefined || record.userMessageId === undefined)
-      inputIds[record.id] = [...(record.inputIds ?? [])];
-  if (!sameChatStateValue(tab.rootTurnInputIds, inputIds))
-    mutations.push({
-      type: 'tab.metadata_patched',
-      tabId: chatId,
-      patch: { rootTurnInputIds: inputIds },
-    });
-}
-
-/**
- * The owner a marker write records (CAN-6014): setting the marker takes the
- * turn running now, or none while the chat is idle, which the next turn then
- * adopts; clearing it clears its owner.
- */
-function autoArchiveOwnerPatch(
-  autoArchive: boolean | null | undefined,
-  turn: PersistedChatTurnState | undefined,
-): Pick<ChatTabMetadataPatch, 'autoArchiveTurnId'> {
-  if (autoArchive === undefined) return {};
-  return { autoArchiveTurnId: (autoArchive && turn?.current?.id) || null };
-}
-
-/**
- * Settles the auto-archive marker's one-turn lifetime as a turn-state commit
- * lands (CAN-6014). A marker without an owner, set while the chat was idle or
- * written by a hook chat or before owners existed, is adopted by the first
- * turn this commit starts, else the turn it runs. Any turn that
- * starts after the owner drops its marker, even one that also ends in this
- * commit, and the owner ending without completing drops it too.
- */
-function settleAutoArchiveOwner(
-  mutations: ChatCoreMutation[],
-  current: CanonicalChatState,
-  chatId: string,
-  snapshot: ChatTurnStateHandoffSnapshot,
-): void {
-  // The tab as this commit leaves it: a tab it restores or creates, then its
-  // own patches, are newer than the stored tab.
-  const tab = current.tabsFile.tabs.find(
-    (candidate) => candidate.id === chatId,
-  );
-  let marked = tab?.autoArchive === true;
-  let owner = tab?.autoArchiveTurnId;
-  for (const mutation of mutations)
-    if (mutation.type === 'tab.created' && mutation.tab.id === chatId) {
-      marked = mutation.tab.autoArchive === true;
-      owner = mutation.tab.autoArchiveTurnId;
-    } else if (
-      mutation.type === 'tab.metadata_patched' &&
-      mutation.tabId === chatId
-    ) {
-      if ('autoArchive' in mutation.patch)
-        marked = mutation.patch.autoArchive === true;
-      if ('autoArchiveTurnId' in mutation.patch)
-        owner = mutation.patch.autoArchiveTurnId ?? undefined;
-    }
-  if (!marked) {
-    if (owner !== undefined)
-      mutations.push({
-        type: 'tab.metadata_patched',
-        tabId: chatId,
-        patch: { autoArchiveTurnId: null },
-      });
-    return;
-  }
-  const ended = new Map<string, string>();
-  for (const effect of snapshot.effects ?? [])
-    if (effect.type === 'turn.ended') ended.set(effect.turnId, effect.outcome);
-  const starts: string[] = [];
-  for (const entry of snapshot.lifecycle ?? [])
-    if (entry.transition === 'start' && !starts.includes(entry.turnId))
-      starts.push(entry.turnId);
-  const running = snapshot.turn.current?.id;
-  // Never the turn that just ended: a marker set while idle is for the next.
-  const adopted = owner ?? starts[0] ?? running;
-  // Starts before the owner's are older turns; an owner from an earlier
-  // commit precedes them all.
-  const newerStart =
-    adopted !== undefined &&
-    starts.slice(starts.indexOf(adopted) + 1).some((id) => id !== adopted);
-  const endedUnfinished =
-    adopted !== undefined &&
-    ended.has(adopted) &&
-    ended.get(adopted) !== 'completed';
-  if (
-    endedUnfinished ||
-    newerStart ||
-    (running !== undefined && adopted !== running)
-  )
-    mutations.push({
-      type: 'tab.metadata_patched',
-      tabId: chatId,
-      patch: { autoArchive: null, autoArchiveTurnId: null },
-    });
-  else if (adopted !== owner)
-    mutations.push({
-      type: 'tab.metadata_patched',
-      tabId: chatId,
-      patch: { autoArchiveTurnId: adopted },
-    });
-}
-
-/** The turn the runtime holds as an empty completion, which failed. */
-function emptyCompletionTurn(
-  runtime: ChatRuntimeState | undefined,
-): string | undefined {
-  return runtime?.error?.code === 'empty_completion'
-    ? runtime.emptyCompletionRecovery?.turnUserMessageId
-    : undefined;
-}
-
-/**
- * A provider can complete a turn without output, which fails it, and its
- * late output recovers it. Either can follow the turn's canonical end, so
- * the end it recorded follows the runtime.
- */
-function reclassifyEmptyCompletionEnd(
-  ends: TurnEnds | undefined,
-  previous: ChatRuntimeState | undefined,
-  next: ChatRuntimeState,
-  turnUserMessageId: string | undefined,
-): TurnEnds | undefined {
-  const emptied = emptyCompletionTurn(next);
-  const recovered =
-    emptied === undefined &&
-    next.status === 'completed' &&
-    turnUserMessageId !== undefined &&
-    emptyCompletionTurn(previous) === turnUserMessageId
-      ? turnUserMessageId
-      : undefined;
-  const id = emptied ?? recovered;
-  if (
-    id === undefined ||
-    !ends ||
-    recordedTurnEnd(ends, id) !== (emptied ? 'completed' : 'failed')
-  )
-    return ends;
-  return withTurnEnd(
-    ends,
-    id,
-    emptied ? 'failed' : 'completed',
-    ends[id].endedAt,
-  );
-}
 
 const UNACCEPTED_TURN_END_RETRIES = 8;
 
@@ -1999,233 +1507,6 @@ function promptTextDigest(message: PersistedChatMessage): string | undefined {
   }
   const reference = texts.length === 1 ? texts[0]?.textRef : undefined;
   return reference?.encoding === 'utf-8' ? reference.sha256 : undefined;
-}
-
-/** How a queue cancel ends its turn: failed, with the reason, when kept. */
-function cancelledTurnEnd(mutation: {
-  keepPromptAsFailed?: true;
-  lastErrorMessage?: string;
-}): ['cancelled' | 'failed', string] {
-  return mutation.keepPromptAsFailed
-    ? ['failed', mutation.lastErrorMessage ?? 'Failed']
-    : ['cancelled', 'Cancelled'];
-}
-
-function recordUnacceptedTurnEnd(
-  tab: PersistedChatTab,
-  userMessageId: string,
-  outcome: 'cancelled' | 'failed',
-  endedAt: number,
-): ChatCoreMutation {
-  return {
-    type: 'tab.metadata_patched',
-    tabId: tab.id,
-    patch: {
-      ...(tab.trackedPlanImplementation?.userMessageId === userMessageId
-        ? {
-            turnEnds: withTurnEnd(
-              tab.turnEnds,
-              userMessageId,
-              outcome,
-              endedAt,
-              tab.lastAcceptedUserMessageId,
-            ),
-          }
-        : {}),
-      unacceptedTurnEnds: {
-        ...tab.unacceptedTurnEnds,
-        [userMessageId]: outcome,
-      },
-    },
-  };
-}
-
-/** The sentence the window showed for a prompt that was never sent. */
-function unsentPromptErrorRow(
-  chatId: string,
-  userMessageId: string,
-  reason: string,
-  timestamp: number,
-  afterMessageId = userMessageId,
-): ChatCoreMutation {
-  return {
-    type: 'message.upserted',
-    chatId,
-    afterMessageId,
-    message: {
-      id: unsentPromptErrorId(userMessageId),
-      role: 'system',
-      timestamp,
-      blocks: [{ type: 'text', text: reason }],
-    },
-  };
-}
-
-function closeUnacceptedTurnTimer(
-  tab: PersistedChatTab,
-  userMessageId: string,
-  startedAt: number,
-  completedAt: number,
-): ChatCoreMutation[] {
-  const promptIndex = tab.messages.findIndex(
-    (message) => message.id === userMessageId,
-  );
-  if (promptIndex < 0) return [];
-  const after = tab.messages.slice(promptIndex + 1);
-  const nextPrompt = after.findIndex(isUserTurnBoundary);
-  const turn = nextPrompt < 0 ? after : after.slice(0, nextPrompt);
-  const timed = turn.filter((message) =>
-    message.blocks.some((block) => block.type === 'turn_timer'),
-  );
-  if (timed.length === 0)
-    return [
-      {
-        type: 'message.upserted',
-        chatId: tab.id,
-        afterMessageId: userMessageId,
-        message: {
-          id: unacceptedTurnTimerId(userMessageId),
-          role: 'system',
-          timestamp: completedAt,
-          blocks: [{ type: 'turn_timer', startedAt, completedAt }],
-        },
-      },
-    ];
-  return closeOpenPersistedTurnTimers(timed, completedAt)
-    .filter((message, index) => message !== timed[index])
-    .map((message) => ({
-      type: 'message.upserted',
-      chatId: tab.id,
-      message,
-    }));
-}
-
-interface UnacceptedTurnEnd {
-  readonly userMessageId: string;
-  readonly startedAt: number;
-  readonly outcome: 'cancelled' | 'failed';
-  readonly reason: string;
-}
-
-/**
- * Records, in order, how turns no provider accepted ended: on their chat
- * (`unacceptedTurnEnds`, which turnOutcome reports, and with the time they
- * ended among its `turnEnds`, so a chat's latest end can be ordered),
- * closing each turn's timer in the transcript, and, while no other turn runs
- * the chat, in the chat's runtime, which then describes the last of them. Returns the chat
- * mutations and the runtime they leave, `runtime` itself when it is kept.
- */
-function recordUnacceptedTurnEnds(
-  tab: PersistedChatTab,
-  runtime: ChatRuntimeState | undefined,
-  ends: readonly UnacceptedTurnEnd[],
-  occurredAt: number,
-): { mutations: ChatCoreMutation[]; runtime: ChatRuntimeState | undefined } {
-  const unacceptedTurnEnds = { ...tab.unacceptedTurnEnds };
-  let turnEnds = tab.turnEnds;
-  const timers: ChatCoreMutation[] = [];
-  let ended = runtime;
-  for (const end of ends) {
-    unacceptedTurnEnds[end.userMessageId] = end.outcome;
-    // Keeps the last accepted end, which the chat's latest end is ordered
-    // against.
-    turnEnds = withTurnEnd(
-      turnEnds,
-      end.userMessageId,
-      end.outcome,
-      occurredAt,
-      tab.trackedPlanImplementation?.userMessageId ??
-        tab.lastAcceptedUserMessageId,
-    );
-    timers.push(
-      ...closeUnacceptedTurnTimer(
-        tab,
-        end.userMessageId,
-        end.startedAt,
-        occurredAt,
-      ),
-    );
-    if (
-      ended !== undefined &&
-      UNFINISHED_RUNTIME_STATUSES.includes(ended.status) &&
-      ended.activeTurn?.userMessageId !== end.userMessageId
-    )
-      continue;
-    ended = {
-      status: end.outcome,
-      queuedMessageIds: ended?.queuedMessageIds ?? [],
-      ...(ended?.queuedMessages
-        ? { queuedMessages: ended.queuedMessages }
-        : {}),
-      // The canonical turn state never saw this turn; keep it as it was.
-      ...(ended?.turn !== undefined ? { turn: ended.turn } : {}),
-      activeTurn: {
-        userMessageId: end.userMessageId,
-        startedAt: end.startedAt,
-      },
-      lastActivityAt: occurredAt,
-      ...(end.outcome === 'failed'
-        ? {
-            error: {
-              code: 'provider_error' as const,
-              message: end.reason,
-              retryable: true,
-              occurredAt: new Date(occurredAt).toISOString(),
-            },
-          }
-        : {}),
-    };
-  }
-  return {
-    mutations: [
-      {
-        type: 'tab.metadata_patched',
-        tabId: tab.id,
-        patch: { unacceptedTurnEnds, turnEnds },
-      },
-      ...timers,
-    ],
-    runtime: ended,
-  };
-}
-
-function unacceptedTurnMutationId(
-  target: { chatId: string; userMessageId: string },
-  outcome: 'cancelled' | 'failed',
-): string {
-  return `${target.chatId}:${target.userMessageId}:unaccepted:${outcome}`;
-}
-
-/**
- * The user messages of a chat whose transcript position does not mark the
- * start of a turn yet: queued sends, and the queued send the chat queue is
- * `dispatching` until its provider accepts it, which the chat persists before
- * its prompt event moves it to its dispatch position; and sends that ended
- * before any provider accepted them.
- */
-function provisionalTurnIds(
-  state: CanonicalChatState,
-  chatId: string,
-  dispatching: string | undefined,
-): ReadonlySet<string> {
-  const tab =
-    state.tabsFile.tabs.find((candidate) => candidate.id === chatId) ??
-    state.archivesFile.archived.find((entry) => entry.tab.id === chatId)?.tab;
-  const runtime = state.runtimeByChatId[chatId];
-  const ids = new Set<string>([
-    ...Object.keys(tab?.unacceptedTurnEnds ?? {}),
-    ...(runtime?.queuedMessageIds ?? []),
-    ...(runtime?.queuedMessages ?? []).map(
-      (message) => message.request.userMessageId,
-    ),
-  ]);
-  if (
-    dispatching !== undefined &&
-    dispatching !== tab?.lastAcceptedUserMessageId
-  ) {
-    ids.add(dispatching);
-  }
-  return ids;
 }
 
 /** A chat's default approval mode and the settings revision it was read at. */
@@ -2660,34 +1941,6 @@ function settleRefusedAgentInput(
 }
 
 /**
- * Whether two chat state values hold the same JSON data. Unlike
- * `isDeepStrictEqual` it ignores prototypes: chat state views share stored
- * values with the store and copy others, so a caller's value and the stored
- * one can come from different realms (Jest's `structuredClone` does), and a
- * tab whose transcript a read didn't select carries its own prototype
- * (CAN-10236). For JSON data only: it compares own enumerable string keys,
- * so `Date`, `Map` and `Set` values all compare equal.
- */
-function sameChatStateValue(a: unknown, b: unknown): boolean {
-  if (Object.is(a, b)) return true;
-  if (Array.isArray(a) || Array.isArray(b)) {
-    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length)
-      return false;
-    return a.every((item: unknown, index) =>
-      sameChatStateValue(item, b[index]),
-    );
-  }
-  if (!isRecord(a) || !isRecord(b)) return false;
-  const keys = Object.keys(a);
-  if (keys.length !== Object.keys(b).length) return false;
-  return keys.every(
-    (key) =>
-      Object.prototype.hasOwnProperty.call(b, key) &&
-      sameChatStateValue(a[key], b[key]),
-  );
-}
-
-/**
  * The metadata fields `next` changed from `tab`, as a patch (`null` removes
  * one), or undefined when it changed a field a patch can't carry.
  */
@@ -2921,22 +2174,6 @@ function restoreUserMessage(
   };
 }
 
-/** Whether a provider runtime patch only advances a recent activity time. */
-function isRecentActivityOnlyRuntime(
-  current: ChatRuntimeState | undefined,
-  next: ChatRuntimeState,
-  now: number,
-): boolean {
-  if (!current) return false;
-  const { lastActivityAt: currentActivityAt, ...currentRest } = current;
-  const { lastActivityAt: _nextActivityAt, ...nextRest } = next;
-  void _nextActivityAt;
-  return (
-    isSamePersistedValue(currentRest, nextRest) &&
-    now - (currentActivityAt ?? 0) < PROVIDER_ACTIVITY_PERSIST_INTERVAL_MS
-  );
-}
-
 function removeAdmittingRuntimeEntry(
   runtime: ChatRuntimeState | undefined,
   userMessageId: string,
@@ -2956,654 +2193,6 @@ function removeAdmittingRuntimeEntry(
   return queuedMessages.length > 0
     ? { ...runtimeWithoutQueuedMessages, queuedMessages }
     : runtimeWithoutQueuedMessages;
-}
-
-/**
- * The runtime after one provider event. A chat's automatic retry state
- * (CAN-7735) is written only by the retry service, so every runtime this
- * builds keeps the stored value.
- */
-function runtimeForEvent(
-  current: ChatRuntimeState | undefined,
-  data: unknown,
-  now: number,
-  turnUserMessageId?: string,
-  codexRootThreadId?: string,
-  turnHasVisibleOutput?: boolean,
-): ChatRuntimeState {
-  const next = reduceRuntimeForEvent(
-    current,
-    data,
-    now,
-    turnUserMessageId,
-    codexRootThreadId,
-    turnHasVisibleOutput,
-  );
-  const transientRetry = current?.transientRetry;
-  return transientRetry && next.transientRetry === undefined
-    ? { ...next, transientRetry }
-    : next;
-}
-
-function reduceRuntimeForEvent(
-  current: ChatRuntimeState | undefined,
-  data: unknown,
-  now: number,
-  turnUserMessageId?: string,
-  codexRootThreadId?: string,
-  turnHasVisibleOutput?: boolean,
-): ChatRuntimeState {
-  const base: ChatRuntimeState = current ?? {
-    status: 'idle',
-    queuedMessageIds: [],
-  };
-  if (!isRecord(data)) return { ...base, lastActivityAt: now };
-  const eventTurnUserMessageId =
-    typeof data.canopy_turn_user_message_id === 'string'
-      ? data.canopy_turn_user_message_id
-      : undefined;
-  const effectiveTurnUserMessageId =
-    turnUserMessageId ?? eventTurnUserMessageId;
-  const activeTurn =
-    base.activeTurn ??
-    (effectiveTurnUserMessageId
-      ? { userMessageId: effectiveTurnUserMessageId, startedAt: now }
-      : undefined);
-  const settledTurnRevival =
-    ['completed', 'failed', 'cancelled', 'interrupted'].includes(base.status) &&
-    isSettledProviderTurnRevival(data, turnUserMessageId);
-  if (
-    ['completed', 'failed', 'cancelled', 'interrupted'].includes(base.status) &&
-    isClaudeChildFrame(data)
-  ) {
-    return base;
-  }
-  const buildEmptyCompletionRuntime = (): ChatRuntimeState | null => {
-    if (!effectiveTurnUserMessageId || turnHasVisibleOutput !== false) {
-      return null;
-    }
-    // The Claude CLI ran this command itself and never called the model, so
-    // no output is missing: `/clear` prints nothing (CAN-6416).
-    if (data.type === 'result' && typeof data.local_command === 'string') {
-      return null;
-    }
-    const sessionId =
-      typeof data.session_id === 'string'
-        ? data.session_id
-        : activeTurn?.sessionId;
-    return {
-      status: 'failed',
-      activeTurn: {
-        ...(activeTurn ?? {
-          userMessageId: effectiveTurnUserMessageId,
-          startedAt: now,
-        }),
-        ...(sessionId ? { sessionId } : {}),
-      },
-      queuedMessageIds: base.queuedMessageIds,
-      ...(base.queuedMessages ? { queuedMessages: base.queuedMessages } : {}),
-      lastActivityAt: now,
-      error: {
-        code: 'empty_completion',
-        message:
-          'The provider completed this turn without returning any output.',
-        retryable: true,
-        occurredAt: new Date(now).toISOString(),
-      },
-      emptyCompletionRecovery: {
-        turnUserMessageId: effectiveTurnUserMessageId,
-        detectedAt: now,
-        automaticRetryAllowed: false,
-      },
-    };
-  };
-  const recoversEmptyCompletion =
-    base.error?.code === 'empty_completion' &&
-    base.emptyCompletionRecovery?.turnUserMessageId ===
-      effectiveTurnUserMessageId &&
-    !settledTurnRevival &&
-    turnHasVisibleOutput === true;
-  if (
-    recoversEmptyCompletion &&
-    !isRootTerminalChatEventData(data, codexRootThreadId)
-  ) {
-    return {
-      status: 'completed',
-      queuedMessageIds: base.queuedMessageIds,
-      ...(base.queuedMessages ? { queuedMessages: base.queuedMessages } : {}),
-      lastActivityAt: now,
-    };
-  }
-  const retainsEmptyCompletion =
-    base.error?.code === 'empty_completion' &&
-    base.emptyCompletionRecovery?.turnUserMessageId ===
-      effectiveTurnUserMessageId &&
-    !settledTurnRevival &&
-    turnHasVisibleOutput === false;
-  if (
-    retainsEmptyCompletion &&
-    !isRootTerminalChatEventData(data, codexRootThreadId)
-  ) {
-    return { ...base, lastActivityAt: now };
-  }
-  if (data.type === 'codex' && isRecord(data.event)) {
-    const eventType = data.event.type;
-    const item = isRecord(data.event.item) ? data.event.item : undefined;
-    if (
-      ['completed', 'failed', 'cancelled', 'interrupted'].includes(
-        base.status,
-      ) &&
-      isCodexSubagentFollowupEvent(data, codexRootThreadId)
-    ) {
-      return { ...base, lastActivityAt: now };
-    }
-    if (
-      ['completed', 'failed', 'cancelled', 'interrupted'].includes(
-        base.status,
-      ) &&
-      (eventType === 'item.started' ||
-        eventType === 'item.updated' ||
-        eventType === 'item.completed') &&
-      item?.type === 'agent_message' &&
-      item.delivery === 'async'
-    ) {
-      return { ...base, lastActivityAt: now };
-    }
-    if (eventType === 'turn.started') {
-      return {
-        ...base,
-        status: 'streaming',
-        ...(activeTurn ? { activeTurn } : {}),
-        lastActivityAt: now,
-      };
-    }
-    if (
-      eventType === 'turn.completed' &&
-      !isCodexSubagentTerminalEvent(data, codexRootThreadId)
-    ) {
-      // A stop can tear the session down before its terminal result, so the
-      // interrupted completion itself must settle the turn as cancelled.
-      if (data.event.status === 'interrupted') {
-        return {
-          status: 'cancelled',
-          queuedMessageIds: base.queuedMessageIds,
-          ...(base.queuedMessages
-            ? { queuedMessages: base.queuedMessages }
-            : {}),
-          lastActivityAt: now,
-        };
-      }
-      return (
-        buildEmptyCompletionRuntime() ?? {
-          status: 'completed',
-          queuedMessageIds: base.queuedMessageIds,
-          ...(base.queuedMessages
-            ? { queuedMessages: base.queuedMessages }
-            : {}),
-          lastActivityAt: now,
-        }
-      );
-    }
-    if (
-      (eventType === 'turn.failed' || eventType === 'error') &&
-      !isCodexSubagentTerminalEvent(data, codexRootThreadId)
-    ) {
-      return {
-        status: 'failed',
-        queuedMessageIds: base.queuedMessageIds,
-        ...(base.queuedMessages ? { queuedMessages: base.queuedMessages } : {}),
-        lastActivityAt: now,
-        error: {
-          code: 'provider_error',
-          message:
-            typeof data.event.message === 'string'
-              ? data.event.message
-              : isRecord(data.event.error) &&
-                  typeof data.event.error.message === 'string'
-                ? data.event.error.message
-                : 'Codex turn failed',
-          retryable: true,
-          occurredAt: new Date(now).toISOString(),
-        },
-      };
-    }
-    return {
-      ...base,
-      status: 'streaming',
-      ...(activeTurn ? { activeTurn } : {}),
-      lastActivityAt: now,
-    };
-  }
-  if (isRootTerminalChatEventData(data, codexRootThreadId)) {
-    // A plan handed to review ends its turn by an abort, which may leave no
-    // visible output; the turn still did its work.
-    const planHandoff = isPlanHandoffResult(data);
-    const cancelled =
-      !planHandoff &&
-      (isUserAbortResult(data) ||
-        (data.type === 'result' &&
-          typeof data.result === 'string' &&
-          /^(?:(?:turn )?cancel(?:l)?ed|interrupted by user|aborted by user|session aborted|session ended)$/i.test(
-            data.result.trim(),
-          )));
-    const failed =
-      !planHandoff &&
-      !cancelled &&
-      (data.type === 'error' ||
-        (data.type === 'result' && data.is_error === true));
-    if (!planHandoff && !cancelled && !failed) {
-      const emptyCompletionRuntime = buildEmptyCompletionRuntime();
-      if (emptyCompletionRuntime) return emptyCompletionRuntime;
-    }
-    return {
-      status: cancelled ? 'cancelled' : failed ? 'failed' : 'completed',
-      queuedMessageIds: base.queuedMessageIds,
-      ...(base.queuedMessages ? { queuedMessages: base.queuedMessages } : {}),
-      lastActivityAt: now,
-      ...(failed
-        ? {
-            error: {
-              code: 'provider_error' as const,
-              message:
-                typeof data.error === 'string'
-                  ? data.error
-                  : data.type === 'result'
-                    ? claudeResultErrorMessage(data)
-                    : 'Provider turn failed',
-              retryable: true,
-              occurredAt: new Date(now).toISOString(),
-            },
-          }
-        : {}),
-    };
-  }
-  if (data.type === CANOPY_USER_PROMPT_ACCEPTED_EVENT_TYPE) {
-    // Every dispatch commits its prompt (`starting`) before the host records
-    // acceptance, so a turn that is already completed, failed or cancelled
-    // here ended while its prompt was being handed over: the provider failed
-    // to start (an MCP proxy port held by another instance, a spawn or
-    // authentication failure) or Stop won the race. Acceptance is host
-    // bookkeeping, not provider activity, and must not reopen that turn as a
-    // live one nothing will ever settle. An `interrupted` turn (restart
-    // recovery) can still be redispatched under its original prompt.
-    if (['completed', 'failed', 'cancelled'].includes(base.status)) {
-      return { ...base, lastActivityAt: now };
-    }
-    return {
-      ...base,
-      status: 'streaming',
-      ...(activeTurn ? { activeTurn } : {}),
-      lastActivityAt: now,
-    };
-  }
-  if (data.type === 'canopy_user_prompt') {
-    const committedPromptQueueIds = new Set(
-      (base.queuedMessages ?? [])
-        .filter(
-          (message) =>
-            message.request.userMessageId === effectiveTurnUserMessageId,
-        )
-        .map(({ id }) => id),
-    );
-    const queuedMessageIds = base.queuedMessageIds.filter(
-      (id) => !committedPromptQueueIds.has(id),
-    );
-    const queuedMessages = (base.queuedMessages ?? []).filter(
-      (message) => message.request.userMessageId !== effectiveTurnUserMessageId,
-    );
-    const promptTurn =
-      turnUserMessageId && base.activeTurn?.userMessageId !== turnUserMessageId
-        ? { userMessageId: turnUserMessageId, startedAt: now }
-        : activeTurn;
-    const sessionId =
-      typeof data.session_id === 'string'
-        ? data.session_id
-        : promptTurn?.sessionId;
-    return {
-      status: 'starting',
-      queuedMessageIds,
-      ...(base.queuedMessages ? { queuedMessages } : {}),
-      ...(base.steeringCapabilities
-        ? { steeringCapabilities: base.steeringCapabilities }
-        : {}),
-      ...(promptTurn
-        ? {
-            activeTurn: {
-              ...promptTurn,
-              ...(sessionId ? { sessionId } : {}),
-            },
-          }
-        : {}),
-      lastActivityAt: now,
-    };
-  }
-  if (
-    canFollowSettledProviderTurn(
-      data,
-      turnUserMessageId,
-      base.activeTurn?.userMessageId,
-      codexRootThreadId,
-    ) ||
-    (['completed', 'failed', 'cancelled', 'interrupted'].includes(
-      base.status,
-    ) &&
-      !settledTurnRevival)
-  ) {
-    return { ...base, lastActivityAt: now };
-  }
-  const sessionId =
-    typeof data.session_id === 'string'
-      ? data.session_id
-      : activeTurn?.sessionId;
-  const {
-    error: _settledError,
-    emptyCompletionRecovery: _emptyCompletionRecovery,
-    ...activeBase
-  } = base;
-  void _settledError;
-  void _emptyCompletionRecovery;
-  return {
-    ...activeBase,
-    status: 'streaming',
-    ...(activeTurn
-      ? { activeTurn: { ...activeTurn, ...(sessionId ? { sessionId } : {}) } }
-      : {}),
-    lastActivityAt: now,
-  };
-}
-
-function hasVisibleTurnOutput(
-  messages: PersistedChatMessage[],
-  turnUserMessageId: string,
-  turnDiff: NonNullable<PersistedChatTab['turnDiffs']>[string] | undefined,
-): boolean {
-  const userIndex = messages.findIndex(
-    (message) => message.id === turnUserMessageId && message.role === 'user',
-  );
-  if (userIndex < 0) return true;
-  if (turnDiff && turnDiff.files.length > 0) return true;
-
-  return messages.slice(userIndex + 1).some((message) => {
-    if (message.role !== 'user' && (message.attachmentPaths?.length ?? 0) > 0) {
-      return true;
-    }
-    return message.blocks.some((block) => {
-      switch (block.type) {
-        case 'text':
-        case 'thinking':
-          return message.role !== 'user' && block.text.trim().length > 0;
-        case 'tool_result':
-        case 'codex_agent_call':
-          return true;
-        case 'file_references':
-          return message.role !== 'user' && block.references.length > 0;
-        case 'image':
-          return (
-            message.role !== 'user' &&
-            (block.path.length > 0 || Boolean(block.dataUrl))
-          );
-        default:
-          return false;
-      }
-    });
-  });
-}
-
-function applyTrustedEventMetadata(
-  tab: PersistedChatTab,
-  data: Record<string, unknown>,
-  now: number,
-): PersistedChatTab {
-  if (data.canopy_fork_model_context === 'fresh' && tab.forkedFrom) {
-    return {
-      ...tab,
-      forkedFrom: { ...tab.forkedFrom, modelContext: 'fresh' },
-    };
-  }
-  if (
-    data.type === 'org_memory_used' &&
-    data.localChatId === tab.id &&
-    typeof data.localMessageId === 'string' &&
-    tab.messages.some(
-      (message) =>
-        message.id === data.localMessageId && message.role === 'user',
-    )
-  ) {
-    const memory = normalizeOrgMemoryTurn(data);
-    if (memory) {
-      return {
-        ...tab,
-        memoryByMessageId: {
-          ...tab.memoryByMessageId,
-          [data.localMessageId]: memory,
-        },
-      };
-    }
-  }
-  if (data.type === 'claude_terminal_transcript_sync') {
-    tab = settleTerminalAgentImports(
-      tab,
-      Array.isArray(data.messages)
-        ? data.messages.filter(isPersistedChatMessage)
-        : [],
-      now,
-    );
-    const settingsSync = isRecord(data.settingsSync) ? data.settingsSync : {};
-    const model =
-      typeof settingsSync.model === 'string' && settingsSync.model.length > 0
-        ? settingsSync.model
-        : undefined;
-    const turnDiffs = readTerminalTurnDiffs(data.turnDiffs);
-    return {
-      ...tab,
-      ...(model ? { model, providerType: 'claude' as const } : {}),
-      ...(typeof settingsSync.planMode === 'boolean'
-        ? { planMode: settingsSync.planMode }
-        : {}),
-      ...(turnDiffs ? { turnDiffs: { ...tab.turnDiffs, ...turnDiffs } } : {}),
-    };
-  }
-  if (
-    data.type === 'turn_diff' &&
-    typeof data.userMessageId === 'string' &&
-    Array.isArray(data.files) &&
-    data.files.every(isChangedFileInfo) &&
-    typeof data.totalInsertions === 'number' &&
-    typeof data.totalDeletions === 'number' &&
-    typeof data.capturedAt === 'number'
-  ) {
-    return {
-      ...tab,
-      turnDiffs: {
-        ...tab.turnDiffs,
-        [data.userMessageId]: {
-          files: data.files,
-          totalInsertions: data.totalInsertions,
-          totalDeletions: data.totalDeletions,
-          capturedAt: data.capturedAt,
-          ...(Array.isArray(data.treeRefs) &&
-          data.treeRefs.every(isTurnDiffTreeRef)
-            ? { treeRefs: data.treeRefs }
-            : {}),
-        },
-      },
-    };
-  }
-  if (isSetAutoArchiveRequestedEventData(data)) {
-    return {
-      ...tab,
-      autoArchive: data.enabled ? true : undefined,
-    };
-  }
-  if (data.type === CANOPY_USER_PROMPT_ACCEPTED_EVENT_TYPE) {
-    const acceptedId =
-      typeof data.canopy_turn_user_message_id === 'string'
-        ? data.canopy_turn_user_message_id
-        : undefined;
-    const acceptedTab: PersistedChatTab = {
-      ...tab,
-      ...(acceptedId ? { lastAcceptedUserMessageId: acceptedId } : {}),
-    };
-    if (isInputLedger(tab.inputDelivery)) {
-      acceptedTab.inputDelivery = {
-        ...tab.inputDelivery,
-        rows: tab.inputDelivery.rows.map((row) =>
-          row.id === data.canopy_turn_user_message_id &&
-          // A queued row's turn consumed the queue's only copy of the input.
-          (row.payload.agentSenderProvenance || row.state === 'queued')
-            ? { ...row, state: 'picked-up', revision: row.revision + 1 }
-            : row,
-        ),
-      };
-    }
-    if (acceptedId && tab.unacceptedTurnEnds?.[acceptedId]) {
-      const ends = { ...tab.unacceptedTurnEnds };
-      delete ends[acceptedId];
-      if (Object.keys(ends).length > 0) acceptedTab.unacceptedTurnEnds = ends;
-      else delete acceptedTab.unacceptedTurnEnds;
-    }
-    // The accepted turn's own limit can be committed before its acceptance;
-    // only a notice of an earlier interruption ends (CAN-8555 I3).
-    if (
-      usageLimitInterruptionEndedByTurn(
-        tab.llmProviderUsageLimitBanner?.interruptedTurnId,
-        acceptedId,
-      )
-    ) {
-      delete acceptedTab.llmProviderUsageLimitBanner;
-      delete acceptedTab.dismissedLlmProviderUsageLimitBannerKey;
-    }
-    delete acceptedTab.claudeUsageLimitBanner;
-    delete acceptedTab.dismissedClaudeUsageLimitBannerKey;
-    const consumedIds = new Set(
-      Array.isArray(data.canopy_consumed_pending_system_instruction_ids)
-        ? data.canopy_consumed_pending_system_instruction_ids.filter(
-            (value): value is string => typeof value === 'string',
-          )
-        : [],
-    );
-    if (consumedIds.size === 0 || !tab.pendingSystemInstructions?.length) {
-      return acceptedTab;
-    }
-    const pendingSystemInstructions = tab.pendingSystemInstructions.filter(
-      (instruction) => !consumedIds.has(instruction.id),
-    );
-    return {
-      ...acceptedTab,
-      pendingSystemInstructions:
-        pendingSystemInstructions.length > 0
-          ? pendingSystemInstructions
-          : undefined,
-    };
-  }
-  return tab;
-}
-
-function canFollowSettledProviderTurn(
-  data: Record<string, unknown>,
-  turnUserMessageId?: string,
-  activeTurnUserMessageId?: string,
-  codexRootThreadId?: string,
-  followsRevivalInit = true,
-): boolean {
-  return (
-    data.type === 'canopy_delegation' ||
-    data.type === CHILD_TOOLS_ENDED_EVENT_TYPE ||
-    data.type === 'turn_diff' ||
-    data.type === 'claude_terminal_transcript_sync' ||
-    data.type === 'org_memory_used' ||
-    data.type === 'canopy_org_memory_used' ||
-    isClaudeChildFrame(data) ||
-    isCodexSubagentFollowupEvent(data, codexRootThreadId) ||
-    (followsRevivalInit &&
-      data.type === 'system' &&
-      data.subtype === 'init' &&
-      data.canopy_turn_revival === true &&
-      (typeof data.canopy_turn_user_message_id !== 'string' ||
-        (data.canopy_turn_user_message_id === turnUserMessageId &&
-          (activeTurnUserMessageId === undefined ||
-            data.canopy_turn_user_message_id === activeTurnUserMessageId)))) ||
-    isSetAutoArchiveRequestedEventData(data)
-  );
-}
-
-/** An archive incarnation and cutoff (contracts §5), never a start permit. */
-function archiveTurnFence(
-  tab: PersistedChatTab,
-  turn: PersistedChatTurnState | undefined,
-  archivedAtMs: number,
-): ArchivedTurnFence {
-  const closedTurnId = turn?.current?.id ?? turn?.lastEnded?.id;
-  return {
-    version: 1,
-    archiveEpoch: randomUUID(),
-    archivedAtMs,
-    ...(closedTurnId ? { closedTurnId } : {}),
-    ...(tab.sdkSessionId ? { providerSessionId: tab.sdkSessionId } : {}),
-  };
-}
-
-function shouldResumeAutoArchivedChat(data: Record<string, unknown>): boolean {
-  return (
-    data.type === 'canopy_user_prompt' ||
-    data.type === CANOPY_USER_PROMPT_ACCEPTED_EVENT_TYPE ||
-    isRootAgentContinuationEvent(data) ||
-    (data.type === 'system' &&
-      data.subtype === 'init' &&
-      data.canopy_turn_revival === true)
-  );
-}
-
-function isSettledProviderTurnRevival(
-  data: Record<string, unknown>,
-  turnUserMessageId?: string,
-): boolean {
-  if (isClaudeChildFrame(data)) return false;
-  const eventTurnUserMessageId =
-    typeof data.canopy_turn_user_message_id === 'string'
-      ? data.canopy_turn_user_message_id
-      : undefined;
-  return (
-    (data.canopy_turn_revival === true &&
-      (eventTurnUserMessageId === undefined ||
-        turnUserMessageId === undefined ||
-        eventTurnUserMessageId === turnUserMessageId)) ||
-    (eventTurnUserMessageId === undefined && isRootAgentContinuationEvent(data))
-  );
-}
-
-function readTerminalTurnDiffs(value: unknown): PersistedChatTab['turnDiffs'] {
-  if (!isRecord(value)) return undefined;
-  const result: NonNullable<PersistedChatTab['turnDiffs']> = {};
-  for (const [userMessageId, candidate] of Object.entries(value)) {
-    if (
-      !isRecord(candidate) ||
-      !Array.isArray(candidate.files) ||
-      !candidate.files.every(isChangedFileInfo) ||
-      typeof candidate.totalInsertions !== 'number' ||
-      typeof candidate.totalDeletions !== 'number' ||
-      typeof candidate.capturedAt !== 'number'
-    ) {
-      continue;
-    }
-    result[userMessageId] = {
-      files: candidate.files,
-      totalInsertions: candidate.totalInsertions,
-      totalDeletions: candidate.totalDeletions,
-      capturedAt: candidate.capturedAt,
-      ...(Array.isArray(candidate.treeRefs) &&
-      candidate.treeRefs.every(isTurnDiffTreeRef)
-        ? { treeRefs: candidate.treeRefs }
-        : {}),
-    };
-  }
-  return Object.keys(result).length > 0 ? result : undefined;
-}
-
-function countTurns(tab: PersistedChatTab): number {
-  if (tab.transcript?.userMessageCount !== undefined)
-    return tab.transcript.userMessageCount;
-  return tab.messages.filter((message) => message.role === 'user').length;
 }
 
 /** The session-events record of a scope storage diagnostic. */
@@ -3892,8 +2481,44 @@ export class ChatStateService implements ChatStateCommandPort {
     string,
     Map<string, ChatTurnRecord>
   >();
-  private readonly turnHandoffNonce = randomUUID();
-  private turnHandoffCommitSequence = 0;
+  /** The core-runtime provider-event reducer's view of this service. */
+  private readonly providerEventTurnPort: ProviderEventTurnPort = {
+    now: () => this.now(),
+    receipt: (scope) => this.turnHandoff.getState(scope),
+    stageStop: (scope, turnId, endedAt, persisted) =>
+      this.turnHandoff.stageStop(scope, turnId, endedAt, persisted),
+    stagedSnapshot: (stage) => this.turnHandoff.stagedSnapshot(stage),
+    turnRecordsNow: (scope) =>
+      this.turnHandoff.snapshotNow(scope)?.turnRecords ?? [],
+    retainedTerminalTurns: (scope) =>
+      this.retainedTerminalTurns.get(
+        JSON.stringify([scope.projectId, scope.worktreeId, scope.chatId]),
+      ),
+    turnOwnership: (scope) => getChatTurnOwnership().getSnapshot(scope),
+    rootTerminalReduced: (scope, turnId) =>
+      this.reducedRootTerminals
+        .get(JSON.stringify([scope.projectId, scope.worktreeId, scope.chatId]))
+        ?.has(turnId) === true,
+    classifyProviderRunEvent,
+    isRootTerminalChatEventData,
+    isSetAutoArchiveRequestedEventData,
+    getProviderForModel,
+    chatTabHasStarted,
+    autoMovesStartingChat,
+    applyTrustedEventMetadata,
+    shouldResumeAutoArchivedChat,
+    runtimeForEvent,
+    canFollowSettledProviderTurn,
+  };
+  /** The core-runtime turn-handoff commit layer over this service. */
+  private readonly turnHandoffCommits = createChatTurnHandoffCommits({
+    // Late-bound so repository spies installed after construction still apply.
+    repository: () => this.repository,
+    turnHandoff: () => this.turnHandoff,
+    now: () => this.now(),
+    turnOwnership: (scope) => getChatTurnOwnership().getSnapshot(scope),
+    warn: (...args) => logMainProcessWarn(...args),
+  });
   private readonly persistedBackgroundSnapshotRequests = new Set<string>();
   private readonly claudeToolNames: ReadonlySet<string>;
   private readonly codexToolNames: ReadonlySet<string>;
@@ -4419,95 +3044,10 @@ export class ChatStateService implements ChatStateCommandPort {
             { chatIds: [] },
           )
         ).runtimeByChatId[target.chatId]?.turn,
-      commit: async (
-        snapshot: ChatTurnStateHandoffSnapshot,
-      ): Promise<{
-        applied: boolean;
-        written?: ChatTurnStateHandoffSnapshot;
-        timerMessages?: readonly PersistedChatMessage[];
-        autoRoutedModels?: Readonly<Record<string, string>>;
-      }> => {
-        if (!this.turnHandoff.isCurrent(snapshot)) return { applied: false };
-        let written: ChatTurnStateHandoffSnapshot | undefined;
-        let timerMessages: PersistedChatMessage[] = [];
-        let autoRoutedModels: Readonly<Record<string, string>> | undefined;
-        this.turnHandoffCommitSequence += 1;
-        const commit = await this.repository.transactWith(
-          {
-            projectId: snapshot.scope.projectId,
-            worktreeId: snapshot.scope.worktreeId,
-          },
-          (current) => {
-            if (!this.turnHandoff.isCurrent(snapshot)) return [];
-            const exists = current.tabsFile.tabs.some(
-              (tab) => tab.id === snapshot.scope.chatId,
-            );
-            if (!exists) {
-              // A fresh start on an auto-archived chat stays staged: its
-              // content restores the chat and commits this turn with it.
-              const archived = current.archivesFile.archived.find(
-                (entry) => entry.tab.id === snapshot.scope.chatId,
-              );
-              if (!isFreshArchivedStart(archived, snapshot.turn))
-                this.turnHandoff.invalidate(snapshot.scope);
-              return [];
-            }
-            // A transaction queued ahead may already have made newer state
-            // durable; write only what is still unacknowledged at this point.
-            written = this.turnHandoff.snapshotNow(snapshot.scope);
-            if (!written) return [];
-            const mutations: ChatCoreMutation[] = [];
-            if (
-              this.attachTurnSnapshot(
-                mutations,
-                current,
-                snapshot.scope.chatId,
-                written,
-                'skip',
-              )
-            ) {
-              timerMessages = snapshotTimerRows(mutations, written);
-              autoRoutedModels = tabAutoRoutedModels(
-                current,
-                snapshot.scope.chatId,
-              );
-            } else {
-              // These timer effects cannot apply at all (for example, a chat
-              // that is gone): commit the turn without its rows rather than
-              // retrying the same snapshot forever.
-              const ownership = getChatTurnOwnership().getSnapshot(
-                snapshot.scope,
-              );
-              const turn = written.turn;
-              mutations.length = 0;
-              withTurnSnapshot(
-                mutations,
-                current,
-                snapshot.scope.chatId,
-                written,
-                (runtime) => projectTurnRuntime(runtime, turn, ownership),
-              );
-            }
-            return mutations;
-          },
-          {
-            source: 'automation',
-            // A timer row being closed can lie outside the active window of
-            // a long transcript; outside it, the row would look absent.
-            fullTranscript: true,
-            // A recreated entry restarts its generations, so ids carry this
-            // service instance and a commit sequence instead.
-            mutationId: `turn-state-handoff:${snapshot.scope.chatId}:${this.turnHandoffNonce}:${this.turnHandoffCommitSequence}`,
-            chatIds: [snapshot.scope.chatId],
-          },
-        );
-        return {
-          applied: commit.applied,
-          ...(written ? { written } : {}),
-          timerMessages,
-          ...(autoRoutedModels ? { autoRoutedModels } : {}),
-        };
-      },
+      commit: (
+        snapshot,
+      ): ReturnType<ChatTurnHandoffCommits['commitHandoffSnapshot']> =>
+        this.turnHandoffCommits.commitHandoffSnapshot(snapshot),
       now: this.now,
       onChange: (change): void => this.publishTurnStateChange(change),
       onCommitted: (commit): void => this.publishTurnStateCommitted(commit),
@@ -4661,156 +3201,6 @@ export class ChatStateService implements ChatStateCommandPort {
       state.runtimeByChatId[scope.chatId]?.turn ??
       serializeChatTurnState(initialChatTurnState())
     );
-  }
-
-  /**
-   * Carry a handoff snapshot on a transaction. In canonical mode, also apply
-   * its ordered timer effects and project root runtime from canonical state.
-   * Returns false when the effects cannot be placed in this view (a turn
-   * anchor outside the selected window, say); the snapshot then stays
-   * unacknowledged and the fallback commit places it over the full transcript.
-   */
-  private attachTurnSnapshot(
-    mutations: ChatCoreMutation[],
-    current: CanonicalChatState,
-    chatId: string,
-    snapshot: ChatTurnStateHandoffSnapshot,
-    /** `skip` (fallback commit): drop only a turn whose timer cannot apply. */
-    placement: 'defer' | 'skip' = 'defer',
-  ): boolean {
-    try {
-      const skipped = applyTurnEffects(current, mutations, snapshot, {
-        skipUnplaceable: placement === 'skip',
-      });
-      if (skipped.length > 0)
-        logMainProcessWarn(
-          '[chat-state] Canonical timers could not be placed:',
-          skipped,
-        );
-    } catch {
-      return false;
-    }
-    const refusal = current.tabsFile.tabs.find(
-      ({ id }) => id === chatId,
-    )?.aiCreditsNoBillingSource;
-    const previousTurn = current.runtimeByChatId[chatId]?.turn;
-    if (
-      refusal &&
-      !mutations.some(
-        (mutation) =>
-          mutation.type === 'tab.metadata_patched' &&
-          mutation.tabId === chatId &&
-          mutation.patch.aiCreditsNoBillingSource !== undefined,
-      ) &&
-      snapshot.turnRecords?.some(
-        (turn) =>
-          turn.origin === 'user' &&
-          turn.userMessageId !== undefined &&
-          turn.startedAtMs > refusal.detectedAt &&
-          !previousTurn?.endedTurnIds.includes(turn.id) &&
-          (previousTurn?.current?.id !== turn.id ||
-            previousTurn.current.userMessageId !== turn.userMessageId) &&
-          snapshot.lifecycle?.some(
-            (owner) =>
-              owner.turnId === turn.id &&
-              owner.transition !== 'end' &&
-              owner.inputIds[0] === turn.userMessageId,
-          ),
-      )
-    )
-      mutations.push({
-        type: 'tab.metadata_patched',
-        tabId: chatId,
-        patch: { aiCreditsNoBillingSource: null },
-      });
-    recordSnapshotTurnEnds(mutations, current, chatId, snapshot, this.now());
-    settleAutoArchiveOwner(mutations, current, chatId, snapshot);
-    const ownership = getChatTurnOwnership().getSnapshot(snapshot.scope);
-    withTurnSnapshot(mutations, current, chatId, snapshot, (runtime) =>
-      projectTurnRuntime(runtime, snapshot.turn, ownership),
-    );
-    return true;
-  }
-
-  /**
-   * Canonical mode: an event can report its own failure, but only canonical
-   * state starts, runs or revives a root turn. While a canonical turn runs,
-   * status and the active turn come from receipt-time state. The durable
-   * `turn` stays as committed; only a handoff snapshot advances it.
-   */
-  private projectReceiptRuntime(
-    scope: ChatTurnStateScope,
-    runtime: ChatRuntimeState,
-    /** Host writers: project only while a canonical turn runs. */
-    onlyRunning = false,
-    receiptOverride?: PersistedChatTurnState,
-  ): ChatRuntimeState {
-    // Receipt state can still be loading, and an end receipt precedes its
-    // durable settle: a running committed turn stays authoritative until the
-    // snapshot that settles it commits, together with its timer close.
-    const receipt = this.turnHandoff.getState(scope);
-    const turn =
-      receiptOverride ??
-      (receipt?.current
-        ? receipt
-        : runtime.turn?.current
-          ? runtime.turn
-          : (receipt ??
-            runtime.turn ??
-            serializeChatTurnState(initialChatTurnState())));
-    const live =
-      runtime.status === 'starting' ||
-      runtime.status === 'streaming' ||
-      runtime.status === 'awaiting_input' ||
-      runtime.status === 'completing';
-    if (!turn.current && (onlyRunning || !live)) return runtime;
-    const { turn: _projectedTurn, ...projected } = projectTurnRuntime(
-      runtime,
-      turn,
-      getChatTurnOwnership().getSnapshot(scope),
-    );
-    void _projectedTurn;
-    return runtime.turn === undefined
-      ? projected
-      : { ...projected, turn: runtime.turn };
-  }
-
-  /**
-   * Canonical status follows lifecycle receipts, which precede delivery of a
-   * turn's own output: a committed settled status is not yet a settled
-   * provider stream. Output is admitted (content only) while a receipt turn
-   * runs, and for the turn that just ended on its own until its root terminal
-   * event is reduced; a stopped turn's output, and later frames, are not.
-   */
-  private deliversReceiptTurnOutput(
-    scope: ChatTurnStateScope,
-    runtime: ChatRuntimeState,
-    tab?: PersistedChatTab,
-  ): boolean {
-    const turn = this.turnHandoff.getState(scope) ?? runtime.turn;
-    if (turn?.current) return true;
-    return this.trailingEndedTurn(scope, turn, tab) !== undefined;
-  }
-
-  /**
-   * The turn that just ended on its own, while its root terminal is still
-   * unreduced. Receipt runs ahead of admission, so its last frames can arrive
-   * after the next turn's start commits; they are still that turn's output.
-   */
-  private trailingEndedTurn(
-    scope: ChatTurnStateScope,
-    turn: PersistedChatTurnState | undefined,
-    tab?: PersistedChatTab,
-  ): PersistedChatTurnState['lastEnded'] {
-    const ended = turn?.lastEnded;
-    return ended !== undefined &&
-      ended.outcome !== 'cancelled' &&
-      tab?.reducedRootTerminalTurnIds?.includes(ended.id) !== true &&
-      !this.reducedRootTerminals
-        .get(JSON.stringify([scope.projectId, scope.worktreeId, scope.chatId]))
-        ?.has(ended.id)
-      ? ended
-      : undefined;
   }
 
   /**
@@ -5061,142 +3451,10 @@ export class ChatStateService implements ChatStateCommandPort {
     );
   }
 
-  private async transactWithTurnHandoff(
-    scope: ChatScopeKey,
-    build: Parameters<ChatStateRepositoryPort['transactWith']>[1],
-    options: Parameters<ChatStateRepositoryPort['transactWith']>[2],
-    visualAdmission?: { resolveToolKey: VisualToolIdentityResolver },
-    requireTurnPlacement = false,
-    stagedStop?: () => ChatTurnStopStage | undefined,
-    /** The caller closes removed questions' pauses once the commit applies. */
-    closesPausesAfterCommit = false,
+  private transactWithTurnHandoff(
+    ...args: Parameters<ChatTurnHandoffCommits['transactWithTurnHandoff']>
   ): Promise<ChatStateCommit> {
-    const snapshots: Array<{
-      snapshot: ChatTurnStateHandoffSnapshot;
-      timerMessages: PersistedChatMessage[];
-      autoRoutedModels: Readonly<Record<string, string>> | undefined;
-    }> = [];
-    const withTurnState: typeof build = async (
-      current,
-      revision,
-      transaction,
-    ) => {
-      const mutations = await build(current, revision, transaction);
-      for (const mutation of mutations) {
-        if (
-          mutation.type === 'pending_question.upserted' &&
-          mutation.question.answeredAt === undefined &&
-          mutation.question.delivery !== 'async'
-        ) {
-          this.turnHandoff.observePauseFromState(
-            {
-              projectId: scope.projectId,
-              worktreeId: scope.worktreeId,
-              chatId: mutation.question.chatId,
-            },
-            {
-              type: 'PauseOpened',
-              ownerKind: 'question',
-              ownerId: mutation.question.requestId,
-              atMs: this.now(),
-            },
-            current.runtimeByChatId[mutation.question.chatId]?.turn,
-          );
-        } else if (
-          mutation.type === 'pending_question.removed' &&
-          !closesPausesAfterCommit
-        ) {
-          this.turnHandoff.observePauseFromState(
-            {
-              projectId: scope.projectId,
-              worktreeId: scope.worktreeId,
-              chatId: mutation.chatId,
-            },
-            {
-              type: 'PauseClosed',
-              ownerKind: 'question',
-              ownerId: mutation.requestId,
-              atMs: this.now(),
-            },
-            current.runtimeByChatId[mutation.chatId]?.turn,
-          );
-        }
-      }
-      const chatIds = new Set(options.chatIds ?? []);
-      for (const mutation of mutations) {
-        if (mutation.type === 'tab.created') chatIds.add(mutation.tab.id);
-        if ('chatId' in mutation) chatIds.add(mutation.chatId);
-        if (mutation.type === 'tab.removed') chatIds.add(mutation.tabId);
-      }
-      const merged = mutations.map((mutation): ChatCoreMutation => {
-        if (mutation.type !== 'runtime.patched') return mutation;
-        const previousTurn = current.runtimeByChatId[mutation.chatId]?.turn;
-        return mutation.runtime.turn === undefined && previousTurn !== undefined
-          ? {
-              ...mutation,
-              runtime: { ...mutation.runtime, turn: previousTurn },
-            }
-          : mutation;
-      });
-      for (const chatId of Array.from(chatIds)) {
-        if (
-          mutations.some(
-            (mutation) =>
-              (mutation.type === 'tab.removed' && mutation.tabId === chatId) ||
-              (mutation.type === 'archive.upserted' &&
-                mutation.entry.tab.id === chatId),
-          )
-        ) {
-          continue;
-        }
-        // Never await the handoff here: its first load reads this scope, which
-        // queues behind this transaction. Unreduced events ride a later commit.
-        const target = {
-          projectId: scope.projectId,
-          worktreeId: scope.worktreeId,
-          chatId,
-        };
-        this.turnHandoff.seedFromState(
-          target,
-          current.runtimeByChatId[chatId]?.turn,
-        );
-        const stage = stagedStop?.();
-        const snapshot =
-          stage?.scope.chatId === chatId
-            ? this.turnHandoff.stagedSnapshot(stage)
-            : this.turnHandoff.snapshotNow(target);
-        if (!snapshot || !this.turnHandoff.isCurrent(snapshot)) continue;
-        // An unplaced snapshot stays unacknowledged for the fallback commit.
-        if (!this.attachTurnSnapshot(merged, current, chatId, snapshot)) {
-          if (requireTurnPlacement)
-            throw new Error('Canonical turn snapshot could not be committed');
-          continue;
-        }
-        snapshots.push({
-          snapshot,
-          timerMessages: snapshotTimerRows(merged, snapshot),
-          autoRoutedModels: tabAutoRoutedModels(current, chatId),
-        });
-      }
-      return merged;
-    };
-    const commit = visualAdmission
-      ? await this.repository.transactProviderEventWith(
-          scope,
-          withTurnState,
-          options,
-          visualAdmission,
-        )
-      : await this.repository.transactWith(scope, withTurnState, options);
-    for (const { snapshot, timerMessages, autoRoutedModels } of snapshots) {
-      this.turnHandoff.acknowledge(
-        snapshot,
-        commit.applied,
-        timerMessages,
-        autoRoutedModels,
-      );
-    }
-    return commit;
+    return this.turnHandoffCommits.transactWithTurnHandoff(...args);
   }
 
   public disposeTurnHandoff(): void {
@@ -5873,17 +4131,6 @@ export class ChatStateService implements ChatStateCommandPort {
         return undefined;
     }
     return { ...turn, endedAt };
-  }
-
-  private stopExecutionRecord(
-    target: ChatTurnStateScope,
-    turnId: string,
-    receipt: PersistedChatTurnState | undefined,
-  ): ChatTurnRecord | undefined {
-    if (receipt?.lastEnded?.id === turnId) return receipt.lastEnded;
-    return this.retainedTerminalTurns
-      .get(JSON.stringify([target.projectId, target.worktreeId, target.chatId]))
-      ?.get(turnId);
   }
 
   /**
@@ -8257,7 +6504,7 @@ export class ChatStateService implements ChatStateCommandPort {
             !current.tabsFile.tabs
               .find((tab) => tab.id === input.chatId)
               ?.messages.some(({ id }) => id === acceptance.userMessageId)
-              ? await this.reduceProviderEvent(
+              ? await reduceProviderEvent(
                   current,
                   { ...input, data: acceptance.prompt },
                   `${input.chatId}:${acceptance.userMessageId}:user-prompt`,
@@ -8267,13 +6514,14 @@ export class ChatStateService implements ChatStateCommandPort {
                   undefined,
                   false,
                   context,
+                  this.providerEventTurnPort,
                   () => undefined,
                 )
               : undefined;
           const base = promptReduction
             ? promptReduction.mutations.reduce(applyMutation, current)
             : current;
-          const reduction = await this.reduceProviderEvent(
+          const reduction = await reduceProviderEvent(
             base,
             acceptance ? { ...input, data: acceptance.data } : input,
             mutationId,
@@ -8283,6 +6531,7 @@ export class ChatStateService implements ChatStateCommandPort {
             messageAnchor,
             streamDelegation,
             context,
+            this.providerEventTurnPort,
             (stage) => {
               stagedStop = stage;
             },
@@ -8474,1073 +6723,6 @@ export class ChatStateService implements ChatStateCommandPort {
       outcome: activityOnly ? 'activity-only' : 'not-applied',
       ...(cancellation ? { cancellation } : {}),
     };
-  }
-
-  private async reduceProviderEvent(
-    current: Readonly<CanonicalChatState>,
-    input: ProviderEventInput,
-    mutationId: string,
-    checkpoint: boolean,
-    refreshCapabilities: boolean,
-    capabilities: ChatSteeringCapabilities | undefined,
-    messageAnchor: ChatReadSelection['messageAnchor'],
-    streamDelegation: boolean,
-    context: ChatStateTransactionContext,
-    onStopStaged: (stage: ChatTurnStopStage) => void,
-  ): Promise<ProviderEventReduction> {
-    let activityOnly = false;
-    const admissionTools: ToolOccurrenceAdmission[] = [];
-    let admissionLimited = false;
-    let admissionBytes = 2; // JSON array brackets, plus separators below.
-    let shouldResolveInputHistory = false;
-    let canonicalAdmissionRejectionReason: string | undefined;
-    let canonicalAdmissionOwnerTurnUserMessageId: string | undefined;
-    let emptyCompletionDiagnostic: SessionDiagnosticRecord | undefined;
-    let rootTerminalTurnId: string | undefined;
-    let terminalAttributionAmbiguous = false;
-    let abandonedTurns: string[] = [];
-    const finish = (mutations: ChatCoreMutation[]): ProviderEventReduction => ({
-      mutations,
-      activityOnly,
-      ...(canonicalAdmissionRejectionReason !== undefined
-        ? { canonicalAdmissionRejectionReason }
-        : {}),
-      ...(canonicalAdmissionOwnerTurnUserMessageId !== undefined
-        ? { canonicalAdmissionOwnerTurnUserMessageId }
-        : {}),
-      shouldResolveInputHistory,
-      ...(emptyCompletionDiagnostic !== undefined
-        ? { emptyCompletionDiagnostic }
-        : {}),
-      ...(rootTerminalTurnId !== undefined ? { rootTerminalTurnId } : {}),
-      ...(terminalAttributionAmbiguous ? { terminalAttributionAmbiguous } : {}),
-      ...(abandonedTurns.length > 0 ? { abandonedTurns } : {}),
-      admissionTools,
-      admissionLimited,
-    });
-    const data = isRecord(input.data) ? input.data : {};
-    const delegation =
-      data.type === 'canopy_delegation' && isRecord(data.delegation)
-        ? data.delegation
-        : undefined;
-    const providerRunClassification = classifyProviderRunEvent(input.data, {
-      projectId: input.projectId,
-      worktreeId: input.worktreeId,
-      chatId: input.chatId,
-    });
-    if (providerRunClassification.kind === 'reject') {
-      canonicalAdmissionRejectionReason = providerRunClassification.reason;
-      return finish([]);
-    }
-    if (providerRunClassification.kind === 'transcript_only') {
-      const run = providerRunClassification.run;
-      const item = run.item;
-      const event = isRecord(data.event) ? data.event : undefined;
-      const nativeItem = event && isRecord(event.item) ? event.item : undefined;
-      if (
-        !item ||
-        !nativeItem ||
-        typeof nativeItem.aggregated_output !== 'string'
-      ) {
-        canonicalAdmissionRejectionReason = 'late_command_identity_missing';
-        return finish([]);
-      }
-      const lateMessageId = `codex-${item.id}`;
-      if (
-        messageAnchor?.messageId !== lateMessageId ||
-        messageAnchor.fallbackMessageId !== run.executionUserMessageId
-      ) {
-        canonicalAdmissionRejectionReason = 'late_command_anchor_mismatch';
-        return finish([]);
-      }
-      const liveTab = current.tabsFile.tabs.find(
-        (candidate) => candidate.id === input.chatId,
-      );
-      const archivedCandidate = liveTab
-        ? undefined
-        : current.archivesFile.archived.find(
-            (entry) =>
-              entry.tab.id === input.chatId && entry.tab.autoArchive === true,
-          );
-      const tab = liveTab ?? archivedCandidate?.tab;
-      if (!tab || tab.kind === 'file') {
-        canonicalAdmissionRejectionReason = 'late_command_row_missing';
-        return finish([]);
-      }
-      const row = tab.messages.find((message) => message.id === lateMessageId);
-      if (!row) {
-        canonicalAdmissionRejectionReason = 'late_command_row_missing';
-        return finish([]);
-      }
-      if (
-        row.codexThreadId !== run.threadId ||
-        row.codexTurnId !== run.turnId
-      ) {
-        canonicalAdmissionRejectionReason = 'late_command_row_owner_mismatch';
-        return finish([]);
-      }
-      const commandUses = row.blocks.filter(
-        (block) =>
-          block.type === 'tool_use' &&
-          block.toolUseId === lateMessageId &&
-          block.toolName === 'command',
-      );
-      if (commandUses.length !== 1) {
-        canonicalAdmissionRejectionReason = 'late_command_tool_use_mismatch';
-        return finish([]);
-      }
-      const matchingResultIndices: number[] = [];
-      row.blocks.forEach((block, index) => {
-        if (block.type === 'tool_result' && block.toolUseId === lateMessageId)
-          matchingResultIndices.push(index);
-      });
-      if (matchingResultIndices.length > 1) {
-        canonicalAdmissionRejectionReason = 'late_command_result_ambiguous';
-        return finish([]);
-      }
-      const status = nativeItem.status;
-      const exitCode = nativeItem.exit_code;
-      const resultBlock: Extract<
-        PersistedChatMessage['blocks'][number],
-        { type: 'tool_result' }
-      > = {
-        type: 'tool_result',
-        toolUseId: lateMessageId,
-        toolName: 'command',
-        // Same fallback as the shared parser's command_execution result.
-        output:
-          nativeItem.aggregated_output.length > 0
-            ? nativeItem.aggregated_output
-            : status === 'completed'
-              ? 'Done'
-              : typeof status === 'string'
-                ? status
-                : '',
-        isError:
-          status === 'failed' ||
-          status === 'declined' ||
-          (typeof exitCode === 'number' && exitCode !== 0),
-      };
-      const matchingResultIndex = matchingResultIndices[0];
-      const blocks =
-        matchingResultIndex === undefined
-          ? [...row.blocks, resultBlock]
-          : row.blocks.map((block, index) =>
-              index === matchingResultIndex ? resultBlock : block,
-            );
-      const updatedRow: PersistedChatMessage = { ...row, blocks };
-      if (sameChatStateValue(row, updatedRow)) return finish([]);
-      if (archivedCandidate) {
-        return finish([
-          {
-            type: 'archive.upserted',
-            entry: {
-              ...archivedCandidate,
-              tab: {
-                ...tab,
-                messages: tab.messages.map((message) =>
-                  message.id === row.id ? updatedRow : message,
-                ),
-              },
-            },
-          },
-        ]);
-      }
-      return finish([
-        {
-          type: 'message.upserted',
-          chatId: tab.id,
-          message: updatedRow,
-          afterMessageId: row.id,
-        },
-      ]);
-    }
-    let tab = current.tabsFile.tabs.find(
-      (candidate) => candidate.id === input.chatId,
-    );
-    const archivedCandidate = tab
-      ? undefined
-      : current.archivesFile.archived.find(
-          (entry) =>
-            entry.tab.id === input.chatId && entry.tab.autoArchive === true,
-        );
-    // Canonically only a host prompt or a fresh start after the archive cutoff
-    // restores the chat; content shape alone is replayable (contracts §5).
-    const resumesArchive =
-      archivedCandidate !== undefined &&
-      shouldResumeAutoArchivedChat(data) &&
-      (data.type === 'canopy_user_prompt' ||
-        data.type === CANOPY_USER_PROMPT_ACCEPTED_EVENT_TYPE ||
-        isFreshArchivedStart(
-          archivedCandidate,
-          this.turnHandoff.getState({
-            projectId: input.projectId,
-            worktreeId: input.worktreeId,
-            chatId: input.chatId,
-          }),
-        ));
-    if (archivedCandidate) {
-      tab = archivedCandidate.tab;
-    }
-    if (!tab || tab.kind === 'file') {
-      throw new Error(`Provider event targets missing chat ${input.chatId}`);
-    }
-    // The own-card point lookup also hydrates paged-out/restarted cards.
-    // Stream rows are immutable after creation, including in archives;
-    // descriptor publication, not ingestion, owns their durable display.
-    if (
-      streamDelegation &&
-      messageAnchor &&
-      tab.messages.some(
-        (message) =>
-          message.id === messageAnchor.messageId &&
-          message.blocks.some(
-            (block) =>
-              block.type === 'delegated_agent_call' &&
-              block.transcriptStore === DELEGATION_TRANSCRIPT_CHAT_STREAM &&
-              block.delegationId === delegation?.delegationId &&
-              block.runGeneration === delegation?.runGeneration,
-          ),
-      )
-    )
-      return finish([]);
-    const runtime = current.runtimeByChatId[input.chatId];
-    const activeTurnUserMessageId = runtime?.activeTurn?.userMessageId;
-    const explicitStop = input.explicitStop;
-    const stoppedAt = explicitStop ? this.now() : undefined;
-    let stagedTurn: PersistedChatTurnState | undefined;
-    if (explicitStop && stoppedAt !== undefined) {
-      const receipt = this.turnHandoff.getState(input) ?? runtime?.turn;
-      const live = receipt?.current;
-      const stoppedId = explicitStop.userMessageId;
-      const executionId = explicitStop.executionTurnId;
-      if (live && live.id === executionId && live.userMessageId === stoppedId) {
-        const stage = this.turnHandoff.stageStop(
-          input,
-          live.id,
-          stoppedAt,
-          runtime?.turn,
-        );
-        if (!stage) return finish([]);
-        onStopStaged(stage);
-        stagedTurn = this.turnHandoff.stagedSnapshot(stage)?.turn;
-      } else {
-        if (live?.userMessageId === stoppedId) return finish([]);
-        const ended = recordedTurnEnd(tab.turnEnds, stoppedId);
-        const record =
-          executionId === undefined
-            ? undefined
-            : this.stopExecutionRecord(input, executionId, receipt);
-        const cancelledAt =
-          executionId === undefined
-            ? ended === 'cancelled'
-              ? tab.turnEnds?.[stoppedId]?.endedAt
-              : undefined
-            : record?.userMessageId === stoppedId &&
-                record.outcome === 'cancelled'
-              ? record.endedAtMs
-              : undefined;
-        if (
-          ended === 'cancelled' &&
-          cancelledAt !== undefined &&
-          tab.turnEnds?.[stoppedId]?.endedAt === cancelledAt
-        ) {
-          if (!isInputLedger(tab.inputDelivery)) return finish([]);
-          const ledger = settleInputExecution(
-            tab.inputDelivery,
-            stoppedId,
-            'cancelled',
-            cancelledAt,
-            true,
-          );
-          if (ledger === tab.inputDelivery) return finish([]);
-          shouldResolveInputHistory = true;
-          return finish([
-            {
-              type: 'tab.metadata_patched',
-              tabId: tab.id,
-              patch: { inputDelivery: ledger },
-            },
-          ]);
-        }
-        if (
-          executionId !== undefined ||
-          live !== undefined ||
-          ended !== undefined ||
-          activeTurnUserMessageId !== stoppedId ||
-          runtime === undefined ||
-          !UNFINISHED_RUNTIME_STATUSES.includes(runtime.status)
-        )
-          return finish([]);
-      }
-    }
-    const providerTurnIsSettled =
-      runtime !== undefined &&
-      ['completed', 'failed', 'cancelled', 'interrupted'].includes(
-        runtime.status,
-      ) &&
-      !this.deliversReceiptTurnOutput(
-        {
-          projectId: input.projectId,
-          worktreeId: input.worktreeId,
-          chatId: input.chatId,
-        },
-        runtime,
-        tab,
-      );
-    // Only a current turn admits settled content (contracts §1): a revival
-    // flag or an untagged continuation is not one.
-    const startsOrAcknowledgesTurn =
-      data.type === 'canopy_user_prompt' ||
-      data.type === CANOPY_USER_PROMPT_ACCEPTED_EVENT_TYPE;
-    const reconcilesEmptyCompletion =
-      runtime?.error?.code === 'empty_completion' &&
-      activeTurnUserMessageId === input.turnUserMessageId;
-    // Canonical binding can name a merged steer instead of the dispatch that
-    // started the turn; a dispatch that still holds its owner is not stale,
-    // and neither is the trailing output of the turn that just ended.
-    const scope = {
-      projectId: input.projectId,
-      worktreeId: input.worktreeId,
-      chatId: input.chatId,
-    };
-    const staleOwner =
-      activeTurnUserMessageId !== undefined &&
-      activeTurnUserMessageId !== input.turnUserMessageId &&
-      !(
-        getChatTurnOwnership()
-          .getSnapshot(scope)
-          .dispatchOwners.some(
-            (owner) => owner.userMessageId === input.turnUserMessageId,
-          ) ||
-        (input.turnUserMessageId !== undefined &&
-          this.trailingEndedTurn(
-            scope,
-            this.turnHandoff.getState(scope) ?? runtime?.turn,
-            tab,
-          )?.userMessageId === input.turnUserMessageId)
-      );
-    if (
-      !explicitStop &&
-      input.turnUserMessageId &&
-      !startsOrAcknowledgesTurn &&
-      !reconcilesEmptyCompletion &&
-      !canFollowSettledProviderTurn(
-        data,
-        input.turnUserMessageId,
-        activeTurnUserMessageId,
-        tab.sdkSessionId,
-        false,
-      ) &&
-      (staleOwner || providerTurnIsSettled)
-    ) {
-      canonicalAdmissionRejectionReason = staleOwner
-        ? 'stale_turn_mismatch'
-        : 'settled_turn_rejected';
-      canonicalAdmissionOwnerTurnUserMessageId = activeTurnUserMessageId;
-      return finish([]);
-    }
-    // Format 4 scopes only: stream a final Codex tool body into its
-    // artifact here, under this transaction, so the reducer below never
-    // builds the whole body. Absent port: unchanged legacy reduction.
-    const transcriptFields = context.transcriptFields;
-    const preparedCodexItem =
-      transcriptFields && data.type === 'codex'
-        ? await prepareCodexItemFields(
-            transcriptFields,
-            input.chatId,
-            data.event,
-          )
-        : undefined;
-    const onToolBlock: NonNullable<
-      Parameters<typeof applyClaudeTranscriptEvent>[2]['onToolBlock']
-    > = (sourceToken, row, blockOrdinal, previousMessages): void => {
-      if (admissionLimited || row.blocksRef !== undefined) return;
-      const block = row.blocks[blockOrdinal];
-      if (block.type !== 'tool_use' && block.type !== 'tool_result') return;
-      const address = { rowId: row.id, blockOrdinal };
-      const pairing =
-        block.type === 'tool_result'
-          ? admittedResultCall(
-              row,
-              blockOrdinal,
-              previousMessages,
-              block.toolUseId,
-            )
-          : { authoritative: true, call: address };
-      if (!pairing.authoritative) return;
-      const anchor = pairing.call ?? address;
-      const occurrenceId = remoteControlToolOccurrenceId(
-        anchor.rowId,
-        anchor.blockOrdinal,
-      );
-      if (occurrenceId === undefined) return;
-      const mapping: ToolOccurrenceAdmission = {
-        sourceToken,
-        occurrenceId,
-        ...(pairing.call ? { call: pairing.call } : {}),
-        ...(block.type === 'tool_result'
-          ? {
-              result: {
-                ...address,
-                needsRead:
-                  preparedCodexItem?.output.needsRead === true ||
-                  toolResultNeedsRead(block),
-              },
-            }
-          : {}),
-      };
-      const bytes =
-        Buffer.byteLength(JSON.stringify(mapping)) +
-        (admissionTools.length === 0 ? 0 : 1);
-      if (
-        admissionTools.length >= PROVIDER_EVENT_ADMISSION_MAX_TOOLS ||
-        admissionBytes + bytes > PROVIDER_EVENT_ADMISSION_MAX_BYTES
-      ) {
-        admissionLimited = true;
-        return;
-      }
-      admissionBytes += bytes;
-      admissionTools.push(mapping);
-    };
-    const now = stoppedAt ?? this.now();
-    const succession =
-      data.type === 'canopy_user_prompt' &&
-      typeof data.canopy_turn_user_message_id === 'string'
-        ? succeedInterruptedTurns(
-            tab.interruptedTurns,
-            data.canopy_turn_user_message_id,
-            data.canopy_resumes_interrupted_turn === true,
-            typeof data.canopy_resumes_user_message_id === 'string'
-              ? data.canopy_resumes_user_message_id
-              : undefined,
-          )
-        : undefined;
-    abandonedTurns = succession?.abandoned ?? [];
-    const trustedTab = applyTrustedEventMetadata(tab, data, now);
-    const eventTab =
-      succession && succession.turns !== tab.interruptedTurns
-        ? { ...trustedTab, interruptedTurns: succession.turns }
-        : trustedTab;
-    let base = transcriptState(eventTab, current.runtimeByChatId[input.chatId]);
-    const existingPromptIndex = eventTab.messages.findIndex(
-      (message) => message.id === data.canopy_turn_user_message_id,
-    );
-    const reordersExistingPrompt =
-      data.type === 'canopy_user_prompt' &&
-      existingPromptIndex >= 0 &&
-      existingPromptIndex < eventTab.messages.length - 1;
-    if (data.type === 'canopy_user_prompt') {
-      base = {
-        ...base,
-        messages: mergePromptMessages(
-          base.messages,
-          data,
-          (current.tabsFile.pendingQuestions ?? []).filter(
-            (question) => question.chatId === input.chatId,
-          ),
-        ),
-      };
-    }
-    // A prompt sent again and accepted no longer failed (CAN-9973).
-    const resentId =
-      data.type === CANOPY_USER_PROMPT_ACCEPTED_EVENT_TYPE &&
-      typeof data.canopy_turn_user_message_id === 'string' &&
-      tab.unacceptedTurnEnds?.[data.canopy_turn_user_message_id]
-        ? data.canopy_turn_user_message_id
-        : undefined;
-    if (resentId !== undefined) {
-      const stale = unacceptedEndRowIds(resentId);
-      base = {
-        ...base,
-        messages: base.messages.filter(({ id }) => !stale.includes(id)),
-      };
-    }
-    let messageSequence = 0;
-    const createMessageId = (): string =>
-      `${input.chatId}:${mutationId}:${messageSequence++}`;
-    const provider =
-      input.providerType ??
-      tab.providerType ??
-      (tab.model ? getProviderForModel(tab.model) : 'claude');
-    // Canonical turn state owns root timers and status; the parser folds content.
-    const rootTurnOptions: { rootTurnMode: 'canonical-content-only' } = {
-      rootTurnMode: 'canonical-content-only',
-    };
-    const reduced =
-      data.type === 'claude_terminal_transcript_sync' &&
-      Array.isArray(data.messages)
-        ? {
-            ...base,
-            messages: mergePersistedMessagesById(
-              base.messages,
-              data.messages.filter(isPersistedChatMessage),
-            ),
-          }
-        : data.type === 'codex' && isRecord(data.event)
-          ? applyCodexTranscriptEvent(base, data.event, {
-              now,
-              onToolBlock,
-              toolBlockCaptureLimit: PROVIDER_EVENT_ADMISSION_MAX_TOOLS + 1,
-              createMessageId,
-              aiCreditsRouted: tab.aiCreditsRouted,
-              childToolLiveness: { kind: 'unknown' },
-              ...rootTurnOptions,
-              ...(transcriptFields
-                ? { transcriptStorageFormat: transcriptFields.format }
-                : {}),
-              ...(preparedCodexItem ? { preparedCodexItem } : {}),
-            })
-          : applyClaudeTranscriptEvent(base, data, {
-              now,
-              onToolBlock,
-              toolBlockCaptureLimit: PROVIDER_EVENT_ADMISSION_MAX_TOOLS + 1,
-              createMessageId,
-              aiCreditsRouted: tab.aiCreditsRouted,
-              childToolLiveness: { kind: 'unknown' },
-              ...rootTurnOptions,
-            });
-    const {
-      status: _status,
-      error: _error,
-      currentTodos: _todos,
-      currentTaskTodos: _taskTodos,
-      lastEventAt: _lastEventAt,
-      codexThreads: _codexThreads,
-      messages: reducedMessages,
-      ...persistedMetadata
-    } = reduced;
-    void _status;
-    void _error;
-    void _todos;
-    void _taskTodos;
-    void _lastEventAt;
-    void _codexThreads;
-    // A Bot's silent turn (BOTS-05) is stamped on its root terminal event by
-    // the turn's owner; the stamp marks the final reply `silent` for every
-    // harness. While the turn runs, its latest `[SILENCE]` reply is marked in
-    // the write that stores it: the turn's lifecycle end can close its timer
-    // before the stamped terminal event commits.
-    const trustedReducedMessages = preserveProviderVisualReferences(
-      tab.messages,
-      applyBotSilentTurnStamp(
-        input.botTurnOpeningMessageId === undefined
-          ? reducedMessages
-          : reconcileBotSilentReply(
-              reducedMessages,
-              input.botTurnOpeningMessageId,
-            ),
-        data,
-      ),
-    );
-    const stickyPlanReview =
-      Boolean(eventTab.trackedPlanId) &&
-      eventTab.trackedPlanReviewStatus === 'pending';
-    const pendingPlanSource =
-      eventTab.pendingPlanExit?.source ?? eventTab.trackedPlanSource;
-    const codexRootThreadId =
-      typeof persistedMetadata.sdkSessionId === 'string'
-        ? persistedMetadata.sdkSessionId
-        : tab.sdkSessionId;
-    const effectiveTurnUserMessageId =
-      explicitStop?.userMessageId ??
-      input.turnUserMessageId ??
-      (typeof data.canopy_turn_user_message_id === 'string'
-        ? data.canopy_turn_user_message_id
-        : runtime?.activeTurn?.userMessageId);
-    const turnHasVisibleOutput = effectiveTurnUserMessageId
-      ? hasVisibleTurnOutput(
-          trustedReducedMessages,
-          effectiveTurnUserMessageId,
-          eventTab.turnDiffs?.[effectiveTurnUserMessageId],
-        )
-      : undefined;
-    const clearPendingPlanExit =
-      (isRootTerminalChatEventData(input.data, codexRootThreadId) &&
-        !stickyPlanReview &&
-        !isPlanProposal({
-          ...eventTab.pendingPlanExit,
-          source: pendingPlanSource,
-        })) ||
-      // A provider prompt that first writes an admitted send retires its
-      // waiting request (CAN-5431). A replayed
-      // prompt is already committed and leaves any newer request alone.
-      (data.type === 'canopy_user_prompt' &&
-        typeof data.canopy_turn_user_message_id === 'string' &&
-        existingPromptIndex < 0 &&
-        retiresSupersededPlanExit(eventTab));
-    const metadataTab: PersistedChatTab = {
-      ...eventTab,
-      ...persistedMetadata,
-      ...(hasPlaceholderChatTitle(eventTab.title)
-        ? {
-            title: terminalTranscriptTitle(data) ?? eventTab.title,
-            automaticTitleState:
-              eventTab.automaticTitleState === 'closed' ? 'closed' : 'pending',
-          }
-        : {}),
-      providerType: reduced.providerType ?? provider,
-      messages: eventTab.messages,
-      ...(clearPendingPlanExit ? { pendingPlanExit: undefined } : {}),
-      ...(clearPendingPlanExit ? { pendingPlanExitRequestId: undefined } : {}),
-    };
-    // A notice this event raised names the turn it interrupted, so an
-    // acceptance ends only earlier interruptions, after a restart too
-    // (CAN-8555 I2).
-    const raisedUsageLimitBanner =
-      persistedMetadata.llmProviderUsageLimitBanner;
-    if (
-      raisedUsageLimitBanner !== undefined &&
-      raisedUsageLimitBanner !== eventTab.llmProviderUsageLimitBanner &&
-      effectiveTurnUserMessageId !== undefined
-    ) {
-      metadataTab.llmProviderUsageLimitBanner = {
-        ...raisedUsageLimitBanner,
-        interruptedTurnId: effectiveTurnUserMessageId,
-      };
-    }
-    // The prompt that starts the chat turns off an Auto that would move it
-    // to another provider (CAN-8186, CAN-8210). It has no pairing check of
-    // its own: it rides this prompt commit. A remote send's pairing is
-    // checked before its provider handoff; this commit can follow a handoff
-    // whose pairing has gone since, and the clear only records that the turn
-    // ran manual on the chat's provider, granting nothing.
-    if (
-      data.type === 'canopy_user_prompt' &&
-      existingPromptIndex < 0 &&
-      !chatTabHasStarted(tab) &&
-      autoMovesStartingChat(metadataTab)
-    )
-      delete metadataTab.modelSelectionMode;
-    // Init publishes the child's own session id. Consume the one-shot
-    // source cutoff in that same durable commit: compatibility callbacks
-    // run after ingestion and can already see the new id, so they cannot
-    // reliably distinguish a pending fork from an initialized child.
-    if (
-      data.type === 'system' &&
-      data.subtype === 'init' &&
-      typeof data.session_id === 'string' &&
-      data.session_id.length > 0 &&
-      metadataTab.claudeForkSessionOnNextSend === true
-    ) {
-      delete metadataTab.claudeForkSessionOnNextSend;
-      if (metadataTab.forkedFrom?.resumePointRequired === true) {
-        metadataTab.forkedFrom = { ...metadataTab.forkedFrom };
-        delete metadataTab.forkedFrom.resumePointRequired;
-      }
-    }
-    // Output from the active provider advances the conversation past what
-    // every parked session holds, including a hidden continuation that adds
-    // no user turn, so none of them can be resumed any more (CAN-6445).
-    if (metadataTab.providerSessions !== undefined && turnHasVisibleOutput) {
-      delete metadataTab.providerSessions;
-    }
-    const currentRuntime = current.runtimeByChatId[tab.id];
-    const reducedRuntime = runtimeForEvent(
-      currentRuntime,
-      input.data,
-      now,
-      input.turnUserMessageId,
-      codexRootThreadId,
-      turnHasVisibleOutput,
-    );
-    const eventRuntime: ChatRuntimeState =
-      reducedRuntime.turn === undefined && currentRuntime?.turn !== undefined
-        ? { ...reducedRuntime, turn: currentRuntime.turn }
-        : reducedRuntime;
-    const nextRuntime = this.projectReceiptRuntime(
-      {
-        projectId: input.projectId,
-        worktreeId: input.worktreeId,
-        chatId: tab.id,
-      },
-      eventRuntime,
-      false,
-      stagedTurn,
-    );
-    const turnEnds = reclassifyEmptyCompletionEnd(
-      metadataTab.turnEnds,
-      currentRuntime,
-      nextRuntime,
-      effectiveTurnUserMessageId,
-    );
-    if (turnEnds !== metadataTab.turnEnds) metadataTab.turnEnds = turnEnds;
-    // The auto-archive marker belongs to one turn (CAN-6014): the event's own
-    // turn when its agent sets it, else the one running now.
-    const liveTurn =
-      stagedTurn ??
-      this.turnHandoff.getState({
-        projectId: input.projectId,
-        worktreeId: input.worktreeId,
-        chatId: tab.id,
-      }) ??
-      currentRuntime?.turn;
-    const turnOf = (userMessageId: string | undefined): string | undefined =>
-      userMessageId === undefined
-        ? undefined
-        : [liveTurn?.current, liveTurn?.lastEnded].find(
-            (record) => record?.userMessageId === userMessageId,
-          )?.id;
-    if (
-      metadataTab.autoArchive !== tab.autoArchive ||
-      isSetAutoArchiveRequestedEventData(input.data)
-    ) {
-      const owner =
-        metadataTab.autoArchive === true
-          ? (turnOf(effectiveTurnUserMessageId) ?? liveTurn?.current?.id)
-          : undefined;
-      if (owner === undefined) delete metadataTab.autoArchiveTurnId;
-      else metadataTab.autoArchiveTurnId = owner;
-    }
-    // An empty completion fails its turn, so it drops that turn's marker like
-    // any other failed turn.
-    if (
-      nextRuntime.error?.code === 'empty_completion' &&
-      currentRuntime?.error?.code !== 'empty_completion' &&
-      metadataTab.autoArchiveTurnId !== undefined &&
-      metadataTab.autoArchiveTurnId ===
-        turnOf(nextRuntime.emptyCompletionRecovery?.turnUserMessageId)
-    ) {
-      delete metadataTab.autoArchive;
-      delete metadataTab.autoArchiveTurnId;
-    }
-    if (isRootTerminalChatEventData(input.data, codexRootThreadId)) {
-      const scope = {
-        projectId: input.projectId,
-        worktreeId: input.worktreeId,
-        chatId: tab.id,
-      };
-      const receipt = stagedTurn ?? this.turnHandoff.getState(scope);
-      const history = this.turnHandoff.snapshotNow(scope)?.turnRecords ?? [];
-      const candidates = new Map<
-        string,
-        { inputIds: Set<string>; complete: boolean; autonomous: boolean }
-      >();
-      const retain = (
-        turnId: string,
-        inputIds: readonly string[] = [],
-        complete = false,
-        autonomous = false,
-      ): void => {
-        const candidate = candidates.get(turnId) ?? {
-          inputIds: new Set<string>(),
-          complete: false,
-          autonomous: false,
-        };
-        for (const id of inputIds) candidate.inputIds.add(id);
-        candidate.complete ||= complete;
-        candidate.autonomous ||= autonomous;
-        candidates.set(turnId, candidate);
-      };
-      for (const id of [
-        ...(runtime?.turn?.endedTurnIds ?? []),
-        ...(receipt?.endedTurnIds ?? []),
-      ])
-        retain(id);
-      for (const [id, inputIds] of Object.entries(tab.rootTurnInputIds ?? {}))
-        retain(id, inputIds, true);
-      for (const turn of [
-        runtime?.turn?.current,
-        runtime?.turn?.lastEnded,
-        ...Array.from(
-          this.retainedTerminalTurns
-            .get(
-              JSON.stringify([scope.projectId, scope.worktreeId, scope.chatId]),
-            )
-            ?.values() ?? [],
-        ),
-        ...history,
-        receipt?.current,
-        receipt?.lastEnded,
-      ])
-        if (turn)
-          retain(
-            turn.id,
-            [
-              ...(turn.userMessageId ? [turn.userMessageId] : []),
-              ...(turn.inputIds ?? []),
-            ],
-            turn.inputIds !== undefined || turn.userMessageId === undefined,
-            turn.origin === 'autonomous',
-          );
-      const taggedInputId =
-        explicitStop?.userMessageId ??
-        input.turnUserMessageId ??
-        (typeof data.canopy_turn_user_message_id === 'string'
-          ? data.canopy_turn_user_message_id
-          : undefined);
-      const executionId =
-        explicitStop?.executionTurnId ??
-        (typeof data.canopy_execution_turn_id === 'string'
-          ? data.canopy_execution_turn_id
-          : typeof data.canopy_wake_turn_id === 'string'
-            ? data.canopy_wake_turn_id
-            : undefined);
-      const matches =
-        taggedInputId === undefined
-          ? []
-          : Array.from(candidates).filter(([, candidate]) =>
-              candidate.inputIds.has(taggedInputId),
-            );
-      if (executionId !== undefined) {
-        const candidate = candidates.get(executionId);
-        // An autonomous or unbound execution's tag is only the anchor it ran
-        // under (a Codex provider-owned run's), so its marker decides.
-        if (
-          candidate !== undefined &&
-          (taggedInputId === undefined ||
-            candidate.inputIds.has(taggedInputId) ||
-            candidate.autonomous ||
-            candidate.inputIds.size === 0 ||
-            !candidate.complete)
-        )
-          rootTerminalTurnId = executionId;
-        else terminalAttributionAmbiguous = candidates.size > 0;
-      } else if (taggedInputId !== undefined) {
-        // A complete owner's recorded inputs prove the match; candidates with
-        // unknown inputs (turns from before input retention) then can't take it.
-        if (
-          matches.length === 1 &&
-          (matches[0]?.[1].complete === true ||
-            !Array.from(candidates).some(
-              ([turnId, candidate]) =>
-                turnId !== matches[0]?.[0] && !candidate.complete,
-            ))
-        )
-          rootTerminalTurnId = matches[0]?.[0];
-        else terminalAttributionAmbiguous = candidates.size > 0;
-      } else if (candidates.size === 1) {
-        rootTerminalTurnId = candidates.keys().next().value;
-      } else {
-        terminalAttributionAmbiguous = candidates.size > 1;
-      }
-      if (rootTerminalTurnId !== undefined)
-        metadataTab.reducedRootTerminalTurnIds = Array.from(
-          new Set([
-            ...(metadataTab.reducedRootTerminalTurnIds ?? []),
-            rootTerminalTurnId,
-          ]),
-        );
-      // A turn that failed before its provider started it has no canonical
-      // turn to record its end, so its terminal records it, as develop did.
-      if (
-        effectiveTurnUserMessageId !== undefined &&
-        recordedTurnEnd(metadataTab.turnEnds, effectiveTurnUserMessageId) ===
-          undefined &&
-        receipt?.current?.userMessageId !== effectiveTurnUserMessageId &&
-        receipt?.lastEnded?.userMessageId !== effectiveTurnUserMessageId
-      )
-        metadataTab.turnEnds = settleTurnEnds(
-          metadataTab.turnEnds,
-          currentRuntime,
-          nextRuntime,
-          effectiveTurnUserMessageId,
-          now,
-        );
-    }
-    // The shared reducer reopens a settled turn's timer in place; main
-    // never commits that edit to settled history (see the guard).
-    const mayRecoverInterruptedTurn =
-      runtime?.status === 'interrupted' ||
-      (effectiveTurnUserMessageId !== undefined &&
-        tab.interruptedTurns?.[effectiveTurnUserMessageId] !== undefined) ||
-      archivedCandidate !== undefined;
-    const messages = preserveSettledTurnTimers({
-      previous: tab.messages,
-      next: mayRecoverInterruptedTurn
-        ? supersedeToolInterruptions(trustedReducedMessages)
-        : trustedReducedMessages,
-      previousRuntime: runtime,
-      nextRuntime,
-      now,
-      createMessageId,
-    });
-    if (
-      isInputLedger(metadataTab.inputDelivery) &&
-      isRootTerminalChatEventData(input.data, codexRootThreadId)
-    ) {
-      const previousInputDelivery = metadataTab.inputDelivery;
-      const nextInputDelivery = settleInputExecution(
-        previousInputDelivery,
-        explicitStop?.userMessageId ??
-          input.turnUserMessageId ??
-          activeTurnUserMessageId,
-        explicitStop ? 'cancelled' : nextRuntime.status,
-        now,
-        explicitStop !== undefined,
-      );
-      metadataTab.inputDelivery = nextInputDelivery;
-      shouldResolveInputHistory =
-        nextInputDelivery !== previousInputDelivery ||
-        nextInputDelivery.rows.some((row) => isHistoryCandidate(row));
-    }
-    if (archivedCandidate && !resumesArchive) {
-      const updatedArchivedTab = { ...metadataTab, messages };
-      return finish([
-        {
-          type: 'archive.upserted',
-          entry: {
-            ...archivedCandidate,
-            tab: updatedArchivedTab,
-            turnCount: countTurns(updatedArchivedTab),
-          },
-        },
-      ]);
-    }
-    const mutations: ChatCoreMutation[] = archivedCandidate
-      ? [
-          {
-            type: 'archive.removed',
-            archiveEntryId: archivedCandidate.tab.id,
-            chatId: archivedCandidate.tab.id,
-          },
-          { type: 'tab.created', tab: archivedCandidate.tab },
-        ]
-      : [];
-    const metadataPatch = buildTabMetadataPatch(tab, metadataTab);
-    if (Object.keys(metadataPatch).length > 0) {
-      mutations.push({
-        type: 'tab.metadata_patched',
-        tabId: tab.id,
-        patch: metadataPatch,
-      });
-    }
-    if (reordersExistingPrompt) {
-      mutations.push({
-        type: 'messages.replaced',
-        chatId: tab.id,
-        messages,
-        removedMessageIds: [],
-      });
-    }
-    const nextById = new Map(messages.map((message) => [message.id, message]));
-    const currentById = new Map(
-      tab.messages.map((message) => [message.id, message]),
-    );
-    for (let index = 0; index < messages.length; index += 1) {
-      const message = messages[index];
-      if (!message) continue;
-      const existing = currentById.get(message.id);
-      if (
-        !existing ||
-        (existing !== message &&
-          JSON.stringify(existing) !== JSON.stringify(message))
-      ) {
-        // A delegation card and its rows can update after this window or
-        // a renderer page has moved on. Position them so neither storage
-        // nor a client appends them to the tail. Storage ignores the
-        // position for rows it already holds.
-        const afterMessageId =
-          !streamDelegation &&
-          messageAnchor !== undefined &&
-          (message.id === messageAnchor.messageId ||
-            message.parentBlockId === messageAnchor.messageId)
-            ? existing
-              ? (messages[index - 1]?.id ?? messageAnchor.fallbackMessageId)
-              : index > 0 &&
-                  messages
-                    .slice(index + 1)
-                    .some((later) => currentById.has(later.id))
-                ? messages[index - 1]?.id
-                : undefined
-            : undefined;
-        mutations.push({
-          type: 'message.upserted',
-          chatId: tab.id,
-          message,
-          ...(afterMessageId ? { afterMessageId } : {}),
-        });
-        if (
-          !message.parentBlockId &&
-          (!message.codexThreadId ||
-            message.codexThreadId === codexRootThreadId)
-        ) {
-          for (const block of message.blocks) {
-            if (block.type !== 'text' || !block.asyncQuestion) continue;
-            const { requestId, questions } = block.asyncQuestion;
-            // Started/completed/replayed events share one durable request.
-            // Settled records are deliberately retained so replay cannot
-            // make a previously answered or dismissed question actionable.
-            if (
-              (current.tabsFile.pendingQuestions ?? []).some(
-                (question) =>
-                  question.requestId === requestId &&
-                  question.chatId === tab.id,
-              )
-            )
-              continue;
-            mutations.push({
-              type: 'pending_question.upserted',
-              question: {
-                requestId,
-                chatId: tab.id,
-                delivery: 'async',
-                questions: questions.map((question, index) => ({
-                  id: String(index),
-                  question: question.title,
-                  options: question.options ?? [],
-                  multiSelect: false,
-                  allowOther: true,
-                })),
-              },
-            });
-          }
-        }
-      }
-    }
-    for (const existing of tab.messages) {
-      if (!nextById.has(existing.id)) {
-        mutations.push({
-          type: 'message.removed',
-          chatId: tab.id,
-          messageId: existing.id,
-        });
-      }
-    }
-    if (
-      nextRuntime.error?.code === 'empty_completion' &&
-      nextRuntime.emptyCompletionRecovery &&
-      runtime?.error?.code !== 'empty_completion'
-    ) {
-      emptyCompletionDiagnostic = {
-        version: 1,
-        timestamp: new Date(now).toISOString(),
-        kind: 'empty_turn_completion',
-        sessionKey: `${input.projectId}/${input.worktreeId}/${input.chatId}`,
-        projectId: input.projectId,
-        worktreeId: input.worktreeId,
-        chatId: input.chatId,
-        providerType: provider ?? 'unknown',
-        emptyCompletionTurnUserMessageId:
-          nextRuntime.emptyCompletionRecovery.turnUserMessageId,
-        ...(typeof data.duration_ms === 'number'
-          ? { emptyCompletionDurationMs: data.duration_ms }
-          : {}),
-      };
-    }
-    const runtimePatch: ChatRuntimeState = {
-      ...nextRuntime,
-      ...(refreshCapabilities ? { steeringCapabilities: capabilities } : {}),
-    };
-    // Every commit journals and rewrites the scope indexes, so an event
-    // whose only change is a fresher lastActivityAt is not committed; the
-    // next other commit, or the persist interval, carries it. Turn-boundary
-    // events always commit: their mutation IDs record prompt acceptance.
-    if (
-      mutations.length === 0 &&
-      !checkpoint &&
-      !refreshCapabilities &&
-      isRecentActivityOnlyRuntime(runtime, runtimePatch, now)
-    ) {
-      activityOnly = true;
-      return finish(mutations);
-    }
-    mutations.push({
-      type: 'runtime.patched',
-      chatId: tab.id,
-      runtime: runtimePatch,
-    });
-    return finish(mutations);
   }
 
   /**
@@ -9779,9 +6961,15 @@ export class ChatStateService implements ChatStateCommandPort {
                   ? { providerType: request.providerType }
                   : {}),
                 ...(backfillRouting &&
+                request.model !== undefined &&
                 (synchronizeAdvisorRouting ||
                   existing.executionHarness === undefined)
-                  ? { executionHarness: requestHarness }
+                  ? {
+                      executionHarness: resolveFreshPinHarness(request.model, {
+                        intent: 'trusted-send-backfill',
+                        resolved: request.executionHarness,
+                      }),
+                    }
                   : {}),
                 ...(backfillRouting
                   ? canonicalModelConfigField(modelConfigForTab)
@@ -11435,7 +8623,8 @@ export class ChatStateService implements ChatStateCommandPort {
             .getSnapshot(scope)
             .dispatchOwners.some((owner) => owner.reason === 'awaiting-start');
         // A running canonical turn owns root status, not the host gate.
-        const reconciled = this.projectReceiptRuntime(
+        const reconciled = projectReceiptRuntime(
+          this.providerEventTurnPort,
           scope,
           {
             ...runtimeBase,
@@ -15290,11 +12479,18 @@ export class ChatStateService implements ChatStateCommandPort {
           tab.executionHarness ??
           (currentProvider === 'opencode' ? 'opencode' : undefined) ??
           (tab.model ? getExecutionHarnessForModel(tab.model) : undefined);
-        const targetHarness = resolveChatModelChangeHarness(
+        const keptHarness = resolveChatModelChangeKeptHarness(
           tab,
           command.model,
           command.executionHarness,
         );
+        const targetHarness =
+          keptHarness ?? getExecutionHarnessForModel(command.model);
+        // `targetHarness` only compares; a saved one from the model's
+        // assignment is a fresh pin.
+        const savedTargetHarness = (): ModelHarness | undefined =>
+          keptHarness ??
+          resolveFreshPinHarness(command.model, { intent: 'model-change' });
         const started =
           hasChatContinuationSession(tab) ||
           tab.messages.length > 0 ||
@@ -15435,7 +12631,7 @@ export class ChatStateService implements ChatStateCommandPort {
           // visibly Claude model through Codex, or vice versa. A pick that names
           // the new model's harness pins that one.
           if (command.executionHarness !== undefined && targetHarness) {
-            next.executionHarness = targetHarness;
+            next.executionHarness = savedTargetHarness();
             next.executionHarnessExplicitlyChosen = true;
           } else {
             delete next.executionHarness;
@@ -15502,7 +12698,7 @@ export class ChatStateService implements ChatStateCommandPort {
           next.modelConfig = modelConfig;
         }
         if (targetHarness === 'opencode') {
-          next.executionHarness = 'opencode';
+          next.executionHarness = savedTargetHarness();
           next.executionHarnessExplicitlyChosen = true;
         } else if (tab.messages.length === 0) {
           if (
@@ -15510,7 +12706,7 @@ export class ChatStateService implements ChatStateCommandPort {
             (tab.model === command.model &&
               tab.executionHarnessExplicitlyChosen === true)
           ) {
-            next.executionHarness = targetHarness;
+            next.executionHarness = savedTargetHarness();
             next.executionHarnessExplicitlyChosen = true;
           } else {
             delete next.executionHarness;
@@ -20309,7 +17505,10 @@ export class ChatStateService implements ChatStateCommandPort {
       return {
         apply: (fork) => {
           fork.providerType = targetProvider;
-          fork.executionHarness = targetProvider;
+          fork.executionHarness = resolveFreshPinHarness(targetModel, {
+            intent: 'continuation-fork',
+            resolved: targetProvider,
+          });
           // The handoff carries the context; no transcript seed on top.
           delete fork.providerSwitchSeedPending;
           if (fork.forkedFrom)

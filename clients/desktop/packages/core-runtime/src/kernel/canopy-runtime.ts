@@ -94,6 +94,35 @@ export interface CanopyRuntimeDispatcherInput<
   };
   /** The epoch `core.runtime.initialize` reports for this runtime. */
   daemonEpoch: string;
+  /**
+   * Pass as the dispatcher's `onShutdownAbandoned`: handlers still running at
+   * its deadline then fail phase 3 instead of passing as drained (CAN-9910).
+   */
+  onShutdownAbandoned: (operations: readonly string[]) => void;
+}
+
+/**
+ * Awaits a shutdown phase's cleanup, then fails the phase if its dispatchers
+ * left handlers running, keeping their names beside any cleanup failure
+ * (CAN-9910).
+ */
+export async function reportAbandonedAfter(
+  abandoned: ReadonlySet<string>,
+  cleanup: () => Promise<void>,
+): Promise<void> {
+  const failure = await cleanup().then(
+    () => undefined,
+    (error: unknown) => ({ error }),
+  );
+  if (abandoned.size > 0)
+    throw new Error(
+      `Handlers outlived the dispatcher drain: ${Array.from(abandoned).join(', ')}${
+        failure === undefined
+          ? ''
+          : `; cleanup also failed: ${failure.error instanceof Error ? failure.error.message : String(failure.error)}`
+      }`,
+    );
+  if (failure !== undefined) throw failure.error;
 }
 
 export interface CreateCanopyRuntimeOptions<
@@ -117,7 +146,10 @@ export interface CreateCanopyRuntimeOptions<
   schemaRevisions?: Readonly<Record<string, number>>;
   /** Resolves authenticated host bindings; absent resolution advertises nothing. */
   principalFor?: (context: CanopyHandlerContext) => RuntimePrincipal | null;
-  /** Per shutdown phase; phase 3 must outlast the dispatcher's own drain. */
+  /**
+   * Per shutdown phase; phase 3 must outlast the dispatcher's
+   * `shutdownTimeoutMs`, which already holds its abort grace (CAN-9910).
+   */
   phaseDeadlineMs: number;
   /** See `ServiceContainerOptions.onServiceStart`. */
   onServiceStart?: (name: string, durationMs: number) => void;
@@ -213,11 +245,15 @@ export function createCanopyRuntime<
     },
   });
   const closeEventStreams = new AbortController();
+  const abandoned = new Set<string>();
 
   const dispatcher = options.createDispatcher({
     profile,
     definitions,
     daemonEpoch: journal.epoch,
+    onShutdownAbandoned: (operations) => {
+      for (const operation of operations) abandoned.add(operation);
+    },
     runtimeHandlers: {
       queries: {
         [MANIFEST]: (params, context) => ({
@@ -297,7 +333,9 @@ export function createCanopyRuntime<
             untilAborted(signal),
           ]);
         } finally {
-          await container.stopPhase(3, signal);
+          await reportAbandonedAfter(abandoned, () =>
+            container.stopPhase(3, signal),
+          );
         }
       }),
       ...([4, 5, 6, 7] as const).map((id) =>

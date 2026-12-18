@@ -5,6 +5,7 @@ import {
 } from '@canopy/protocol/plugins';
 import type { InstallBuiltInPluginRequest } from '@canopy/execution-engine/types/plugins';
 import { daemonPluginWriteRoute } from '../lib/daemon-plugin-write-route';
+import { failClosedOnOutage } from './plugin-write-outage';
 import {
   noteDirectPluginAdd,
   releasePluginCompanionLinks,
@@ -38,7 +39,8 @@ function fence({
 }
 
 /** I1 and I4 share one fence and settlement. Only a personal IPC install
- * can move to the listing. Imports never claim a window or device identity. */
+ * can move to the listing. Imports never claim a window or device identity,
+ * and only a window's install refuses a pre-send outage (CAN-9913). */
 export async function installImportedPlugin(
   request: ImportRequest,
   inProcess: () => ReturnType<typeof service.installPlugin>,
@@ -57,7 +59,7 @@ export async function installImportedPlugin(
       remote,
       origin: origin ?? { kind: 'main', strict: remote },
     },
-    inProcess,
+    failClosedOnOutage(origin?.kind === 'window', inProcess),
   );
   if (!outcome.routed) return outcome.result;
   const routed = parseRoutedPluginInstallResult(outcome.result);

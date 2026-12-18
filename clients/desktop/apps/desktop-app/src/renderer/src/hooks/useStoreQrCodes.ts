@@ -1,5 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import QRCode from 'qrcode';
+import type { QrMatrix } from '@canopy/ui-shared/components/StyledQrCode';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import type {
   MobileAppStore,
   MobileAppStoreLink,
@@ -88,4 +90,32 @@ export function useStoreQrCodes(
   }, [enabled, linkKey]);
 
   return codes;
+}
+
+/**
+ * Encode one URL as a QR module matrix for the shared styled code, at error
+ * correction Q so a centred mark can clear the middle (the download page's
+ * setting). `undefined` while `url` is null or when encoding failed.
+ */
+export function useQrMatrix(url: string | null): QrMatrix | undefined {
+  return useMemo((): QrMatrix | undefined => {
+    if (url === null) {
+      return undefined;
+    }
+    try {
+      const { modules } = QRCode.create(url, { errorCorrectionLevel: 'Q' });
+      let bits = '';
+      for (let y = 0; y < modules.size; y += 1) {
+        for (let x = 0; x < modules.size; x += 1) {
+          bits += modules.get(y, x) ? '1' : '0';
+        }
+      }
+      return { size: modules.size, modules: bits };
+    } catch (error: unknown) {
+      // The caller falls back to the per-store codes; recorded because a
+      // short URL should always encode.
+      reportClientAppError(error);
+      return undefined;
+    }
+  }, [url]);
 }

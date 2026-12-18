@@ -12,10 +12,13 @@ import type {
   AppAdvisorWatcherSummary,
   ChatWatcherAvailability,
   ChatWatcherHeldOutcome,
-  ProjectOwnerContext,
   PublicChatWatcherTargetKind,
   SetupAppAdvisorWatchersInput,
 } from '../types';
+import type {
+  CanonicalChatAddress,
+  CanonicalChatTerminalEvent,
+} from '@canopy/protocol/app-advisor-watchers/chat-watchers';
 import type { ProjectChatAddress, ProjectType } from './project-discovery';
 import type { BotChatAddress } from './bot-discovery';
 
@@ -26,6 +29,16 @@ export type {
 } from '../types';
 export type { ProjectChatAddress } from './project-discovery';
 export type { BotChatAddress } from './bot-discovery';
+export type {
+  CanonicalChatAddress,
+  CanonicalChatEvent,
+  CanonicalChatStartedEvent,
+  CanonicalChatTerminalEvent,
+  ChatObservationCursor,
+  ChatTerminalDisposition,
+  ChatTerminalEndReason,
+  ChatWatcherEvidence,
+} from '@canopy/protocol/app-advisor-watchers/chat-watchers';
 
 export {
   CANONICAL_CHAT_WATCHER_TRIGGERS,
@@ -92,7 +105,6 @@ export type UnresolvedLegacyChatWatcher =
   | UnresolvedLegacyWorktreeNewChatStarted
   | UnresolvedLegacyStandaloneNewChatStarted;
 
-export type CanonicalChatAddress = ProjectChatAddress | BotChatAddress;
 export type ProjectChatScope = { projectId: string; taskId?: string };
 export type BotChatScope = { botId: string; taskId?: string };
 export type ResolvedChatWatcherTarget =
@@ -102,63 +114,6 @@ export type ResolvedChatWatcherTarget =
       address: ProjectChatAddress | ProjectChatScope;
     }
   | { kind: 'bot'; address: BotChatAddress | BotChatScope };
-
-/** Main-only acceptance evidence. Null owner means the ownerless Advisor. */
-export type ChatWatcherEvidence = {
-  sourceOwner: ProjectOwnerContext | null;
-  /**
-   * Legacy: an in-memory counter that resets per launch. Never persist it or
-   * compare it across awaits; stored values are ignored.
-   */
-  accountEpoch?: number;
-  resourceIncarnation?: string;
-};
-type CanonicalChatEventBase = {
-  eventId: string;
-  address: CanonicalChatAddress;
-  sourceInputId: string;
-  /** Original accepted/terminal ISO time, never a replay time. */
-  occurredAt: string;
-  observedAt: string;
-  evidence: ChatWatcherEvidence;
-};
-export type CanonicalChatStartedEvent = CanonicalChatEventBase & {
-  kind: 'started';
-};
-export type ChatTerminalDisposition =
-  | 'completed'
-  | 'interrupted'
-  | 'error'
-  | 'no_output';
-/**
- * Why an input ended without a turn of its own: no provider accepted it
- * (`unaccepted`: a cancelled queued send, a failed setup, admission or
- * dispatch), or another turn superseded the turn an app restart interrupted
- * (`abandoned`).
- */
-export type ChatTerminalEndReason = 'unaccepted' | 'abandoned';
-export type CanonicalChatTerminalEvent = CanonicalChatEventBase & {
-  kind: 'terminal';
-  disposition: ChatTerminalDisposition;
-  /**
-   * Durable acceptance time of `sourceInputId`; binds `next` cursors. Empty
-   * when the input was never accepted, which binds no `next` cursor.
-   */
-  sourceInputAcceptedAt: string;
-  /**
-   * Set when `sourceInputId` ended without a turn of its own. Such an end
-   * satisfies only watchers bound to that input and carries no report.
-   */
-  endReason?: ChatTerminalEndReason;
-  /**
-   * Earlier roots, interrupted by app restarts, that this turn carried on.
-   * A watcher bound to one of them is satisfied by this terminal.
-   */
-  resumesInputIds?: readonly string[];
-};
-export type CanonicalChatEvent =
-  | CanonicalChatStartedEvent
-  | CanonicalChatTerminalEvent;
 
 /**
  * The lifecycle facts a raw provider or chat-state terminal payload stamps
@@ -183,11 +138,6 @@ export function chatTerminalLifecycle(
     ...(resumes.length > 0 ? { resumesInputIds: resumes } : {}),
   };
 }
-export type ChatObservationCursor = {
-  mode: 'current' | 'next';
-  boundInputId?: string;
-  armedAt: string;
-};
 
 export type ChatWatcherStore =
   | { store: 'v1'; legacy: UnresolvedLegacyChatWatcher }

@@ -401,7 +401,10 @@ function cloneStoredEntry(
 const credentialPort = createCanopyCloudCredentialPort(
   normalizeStoredAccountEntry,
 );
-const accountCache = new CloudAccountReadCache(cloneStoredEntry);
+// The cache instance is the generation. A credential read keeps the one it
+// started with, so its late set (including a missing file) can never replace
+// a newer sign-in, sign-out or recovery, even outside the account queue.
+let accountCache = new CloudAccountReadCache(cloneStoredEntry);
 const accountOperations = new CloudAccountOperationQueue();
 const accountPublisher = new CloudAccountPublisher(cloneStoredEntry);
 
@@ -433,7 +436,9 @@ function writeCache(
   entry: CanopyCloudAccountEntry | null,
   backend = credentialPort.backendKey(),
 ): void {
-  accountCache.set(entry, backend);
+  const next = new CloudAccountReadCache(cloneStoredEntry);
+  next.set(entry, backend);
+  accountCache = next;
 }
 
 function notifyAccountChange(entry: CanopyCloudAccountEntry | null): void {
@@ -614,8 +619,21 @@ async function persistCanopyCloudAccount(
   return persisted;
 }
 
+// Retain a failed revocation until it succeeds. A filesystem error must
+// neither wedge the queue forever nor let the next transition commit.
+let pendingRevocation: (() => Promise<void>) | undefined;
+
+async function revokePendingWrite(): Promise<void> {
+  if (!pendingRevocation) return;
+  await pendingRevocation();
+  pendingRevocation = undefined;
+}
+
 async function withAccountSaveLock<T>(operation: () => Promise<T>): Promise<T> {
-  return accountOperations.run(operation);
+  return accountOperations.run(async () => {
+    if (pendingRevocation) await revokePendingWrite();
+    return operation();
+  });
 }
 
 async function loadCanopyCloudAccountForGuard(): Promise<CanopyCloudAccountEntry | null> {
@@ -896,9 +914,17 @@ export async function withSignedInCanopyCloudAccount<T>(
  * writes are bound to the account that read the share).
  */
 export async function withCanopyCloudAccountFence<T>(
-  operation: () => Promise<T>,
+  operation: (onRelease: (revoke: () => Promise<void>) => void) => Promise<T>,
 ): Promise<T> {
-  return withAccountSaveLock(operation);
+  return withAccountSaveLock(async () => {
+    try {
+      return await operation((revoke) => {
+        pendingRevocation = revoke;
+      });
+    } finally {
+      if (pendingRevocation) await revokePendingWrite();
+    }
+  });
 }
 
 /** Acknowledge only this durable handoff; never replace a newer refresh. */
@@ -950,7 +976,6 @@ export async function mergeCanopyCloudAccountCapabilities(
 
 async function persistCanopyCloudAccountClear(): Promise<void> {
   await credentialPort.clear();
-  invalidateCanopyCloudAccountCache();
   writeCache(null);
   resetCanopyCloudSessionCredential();
   notifyAccountChange(null);
@@ -1067,7 +1092,7 @@ export async function getCanopyCloudCredentials({
 }
 
 export function invalidateCanopyCloudAccountCache(): void {
-  accountCache.invalidate();
+  accountCache = new CloudAccountReadCache(cloneStoredEntry);
 }
 
 export function toPublicCanopyCloudAccountState(

@@ -222,7 +222,9 @@ type RequestUserAnswers = NonNullable<CanopyToolUiPort['requestUserAnswers']>;
  * crosses to the daemon as a `question` wait, and the person's answers,
  * keyed by question id or index, come back in the questions' order. A
  * secret request is never asked here, and a dismissal or an ended wait
- * rejects, which the tool reports as dismissed.
+ * rejects, which the tool reports as dismissed. Unanswered for the host's
+ * 59 minutes, the wait expires and the tool tells the agent to ask in plain
+ * text (S2b-ii).
  */
 export function questionAnswers(
   waits: DaemonAgentTurnWaits,
@@ -241,9 +243,17 @@ export function questionAnswers(
     );
     if (response.kind !== 'answer') throw new Error('Dismissed.');
     return questions.map((question, index) => {
-      // The host checked each answer's shape against the open question.
-      const value: unknown = response.answers[question.id || String(index)];
-      const answer = typeof value === 'object' && value !== null ? value : {};
+      // The host checked each answer's shape against the open question; a
+      // missing one is never read as an empty selection (S2b-ii).
+      const key = question.id || String(index);
+      const answer: unknown = Object.prototype.hasOwnProperty.call(
+        response.answers,
+        key,
+      )
+        ? response.answers[key]
+        : undefined;
+      if (typeof answer !== 'object' || answer === null)
+        throw new Error('Dismissed.');
       const selected: unknown = Reflect.get(answer, 'selectedOptions');
       const freeform: unknown = Reflect.get(answer, 'freeformText');
       return {

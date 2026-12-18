@@ -1,4 +1,8 @@
 import {
+  resolveHookKey,
+  resolvePausedHookKeys,
+} from '@canopy/protocol/canopy-core';
+import {
   w5ExpectedRevision,
   type W5BoundaryOptions,
 } from '../boundary-operation';
@@ -22,9 +26,18 @@ import {
  * `resume` add or remove only the named keys, applied to the latest row, so
  * two competing changes never undo each other.
  */
-export type WorktreeHookPauseChange =
+export type WorktreeHookPauseChange = (
   | { kind: 'replace'; pausedHookKeys: readonly unknown[] }
-  | { kind: 'pause' | 'resume'; hookKeys: readonly string[] };
+  | { kind: 'pause' | 'resume'; hookKeys: readonly string[] }
+) & {
+  /**
+   * The worktree's configured hook keys, read when the change was admitted.
+   * When present, keys are resolved against them: a bare trigger name stands
+   * for every configured key with that trigger, and a key that is neither
+   * configured nor already stored is refused (CAN-10338).
+   */
+  configuredHookKeys?: readonly string[];
+};
 
 /** `expectedRevision` is the row revision (`worktree:{ws}/{wt}`). */
 export interface WorktreeHooksSetPausedRequest extends W5BoundaryOptions {
@@ -105,29 +118,83 @@ export function normalizePausedHookKeys(keys: readonly unknown[]): string[] {
 function admitPauseChange(
   change: WorktreeHookPauseChange,
 ): WorktreeHookPauseChange {
+  const configured =
+    change.configuredHookKeys === undefined
+      ? {}
+      : {
+          configuredHookKeys: normalizePausedHookKeys(
+            change.configuredHookKeys,
+          ),
+        };
   if (change.kind === 'replace') {
     const keys: unknown = change.pausedHookKeys;
     if (!Array.isArray(keys)) {
       refuse('invalid-request', 'Invalid paused hooks.');
     }
-    return { kind: 'replace', pausedHookKeys: normalizePausedHookKeys(keys) };
+    return {
+      kind: 'replace',
+      pausedHookKeys: normalizePausedHookKeys(keys),
+      ...configured,
+    };
   }
   const keys: unknown = change.hookKeys;
   if (!Array.isArray(keys)) {
     refuse('invalid-request', 'Invalid hook keys.');
   }
-  return { kind: change.kind, hookKeys: normalizePausedHookKeys(keys) };
+  return {
+    kind: change.kind,
+    hookKeys: normalizePausedHookKeys(keys),
+    ...configured,
+  };
+}
+
+/** The refusal of a key that is neither configured nor already stored. */
+function refuseUnknownHookKeys(configuredHookKeys: readonly string[]): never {
+  refuse(
+    'invalid-request',
+    configuredHookKeys.length === 0
+      ? "This worktree has no hooks, so there's nothing to pause."
+      : `That isn't a hook of this worktree. Use its hook keys: ${configuredHookKeys.join(', ')}.`,
+  );
+}
+
+/**
+ * The requested keys as configured hook keys. A key already stored on the
+ * row is carried even when it matches no configured hook, so a toggle still
+ * works after the hook's configuration changed.
+ */
+function resolveRequestedHookKeys(
+  keys: readonly string[],
+  stored: ReadonlySet<string>,
+  configuredHookKeys: readonly string[],
+): string[] {
+  const resolved: string[] = [];
+  for (const key of keys) {
+    const matches = resolveHookKey(key, configuredHookKeys);
+    if (matches) resolved.push(...matches);
+    else if (stored.has(key)) resolved.push(key);
+    else refuseUnknownHookKeys(configuredHookKeys);
+  }
+  return resolved;
 }
 
 function nextPausedHookKeys(
-  current: readonly string[],
+  stored: readonly string[],
   change: WorktreeHookPauseChange,
 ): string[] {
-  if (change.kind === 'replace') {
-    return normalizePausedHookKeys(change.pausedHookKeys);
-  }
-  const next = new Set(current);
-  for (const key of change.hookKeys) {
+  const configured = change.configuredHookKeys;
+  const requested =
+    change.kind === 'replace'
+      ? normalizePausedHookKeys(change.pausedHookKeys)
+      : change.hookKeys;
+  const keys = configured
+    ? resolveRequestedHookKeys(requested, new Set(stored), configured)
+    : requested;
+  if (change.kind === 'replace') return normalizePausedHookKeys(keys);
+  const next = new Set(
+    configured ? resolvePausedHookKeys(stored, configured) : stored,
+  );
+  for (const key of keys) {
     if (change.kind === 'pause') next.add(key);
     else next.delete(key);
   }

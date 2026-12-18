@@ -78,6 +78,7 @@ function partAgentSent(
       },
       chatTitle: data['agentSentChatTitle'],
       projectLabel: data['agentSentProjectLabel'],
+      botName: data['agentSentBotName'],
     });
   }
   if (senderKind === 'pipeline') {

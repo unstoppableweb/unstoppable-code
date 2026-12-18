@@ -1,3 +1,5 @@
+import os from 'node:os';
+import path from 'node:path';
 import {
   HEADLESS_STUDY_MODE,
   HEADLESS_STUDY_VIEWPORT,
@@ -8,6 +10,55 @@ import {
   recordRemoteControlOption,
   remoteControlConfig,
 } from './remote-control-connected/options.mjs';
+
+export const DELEGATION_HEAVY_HISTORY_WORKLOAD_VERSION = 4;
+
+export function assertDelegationEligibility({
+  scenarios,
+  mode = 'candidate',
+  releaseLike,
+  platform = process.platform,
+  showWindow,
+  profiling,
+  diagnosticsMode,
+  diagnosticOutputDir,
+  startupTrace,
+  gitAttribution,
+  repeat = 1,
+}) {
+  if (!scenarios.includes('delegation-heavy-history')) return false;
+  if (
+    scenarios.length !== 1 ||
+    (mode !== 'pair' && (mode !== 'candidate' || repeat !== 1)) ||
+    releaseLike !== true ||
+    platform !== 'linux' ||
+    showWindow ||
+    profiling ||
+    diagnosticsMode === 'always' ||
+    diagnosticOutputDir ||
+    startupTrace ||
+    gitAttribution
+  )
+    throw new Error(
+      'delegation-heavy-history requires a single-scenario, headless release-like Linux pair or one candidate launch, with diagnostics off',
+    );
+  return true;
+}
+
+// Use /tmp on macOS to leave room for the daemon's 103-byte socket path.
+export function performanceDataRootParent(
+  env = process.env,
+  platform = process.platform,
+) {
+  const parent = env.CANOPY_PERFORMANCE_DATA_ROOT_PARENT;
+  if (!parent) return platform === 'darwin' ? '/tmp' : os.tmpdir();
+  if (!path.isAbsolute(parent))
+    throw new Error(
+      'CANOPY_PERFORMANCE_DATA_ROOT_PARENT must be an absolute directory',
+    );
+  return parent;
+}
+
 /**
  * What `shared-artifact-publish` publishes (CAN-8294): the ~40 KiB HTML file,
  * or a PDF, a PNG or a 50-page site at the 8 MiB publish limit.
@@ -831,6 +882,7 @@ export const OPT_IN_SCENARIO_NAMES = Object.freeze([
   'scope-residency',
   'projects-reload-retention',
   'owned-automations-list',
+  'delegation-heavy-history',
   'pipeline-definitions',
   'attachments-list-scroll',
   'workflow-designer-tree',
@@ -947,6 +999,7 @@ export const SCENARIO_NAMES = Object.freeze([
   'scope-residency',
   'projects-reload-retention',
   'owned-automations-list',
+  'delegation-heavy-history',
   'pipeline-definitions',
   'attachments-list-scroll',
   'workflow-designer-tree',
@@ -1016,7 +1069,7 @@ function readOptionValue(argv, index, option) {
   return { value, nextIndex: index + 1 };
 }
 
-export function parsePerformanceArgs(argv) {
+export function parsePerformanceArgs(argv, { mode = 'candidate' } = {}) {
   const options = {
     profile: 'baseline',
     scenarios: [...DEFAULT_SCENARIO_NAMES],
@@ -1268,6 +1321,8 @@ export function parsePerformanceArgs(argv) {
   if (!explicitScenarios && options.profile === WORK_RATCHET_PROFILE) {
     options.scenarios = [...WORK_RATCHET_SCENARIO_NAMES];
   }
+  if (assertDelegationEligibility({ ...options, mode }))
+    options.diagnosticsMode = 'off';
   if (options.repeat > MAX_REPEAT) {
     throw new Error(`--repeat cannot exceed ${MAX_REPEAT}`);
   }
@@ -1504,7 +1559,7 @@ export function performanceUsage() {
 
 Options:
   --profile <smoke|baseline|stress|counters> Workload size (default baseline); counters runs the smoke-sized work-counter ratchet
-  --scenarios <csv>                  sidebar-reorder,cloud-cowork-first-open,cowork-switch-parity,shared-artifact-publish,turn-cards-sharing,projects-retention,startup-settle,startup-realistic,power-user-idle,power-user-active,loaded-ui,pipeline-history,large-transcripts,stress-transcript,transcript-streaming-tail,transcript-streaming-history,transcript-active-turn,transcript-active-turn-stop,transcript-active-turn-tools,transcript-retention-cycle,math-transcripts,linear-reference-transcripts,frame-smoothness,chat-search-indexing,plugin-picker,menu-surfaces,file-explorer,browser-panels,browser-actions,browser-agent-actions,inner-panels-collapse,plan-open,chats,mixed-provider-agent-concurrency,managed-delegation-concurrency,delegation-restart-cycles,multi-chat-streaming,multi-chat-streaming-sequential,background-streaming,chat-switch-catch-up,pipelines,scripts,worktrees,worktree-concurrency,large-transcript-concurrency,code-graph-concurrency,code-graph-background-concurrency,code-graph-new-worktree,code-graph-small-edit,claude-graph-orientation,ledger-panel,ledger-feed-overview,ledger-disabled-idle,cost-index-first-build,skill-suggestions-backfill,lab-transcript-onscreen,lab-transcript-offscreen,lab-transcript-checkpoint,many-chat-residency,many-worktree-file-index,scope-residency,projects-reload-retention,owned-automations-list,attachments-list-scroll,workflow-designer-tree,workflow-designer-list,workflow-designer-step-open,workflow-designer-tree-direct,workflow-designer-list-direct,code-review-registry-cleanup,code-review-registry-cleanup-trace,w5-store-startup,w5-store-reload,w5-store-writes
+  --scenarios <csv>                  sidebar-reorder,cloud-cowork-first-open,cowork-switch-parity,shared-artifact-publish,turn-cards-sharing,projects-retention,startup-settle,startup-realistic,power-user-idle,power-user-active,loaded-ui,pipeline-history,large-transcripts,stress-transcript,transcript-streaming-tail,transcript-streaming-history,transcript-active-turn,transcript-active-turn-stop,transcript-active-turn-tools,transcript-retention-cycle,math-transcripts,linear-reference-transcripts,frame-smoothness,chat-search-indexing,plugin-picker,menu-surfaces,file-explorer,browser-panels,browser-actions,browser-agent-actions,inner-panels-collapse,plan-open,chats,mixed-provider-agent-concurrency,managed-delegation-concurrency,delegation-restart-cycles,multi-chat-streaming,multi-chat-streaming-sequential,background-streaming,chat-switch-catch-up,pipelines,scripts,worktrees,worktree-concurrency,large-transcript-concurrency,code-graph-concurrency,code-graph-background-concurrency,code-graph-new-worktree,code-graph-small-edit,claude-graph-orientation,ledger-panel,ledger-feed-overview,ledger-disabled-idle,cost-index-first-build,skill-suggestions-backfill,lab-transcript-onscreen,lab-transcript-offscreen,lab-transcript-checkpoint,many-chat-residency,many-worktree-file-index,scope-residency,projects-reload-retention,owned-automations-list,delegation-heavy-history,attachments-list-scroll,workflow-designer-tree,workflow-designer-list,workflow-designer-step-open,workflow-designer-tree-direct,workflow-designer-list-direct,code-review-registry-cleanup,code-review-registry-cleanup-trace,w5-store-startup,w5-store-reload,w5-store-writes
   --output <path>                    JSON result path
   --label <text>                     Human-readable run label
   --repeat <n>                       Run every scenario n times, each a fresh launch, and keep every sample (default 1)

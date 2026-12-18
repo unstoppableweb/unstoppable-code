@@ -23,6 +23,8 @@ export * from './credential-module';
 export * from './execution-read-module';
 export * from './family-seed-module';
 export * from './execution-secret-reader';
+export * from './user-environment-document';
+export * from './user-environment-copy';
 
 export * from './migration-windows-verifier';
 export * from './migration-linux-verifier';

@@ -111,7 +111,93 @@ export interface ChatTurnRead {
   readonly active: boolean;
   /** The persisted tab shows a reply: unread, or an assistant row last. */
   readonly replyShown: boolean;
+  /** The latest turn was stopped, not finished (CAN-10389). */
+  readonly stopped?: boolean;
   readonly unread: boolean;
+}
+
+/**
+ * How a tab's latest turn ended, from main's own record (`turnEnds`, or
+ * `unacceptedTurnEnds` for a turn no provider accepted), keyed by the last
+ * user message. Null when that turn has no record: never guessed from an
+ * older turn, since main drops completed ends before cancelled ones.
+ */
+function latestTurnEnd(
+  tab: PersistedChatTab,
+): { readonly stopped: boolean; readonly endedAt: number } | null {
+  for (let index = tab.messages.length - 1; index >= 0; index -= 1) {
+    const message = tab.messages[index];
+    if (message?.role !== 'user') continue;
+    const ended = tab.turnEnds?.[message.id];
+    if (ended !== undefined)
+      return { stopped: ended.outcome === 'cancelled', endedAt: ended.endedAt };
+    const unaccepted = tab.unacceptedTurnEnds?.[message.id];
+    return unaccepted === undefined
+      ? null
+      : { stopped: unaccepted === 'cancelled', endedAt: 0 };
+  }
+  // A tab served without its rows: the last recorded end, but only one no
+  // older than the transcript's last message, so a later turn whose
+  // completed end was dropped never reads as an old stop.
+  let latest: { readonly stopped: boolean; readonly endedAt: number } | null =
+    null;
+  for (const ended of Object.values(tab.turnEnds ?? {}))
+    if (latest === null || ended.endedAt > latest.endedAt)
+      latest = {
+        stopped: ended.outcome === 'cancelled',
+        endedAt: ended.endedAt,
+      };
+  const lastMessageAt = tab.transcript?.lastMessageAt ?? 0;
+  return latest !== null && latest.endedAt >= lastMessageAt ? latest : null;
+}
+
+/**
+ * Whether a task's latest turn, across its chats, was stopped: the chat
+ * whose latest turn ended last decides (CAN-10389). Another chat's end counts
+ * only if it is no older than the newest message in any chat, so a later
+ * turn whose completed end main dropped never reads as an older stop.
+ */
+export function latestTurnStopped(tabs: readonly PersistedChatTab[]): boolean {
+  let newestMessageAt = 0;
+  let newestTab: PersistedChatTab | undefined;
+  for (const tab of tabs) {
+    const at = tab.transcript?.lastMessageAt ?? 0;
+    if (newestTab === undefined || at > newestMessageAt) {
+      newestMessageAt = at;
+      newestTab = tab;
+    }
+  }
+  let latest: { readonly stopped: boolean; readonly endedAt: number } | null =
+    null;
+  for (const tab of tabs) {
+    const ended = latestTurnEnd(tab);
+    if (ended === null) continue;
+    if (tab !== newestTab && ended.endedAt < newestMessageAt) continue;
+    if (latest === null || ended.endedAt > latest.endedAt) latest = ended;
+  }
+  return latest?.stopped === true;
+}
+
+/**
+ * Whether a Bot or Cowork Task's latest turn was stopped, read once no turn
+ * runs: its Work Entry's chats, as a code chat's are.
+ */
+export async function readWorkEntryStopped(scope: {
+  readonly projectId: string;
+  readonly entryId: string;
+}): Promise<boolean> {
+  try {
+    const tabs = await window.api.chat.loadTabs({
+      projectId: scope.projectId,
+      worktreeId: scope.entryId,
+    });
+    return latestTurnStopped(tabs.tabs);
+  } catch (error) {
+    // The rest of the card's read stands; it never reads Stopped on a
+    // failed read.
+    reportClientAppError(error);
+    return false;
+  }
 }
 
 function lastRole(tab: PersistedChatTab): 'user' | 'assistant' | undefined {
@@ -144,6 +230,7 @@ export async function readCodeChatTurn(scope: {
   return {
     active: false,
     replyShown: unread || (tab !== undefined && lastRole(tab) === 'assistant'),
+    stopped: tab !== undefined && latestTurnStopped([tab]),
     unread,
   };
 }

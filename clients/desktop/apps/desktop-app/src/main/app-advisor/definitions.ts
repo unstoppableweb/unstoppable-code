@@ -135,7 +135,10 @@ import {
   CLAUDE_MAX_TURNS_MIN,
   CLAUDE_MAX_TURNS_MAX,
 } from '@canopy/desktop-shared/constants/preferences';
-import { APP_ADVISOR_ACTION_CATALOG } from '@canopy/desktop-shared/lib/app-advisor-actions';
+import {
+  AGENT_WORKTREE_TITLE_MAX_LENGTH,
+  APP_ADVISOR_ACTION_CATALOG,
+} from '@canopy/desktop-shared/lib/app-advisor-actions';
 import { MAX_ARCHIVE_RETENTION_DAYS } from '@canopy/desktop-shared/lib/archive-retention';
 import {
   PLUGINS_MANAGEMENT_SECTIONS,
@@ -197,6 +200,21 @@ const optionalBaseBranchSchema = z
   .min(1)
   .refine((value) => !value.startsWith('-') && value !== 'HEAD', {
     message: 'baseBranch must be a valid branch name and cannot be HEAD.',
+  })
+  .optional();
+
+/**
+ * CAN-10391: the name an agent gives the worktree it creates, applied as the
+ * worktree's sidebar label once it exists. One line, like a typed rename.
+ */
+const agentWorktreeTitleSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(AGENT_WORKTREE_TITLE_MAX_LENGTH)
+  // eslint-disable-next-line no-control-regex -- refuses control characters
+  .refine((value) => !/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(value), {
+    message: 'title must be one line of text.',
   })
   .optional();
 
@@ -1484,6 +1502,7 @@ const nonPanelAppAdvisorActionSchema = z.discriminatedUnion('type', [
       baseWorktreeId: z.string().trim().min(1).optional(),
       baseBranch: optionalBaseBranchSchema,
       select: z.boolean().optional(),
+      title: agentWorktreeTitleSchema,
     })
     .refine(
       (action) =>
@@ -1513,6 +1532,7 @@ const nonPanelAppAdvisorActionSchema = z.discriminatedUnion('type', [
         return parsed.complete && parsed.references.length === 1;
       }, 'Use a supported GitHub or Linear link.'),
     prompt: z.string().optional(),
+    title: agentWorktreeTitleSchema,
   }),
   z.object({
     type: z.literal('worktree.create_from'),
@@ -1521,6 +1541,7 @@ const nonPanelAppAdvisorActionSchema = z.discriminatedUnion('type', [
     reference: z.string(),
     baseBranch: optionalBaseBranchSchema,
     select: z.boolean().optional(),
+    title: agentWorktreeTitleSchema,
   }),
   z.object({
     type: z.literal('worktree.set_notification_level'),

@@ -83,6 +83,8 @@ import {
   type DaemonChatLiveSessions,
   type DaemonChatTransientRetries,
 } from './chat-host-sessions';
+import { createDaemonChatSteer } from './chat-host-steer';
+import { DelegationChatRoots } from '@canopy/core-runtime/node/agent/delegation-actor/chat-root';
 import type { DaemonChatResetCheckoutsSeam } from './chat-host-reset';
 import {
   createDaemonChatBotDecisionModule,
@@ -110,7 +112,11 @@ import {
   DAEMON_CHAT_QUEUE_QUERIES,
   type DaemonChatQueueExecutionSeam,
   type DaemonChatQueueHandle,
+  type DaemonChatQueueServiceOptions,
+  cancelHostMessages,
   discardStoredScopeQueue,
+  enqueueHostMessage,
+  isHostDelivery,
   withScopeLoadAdmissionRejection,
 } from './chat-host-queue';
 import {
@@ -439,6 +445,8 @@ function compose(
   releasePorts: () => void,
   ownership: DaemonChatTurnOwnership | undefined,
   execution?: DaemonChatQueueExecutionSeam,
+  steer?: DaemonChatQueueServiceOptions['steer'],
+  isDelegationDeliveryActive?: DaemonChatQueueServiceOptions['isDelegationDeliveryActive'],
 ): ComposedChatHost {
   const { operations } = options;
   if (composedOn.has(operations))
@@ -510,6 +518,12 @@ function compose(
     onError,
     ...(ownership && { ownership: ownership.port }),
     ...(execution && { execution }),
+    ...(steer && { steer }),
+    // CAN-9908 L2-B3a: a root's delivery is held, never dispatched (B3a-1a).
+    ...(isDelegationDeliveryActive && {
+      isDelegationDeliveryActive,
+      holdsHostDelivery: isHostDelivery,
+    }),
   });
   queueRef.current = queue.service;
   const unsubscribeChildSearch = repository.subscribeChildSearchDirty(
@@ -693,6 +707,13 @@ export interface DaemonChatHost extends DaemonAgentHost {
   delegationTranscriptPort(
     scope: ChatScopeKey,
   ): DelegationTranscriptPort | undefined;
+  /**
+   * CAN-9908 L2-B3a: the root chats' delegation roots. A root delivers a
+   * delegate's upward message through this host's queue (steered into the
+   * running turn, else a hidden row) and withdraws its rows when closed.
+   * Delivery throws before start and after stop. Dormant until B5b.
+   */
+  readonly delegationRoots: DelegationChatRoots;
 }
 
 /**
@@ -765,6 +786,45 @@ export function composeDaemonChatHost(
     failures += 1;
     seams.onError?.(error, context);
   };
+  // CAN-9908 L2-A2a: a queued row steers into the chat's running daemon turn.
+  const queueSteer =
+    turnAttempts &&
+    createDaemonChatSteer({
+      attempts: turnAttempts,
+      getRepository: liveRepository,
+      getTurns: () => (stopped ? undefined : host?.turns),
+      onError,
+    });
+  const live = (): {
+    service: ChatQueueService;
+    repository: ChatStateV2Repository;
+  } => {
+    // A stopping host still withdraws rows until its queue is disposed; a
+    // closed root admits nothing, so no delivery reaches it after stop.
+    const current = host;
+    if (!current) throw new Error('The daemon chat queue is not running.');
+    return { service: current.queue.service, repository: current.repository };
+  };
+  const delegationRoots = new DelegationChatRoots({
+    enqueue: async (request, delivery): Promise<'steered' | 'queued'> => {
+      const { service, repository } = live();
+      return enqueueHostMessage(service, repository, request, {
+        ...delivery,
+        ...(queueSteer && { steerQueued: queueSteer }),
+      });
+    },
+    cancel: async (target, ids): Promise<void> => {
+      const { service, repository } = live();
+      return cancelHostMessages(service, repository, target, ids);
+    },
+    holds: (target, id): boolean =>
+      !stopped && host?.queue.service.holdsUserMessage(target, id) === true,
+  });
+  let rootsClosing: Promise<void> | undefined;
+  const closeRoots = (): Promise<void> =>
+    delegationRoots
+      .close()
+      .catch((error: unknown) => onError(error, 'chat-host:delegation-roots'));
   const readsModule = createDaemonChatReadsModule({
     getRepository: () => (stopped ? undefined : host?.repository),
     dataRoot: options.canonicalDataRoot,
@@ -893,7 +953,7 @@ export function composeDaemonChatHost(
     dataRoot: options.canonicalDataRoot,
     ownership: options.ownership,
   });
-  // CAN-9199 S29a: chat queue cancel and update (edit/move/lock), gated by the same rows.
+  // CAN-9199 S29a: chat queue cancel and update (edit/move/lock/steer), gated by the same rows.
   // CAN-9199 S27a: admitted through the scope deletion fences, as lifecycle is.
   const queueModule = createDaemonChatQueueModule({
     ...(queueExecution &&
@@ -1084,6 +1144,7 @@ export function composeDaemonChatHost(
     repository: () => (stopped ? undefined : host?.repository),
     queue: () => (stopped ? undefined : host?.queue.service),
     search: () => (stopped ? undefined : host?.search),
+    delegationRoots,
     delegationTranscriptPort: (scope) =>
       createDaemonDelegationTranscriptPort(
         { getRepository: liveRepository, ownership: options.ownership },
@@ -1147,6 +1208,9 @@ export function composeDaemonChatHost(
               releasePorts,
               ownership,
               queueExecution,
+              queueSteer,
+              (target, deliveryId) =>
+                delegationRoots.isDeliveryActive(target, deliveryId),
             );
           } catch (error) {
             releasePorts();
@@ -1185,6 +1249,8 @@ export function composeDaemonChatHost(
       stop: {
         // Cancel-work: the ledger is still open (it closes in phase 7).
         3: async (): Promise<void> => {
+          // Before any broker cleanup: no root admits a steer or row after.
+          rootsClosing ??= closeRoots();
           if (!host || quit) return;
           const { workers } = host;
           quit = await quitAgentHost({
@@ -1198,7 +1264,10 @@ export function composeDaemonChatHost(
           // A wait whose run settles after the repository stops keeps no row.
           await questionWaitsAdapter?.close();
         },
-        5: (): Promise<void> => {
+        5: async (): Promise<void> => {
+          // No live owner survives a stop: phase 3 froze every root, and
+          // stopComposed retries a failed withdrawal once fences end.
+          await rootsClosing;
           stopped = true;
           ownership?.dispose();
           return stopComposed();
@@ -1218,6 +1287,8 @@ export function composeDaemonChatHost(
         current.unsubscribeChildSearch();
         // End every fence first: a storage fence holds the repository.
         await current.fences.dispose();
+        // CAN-9908 L2-B3a: a root withdrawal a fence refused is retried now.
+        await closeRoots();
         current.queue.dispose();
         await current.repository.drainAll();
       } catch (error) {

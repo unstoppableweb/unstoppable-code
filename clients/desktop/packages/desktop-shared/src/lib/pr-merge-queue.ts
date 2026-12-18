@@ -1,4 +1,7 @@
-import { REMOTE_CONTROL_PR_MERGE_QUEUE_PHASES } from '@canopy/protocol/remote-control/shell';
+export {
+  isPrMergeQueueKnownPhase,
+  PR_MERGE_QUEUE_KNOWN_PHASES,
+} from '@canopy/protocol/app-advisor-watchers/merge-queue';
 import {
   isPrMergeQueuePhase,
   toPrMergeQueuePhase,
@@ -8,7 +11,6 @@ import {
   type PrMergeQueueKnownPhase,
   type PrMergeQueueMembership,
   type PrMergeQueuePendingExit,
-  type PrMergeQueuePhase,
   type PrMergeQueueRemovedRecord,
   type PrMergeQueueSnapshot,
   type PrMergeQueueTimelineEvent,
@@ -41,22 +43,6 @@ function heldLongEnough(
     Number.isFinite(now) &&
     now - since >= MERGED_REASON_HOLD_MIN_AGE_MS
   );
-}
-
-function isKnownPhase(
-  phase: PrMergeQueuePhase,
-): phase is PrMergeQueueKnownPhase {
-  return phase !== 'unknown';
-}
-
-/** Phases a watcher can select, in GitHub's lifecycle order. */
-export const PR_MERGE_QUEUE_KNOWN_PHASES: readonly PrMergeQueueKnownPhase[] =
-  REMOTE_CONTROL_PR_MERGE_QUEUE_PHASES.filter(isKnownPhase);
-
-export function isPrMergeQueueKnownPhase(
-  value: unknown,
-): value is PrMergeQueueKnownPhase {
-  return PR_MERGE_QUEUE_KNOWN_PHASES.some((phase) => phase === value);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

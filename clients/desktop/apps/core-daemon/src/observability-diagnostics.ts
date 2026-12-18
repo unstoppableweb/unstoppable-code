@@ -1,7 +1,7 @@
 import type { RuntimeModule } from '@canopy/core-runtime';
 import {
   createCoreObservabilityDiagnosticsModule,
-  createDiagnosticsLog,
+  type DiagnosticsLog,
 } from '@canopy/core-runtime/node/observability/diagnostics-log';
 import { CORE_OBSERVABILITY_GRANTS } from '@canopy/protocol/canopy-core';
 import {
@@ -25,9 +25,11 @@ export const CORE_OBSERVABILITY_DIAGNOSTICS_CALLER_GRANTS = [
 
 export function createDaemonObservabilityDiagnostics(
   host: DaemonObservabilityReadHost,
+  /** The daemon's one log, which its own records share (CAN-10301 A2). */
+  log: DiagnosticsLog,
 ): RuntimeModule {
   return createCoreObservabilityDiagnosticsModule({
-    log: createDiagnosticsLog({ dataRoot: host.dataRoot }),
+    log,
     readRetentionDays: () => readAuditRetentionDays(host),
   });
 }

@@ -9,6 +9,7 @@ import {
   CORE_HOOK_CONFIG_INSTRUCTION_DEFINITIONS,
   CORE_HOOK_CONFIG_QUERY_DEFINITIONS,
   CoreHookConfigSourcesListResultSchema,
+  isHookKeyPaused,
   MUTATION_FENCE_RESERVED_WORKSPACE_IDS,
   type CanopyCallerDescriptor,
   type CanopyErrorKind,
@@ -702,7 +703,7 @@ export function createDaemonHookConfigModule(
             triggerName,
             target: 'project' as const,
             source: 'project',
-            paused: pausedHookKeys.has(key),
+            paused: isHookKeyPaused(pausedHookKeys, key),
           },
         ];
       });
@@ -737,7 +738,7 @@ export function createDaemonHookConfigModule(
             triggerName,
             target: 'workspace-root' as const,
             source: 'workspace-root',
-            paused: pausedHookKeys.has(key),
+            paused: isHookKeyPaused(pausedHookKeys, key),
           },
         ];
       },
@@ -770,7 +771,7 @@ export function createDaemonHookConfigModule(
               repoId: repo.id,
               repoName: repo.name,
               source: repo.name,
-              paused: pausedHookKeys.has(key),
+              paused: isHookKeyPaused(pausedHookKeys, key),
             },
           ];
         });
@@ -1073,19 +1074,27 @@ export function createDaemonHookConfigModule(
                         params.worktreeId,
                         true,
                       );
+                      const configuredHookKeys = hooks.map(
+                        (hook) => hook.hookKey,
+                      );
                       if (params.selection.kind === 'hook') {
                         const targetKey = params.selection.hookKey;
-                        if (!hooks.some((hook) => hook.hookKey === targetKey)) {
+                        if (!configuredHookKeys.includes(targetKey)) {
                           throw new ScriptHookSettingsRefusedError(
                             'not-found',
                             `Hook ${targetKey} was not found.`,
                           );
                         }
-                        return { kind: params.kind, hookKeys: [targetKey] };
+                        return {
+                          kind: params.kind,
+                          hookKeys: [targetKey],
+                          configuredHookKeys,
+                        };
                       }
                       return {
                         kind: params.kind,
-                        hookKeys: hooks.map((hook) => hook.hookKey),
+                        hookKeys: configuredHookKeys,
+                        configuredHookKeys,
                       };
                     },
                     source: 'desktop',
@@ -1118,6 +1127,12 @@ export function createDaemonHookConfigModule(
                   .forCall(context.caller.principalId, {
                     admitAddress: async () => {
                       await admitWorkspace(binding, params.workspaceId);
+                      // As pause.change: the keys resolve against this
+                      // worktree's hooks, so an unreadable list refuses here.
+                      await assertWorktreeRowReadable(
+                        params.workspaceId,
+                        params.worktreeId,
+                      );
                       await admitNewKey();
                     },
                   })
@@ -1131,6 +1146,22 @@ export function createDaemonHookConfigModule(
                       kind: 'replace',
                       pausedHookKeys: params.pausedHookKeys,
                     },
+                    // A key is stored only when it can match a hook
+                    // (CAN-10338). Clearing needs no hooks read.
+                    resolveChange: async () =>
+                      params.pausedHookKeys.length === 0
+                        ? { kind: 'replace', pausedHookKeys: [] }
+                        : {
+                            kind: 'replace',
+                            pausedHookKeys: params.pausedHookKeys,
+                            configuredHookKeys: (
+                              await listWorktreeHooks(
+                                params.workspaceId,
+                                params.worktreeId,
+                                true,
+                              )
+                            ).map((hook) => hook.hookKey),
+                          },
                     fingerprintParameters: {
                       kind: 'core.hookConfig.pause.set',
                       workspaceId: params.workspaceId,

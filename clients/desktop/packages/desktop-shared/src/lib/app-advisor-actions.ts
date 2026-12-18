@@ -102,6 +102,11 @@ export type SearchAppAdvisorActionsResult = AgentActionSearchResult<
   >
 >;
 
+/** CAN-10391: the longest name an agent may give a worktree it creates. */
+export const AGENT_WORKTREE_TITLE_MAX_LENGTH = 120;
+
+const WORKTREE_TITLE_FIELD_DESCRIPTION = `Optional name for the task, e.g. "Code research" (one line, up to ${AGENT_WORKTREE_TITLE_MAX_LENGTH} characters). It becomes the worktree's name in the sidebar; the receipt's name confirms it was applied.`;
+
 export const APP_ADVISOR_REVISION_AGNOSTIC_ACTION_TYPES = [
   ...PROJECT_DISCOVERY_ACTION_TYPES,
   ...PROJECT_READ_ACTION_TYPES,
@@ -4613,6 +4618,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
           false,
           'Whether to select the new worktree after creation. Defaults to false, so the person keeps their current view; set true only when the person asked to go to it.',
         ),
+        field('title', 'string', false, WORKTREE_TITLE_FIELD_DESCRIPTION),
       ],
       example: {
         type: 'worktree.create',
@@ -4634,6 +4640,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
           false,
           'Optional initial worktree chat message.',
         ),
+        field('title', 'string', false, WORKTREE_TITLE_FIELD_DESCRIPTION),
       ],
       example: {
         type: 'worktree.create_from_link',
@@ -4689,6 +4696,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
           false,
           'Whether to select the new worktree after creation. Defaults to false, so the person keeps their current view; set true only when the person asked to go to it.',
         ),
+        field('title', 'string', false, WORKTREE_TITLE_FIELD_DESCRIPTION),
       ],
       example: {
         type: 'worktree.create_from',
@@ -5162,7 +5170,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
           'pausedHookKeys',
           'string[]',
           false,
-          'Complete paused hook key list for the worktree.',
+          'Complete paused hook key list for the worktree. Use the hookKey values from worktree.get_settings. A bare trigger name pauses every hook with that trigger; a key that matches no hook is refused.',
         ),
         field(
           'branchGroupingOverride',

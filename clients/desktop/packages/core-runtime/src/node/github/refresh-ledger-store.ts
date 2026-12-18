@@ -18,7 +18,10 @@ import {
   defineRuntimeModule,
   type RuntimeModule,
 } from '../../kernel/runtime-profile-graph';
-import { CanopyOperationError } from '../../runtime/errors';
+import {
+  CanopyOperationError,
+  canopyCancelledError,
+} from '../../runtime/errors';
 import { isDesktopPeerCaller } from '../../runtime/dispatch-tag-scope';
 import {
   assertStorageWriteAllowed,
@@ -433,12 +436,16 @@ export function createCorePullRequestWatchLedgerModule(
       queries: {
         'core.pullRequest.watchLedger.read': async (params, context) => {
           refuseUnlessDesktopPeer(context.caller);
+          if (context.signal.aborted) throw canopyCancelledError();
           return { entry: await store.read(params) };
         },
       },
       instructions: {
         'core.pullRequest.watchLedger.record': async (params, context) => {
           refuseUnlessDesktopPeer(context.caller);
+          // The write is one atomic rename: an ended call never starts it,
+          // and a started one finishes whole.
+          if (context.signal.aborted) throw canopyCancelledError();
           try {
             return { entry: await store.record(params, params.outcome) };
           } catch (error) {
@@ -447,6 +454,7 @@ export function createCorePullRequestWatchLedgerModule(
         },
         'core.pullRequest.watchLedger.remove': async (params, context) => {
           refuseUnlessDesktopPeer(context.caller);
+          if (context.signal.aborted) throw canopyCancelledError();
           try {
             return {
               removed: await store.remove(params.projectId, params.worktreeId),

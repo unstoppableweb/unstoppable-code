@@ -25,6 +25,7 @@ static PWTS_PROCESS_INFO_EXW original_rows;
 static DWORD original_count;
 static WTS_PROCESS_INFO_EXW departed;
 static WCHAR departed_name[32768];
+static int child_released;
 static FARPROC WINAPI address_fixture(HMODULE module, LPCSTR name);
 static BOOL times_fixture(HANDLE process, LPFILETIME created, LPFILETIME exited,
                           LPFILETIME kernel, LPFILETIME user) {
@@ -132,11 +133,58 @@ static void exit_child(void) {
   assert(CloseHandle(child.hProcess));
   child.hThread = child.hProcess = NULL;
 }
+/* An exited child still opens by PID and still lists in process snapshots
+ * while another process (such as its console host) holds a handle to it.
+ * CI saw both on a loaded runner (CAN-10275). Before the helper looks
+ * the PID up again, wait until it does neither, so every exit phase observes
+ * a real departure instead of racing that release. Call only where the helper
+ * itself holds no handle to the child. */
+static int await_child_release(void) {
+  const DWORD capacity = 100001 * sizeof(DWORD);
+  DWORD *pids, bytes, i, error = NO_ERROR;
+  ULONGLONG started = GetTickCount64(), elapsed = 0;
+  int listed = 0;
+  if (child.hProcess || child_released) return 1;
+  pids = malloc(capacity);
+  assert(pids);
+  for (;;) {
+    HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, child.dwProcessId);
+    if (process) {
+      /* A running process here means the PID was already reused. */
+      int running = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+      assert(CloseHandle(process));
+      if (running) break;
+      error = NO_ERROR;
+    } else {
+      error = GetLastError();
+      if (error == ERROR_ACCESS_DENIED) break;
+      if (error == ERROR_INVALID_PARAMETER) {
+        bytes = 0;
+        assert(EnumProcesses(pids, capacity, &bytes) && bytes < capacity);
+        for (listed = 0, i = 0; !listed && i < bytes / sizeof(DWORD); ++i)
+          listed = pids[i] == child.dwProcessId;
+        if (!listed) break;
+      }
+    }
+    elapsed = GetTickCount64() - started;
+    if (elapsed >= 10000) {
+      fprintf(stderr, "fixture phase=%d departed pid=%lu still pinned after %llu ms win32=%lu listed=%d\n",
+              phase, (unsigned long)child.dwProcessId, elapsed, (unsigned long)error, listed);
+      free(pids);
+      return 0;
+    }
+    Sleep(1);
+  }
+  free(pids);
+  child_released = 1;
+  return 1;
+}
 /* Scope the deterministic fixture to controlled real processes, not ambient host churn. */
 static BOOL enumerate_fixture(HANDLE server, DWORD *level, DWORD session, LPWSTR *rows, DWORD *count) {
   DWORD i, j, kept = 0;
   PWTS_PROCESS_INFO_EXW selected;
   assert(!original_rows);
+  assert(await_child_release());
   if (phase == 66 && enumerations == 1) {
     ++enumerations;
     ++intercepted;
@@ -232,8 +280,10 @@ static HANDLE open_fixture(DWORD access, BOOL inherit, DWORD pid) {
   if (pid == child.dwProcessId && (access & PROCESS_VM_READ) && (phase <= 3 || phase == 8) && phase != 1) {
     assert(enumerated);
     intercepted = 1;
-    if (phase == 0 || phase == 8) exit_child();
-    else {
+    if (phase == 0 || phase == 8) {
+      exit_child();
+      assert(await_child_release());
+    } else {
       SetLastError(phase == 2 ? ERROR_INVALID_PARAMETER : ERROR_ACCESS_DENIED);
       return NULL;
     }
@@ -532,6 +582,7 @@ static NTSTATUS NTAPI system_query_fixture(ULONG kind, PVOID buffer, ULONG size,
   if (phase == 51 && kind == 88 && enumerations >= 3 &&
       (DWORD)(ULONG_PTR)request->pid == child.dwProcessId && child.hProcess) {
     exit_child(); ++intercepted;
+    assert(await_child_release());
   }
   return query(kind, buffer, size, needed);
 }

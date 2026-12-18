@@ -68,8 +68,25 @@ jest.mock('../bot-effect-admission', (): object => {
 export const direct: { changes: BotInstructionsChatChanges | null } = {
   changes: null,
 };
+// CAN-9909: the approvals route a test fills in; the factory keeps this one
+// object across jest.resetModules, so a handler loaded before a reset sees it.
+export const approvalsRoute: {
+  list: ((params: unknown) => Promise<unknown>) | null;
+  answer: ((params: unknown, chat: unknown) => Promise<unknown>) | null;
+} = { list: null, answer: null };
 export function daemonBotsRouteMockFactory(): object {
   return {
+    listBotApprovalsInDaemon: (params: unknown): Promise<unknown> =>
+      approvalsRoute.list === null
+        ? Promise.reject(new Error('no approvals route'))
+        : approvalsRoute.list(params),
+    answerBotApprovalInDaemon: (
+      params: unknown,
+      chat: unknown,
+    ): Promise<unknown> =>
+      approvalsRoute.answer === null
+        ? Promise.reject(new Error('no approvals route'))
+        : approvalsRoute.answer(params, chat),
     createBotProposalInDaemon: (
       params: {
         proposer: ProposeInput['proposer'];

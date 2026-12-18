@@ -7,3 +7,4 @@ export * from './bot-mode';
 export * from './bot-mode-origins';
 export * from './bot-mode-intro';
 export * from './bot-triggers';
+export * from './bot-templates';

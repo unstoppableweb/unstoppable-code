@@ -154,6 +154,28 @@ function forgetDoMock(path: string): void {
 // The Labs switch and the saved Bot records, read by the Bot admission.
 const mockBots: { experimentOn: boolean; records: Record<string, unknown>[] } =
   { experimentOn: true, records: [] };
+// CAN-10390: the project list the desktop runtime serves, when a case sets
+// it; each project's tasks are read from disk as production reads them.
+const mockTaskProjects: { items: { id: string; type: string }[] | null } = {
+  items: null,
+};
+jest.mock('../project-discovery/sources', () =>
+  mockPartially('../project-discovery/sources', {
+    readProjectInventory: (): Promise<unknown> =>
+      mockTaskProjects.items
+        ? Promise.resolve({
+            items: mockTaskProjects.items,
+            authority: 'authoritative',
+            indexAuthority: 'authoritative',
+            ownerMalformed: false,
+          })
+        : jest
+            .requireActual<{
+              readProjectInventory: () => Promise<unknown>;
+            }>('../project-discovery/sources')
+            .readProjectInventory(),
+  }),
+);
 jest.mock('../lib/daemon-automation-store-route', () =>
   jest.requireActual<typeof AutomationDaemon>('./helpers/automation-daemon'),
 );
@@ -7560,6 +7582,7 @@ describe('CAN-10059 a Bot or Orchestrator chat a clean quit interrupted continue
       await import('../pipelines/bot-run-usage-resume');
     const { assertBotTurnHomeAvailable } =
       await import('../bots/bot-services-runtime');
+    const { restartChatBotProjectId } = await import('../bots/bot-work-limit');
     const isClear = (provider: 'claude' | 'codex'): boolean =>
       !lock.getProviderUsageLockState(provider).locked;
     const results: unknown[] = [];
@@ -7587,6 +7610,7 @@ describe('CAN-10059 a Bot or Orchestrator chat a clean quit interrupted continue
                     () => true,
                     () => false,
                   ),
+                botOf: restartChatBotProjectId,
               },
               trigger,
               isStopped,
@@ -7855,6 +7879,159 @@ describe('CAN-10059 a Bot or Orchestrator chat a clean quit interrupted continue
       expect(mockChat.composerSends).toEqual([]);
       expect((await ledger.readRestartResumeLedger(fileIo()))?.k).toEqual([]);
       disposeLock();
+    });
+  });
+
+  describe('CAN-10390 a chat in a task a Bot created', () => {
+    // A person's cowork project holding a task a Bot created and one the
+    // person created; each task's chat id is its entry's, as in cowork.
+    const COWORK = 'cowork-person';
+    const TASK = {
+      projectId: COWORK,
+      worktreeId: 'bot-made',
+      chatId: 'bot-made',
+    };
+    const OWN = {
+      projectId: COWORK,
+      worktreeId: 'own-task',
+      chatId: 'own-task',
+    };
+
+    /** The project's work entries, with the stored creator rows. */
+    async function writeTasks(): Promise<void> {
+      const paths = await import('../lib/paths');
+      const file = paths.getWorkspaceWorkEntriesFilePath(COWORK);
+      await mkdir(dirname(file), { recursive: true });
+      const createdAt = new Date().toISOString();
+      await writeFile(
+        file,
+        JSON.stringify({
+          version: 1,
+          entries: [
+            {
+              id: TASK.worktreeId,
+              createdAt,
+              createdBy: {
+                kind: 'bot',
+                botId: botIdForProjectId(BOT.projectId),
+              },
+            },
+            { id: OWN.worktreeId, createdAt },
+          ],
+        }),
+      );
+    }
+
+    /** The quit's Home offer for a chat, written as the registry writes it. */
+    const homeOffer = (
+      target: UsageLimitedChatTarget,
+      detectedAt = stoppedAt,
+    ): Parameters<typeof RegistryModule.recordInterruptedChats>[0][number] => ({
+      ...target,
+      provider: 'claude',
+      detectedAt,
+      interruptedUserMessageId: WATCHER_TURN,
+      resumeReason: 'app_shutdown',
+      workspaceName: 'Cowork',
+      chatTitle: target.chatId,
+    });
+
+    beforeEach(() => {
+      mockTaskProjects.items = [{ id: COWORK, type: 'cowork' }];
+    });
+    afterEach(() => {
+      mockTaskProjects.items = null;
+    });
+
+    it('continues the Bot’s task chat once and clears its Home offer; a person’s task keeps its offer; no second Continue on the next launch', async () => {
+      mockChat.tab = restartedTab(TASK);
+      mockQueue.harness = linkingQueue();
+      await inProcess(async ({ resume, registry }) => {
+        const latch = await import('../agents/ai-credits-quota-state');
+        const lock = await import('../agents/provider-usage-lock');
+        const ledger = await import('../pipelines/bot-run-restart-resume');
+        latch.clearAllProviderQuotaReached();
+        const disposeLock = lock.startProviderUsageLock();
+        await writeTasks();
+        await registry.recordInterruptedChats([
+          homeOffer(TASK),
+          homeOffer(OWN),
+        ]);
+        await ledger.updateRestartResumeLedger(fileIo(), {
+          window: [quitFrom, quitTo],
+          chats: [quitRecord(TASK), quitRecord(OWN)],
+        });
+
+        const first = await launch(resume, lock);
+        await first.settle(1);
+        first.dispose();
+        expect(mockChat.composerSends).toHaveLength(1);
+        expect(mockChat.composerSends[0]?.request).toMatchObject({
+          ...TASK,
+          text: 'Continue',
+          resumesInterruptedTurn: true,
+          autoResume: {
+            reason: 'app_shutdown',
+            resumesUserMessageId: WATCHER_TURN,
+            resendsUserMessage: false,
+          },
+        });
+        expect(first.results).toEqual([{ resumedCount: 1, failedTargets: [] }]);
+        // The Bot task's Home offer is gone; the person's stays.
+        expect(
+          (await registry.readUsageLimitedChats(true)).map(
+            (entry) => entry.chatId,
+          ),
+        ).toEqual([OWN.chatId]);
+        // Both decided once: the person's key is written, never read again.
+        expect(
+          (await ledger.readRestartResumeLedger(fileIo()))?.k,
+        ).toHaveLength(2);
+
+        mockChat.tab = restartedTab(TASK);
+        const second = await launch(resume, lock);
+        await second.settle(1);
+        second.dispose();
+        expect(mockChat.composerSends).toHaveLength(1);
+        expect(second.results).toEqual([]);
+        disposeLock();
+      });
+    });
+
+    it.each([
+      // The control: the quit's own Home offer, so only R4 differs below.
+      ['continues when its Home offer is this interruption’s', stoppedAt, 1],
+      ['sends nothing when the person already resumed it from Home', null, 0],
+      [
+        'sends nothing when the registry kept an older record of the chat',
+        stoppedAt - MINUTE,
+        0,
+      ],
+    ])('%s', async (_case, offerAt, resumedCount) => {
+      mockChat.tab = restartedTab(TASK);
+      mockQueue.harness = linkingQueue();
+      await inProcess(async ({ resume, registry }) => {
+        await writeTasks();
+        if (offerAt !== null)
+          await registry.recordInterruptedChats([homeOffer(TASK, offerAt)]);
+        const result = await resume.handleResumeUsageLimitedChats(
+          { targets: [TASK] },
+          () => null,
+          {
+            restart: {
+              provider: 'claude',
+              detectedAt: stoppedAt,
+              userMessageId: WATCHER_TURN,
+            },
+          },
+        );
+        await queue().flush();
+        expect(result).toEqual({
+          resumedCount,
+          failedTargets: resumedCount === 1 ? [] : [TASK],
+        });
+        expect(mockChat.composerSends).toHaveLength(resumedCount);
+      });
     });
   });
 

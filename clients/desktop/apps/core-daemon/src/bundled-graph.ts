@@ -780,11 +780,15 @@ interface DaemonCoreOptions {
   readonly annotationWrites?: RuntimeModule;
   /** Pipeline package installs/readiness reads and dismissals store (CAN-9910 S6). */
   readonly pipelinePackages?: RuntimeModule;
+  /** Pipeline model alias choices (CAN-9910 P1a). */
+  readonly pipelinePreferences?: RuntimeModule;
   /**
    * `core.archive.container.list` over the data root (CAN-4098), bundled or
    * split; Electron main keeps every archive write.
    */
   readonly archiveReads?: RuntimeModule;
+  /** An archived container's chat list and viewer tab (CAN-9912), read-only. */
+  readonly archiveChatReads?: RuntimeModule;
   /**
    * An archived container's pipeline execution reads (CAN-9910 s20v2), on
    * the list's grant; Electron main keeps every archive write.
@@ -792,6 +796,8 @@ interface DaemonCoreOptions {
   readonly archiveExecutionReads?: RuntimeModule;
   /** The plugin cache's source list, read-only (CAN-9057); the writes stay with Electron main. */
   readonly catalogSourceList?: RuntimeModule;
+  /** `core.config.providerCarryover.get`, read-only (CAN-9909). */
+  readonly providerCarryover?: RuntimeModule;
   /** Project workflow discovery and its share-link catalog (CAN-9910 S1). */
   readonly pipelineProjects?: RuntimeModule;
   /** The skill list, read-only, for the launching desktop's peer (CAN-4483). */
@@ -802,12 +808,20 @@ interface DaemonCoreOptions {
   readonly skillShared?: RuntimeModule;
   /** `core.catalog.plugin.shared.*` cloud CRUD ops (CAN-9911). */
   readonly pluginShared?: RuntimeModule;
+  /** `core.publication.comment.{create,reply,update}` cloud writes (CAN-10301). */
+  readonly publicationComments?: RuntimeModule;
+  /** The comments registry, its poller, list, markSeen and watch (CAN-10301 A2). */
+  readonly publicationCommentWatch?: RuntimeModule;
   /** `core.orgProject.catalog.*` catalog owner (CAN-9912 L6 A1). */
   readonly orgProjectCatalog?: RuntimeModule;
   /** `core.orgProject.links.*` device-private links (CAN-10302). */
   readonly orgProjectLinks?: RuntimeModule;
+  /** `core.slack.interestBlockList.*`, the Slack interest block list (CAN-9910). */
+  readonly slackInterestBlockList?: RuntimeModule;
   /** `core.share.resolve`, the deep-link landing's share read (CAN-9913 L7). */
   readonly share?: RuntimeModule;
+  /** `core.chat.transfer.list`, Cloud only (CAN-9199 L2 T1). */
+  readonly chatTransfer?: RuntimeModule;
   readonly pipelineShared?: RuntimeModule;
   /** `core.automation.shared.*` cloud reads, writes and public links (CAN-9910). */
   readonly automationShared?: RuntimeModule;
@@ -850,6 +864,8 @@ interface DaemonCoreOptions {
   readonly catalogSourceWrites?: RuntimeModule;
   /** Stars the build brand's repository with the bundled `gh` (CAN-9907). */
   readonly integrationSourceRepository?: RuntimeModule;
+  /** Probes candidate Linear API tokens; stores nothing (CAN-9905). */
+  readonly integrationCredentialValidate?: RuntimeModule;
   /**
    * `core.providerAuth.*` (CAN-9909 A3); the daemon is the one writer of the
    * native Claude and Codex auth state.
@@ -921,6 +937,12 @@ interface DaemonCoreOptions {
   readonly agentDeferredTools?: RuntimeModule;
   /** Electron main's Claude CLI and Codex app-server PID records (CAN-9909). */
   readonly agentProcessPids?: RuntimeModule;
+  /** CAN-9909 P4a: Codex reconstruction seeds, their single writer. */
+  readonly agentCodexSeeds?: RuntimeModule;
+  /** CAN-9911: skill share nudges and skill use counts, their single writer. */
+  readonly skillShareNudges?: RuntimeModule;
+  /** CAN-9911: repeat-task skill suggestions, their single writer. */
+  readonly skillSuggestions?: RuntimeModule;
   /** Electron main's PR watcher refresh ledger (CAN-9912). */
   readonly githubRefreshLedger?: RuntimeModule;
   /**
@@ -1154,17 +1176,26 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
     ...(options.annotationReads ? [options.annotationReads] : []),
     ...(options.annotationWrites ? [options.annotationWrites] : []),
     ...(options.pipelinePackages ? [options.pipelinePackages] : []),
+    ...(options.pipelinePreferences ? [options.pipelinePreferences] : []),
     ...(options.archiveReads ? [options.archiveReads] : []),
+    ...(options.archiveChatReads ? [options.archiveChatReads] : []),
     ...(options.archiveExecutionReads ? [options.archiveExecutionReads] : []),
     ...(options.catalogSourceList ? [options.catalogSourceList] : []),
+    ...(options.providerCarryover ? [options.providerCarryover] : []),
     ...(options.pipelineProjects ? [options.pipelineProjects] : []),
     ...(options.skillCatalogList ? [options.skillCatalogList] : []),
     ...(options.mcpServers ? [options.mcpServers] : []),
     ...(options.pluginShared ? [options.pluginShared] : []),
+    ...(options.publicationComments ? [options.publicationComments] : []),
+    ...(options.publicationCommentWatch
+      ? [options.publicationCommentWatch]
+      : []),
     ...(options.skillShared ? [options.skillShared] : []),
     ...(options.orgProjectCatalog ? [options.orgProjectCatalog] : []),
     ...(options.orgProjectLinks ? [options.orgProjectLinks] : []),
+    ...(options.slackInterestBlockList ? [options.slackInterestBlockList] : []),
     ...(options.share ? [options.share] : []),
+    ...(options.chatTransfer ? [options.chatTransfer] : []),
     ...(options.pipelineShared ? [options.pipelineShared] : []),
     ...(options.automationShared ? [options.automationShared] : []),
     ...(options.pluginReads ? [options.pluginReads] : []),
@@ -1189,6 +1220,9 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
     ...(options.integrationSourceRepository
       ? [options.integrationSourceRepository]
       : []),
+    ...(options.integrationCredentialValidate
+      ? [options.integrationCredentialValidate]
+      : []),
     ...(options.providerAuth ? [options.providerAuth] : []),
     ...(options.automationStore ? [options.automationStore] : []),
     ...(options.automationRuns ? [options.automationRuns] : []),
@@ -1209,6 +1243,9 @@ function coreModules(options: DaemonCoreOptions): RuntimeModule[] {
     ...(options.agentSharing ? [options.agentSharing] : []),
     ...(options.agentDeferredTools ? [options.agentDeferredTools] : []),
     ...(options.agentProcessPids ? [options.agentProcessPids] : []),
+    ...(options.agentCodexSeeds ? [options.agentCodexSeeds] : []),
+    ...(options.skillShareNudges ? [options.skillShareNudges] : []),
+    ...(options.skillSuggestions ? [options.skillSuggestions] : []),
     ...(options.githubRefreshLedger ? [options.githubRefreshLedger] : []),
     ...(options.mcpAccountOps ? [options.mcpAccountOps] : []),
     ...(options.delegationControl ? [options.delegationControl] : []),

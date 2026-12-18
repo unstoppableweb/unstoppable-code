@@ -10,14 +10,9 @@ import {
   executionSecretUnavailableError,
 } from '@canopy/core-runtime/node/execution-secrets';
 import { scriptContextUnavailableError } from '@canopy/core-runtime/node/script/execution';
-import { resolveEnvironmentSecretSlots } from '@canopy/desktop-shared/lib/user-environment';
+import { userEnvironmentSecretBindings } from '@canopy/core-runtime/node/vault';
 import type { ResolveEnvironmentRequest } from '@canopy/execution-engine/types/user-environment';
 import { readEnvironmentConfig } from '../lib/user-environment-store';
-import {
-  environmentSecretSlot,
-  ENVIRONMENT_SECRET_RECORD,
-} from '../lib/environment-secret-view';
-import { storedSecretRef } from '../lib/stored-secrets';
 import { readGitHubPatForExecution } from '../lib/github-pat-env';
 
 async function environmentBindings(
@@ -25,21 +20,8 @@ async function environmentBindings(
 ): Promise<ExecutionSecretBinding[]> {
   try {
     const { data } = await readEnvironmentConfig();
-    return resolveEnvironmentSecretSlots(data, request).map(
-      ({ key, environmentId }) => ({
-        name: key,
-        source: {
-          kind: 'stored-secret',
-          family: 'environment',
-          record: ENVIRONMENT_SECRET_RECORD,
-          ref: storedSecretRef(
-            'environment',
-            ENVIRONMENT_SECRET_RECORD,
-            environmentSecretSlot(environmentId, key),
-          ),
-        },
-      }),
-    );
+    // The daemon's injector computes the same bindings (CAN-10295).
+    return userEnvironmentSecretBindings(data, request);
   } catch {
     throw executionSecretUnavailableError();
   }

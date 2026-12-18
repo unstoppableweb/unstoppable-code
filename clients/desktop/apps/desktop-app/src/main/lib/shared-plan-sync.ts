@@ -20,11 +20,13 @@ import {
   type TrackedPlanShareState,
 } from '@canopy/desktop-shared/types';
 import type { SharedPlanDetail } from '@canopy/protocol/plans';
-import { CanopyCloudClientError } from '../canopy-cloud/client';
+import {
+  CanopyCloudClientError,
+  runWithCanopyCloudAccountBinding,
+} from '../canopy-cloud/client';
 import {
   createSharedPlan,
   deleteSharedPlan,
-  getSharedPlan,
   updateSharedPlan,
 } from '../plans/canopy-server-client';
 import {
@@ -32,12 +34,15 @@ import {
   type PlanRealtimeSubscription,
 } from '../plans/plan-realtime-subscription';
 import {
-  applyRemoteSharedPlanComments,
   getTrackedPlan,
+  prefetchTrackedPlanComments,
+  refreshTrackedPlanComments,
   listTrackedPlans,
   setTrackedPlanShareState,
 } from './plan-persistence';
 import { logMainProcessError } from './main-process-logging';
+import { peekCanopyCloudAccountId } from './canopy-cloud-account-store';
+import { resolveTrackedPlansFilePath } from './resolve-worktree';
 import { buildSharedPlanRepositoryRefs } from './plan-share-repos';
 import { readAllSidebarItems } from './sidebar-items';
 import { sendToWindow } from './window-send';
@@ -164,24 +169,117 @@ async function buildPayloadParts(
   return buildSharePayloadParts(plan, repositories);
 }
 
+/** A share push's answer, with the account signed in when it was sent. */
+interface PushedPlan {
+  detail: SharedPlanDetail;
+  accountId: string | null | undefined;
+}
+
 /**
- * Merge any server/web-authored comment threads returned in a `SharedPlanDetail`
- * back into the local store, emitting a plan-updated event only when the merge
- * changed something (CAN-393).
+ * Sends a share push as the account signed in when it is sent: every
+ * credential the push resolves must be that account's, or it is refused
+ * before it is sent, so the threads it answers are that account's.
  */
-async function mergeRemoteCommentsFromDetail(
-  ref: SyncRef,
-  remote: SharedPlanDetail,
-): Promise<void> {
-  const result = await applyRemoteSharedPlanComments(
-    ref.projectId,
-    ref.worktreeId,
-    ref.planId,
-    remote.commentThreads,
+async function pushAs(
+  send: () => Promise<SharedPlanDetail>,
+): Promise<PushedPlan> {
+  const accountId = peekCanopyCloudAccountId();
+  // Unknown or signed out: sent as before, its threads never merged.
+  if (typeof accountId !== 'string') return { detail: await send(), accountId };
+  const detail = await runWithCanopyCloudAccountBinding(
+    accountId,
+    () => new Error('The signed-in Cloud account changed. Try sharing again.'),
+    send,
   );
+  return { detail, accountId };
+}
+
+/**
+ * Merge the shared plan's server/web-authored comment threads into the local
+ * store, emitting a plan-updated event only when the merge changed something
+ * (CAN-393). The daemon merges (CAN-9910): the threads a share push answered
+ * (`pushed`), only while the account that sent it is still signed in, or
+ * else the shared plan it reads with its own account. Null when the plan is
+ * unknown or a push's threads were not merged.
+ */
+async function pullRemoteComments(
+  ref: SyncRef,
+  pushed?: PushedPlan,
+): Promise<TrackedPlanData | null> {
+  if (!pushed) return pullLatestComments(ref);
+  // A push sent with no account known can't be tied to one: not merged.
+  if (typeof pushed.accountId !== 'string') return null;
+  return mergePulled(
+    await refreshTrackedPlanComments(
+      ref.projectId,
+      ref.worktreeId,
+      ref.planId,
+      {
+        remoteId: pushed.detail.id,
+        commentThreads: pushed.detail.commentThreads,
+        accountId: pushed.accountId,
+      },
+    ),
+  );
+}
+
+/** Tells the window when a merge changed the plan; the plan, or null. */
+function mergePulled(
+  result: { plan: TrackedPlanData; changed: boolean } | null,
+): TrackedPlanData | null {
   if (result?.changed) {
     emitPlanUpdated(result.plan);
   }
+  return result?.plan ?? null;
+}
+
+/** Per plans file and plan: the Cloud pull waiting to start, if any. */
+const waitingPulls = new Map<string, Promise<TrackedPlanData | null>>();
+/** Per plans file and plan: the Cloud pull running, settled either way. */
+const runningPulls = new Map<string, Promise<void>>();
+const ignore = (): void => undefined;
+
+/**
+ * One Cloud pull per plan at a time, and at most one waiting behind it: a
+ * burst of realtime signals joins the waiting pull (which starts after every
+ * signal it answers), so it doesn't queue a Cloud read per signal on the
+ * plans file's lock ahead of local saves. Keyed by the plans file, so a
+ * worktree's id and its legacy storage key share one line.
+ */
+function pullLatestComments(ref: SyncRef): Promise<TrackedPlanData | null> {
+  const key = `${resolveTrackedPlansFilePath(ref.projectId, ref.worktreeId)}\0${ref.planId}`;
+  const waiting = waitingPulls.get(key);
+  if (waiting) return waiting;
+  const pull = (runningPulls.get(key) ?? Promise.resolve()).then(async () => {
+    // Started: a later signal waits for the next pull.
+    waitingPulls.delete(key);
+    // The account the pull begins under: its merge is dropped if another is
+    // signed in by then.
+    const pulledAs = peekCanopyCloudAccountId();
+    // Read outside the plans file's lock, merged under it.
+    await prefetchTrackedPlanComments(
+      ref.projectId,
+      ref.worktreeId,
+      ref.planId,
+      pulledAs,
+    );
+    return mergePulled(
+      await refreshTrackedPlanComments(
+        ref.projectId,
+        ref.worktreeId,
+        ref.planId,
+        undefined,
+        pulledAs,
+      ),
+    );
+  });
+  waitingPulls.set(key, pull);
+  const settled = pull.then(ignore, ignore);
+  runningPulls.set(key, settled);
+  void settled.then(() => {
+    if (runningPulls.get(key) === settled) runningPulls.delete(key);
+  });
+  return pull;
 }
 
 /**
@@ -189,31 +287,16 @@ async function mergeRemoteCommentsFromDetail(
  * into the local store (CAN-393). Used for pull-on-open, the manual refresh
  * button, and as the fallback every live `plan.detail` realtime signal
  * triggers (CAN-394; see `reconcilePlanRealtimeSubscription`). Returns the
- * (possibly updated) local plan, or null when the plan is unknown.
+ * (possibly updated) local plan, or null when the plan is unknown. A plan
+ * that isn't shared is answered as it is.
  */
 export async function refreshSharedPlanFromServer(ref: {
   projectId: string;
   worktreeId: string;
   planId: string;
 }): Promise<TrackedPlanData | null> {
-  const plan = await getTrackedPlan(ref.projectId, ref.worktreeId, ref.planId);
-  if (!plan) {
-    return null;
-  }
-  if (!plan.share) {
-    return withCurrentWorktreeId(plan);
-  }
-  const remote = await getSharedPlan(plan.share.remoteId);
-  const result = await applyRemoteSharedPlanComments(
-    ref.projectId,
-    ref.worktreeId,
-    ref.planId,
-    remote.commentThreads,
-  );
-  if (result?.changed) {
-    emitPlanUpdated(result.plan);
-  }
-  return withCurrentWorktreeId(result?.plan ?? plan);
+  const plan = await pullRemoteComments(ref);
+  return plan && withCurrentWorktreeId(plan);
 }
 
 function emitPlanUpdated(plan: TrackedPlanData): void {
@@ -345,21 +428,22 @@ async function shareTrackedPlanNow(
     const replacesPrivateShare =
       plan.share?.shareScope === 'private' && shareScope !== 'private';
     const createsShare = !plan.share || replacesPrivateShare;
-    let remote: SharedPlanDetail;
-    if (!createsShare && plan.share) {
-      remote = await updateSharedPlan(
-        plan.share.remoteId,
-        buildUpdatePayload(plan, parts, plan.share),
-      );
-    } else {
-      remote = await createSharedPlan(
-        buildCreatePayload(plan, parts, {
-          shareScope,
-          teamId: request.teamId,
-          organizationId: request.organizationId,
-        }),
-      );
-    }
+    const { share } = plan;
+    const pushed = await pushAs(() =>
+      !createsShare && share
+        ? updateSharedPlan(
+            share.remoteId,
+            buildUpdatePayload(plan, parts, share),
+          )
+        : createSharedPlan(
+            buildCreatePayload(plan, parts, {
+              shareScope,
+              teamId: request.teamId,
+              organizationId: request.organizationId,
+            }),
+          ),
+    );
+    const remote = pushed.detail;
     const initialShareTargetIds = createsShare
       ? {
           ...(shareScope === 'team' && request.teamId
@@ -407,7 +491,7 @@ async function shareTrackedPlanNow(
     if (updated) {
       reconcilePlanRealtimeSubscription(updated);
     }
-    await mergeRemoteCommentsFromDetail(ref, remote);
+    await pullRemoteComments(ref, pushed);
     return updated;
   } catch (error) {
     if (plan.share) {
@@ -688,13 +772,16 @@ async function syncLatestPlan(ref: SyncRef): Promise<void> {
         const shouldPush =
           localThreads.length > 0 &&
           commentHash !== lastPushedCommentHash.get(key);
-        const remote = shouldPush
-          ? await updateSharedPlan(
-              latest.share.remoteId,
-              buildUpdatePayload(latest, parts, latest.share),
+        const { share } = latest;
+        const pushed = shouldPush
+          ? await pushAs(() =>
+              updateSharedPlan(
+                share.remoteId,
+                buildUpdatePayload(latest, parts, share),
+              ),
             )
-          : await getSharedPlan(latest.share.remoteId);
-        await mergeRemoteCommentsFromDetail(ref, remote);
+          : undefined;
+        await pullRemoteComments(ref, pushed);
         if (shouldPush) {
           lastPushedCommentHash.set(key, commentHash);
         }
@@ -706,12 +793,18 @@ async function syncLatestPlan(ref: SyncRef): Promise<void> {
       return;
     }
 
-    const remote = await updateSharedPlan(
-      latest.share.remoteId,
-      buildUpdatePayload(latest, parts, latest.share),
+    const { share } = latest;
+    const pushed = await pushAs(() =>
+      updateSharedPlan(
+        share.remoteId,
+        buildUpdatePayload(latest, parts, share),
+      ),
     );
-    await writeShareState(ref, shareFromRemote(CANOPY_CLOUD_SERVER_ID, remote));
-    await mergeRemoteCommentsFromDetail(ref, remote);
+    await writeShareState(
+      ref,
+      shareFromRemote(CANOPY_CLOUD_SERVER_ID, pushed.detail),
+    );
+    await pullRemoteComments(ref, pushed);
     lastPushedCommentHash.set(
       key,
       commentThreadsHash(toWireCommentThreads(latest.commentThreads)),
@@ -777,7 +870,7 @@ async function persistSyncError(
  * is no local-only unshare.
  *
  * Only `share` is cleared. The local plan content and its comment threads,
- * teammate comments merged in by `applyRemoteSharedPlanComments` included,
+ * teammate comments merged in by `refreshTrackedPlanComments` included,
  * stay in the local plan file.
  */
 export function unshareTrackedPlan(

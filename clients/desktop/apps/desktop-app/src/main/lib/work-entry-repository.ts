@@ -1,9 +1,12 @@
+import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import { randomUUID } from 'node:crypto';
 import { cp, mkdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
+  clearWorkEntryRegistryRetired,
   createWorkEntryRepository,
-  workEntryRegistryLockPort,
+  markWorkEntryRegistryRetired,
+  workEntryRegistryFencedLockPort,
   type WorkEntryRegistryReconciler,
 } from '@canopy/core-runtime/node/work-entries';
 import {
@@ -18,6 +21,7 @@ import { isPathInside } from './path-safety';
 import { getWorkspaceDir, getWorkspaceWorkEntriesFilePath } from './paths';
 import { publishSidebarItemGroupsChanged } from './sidebar-item-groups';
 import { isErrnoException } from './type-guards';
+import { KeyedAsyncLock } from './keyed-async-lock';
 import {
   WORK_ENTRIES_FILE_NAME,
   workEntryRegistryTempName,
@@ -79,10 +83,14 @@ function isMissing(error: unknown): boolean {
 
 // CAN-9912: the same lockfile core-daemon's registry writer takes. Main is the
 // creating host, so it may still make a missing folder on a first install.
-const registryLock = workEntryRegistryLockPort(
+const registryLock = workEntryRegistryFencedLockPort(
   getWorkspaceWorkEntriesFilePath,
   'install',
 );
+
+// Activation is fire-and-forget: keep a late lift from clearing the next
+// deletion's marker.
+const markerQueue = new KeyedAsyncLock();
 
 export const workEntryRepository = createWorkEntryRepository({
   registryPath: (workspaceId) => getWorkspaceWorkEntriesFilePath(workspaceId),
@@ -152,6 +160,37 @@ export const workEntryRepository = createWorkEntryRepository({
       STORAGE_OWNERSHIP,
     ),
 });
+
+/**
+ * Workspace deletion's durable fence (CAN-9912), its first step before any
+ * cleanup: the marker other processes' registry writers refuse on, written
+ * under the registry lock after any transaction holding it. This process
+ * ignores its own marker, so its queued writes still settle.
+ */
+export function retireWorkEntryRegistryDurably(
+  workspaceId: string,
+): Promise<void> {
+  return markerQueue.run(workspaceId, async () => {
+    const path = getWorkspaceWorkEntriesFilePath(workspaceId);
+    await guardBotStorageFile(path);
+    await markWorkEntryRegistryRetired(path, {
+      platform: hostPlatformOperatingSystem(),
+    });
+  });
+}
+
+/** Lifts the durable fence for a rolled-back or re-created workspace. */
+export function activateWorkEntryRegistryDurably(
+  workspaceId: string,
+): Promise<void> {
+  return markerQueue.run(workspaceId, async () => {
+    const path = getWorkspaceWorkEntriesFilePath(workspaceId);
+    await guardBotStorageFile(path);
+    await clearWorkEntryRegistryRetired(path, {
+      platform: hostPlatformOperatingSystem(),
+    });
+  });
+}
 
 /** Where an export bundle carries the registry. */
 export function workEntryRegistryBundleSource(bundleRoot: string): string {

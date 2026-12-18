@@ -42,11 +42,11 @@ import {
 } from '@canopy/core-runtime/node/w5/commit-log/errors';
 import { readWorkspaceIndex } from '@canopy/core-runtime/node';
 import { W5_AGGREGATE_KEYS, w5RecordFileClass } from './w5-work-counters';
-import {
-  isW5CaptureWorkspaceId,
-  type W5CaptureFile,
-  type W5CaptureRequest,
-  type W5CaptureResult,
+import { isW5CaptureWorkspaceId } from '@canopy/core-runtime/node/w5/commit-log/worker-contract';
+import type {
+  W5CaptureFile,
+  W5CaptureRequest,
+  W5CaptureResult,
 } from '../w5-commit-log/commit-log-worker-contract';
 import {
   assertOutsideW5ReadView,

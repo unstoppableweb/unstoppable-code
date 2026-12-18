@@ -51,6 +51,9 @@ const LINUX_DEFAULT_PATH: readonly string[] = [
 
 type Env = Readonly<Record<string, string | undefined>>;
 
+const disposedError = (): Error =>
+  new Error('The user environment resolver was disposed.');
+
 type Outcome =
   | {
       readonly ok: true;
@@ -88,6 +91,10 @@ function withSystem(
  * from main ([SEC] one trust boundary; no main fallback), keeps it in memory
  * only ([SEC] no on-disk PATH-injection point) and hands it out as a value
  * ([SEC] the daemon's own process.env is never written).
+ *
+ * dispose() (CAN-10348): no new capture starts; an in-flight capture is
+ * killed and never updates the value; ready() rejects; snapshot() keeps
+ * returning the last value. Best-effort and never throws.
  */
 export function createUserEnvironmentResolver(options: {
   readonly os: PlatformOperatingSystem;
@@ -121,6 +128,8 @@ export function createUserEnvironmentResolver(options: {
   let attemptedAt: number | undefined;
   let forcedAt: number | undefined;
   let inflight: Promise<void> | undefined;
+  // CAN-10348: dispose aborts it; an aborted resolver starts no capture.
+  const lifetime = new AbortController();
 
   async function captureLoginShell(): Promise<Outcome> {
     const account = readAccount();
@@ -136,6 +145,7 @@ export function createUserEnvironmentResolver(options: {
       timeoutMs: LOGIN_SHELL_TIMEOUT_MS,
       maxBytes: CAPTURE_MAX_BYTES,
       processGroup: true,
+      signal: lifetime.signal,
     });
     if (result.kind !== 'exit')
       return { ok: false, reason: result.kind, shell };
@@ -163,6 +173,7 @@ export function createUserEnvironmentResolver(options: {
         timeoutMs: REGISTRY_TIMEOUT_MS,
         maxBytes: CAPTURE_MAX_BYTES,
         processGroup: false,
+        signal: lifetime.signal,
       });
     const machine = await query(MACHINE_ENVIRONMENT_KEY);
     if (machine.kind === 'timeout') return { ok: false, reason: 'timeout' };
@@ -173,6 +184,8 @@ export function createUserEnvironmentResolver(options: {
     const machinePath = machineValues.get('PATH');
     if (machinePath === undefined)
       return { ok: false, reason: 'registry_unreadable' };
+    // Disposed after the machine query: start no second one.
+    if (lifetime.signal.aborted) return { ok: false, reason: 'timeout' };
     const user = await query(USER_ENVIRONMENT_KEY);
     if (user.kind === 'timeout') return { ok: false, reason: 'timeout' };
     // A user with no HKCU Path is normal, not a failure.
@@ -222,6 +235,8 @@ export function createUserEnvironmentResolver(options: {
     } catch {
       outcome = { ok: false, reason: 'spawn_failed' };
     }
+    // Disposed mid-capture: keep the current value and report nothing.
+    if (lifetime.signal.aborted) return;
     const resolvedAt = io.now();
     let status: 'resolved' | 'fallback' | 'kept_last_good';
     if (outcome.ok) {
@@ -238,9 +253,11 @@ export function createUserEnvironmentResolver(options: {
       current = lastGood;
       status = 'kept_last_good';
     } else {
+      const path = await fallbackPath();
+      if (lifetime.signal.aborted) return;
       current = {
         ...base(),
-        path: await fallbackPath(),
+        path,
         ...(outcome.shell === undefined ? {} : { shell: outcome.shell }),
         locale: {},
         status: {
@@ -269,6 +286,7 @@ export function createUserEnvironmentResolver(options: {
   }
 
   function begin(): void {
+    if (lifetime.signal.aborted) return;
     attemptedAt = io.now();
     inflight = attempt()
       .catch(() => undefined)
@@ -291,6 +309,7 @@ export function createUserEnvironmentResolver(options: {
     deadlineMs: number,
     readyOptions?: { readonly refresh?: boolean },
   ): Promise<UserEnvironment> {
+    if (lifetime.signal.aborted) throw disposedError();
     const now = io.now();
     if (
       readyOptions?.refresh === true &&
@@ -311,8 +330,17 @@ export function createUserEnvironmentResolver(options: {
       );
       await Promise.race([pending, io.wait(bound)]);
     }
+    if (lifetime.signal.aborted) throw disposedError();
     return current;
   }
 
-  return { snapshot, ready };
+  function dispose(): void {
+    try {
+      lifetime.abort();
+    } catch {
+      // Best-effort: a stop never fails on it.
+    }
+  }
+
+  return { snapshot, ready, dispose };
 }

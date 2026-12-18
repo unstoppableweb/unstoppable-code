@@ -149,10 +149,10 @@ const W5_FLIP_STEP_TIMEOUT_MS = 120_000;
 
 /**
  * TRANSITIONAL (CAN-5543, GB12): a flip build spawns every daemon with the W5
- * host; where the platform has a startup claim, the claimed spawn first runs
- * the backup and stops the in-process commit log. Windows has no claim; the
- * connection boundary probes without spawning and freshly prepares each
- * spawn-capable attempt.
+ * host; off Windows, the claimed spawn first runs the backup and stops the
+ * in-process commit log. Windows launches claim startup too (CAN-10274), but
+ * the pre-spawn step stays off there until L7a: the connection boundary probes
+ * without spawning and freshly prepares each spawn-capable attempt.
  */
 function w5LaunchInputs(): ElectronDaemonHostInputs {
   if (!isW5DaemonFlipCompiled()) return {};

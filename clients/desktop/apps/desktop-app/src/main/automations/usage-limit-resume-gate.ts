@@ -146,6 +146,28 @@ export function restartResumeCurrent(
   );
 }
 
+/**
+ * CAN-10390 R4: a Bot task chat's restart is current only while its registry
+ * entry is still this interruption's Home offer: the quit's `app_shutdown`
+ * record of the same prompt at the same time. An older record the registry
+ * kept, or none (the person resumed it), refuses.
+ */
+export function restartRegistryCurrent(
+  restart: RestartResumeInterruption,
+  entry:
+    | Pick<
+        UsageLimitedChatEntry,
+        'resumeReason' | 'interruptedUserMessageId' | 'detectedAt'
+      >
+    | undefined,
+): boolean {
+  return (
+    entry?.resumeReason === 'app_shutdown' &&
+    entry.interruptedUserMessageId === restart.userMessageId &&
+    entry.detectedAt === restart.detectedAt
+  );
+}
+
 export function usageResumeExpired(createdAt: number, now: number): boolean {
   return now >= createdAt + USAGE_RESUME_EXPIRY_MS;
 }

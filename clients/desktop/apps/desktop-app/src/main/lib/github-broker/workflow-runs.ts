@@ -15,6 +15,7 @@ import {
   parseGitHubWorkflowRunReference,
 } from '@canopy/desktop-shared/lib/github-workflow-run-references';
 import { MAX_GITHUB_WORKFLOW_GRAPH_NAME_LENGTH } from '@canopy/desktop-shared/lib/github-workflow-definition-graph';
+import { logMainProcessInfo } from '../main-process-logging';
 import {
   getGitHubBroker,
   GitHubBrokerError,
@@ -147,6 +148,9 @@ const MAX_WORKFLOW_URL_LENGTH = 512;
 const MAX_JOB_STATUS_LENGTH = 64;
 const JOBS_PER_PAGE = 100;
 export const MAX_WATCHED_WORKFLOW_JOBS = 500;
+/** Run attempts already logged for listing fewer jobs than total_count. */
+const shortListedAttempts = new Set<string>();
+const MAX_SHORT_LISTED_ATTEMPTS = 1_000;
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
@@ -565,6 +569,7 @@ export async function fetchGitHubWorkflowRunJobs(options: {
   let totalCount = 0;
   let changed = false;
   let pollIntervalMs: number | undefined;
+  let fullPage: boolean;
   do {
     const pageNumber = page;
     const result = await getGitHubBroker().execute<GitHubWorkflowJobPage>(
@@ -608,17 +613,36 @@ export async function fetchGitHubWorkflowRunJobs(options: {
       );
     }
     totalCount = result.data.totalCount;
+    fullPage = result.data.jobs.length >= JOBS_PER_PAGE;
     jobs.push(...result.data.jobs);
     changed ||= result.changed;
     if (result.pollIntervalMs !== undefined) {
       pollIntervalMs = Math.max(pollIntervalMs ?? 0, result.pollIntervalMs);
     }
     page += 1;
-  } while (jobs.length < totalCount);
+    // CAN-10374: a short page is the last one. Only full pages continue, so a
+    // poll reads at most ceil(total_count / 100) pages, 5 under the job cap; a
+    // total the pages never reached once paged without end.
+  } while (fullPage && jobs.length < totalCount);
 
   const uniqueJobs = new Map<string, GitHubWorkflowJobSnapshot>();
   for (const job of jobs) uniqueJobs.set(job.jobId, job);
-  if (uniqueJobs.size !== totalCount) {
+  // A short last page means GitHub has no more jobs for this attempt: a re-run
+  // attempt's total_count can count jobs it never lists. Its listed jobs are
+  // the complete set; only a real gap (duplicates, or more than the total) fails.
+  const listedShort = !fullPage && uniqueJobs.size === jobs.length;
+  if (listedShort && uniqueJobs.size < totalCount) {
+    const attempt = `${options.repository}/${options.runId}/${options.runAttempt}`;
+    if (!shortListedAttempts.has(attempt)) {
+      if (shortListedAttempts.size >= MAX_SHORT_LISTED_ATTEMPTS)
+        shortListedAttempts.clear();
+      shortListedAttempts.add(attempt);
+      logMainProcessInfo(
+        '[github] Workflow run attempt lists fewer jobs than its total_count',
+        { listed: uniqueJobs.size, totalCount },
+      );
+    }
+  } else if (uniqueJobs.size !== totalCount) {
     throw new GitHubBrokerError(
       'invalid_response',
       'GitHub workflow jobs response was incomplete.',

@@ -1,4 +1,4 @@
-import { type JSX, useCallback, useEffect, useState } from 'react';
+import { type JSX, useCallback, useEffect, useRef, useState } from 'react';
 import {
   CenteredLoadingSpinner,
   DelayedLoadingPlaceholder,
@@ -12,6 +12,12 @@ import {
   Surface,
 } from '@canopy/ui-shared/components';
 import type { ListRunCommentsResponse } from '@canopy/desktop-shared/types';
+import {
+  draftLanded,
+  useCommentSendKey,
+  type CommentSendKey,
+} from '@canopy/app-state/run-comments';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { POSTHOG_REPLAY_BLOCK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import { DialogModal } from '@/components/shared/DialogModal';
 import { brandText } from '@/lib/brand';
@@ -26,11 +32,28 @@ const SLOW_LOADING_NOTE = 'Still loading comments…';
 const EMPTY_LABEL = 'No comments on this shared run yet.';
 const UNAVAILABLE_LABEL = `Comments aren't available for this session. It may no longer be shared, or the connected ${brandText.appName} Cloud doesn't support run comments yet.`;
 const GENERIC_ERROR = 'Unable to load comments.';
-const SAVE_ERROR = 'Unable to save comment.';
+// CAN-10347: a failed send may still have posted. A resubmit of the same text
+// is never sent twice, so the way out of a truly lost send is changing it.
+const SEND_ERROR =
+  "Couldn't post this comment. If it isn't shown above, change it before you send it again.";
+const STATUS_ERROR = "Couldn't update this thread.";
 
 const MARKDOWN_OPTIONS = markdownOptions({});
 type RunComments = NonNullable<ListRunCommentsResponse['comments']>;
 type RunCommentThread = RunComments['commentThreads'][number];
+
+/**
+ * Whether `next` is older than the snapshot on screen. Without two comparable
+ * revisions it is not: the answer is taken.
+ */
+function olderThanShown(shown: RunComments | null, next: RunComments): boolean {
+  return (
+    shown !== null &&
+    Number.isFinite(shown.commentRevision) &&
+    Number.isFinite(next.commentRevision) &&
+    shown.commentRevision > next.commentRevision
+  );
+}
 
 const PROSE_CLASS =
   'prose prose-sm [--tw-prose-body:var(--fg-primary)] dark:prose-invert max-w-none break-words prose-code:fg-accent prose-code:before:content-none prose-code:after:content-none prose-headings:fg-primary prose-strong:fg-primary';
@@ -56,8 +79,22 @@ export function RunCommentsModal({
   const [comments, setComments] = useState<RunComments | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  // The shown failure was already recorded by its catch; the banner records
+  // nothing, so it counts once.
+  const [errorRecorded, setErrorRecorded] = useState(false);
   const [newComment, setNewComment] = useState('');
   const [pending, setPending] = useState(false);
+  const newCommentKey = useCommentSendKey();
+  // The snapshot on screen, read synchronously by late answers.
+  const shown = useRef<RunComments | null>(null);
+  // False once this dialog unmounts: another run or share took its place.
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return (): void => {
+      alive.current = false;
+    };
+  }, []);
 
   /**
    * Clear the unread badge locally to match the revision the user has now
@@ -67,6 +104,7 @@ export function RunCommentsModal({
    */
   const markSeen = useCallback(
     (commentRevision: number): void => {
+      if (!alive.current) return;
       const tabs =
         useChatStore.getState().worktreeChats[`${projectId}/${worktreeId}`]
           ?.tabs ?? [];
@@ -83,22 +121,75 @@ export function RunCommentsModal({
 
       // Opening the authoritative comments means the user has seen this
       // revision. Clear the presentation immediately while the two durable
-      // writes (the comment registry and canonical tab metadata) settle.
-      void useChatStore
-        .getState()
-        .setSharedRun(projectId, worktreeId, chatId, seenSharedRun)
-        .catch(() => undefined);
+      // writes (the comment registry and canonical tab metadata) settle. A
+      // newer revision the poller already put on the tab keeps its badge:
+      // this answer never showed those comments.
+      const badgeIsNewer =
+        sharedRun.commentRevision !== undefined &&
+        sharedRun.commentRevision > commentRevision;
+      if (!badgeIsNewer)
+        void useChatStore
+          .getState()
+          .setSharedRun(projectId, worktreeId, chatId, seenSharedRun)
+          .catch(() => undefined);
       void window.api.runs
-        .markCommentsSeen({ projectId, worktreeId, chatId, commentRevision })
-        .catch(() => {
-          // Restore the previous badge when the durable seen marker fails.
-          void useChatStore
-            .getState()
-            .setSharedRun(projectId, worktreeId, chatId, sharedRun)
-            .catch(() => undefined);
+        // The run this dialog shows: a mark that runs after the chat was
+        // shared again leaves the new run's marker alone (CAN-10301 A2).
+        .markCommentsSeen({
+          projectId,
+          worktreeId,
+          chatId,
+          commentRevision,
+          externalId: sharedRun.externalId,
+        })
+        .catch((error: unknown) => {
+          // The user saw these comments, so a failed durable write leaves the
+          // badge cleared and restores nothing. Main still counts them unseen,
+          // so they return in the unread total with the next new revision.
+          reportClientAppError(error);
         });
     },
     [chatId, projectId, worktreeId],
+  );
+
+  /*
+   * The comment snapshot contract (CAN-10347). Every answer that carries the
+   * run's comments (the first load, a send, a reply, a status change, a
+   * reconcile re-read) goes through applyComments.
+   * - Authoritative: the newest snapshot by commentRevision. An answer older
+   *   than the one shown changes nothing; one without a comparable revision
+   *   is taken.
+   * - Effects: setComments and markSeen run only for a newer-or-equal answer,
+   *   and only while this dialog is mounted (alive). The host keys the dialog
+   *   on its run and share id, so a mounted dialog is still that share.
+   * - A send is posted when its own answer is a snapshot, or when a reconcile
+   *   finds the draft in the re-read or in the shown snapshot (draftLanded),
+   *   even when the re-read failed.
+   *   Then the key settles and the composer clears if it still holds the
+   *   draft; otherwise SEND_ERROR shows and the key is kept.
+   * - Reported: a failed read or write shows its banner and is recorded once,
+   *   by its catch or else by the banner;
+   *   a stale or late answer changes nothing, the banner included.
+   * The poller's updates (useRunCommentUpdates) touch only the tab's badge,
+   * never this snapshot.
+   */
+  const applyComments = useCallback(
+    (next: RunComments | null, failure: string, recorded = false): boolean => {
+      if (!alive.current) return false;
+      if (!next) {
+        setError(failure);
+        setErrorRecorded(recorded);
+        return false;
+      }
+      // Stale: nothing changes, the banner included.
+      if (olderThanShown(shown.current, next)) return true;
+      setError(null);
+      shown.current = next;
+      setComments(next);
+      markSeen(next.commentRevision);
+      return true;
+    },
+    [markSeen],
   );
 
   const load = useCallback((): void => {
@@ -106,33 +197,48 @@ export function RunCommentsModal({
     void window.api.runs
       .listComments({ projectId, worktreeId, chatId })
       .then((response) => {
-        setComments(response.comments);
-        setError(null);
-        if (response.comments) {
-          markSeen(response.comments.commentRevision);
+        if (response.comments) applyComments(response.comments, GENERIC_ERROR);
+        else if (alive.current && shown.current === null) {
+          setComments(null);
+          setError(null);
         }
       })
-      .catch(() => setError(GENERIC_ERROR))
-      .finally(() => setLoading(false));
-  }, [chatId, markSeen, projectId, worktreeId]);
+      .catch((error: unknown) => {
+        reportClientAppError(error);
+        applyComments(null, GENERIC_ERROR, true);
+      })
+      .finally(() => {
+        if (alive.current) setLoading(false);
+      });
+  }, [applyComments, chatId, projectId, worktreeId]);
 
   useEffect(() => {
     load();
   }, [load]);
 
-  /** Swap in the server's authoritative comments after a mutation. */
-  const applyComments = useCallback(
-    (next: RunComments | null): boolean => {
-      if (!next) {
-        setError(SAVE_ERROR);
-        return false;
+  /**
+   * After a failed send, whether the draft landed anyway. The re-read, when
+   * it succeeds, goes through applyComments like any answer; the draft
+   * counts as posted when the re-read or the snapshot shown before it holds
+   * it, so a failed or stale re-read still finds a draft already on screen.
+   */
+  const reconcile = useCallback(
+    async (draft: CommentSendKey, threadId?: string): Promise<boolean> => {
+      let reread: RunComments | null = null;
+      try {
+        reread = (
+          await window.api.runs.listComments({ projectId, worktreeId, chatId })
+        ).comments;
+      } catch (error) {
+        // Recorded; the shown snapshot may still show the draft.
+        reportClientAppError(error);
       }
-      setComments(next);
-      setError(null);
-      markSeen(next.commentRevision);
-      return true;
+      if (!alive.current) return false;
+      const before = shown.current;
+      if (reread !== null) applyComments(reread, SEND_ERROR);
+      return draftLanded(draft, [reread, before], threadId);
     },
-    [markSeen],
+    [applyComments, chatId, projectId, worktreeId],
   );
 
   const addComment = async (): Promise<void> => {
@@ -141,21 +247,35 @@ export function RunCommentsModal({
       return;
     }
     setPending(true);
+    const draft = newCommentKey.draftFor(
+      body,
+      shown.current?.commentThreads.flatMap((thread) => thread.comments) ?? [],
+      shown.current?.viewerUserId ?? null,
+    );
+    let posted = false;
+    let recorded = false;
     try {
-      const result = await window.api.runs.createCommentThread({
-        projectId,
-        worktreeId,
-        chatId,
-        body,
-      });
-      if (applyComments(result.comments)) {
-        setNewComment('');
-      }
-    } catch {
-      setError(SAVE_ERROR);
-    } finally {
-      setPending(false);
+      const result = await window.api.runs.createCommentThread(
+        { projectId, worktreeId, chatId, body },
+        { idempotencyKey: draft.key },
+      );
+      posted = applyComments(result.comments, SEND_ERROR);
+    } catch (error) {
+      // Recorded, then reconciled below: the send may have landed.
+      reportClientAppError(error);
+      recorded = true;
     }
+    if (!posted) posted = await reconcile(draft);
+    if (posted) {
+      newCommentKey.settle();
+      // Text typed while the send was pending stays.
+      setNewComment((current) =>
+        current.trim() === draft.body ? '' : current,
+      );
+    } else {
+      applyComments(null, SEND_ERROR, recorded);
+    }
+    setPending(false);
   };
 
   const threads = comments?.commentThreads ?? [];
@@ -194,6 +314,7 @@ export function RunCommentsModal({
                 thread={thread}
                 viewerUserId={comments.viewerUserId}
                 onComments={applyComments}
+                onReconcile={reconcile}
               />
             ))
           )}
@@ -216,6 +337,7 @@ export function RunCommentsModal({
             errorSource="run-comments-error"
             className=""
             error={error}
+            errorRecordingDisabled={errorRecorded}
             testId="run-comments-error"
           />
         </div>
@@ -272,15 +394,22 @@ function RunCommentThreadCard({
   thread,
   viewerUserId,
   onComments,
+  onReconcile,
 }: {
   target: RunCommentsTarget;
   thread: RunCommentThread;
   viewerUserId: string | null;
-  onComments: (comments: RunComments | null) => boolean;
+  onComments: (
+    comments: RunComments | null,
+    failure: string,
+    recorded?: boolean,
+  ) => boolean;
+  onReconcile: (draft: CommentSendKey, threadId: string) => Promise<boolean>;
 }): JSX.Element {
   const [reply, setReply] = useState('');
   const [pending, setPending] = useState(false);
   const [collapsed, setCollapsed] = useState(thread.status === 'resolved');
+  const replyKey = useCommentSendKey();
 
   const submitReply = async (): Promise<void> => {
     const body = reply.trim();
@@ -288,22 +417,34 @@ function RunCommentThreadCard({
       return;
     }
     setPending(true);
+    const draft = replyKey.draftFor(body, thread.comments, viewerUserId);
+    let posted = false;
+    let recorded = false;
     try {
-      const result = await window.api.runs.replyToCommentThread({
-        projectId: target.projectId,
-        worktreeId: target.worktreeId,
-        chatId: target.chatId,
-        threadId: thread.id,
-        body,
-      });
-      if (onComments(result.comments)) {
-        setReply('');
-      }
-    } catch {
-      onComments(null);
-    } finally {
-      setPending(false);
+      const result = await window.api.runs.replyToCommentThread(
+        {
+          projectId: target.projectId,
+          worktreeId: target.worktreeId,
+          chatId: target.chatId,
+          threadId: thread.id,
+          body,
+        },
+        { idempotencyKey: draft.key },
+      );
+      posted = onComments(result.comments, SEND_ERROR);
+    } catch (error) {
+      // Recorded, then reconciled below: the send may have landed.
+      reportClientAppError(error);
+      recorded = true;
     }
+    if (!posted) posted = await onReconcile(draft, thread.id);
+    if (posted) {
+      replyKey.settle();
+      setReply((current) => (current.trim() === draft.body ? '' : current));
+    } else {
+      onComments(null, SEND_ERROR, recorded);
+    }
+    setPending(false);
   };
 
   const toggleStatus = async (): Promise<void> => {
@@ -320,11 +461,12 @@ function RunCommentThreadCard({
         threadId: thread.id,
         status: next,
       });
-      if (onComments(result.comments)) {
+      if (onComments(result.comments, STATUS_ERROR)) {
         setCollapsed(next === 'resolved');
       }
-    } catch {
-      onComments(null);
+    } catch (error) {
+      reportClientAppError(error);
+      onComments(null, STATUS_ERROR, true);
     } finally {
       setPending(false);
     }
@@ -396,8 +538,23 @@ function RunCommentThreadCard({
 export function RunCommentsModalHost(): JSX.Element | null {
   const target = useRunCommentsStore((state) => state.target);
   const close = useRunCommentsStore((state) => state.close);
+  const shareId = useChatStore((state) => {
+    if (!target) return undefined;
+    const tab = state.worktreeChats[
+      `${target.projectId}/${target.worktreeId}`
+    ]?.tabs.find((candidate) => candidate.id === target.chatId);
+    return tab?.kind === 'file' ? undefined : tab?.sharedRun?.externalId;
+  });
   if (!target) {
     return null;
   }
-  return <RunCommentsModal target={target} onClose={close} />;
+  // Another run, or a new share of this one, starts a fresh dialog: its draft
+  // and send key (CAN-10347) belong to the run they were written for.
+  const runKey = [
+    target.projectId,
+    target.worktreeId,
+    target.chatId,
+    shareId ?? '',
+  ].join('\u0000');
+  return <RunCommentsModal key={runKey} target={target} onClose={close} />;
 }

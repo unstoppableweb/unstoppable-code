@@ -9,6 +9,8 @@ import {
   type CanopyWorkspaceScope,
   type CoreIntegration,
   type CoreIntegrationGitHubCli,
+  type CoreIntegrationGitHubCliStatusReadParams,
+  type CoreIntegrationGitHubCliStatusReadResult,
   type CoreIntegrationCredentialValidateResult,
   type CoreIntegrationGitHubCredential,
   type CoreIntegrationLinearCredential,
@@ -22,9 +24,16 @@ import type {
   LinearIssuePreviewResult,
   LinearTeamKeysResult,
 } from '@canopy/protocol/reference-previews';
-import { CanopyOperationError } from '../../runtime/errors';
+import {
+  CanopyOperationError,
+  canopyCancelledError,
+} from '../../runtime/errors';
 import type { CanopyHandlerContext } from '../../runtime/types';
-import type { GitHubCliObservation } from './github-cli-status';
+import {
+  parseGitHubCliStatusOutput,
+  type GitHubCliObservation,
+  type GitHubCliStatusRun,
+} from './github-cli-status';
 import { createContinuations, gitHubFailure } from './github-errors';
 import {
   GITHUB_REPOSITORY_PERMISSIONS,
@@ -41,8 +50,13 @@ export interface CoreIntegrationHost {
   readonly authorityId: string;
   readonly targetId?: string;
   readonly github: GitHubRequestHandle;
-  /** Runs the GitHub CLI's status command without Canopy secrets. */
-  observeGitHubCli(): Promise<GitHubCliObservation>;
+  /**
+   * Runs the GitHub CLI's status command without Canopy secrets. `signal`
+   * ends with the call and stops the command.
+   */
+  observeGitHubCli(options: {
+    readonly signal: AbortSignal;
+  }): Promise<GitHubCliObservation>;
   /**
    * The product's own github.com repository, resolved by the host from its
    * bundled brand; `null` when the brand declares none.
@@ -336,11 +350,16 @@ async function readLinear(linear: LinearIntegrationPort): Promise<Connection> {
   };
 }
 
-async function readGitHubCli(host: CoreIntegrationHost): Promise<Connection> {
+async function readGitHubCli(
+  host: CoreIntegrationHost,
+  signal: AbortSignal,
+): Promise<Connection> {
   let observation: GitHubCliObservation;
   try {
-    observation = await host.observeGitHubCli();
+    observation = await host.observeGitHubCli({ signal });
   } catch (error) {
+    // An ended call is cancelled, not a failed read of the CLI.
+    if (signal.aborted) throw canopyCancelledError();
     throw hostReadFailed(error);
   }
   return projectGitHubCliConnection(observation);
@@ -611,14 +630,19 @@ export function createCoreIntegrationHandlers(
   const withRevision = createRevisions();
   const cursors = createCursors(connectionIds.length);
   const resourceCursors = createContinuations();
-  const read = async (integrationId: string): Promise<CoreIntegration> =>
-    withRevision(
+  const read = async (
+    integrationId: string,
+    signal: AbortSignal,
+  ): Promise<CoreIntegration> => {
+    if (signal.aborted) throw canopyCancelledError();
+    return withRevision(
       integrationId === GITHUB_INTEGRATION_ID
         ? await readGitHub(host)
         : linear && integrationId === LINEAR_INTEGRATION_ID
           ? await readLinear(linear)
-          : await readGitHubCli(host),
+          : await readGitHubCli(host, signal),
     );
+  };
   const listLinearTeams = async (
     port: LinearIntegrationPort,
     { kinds, query, cursor, limit }: CoreIntegrationResourceListParams,
@@ -667,7 +691,7 @@ export function createCoreIntegrationHandlers(
     };
   };
   return {
-    'core.integration.get': async ({ scope, integrationId }) => {
+    'core.integration.get': async ({ scope, integrationId }, { signal }) => {
       assertServedScope(scope, host);
       if (!connectionIds.includes(integrationId))
         throw new CanopyOperationError({
@@ -676,19 +700,18 @@ export function createCoreIntegrationHandlers(
           message: 'The host serves no integration with this id.',
           retry: { kind: 'never' },
         });
-      return read(integrationId);
+      return read(integrationId, signal);
     },
-    'core.integration.list': async ({
-      scope,
-      pageSize,
-      cursor,
-    }): Promise<CoreIntegrationListResult> => {
+    'core.integration.list': async (
+      { scope, pageSize, cursor },
+      { signal },
+    ): Promise<CoreIntegrationListResult> => {
       assertServedScope(scope, host);
       const start = cursor === undefined ? 0 : cursors.read(cursor, scope);
       const end = start + (pageSize ?? DEFAULT_PAGE_SIZE);
       const items: CoreIntegration[] = [];
       for (const integrationId of connectionIds.slice(start, end))
-        items.push(await read(integrationId));
+        items.push(await read(integrationId, signal));
       return {
         items,
         nextCursor:
@@ -853,6 +876,114 @@ export function createSourceRepositoryStarHandler(
   };
 }
 
+/** The host port `core.integration.githubCli.status.read` needs, alone. */
+export interface GitHubCliStatusReadHost {
+  /**
+   * Runs the GitHub CLI's status command once, with only the given token
+   * variables and config directory added to the host's fixed environment.
+   * `signal` stops it.
+   */
+  runGitHubCliStatus(options: {
+    readonly signal: AbortSignal;
+    readonly environmentTokens: CoreIntegrationGitHubCliStatusReadParams['environmentTokens'];
+    readonly configDirectory: CoreIntegrationGitHubCliStatusReadParams['configDirectory'];
+  }): Promise<GitHubCliStatusRun>;
+}
+
+/**
+ * The `core.integration.githubCli.status.read` result for one observation:
+ * exactly the `github-cli` member `core.integration.get` projects.
+ */
+export function projectGitHubCliStatus(
+  observation: GitHubCliObservation,
+): CoreIntegrationGitHubCliStatusReadResult {
+  const { state, githubCli } = projectGitHubCliConnection(observation);
+  if (state === 'connecting' || githubCli === undefined)
+    throw new Error('GitHub CLI projection is incomplete.');
+  return { state, githubCli };
+}
+
+/**
+ * `core.integration.githubCli.status.read`: the GitHub CLI's own github.com
+ * account. The output is parsed here, by the portable policy, never by the
+ * host. core-daemon serves it from this handler alone (CAN-9912 L6).
+ */
+export function createGitHubCliStatusReadHandler(
+  host: GitHubCliStatusReadHost,
+): CanopyQueryHandler<
+  'core.integration.githubCli.status.read',
+  CanopyHandlerContext
+> {
+  return async (params, context) => {
+    let run: GitHubCliStatusRun;
+    try {
+      run = await host.runGitHubCliStatus({
+        signal: context.signal,
+        environmentTokens: params.environmentTokens,
+        configDirectory: params.configDirectory,
+      });
+    } catch (error) {
+      if (context.signal.aborted) throw canopyCancelledError();
+      throw new CanopyOperationError(
+        {
+          kind: 'internal',
+          code: 'core.integration.githubCli.status.readFailed',
+          message: 'The host could not run the GitHub CLI status check.',
+          retry: { kind: 'never' },
+        },
+        error,
+      );
+    }
+    return projectGitHubCliStatus(
+      run.kind === 'output' ? parseGitHubCliStatusOutput(run.stdout) : run,
+    );
+  };
+}
+
+/** The host ports `core.integration.credential.validate` needs, alone. */
+export interface CredentialValidateHost {
+  readonly linear?: Pick<LinearIntegrationPort, 'validate'>;
+  readonly cloudAccount?: CloudAccountCredentialPort;
+  readonly modelGateway?: ModelGatewayCredentialPort;
+}
+
+/**
+ * `core.integration.credential.validate`: probes a candidate credential for
+ * the host's supported kinds, refusing unsupported kinds with
+ * `capability_unavailable`. The secret goes to the kind's probe alone.
+ */
+export function createCredentialValidateHandler(
+  host: CredentialValidateHost,
+): CoreIntegrationInstructionHandlers['core.integration.credential.validate'] {
+  return async (params, context) => {
+    const options = { signal: context.signal };
+    switch (params.credentialKind) {
+      case 'linear.apiToken':
+        if (!host.linear) throw credentialKindUnavailable('Linear');
+        return host.linear.validate(params.secret, options);
+      case 'canopyCloud.apiKey':
+        if (!host.cloudAccount) throw credentialKindUnavailable('Cloud');
+        return credentialVerdict(
+          await host.cloudAccount.validate(params.secret, options),
+        );
+      case 'modelGateway.apiKey':
+        if (!host.modelGateway) throw credentialKindUnavailable('AI gateway');
+        return credentialVerdict(
+          await host.modelGateway.validate(
+            {
+              organizationId: params.organizationId,
+              baseUrl: params.baseUrl,
+              secret: params.secret,
+              // Two gateways can share a URL: the check names the gateway.
+              ...(params.gatewayId ? { gatewayId: params.gatewayId } : {}),
+            },
+            options,
+          ),
+        );
+    }
+  };
+}
+
 /** `core.integration.*` instructions over the full host. */
 export function createCoreIntegrationInstructionHandlers(
   host: CoreIntegrationHost,
@@ -860,34 +991,8 @@ export function createCoreIntegrationInstructionHandlers(
   return {
     'core.integration.sourceRepository.star':
       createSourceRepositoryStarHandler(host),
-    // The secret goes to the kind's probe alone.
-    'core.integration.credential.validate': async (params, context) => {
-      const options = { signal: context.signal };
-      switch (params.credentialKind) {
-        case 'linear.apiToken':
-          if (!host.linear) throw credentialKindUnavailable('Linear');
-          return host.linear.validate(params.secret, options);
-        case 'canopyCloud.apiKey':
-          if (!host.cloudAccount) throw credentialKindUnavailable('Cloud');
-          return credentialVerdict(
-            await host.cloudAccount.validate(params.secret, options),
-          );
-        case 'modelGateway.apiKey':
-          if (!host.modelGateway) throw credentialKindUnavailable('AI gateway');
-          return credentialVerdict(
-            await host.modelGateway.validate(
-              {
-                organizationId: params.organizationId,
-                baseUrl: params.baseUrl,
-                secret: params.secret,
-                // Two gateways can share a URL: the check names the gateway.
-                ...(params.gatewayId ? { gatewayId: params.gatewayId } : {}),
-              },
-              options,
-            ),
-          );
-      }
-    },
+    'core.integration.credential.validate':
+      createCredentialValidateHandler(host),
   };
 }
 

@@ -13,6 +13,7 @@ import { createServer, type Server } from 'node:http';
 import { tmpdir, userInfo } from 'node:os';
 import { createServer as createTcpServer } from 'node:net';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   createGitReadRunner,
   type GitReadRunnerOptions,
@@ -656,7 +657,7 @@ describe('Windows repository command custody', () => {
     },
     60_000,
   );
-  it('matches all twenty-one direct Git results and exit statuses with closed native jobs', async () => {
+  it('matches all twenty-one direct Git results, and the five review reads (CAN-10349), and exit statuses with closed native jobs', async () => {
     writeFileSync(path.join(dir, 'tracked.dat'), 'two\n');
     const witness = createWindowsClosureWitness();
     await witness.run(async () => {
@@ -725,6 +726,11 @@ describe('Windows repository command custody', () => {
       { kind: 'untracked-files' },
       { kind: 'unmerged-files' },
       { kind: 'object-exists', object: 'HEAD' },
+      { kind: 'review-head' },
+      { kind: 'review-ref-exists', ref: 'refs/remotes/origin/main' },
+      { kind: 'review-merge-base', ref: 'refs/remotes/origin/main' },
+      { kind: 'review-patch', base: 'HEAD' },
+      { kind: 'review-untracked' },
     ];
   }
 
@@ -1765,48 +1771,82 @@ describe('Windows repository command custody', () => {
     expect(witness.accepts(witness.finalize())).toBe(false);
   });
 
-  it('disables fsmonitor and external diff while preserving clean filters and rejecting surviving-helper evidence', async () => {
-    git(
-      'config',
-      'core.fsmonitor',
-      `${quote(process.execPath)} ${quote(helper)} forbidden`,
-    );
-    git(
-      'config',
-      'diff.external',
-      `${quote(process.execPath)} ${quote(helper)} forbidden`,
-    );
-    git(
-      'config',
-      'filter.fixture.clean',
-      `${quote(process.execPath)} ${quote(helper)} filter`,
-    );
-    writeFileSync(path.join(dir, '.gitattributes'), '*.dat filter=fixture\n');
-    writeFileSync(path.join(dir, 'tracked.dat'), 'modified\n');
-    const witness = createWindowsClosureWitness();
-    await witness.run(async () => {
-      const trackedFile: unknown = expect.stringContaining('tracked.dat');
-      expect(
-        await run(
-          read({
-            kind: 'diff-numstat',
-            range: { kind: 'worktree', base: 'HEAD' },
-          }),
-          { FIXTURE_BEHAVIOR: 'survive' },
-        ),
-      ).toMatchObject({
-        code: 0,
-        stdout: trackedFile,
-        pipes: 'closed',
+  it.each<[string, GitRepositoryRead]>([
+    ['a change-set numstat', { kind: 'diff-numstat', range: { kind: 'worktree', base: 'HEAD' } }], // prettier-ignore
+    ['a review patch (CAN-10349)', { kind: 'review-patch', base: 'HEAD' }],
+  ])(
+    'disables fsmonitor and external diff for %s while preserving clean filters and rejecting surviving-helper evidence',
+    async (_, value) => {
+      git(
+        'config',
+        'core.fsmonitor',
+        `${quote(process.execPath)} ${quote(helper)} forbidden`,
+      );
+      git(
+        'config',
+        'diff.external',
+        `${quote(process.execPath)} ${quote(helper)} forbidden`,
+      );
+      git(
+        'config',
+        'filter.fixture.clean',
+        `${quote(process.execPath)} ${quote(helper)} filter`,
+      );
+      writeFileSync(path.join(dir, '.gitattributes'), '*.dat filter=fixture\n');
+      writeFileSync(path.join(dir, 'tracked.dat'), 'modified\n');
+      const witness = createWindowsClosureWitness();
+      await witness.run(async () => {
+        const trackedFile: unknown = expect.stringContaining('tracked.dat');
+        expect(
+          await run(read(value), { FIXTURE_BEHAVIOR: 'survive' }),
+        ).toMatchObject({
+          code: 0,
+          stdout: trackedFile,
+          pipes: 'closed',
+        });
       });
+      expect(existsSync(path.join(dir, 'record.json.forbidden'))).toBe(false);
+      const survivor = record().survivor;
+      expect(survivor).toBeGreaterThan(1);
+      if (survivor === undefined)
+        throw new Error('filter did not start its survivor');
+      expect(() => process.kill(survivor, 0)).toThrow();
+      expect(witness.accepts(witness.finalize())).toBe(false);
+    },
+    30_000,
+  );
+
+  // CAN-10349: the only review read that may contact a remote, as main's.
+  it("lazily fetches a partial clone's missing blob for a review patch in a closed native job, never prompting", async () => {
+    git('-C', remote, 'config', 'uploadpack.allowFilter', 'true');
+    git('-C', remote, 'config', 'uploadpack.allowAnySHA1InWant', 'true');
+    const clone = path.join(dir, 'partial');
+    git('clone', '--quiet', '--no-checkout', '--filter=blob:none', pathToFileURL(remote).href, clone); // prettier-ignore
+    repo = clone;
+    // The fetch goes through the SSH helper, which records the prompt switches
+    // it inherits; the request asks for prompts (GCM_INTERACTIVE=always).
+    ssh();
+    const missing = (): string[] =>
+      git('rev-list', '--objects', '--missing=print', 'HEAD')
+        .split('\n')
+        .filter((line) => line.startsWith('?'));
+    expect(missing()).toHaveLength(1);
+    const command = read({ kind: 'review-patch', base: 'HEAD' });
+    const witness = createWindowsClosureWitness();
+    const output = await witness.run(() => run(command));
+    expect(witness.accepts(witness.finalize())).toBe(true);
+    // Without a checkout, the patch deletes the fetched blob's line.
+    expect(output).toMatchObject({
+      code: 0,
+      signal: null,
+      stdout: expect.stringContaining('-one') as unknown,
+      pipes: 'closed',
     });
-    expect(existsSync(path.join(dir, 'record.json.forbidden'))).toBe(false);
-    const survivor = record().survivor;
-    expect(survivor).toBeGreaterThan(1);
-    if (survivor === undefined)
-      throw new Error('filter did not start its survivor');
-    expect(() => process.kill(survivor, 0)).toThrow();
-    expect(witness.accepts(witness.finalize())).toBe(false);
+    expect(missing()).toEqual([]);
+    expect(record()).toMatchObject({ prompt: '0', interactive: 'never' });
+    expect(output.stdout).toBe(
+      git(...planGitReadCommand(os, command, environment()).args),
+    );
   }, 30_000);
 });
 

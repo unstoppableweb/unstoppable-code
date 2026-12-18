@@ -2,6 +2,8 @@ import type { BotId } from '@canopy/protocol/chat-targets';
 import {
   APP_ADVISOR_BOT_ID,
   botIdForProjectId,
+  isBotProjectId,
+  projectIdForBotId,
 } from '@canopy/protocol/chat-targets';
 import { randomUUID } from 'node:crypto';
 import { BOT_WORK_AT_ONCE_DEFAULT } from '@canopy/protocol/canopy-core';
@@ -237,6 +239,10 @@ async function countActiveBotTasks(botId: BotId, cap: number): Promise<number> {
   const now = Date.now();
   const runs = activeRunTasks();
   const held = await heldTaskKeys();
+  // CAN-10390 R6: a task a clean quit interrupted keeps its slot while its
+  // one Continue is undecided or in flight.
+  for (const task of await readRestartPendingTasks())
+    runs.add(runKey(task.projectId, task.worktreeId));
   let count = 0;
   for (const item of (await readProjectInventory()).items) {
     for (const task of await botTasksIn(item, botId)) {
@@ -282,6 +288,59 @@ async function botTasksIn(item: SidebarItem, botId: BotId): Promise<BotTask[]> {
     // One unreadable project must not stop every Bot start.
     return [];
   }
+}
+
+/**
+ * CAN-10390 R6: the tasks whose restart Continue keeps their slot, as main's
+ * restart pass (`bot-run-usage-resume.ts`) reports them once main's startup
+ * registers it, before the held-start pump starts; none before. Registered
+ * rather than imported, so the count never loads the restart pass's graph.
+ */
+let readRestartPendingTasks = (): Promise<
+  readonly { projectId: string; worktreeId: string }[]
+> => Promise.resolve([]);
+
+export function setRestartPendingTasks(
+  read: typeof readRestartPendingTasks,
+): void {
+  readRestartPendingTasks = read;
+}
+
+/**
+ * CAN-10390 R1, the one place that says whose a chat a clean quit stopped
+ * is: its Bot project's id when it is a Bot project's own chat, or a chat in
+ * a task (work entry or worktree) whose stored creator is a Bot. Null when
+ * the task's row was read and has no Bot creator, or is gone (a cowork home
+ * chat is no task). Throws when the project or its tasks can't be read, so
+ * the caller decides nothing.
+ */
+export async function restartChatBotProjectId(target: {
+  readonly projectId: string;
+  readonly worktreeId: string;
+}): Promise<string | null> {
+  if (isBotProjectId(target.projectId)) return target.projectId;
+  if (target.worktreeId === COWORK_HOME_WORKTREE_ID) return null;
+  const projectId = resolveCoworkWorkspaceId(target.projectId);
+  const item = (await readProjectInventory()).items.find(
+    (candidate) => resolveCoworkWorkspaceId(candidate.id) === projectId,
+  );
+  // A project the inventory doesn't list is not decided: it may be a read
+  // that missed it.
+  if (!item) throw new Error('The task’s project could not be read.');
+  const rows =
+    item.type === 'cowork'
+      ? (await readProjectEntries(item.id)).entries.map((entry) => ({
+          id: entry.id,
+          createdBy: entry.createdBy,
+        }))
+      : (await readProjectWorktrees(item.id)).map((worktree) => ({
+          id: worktree.uuid,
+          createdBy: worktree.createdBy,
+        }));
+  const botId = readTaskCreator(
+    rows.find((row) => row.id === target.worktreeId)?.createdBy,
+  )?.botId;
+  return botId === undefined ? null : projectIdForBotId(botId);
 }
 
 async function isActive(
@@ -420,6 +479,8 @@ export interface WaitingHeldTask {
   readonly taskId: string;
   /** The Bot's Work at once, as admission reads it now. */
   readonly workAtOnce: number;
+  /** The held first message, once there is one (CAN-10389). */
+  readonly firstMessage?: string;
 }
 
 /**
@@ -454,6 +515,7 @@ export async function listWaitingHeldTasks(): Promise<WaitingHeldTask[]> {
         projectId: row.projectId,
         taskId: row.taskId,
         workAtOnce: await limit,
+        ...(hasHeldMessage(row) ? { firstMessage: row.text } : {}),
       };
     }),
   );
@@ -573,12 +635,15 @@ export const BOT_HELD_BRIEF_MESSAGE =
  * task's first message; `send` when the task is no longer held (released),
  * so the send goes on as usual. Any other case is refused with R11's text.
  * `message` is undefined when the send can't be a first message (watchers,
- * another caller, a chat that isn't empty).
+ * another caller, a chat that isn't empty). `tabsAt` (S2b) is the revision
+ * a window's new chat committed at, read at or past it so a daemon commit
+ * main's resident copy hasn't seen yet still counts.
  */
 export async function holdBotTaskMessage(
   projectId: string,
   taskId: string,
   message: (() => Promise<HeldMessage | undefined>) | undefined,
+  tabsAt?: number,
 ): Promise<'held' | 'send' | { refused: string }> {
   const key = runKey(projectId, taskId);
   const isTask = (row: HeldRow): boolean =>
@@ -593,8 +658,13 @@ export async function holdBotTaskMessage(
   if (!brief || botIdForProjectId(brief.source.projectId) !== row.botId)
     return { refused: BOT_HELD_TASK_BRIEF_MESSAGE };
   // Only a chat of a task no one has started can take its first message.
-  const { readChatTabsFile } = await import('../lib/chat-tabs-reader');
-  const tabs = (await readChatTabsFile(projectId, taskId)).tabs;
+  const { readChatTabsFile, readChatTabsFileAt } =
+    await import('../lib/chat-tabs-reader');
+  const tabs = (
+    tabsAt === undefined
+      ? await readChatTabsFile(projectId, taskId)
+      : await readChatTabsFileAt(projectId, taskId, tabsAt)
+  ).tabs;
   if (
     !tabs.some((tab) => tab.id === brief.chatId) ||
     tabs.some(
@@ -616,6 +686,26 @@ export async function holdBotTaskMessage(
   if (result === 'absent') return 'send';
   void kickBotHeldStarts();
   return 'held';
+}
+
+/**
+ * S2b R18: whether a worktree a Bot's relay just created waits for a slot
+ * with no first message yet, read now. An unreadable store says no, so the
+ * window sends the prompt itself as before.
+ */
+export async function botHoldOf(
+  projectId: string,
+  taskId: string,
+): Promise<boolean> {
+  const key = runKey(projectId, taskId);
+  return listHeldStarts().then(
+    (rows) =>
+      rows.some(
+        (row) =>
+          runKey(row.projectId, row.taskId) === key && !hasHeldMessage(row),
+      ),
+    () => false,
+  );
 }
 
 let pump: Promise<void> | undefined;

@@ -1,3 +1,4 @@
+import type { VoiceDeliveryCue } from '@canopy/protocol/canopy-core';
 import type {
   VoiceCallState,
   VoiceHandoffStatus,
@@ -24,6 +25,9 @@ export class VoiceReplyModelUnavailableError extends Error {
 
 const REPLY_FAILED_LINE = "Sorry, I couldn't come up with a reply.";
 
+/** How every greeting is delivered by a cloud voice that can. */
+export const GREETING_CUE: VoiceDeliveryCue = 'warm';
+
 /** Events the conversation sends the phone, without the call ID. */
 export type ConversationEvent =
   | { kind: 'state'; state: VoiceCallState }
@@ -47,6 +51,8 @@ export type ConversationEvent =
  */
 export interface VoiceAgentTurn {
   readonly say: string;
+  /** How `say` opens, for the cloud voice: given with its first phrase. */
+  readonly delivery?: VoiceDeliveryCue;
   readonly handoff: {
     readonly handoffId: string;
     readonly title: string;
@@ -73,8 +79,13 @@ export interface VoiceAgentPort {
 
 export interface ConversationPorts {
   readonly agent: VoiceAgentPort;
-  /** Queues one phrase for speech; `utteranceId` comes back on its end. */
-  speak(utteranceId: string, text: string): void;
+  /**
+   * Queues one phrase for speech; `utteranceId` comes back on its end.
+   * `cue` colors the cloud voice's delivery; `text` stays the words.
+   */
+  speak(utteranceId: string, text: string, cue?: VoiceDeliveryCue): void;
+  /** Whether the voice speaking now performs cues (the cloud voice). */
+  performsCues(): boolean;
   /** Cancels synthesis and drops every queued and playing phrase. */
   stopSpeaking(): void;
   emit(event: ConversationEvent): void;
@@ -108,6 +119,16 @@ export function isBargeIn(partial: string): boolean {
     .filter((w) => w.length >= 2);
   return words.length >= 2;
 }
+
+/**
+ * What the recognizer may hear of a cue's own sound (a chuckle), added to
+ * the echo guard's words while a voice that performs it speaks, so the
+ * call's laugh never becomes the person's turn or interrupts the call. Kept
+ * narrow: the person's own "haha" right after a joke is still theirs.
+ */
+const CUE_SOUNDS: Partial<Record<VoiceDeliveryCue, string>> = {
+  amused: 'heh hehe',
+};
 
 /** A handoff the voice agent proposed, waiting for the person's answer. */
 interface Proposal {
@@ -144,18 +165,19 @@ export class VoiceConversation {
     return this.state;
   }
 
-  /** The greeting that opens a call. */
+  /** The greeting that opens a call, said warmly. */
   greet(text: string): void {
-    this.say(text);
+    this.say(text, undefined, GREETING_CUE);
   }
 
   /**
-   * A greeting whose audio was synthesized ahead as `utteranceId` and starts
-   * playing now: reported and guarded against its echo as a spoken phrase,
-   * without asking for its speech again.
+   * A greeting whose audio was synthesized ahead as `utteranceId` (with
+   * {@link GREETING_CUE}) and starts playing now: reported and guarded
+   * against its echo as a spoken phrase, without asking for its speech
+   * again.
    */
   greetPrepared(utteranceId: string, text: string): void {
-    this.say(text, utteranceId);
+    this.say(text, utteranceId, GREETING_CUE);
   }
 
   /**
@@ -379,8 +401,8 @@ export class VoiceConversation {
     }
     this.generation = null;
     const chunker = new PhraseChunker();
-    this.sayAll(chunker.take(turn.say));
-    this.sayAll(chunker.flush());
+    // The cue opens the reply: only its first phrase carries it.
+    this.sayAll([...chunker.take(turn.say), ...chunker.flush()], turn.delivery);
     if (handoff !== null) {
       if (handoff.status === 'proposed')
         this.proposal = { handoffId: handoff.handoffId };
@@ -426,19 +448,29 @@ export class VoiceConversation {
     return this.echo.isEcho(text, now);
   }
 
-  private sayAll(phrases: readonly string[]): void {
-    for (const phrase of phrases) this.say(phrase);
+  /** Speaks `phrases` in order, `cue` opening the first. */
+  private sayAll(phrases: readonly string[], cue?: VoiceDeliveryCue): void {
+    phrases.forEach((phrase, index) =>
+      this.say(phrase, undefined, index === 0 ? cue : undefined),
+    );
   }
 
-  private say(text: string, prepared?: string): void {
+  private say(text: string, prepared?: string, cue?: VoiceDeliveryCue): void {
     if (this.ended || this.muted) return;
     const id = prepared ?? this.ports.newId();
     this.outstanding.add(id);
     this.spokenThisTurn = this.spokenThisTurn
       ? `${this.spokenThisTurn} ${text}`
       : text;
-    this.echo.spoke(text, this.ports.now());
-    if (prepared === undefined) this.ports.speak(id, text);
+    const sounds =
+      cue === undefined || !this.ports.performsCues()
+        ? undefined
+        : CUE_SOUNDS[cue];
+    this.echo.spoke(
+      sounds === undefined ? text : `${sounds} ${text}`,
+      this.ports.now(),
+    );
+    if (prepared === undefined) this.ports.speak(id, text, cue);
     this.ports.emit({
       kind: 'caption',
       role: 'assistant',

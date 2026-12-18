@@ -427,16 +427,24 @@ export const WorkerAgentTurnEventSchema = z.discriminatedUnion('kind', [
     terminal: z.boolean(),
     payload: transcriptPayload,
   }),
-  z.strictObject({
-    ...eventBase,
-    kind: z.literal('wait_opened'),
-    waitId: id,
-    waitKind: z.enum(WORKER_AGENT_TURN_WAIT_KINDS),
-    /** Only on a `question` wait, and optional there (CAN-9909 S2). */
-    question: WorkerAgentTurnQuestionSchema.optional(),
-    /** Only on an `approval` wait (CAN-9909 S3-i). */
-    approval: WorkerAgentTurnApprovalSchema.optional(),
-  }),
+  z
+    .strictObject({
+      ...eventBase,
+      kind: z.literal('wait_opened'),
+      waitId: id,
+      waitKind: z.enum(WORKER_AGENT_TURN_WAIT_KINDS),
+      /** Only on a `question` wait, and optional there (CAN-9909 S2). */
+      question: WorkerAgentTurnQuestionSchema.optional(),
+      /** Only on an `approval` wait (CAN-9909 S3-i). */
+      approval: WorkerAgentTurnApprovalSchema.optional(),
+    })
+    // A body rides only on its own wait kind (S2b-ii).
+    .refine(
+      (event) =>
+        (event.question === undefined || event.waitKind === 'question') &&
+        (event.approval === undefined || event.waitKind === 'approval'),
+      { message: 'The wait body does not match its kind.' },
+    ),
   z.strictObject({
     ...eventBase,
     kind: z.literal('wait_resolved'),

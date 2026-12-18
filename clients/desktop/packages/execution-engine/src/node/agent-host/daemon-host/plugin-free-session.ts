@@ -1,4 +1,5 @@
 import { BRAND } from '@canopy/brand/current';
+import { ASK_USER_HTTP_TIMEOUT_MS } from '../../../lib/canopy-injected-tool-surfaces';
 
 /**
  * The daemon-registered Canopy tool route a plugin-free turn may reach: the
@@ -18,6 +19,8 @@ interface PluginFreeCanopyServer {
   readonly type: 'http';
   readonly url: string;
   readonly headers: { readonly Authorization: string };
+  /** The CLI's per-call wall clock: AskUserQuestion waits up to an hour (S2b-ii I3). */
+  readonly timeout: number;
 }
 
 /** SDK options accepted and sanitized by `pluginFreeSession.tools.isolateSdkOptions`. */
@@ -186,7 +189,12 @@ function registeredCanopyServer(route: unknown): PluginFreeCanopyServer | null {
     !CANOPY_ROUTE_BEARER.test(authorization)
   )
     return null;
-  return { type: 'http', url, headers: { Authorization: authorization } };
+  return {
+    type: 'http',
+    url,
+    headers: { Authorization: authorization },
+    timeout: ASK_USER_HTTP_TIMEOUT_MS,
+  };
 }
 
 function filterAllowedEnv(

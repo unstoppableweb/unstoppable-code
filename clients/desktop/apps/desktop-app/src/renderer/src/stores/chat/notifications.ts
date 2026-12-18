@@ -52,7 +52,7 @@ import {
 import { useNavigationStore } from '../navigationStore';
 import { useProjectsStore } from '../projectsStore';
 import { isStandaloneChatArchiveOverlayOpen } from '../standaloneChatVisibility';
-import { isMainContentCoveredByAppAdvisorDock } from '../appAdvisorDockCover';
+import { isMainContentCovered } from '../mainContentCover';
 import { CLAUDE_UNREAD_CHAT_NOTIFICATION_DELAY_MS } from './constants';
 import {
   WORKTREE_CHAT_OPEN_ARCHIVE_TRANSCRIPT_EVENT,
@@ -313,11 +313,12 @@ export function clearUnreadOnResumedTurn(
 export function getVisibleWorktreeKey(
   selection: WorktreeSelection | null,
 ): string | null {
-  // The docked Orchestrator page and Settings cover whichever page is open;
-  // the chat under them stays mounted but is out of view.
+  // The docked Orchestrator page, an open live share and Settings cover
+  // whichever page is open; the chat under them stays mounted but is out of
+  // view.
   if (
     !selection ||
-    isMainContentCoveredByAppAdvisorDock() ||
+    isMainContentCovered() ||
     useNavigationStore.getState().settingsOpen
   ) {
     return null;

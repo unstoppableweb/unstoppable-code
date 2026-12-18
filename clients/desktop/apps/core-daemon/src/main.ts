@@ -1,3 +1,5 @@
+// Must stay first: files created before it get the wrong owner (CAN-10357).
+import './user-default-owner';
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import {
@@ -30,6 +32,7 @@ import {
   hostPlatformOperatingSystem,
   createPlatformEndpointServices,
   hostPlatformServices,
+  loadWindowsPipeSecurity,
 } from '@canopy/core-platform';
 import { createNativeSecretProtectionOwner } from '@canopy/core-platform/secret-protection/owner';
 import {
@@ -37,6 +40,7 @@ import {
   parseCanopyDaemonArguments,
 } from './arguments';
 import { consumeDaemonHandoff } from './claim-handoff';
+import { daemonOwnedChildAddon } from './companion-paths';
 import { readDaemonCloudEndpoint } from './cloud-account';
 import { startCanopyDaemon } from './daemon';
 import {
@@ -65,10 +69,12 @@ import {
 import { DAEMON_WORKER_READY, readDaemonWorkerHandoff } from './worker-handoff';
 import { startCanopyDaemonWorker } from './worker-process';
 import { runRequestedCodexMcpLauncher } from './codex-mcp-launcher-entry';
+import { runRequestedSqliteMainCopier } from './sqlite-main-copier';
 import { runRequestedExecutionHostShell } from '@canopy/core-platform/execution-host/shell';
 import { absorbClosedStderr } from './stderr-closure';
 import { startDaemonHeapGuard } from './heap-guard';
 import { createDaemonStartupTiming } from './startup-timing';
+import { processUserDefaultOwner } from '@canopy/core-platform/default-owner';
 
 declare const __CANOPY_DAEMON_BUILD_VERSION__: string | undefined;
 declare const __CANOPY_DAEMON_SECURE_DIR_NAMES__:
@@ -116,6 +122,21 @@ declare const __CANOPY_DAEMON_BUILD_TEAM_ID__: string | undefined;
 declare const __CANOPY_DAEMON_BUILD_NUMBER__: string | undefined;
 
 const EXIT_USAGE = 64;
+
+/** win32: the process identity helper beside the executable, or the checkout's staged one. */
+function daemonWindowsProcessPath(): string {
+  if (isSea())
+    return join(dirname(realpathSync(process.execPath)), WINDOWS_PROCESS_FILE);
+  return process.arch === 'x64' || process.arch === 'arm64'
+    ? resolve(
+        import.meta.dirname,
+        '../../..',
+        '.cache/bin',
+        process.arch === 'arm64' ? 'win32-arm64' : 'win32-x64',
+        WINDOWS_PROCESS_FILE,
+      )
+    : '';
+}
 
 function shutdownOutcome(report: ShutdownReport): DaemonOutcome {
   const failed = report.phases.filter(({ status }) => status !== 'completed');
@@ -175,6 +196,16 @@ async function runWorker(dataRoot: string): Promise<DaemonOutcome> {
 // Only fixed text reaches stderr; never print stacks, causes, or paths.
 async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
   setInvalidRemoteDefaultSink(reportInvalidRemoteDefault);
+  const defaultOwner = processUserDefaultOwner();
+  // A missing addon stays quiet: refusals keep their exact one-line stderr,
+  // and the Windows start that needs the addon reports it.
+  if (
+    defaultOwner?.state === 'failed' &&
+    defaultOwner.stage !== 'addon_unavailable'
+  )
+    process.stderr.write(
+      `Could not make the user the default owner of new files (${defaultOwner.stage}).\n`,
+    );
   let parsed;
   try {
     parsed = parseCanopyDaemonArguments(process.argv.slice(2));
@@ -251,6 +282,23 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
     });
     if (!recoveryAuth) throw new Error('Recovery handoff unavailable.');
     const { runDaemonW5Recovery } = await import('./w5-recovery');
+    // Windows: the ordinary daemon's owner-only pipe and process identity
+    // helper (CAN-10396). A missing resource fails closed here.
+    const pipeSecurity =
+      os === 'win32'
+        ? loadWindowsPipeSecurity(
+            join(dirname(process.execPath), WINDOWS_PIPE_SECURITY_FILE),
+          )
+        : undefined;
+    const ownedChildPath =
+      os === 'win32' ? daemonOwnedChildAddon(os) : undefined;
+    const windowsHost =
+      os === 'win32'
+        ? {
+            windowsProcessPath: daemonWindowsProcessPath(),
+            ...(ownedChildPath !== undefined && { ownedChildPath }),
+          }
+        : {};
     await runDaemonW5Recovery({
       dataRoot: parsed.dataRoot,
       nonce: parsed.w5Recovery,
@@ -258,7 +306,11 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
       os,
       platformFor: (validateStartupClaim) =>
         hostPlatformServices(
-          createPlatformEndpointServices(os, { validateStartupClaim }),
+          createPlatformEndpointServices(os, {
+            validateStartupClaim,
+            ...(pipeSecurity && { namedPipeSecurity: pipeSecurity }),
+          }),
+          windowsHost,
         ),
       buildVersion:
         typeof __CANOPY_DAEMON_BUILD_VERSION__ === 'string'
@@ -414,17 +466,7 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
     ...(ownerSecret && { ownerSecret }),
     ...(ownerProcess && { ownerProcess }),
     ...(hostPlatformOperatingSystem() === 'win32' && {
-      windowsProcessPath: isSea()
-        ? join(dirname(realpathSync(process.execPath)), WINDOWS_PROCESS_FILE)
-        : process.arch === 'x64' || process.arch === 'arm64'
-          ? resolve(
-              import.meta.dirname,
-              '../../..',
-              '.cache/bin',
-              process.arch === 'arm64' ? 'win32-arm64' : 'win32-x64',
-              WINDOWS_PROCESS_FILE,
-            )
-          : '',
+      windowsProcessPath: daemonWindowsProcessPath(),
     }),
     pipeSecurityModule: join(
       dirname(process.execPath),
@@ -538,11 +580,13 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
   return shutdownOutcome(report);
 }
 
-// The daemon also serves two hidden modes that never start a daemon: the
-// Codex MCP stdio launcher (CAN-4117), checked first because its stdout is
-// an MCP protocol channel, and the execution host entry mode.
+// The daemon also serves three hidden modes that never start a daemon: the
+// SQLite main-file copier role (CAN-7173) and the Codex MCP stdio launcher
+// (CAN-4117), checked first because their stdout is a protocol channel, and
+// the execution host entry mode.
 const entryArgs = process.argv.slice(2);
 if (
+  !runRequestedSqliteMainCopier(entryArgs) &&
   !runRequestedCodexMcpLauncher(entryArgs) &&
   !runRequestedExecutionHostShell(entryArgs, daemonExecutionHostEntries())
 )

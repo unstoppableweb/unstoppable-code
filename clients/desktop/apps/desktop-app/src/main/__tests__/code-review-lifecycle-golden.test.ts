@@ -3411,6 +3411,11 @@ describe('core.review.get equivalence, Electron main and the daemon (CAN-8939)',
         ReturnType<typeof createCoreReviewAdapter>['queries']['core.review.get']
       >[1],
     );
+    return [inMain, await daemonAnswer()];
+  }
+
+  async function daemonAnswer(): Promise<unknown> {
+    const params = { scope: { projectId: workspace, worktreeId } };
     gitHost = createGitReadHost({
       os: process.platform === 'linux' ? 'linux' : 'darwin',
       environment: process.env,
@@ -3442,14 +3447,10 @@ describe('core.review.get equivalence, Electron main and the daemon (CAN-8939)',
       },
     });
     const module = createCoreReviewReadModule(hosts.review);
-    const onDaemon: unknown = await module.handlers.queries['core.review.get'](
-      params,
-      {
-        signal: new AbortController().signal,
-        execution: daemonGitRequestExecution('repository-read'),
-      } as Parameters<(typeof module.handlers.queries)['core.review.get']>[1],
-    );
-    return [inMain, onDaemon];
+    return await module.handlers.queries['core.review.get'](params, {
+      signal: new AbortController().signal,
+      execution: daemonGitRequestExecution('repository-read'),
+    } as Parameters<(typeof module.handlers.queries)['core.review.get']>[1]);
   }
 
   it('reads the state file and the checkout both hosts name from their own records', () => {
@@ -3538,6 +3539,105 @@ describe('core.review.get equivalence, Electron main and the daemon (CAN-8939)',
     const [inMain, onDaemon] = await answers();
     expect(JSON.stringify(onDaemon)).toBe(JSON.stringify(inMain));
     expect(existsSync(marker)).toBe(false);
+  });
+
+  // Daemon only: main's in-process lookup may still run askpass (CAN-10349).
+  it('asks the remote for its default branch on the daemon without running any askpass helper', async () => {
+    const checkout = seed({ commit: true });
+    // The tracked base no longer resolves and origin/HEAD is unset, so the
+    // lookup reaches `ls-remote`, whose remote answers 401 Basic.
+    git(checkout, 'branch', '--quiet', '-D', 'main');
+    writeFileSync(join(checkout, 'kept.txt'), 'changed\n');
+    const ran = join(root, 'askpass-ran');
+    const askpass = (name: string): string => {
+      const script = join(root, `${name}.sh`);
+      writeFileSync(
+        script,
+        `#!/bin/sh\necho ${name} >> '${ran}'\necho secret\n`,
+        { mode: 0o755 },
+      );
+      return script;
+    };
+    git(checkout, 'config', 'core.askPass', askpass('config'));
+    let requests = 0;
+    const server = createServer((_request, response) => {
+      requests += 1;
+      response.writeHead(401, { 'WWW-Authenticate': 'Basic realm="golden"' });
+      response.end();
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, '127.0.0.1', resolve),
+    );
+    const address = server.address();
+    const port = typeof address === 'object' && address ? address.port : 0;
+    git(checkout, 'remote', 'add', 'origin', `http://127.0.0.1:${port}/r.git`);
+    const globalConfig = join(root, 'empty-global-gitconfig');
+    writeFileSync(globalConfig, '');
+    const inherited = {
+      GIT_ASKPASS: askpass('git'),
+      SSH_ASKPASS: askpass('ssh'),
+      SSH_ASKPASS_REQUIRE: 'force',
+      GIT_CONFIG_GLOBAL: globalConfig,
+      GIT_CONFIG_NOSYSTEM: '1',
+    };
+    const saved = Object.fromEntries(
+      Object.keys(inherited).map((name) => [name, process.env[name]]),
+    );
+    Object.assign(process.env, inherited);
+    try {
+      expect(await daemonAnswer()).toHaveProperty('fingerprint');
+    } finally {
+      for (const [name, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+    expect(requests).toBeGreaterThan(0);
+    expect(existsSync(ran)).toBe(false);
+  });
+
+  // The transport stands in for OpenSSH: it records the askpass variables
+  // OpenSSH would read, since a passphrase prompt can't be staged here.
+  it('asks an SSH remote for its default branch on the daemon with SSH askpass off', async () => {
+    const checkout = seed({ commit: true });
+    git(checkout, 'branch', '--quiet', '-D', 'main');
+    writeFileSync(join(checkout, 'kept.txt'), 'changed\n');
+    const seen = join(root, 'ssh-environment');
+    const transport = join(root, 'ssh-transport.sh');
+    writeFileSync(
+      transport,
+      `#!/bin/sh\necho "\${SSH_ASKPASS_REQUIRE-unset} \${SSH_ASKPASS-unset} \${GIT_ASKPASS-unset}" >> '${seen}'\nexit 255\n`,
+      { mode: 0o755 },
+    );
+    git(checkout, 'remote', 'add', 'origin', 'ssh://golden@127.0.0.1/r.git');
+    git(checkout, 'config', 'core.sshCommand', transport);
+    git(checkout, 'config', 'ssh.variant', 'simple');
+    const globalConfig = join(root, 'empty-global-gitconfig');
+    writeFileSync(globalConfig, '');
+    const inherited = {
+      GIT_ASKPASS: join(root, 'git-askpass.sh'),
+      SSH_ASKPASS: join(root, 'ssh-askpass.sh'),
+      SSH_ASKPASS_REQUIRE: 'force',
+      DISPLAY: ':0',
+      GIT_CONFIG_GLOBAL: globalConfig,
+      GIT_CONFIG_NOSYSTEM: '1',
+    };
+    const saved = Object.fromEntries(
+      Object.keys(inherited).map((name) => [name, process.env[name]]),
+    );
+    Object.assign(process.env, inherited);
+    try {
+      expect(await daemonAnswer()).toHaveProperty('fingerprint');
+    } finally {
+      for (const [name, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+    const runs = readFileSync(seen, 'utf8').trim().split('\n');
+    expect(runs.length).toBeGreaterThan(0);
+    expect(new Set(runs)).toEqual(new Set(['never unset unset']));
   });
 
   describe('a blobless partial clone', () => {

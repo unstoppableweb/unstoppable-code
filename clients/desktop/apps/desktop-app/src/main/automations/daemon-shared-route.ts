@@ -1,8 +1,10 @@
+import { CanopyClientError } from '@canopy/core-client';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
 import { BRAND } from '@canopy/brand/current';
 import {
   CORE_AUTOMATION_SHARED_READ_GRANT,
   CORE_AUTOMATION_SHARED_WRITE_GRANT,
+  type AutomationCuratedListParams,
   type AutomationSharedListParams,
   type AutomationSharedCreateParams,
   type AutomationSharedUpdateParams,
@@ -20,6 +22,7 @@ import {
 import { assertResourceContextSnapshot } from '../lib/resource-context';
 import {
   route,
+  type CapturedCredential,
   type CloudShareRouteFamily,
   type Input,
 } from '../pipelines/daemon-shared-route';
@@ -54,6 +57,27 @@ const AUTOMATIONS: CloudShareRouteFamily = {
 };
 
 type Page = { data: SharedAutomationSummary[]; nextCursor: string | null };
+
+/**
+ * A Cloud reply the daemon refused as invalid is null, never a network
+ * error, so main's cached-page fallback stays closed for it.
+ */
+async function invalidAsNull(reply: Promise<unknown>): Promise<unknown> {
+  try {
+    return await reply;
+  } catch (error) {
+    const details =
+      error instanceof CanopyClientError ? error.payload.details : undefined;
+    if (
+      details &&
+      typeof details === 'object' &&
+      'invalidCloudResult' in details &&
+      details.invalidCloudResult === true
+    )
+      return null;
+    throw error;
+  }
+}
 
 export const sharedAutomationDaemon = {
   /** One lane page, conditional on the lane's last ETag. */
@@ -176,6 +200,43 @@ export const sharedAutomationDaemon = {
         AUTOMATIONS,
       )
     ).publicShare,
+  /**
+   * One curated catalog page; main validates it and keeps the cache. The
+   * read is admitted only under the credential main captured for it, so a
+   * page asked for under one account is never requested under another.
+   */
+  curatedList: (
+    params: Input<AutomationCuratedListParams>,
+    credential: CapturedCredential,
+  ): Promise<unknown> =>
+    route(
+      undefined,
+      { write: false, credential },
+      (client, binding, signal) =>
+        invalidAsNull(
+          client.query(
+            'core.automation.curated.list',
+            { ...params, ...binding },
+            { signal },
+          ),
+        ),
+      AUTOMATIONS,
+    ),
+  /** One curated entry; main verifies its content hash and size. */
+  curatedGet: (key: string, credential: CapturedCredential): Promise<unknown> =>
+    route(
+      undefined,
+      { write: false, credential },
+      (client, binding, signal) =>
+        invalidAsNull(
+          client.query(
+            'core.automation.curated.get',
+            { key, ...binding },
+            { signal },
+          ),
+        ),
+      AUTOMATIONS,
+    ),
   revoke: async (remoteId: string): Promise<void> => {
     await route(
       undefined,

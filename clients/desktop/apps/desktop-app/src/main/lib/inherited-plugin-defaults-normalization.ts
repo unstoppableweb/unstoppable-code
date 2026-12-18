@@ -34,7 +34,7 @@ import {
 } from './preferences-store';
 import { withinW5LockFreeStep } from '@canopy/core-runtime/node/w5/repository-locks';
 import { outsideW5CommitScope } from './w5-commit-scope';
-import { WorkspaceConfigUnreadableError } from './workspace-manifest-repository';
+import { WorkspaceConfigUnreadableError } from '@canopy/core-runtime/node/w5/workspace-manifest-repository';
 import {
   getWorkspaceManifestRepository,
   readWorkspaceConfigDetailed,

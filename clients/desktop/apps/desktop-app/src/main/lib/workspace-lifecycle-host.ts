@@ -29,7 +29,7 @@ import {
   createCoreWorkspaceReadSnapshots,
   type CoreWorkspaceReadDetail,
 } from '../canopy-runtime/core-workspace-adapter';
-import { coreWorkspaceResourceKey } from '../canopy-runtime/core-workspace-read-provenance';
+import { coreWorkspaceResourceKey } from '@canopy/core-runtime/node/workspace/core-workspace-projection';
 import {
   answerWorkspaceLifecycleProjection,
   takeWorkspaceLifecycleProjection,

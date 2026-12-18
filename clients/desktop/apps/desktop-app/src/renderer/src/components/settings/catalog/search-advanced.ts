@@ -164,8 +164,9 @@ export const ADVANCED_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     id: 'advanced-monitor-workflows',
     label: 'Monitor workflow runs',
     tabId: 'advanced',
-    keywords: 'Agents automatically monitor workflow pipeline advisor',
-    scrollTo: 'pipeline-advisor-enabled-toggle',
+    keywords:
+      'Agents automatically monitor workflow pipeline advisor failed runs only off',
+    scrollTo: 'pipeline-advisor-automatic-runs-select',
   },
   {
     id: 'advanced-mcp-auth',

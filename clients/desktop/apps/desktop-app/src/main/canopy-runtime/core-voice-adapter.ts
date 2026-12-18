@@ -1,3 +1,4 @@
+import { untilCallAborted } from '@canopy/core-runtime';
 import type { CoreDictationHost } from '@canopy/core-runtime/dictation';
 import {
   createCoreVoiceConversationHandlers,
@@ -15,8 +16,11 @@ import { daemonSpeechModelsRoute } from '../voice/daemon-speech-models-route';
  *   CAN-9909): in production (no injected host), all 4 operations forward
  *   fail-closed to core-daemon, which is the single writer of
  *   `<dataDir>/dictation/models` alongside `core.dictation.model.*`.
- * - `core.voice.speech.availability.get`: remains in main until CAN-6997
- *   daemon cloud-account custody lands.
+ * - `core.voice.speech.availability.get` (CAN-9909): in production, forwards
+ *   fail-closed to core-daemon, which checks with its own Cloud account
+ *   (CAN-6997 custody). Main's session-start check (cloud-speech-host.ts
+ *   effectiveCloudTts) stays a read-only second reader beside the synthesis
+ *   connection main still opens.
  * - `core.voice.agent.reply` and `core.voice.handoff.{answer,follow,report}`
  *   (CAN-8468): remain in main while Remote Control (CAN-8398), chat state,
  *   provider auth (#13287) and hosted Claude turns (8a-H) stay in main.
@@ -73,7 +77,11 @@ export function createCoreVoiceAdapter(
             'core.voice.speech.availability.get'
           ](params, context);
         }
-        return { available: await cloudSpeechAvailable() };
+        // The daemon answers; an abandoned call stops waiting for it.
+        return untilCallAborted(
+          daemonSpeechModelsRoute().speechAvailability(),
+          context.signal,
+        );
       },
       'core.voice.model.status.get': async (params, context) => {
         if (resolveInjected) {
@@ -81,7 +89,10 @@ export function createCoreVoiceAdapter(
             'core.voice.model.status.get'
           ](params, context);
         }
-        return daemonSpeechModelsRoute().voiceStatus();
+        return untilCallAborted(
+          daemonSpeechModelsRoute().voiceStatus(),
+          context.signal,
+        );
       },
     },
     instructions: {
@@ -99,7 +110,11 @@ export function createCoreVoiceAdapter(
             'core.voice.model.install.cancel'
           ](params, context);
         }
-        return daemonSpeechModelsRoute().voiceCancel(context.caller);
+        // An abandoned call stops waiting; the daemon still finishes the write.
+        return untilCallAborted(
+          daemonSpeechModelsRoute().voiceCancel(context.caller),
+          context.signal,
+        );
       },
       'core.voice.model.remove': async (params, context) => {
         if (resolveInjected) {
@@ -107,7 +122,10 @@ export function createCoreVoiceAdapter(
             'core.voice.model.remove'
           ](params, context);
         }
-        return daemonSpeechModelsRoute().voiceRemove(context.caller);
+        return untilCallAborted(
+          daemonSpeechModelsRoute().voiceRemove(context.caller),
+          context.signal,
+        );
       },
       'core.voice.agent.reply': async (params, context) =>
         (await conversation()).instructions['core.voice.agent.reply'](

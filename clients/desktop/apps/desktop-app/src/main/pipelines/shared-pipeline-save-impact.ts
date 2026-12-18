@@ -3,13 +3,14 @@ import type { SharedPipelineSaveImpact } from '@canopy/execution-engine/types/pi
 export async function getSharedPipelineSaveImpact(
   remoteId: string,
 ): Promise<SharedPipelineSaveImpact> {
-  const [{ getAutomationsService }, { getSharedAutomation }] =
-    await Promise.all([
-      import('../automations/service'),
-      import('../automations/canopy-server-client'),
-    ]);
+  // CAN-9910: the committed schedules come from the daemon's store and each
+  // linked share from the daemon's cloud read. With resource contexts on, the
+  // context check still refreshes install receipts in Electron main.
+  const { getAutomationsService } = await import('../automations/service');
   const candidates =
     await getAutomationsService().listActivitiesForSharedPipelineImpact();
+  const { getSharedAutomation } =
+    await import('../automations/canopy-server-client');
   const automations: SharedPipelineSaveImpact['automations'] = [];
   const hiddenKinds = new Set<'shared' | 'installed'>();
   const addImpact = (

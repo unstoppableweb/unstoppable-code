@@ -17,8 +17,11 @@ type SelectionTab = Pick<
   | 'executionHarnessExplicitlyChosen'
 >;
 
-/** Keep an explicit OpenCode chat on its captured runtime across model changes. */
-export function resolveChatModelChangeHarness(
+/**
+ * The harness a model change names or keeps from the tab, without the model's
+ * assignment: keeps an explicit OpenCode chat on its captured runtime.
+ */
+export function resolveChatModelChangeKeptHarness(
   tab: SelectionTab | undefined,
   model: string,
   requested?: ModelHarness,
@@ -29,7 +32,18 @@ export function resolveChatModelChangeHarness(
       ? 'opencode'
       : tab?.model === model && tab.executionHarnessExplicitlyChosen === true
         ? tab.executionHarness
-        : undefined) ??
+        : undefined)
+  );
+}
+
+/** The kept harness, else the model's assignment. */
+export function resolveChatModelChangeHarness(
+  tab: SelectionTab | undefined,
+  model: string,
+  requested?: ModelHarness,
+): ModelHarness | undefined {
+  return (
+    resolveChatModelChangeKeptHarness(tab, model, requested) ??
     getExecutionHarnessForModel(model)
   );
 }

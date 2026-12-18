@@ -84,6 +84,7 @@ import {
 } from '../app-advisor/window-ui-state';
 import { isRecord } from '../lib/type-guards';
 import { creatingBot } from '../lib/creating-bot';
+import { holdRelayedLinkPrompt } from '../app-advisor/held-link-prompt';
 import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window';
 import type {
   InterfaceToolOutcome,
@@ -335,15 +336,15 @@ const creatorClaimedRelays = new WeakSet<AppAdvisorRendererToolRequest>();
  * is the only authority: it must still be pending (or fenced after a timeout,
  * as it may still be running), be a Bot-attributed create delivered to that
  * same window, and not have stamped a creator yet. Anything else gives none.
- * CAN-10290 S2a: `botHoldable` says, from the same record, whether the
- * create waits at the Bot's work limit instead of being refused: every
- * relayed create but `create_from_link` with a `prompt`, whose window sends
- * the prompt itself (S2b).
+ * CAN-10290 S2a/S2b: every such create is `botHoldable`: at the Bot's work
+ * limit it waits instead of being refused. A held `create_from_link`'s
+ * prompt is held by main from this record ({@link holdRelayedLinkPrompt}),
+ * never sent by the window.
  */
 export function relayedActionCreator(
   reference: unknown,
   senderId: number,
-): { createdBy: TaskCreator; botHoldable?: true } | undefined {
+): { createdBy: TaskCreator; botHoldable: true } | undefined {
   if (
     !isRecord(reference) ||
     typeof reference.requestId !== 'string' ||
@@ -373,12 +374,7 @@ export function relayedActionCreator(
   creatorClaimedRelays.add(request);
   const createdBy = creatingBot(request.originProjectId);
   if (!createdBy) return undefined;
-  const action = request.action;
-  const prompted =
-    action.type === 'worktree.create_from_link' &&
-    'prompt' in action &&
-    action.prompt !== undefined;
-  return prompted ? { createdBy } : { createdBy, botHoldable: true };
+  return { createdBy, botHoldable: true };
 }
 
 let latestUiState: AppAdvisorUiStateEnvelope | null = null;
@@ -1793,6 +1789,24 @@ export function registerAppAdvisorHandlers(
           });
         }
         settlePendingRequest(key, response, false);
+        return;
+      }
+      // CAN-10290 S2b R20: a held link create's prompt is held by main from
+      // its own record of the relay, pending or timed out, before it settles.
+      if (isRecord(response.result) && 'heldPrompt' in response.result) {
+        const target = active?.target;
+        const deliveredTo = active
+          ? target && !target.isDestroyed()
+            ? target.webContents.id
+            : undefined
+          : late?.senderId;
+        const request =
+          deliveredTo === event.sender.id
+            ? (active?.request ?? late?.request)
+            : undefined;
+        void holdRelayedLinkPrompt(request, response).then((held) =>
+          settlePendingRequest(key, held),
+        );
         return;
       }
       settlePendingRequest(key, response);

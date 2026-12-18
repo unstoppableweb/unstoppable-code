@@ -388,7 +388,17 @@ export interface CoreDelegationControlModuleOptions {
   readonly lifetimeCap?: number;
   /** Optional timeout for owner host requests. */
   readonly hostRequestTimeoutMs?: number;
+  /**
+   * Holds the scope closed (a chat close: its repairs only) from after the
+   * idempotency check until the close's drains and owner cleanup settle.
+   */
+  readonly scopeFence?: DelegationScopeFence;
 }
+
+type DelegationScopeFence = (
+  scope: { readonly projectId: string; readonly worktreeId: string },
+  chat: boolean,
+) => Promise<() => void>;
 
 export interface CoreDelegationControlModules {
   /** Core-plane `core.managedDelegation.*` control & owner host-request module. */
@@ -1102,7 +1112,25 @@ export function createCoreDelegationControlModules(
               closingKey,
               (closingScopeKeys.get(closingKey) ?? 0) + 1,
             );
+            let releaseFence: (() => void) | undefined;
             try {
+              // A failed actor teardown stays retryable with the same key.
+              releaseFence = await options
+                .scopeFence?.(
+                  {
+                    projectId: params.scope.workspaceId,
+                    worktreeId: params.scope.worktreeId,
+                  },
+                  params.chatId !== undefined,
+                )
+                .catch((): never => {
+                  throw new CanopyOperationError({
+                    kind: 'internal',
+                    code: 'core.managedDelegation.runtimeError',
+                    message: 'Delegation scope cleanup was incomplete.',
+                    retry: { kind: 'same_idempotency_key' },
+                  });
+                });
               // Fence admission first (closingScopes incremented above), then
               // drain any in-flight baseline write and admitted message
               // receipt work before settling teardown so no write can race
@@ -1175,6 +1203,7 @@ export function createCoreDelegationControlModules(
               }
               return { ok: true };
             } finally {
+              releaseFence?.();
               const nextKey = (closingScopeKeys.get(closingKey) ?? 1) - 1;
               if (nextKey <= 0) closingScopeKeys.delete(closingKey);
               else closingScopeKeys.set(closingKey, nextKey);

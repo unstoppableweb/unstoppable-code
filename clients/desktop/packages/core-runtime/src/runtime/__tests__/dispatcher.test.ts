@@ -16,6 +16,8 @@ import {
 } from '../../node/catalog/collection-store';
 import { createCoreCollectionStoreHandlers } from '../../node/catalog/collection-store-handlers';
 import { createCoreVoiceHandlers } from '../../voice/handlers';
+import { createCoreDictationHandlers } from '../../dictation/handlers';
+import type { CoreDictationHost } from '../../dictation/ports';
 import {
   CanopyJsonRpcMessageSchema,
   CANOPY_QUERY_DEFINITIONS,
@@ -230,6 +232,10 @@ const chatSendDefinitions: Pick<
 
 function createChatSendDispatcher(
   handler: ChatSendHandler,
+  shutdownOptions: {
+    shutdownTimeoutMs?: number;
+    onShutdownAbandoned?: (operations: readonly string[]) => void;
+  } = {},
 ): CanopyDispatcher<
   Record<never, never>,
   typeof chatSendDefinitions,
@@ -247,6 +253,7 @@ function createChatSendDispatcher(
       instructions: { 'core.chat.message.send': handler },
       streams: emptyRuntimeMap,
     },
+    ...shutdownOptions,
   });
 }
 
@@ -983,10 +990,260 @@ describe('createCanopyDispatcher', () => {
       caller,
     });
     const startedAt = Date.now();
-    await expect(stuck.shutdown()).resolves.toBeUndefined();
+    // Observed while shutdown aborts it, so it is never unhandled.
+    await Promise.all([
+      expect(stuckCall).rejects.toMatchObject({
+        payload: { kind: 'cancelled', retry: { kind: 'never' } },
+      }),
+      expect(stuck.shutdown()).resolves.toBeUndefined(),
+    ]);
     expect(Date.now() - startedAt).toBeLessThan(500);
-    await expect(stuckCall).rejects.toMatchObject({
-      payload: { kind: 'cancelled', retry: { kind: 'never' } },
+  });
+
+  describe('one shutdown budget for every live call (CAN-9910)', () => {
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+    const send = (
+      dispatcher: ReturnType<typeof createChatSendDispatcher>,
+      signal?: AbortSignal,
+      deadlineAt?: string,
+    ): Promise<unknown> => {
+      const sent = dispatcher.instruction(
+        'core.chat.message.send',
+        {
+          scope: rootsParams.scope,
+          commandId: 'command-1',
+          _meta: { idempotencyKey: 'command-1' },
+          chatId: 'chat-1',
+          messageId: 'message-1',
+          text: 'hello',
+        },
+        {
+          caller: { ...caller, grants: ['core.chat.write'] },
+          metadata: {
+            idempotencyKey: 'command-1',
+            ...(deadlineAt && { deadlineAt }),
+          },
+          ...(signal && { signal }),
+        },
+      );
+      // Observed before any timer runs, so the abort is never unhandled.
+      sent.catch((): void => undefined);
+      return sent;
+    };
+    const closedFlag = (dispatcher: {
+      shutdown(): Promise<void>;
+    }): { closed: boolean; done: Promise<void> } => {
+      const flag = { closed: false, done: Promise.resolve() };
+      flag.done = dispatcher.shutdown().then(() => {
+        flag.closed = true;
+      });
+      return flag;
+    };
+
+    it.each([
+      [4000, 3750],
+      [100, 75],
+      [8, 6],
+    ])(
+      'with a %i ms budget, aborts at %i ms and closes once a handler that honours its abort stops',
+      async (shutdownTimeoutMs, abortAtMs) => {
+        jest.useFakeTimers();
+        const startedAt = Date.now();
+        const abortedAt: number[] = [];
+        const abandoned = jest.fn();
+        const dispatcher = createChatSendDispatcher(
+          (_params, context) =>
+            new Promise<never>((_resolve, reject) => {
+              context.signal.addEventListener('abort', () => {
+                abortedAt.push(Date.now() - startedAt);
+                reject(new Error('Stopped.'));
+              });
+            }),
+          { shutdownTimeoutMs, onShutdownAbandoned: abandoned },
+        );
+        const sent = send(dispatcher);
+        const shutdown = closedFlag(dispatcher);
+        await jest.advanceTimersByTimeAsync(abortAtMs - 1);
+        expect(abortedAt).toEqual([]);
+        expect(shutdown.closed).toBe(false);
+        await jest.advanceTimersByTimeAsync(1);
+        expect(abortedAt).toEqual([abortAtMs]);
+        expect(shutdown.closed).toBe(true);
+        await expect(sent).rejects.toMatchObject({
+          payload: { kind: 'cancelled' },
+        });
+        expect(abandoned).not.toHaveBeenCalled();
+      },
+    );
+
+    it('stops waiting at the deadline and reports a handler that ignores its abort, even when the report throws', async () => {
+      jest.useFakeTimers();
+      const late = deferred<never>();
+      const abandoned = jest.fn((): void => {
+        throw new Error('The log is gone.');
+      });
+      const dispatcher = createChatSendDispatcher(() => late.promise, {
+        shutdownTimeoutMs: 4000,
+        onShutdownAbandoned: abandoned,
+      });
+      const sent = send(dispatcher);
+      const shutdown = closedFlag(dispatcher);
+      await jest.advanceTimersByTimeAsync(3750);
+      // The caller has its answer at the abort; the handler is still live.
+      await expect(sent).rejects.toMatchObject({
+        payload: { kind: 'cancelled' },
+      });
+      await jest.advanceTimersByTimeAsync(249);
+      expect(shutdown.closed).toBe(false);
+      expect(abandoned).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(1);
+      expect(shutdown.closed).toBe(true);
+      expect(abandoned.mock.calls).toEqual([[['core.chat.message.send']]]);
+      late.reject(new Error('Finally stopped.'));
+      await jest.advanceTimersByTimeAsync(5000);
+      expect(abandoned).toHaveBeenCalledTimes(1);
+    });
+
+    it('aborts every live call and reports once when one settles past the deadline before the timers run', async () => {
+      jest.useFakeTimers();
+      const late = deferred<never>();
+      const signals: AbortSignal[] = [];
+      const abandoned = jest.fn();
+      const dispatcher = createChatSendDispatcher(
+        (_params, context) => {
+          signals.push(context.signal);
+          return signals.length === 1
+            ? late.promise
+            : new Promise<never>(() => {});
+        },
+        { shutdownTimeoutMs: 4000, onShutdownAbandoned: abandoned },
+      );
+      // `send` observes each rejection itself.
+      void send(dispatcher);
+      void send(dispatcher);
+      await jest.advanceTimersByTimeAsync(0);
+      const shutdown = closedFlag(dispatcher);
+      // The clock passes the deadline while both shutdown timers are starved.
+      const clock = jest
+        .spyOn(performance, 'now')
+        .mockReturnValue(performance.now() + 5000);
+      try {
+        late.reject(new Error('Settled late.'));
+        // Microtasks only: no timer may run.
+        for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+        expect(signals.map((signal) => signal.aborted)).toEqual([true, true]);
+        expect(shutdown.closed).toBe(true);
+        expect(abandoned.mock.calls).toEqual([
+          [['core.chat.message.send', 'core.chat.message.send']],
+        ]);
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it('frees the slot of a deadline-aborted call whose handler never settles, so shutdown drains at once and reports it', async () => {
+      jest.useFakeTimers();
+      const handlerSignals: AbortSignal[] = [];
+      const abandoned = jest.fn();
+      const dispatcher = createChatSendDispatcher(
+        (_params, context) => {
+          handlerSignals.push(context.signal);
+          return new Promise<never>(() => {});
+        },
+        { shutdownTimeoutMs: 60_000, onShutdownAbandoned: abandoned },
+      );
+      const sent = send(
+        dispatcher,
+        undefined,
+        new Date(Date.now() + 1_000).toISOString(),
+      );
+      await jest.advanceTimersByTimeAsync(1_000);
+      await expect(sent).rejects.toMatchObject({
+        payload: { kind: 'deadline_exceeded' },
+      });
+      expect(handlerSignals.map((signal) => signal.aborted)).toEqual([true]);
+      const shutdown = closedFlag(dispatcher);
+      await jest.advanceTimersByTimeAsync(0);
+      expect(shutdown.closed).toBe(true);
+      // Not waited for, but still reported: its handler never stopped.
+      expect(abandoned.mock.calls).toEqual([[['core.chat.message.send']]]);
+    });
+
+    it('does not report a drained query whose deadline passes during shutdown', async () => {
+      jest.useFakeTimers();
+      const abandoned = jest.fn();
+      const dispatcher = createCanopyDispatcher({
+        profile: 'worker',
+        definitions: {
+          queries: {
+            'worker.filesystem.roots.list':
+              WORKER_QUERY_DEFINITIONS['worker.filesystem.roots.list'],
+          },
+          instructions: {},
+          streams: {},
+        },
+        handlers: {
+          queries: {
+            // Stops on its abort, a little after the deadline answer is due.
+            'worker.filesystem.roots.list': (_params, context) =>
+              new Promise<never>((_resolve, reject) => {
+                context.signal.addEventListener('abort', () => {
+                  setTimeout(() => reject(new Error('Stopped.')), 10);
+                });
+              }),
+          },
+          instructions: {},
+          streams: {},
+        },
+        drainOnAbort: new Set(['worker.filesystem.roots.list']),
+        shutdownTimeoutMs: 60_000,
+        onShutdownAbandoned: abandoned,
+      });
+      const listed = dispatcher.query(
+        'worker.filesystem.roots.list',
+        rootsParams,
+        {
+          caller,
+          metadata: { deadlineAt: new Date(Date.now() + 1_000).toISOString() },
+        },
+      );
+      listed.catch((): void => undefined);
+      await jest.advanceTimersByTimeAsync(0);
+      const shutdown = closedFlag(dispatcher);
+      await jest.advanceTimersByTimeAsync(1_000);
+      expect(shutdown.closed).toBe(false);
+      await jest.advanceTimersByTimeAsync(10);
+      await expect(listed).rejects.toMatchObject({
+        payload: { kind: 'deadline_exceeded' },
+      });
+      expect(shutdown.closed).toBe(true);
+      expect(abandoned).not.toHaveBeenCalled();
+    });
+
+    it('keeps a caller-aborted call active, so shutdown waits for its handler to stop', async () => {
+      jest.useFakeTimers();
+      const late = deferred<never>();
+      const abandoned = jest.fn();
+      const controller = new AbortController();
+      const dispatcher = createChatSendDispatcher(() => late.promise, {
+        shutdownTimeoutMs: 4000,
+        onShutdownAbandoned: abandoned,
+      });
+      const sent = send(dispatcher, controller.signal);
+      await jest.advanceTimersByTimeAsync(0);
+      controller.abort();
+      await expect(sent).rejects.toMatchObject({
+        payload: { kind: 'cancelled' },
+      });
+      const shutdown = closedFlag(dispatcher);
+      await jest.advanceTimersByTimeAsync(1000);
+      expect(shutdown.closed).toBe(false);
+      late.reject(new Error('Stopped late.'));
+      await jest.advanceTimersByTimeAsync(0);
+      expect(shutdown.closed).toBe(true);
+      expect(abandoned).not.toHaveBeenCalled();
     });
   });
 
@@ -1733,6 +1990,85 @@ describe('cloud speech availability through the core boundary (CAN-9879)', () =>
       ),
     ).resolves.toEqual({ available: true });
     expect(available).toHaveBeenCalledTimes(1);
+    await dispatcher.shutdown();
+  });
+});
+
+describe('speech model status while an install finishes (CAN-9909)', () => {
+  it('answers installed, never notInstalled, for a status read the install commits under', async () => {
+    let installedId: string | null = null;
+    const download = deferred<void>();
+    const heldRead = deferred<void>();
+    let holdNextRead = false;
+    const host: CoreDictationHost = {
+      supported: () => true,
+      sourceConfigured: () => true,
+      isInstalled: async (entry) => {
+        const answer = installedId === entry.id;
+        if (holdNextRead) {
+          holdNextRead = false;
+          await heldRead.promise;
+        }
+        return answer;
+      },
+      installedModelIds: () =>
+        Promise.resolve(installedId ? [installedId] : []),
+      storedModelIds: () => Promise.resolve(installedId ? [installedId] : []),
+      install: async (entry) => {
+        await download.promise;
+        installedId = entry.id;
+      },
+      remove: () => Promise.resolve(),
+    };
+    const dictation = createCoreDictationHandlers(host);
+    const dispatcher = createCanopyDispatcher({
+      profile: 'core',
+      definitions: {
+        queries: canopyCore.DICTATION_QUERY_DEFINITIONS,
+        instructions: canopyCore.DICTATION_INSTRUCTION_DEFINITIONS,
+        streams: {},
+      },
+      handlers: {
+        queries: dictation.queries,
+        instructions: dictation.instructions,
+        streams: {},
+      },
+    });
+    const settings = {
+      caller: {
+        ...caller,
+        grants: [
+          canopyCore.DICTATION_GRANTS.read,
+          canopyCore.DICTATION_GRANTS.write,
+        ],
+      },
+    };
+    await expect(
+      dispatcher.instruction(
+        'core.dictation.model.install',
+        { trigger: 'user' },
+        settings,
+      ),
+    ).resolves.toMatchObject({ state: 'downloading' });
+
+    // Settings polls: the read sees the model missing, then waits while the
+    // install verifies, commits its marker and clears its job.
+    holdNextRead = true;
+    const polled = dispatcher.query(
+      'core.dictation.model.status.get',
+      {},
+      settings,
+    );
+    download.resolve();
+    await dictation.idle();
+    heldRead.resolve();
+
+    await expect(polled).resolves.toMatchObject({
+      state: 'installed',
+      progress: null,
+      failure: null,
+      extraFilesStored: false,
+    });
     await dispatcher.shutdown();
   });
 });

@@ -248,6 +248,12 @@ export type PlatformPermissionCause =
   | 'foreign_trustee'
   /** Another account owns the path. */
   | 'foreign_owner'
+  /**
+   * BUILTIN\Administrators owns the path, as an elevated run on Windows Server
+   * leaves it (CAN-10357). Refused like `foreign_owner`; the repair is a
+   * one-time change of owner (packages/core-platform/README.md).
+   */
+  | 'elevated_default_owner'
   /** A null DACL grants everyone access (Windows). */
   | 'null_dacl'
   /** Mode bits grant the group or others access (POSIX). */

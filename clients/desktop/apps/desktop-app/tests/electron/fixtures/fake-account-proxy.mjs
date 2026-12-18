@@ -11,6 +11,12 @@
 // session id on one ready account, forwards the request to the upstream model
 // server, and names the account in `X-CPA-TRACE-ID`.
 //
+// Model prefixes work as in CLIProxyAPI 8.1.22 with `force-model-prefix`
+// off (CAN-10365): a request for `<prefix>/<model>` is served only by the
+// credential with that prefix, which receives `<model>`; unprefixed requests
+// keep using every ready account. `GET /credentials/models` lists a sign-in's
+// models (prefixed copies too) and `PATCH /credentials/fields` sets its prefix.
+//
 // With `state.codexModels`, it also answers `GET /v1/models?client_version=`
 // with that Codex `/models` wire catalog, as CLIProxyAPI does for Codex
 // clients (CAN-4302).
@@ -95,9 +101,33 @@ export function defaultFakeProxyState(now = Date.now()) {
           },
         ],
       },
-      routing: { strategy: 'round-robin', 'session-affinity': true },
+      routing: {
+        strategy: 'round-robin',
+        'session-affinity': true,
+        'force-model-prefix': false,
+      },
     },
   };
+}
+
+/** The models the fake publishes for each Claude credential. */
+const FAKE_CLAUDE_MODELS = [
+  'claude-sonnet-5-5',
+  'claude-sonnet-5',
+  'claude-opus-5-5',
+];
+
+/** The ready Claude credentials with `prefix`, by auth index. */
+function prefixOwners(state, prefix) {
+  const files = state.files
+    .filter((file) => file.provider === 'claude' && file.prefix === prefix)
+    .map((file) => file.auth_index);
+  const keys = (state.config['api-keys']?.claude ?? []).flatMap((group) =>
+    group.keys
+      .filter((key) => (key.prefix ?? group.prefix) === prefix)
+      .map((key) => key.auth_index),
+  );
+  return [...files, ...keys];
 }
 
 /**
@@ -172,7 +202,8 @@ export async function startFakeAccountProxy(options = {}) {
   let nextAccount = 0;
   let requestCount = 0;
 
-  const serveModelRequest = (req, res, url, raw) => {
+  const serveModelRequest = (req, res, url, received) => {
+    let raw = received;
     const clientKeys = state.config.access?.['api-keys'] ?? [];
     const presented =
       req.headers['x-api-key'] ??
@@ -180,11 +211,47 @@ export async function startFakeAccountProxy(options = {}) {
     const ready = readyClaudeAccounts(state);
     const sessionId =
       req.headers['x-session-id'] ?? req.headers['x-claude-code-session-id'];
-    let authIndex = sessionId ? sessionAccounts.get(sessionId) : undefined;
-    if (!authIndex || !ready.includes(authIndex)) {
-      authIndex = ready[nextAccount % ready.length];
-      nextAccount += 1;
-      if (sessionId) sessionAccounts.set(sessionId, authIndex);
+    let requestedModel = null;
+    try {
+      requestedModel = JSON.parse(raw).model ?? null;
+    } catch {
+      requestedModel = null;
+    }
+    const slash =
+      typeof requestedModel === 'string' ? requestedModel.indexOf('/') : -1;
+    let authIndex;
+    if (slash > 0) {
+      // A prefixed route: only that prefix's credentials, never affinity.
+      const owners = prefixOwners(state, requestedModel.slice(0, slash)).filter(
+        (owner) => ready.includes(owner),
+      );
+      if (owners.length === 0) {
+        res.writeHead(400, {
+          'content-type': 'application/json',
+          'x-cpa-version': version,
+        });
+        res.end(
+          JSON.stringify({
+            type: 'error',
+            error: {
+              type: 'invalid_request_error',
+              message: `unknown provider for model ${requestedModel}`,
+            },
+          }),
+        );
+        return;
+      }
+      authIndex = owners[0];
+      const payload = JSON.parse(raw);
+      payload.model = requestedModel.slice(slash + 1);
+      raw = JSON.stringify(payload);
+    } else {
+      authIndex = sessionId ? sessionAccounts.get(sessionId) : undefined;
+      if (!authIndex || !ready.includes(authIndex)) {
+        authIndex = ready[nextAccount % ready.length];
+        nextAccount += 1;
+        if (sessionId) sessionAccounts.set(sessionId, authIndex);
+      }
     }
     modelRequests.push({
       path: url.pathname + url.search,
@@ -192,6 +259,7 @@ export async function startFakeAccountProxy(options = {}) {
       sessionId: req.headers['x-session-id'] ?? null,
       parentSessionId: req.headers['x-parent-session-id'] ?? null,
       claudeSessionId: req.headers['x-claude-code-session-id'] ?? null,
+      requestedModel,
       canopyHeaders: Object.keys(req.headers).filter((name) =>
         name.startsWith('x-canopy-'),
       ),
@@ -392,6 +460,29 @@ export async function startFakeAccountProxy(options = {}) {
       }
       if (req.method === 'GET' && path === '/config') {
         send(200, state.config);
+        return;
+      }
+      if (req.method === 'GET' && path === '/credentials/models') {
+        const file = state.files.find(
+          (entry) => entry.name === url.searchParams.get('name'),
+        );
+        const base = file?.provider === 'claude' ? FAKE_CLAUDE_MODELS : [];
+        send(200, {
+          models: [
+            ...base,
+            ...(file?.prefix ? base.map((id) => `${file.prefix}/${id}`) : []),
+          ].map((id) => ({ id })),
+        });
+        return;
+      }
+      if (req.method === 'PATCH' && path === '/credentials/fields') {
+        const file = state.files.find((entry) => entry.name === body?.name);
+        if (!file) {
+          send(404, { error: 'auth file not found' });
+          return;
+        }
+        if (typeof body.prefix === 'string') file.prefix = body.prefix;
+        send(200, { status: 'ok' });
         return;
       }
       if (path === '/config/access/api-keys') {

@@ -26,6 +26,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
+import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import { execFileSync } from 'node:child_process';
 import * as childProcess from 'node:child_process';
 import type * as FsPromises from 'node:fs/promises';
@@ -186,6 +187,10 @@ let mockBeforeOpen: (() => Promise<void>) | undefined;
 let mockAfterFirstRead: (() => void) | undefined;
 // CAN-8752: a test can grow a file once its size has been taken.
 let mockAfterStat: (() => void) | undefined;
+// CAN-10386: a test can learn when the real open settles, and answer the
+// next readlink (the Linux /proc/self/fd recheck) itself.
+let mockAfterOpen: (() => void) | undefined;
+let mockReadlink: ((path: string) => Promise<string>) | undefined;
 jest.mock('node:fs/promises', () => {
   const actual = jest.requireActual<typeof FsPromises>('node:fs/promises');
   const realpath = (
@@ -201,7 +206,9 @@ jest.mock('node:fs/promises', () => {
     const before = mockBeforeOpen;
     mockBeforeOpen = undefined;
     await before?.();
-    const handle = await actual.open(...args);
+    const settled = mockAfterOpen;
+    mockAfterOpen = undefined;
+    const handle = await actual.open(...args).finally(() => settled?.());
     const grow = mockAfterStat;
     mockAfterStat = undefined;
     if (grow) {
@@ -228,7 +235,14 @@ jest.mock('node:fs/promises', () => {
     }
     return handle;
   };
-  return { ...actual, realpath, open };
+  const readlink = (
+    ...args: Parameters<typeof actual.readlink>
+  ): ReturnType<typeof actual.readlink> => {
+    const answer = mockReadlink;
+    mockReadlink = undefined;
+    return answer ? answer(String(args[0])) : actual.readlink(...args);
+  };
+  return { ...actual, realpath, open, readlink };
 });
 
 // CAN-8378 (CAN-9488): a pass-through, so the 'cancelled Git reads' rows can
@@ -1356,7 +1370,8 @@ describe("takes a transcript's tool-use ids, such as __proto__ or constructor, a
         );
       if (!outside) throw new Error('No folder outside the temp folders');
       base = mkdtempSync(join(outside, '.can9017-'));
-      mkdirSync(join(base, 'real'));
+      // Modes set, not left to the umask: the confined open checks them.
+      mkdirSync(join(base, 'real'), { mode: 0o755 });
       // Named through a link, as a person may set it: compared on its real path.
       symlinkSync(join(base, 'real'), join(base, 'named'));
       configured = join(base, 'named');
@@ -1367,7 +1382,7 @@ describe("takes a transcript's tool-use ids, such as __proto__ or constructor, a
         'project',
         'tasks',
       );
-      mkdirSync(tasks, { recursive: true });
+      mkdirSync(tasks, { recursive: true, mode: 0o755 });
       output = join(tasks, 'task-1.output');
       writeFileSync(output, 'line one\nline two\n');
     });
@@ -1448,6 +1463,70 @@ describe("takes a transcript's tool-use ids, such as __proto__ or constructor, a
       expect(await outcome(join(tasks, 'chained.output'))).toBe(
         'input.not_accepted',
       );
+    });
+
+    // CAN-10386, the one narrowing: the confined open holds this folder as
+    // the by-id read always has, so a named folder its group or others can
+    // write, where an entry could be swapped, now reads nothing.
+    it('reads nothing there when others can write the folder it names (CAN-10386)', async () => {
+      process.env.CLAUDE_CODE_TMPDIR = configured;
+      chmodSync(join(base, 'real'), 0o775);
+      expect(await readOutput(output)).toEqual({ lines: [], truncated: false });
+      chmodSync(join(base, 'real'), 0o755);
+      expect(await readOutput(output)).toMatchObject({
+        lines: ['line one', 'line two'],
+      });
+    });
+
+    // CAN-10386: a named folder inside /tmp holds its files on its own, so
+    // a folder above it that others can write doesn't make them unreadable.
+    it('reads the folder it names inside /tmp below a folder others can write (CAN-10386)', async () => {
+      const shared = mkdtempSync(join('/tmp', 'can10386-named-'));
+      try {
+        // Sticky, as /tmp is: others can add entries but not rename this one.
+        chmodSync(shared, 0o1777);
+        const tasks = join(
+          shared,
+          `claude-${process.getuid?.() ?? 0}`,
+          'project',
+          'tasks',
+        );
+        mkdirSync(tasks, { recursive: true, mode: 0o755 });
+        writeFileSync(join(tasks, 'task-1.output'), 'named\n');
+        process.env.CLAUDE_CODE_TMPDIR = shared;
+        expect(await readOutput(join(tasks, 'task-1.output'))).toEqual({
+          lines: ['named'],
+          truncated: false,
+        });
+      } finally {
+        rmSync(shared, { recursive: true, force: true });
+      }
+    });
+
+    // CAN-10386: but only while every folder from /tmp down to it stays in
+    // place; below a folder others can write that isn't sticky, one could
+    // be swapped while the file opens.
+    it('reads nothing from the folder it names inside /tmp below a folder others can rename in (CAN-10386)', async () => {
+      const shared = mkdtempSync(join('/tmp', 'can10386-open-'));
+      try {
+        const named = join(shared, 'mine');
+        const tasks = join(
+          named,
+          `claude-${process.getuid?.() ?? 0}`,
+          'project',
+          'tasks',
+        );
+        mkdirSync(tasks, { recursive: true, mode: 0o755 });
+        writeFileSync(join(tasks, 'task-1.output'), 'named\n');
+        chmodSync(shared, 0o777);
+        process.env.CLAUDE_CODE_TMPDIR = named;
+        expect(await readOutput(join(tasks, 'task-1.output'))).toEqual({
+          lines: [],
+          truncated: false,
+        });
+      } finally {
+        rmSync(shared, { recursive: true, force: true });
+      }
     });
 
     it("refuses a paired computer's window the folder", async () => {
@@ -2123,6 +2202,7 @@ describe("refuses another computer's window background output by path (CAN-9010)
       readFullOutput: async ({ outputFile }) =>
         readActivityOutputTail(
           (await resolveActivityOutputPath(outputFile, null)).path,
+          { os: hostOperatingSystem() },
         ),
     }).handlers.queries;
     query.mockImplementation((operation: string, params: unknown) =>
@@ -2249,6 +2329,116 @@ it('streams background output across polls with no empty row after each poll (CA
   }
 });
 
+// CAN-10386: each poll opens the output file confined, as the file checked,
+// so a folder swapped for a link between a poll's check and its open is not
+// followed; polling reads on once the folder is back.
+(process.getuid === undefined ? it.skip : it)(
+  'polls nothing through a folder swapped for a link just before the open (CAN-10386)',
+  async () => {
+    const start = mockHandlers.get(IPC_CHANNELS.activityStartOutputPolling);
+    const stop = mockHandlers.get(IPC_CHANNELS.activityStopOutputPolling);
+    if (!start || !stop) throw new Error('Output handlers were not registered');
+    const pushes = jest.spyOn(windowSend, 'sendToAllWindows');
+    const base = mkdtempSync(join(tmpdir(), 'can10386-poll-'));
+    const folder = join(base, 'tasks');
+    const elsewhere = join(base, 'elsewhere');
+    mkdirSync(folder, { mode: 0o700 });
+    mkdirSync(elsewhere, { mode: 0o700 });
+    const outputFile = join(folder, 'task.output');
+    writeFileSync(join(elsewhere, 'task.output'), 'one\nevil\n');
+    const request = {
+      projectId: 'project',
+      worktreeId: 'worktree',
+      chatId: 'chat',
+      taskId: 'poll-swap',
+      outputFile,
+    };
+    const pushed = (): string[] =>
+      pushes.mock.calls
+        .filter(([channel]) => channel === IPC_CHANNELS.activityBgProcessOutput)
+        .flatMap(([, event]): string[] => {
+          const lines: unknown = Reflect.get(Object(event), 'lines');
+          return Array.isArray(lines)
+            ? lines.filter((line): line is string => typeof line === 'string')
+            : [];
+        });
+    const until = async (done: () => boolean): Promise<void> => {
+      for (let turn = 0; turn < 200 && !done(); turn += 1)
+        await new Promise((resolve) => setTimeout(resolve, 50));
+    };
+    let swapped = false;
+    try {
+      writeFileSync(outputFile, 'one\n');
+      await start({}, request);
+      await until(() => pushed().includes('one'));
+      // The file grows, and the next poll's open finds its folder swapped.
+      writeFileSync(outputFile, 'one\nmine\n');
+      let opened = false;
+      mockBeforeOpen = (): Promise<void> => {
+        renameSync(folder, `${folder}-before`);
+        symlinkSync(elsewhere, folder);
+        swapped = true;
+        return Promise.resolve();
+      };
+      // The swapped poll's open has settled before the folder comes back.
+      mockAfterOpen = (): void => {
+        opened = true;
+      };
+      await until(() => swapped && opened);
+      rmSync(folder);
+      renameSync(`${folder}-before`, folder);
+      await until(() => pushed().includes('mine') || pushed().includes('evil'));
+      expect(pushed()).toEqual(['one', 'mine']);
+    } finally {
+      mockBeforeOpen = undefined;
+      await stop({}, request);
+      pushes.mockRestore();
+      rmSync(base, { recursive: true, force: true });
+    }
+  },
+);
+
+// CAN-10386: a window may name the output file relative to this process's
+// folder; each poll opens it as checked, made absolute, while its events
+// still name it as sent.
+it('polls an output file named relative to this process (CAN-10386)', async () => {
+  const start = mockHandlers.get(IPC_CHANNELS.activityStartOutputPolling);
+  const stop = mockHandlers.get(IPC_CHANNELS.activityStopOutputPolling);
+  if (!start || !stop) throw new Error('Output handlers were not registered');
+  const pushes = jest.spyOn(windowSend, 'sendToAllWindows');
+  const folder = mkdtempSync(join(tmpdir(), 'can10386-relative-'));
+  writeFileSync(join(folder, 'task.output'), 'one\ntwo\n');
+  const was = process.cwd();
+  const request = {
+    projectId: 'project',
+    worktreeId: 'worktree',
+    chatId: 'chat',
+    taskId: 'poll-relative',
+    outputFile: 'task.output',
+  };
+  const events = (): unknown[] =>
+    pushes.mock.calls
+      .filter(([channel]) => channel === IPC_CHANNELS.activityBgProcessOutput)
+      .map(([, event]) => event);
+  try {
+    process.chdir(folder);
+    await start({}, request);
+    for (let turn = 0; turn < 200 && events().length === 0; turn += 1)
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    const sent = events();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({
+      outputFile: 'task.output',
+      lines: ['one', 'two'],
+    });
+  } finally {
+    process.chdir(was);
+    await stop({}, request);
+    pushes.mockRestore();
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
 // CAN-8752: a background task's recorded output file is read only as the
 // regular file it is, inside a temp folder or an output root.
 (process.getuid === undefined ? describe.skip : describe)(
@@ -2265,6 +2455,7 @@ it('streams background output across polls with no empty row after each poll (CA
     });
     afterEach(() => {
       mockBeforeOpen = undefined;
+      mockReadlink = undefined;
       rmSync(folder, { recursive: true, force: true });
     });
 
@@ -2369,6 +2560,100 @@ it('streams background output across polls with no empty row after each poll (CA
         return Promise.resolve();
       };
       expect(await read(output, undefined, true)).toBeNull();
+    });
+
+    it('refuses, as a path refusal, a file that turns into a link at the full read open (CAN-10386)', async () => {
+      const output = join(folder, 'task-1.output');
+      writeFileSync(output, 'line one\n');
+      writeFileSync(join(folder, 'elsewhere.output'), 'elsewhere\n');
+      mockBeforeOpen = (): Promise<void> => {
+        rmSync(output);
+        symlinkSync(join(folder, 'elsewhere.output'), output);
+        return Promise.resolve();
+      };
+      await expect(
+        readActivityOutputTail(output, { os: hostOperatingSystem() }),
+      ).rejects.toThrow('outputFile must be under a temp directory');
+    });
+
+    // On Linux the open file's /proc/self/fd link must be the path checked.
+    // One removed since the open is named "<path> (deleted)": a file that's
+    // simply gone rejects as missing, while a link anywhere else is refused
+    // (CAN-10386). The link is answered here, so this runs on any host.
+    it('reads a file removed after its Linux open as gone, and refuses a descriptor elsewhere (CAN-10386)', async () => {
+      const output = join(folder, 'task-1.output');
+      writeFileSync(output, 'line one\n');
+      const resolved = join(realpathSync(folder), 'task-1.output');
+      mockReadlink = (): Promise<string> => {
+        rmSync(output);
+        return Promise.resolve(`${resolved} (deleted)`);
+      };
+      await expect(
+        readActivityOutputTail(output, { os: 'linux' }),
+      ).rejects.toMatchObject({ code: 'ENOENT' });
+      // Gone from the path, but the descriptor names another file: refused.
+      writeFileSync(output, 'line one\n');
+      mockReadlink = (): Promise<string> => {
+        rmSync(output);
+        return Promise.resolve(
+          join(realpathSync(tmpdir()), 'elsewhere.output'),
+        );
+      };
+      await expect(
+        readActivityOutputTail(output, { os: 'linux' }),
+      ).rejects.toThrow('outputFile must be under a temp directory');
+    });
+
+    // A temp folder others can write in without the sticky bit doesn't keep
+    // its entries in place, so a file directly in it isn't read (CAN-10386).
+    // os.tmpdir() reads the real environment, not this test's copy, so the
+    // real module's is stubbed for the one read.
+    it('refuses a file directly in a temp folder others can write in that is not sticky (CAN-10386)', async () => {
+      const loose = mkdtempSync(join(process.cwd(), '.can10386-loose-'));
+      chmodSync(loose, 0o777);
+      writeFileSync(join(loose, 'task-1.output'), 'secret\n');
+      const temp = jest
+        .spyOn(
+          jest.requireActual<{ tmpdir: () => string }>('node:os'),
+          'tmpdir',
+        )
+        .mockReturnValue(loose);
+      try {
+        await expect(
+          readActivityOutputTail(join(loose, 'task-1.output'), {
+            os: hostOperatingSystem(),
+          }),
+        ).rejects.toThrow('outputFile must be under a temp directory');
+      } finally {
+        temp.mockRestore();
+        rmSync(loose, { recursive: true, force: true });
+      }
+    });
+
+    // Nor is one in a private temp folder below a folder others can rename
+    // entries in: the temp folder itself could be swapped (CAN-10386).
+    it('refuses a file in a private temp folder below a folder others can rename entries in (CAN-10386)', async () => {
+      const above = mkdtempSync(join(process.cwd(), '.can10386-above-'));
+      const inner = join(above, 'tmp');
+      mkdirSync(inner, { mode: 0o700 });
+      chmodSync(above, 0o777);
+      writeFileSync(join(inner, 'task-1.output'), 'secret\n');
+      const temp = jest
+        .spyOn(
+          jest.requireActual<{ tmpdir: () => string }>('node:os'),
+          'tmpdir',
+        )
+        .mockReturnValue(inner);
+      try {
+        await expect(
+          readActivityOutputTail(join(inner, 'task-1.output'), {
+            os: hostOperatingSystem(),
+          }),
+        ).rejects.toThrow('outputFile must be under a temp directory');
+      } finally {
+        temp.mockRestore();
+        rmSync(above, { recursive: true, force: true });
+      }
     });
   },
 );

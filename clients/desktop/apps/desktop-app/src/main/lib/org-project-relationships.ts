@@ -1,32 +1,13 @@
 import type { OrgProjectSummary } from '@canopy/protocol/org-projects';
-import { computeRelationships } from '@canopy/core-runtime/node/org-projects/links-service';
+import { computeRelationships } from '@canopy/core-runtime/node/org-projects/relationships';
 
 // The same-repository rule moved to core-runtime with the daemon's org project
 // links (CAN-10302); main's folder inspection and materialization still use it.
 export {
   computeRelationships,
   type PersonalRepository,
-} from '@canopy/core-runtime/node/org-projects/links-service';
-
-/**
- * A project whose repository a member's multi-repo project may gather
- * (CAN-3532), which is what the server accepts: an ACTIVE, usable,
- * organization-visible, single-repository local code project.
- */
-export function holdsOrganizationRepository(
-  project: OrgProjectSummary,
-): boolean {
-  return (
-    project.state === 'ACTIVE' &&
-    project.capabilities.use &&
-    project.kind === 'CODE' &&
-    project.location === 'LOCAL' &&
-    project.purpose !== 'default-chats' &&
-    project.visibility !== 'private' &&
-    project.topology !== 'multi-repo' &&
-    project.repository !== null
-  );
-}
+} from '@canopy/core-runtime/node/org-projects/relationships';
+export { holdsOrganizationRepository } from '@canopy/core-runtime/node/org-projects/folder-inspection';
 
 /** One organization's catalog; `null` when it has never been fetched. */
 export interface OrganizationCatalog {

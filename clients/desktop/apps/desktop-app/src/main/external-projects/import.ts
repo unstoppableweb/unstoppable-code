@@ -887,12 +887,12 @@ async function importChats(args: {
   }
 
   // Keep the cycle-breaking state-service dependency local to final commit,
-  // matching session transfer.
-  const { getChatStateService } =
-    await import('../services/chat-state-service');
-  await getChatStateService()
-    .flushScope(workspace.id, destination.worktreeId)
-    .catch(() => undefined);
+  // matching session transfer. The flush never rejects (CAN-9909 Z-P0): the
+  // tabs above already landed, so the outcome must reach the session ledger
+  // or a Retry would import these chats a second time.
+  const { flushChatScopeIfAdmitted } =
+    await import('../lib/admitted-chat-state-guards');
+  await flushChatScopeIfAdmitted(workspace.id, destination.worktreeId);
 
   // Deliberately no post-create setup: the setup script comes from
   // repository-controlled configuration, and a bulk import is accepted for

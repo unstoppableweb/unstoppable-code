@@ -17,6 +17,7 @@ import type {
 } from '../runtime/types';
 import {
   createCanopyRuntime,
+  reportAbandonedAfter,
   type CanopyRuntime,
   type CanopyRuntimeIdentity,
   type CreateCanopyRuntimeOptions,
@@ -129,7 +130,10 @@ export interface CreateRuntimeProfileGraphOptions {
   /** Shared with a host journal's cursors; see `CreateCanopyRuntimeOptions`. */
   daemonEpoch?: string;
   modules: readonly RuntimeModule[];
-  /** Per shutdown phase; phase 3 must outlast `shutdownTimeoutMs`. */
+  /**
+   * Per shutdown phase; phase 3 must outlast `shutdownTimeoutMs` once per
+   * dispatcher it closes (core then worker). The abort grace sits inside it.
+   */
   phaseDeadlineMs: number;
   /** A core's service start timings; see `CreateCanopyRuntimeOptions`. */
   onServiceStart?: (name: string, durationMs: number) => void;
@@ -430,6 +434,7 @@ function createWorkerRuntime(
   const operations = createOperationRegistry({ profile, definitions, owners });
   const container = createServiceContainer({ profile, services });
   const { shutdownTimeoutMs } = options;
+  const abandoned = new Set<string>();
   const receipts = executorReceiptsFor(definitions.instructions, options);
   serveOperationReceipts(options, state, receipts, definitions.instructions);
   const dispatcher = createCanopyDispatcher({
@@ -441,6 +446,9 @@ function createWorkerRuntime(
     },
     shutdownTimeoutMs,
     ...(options.drainedQueries && { drainOnAbort: options.drainedQueries }),
+    onShutdownAbandoned: (operations) => {
+      for (const operation of operations) abandoned.add(operation);
+    },
   });
   const phase = (
     id: ShutdownPhase['id'],
@@ -455,7 +463,9 @@ function createWorkerRuntime(
         try {
           await Promise.race([dispatcher.shutdown(), untilAborted(signal)]);
         } finally {
-          await container.stopPhase(3, signal);
+          await reportAbandonedAfter(abandoned, () =>
+            container.stopPhase(3, signal),
+          );
         }
       }),
       phase(4, 'stop-schedulers', (signal) => container.stopPhase(4, signal)),
@@ -686,6 +696,7 @@ function supervisedInstructions(
 function bindBundledWorker(
   options: CreateRuntimeProfileGraphOptions,
   state: OperationReceiptState,
+  onShutdownAbandoned: (operations: readonly string[]) => void,
 ): {
   handlers: RuntimeModuleHandlers;
   worker: CanopyDispatcher | null;
@@ -728,6 +739,7 @@ function bindBundledWorker(
     },
     shutdownTimeoutMs: options.shutdownTimeoutMs,
     ...(options.drainedQueries && { drainOnAbort: options.drainedQueries }),
+    onShutdownAbandoned,
   });
   const binding = createInProcessWorkerBinding({
     dispatcher: worker,
@@ -850,7 +862,7 @@ export function createRuntimeProfileGraph(
         worker,
         transport,
         close: closeBinding,
-      } = bindBundledWorker(options, state);
+      } = bindBundledWorker(options, state, input.onShutdownAbandoned);
       localWorker = transport;
       // Worker handlers never join this map, so a missing forwarder fails
       // dispatcher validation instead of reaching a worker handler directly.
@@ -868,6 +880,7 @@ export function createRuntimeProfileGraph(
         },
         shutdownTimeoutMs,
         ...(options.drainedQueries && { drainOnAbort: options.drainedQueries }),
+        onShutdownAbandoned: input.onShutdownAbandoned,
       });
       if (worker === null) return bundle;
       const drain = bundle.drainInstructions.bind(bundle);

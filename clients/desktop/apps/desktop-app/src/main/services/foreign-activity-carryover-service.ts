@@ -421,7 +421,7 @@ export class ForeignActivityCarryoverService {
     const generation = this.generation;
     // Lazy local imports avoid a service/execution initialization cycle.
     const [
-      { getChatStateService },
+      { getAdmittedChatStateService },
       { getActivePipelineExecutionHandles },
       { listTrackedShellScripts },
     ] = await Promise.all([
@@ -446,7 +446,11 @@ export class ForeignActivityCarryoverService {
         continue;
       }
       if (operation.source === 'chat' && operation.chatId !== undefined) {
-        const snapshot = await getChatStateService().getState({
+        // CAN-9909 Z-STRT: once the daemon hosts chats main cannot read
+        // this chat's state, so the saved chat operation is not retained.
+        const chatState = getAdmittedChatStateService();
+        if (!chatState) continue;
+        const snapshot = await chatState.getState({
           projectId: operation.workspaceId,
           worktreeId: operation.worktreeId,
         });

@@ -18,9 +18,14 @@
  *   `CopyButton` and Regenerate behind a confirm. The host creates, reads and
  *   removes it (`webhook`); a host without it says the URL is available soon.
  * - Source actions sit in one ghost ⋯ menu, as `DetailMoreMenu` draws it.
+ * - Read-only (`readOnly`, web Remote Control, CAN-10466): a neutral notice
+ *   says where to change them, as read-only Bot settings do; toggles are
+ *   disabled and nothing offers an action. The webhook shows only whether
+ *   its URL is set.
  */
 import {
   Fragment,
+  useCallback,
   useId,
   useRef,
   useState,
@@ -85,6 +90,13 @@ import {
 } from './linear-connection';
 import { SLACK_INTEREST_COPY } from '../../orchestrator/SlackInterestTermsPanel';
 import {
+  thisComputerSetupFailedText,
+  useThisComputerSetup,
+  type BotThisComputerSetupHost,
+  type ThisComputerSetup,
+  type ThisComputerSetupSource,
+} from './this-computer-setup';
+import {
   readLastTriggersTab,
   rememberTriggersTab,
   TRIGGERS_SUB_TABS,
@@ -110,8 +122,6 @@ export interface BotTriggersPanelProps {
    * (the lines then say "its pinned projects").
    */
   readonly repositories: readonly string[];
-  /** The Linear app's user in a workspace: the brand's short name. */
-  readonly linearAppUser: string;
   /**
    * Labels Change label offers besides the Bot's default and its current
    * one (the Linear workspace's, once Linear is connected).
@@ -128,11 +138,27 @@ export interface BotTriggersPanelProps {
    */
   readonly webhook?: BotWebhookHost;
   /**
+   * Sets this computer up for agents in place (CAN-10271). Without it, a
+   * computer that isn't set up only says so.
+   */
+  readonly thisComputer?: BotThisComputerSetupHost;
+  /**
    * The Bot's Slack settings, the first tab (CAN-10305); absent or `null`
    * while Slack isn't shown for this Bot, so there is no Slack tab.
    */
   readonly slack?: ReactNode;
+  /**
+   * Shown but not changed here (CAN-10466): nothing calls `onChange`, and the
+   * host passes no `linear`, `webhook` or `thisComputer`.
+   */
+  readonly readOnly?: BotTriggersReadOnly;
   readonly testIdPrefix: string;
+}
+
+/** What a read-only host knows beyond the triggers themselves. */
+export interface BotTriggersReadOnly {
+  /** Whether the Bot's webhook has a URL; the URL itself isn't shown. */
+  readonly webhookUrlSet: boolean;
 }
 
 /** What a host gives the Webhook tab for the Bot's URL. */
@@ -145,6 +171,11 @@ export interface BotWebhookHost {
   readonly rotate: () => void;
   /** Remove: the URL stops working, then the webhook is removed. */
   readonly remove: () => void;
+  /**
+   * Create URL can't work until this computer is set up for agents: it has
+   * no relay identity, or the last Create was refused for it.
+   */
+  readonly needsComputerSetup: boolean;
 }
 
 const SOURCE_GLYPHS = {
@@ -179,7 +210,21 @@ export function BotTriggersPanel(props: BotTriggersPanelProps): JSX.Element {
     (option) => option !== 'slack' || slack !== null,
   );
   const [removing, setRemoving] = useState<BotTriggerSource | null>(null);
-  const setUp = tab !== 'slack' && triggers !== null && triggers[tab] !== null;
+  // Once this computer is set up, Linear reads its computers again (both
+  // tabs use that read), and the webhook does what was asked: Create URL, or
+  // the Regenerate that was refused.
+  const { linear, webhook } = props;
+  const onSetUp = useCallback(
+    (source: ThisComputerSetupSource): void => {
+      linear?.retry();
+      if (source === 'webhook') webhook?.rotate();
+    },
+    [linear, webhook],
+  );
+  const computerSetup = useThisComputerSetup(props.thisComputer, onSetUp);
+  const readOnly = props.readOnly !== undefined;
+  const setUp =
+    !readOnly && tab !== 'slack' && triggers !== null && triggers[tab] !== null;
   useEnsureDefaultLinearLabel(
     props.linear,
     triggers?.linear ?? null,
@@ -208,7 +253,23 @@ export function BotTriggersPanel(props: BotTriggersPanelProps): JSX.Element {
       </DelayedLoadingPlaceholder>
     );
   } else if (triggers[tab] === null) {
-    body = <SetUpSource {...props} source={tab} prefix={prefix} />;
+    body =
+      !readOnly &&
+      tab !== 'github' &&
+      props.thisComputer !== undefined &&
+      needsComputerSetup(props, tab, computerSetup.succeeded) ? (
+        <ComputerSetupState
+          source={tab}
+          setup={computerSetup}
+          appName={props.thisComputer.appName}
+          sourceFailure={
+            tab === 'webhook' ? (props.webhook?.failure ?? null) : null
+          }
+          prefix={prefix}
+        />
+      ) : (
+        <SetUpSource {...props} source={tab} prefix={prefix} />
+      );
   } else {
     body = (
       <SourceSection
@@ -216,6 +277,7 @@ export function BotTriggersPanel(props: BotTriggersPanelProps): JSX.Element {
         triggers={triggers}
         source={tab}
         prefix={prefix}
+        computerSetup={computerSetup}
       />
     );
   }
@@ -257,6 +319,15 @@ export function BotTriggersPanel(props: BotTriggersPanelProps): JSX.Element {
             />
           ) : null}
         </div>
+        {!readOnly || tab === 'slack' ? null : (
+          <Notice
+            intent="neutral"
+            title={COPY.readOnly.title}
+            data-testid={`${prefix}-read-only`}
+          >
+            {COPY.readOnly.body}
+          </Notice>
+        )}
         {failure === null || tab === 'slack' ? null : (
           <Notice
             intent="attention"
@@ -288,6 +359,139 @@ export function BotTriggersPanel(props: BotTriggersPanelProps): JSX.Element {
           confirmTestId={`${prefix}-remove-confirm`}
           cancelTestId={`${prefix}-remove-cancel`}
         />
+      )}
+      {computerSetup.phase.kind !== 'confirming' ||
+      props.thisComputer === undefined ? null : (
+        <ConfirmDialog
+          title={COPY.thisComputer.confirmTitle}
+          message={COPY.thisComputer.confirmBody(
+            props.thisComputer.appName,
+            props.thisComputer.allowsUpdates,
+          )}
+          confirmLabel={COPY.thisComputer.confirm}
+          focusCancel
+          onConfirm={computerSetup.confirm}
+          onCancel={computerSetup.cancel}
+          dataTestId={`${prefix}-computer-setup-dialog`}
+          confirmTestId={`${prefix}-computer-setup-confirm`}
+          cancelTestId={`${prefix}-computer-setup-cancel`}
+        />
+      )}
+    </div>
+  );
+}
+
+/**
+ * Whether a tab stops at "this computer isn't set up for agents" (CAN-10271):
+ * Linear can't name this computer among the person's paired ones; the
+ * webhook can't create its URL for the same reason, or because its host says
+ * so. Only where the host can set this computer up.
+ */
+function needsComputerSetup(
+  { thisComputer, linear, webhook }: BotTriggersPanelProps,
+  source: BotTriggerSource,
+  /** Set up here since: Linear's earlier read no longer counts. */
+  succeeded: boolean,
+): boolean {
+  if (thisComputer === undefined) return false;
+  const notPaired = linear?.state.kind === 'not_paired';
+  if (source === 'linear') return notPaired;
+  if (source === 'webhook')
+    return (
+      webhook !== undefined &&
+      ((notPaired && !succeeded) || webhook.needsComputerSetup)
+    );
+  return false;
+}
+
+/** A set-up source waiting for this computer: the notice above its toggles. */
+function ComputerSetupNotice({
+  source,
+  setup,
+  appName,
+  id,
+}: {
+  readonly source: ThisComputerSetupSource;
+  readonly setup: ThisComputerSetup;
+  readonly appName: string;
+  readonly id: string;
+}): JSX.Element {
+  const { phase } = setup;
+  const failed = phase.kind === 'failed' && phase.source === source;
+  return (
+    <Notice
+      intent="attention"
+      data-testid={`${id}-computer-setup`}
+      actions={
+        <NoticeButton
+          busy={phase.kind === 'running'}
+          busyLabel={COPY.thisComputer.busy}
+          onClick={(): void => setup.start(source)}
+          data-testid={`${id}-computer-setup-start`}
+        >
+          {failed ? COPY.thisComputer.retry : COPY.thisComputer.action}
+        </NoticeButton>
+      }
+      detail={
+        failed ? thisComputerSetupFailedText(phase.reason, appName) : undefined
+      }
+      announceDetail
+    >
+      {COPY.thisComputer.line}
+    </Notice>
+  );
+}
+
+/** A tab that waits for this computer: one line and one button. */
+function ComputerSetupState({
+  source,
+  setup,
+  appName,
+  sourceFailure,
+  prefix,
+}: {
+  readonly source: ThisComputerSetupSource;
+  readonly setup: ThisComputerSetup;
+  readonly appName: string;
+  /** Why the source's own step (the webhook's Create) last failed. */
+  readonly sourceFailure: string | null;
+  readonly prefix: string;
+}): JSX.Element {
+  const { phase } = setup;
+  const failed = phase.kind === 'failed' && phase.source === source;
+  const failure = failed
+    ? thisComputerSetupFailedText(phase.reason, appName)
+    : sourceFailure;
+  return (
+    <div className="flex min-h-64 flex-col items-center justify-center gap-4">
+      <EmptyState
+        testId={`${prefix}-${source}-computer-setup`}
+        art={SOURCE_GLYPHS[source]}
+        title={COPY.notSetUp[source]}
+        subtitle={COPY.thisComputer.line}
+        inset="none"
+        action={
+          <Button
+            variant="primary"
+            size="compact"
+            loading={phase.kind === 'running'}
+            loadingLabel={COPY.thisComputer.busy}
+            disabled={phase.kind === 'running'}
+            onClick={(): void => setup.start(source)}
+            data-testid={`${prefix}-${source}-computer-setup-start`}
+          >
+            {failed ? COPY.thisComputer.retry : COPY.thisComputer.action}
+          </Button>
+        }
+      />
+      {failure === null ? null : (
+        <Notice
+          intent="attention"
+          announcement="assertive"
+          data-testid={`${prefix}-${source}-computer-setup-failure`}
+        >
+          {failure}
+        </Notice>
       )}
     </div>
   );
@@ -336,6 +540,18 @@ function SetUpSource({
   readonly source: BotTriggerSource;
   readonly prefix: string;
 }): JSX.Element {
+  if (rest.readOnly !== undefined)
+    return (
+      <div className="flex min-h-64 flex-col items-center justify-center">
+        <EmptyState
+          testId={`${prefix}-${source}-empty`}
+          art={SOURCE_GLYPHS[source]}
+          title={COPY.notSetUp[source]}
+          subtitle={COPY.readOnly.setUpLine}
+          inset="none"
+        />
+      </div>
+    );
   const linear = source === 'linear' ? rest.linear : undefined;
   if (linear !== undefined && linear.state.kind !== 'ready')
     return (
@@ -344,7 +560,7 @@ function SetUpSource({
           testId={`${prefix}-${source}-empty`}
           art={SOURCE_GLYPHS[source]}
           title={COPY.notSetUp[source]}
-          subtitle={linearStateLine(linear.state, rest.linearAppUser, false)}
+          subtitle={linearStateLine(linear.state, false)}
           inset="none"
           action={
             <LinearConnectAction
@@ -366,7 +582,19 @@ function SetUpSource({
       </div>
     );
   const noPins = source === 'github' && !hasPinnedProjects;
-  const line = noPins ? COPY.setUpLine.githubNoPins : COPY.setUpLine[source];
+  const setUpLine = noPins
+    ? COPY.setUpLine.githubNoPins
+    : COPY.setUpLine[source];
+  // Linear is connected here: say to which workspace (CAN-10234).
+  const line =
+    linear?.state.kind === 'ready' ? (
+      <>
+        <LinearConnectedLine workspaceName={linear.state.workspaceName} />{' '}
+        {setUpLine}
+      </>
+    ) : (
+      setUpLine
+    );
   // Create URL asks the host for the URL; the host saves the webhook with it.
   const createUrl = source === 'webhook' ? webhook : undefined;
   return (
@@ -468,7 +696,7 @@ function RepositoryNames({
 
 function eventLine(
   kind: BotTriggerEventKind,
-  { botName, repositories, linearAppUser }: BotTriggersPanelProps,
+  { botName, repositories }: BotTriggersPanelProps,
   label: string,
   id: string,
 ): ReactNode {
@@ -483,8 +711,8 @@ function eventLine(
       return (
         <>
           Assign an issue to{' '}
-          <CopyText text={linearAppUser} testId={`${id}-chip-assignee`} /> with
-          the <CopyText text={label} testId={`${id}-chip-assign-label`} />{' '}
+          <CopyText text={COPY.linear.appName} testId={`${id}-chip-assignee`} />{' '}
+          with the <CopyText text={label} testId={`${id}-chip-assign-label`} />{' '}
           label, and <span className={REPLAY_MASK_CLASS}>{botName}</span> picks
           it up.
         </>
@@ -546,6 +774,7 @@ function SourceSection(
     readonly source: BotTriggerSource;
     readonly triggers: BotTriggerSettings;
     readonly prefix: string;
+    readonly computerSetup: ThisComputerSetup;
   },
 ): JSX.Element {
   const { source, triggers, botName, onChange, prefix } = props;
@@ -563,13 +792,23 @@ function SourceSection(
           name={COPY.events[kind]}
           line={eventLine(kind, props, label, id)}
           checked={events[kind] === true}
+          disabled={props.readOnly !== undefined}
           onChange={(on): void => {
             const change = botTriggerEventChange(source, kind, on);
             if (change !== null) onChange(change);
           }}
           testId={`${id}-event-${kind}`}
         >
-          {source !== 'webhook' ? null : props.webhook === undefined ? (
+          {source !== 'webhook' ? null : props.readOnly !== undefined ? (
+            <p
+              className="pt-1 text-xs fg-tertiary"
+              data-testid={`${id}-url-read-only`}
+            >
+              {props.readOnly.webhookUrlSet
+                ? COPY.readOnly.webhookUrlSet
+                : COPY.readOnly.webhookUrlNotSet}
+            </p>
+          ) : props.webhook === undefined ? (
             <p
               className="pt-1 text-xs fg-tertiary"
               data-testid={`${id}-available-soon`}
@@ -583,12 +822,40 @@ function SourceSection(
       ))}
     </SettingsRowsSection>
   );
+  // Set up, but this computer isn't: Linear can't reach it, or the
+  // webhook's Regenerate was refused for it.
+  const waitsForComputer =
+    source === 'linear'
+      ? needsComputerSetup(props, 'linear', props.computerSetup.succeeded)
+      : source === 'webhook' && props.webhook?.needsComputerSetup === true;
   if (
-    linear === undefined ||
-    linear.state.kind === 'ready' ||
-    linear.state.kind === 'loading'
+    props.thisComputer !== undefined &&
+    source !== 'github' &&
+    waitsForComputer
   )
-    return section;
+    return (
+      <Stack gap="section">
+        <ComputerSetupNotice
+          source={source}
+          setup={props.computerSetup}
+          appName={props.thisComputer.appName}
+          id={id}
+        />
+        {section}
+      </Stack>
+    );
+  if (linear !== undefined && linear.state.kind === 'ready')
+    return (
+      <Stack gap="section">
+        <LinearConnected
+          linear={linear}
+          workspaceName={linear.state.workspaceName}
+          id={id}
+        />
+        {section}
+      </Stack>
+    );
+  if (linear === undefined || linear.state.kind === 'loading') return section;
   // Set up but not connected here: the toggles stay, with why they don't
   // start the Bot yet and the way to fix it.
   return (
@@ -604,10 +871,81 @@ function SourceSection(
         }
         announceDetail
       >
-        {linearStateLine(linear.state, props.linearAppUser, true)}
+        {linearStateLine(linear.state, true)}
       </Notice>
       {section}
     </Stack>
+  );
+}
+
+/** Where Linear is connected; the workspace's name is masked. */
+function LinearConnectedLine({
+  workspaceName,
+}: {
+  readonly workspaceName: string;
+}): JSX.Element {
+  return workspaceName === '' ? (
+    <>{COPY.linear.connectedAnyWorkspace}</>
+  ) : (
+    <Masked parts={COPY.linear.connectedTo} name={workspaceName} />
+  );
+}
+
+/**
+ * Linear is connected here (CAN-10234): the workspace, and Disconnect after
+ * a confirm. Disconnecting stops Linear for every Bot on this computer.
+ */
+function LinearConnected({
+  linear,
+  workspaceName,
+  id,
+}: {
+  readonly linear: LinearTriggerConnection;
+  readonly workspaceName: string;
+  readonly id: string;
+}): JSX.Element {
+  const [confirming, setConfirming] = useState(false);
+  return (
+    <>
+      <Notice
+        data-testid={`${id}-connected`}
+        actions={
+          <NoticeButton
+            busy={linear.disconnecting}
+            busyLabel={COPY.linear.disconnecting}
+            onClick={(): void => setConfirming(true)}
+            data-testid={`${id}-disconnect`}
+          >
+            {COPY.linear.disconnect}
+          </NoticeButton>
+        }
+        detail={
+          linear.refusal === 'disconnect_failed'
+            ? COPY.linear.refusals.disconnect_failed
+            : undefined
+        }
+        announceDetail
+      >
+        <LinearConnectedLine workspaceName={workspaceName} />
+      </Notice>
+      {confirming ? (
+        <ConfirmDialog
+          title={COPY.linear.disconnectTitle}
+          message={COPY.linear.disconnectBody}
+          confirmLabel={COPY.linear.disconnect}
+          destructive
+          focusCancel
+          onConfirm={(): void => {
+            setConfirming(false);
+            linear.disconnect();
+          }}
+          onCancel={(): void => setConfirming(false)}
+          dataTestId={`${id}-disconnect-dialog`}
+          confirmTestId={`${id}-disconnect-confirm`}
+          cancelTestId={`${id}-disconnect-cancel`}
+        />
+      ) : null}
+    </>
   );
 }
 
@@ -639,7 +977,6 @@ function hasNoHandleOfItsOwn(botName: string): boolean {
 /** The Linear tab's line for a connection that isn't ready. */
 function linearStateLine(
   state: LinearConnectionState,
-  appUser: string,
   setUp: boolean,
 ): ReactNode {
   switch (state.kind) {
@@ -659,12 +996,9 @@ function linearStateLine(
       return COPY.linear.needsAttention;
     case 'ask_admin':
       return state.workspaceName === '' ? (
-        COPY.linear.askAdminAnyWorkspace(appUser)
+        COPY.linear.askAdminAnyWorkspace
       ) : (
-        <Masked
-          parts={COPY.linear.askAdmin(appUser)}
-          name={state.workspaceName}
-        />
+        <Masked parts={COPY.linear.askAdmin} name={state.workspaceName} />
       );
     case 'loading':
     case 'not_connected':
@@ -707,6 +1041,10 @@ function LinearConnectAction({
       label = COPY.linear.retry;
       onClick = linear.retry;
       break;
+    case 'connecting':
+      label = COPY.linear.cancel;
+      onClick = linear.cancel;
+      break;
     case 'loading':
       label = COPY.setUpAction.linear;
       break;
@@ -715,7 +1053,7 @@ function LinearConnectAction({
   }
   if (label === null) return null;
   const busy = linear.starting || state.kind === 'loading';
-  const testId = `${id}-connect`;
+  const testId = state.kind === 'connecting' ? `${id}-cancel` : `${id}-connect`;
   const button = inNotice ? (
     <NoticeButton
       busy={linear.starting}
@@ -890,6 +1228,7 @@ function EventToggleRow({
   name,
   line,
   checked,
+  disabled,
   onChange,
   testId,
   children,
@@ -897,6 +1236,7 @@ function EventToggleRow({
   readonly name: string;
   readonly line: ReactNode;
   readonly checked: boolean;
+  readonly disabled: boolean;
   readonly onChange: (on: boolean) => void;
   readonly testId: string;
   readonly children?: ReactNode;
@@ -911,6 +1251,7 @@ function EventToggleRow({
           label={name}
           describedBy={lineId}
           checked={checked}
+          disabled={disabled}
           onChange={onChange}
           dataTestId={testId}
         />

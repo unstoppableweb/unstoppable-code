@@ -4822,13 +4822,16 @@ function readGitBlobPrefix(
 
 /**
  * The first `maximumBytes` of `git <args>` stdout in `cwd`; Git is stopped
- * once they are read. Rejects when Git fails before that.
+ * once they are read. Rejects when Git fails before that, or when `signal`
+ * ends first, which also stops Git.
  */
 export async function readGitStdoutPrefix(
   cwd: string,
   args: string[],
   maximumBytes: number,
+  signal?: AbortSignal,
 ): Promise<Buffer> {
+  signal?.throwIfAborted();
   const launch = prepareBackgroundProcessLaunch(
     await getResolvedGitExecutableForSpawn(),
     args,
@@ -4841,6 +4844,7 @@ export async function readGitStdoutPrefix(
         getEnhancedEnv({ includeCanopySecrets: false, environment: false }),
       ),
       windowsHide: hostPlatformOperatingSystem() === 'win32',
+      ...(signal ? { signal } : {}),
     });
     if (launch.lowerPriorityAfterSpawn && typeof child.pid === 'number') {
       lowerSpawnedProcessPriority(child.pid);

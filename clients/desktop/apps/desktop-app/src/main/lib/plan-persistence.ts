@@ -2,12 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { access, readFile } from 'node:fs/promises';
 import type {
   CreateTrackedPlanRequest,
-  PlanComment,
   PlanCommentThread,
   PlanDiagramArtifact,
   PlanUsageEvent,
   SaveTrackedPlanCommentsRequest,
-  WirePlanComment,
   WirePlanCommentThread,
   TrackedPlanData,
   TrackedPlanListWithSkippedResult,
@@ -33,14 +31,19 @@ import {
   type PlanScopeIds,
 } from '@canopy/core-runtime/node/plans';
 import {
+  normalizeCommentThreads,
   readablePlans,
-  reevaluateCommentAnchors,
+  salvageCommentThreads,
   toTrackedPlan,
 } from '@canopy/core-runtime/plans';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { PLAN_ERROR_CODES } from '@canopy/protocol/canopy-core';
 import { isUsageInitiationSource } from '@canopy/desktop-shared/lib/turn-utils';
 import { resolveTrackedPlansFilePath } from './resolve-worktree';
+import {
+  peekCanopyCloudAccountId,
+  withCanopyCloudAccountFence,
+} from './canopy-cloud-account-store';
 import { isMissingFileError } from './fs-utils';
 import { getPlanExplorePlanFilePath } from './paths';
 import { isRecord } from './type-guards';
@@ -49,6 +52,8 @@ import { getExecutionObservabilityIngest } from '../observability/ingest';
 import {
   createPlanOnDaemon,
   deletePlanOnDaemon,
+  refreshCommentsOnDaemon,
+  saveCommentsOnDaemon,
   updatePlanOnDaemon,
   writePlanRecordOnDaemon,
 } from './daemon-plan-write-route';
@@ -293,201 +298,92 @@ function emitTrackedPlansWrite(
   });
 }
 
-function isDurableComment(comment: PlanComment): boolean {
-  return comment.author === 'agent' || comment.staged !== true;
-}
-
-function mergePlanComments(
-  existingComments: PlanComment[],
-  incomingComments: PlanComment[],
-): PlanComment[] {
-  const incomingIds = new Set(incomingComments.map((comment) => comment.id));
-  const preservedExisting = existingComments.filter(
-    (comment) => !incomingIds.has(comment.id) && isDurableComment(comment),
-  );
-  return [...incomingComments, ...preservedExisting].sort((left, right) => {
-    const created = left.createdAt.localeCompare(right.createdAt);
-    return created !== 0 ? created : left.id.localeCompare(right.id);
-  });
-}
-
-function mergeCommentThread(
-  existing: PlanCommentThread,
-  incoming: PlanCommentThread,
-): PlanCommentThread {
-  const incomingCommentIds = new Set(
-    incoming.comments.map((comment) => comment.id),
-  );
-  const missingDurableExisting = existing.comments.some(
-    (comment) =>
-      isDurableComment(comment) && !incomingCommentIds.has(comment.id),
-  );
-
-  return {
-    ...incoming,
-    // Anchor matching is owned by plan persistence when content changes. A
-    // renderer save may carry an older anchorState snapshot, so preserve the
-    // latest persisted anchor fields for existing threads.
-    anchor: existing.anchor,
-    anchorState: existing.anchorState,
-    status:
-      missingDurableExisting && existing.status === 'resolved'
-        ? existing.status
-        : incoming.status,
-    comments: mergePlanComments(existing.comments, incoming.comments),
-  };
-}
-
-function mergeCommentThreads(
-  existingThreads: PlanCommentThread[],
-  incomingThreads: PlanCommentThread[],
-): PlanCommentThread[] {
-  const existingById = new Map(
-    existingThreads.map((thread) => [thread.id, thread]),
-  );
-  const incomingIds = new Set(incomingThreads.map((thread) => thread.id));
-
-  const merged = incomingThreads.map((incoming) => {
-    const existing = existingById.get(incoming.id);
-    return existing ? mergeCommentThread(existing, incoming) : incoming;
-  });
-
-  for (const existing of existingThreads) {
-    if (incomingIds.has(existing.id)) {
-      continue;
-    }
-    if (existing.comments.some((comment) => isDurableComment(comment))) {
-      merged.push(existing);
-    }
-  }
-
-  return merged;
-}
-
-// ---------------------------------------------------------------------------
-// Remote (server) comment-thread merge (CAN-393).
-//
-// Distinct from `mergeCommentThreads` (which reconciles renderer saves): a
-// server pull must NEVER drop locally-staged drafts (which are not "durable"),
-// and the server is authoritative for thread resolution status while the local
-// side stays authoritative for anchor matching against plan content.
-// ---------------------------------------------------------------------------
-
-function toLocalComment(comment: WirePlanComment): PlanComment {
-  const local: PlanComment = {
-    id: comment.id,
-    author: comment.author,
-    body: comment.body,
-    createdAt: comment.createdAt,
-  };
-  if (comment.author === 'remote' && comment.remoteAuthor) {
-    local.remoteAuthor = comment.remoteAuthor;
-  }
-  return local;
-}
-
-function toLocalThread(thread: WirePlanCommentThread): PlanCommentThread {
-  return {
-    id: thread.id,
-    status: thread.status,
-    createdAt: thread.createdAt,
-    anchor: thread.anchor,
-    anchorState: thread.anchorState,
-    comments: thread.comments.map(toLocalComment),
-  };
-}
-
-function mergeRemoteThreadComments(
-  existing: PlanComment[],
-  incoming: PlanComment[],
-): PlanComment[] {
-  const existingIds = new Set(existing.map((comment) => comment.id));
-  const serverOnly = incoming.filter((comment) => !existingIds.has(comment.id));
-  // Keep every existing local comment (including staged drafts) and append the
-  // server-only ones (e.g. teammate replies), ordered by creation time.
-  return [...existing, ...serverOnly].sort((left, right) => {
-    const created = left.createdAt.localeCompare(right.createdAt);
-    return created !== 0 ? created : left.id.localeCompare(right.id);
-  });
-}
-
-function mergeRemoteThread(
-  existing: PlanCommentThread,
-  incoming: PlanCommentThread,
-): PlanCommentThread {
-  return {
-    ...existing,
-    // Server is canonical for resolution status; local owns anchor matching, so
-    // the local anchor + anchorState are preserved verbatim.
-    status: incoming.status,
-    comments: mergeRemoteThreadComments(existing.comments, incoming.comments),
-  };
-}
-
-function mergeRemoteCommentThreads(
-  existing: PlanCommentThread[],
-  incoming: PlanCommentThread[],
-): PlanCommentThread[] {
-  const incomingById = new Map(incoming.map((thread) => [thread.id, thread]));
-  const existingIds = new Set(existing.map((thread) => thread.id));
-  const merged = existing.map((thread) => {
-    const incomingThread = incomingById.get(thread.id);
-    return incomingThread ? mergeRemoteThread(thread, incomingThread) : thread;
-  });
-  for (const thread of incoming) {
-    if (!existingIds.has(thread.id)) {
-      merged.push(thread);
-    }
-  }
-  return merged;
-}
+/** A push or pull whose account is no longer the one signed in. */
+const ACCOUNT_MOVED = 'account-moved' as const;
+type RefreshAnswer =
+  | typeof ACCOUNT_MOVED
+  | Awaited<ReturnType<typeof refreshCommentsOnDaemon>>;
 
 /**
- * Merge server-authored comment threads (pulled from a shared plan) into the
- * local store (CAN-393). Preserves locally-staged drafts, attributes remote
- * authors, and re-evaluates anchor state against the current local content.
- * Returns `null` when the plan is unknown; otherwise the plan plus whether the
- * merge changed anything (so callers can skip a redundant update event).
+ * Merge a shared plan's server-authored comment threads into the local store
+ * (CAN-393). The daemon merges (CAN-9910): the threads a share push answered
+ * (`pushed`), or else the ones it reads from the Cloud with its own account,
+ * which must be the account this process is signed in as. Each merges only
+ * while the account it began under (`pushed.accountId`, or `pulledAs`, the
+ * account signed in when the pull started) is still the one signed in. That
+ * is checked under the file's lock and the account transition fence, held
+ * until publication or revocation, so sign-in, sign-out and account switches wait
+ * for the merge (CAN-9910). Otherwise the threads are dropped, not written,
+ * and the plan is answered unchanged. It keeps local
+ * drafts, attributes remote authors and re-evaluates anchors against the
+ * current content. Returns `null` when the plan is unknown; otherwise the
+ * plan plus whether the merge changed anything (so callers can skip a
+ * redundant update event).
  */
-export async function applyRemoteSharedPlanComments(
+export async function refreshTrackedPlanComments(
   projectId: string,
   worktreeId: string,
   planId: string,
-  remoteThreads: WirePlanCommentThread[],
+  pushed?: {
+    remoteId: string;
+    commentThreads: WirePlanCommentThread[];
+    accountId: string;
+  },
+  pulledAs: string | null | undefined = peekCanopyCloudAccountId(),
 ): Promise<{ plan: TrackedPlanData; changed: boolean } | null> {
-  const filePath = resolveTrackedPlansFilePath(projectId, worktreeId);
-  return withFileLock(filePath, async () => {
-    const file = await readTrackedPlansFile(projectId, worktreeId);
-    const existing = file.plans.find((plan) => plan.id === planId);
-    if (!existing) {
-      return null;
-    }
-    const incoming = remoteThreads.map(toLocalThread);
-    const mergedThreads = mergeRemoteCommentThreads(
-      existing.commentThreads ?? [],
-      incoming,
-    );
-    const reevaluated =
-      reevaluateCommentAnchors(mergedThreads, existing.content) ??
-      mergedThreads;
+  const scope = { projectId, worktreeId };
+  const account = pushed ? pushed.accountId : pulledAs;
+  const { sent, plan } = await commentWrite(
+    scope,
+    planId,
+    (): Promise<RefreshAnswer> =>
+      // Under the file's lock, then the account fence: the account can't
+      // change between this check and publication or revocation.
+      withCanopyCloudAccountFence<RefreshAnswer>((onRelease) =>
+        // Begun under an account no longer signed in: dropped, not written.
+        peekCanopyCloudAccountId() !== account
+          ? Promise.resolve(ACCOUNT_MOVED)
+          : refreshCommentsOnDaemon(
+              {
+                scope,
+                planId,
+                ...(pushed && {
+                  remoteId: pushed.remoteId,
+                  // Each thread on its own: one the schema refuses is skipped.
+                  commentThreads:
+                    salvageCommentThreads(pushed.commentThreads) ?? [],
+                }),
+              },
+              // Bound to the account the push or pull began under.
+              account ?? undefined,
+              onRelease,
+            ),
+      ),
+    (answer) => answer !== ACCOUNT_MOVED && answer.changed,
+  );
+  if (sent === ACCOUNT_MOVED)
+    return plan ? { plan: writtenPlan(plan), changed: false } : null;
+  if (!sent.plan) return null;
+  return { plan: writtenPlan(plan), changed: sent.changed };
+}
 
-    const changed =
-      JSON.stringify(existing.commentThreads ?? []) !==
-      JSON.stringify(reevaluated);
-    if (!changed) {
-      return { plan: existing, changed: false };
-    }
-
-    const updated: TrackedPlanData = {
-      ...existing,
-      commentThreads: reevaluated,
-    };
-    file.plans = file.plans.map((plan) =>
-      plan.id === planId ? updated : plan,
-    );
-    await replaceTrackedPlan(projectId, worktreeId, existing, updated, file);
-    return { plan: updated, changed: true };
-  });
+/**
+ * Reads a shared plan's Cloud comment threads on the daemon without writing,
+ * outside the plans file's lock (CAN-9910): the next
+ * {@link refreshTrackedPlanComments} of the plan merges that read under the
+ * lock, so a slow Cloud read never holds up the file's other writes.
+ */
+export async function prefetchTrackedPlanComments(
+  projectId: string,
+  worktreeId: string,
+  planId: string,
+  /** The account the pull began under; its merge must name the same. */
+  pulledAs: string | null | undefined,
+): Promise<void> {
+  await refreshCommentsOnDaemon(
+    { scope: { projectId, worktreeId }, planId, prefetch: true },
+    pulledAs ?? undefined,
+  );
 }
 
 function getPlanLineCount(content: string): number {
@@ -640,6 +536,23 @@ async function lifecycleWrite<T, R>(
       );
     },
   );
+}
+
+/**
+ * One comment write on the daemon under the file's lock, its write listeners
+ * told only when it `wrote`. `plan` is the plan as the daemon left it.
+ */
+async function commentWrite<T>(
+  scope: PlanScopeIds,
+  planId: string,
+  send: () => Promise<T>,
+  wrote: (sent: T) => boolean,
+): Promise<{ sent: T; plan: TrackedPlanData | undefined }> {
+  return lifecycleWrite(scope, send, (sent, _previous, after) => {
+    if (wrote(sent))
+      emitTrackedPlansWrite(scope.projectId, scope.worktreeId, after);
+    return { sent, plan: findPlan(after, planId) };
+  });
 }
 
 const findPlan = (
@@ -879,41 +792,24 @@ export async function saveTrackedPlanComments(
   if (!isPlanCommentThreadArray(request.commentThreads)) {
     throw new Error('Invalid plan comment threads payload.');
   }
-
-  const filePath = resolveTrackedPlansFilePath(
-    request.projectId,
-    request.worktreeId,
+  const scope = {
+    projectId: request.projectId,
+    worktreeId: request.worktreeId,
+  };
+  // The daemon merges them into the stored threads (CAN-9910).
+  const { sent, plan } = await commentWrite(
+    scope,
+    request.planId,
+    () =>
+      saveCommentsOnDaemon({
+        scope,
+        planId: request.planId,
+        // A field stored before threads were checked doesn't fail the save.
+        commentThreads: normalizeCommentThreads(request.commentThreads),
+      }),
+    ({ outcome }) => outcome === 'applied',
   );
-  return withFileLock(filePath, async () => {
-    const file = await readTrackedPlansFile(
-      request.projectId,
-      request.worktreeId,
-    );
-    const existing = file.plans.find((plan) => plan.id === request.planId);
-    if (!existing) {
-      return null;
-    }
-    const mergedCommentThreads = mergeCommentThreads(
-      existing.commentThreads ?? [],
-      request.commentThreads,
-    );
-    const updated: TrackedPlanData = {
-      ...existing,
-      commentThreads: mergedCommentThreads,
-      updatedAt: new Date().toISOString(),
-    };
-    file.plans = file.plans.map((plan) =>
-      plan.id === request.planId ? updated : plan,
-    );
-    await replaceTrackedPlan(
-      request.projectId,
-      request.worktreeId,
-      existing,
-      updated,
-      file,
-    );
-    return updated;
-  });
+  return sent.plan ? writtenPlan(plan) : null;
 }
 
 export interface AppendPlanCommentReplyRequest {
@@ -1183,71 +1079,48 @@ export async function readScopedPlanCommentThreads(request: {
 export async function appendPlanCommentReply(
   request: AppendPlanCommentReplyRequest,
 ): Promise<AppendPlanCommentReplyResult> {
-  const filePath = resolveTrackedPlansFilePath(
-    request.projectId,
-    request.worktreeId,
+  const scope = {
+    projectId: request.projectId,
+    worktreeId: request.worktreeId,
+  };
+  // The daemon checks the thread (and that it was submitted) against the
+  // record it writes, so a concurrent edit can't slip between (CAN-9910).
+  const { sent, plan } = await commentWrite(
+    scope,
+    request.planId,
+    () =>
+      saveCommentsOnDaemon({
+        scope,
+        planId: request.planId,
+        reply: {
+          threadId: request.threadId,
+          comment: {
+            id: randomUUID(),
+            author: 'agent',
+            body: request.body,
+            createdAt: new Date().toISOString(),
+            staged: false,
+          },
+          ...(request.resolve && { resolve: true }),
+          ...(request.requireSubmittedThread && { requireSubmitted: true }),
+        },
+      }),
+    ({ outcome }) => outcome === 'applied',
   );
-  return withFileLock(filePath, async () => {
-    const file = await readTrackedPlansFile(
-      request.projectId,
-      request.worktreeId,
-    );
-    const existing = file.plans.find((plan) => plan.id === request.planId);
-    if (!existing) {
+  switch (sent.outcome) {
+    case 'plan-missing':
       return { ok: false, error: 'Plan not found.' };
-    }
-
-    const threads = existing.commentThreads ?? [];
-    const thread = threads.find((entry) => entry.id === request.threadId);
-    if (!thread) {
+    case 'thread-missing':
       return { ok: false, error: 'Comment thread not found.' };
-    }
-
-    if (
-      request.requireSubmittedThread &&
-      !isPlanCommentThreadSubmitted(thread)
-    ) {
+    case 'not-submitted':
       return {
         ok: false,
         reason: 'not-submitted',
         error: 'Comment thread has not been submitted.',
       };
-    }
-
-    const now = new Date().toISOString();
-    const reply: PlanComment = {
-      id: randomUUID(),
-      author: 'agent',
-      body: request.body,
-      createdAt: now,
-      staged: false,
-    };
-    const nextThread: PlanCommentThread = {
-      ...thread,
-      comments: [...thread.comments, reply],
-      ...(request.resolve ? { status: 'resolved' } : {}),
-    };
-    const nextThreads = threads.map((entry) =>
-      entry.id === request.threadId ? nextThread : entry,
-    );
-
-    const updated: TrackedPlanData = {
-      ...existing,
-      commentThreads: nextThreads,
-      updatedAt: now,
-    };
-    file.plans = file.plans.map((plan) =>
-      plan.id === request.planId ? updated : plan,
-    );
-    await replaceTrackedPlan(
-      request.projectId,
-      request.worktreeId,
-      existing,
-      updated,
-      file,
-    );
-    return { ok: true, plan: updated };
-  });
+    case 'applied':
+      return { ok: true, plan: writtenPlan(plan) };
+  }
 }
 
 /**

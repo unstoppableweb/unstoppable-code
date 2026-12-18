@@ -18,6 +18,7 @@ import {
   type CanopyInstructionResult,
   type CoreChatTurnLaunchIntent,
 } from '@canopy/protocol/canopy-core';
+import { CHAT_SEND_STEERED_REASON } from '@canopy/protocol/remote-control/shell/input-delivery';
 import {
   resolveChatTurnCancelRoute,
   stopAdmittedTurn,
@@ -253,7 +254,11 @@ async function buildLaunchIntent(
   return intent.data;
 }
 
-function sendParams(req: ChatSendMessageRequest, scope: Scope): SendParams {
+function sendParams(
+  req: ChatSendMessageRequest,
+  scope: Scope,
+  launchIntent: CoreChatTurnLaunchIntent,
+): SendParams {
   const commandId = `chat-send:${req.chatId}:${req.userMessageId}`;
   return {
     scope,
@@ -262,6 +267,9 @@ function sendParams(req: ChatSendMessageRequest, scope: Scope): SendParams {
     chatId: req.chatId,
     messageId: req.userMessageId,
     text: req.text,
+    // CAN-9908: stored on the send's attempt, so a queued send a launch never
+    // claimed still carries the settings a steer or drain checks.
+    launchIntent,
     ...(req.sendWhileRunning === undefined
       ? {}
       : { sendWhileRunning: req.sendWhileRunning }),
@@ -285,7 +293,7 @@ export async function routeChatSendToDaemon(
   if (!carriesOnlyWireFields(req)) throw hostStateUnwired();
   const scope = { workspaceId: req.projectId, worktreeId: req.worktreeId };
   const intent = await buildLaunchIntent(req, scope, deps);
-  const params = sendParams(req, scope);
+  const params = sendParams(req, scope, intent);
   // One id per press, derived from the message: a lost reply, a replay of an
   // accepted send and a restart all launch under the same key.
   const launchRequestId = `chat-turn:${req.chatId}:${req.userMessageId}`;
@@ -294,6 +302,13 @@ export async function routeChatSendToDaemon(
     metadata: { idempotencyKey: params.commandId },
   });
   const replayed = sent.outcome === 'already_applied';
+  // CAN-9908: a steered send's replay names the steer; a launch may lose to one.
+  if (replayed && sent.reason === CHAT_SEND_STEERED_REASON)
+    return { disposition: 'already_accepted' };
+  // An unconfirmed steer's replay throws its unknown outcome.
+  const resend = { caller, metadata: { idempotencyKey: params.commandId } };
+  const steered = async (): Promise<boolean> =>
+    (await deps.send(params, resend)).reason === CHAT_SEND_STEERED_REASON;
   const launched = await launchAdmittedTurn(
     {
       send: sent,
@@ -307,7 +322,7 @@ export async function routeChatSendToDaemon(
       ...(deps.writes ? { writes: deps.writes } : {}),
       ...(deps.route ? { route: deps.route } : {}),
     },
-  ).catch((error: unknown) => {
+  ).catch(async (error: unknown) => {
     // A replay whose settings moved since the press: its turn already
     // launched under the first ones.
     if (
@@ -317,9 +332,14 @@ export async function routeChatSendToDaemon(
         'intent_changed'
     )
       return null;
+    if (sent.launchReceipt && (await steered())) return null;
     throw error;
   });
-  if (launched === null) return { disposition: 'already_accepted' };
+  if (
+    launched === null ||
+    (launched.disposition === 'stopped' && (await steered()))
+  )
+    return { disposition: 'already_accepted' };
   // Not a refusal: the same send again replays this launch.
   if (launched.disposition === 'outcome_unknown')
     throw typedChatDaemonError(new CanopyOutcomeUnknownError());

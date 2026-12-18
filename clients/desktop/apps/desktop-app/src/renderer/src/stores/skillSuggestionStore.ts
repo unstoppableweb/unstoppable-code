@@ -175,9 +175,10 @@ function loadSuggestionList(): void {
       if (sequence !== listSequence) return;
       const state = useSkillSuggestionStore.getState();
       if (!result.success) {
-        useSkillSuggestionStore.setState({
-          suggestions: state.suggestions ?? [],
-        });
+        // A refresh main could not serve (core-daemon unreachable, CAN-9911)
+        // fails closed: rows it may have dropped since (a left organization,
+        // a deleted workspace) are never kept on screen.
+        useSkillSuggestionStore.setState({ suggestions: [] });
         return;
       }
       const listed = result.data ?? [];
@@ -188,8 +189,7 @@ function loadSuggestionList(): void {
     },
     () => {
       if (sequence !== listSequence) return;
-      if (useSkillSuggestionStore.getState().suggestions === null)
-        useSkillSuggestionStore.setState({ suggestions: [] });
+      useSkillSuggestionStore.setState({ suggestions: [] });
     },
   );
 }
@@ -205,14 +205,22 @@ export function useOpenSkillSuggestions(
     if (!active) return;
     listSubscribers += 1;
     if (listSubscribers === 1) {
-      unsubscribeChanged = window.skillSuggestions.onChanged(() =>
-        loadSuggestionList(),
-      );
+      unsubscribeChanged = window.skillSuggestions.onChanged((event) => {
+        // A global change can revoke membership. Hide the previous rows
+        // before waiting for a daemon that may still be reconnecting.
+        if (!event.origin)
+          useSkillSuggestionStore.setState({ suggestions: null });
+        loadSuggestionList();
+      });
     }
     loadSuggestionList();
     return (): void => {
       listSubscribers -= 1;
       if (listSubscribers === 0) {
+        // Membership changes can go unobserved while the modal is closed.
+        // Discard both the cached list and any reply still in flight.
+        listSequence += 1;
+        useSkillSuggestionStore.setState({ suggestions: null });
         unsubscribeChanged?.();
         unsubscribeChanged = null;
       }

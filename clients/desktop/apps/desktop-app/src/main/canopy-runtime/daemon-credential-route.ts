@@ -3,16 +3,62 @@ import type {
   CoreIntegrationCredentialSetParams,
   CoreIntegrationCredentialClearParams,
   CoreIntegrationCredentialResult,
+  VaultFamilySeedParams,
+  VaultFamilySeedResult,
 } from '@canopy/protocol/canopy-core';
 import type { CanopyClientInstructionOptions } from '@canopy/core-client';
+import { readGitHubPatSeed } from '../lib/github-pat-seed';
+import { readLinearTokenSeed } from '../lib/linear-token-seed';
 import {
-  DESKTOP_CREDENTIAL_SEEDS,
-  type DaemonCredentialSeed,
-  type DesktopCredentialSeeds,
-} from '../lib/credential-seeds';
+  readUserEnvironmentSeed,
+  type UserEnvironmentSeedRead,
+} from '../lib/user-environment-persisted';
+
+/** A stored credential and the generation of the exact ciphertext it was decrypted from. */
+interface DaemonCredentialSeed {
+  readonly secret: string;
+  readonly generation: string;
+}
+
+export type DesktopCredentialSeeds = readonly {
+  readonly credentialKind: CoreIntegrationCredentialSetParams['credentialKind'];
+  /** Read-only; null when there is none or it can't be read. */
+  readonly read: () => Promise<DaemonCredentialSeed | null>;
+}[];
+
+/**
+ * CAN-10238: main's seed readers, one entry per `credential.set` kind whose
+ * vault row is active. The daemon row's `seed` decides what `ifAbsent` means;
+ * a kind whose row is reserved would only be refused, so it has no entry.
+ */
+const DESKTOP_CREDENTIAL_SEEDS: DesktopCredentialSeeds = Object.freeze([
+  Object.freeze({ credentialKind: 'github.pat', read: readGitHubPatSeed }),
+  Object.freeze({
+    credentialKind: 'linear.apiToken',
+    read: readLinearTokenSeed,
+  }),
+]);
+
+export type DesktopVaultFamilySeeds = readonly {
+  readonly family: string;
+  /** Read-only; sends only a `seed`, so a refusal keeps the legacy file authoritative. */
+  readonly read: () => Promise<UserEnvironmentSeedRead>;
+}[];
+
+/**
+ * CAN-10295: main's readers for families `core.vault.family.seed` serves,
+ * one entry per active `wire.op: 'family'` row.
+ */
+const DESKTOP_VAULT_FAMILY_SEEDS: DesktopVaultFamilySeeds = Object.freeze([
+  Object.freeze({
+    family: 'user-environment-secrets',
+    read: readUserEnvironmentSeed,
+  }),
+]);
 
 export interface DaemonCredentialClient {
   readonly signal: AbortSignal;
+  readonly manifest: { has(kind: 'operations', name: string): boolean };
   instruction(
     name: 'core.integration.credential.set',
     params: CoreIntegrationCredentialSetParams,
@@ -23,7 +69,14 @@ export interface DaemonCredentialClient {
     params: CoreIntegrationCredentialClearParams,
     options?: CanopyClientInstructionOptions,
   ): Promise<CoreIntegrationCredentialResult>;
+  instruction(
+    name: 'core.vault.family.seed',
+    params: VaultFamilySeedParams,
+    options?: CanopyClientInstructionOptions,
+  ): Promise<VaultFamilySeedResult>;
 }
+const FAMILY_SEED = 'core.vault.family.seed';
+
 export interface DaemonCredentialSession {
   readonly signal: AbortSignal;
   readonly client: DaemonCredentialClient;
@@ -37,11 +90,19 @@ export function createDaemonCredentialRoute(
      * when there is none to copy. The row's `seed` decides what `ifAbsent` means.
      */
     readonly seeds?: DesktopCredentialSeeds;
+    /** CAN-10295: main's copy per `core.vault.family.seed` family. */
+    readonly familySeeds?: DesktopVaultFamilySeeds;
   } = {},
 ): {
   observe(session: DaemonCredentialSession): void;
-  /** Seeds each kind in the seed table into the daemon; never throws. */
+  /** Seeds each kind, then each family, in the seed tables; never throws. */
   seed(): Promise<void>;
+  /**
+   * Re-seeds one family after main wrote its legacy file; never throws. A
+   * write during an in-flight seed re-reads once afterwards. Other families
+   * and kinds are not re-sent.
+   */
+  seedFamily(family: string): Promise<void>;
   /** An empty secret clears the kind's copy; never throws. */
   writeThrough(
     credentialKind: CoreIntegrationCredentialSetParams['credentialKind'],
@@ -51,7 +112,13 @@ export function createDaemonCredentialRoute(
 } {
   const sessions = new Set<DaemonCredentialSession>();
   const seeds = options.seeds ?? [];
-  function activeClient(): DaemonCredentialClient | null {
+  const familySeeds = options.familySeeds ?? [];
+  /**
+   * The first live session's client, or with `operation`, the first one
+   * offered it: the family seed is the proven peer's only, and an ordinary
+   * session stays active beside that peer after a handover.
+   */
+  function activeClient(operation?: string): DaemonCredentialClient | null {
     for (const session of sessions) {
       const state = session.lease.state;
       if (
@@ -64,13 +131,15 @@ export function createDaemonCredentialRoute(
       }
       if (state !== 'active') continue;
       let client: DaemonCredentialClient;
+      let offered = true;
       try {
         // A lease replaces its client in place; its getter can refuse during recovery.
         client = session.client;
+        if (operation) offered = client.manifest.has('operations', operation);
       } catch {
         continue;
       }
-      if (!client.signal.aborted) return client;
+      if (offered && !client.signal.aborted) return client;
     }
     return null;
   }
@@ -104,10 +173,57 @@ export function createDaemonCredentialRoute(
       // Best effort, like write-through; the next attach or reconnect retries.
     }
   }
+  async function sendFamily(
+    family: string,
+    read: DesktopVaultFamilySeeds[number]['read'],
+  ): Promise<void> {
+    try {
+      if (!activeClient(FAMILY_SEED)) return;
+      const seed = await read();
+      const client = seed.kind === 'seed' && activeClient(FAMILY_SEED);
+      if (seed.kind !== 'seed' || !client) return;
+      // Fenced to the bytes read: a save since then moved the generation,
+      // so the daemon refuses this and that save's own seed follows.
+      await client.instruction(
+        FAMILY_SEED,
+        {
+          family,
+          generation: seed.generation,
+          material: seed.material,
+          ifAbsent: true,
+        },
+        { signal: AbortSignal.timeout(2000) },
+      );
+    } catch {
+      // Best effort; the next write, attach or reconnect retries.
+    }
+  }
+  const familyRuns = new Map<string, { run: Promise<void>; again: boolean }>();
+  function seedFamily(family: string): Promise<void> {
+    const entry = familySeeds.find((candidate) => candidate.family === family);
+    if (!entry) return Promise.resolve();
+    const running = familyRuns.get(family);
+    if (running) {
+      running.again = true;
+      return running.run;
+    }
+    const state = { run: Promise.resolve(), again: false };
+    state.run = (async (): Promise<void> => {
+      do {
+        state.again = false;
+        await sendFamily(entry.family, entry.read);
+      } while (state.again);
+    })().finally(() => {
+      familyRuns.delete(family);
+    });
+    familyRuns.set(family, state);
+    return state.run;
+  }
   async function seedOnce(): Promise<void> {
     // Kinds seed one at a time and independently: one failure skips no other.
     for (const { credentialKind, read } of seeds)
       await seedKind(credentialKind, read);
+    for (const { family } of familySeeds) await seedFamily(family);
   }
   function seed(): Promise<void> {
     if (seeding) {
@@ -137,6 +253,7 @@ export function createDaemonCredentialRoute(
       queueMicrotask(() => void seed());
     },
     seed,
+    seedFamily,
     async writeThrough(
       credentialKind,
       secret,
@@ -169,4 +286,5 @@ export function createDaemonCredentialRoute(
 
 export const daemonCredentialRoute = createDaemonCredentialRoute({
   seeds: DESKTOP_CREDENTIAL_SEEDS,
+  familySeeds: DESKTOP_VAULT_FAMILY_SEEDS,
 });

@@ -100,9 +100,12 @@ import {
   removeArchivedChatDelegateWatchers,
 } from '../lib/chat-archive-bookkeeping';
 import {
+  getAdmittedChatStateService,
   getChatStateService,
   type TrustedChatCommandExecutionOptions,
 } from '../services/chat-state-service';
+import type { ChatStateCommandPort } from '@canopy/desktop-shared/types';
+import { createChatScopeRoute } from '../canopy-runtime/daemon-chat-scope-route';
 import { guardBotEntry } from '../bots/bot-entry-guard';
 import { registerLedgerChatArchivedSource } from '../ledger/session-end-sweep-ports';
 import {
@@ -315,6 +318,25 @@ async function archiveSummaries(
   return file.archived.map((entry) => toArchivedChatSummary(entry, now));
 }
 
+/*
+ * CAN-9909 G3: once the daemon hosts chats main never builds its chat state
+ * service, so these handlers read and command through the dispatcher's
+ * daemon chat port instead. While chats stay in process nothing changes.
+ * Scopes the daemon does not serve still reach getChatStateService() and
+ * get its typed writer refusal.
+ */
+function chatStatePortOf(
+  runtime: DesktopCanopyRuntimeAccessors | undefined,
+): ChatStateCommandPort {
+  return (
+    getAdmittedChatStateService() ??
+    runtime?.dispatcher.daemonChatStatePort ??
+    getChatStateService()
+  );
+}
+
+let flushRoute: ReturnType<typeof createChatScopeRoute> | undefined;
+
 export function registerChatPersistenceHandlers(
   getWindow: () => BrowserWindow | null = () => null,
   runtime?: DesktopCanopyRuntimeAccessors,
@@ -347,13 +369,27 @@ export function registerChatPersistenceHandlers(
   );
   registerIpcHandler<[ChatLoadTabsRequest], ChatTabsFile>(
     IPC_CHANNELS.chatLoadTabs,
-    async (_event, req) => {
+    async (event, req) => {
       // Queue state is recovered race-free via the chatQueueGetSnapshot pull
       // during renderer hydration; a push here would race the renderer's
       // listener attach after a reload.
-      return withAccountMcpTabRefs(
-        (await getChatStateService().getState(req)).tabsFile,
-      );
+      const chatState = getAdmittedChatStateService();
+      // The daemon read goes as this sender, admitted as chat:get-state is.
+      const state =
+        chatState || !runtime
+          ? await (chatState ?? getChatStateService()).getState(req)
+          : (
+              await runtime.dispatcher.queryChatStateForLegacyIpc(
+                {
+                  scope: {
+                    workspaceId: req.projectId,
+                    worktreeId: req.worktreeId,
+                  },
+                },
+                { caller: runtime.resolveCaller(event) },
+              )
+            ).legacyResult;
+      return withAccountMcpTabRefs(state.tabsFile);
     },
   );
 
@@ -361,7 +397,19 @@ export function registerChatPersistenceHandlers(
     IPC_CHANNELS.chatFlushScope,
     async (_event, req) => {
       validateWorktreeChatScope(req.projectId, req.worktreeId);
-      await getChatStateService().flushScope(req.projectId, req.worktreeId);
+      const chatState = getAdmittedChatStateService();
+      if (chatState) {
+        await chatState.flushScope(req.projectId, req.worktreeId);
+        return;
+      }
+      const scope = { projectId: req.projectId, worktreeId: req.worktreeId };
+      flushRoute ??= createChatScopeRoute();
+      if (flushRoute.isDaemon(scope)) await flushRoute.flush(scope);
+      else
+        await getChatStateService().flushScope(
+          scope.projectId,
+          scope.worktreeId,
+        );
     },
   );
 
@@ -586,7 +634,12 @@ export function registerChatPersistenceHandlers(
         }
 
         try {
-          await destroySession(req.projectId, req.worktreeId, req.tabId);
+          // The delegation scope closed once, before the archive committed
+          // (a failed close fails the archive). A second close here could
+          // time out after the commit and strand the provider session.
+          await destroySession(req.projectId, req.worktreeId, req.tabId, {
+            retainDelegations: true,
+          });
         } catch (error) {
           // The archive is durable and must not fail on a best-effort process
           // teardown — by the time a close-tab snapshot arrives the session is
@@ -665,10 +718,12 @@ export function registerChatPersistenceHandlers(
       // on, as its archived Tasks do (CAN-9797).
       await guardBotEntry(req.projectId);
 
-      const port = getChatStateService();
+      const chatState = getAdmittedChatStateService();
+      const port = chatStatePortOf(runtime);
       const scope = { projectId: req.projectId, worktreeId: req.worktreeId };
+      // Only main's own service holds workflow restore state.
       const workflowRestoreStart =
-        await port.captureWorkflowRestoreStart(scope);
+        await chatState?.captureWorkflowRestoreStart(scope);
       const caller = runtime?.resolveCaller(event);
       // A bridge or workflow restore must keep both halves on its original host.
       const routed =
@@ -684,7 +739,11 @@ export function registerChatPersistenceHandlers(
               fullTranscript: false,
             }),
           }
-        : await port.readCompatibilityArchive(scope, req.chatId, false);
+        : await (chatState ?? getChatStateService()).readCompatibilityArchive(
+            scope,
+            req.chatId,
+            false,
+          );
       if (!entry) throw new Error('Archived chat not found');
 
       const request: ChatCommandRequest = {
@@ -725,10 +784,16 @@ export function registerChatPersistenceHandlers(
       }
       // Run 2: main's resident scope can predate the daemon's commit, so
       // the read is taken at the daemon's committed revision.
-      const live = await port.getCompatibilityTabsAt(scope, result.revision, {
-        chatIds: [req.chatId],
-        pageOnly: true,
-      });
+      // Without main's service the daemon snapshot read after the commit
+      // answers (an unloaded tab; the renderer pages its transcript). A tab
+      // a later commit already moved fails as the in-process read does,
+      // never installing the archive viewer's projection as a live tab.
+      const live = chatState
+        ? await chatState.getCompatibilityTabsAt(scope, result.revision, {
+            chatIds: [req.chatId],
+            pageOnly: true,
+          })
+        : (await port.getState(scope)).tabsFile;
       const tab = live.tabs.find((candidate) => candidate.id === req.chatId);
       if (!tab) throw new Error('Archived chat could not be restored');
       return { tab };
@@ -741,10 +806,13 @@ export function registerChatPersistenceHandlers(
     chatId?: string,
   ): Promise<ArchivedChatSummary[]> {
     validateWorktreeChatScope(req.projectId, req.worktreeId);
-    const port = getChatStateService();
     const scope = { projectId: req.projectId, worktreeId: req.worktreeId };
     const caller = runtime?.resolveCaller(event);
     const routed = await archiveCommandOnDaemon(event, scope, caller);
+    // An in-process mark needs main's own service, or its typed refusal.
+    const port = routed
+      ? chatStatePortOf(runtime)
+      : (getAdmittedChatStateService() ?? getChatStateService());
     const request: ChatCommandRequest = {
       schemaVersion: 1,
       commandId: randomUUID(),

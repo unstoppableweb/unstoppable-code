@@ -162,8 +162,6 @@ export function classifyProviderRunEvent(
     run.phase === 'running'
       ? { kind: 'ordinary', reason }
       : { kind: 'reject', reason };
-  const generation = generations.get(run.generation);
-  if (!generation?.valid) return refuse('retired_generation');
   if (
     scope &&
     (scope.projectId !== run.generation.scope.projectId ||
@@ -172,6 +170,8 @@ export function classifyProviderRunEvent(
   ) {
     return refuse('run_scope_mismatch');
   }
+  const generation = generations.get(run.generation);
+  if (!generation?.valid) return refuse('retired_generation');
   if (
     isRecord(data) &&
     typeof data.canopy_turn_user_message_id === 'string' &&

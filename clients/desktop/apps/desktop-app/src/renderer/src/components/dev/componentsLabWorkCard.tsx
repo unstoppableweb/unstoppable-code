@@ -22,6 +22,8 @@ const STATUSES: readonly WorkCardStatus[] = [
   'failed',
   'started',
   'queued',
+  'held',
+  'stopped',
 ];
 
 const BRANCH: readonly WorkCardRow[] = [

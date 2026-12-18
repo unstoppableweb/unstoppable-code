@@ -32,6 +32,7 @@ import {
   defineRuntimeModule,
   type RuntimeModule,
 } from '../../kernel/runtime-profile-graph';
+import { canopyCancelledError } from '../../runtime/errors';
 
 /*
  * CAN-9912 L6 A1: the organization project catalog owner, moved from Electron
@@ -75,6 +76,25 @@ class CatalogRequestError extends Error {
 const detached = (work: () => Promise<unknown>): void => {
   void work().catch(() => undefined);
 };
+
+/**
+ * Answers a cancellation once `signal` aborts, without stopping `work`: a
+ * shared refresh commits whole for its other waiters (CAN-9910).
+ */
+function untilAborted<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return work;
+  if (signal.aborted) {
+    work.catch(() => undefined);
+    return Promise.reject(canopyCancelledError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => reject(canopyCancelledError());
+    signal.addEventListener('abort', onAbort, { once: true });
+    work.then(resolve, reject).finally(() => {
+      signal.removeEventListener('abort', onAbort);
+    });
+  });
+}
 
 type RepositoriesRefreshResult = NonNullable<
   DesktopOrgProjectCatalogSnapshot['repositoriesRefresh']
@@ -131,8 +151,14 @@ export interface OrgProjectCatalogService {
   initialize(): Promise<void>;
   /** Main's install id, passed once on the events subscribe. */
   setInstallId(installId: string | null): void;
-  /** The cached snapshot for a context; refreshes in the background when stale. */
-  list(context: WorkspaceContext): Promise<DesktopOrgProjectCatalogSnapshot>;
+  /**
+   * The cached snapshot for a context; refreshes in the background when stale.
+   * `signal` stops the wait for a first fetch, which still lands for others.
+   */
+  list(
+    context: WorkspaceContext,
+    signal?: AbortSignal,
+  ): Promise<DesktopOrgProjectCatalogSnapshot>;
   /**
    * The in-memory snapshot for a context, or `null` while it has no answer yet
    * (including during its first fetch). Unlike `list`, this
@@ -147,10 +173,15 @@ export interface OrgProjectCatalogService {
     context: WorkspaceContext,
     options?: OrgProjectCatalogRefreshOptions,
   ): Promise<DesktopOrgProjectCatalogSnapshot>;
+  /**
+   * `signal` refuses an unsent change and stops the wait; a change it cuts
+   * short may have applied, so the catalog still refreshes after it.
+   */
   setPreference(
     context: WorkspaceContext,
     projectId: string,
     preference: OrgProjectPreference,
+    signal?: AbortSignal,
   ): Promise<DesktopOrgProjectCatalogSnapshot>;
   /** Each changed snapshot; `null` when the account changed. */
   subscribe(
@@ -721,6 +752,7 @@ export function createOrgProjectCatalogService(
 
   async function list(
     context: WorkspaceContext,
+    signal?: AbortSignal,
   ): Promise<DesktopOrgProjectCatalogSnapshot> {
     if (!organizationProjectsAvailable() || !isSafeContext(context))
       return emptySnapshot(context, 'unavailable');
@@ -766,7 +798,7 @@ export function createOrgProjectCatalogService(
     }
     if (!current?.snapshot) {
       // Nothing to show yet: wait for the answer instead of an empty stand-in.
-      return refresh(context);
+      return untilAborted(refresh(context), signal);
     }
     const age = Date.now() - Date.parse(current.snapshot.fetchedAt);
     if (!Number.isFinite(age) || age > ORG_PROJECT_CATALOG_MAX_AGE_MS) {
@@ -830,12 +862,15 @@ export function createOrgProjectCatalogService(
       context,
       projectId,
       preference,
+      signal,
     ): Promise<DesktopOrgProjectCatalogSnapshot> {
       if (!organizationProjectsAvailable() || !isSafeContext(context))
         return emptySnapshot(context, 'unavailable');
+      if (signal?.aborted) throw canopyCancelledError();
       const path = `/api/v1/projects/${encodeURIComponent(projectId)}/preference`;
-      answered(
-        await deps.requests.request({
+      let sent: CloudAccountRequestResult | undefined;
+      try {
+        sent = await deps.requests.request({
           audience: {
             operation: 'core.orgProject.catalog.setPreference',
             key: '/api/v1/projects/preference',
@@ -844,9 +879,18 @@ export function createOrgProjectCatalogService(
           path,
           body: { preference, ...(deviceId ? { deviceId } : {}) },
           ...(accountId ? { expectedAccountId: accountId } : {}),
-        }),
-      );
-      return refresh(context, { force: true });
+          ...(signal ? { signal } : {}),
+        });
+      } catch (error) {
+        if (!signal?.aborted) throw error;
+      }
+      if (signal?.aborted || sent === undefined) {
+        // The PUT may have applied: the catalog still catches up.
+        detached(() => refresh(context, { force: true }));
+        throw canopyCancelledError();
+      }
+      answered(sent);
+      return untilAborted(refresh(context, { force: true }), signal);
     },
     subscribe(listener): () => void {
       listeners.add(listener);
@@ -889,7 +933,8 @@ export function createCoreOrgProjectCatalogModule(
     },
     handlers: {
       queries: {
-        'core.orgProject.catalog.list': ({ context }) => service.list(context),
+        'core.orgProject.catalog.list': ({ context }, { signal }) =>
+          service.list(context, signal),
       },
       instructions: {
         'core.orgProject.catalog.refresh': ({ context, force, repositories }) =>
@@ -897,11 +942,10 @@ export function createCoreOrgProjectCatalogModule(
             ...(force === true ? { force } : {}),
             ...(repositories === true ? { repositories } : {}),
           }),
-        'core.orgProject.catalog.setPreference': ({
-          context,
-          projectId,
-          preference,
-        }) => service.setPreference(context, projectId, preference),
+        'core.orgProject.catalog.setPreference': (
+          { context, projectId, preference },
+          { signal },
+        ) => service.setPreference(context, projectId, preference, signal),
       },
       streams: {
         'core.orgProject.catalog.events': ({ installId }, _context, sink) => {

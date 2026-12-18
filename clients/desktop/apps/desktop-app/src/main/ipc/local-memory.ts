@@ -597,18 +597,20 @@ export function registerLocalMemoryHandlers(
       broadcastLocalMemoryChanged(scope);
     },
   );
-  // The daemon reads every scope's status, its own runs included
-  // (CAN-9910 PR2). Main overlays only the in-memory tracker of runs it
-  // still starts itself (its background scheduler, CAN-4172).
+  // A busy reply is still part of the manual operation. Only the standalone
+  // status channel may use the Explorer fallback (CAN-9910 M-1).
   const statusOf = async (
-    event: IpcMainInvokeEvent,
+    source: IpcMainInvokeEvent | 'manual',
     scope: LocalMemoryScopeRequest,
   ): Promise<LocalMemoryConsolidationStatus> => {
     if (scope.scope !== 'bot') await localMemoryRoutingSettled();
     return localMemoryStore.consolidationStatus(
       scope,
       (inProcess): Promise<MemoryConsolidationStatusGetResult> => {
-        const route = explorerRoute(event, scope, inProcess);
+        const route =
+          source === 'manual'
+            ? { inProcess: daemonOnly, failClosed: true }
+            : explorerRoute(source, scope, inProcess);
         return readMemoryConsolidationStatusInDaemon(
           scopeToExplorerTarget(scope),
           isAccountReplica(scope),
@@ -628,9 +630,8 @@ export function registerLocalMemoryHandlers(
     },
   );
   // Every scope consolidates on the daemon only, for every sender (CAN-9910
-  // PR2, M-1). Main holds its tracker across the call against its own
-  // scheduler (CAN-4172) and reads no replica file. A Bot is admitted again
-  // after the reply.
+  // PR2, M-1). Main holds its reservation across the call and reads no
+  // replica file. A Bot is admitted again after the reply.
   const runInDaemonWithLock = async <T, D>(
     event: IpcMainInvokeEvent,
     scope: LocalMemoryScopeRequest,
@@ -667,7 +668,7 @@ export function registerLocalMemoryHandlers(
         event,
         scope,
         'consolidation',
-        () => statusOf(event, scope),
+        () => statusOf('manual', scope),
         (target, localDir) =>
           consolidateMemoryInDaemon(
             target,
@@ -696,7 +697,7 @@ export function registerLocalMemoryHandlers(
             restoredImports: 0,
             runs: 0,
           },
-          status: await statusOf(event, scope),
+          status: await statusOf('manual', scope),
         }),
         // A replica's rebuild is skipped before any revision check.
         async (target, localDir) =>

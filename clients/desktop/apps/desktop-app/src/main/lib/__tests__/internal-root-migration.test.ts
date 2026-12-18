@@ -174,6 +174,7 @@ import type {
 import type { W5Diagnosis } from '../w5-maintenance-diagnosis';
 import { W5MaintenanceRefusedError } from '../w5-maintenance';
 import { diagnoseW5State } from '../w5-maintenance-diagnosis';
+import * as w5Diagnosis from '../w5-maintenance-diagnosis';
 import {
   areOwnedPathsUnreplaced,
   assertNoDestructiveRecovery,
@@ -9846,6 +9847,13 @@ jobs:
       failure: typedFailure,
       detail: typedFailure.recovery,
     },
+    // CAN-10363: hold checks take no snapshot, so the next proof after the
+    // cohort fence is the reopen snapshot, and its refusal surfaces unchanged.
+    {
+      timing: 'reopen',
+      failure: typedFailure,
+      detail: typedFailure.recovery,
+    },
     {
       timing: 'before-claim',
       failure: { message: 'Foreign realm failure', code: 5, stage: {} },
@@ -9906,6 +9914,13 @@ jobs:
       const recordPath = join(identity.source, 'runtime/w5-maintenance.json');
       const claimPath = join(identity.source, 'runtime/startup-claim.json');
       let observed: { record: boolean; claim: boolean } | undefined;
+      let recordPresentCalls = 0;
+      // Where the refused proof ran: a hold check runs before maintenance
+      // diagnosis, the reopen snapshot after it and before the writer starts.
+      const workersBefore = startedWorkers.length;
+      let diagnosesFinished = 0;
+      let diagnosesAtFence: number | undefined;
+      let refusedAt: { diagnoses: number; writerStarted: boolean } | undefined;
       const rejectCold = jest
         .fn<Promise<void>, []>()
         .mockRejectedValue(failure);
@@ -9923,8 +9938,21 @@ jobs:
                 await qualification.assertHeld();
                 const record = (await statIfPresent(recordPath)) !== null;
                 const claim = (await statIfPresent(claimPath)) !== null;
-                if (timing === 'before-claim' || record) {
+                if (record) recordPresentCalls++;
+                if (recordPresentCalls === 1)
+                  diagnosesAtFence ??= diagnosesFinished;
+                // The cohort fence takes the first proof once the record exists;
+                // the reopen snapshot takes the second.
+                if (
+                  timing === 'before-claim' ||
+                  (record &&
+                    (timing === 'published-record' || recordPresentCalls >= 2))
+                ) {
                   observed = { record, claim };
+                  refusedAt = {
+                    diagnoses: diagnosesFinished - (diagnosesAtFence ?? 0),
+                    writerStarted: startedWorkers.length > workersBefore,
+                  };
                   return rejectCold();
                 }
               },
@@ -9939,10 +9967,20 @@ jobs:
         },
       });
       let refusal: unknown;
+      const actualDiagnose = diagnoseW5State;
+      const diagnose = jest
+        .spyOn(w5Diagnosis, 'diagnoseW5State')
+        .mockImplementation(async (...args) => {
+          const result = await actualDiagnose(...args);
+          diagnosesFinished++;
+          return result;
+        });
       try {
         await run();
       } catch (error) {
         refusal = error;
+      } finally {
+        diagnose.mockRestore();
       }
       expect(refusal).toBeInstanceOf(InternalRootMigrationRefused);
       if (!(refusal instanceof InternalRootMigrationRefused))
@@ -9964,9 +10002,14 @@ jobs:
         expect(refusal.recovery).not.toContain('stage ');
       }
       expect(observed).toEqual({
-        record: timing === 'published-record',
-        claim: timing === 'published-record',
+        record: timing !== 'before-claim',
+        claim: timing !== 'before-claim',
       });
+      if (timing === 'reopen') {
+        expect(recordPresentCalls).toBe(2);
+        // CAN-10363: a hold-check snapshot would be refused before diagnosis.
+        expect(refusedAt).toEqual({ diagnoses: 1, writerStarted: false });
+      }
       expect(await statIfPresent(identity.destination)).toBeNull();
       expect((await readFixtureJournal(identity))?.phase).toBe('prepared');
       expect(await statIfPresent(recordPath)).toBeNull();

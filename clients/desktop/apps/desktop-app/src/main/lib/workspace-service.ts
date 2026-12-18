@@ -14,7 +14,7 @@ import {
   type WorkspaceCreationReservationOptions,
 } from './w5-workspace-creation-commit';
 import { getW5IdentityStore } from './w5-commit-log-file-store';
-import { isW5CaptureWorkspaceId } from '../w5-commit-log/commit-log-worker-contract';
+import { isW5CaptureWorkspaceId } from '@canopy/core-runtime/node/w5/commit-log/worker-contract';
 import { runInW5CapturedView } from './w5-read-view';
 import { fingerprintW5File } from '@canopy/core-runtime/node/w5/commit-log/fingerprint';
 import {

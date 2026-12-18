@@ -1,3 +1,4 @@
+import type { VoiceDeliveryCue } from '@canopy/protocol/canopy-core';
 import type { AsrModelFiles, LocalTtsFiles, TtsModelFiles } from './config';
 
 /** Recognition input: mono Float32 PCM at this rate, in short frames. */
@@ -48,6 +49,11 @@ export type SpeechWorkerCommand =
        * them.
        */
       kokoroReadings?: true;
+      /**
+       * How the phrase opens, for the cloud voice only: main renders it as
+       * the model's markup on the request. The local voice speaks `text`.
+       */
+      cue?: VoiceDeliveryCue;
     }
   /**
    * Cloud synthesis: main's answer to `synthesize`. `audio` carries the
@@ -85,7 +91,13 @@ export type SpeechWorkerCommand =
 export type SpeechWorkerEvent =
   | { type: 'ready' }
   /** Cloud synthesis: one phrase for main to synthesize with the cloud voice. */
-  | { type: 'synthesize'; id: string; epoch: number; text: string }
+  | {
+      type: 'synthesize';
+      id: string;
+      epoch: number;
+      text: string;
+      cue?: VoiceDeliveryCue;
+    }
   /**
    * A phrase's audio went to the output: `waitMs` after `speak` asked for
    * it, queued behind earlier phrases and synthesized.
@@ -113,6 +125,25 @@ export type SpeechWorkerEvent =
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
+}
+
+/**
+ * The protocol's delivery cues, listed here so the speech worker's bundle
+ * doesn't load the protocol's schemas; `satisfies` keeps the two equal.
+ */
+const DELIVERY_CUES = {
+  warm: true,
+  curious: true,
+  thoughtful: true,
+  amused: true,
+  reassuring: true,
+} as const satisfies Record<VoiceDeliveryCue, true>;
+const DELIVERY_CUE_NAMES: ReadonlySet<unknown> = new Set(
+  Object.keys(DELIVERY_CUES),
+);
+
+function isDeliveryCue(value: unknown): value is VoiceDeliveryCue {
+  return DELIVERY_CUE_NAMES.has(value);
 }
 
 const MAX_TEXT = 2_000;
@@ -180,7 +211,8 @@ export function isSpeechWorkerCommand(
         typeof value.text === 'string' &&
         value.text.length <= MAX_TEXT &&
         typeof value.epoch === 'number' &&
-        (value.kokoroReadings === undefined || value.kokoroReadings === true)
+        (value.kokoroReadings === undefined || value.kokoroReadings === true) &&
+        (value.cue === undefined || isDeliveryCue(value.cue))
       );
     case 'synthesized':
       return (
@@ -213,7 +245,8 @@ export function isSpeechWorkerEvent(
         typeof value.epoch === 'number' &&
         typeof value.text === 'string' &&
         value.text.length > 0 &&
-        value.text.length <= MAX_TEXT
+        value.text.length <= MAX_TEXT &&
+        (value.cue === undefined || isDeliveryCue(value.cue))
       );
     case 'phrase-audio':
       return (

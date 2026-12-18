@@ -190,6 +190,7 @@ const REFRESH_RESOURCES: Readonly<Record<string, string>> = {
   'core.worktree.update': 'core.worktree.get',
   'core.worktree.hooks.setPaused': 'core.worktree.get',
   'core.worktree.reorder': 'core.worktree.list',
+  'core.worktree.pipelineResults.markSeen': 'core.worktree.get',
 };
 
 function domainOf(operation: string): Domain {

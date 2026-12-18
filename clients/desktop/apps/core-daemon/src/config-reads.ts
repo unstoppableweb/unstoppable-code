@@ -92,6 +92,7 @@ export function createDaemonConfigReadModule(
       ownership: STORAGE_OWNERSHIP,
       readMayRecover: () => false,
       log: options.log,
+      platform: options.platform,
     });
   }
 

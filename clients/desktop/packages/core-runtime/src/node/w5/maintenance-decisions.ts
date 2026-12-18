@@ -26,6 +26,7 @@ export const W5_RESOLVABLE_RESERVATION_OPERATIONS: ReadonlySet<string> =
     'core.workspace.scripts.update',
     'core.workspace.update',
     'core.worktree.hooks.setPaused',
+    'core.worktree.pipelineResults.markSeen',
     'core.worktree.reorder',
     'core.worktree.update',
   ]);

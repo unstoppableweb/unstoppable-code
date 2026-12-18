@@ -49,6 +49,8 @@ export interface LabsAccountSession {
   scope: string;
   signedIn: boolean;
   ready: boolean;
+  /** A signed-in session's cloud account id, once custody has named it. */
+  accountId?: string;
 }
 export interface LabsExperimentsDependencies {
   choicesPath: string;
@@ -97,12 +99,17 @@ export class LabsExperimentsService {
   private loadTicket = 0;
   private revision = 0;
   private choicesReady = false;
+  // A local save can make a partial map ready, even across restarts. Only
+  // a complete server response establishes what an absent choice means.
+  private readonly completeChoiceScopes = new Set<string>();
   private listeners = new Set<(snapshot: LabsSnapshot) => void>();
   private writes = new Map<string, Promise<unknown>>();
   private syncs = new Map<string, Promise<void>>();
   private queuedSyncs = new Map<string, Promise<void>>();
   private syncSessions = new Map<string, LabsAccountSession>();
   private loads = new Set<Promise<void>>();
+  private currentLoad: Promise<void> | undefined;
+  private loadRetryPending = false;
   private writeVersions = new Map<string, number>();
   private persistence: Promise<unknown> = Promise.resolve();
   private localSandboxChoice: boolean | undefined;
@@ -191,6 +198,33 @@ export class LabsExperimentsService {
       )
     );
   }
+  /**
+   * Whether an experiment is on for exactly this account, with its choices
+   * known (CAN-9910). `accountId` is the signed-in cloud account an effect
+   * acts as, or null for the device's local (signed-out or guest) choices.
+   * Explicit choices can come from the local cache. A signed-in rollout
+   * default requires a full GET or PUT map for this scope in this process.
+   */
+  isExperimentEnabledForAccount(id: string, accountId: string | null): boolean {
+    const session = this.session;
+    const scope = session.scope;
+    const sameAccount =
+      accountId === null
+        ? !session.signedIn
+        : session.signedIn && session.ready && session.accountId === accountId;
+    const choiceKnown =
+      !session.signedIn ||
+      this.completeChoiceScopes.has(scope) ||
+      Object.prototype.hasOwnProperty.call(this.accountChoices(scope), id);
+    return (
+      sameAccount &&
+      this.choicesReady &&
+      !this.invalidChoicesFile &&
+      this.hasLocalChoices(session) &&
+      choiceKnown &&
+      this.isExperimentEnabled(id)
+    );
+  }
   onSnapshotChanged(listener: (snapshot: LabsSnapshot) => void): () => void {
     this.listeners.add(listener);
     return (): void => {
@@ -199,6 +233,7 @@ export class LabsExperimentsService {
   }
   activate(session: LabsAccountSession): Promise<void> {
     this.generation++;
+    this.loadRetryPending = false;
     this.session = { ...session };
     if (
       !session.signedIn &&
@@ -211,10 +246,20 @@ export class LabsExperimentsService {
   }
   refreshChoices(): Promise<void> {
     const load = this.loadChoices();
+    this.currentLoad = load;
     this.loads.add(load);
     void load
       .finally(() => {
         this.loads.delete(load);
+        if (this.currentLoad !== load) return;
+        this.currentLoad = undefined;
+        // A local save can supersede the first GET without supplying a map.
+        if (
+          this.session.signedIn &&
+          this.session.ready &&
+          !this.completeChoiceScopes.has(this.session.scope)
+        )
+          this.loadRetryPending = true;
       })
       .catch(() => undefined);
     return load;
@@ -248,12 +293,15 @@ export class LabsExperimentsService {
           response.choices,
         ),
       };
+      this.completeChoiceScopes.add(session.scope);
+      this.loadRetryPending = false;
       this.choicesReady = true;
       this.publish();
-      await this.persistChoices();
+      await this.persistChoices().catch((error) => this.deps.diagnostic(error));
     } catch (error) {
       this.deps.diagnostic(error);
       if (current()) {
+        this.loadRetryPending = true;
         this.choicesReady = true;
         this.publish();
       }
@@ -423,11 +471,28 @@ export class LabsExperimentsService {
       .catch(() => undefined);
     return write;
   }
-  /** Pushes the current account's unsynced choices; failures stay pending. */
+  /** A send can join or bring forward the daemon's next retry for this account. */
+  retryChoiceLoadForAccount(accountId: string): Promise<void> | undefined {
+    if (!this.loadRetryPending || this.session.accountId !== accountId)
+      return undefined;
+    return this.currentLoad ?? this.refreshChoices();
+  }
+  /** The daemon's existing bounded backoff covers failed GETs as well as PUTs. */
   retryPendingSync(): Promise<void> {
+    if (this.loadRetryPending) return this.currentLoad ?? this.refreshChoices();
+    if (this.currentLoad && !this.hasPendingChoiceWrites())
+      return this.currentLoad;
     return this.syncPending(this.session);
   }
   hasPendingSync(): boolean {
+    // The active load's completion schedules its own retry. Don't advance
+    // the backoff twice when it publishes a snapshot before settling.
+    return (
+      this.hasPendingChoiceWrites() ||
+      (this.loadRetryPending && !this.currentLoad)
+    );
+  }
+  hasPendingChoiceWrites(): boolean {
     return (this.pendingSync[this.session.scope]?.length ?? 0) > 0;
   }
   /** Settles local work; background syncs are already durable as pending ids. */
@@ -548,6 +613,8 @@ export class LabsExperimentsService {
         this.writeVersions.set(scope, (this.writeVersions.get(scope) ?? 0) + 1);
       if (committed) {
         const next = this.withPendingChoices(scope, committed);
+        this.completeChoiceScopes.add(scope);
+        if (scope === this.session.scope) this.loadRetryPending = false;
         if (
           JSON.stringify(next) !== JSON.stringify(this.accountChoices(scope))
         ) {

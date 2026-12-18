@@ -124,6 +124,9 @@ import type {
   CoworkWorkEntrySummary,
   WorktreeChatBadgeChatRef,
 } from '@canopy/protocol/work-entries';
+import type { ChatWatcherAvailability } from '@canopy/protocol/app-advisor-watchers/chat-watchers';
+
+export type { ChatWatcherAvailability };
 export type {
   AgentModelConfig,
   AgentProviderType,
@@ -4920,28 +4923,6 @@ export interface CoworkWorkEntryData {
    */
   summary?: CoworkWorkEntrySummary;
 }
-
-/**
- * Renderer-facing projection of {@link AppAdvisorWatcher}. The summary omits
- * fields the renderer should not consume (e.g. `dedupeKey`, `updatedAt`,
- * `createdByToolUseId`) and is the payload of both
- * {@link AppAdvisorApi.listWatchers} and {@link AppAdvisorApi.onWatchersChanged}.
- *
- * Renderer code should treat the visible status set as `active | delivery_failed`;
- * the `firing` and `fired` variants of {@link AppAdvisorWatcherStatus} are
- * filtered out by the backend before broadcast.
- *
- * `failureKind` is the only piece of {@link AppAdvisorWatcher}'s backend-only
- * failure state that crosses to the renderer, and it surfaces solely as a
- * status label (see the frontend plan): `delivery` → `Delivery failed`,
- * `source` → `Source unavailable`. The runtime state (`runtimeState`) never
- * crosses this boundary.
- */
-export type ChatWatcherAvailability =
-  | 'owner_boundary'
-  | 'advisor_access_disabled'
-  | 'migration_required'
-  | 'runtime_unavailable';
 
 export type ChatWatcherHeldOutcome = {
   outcome: 'held';

@@ -1,4 +1,9 @@
 import { z } from 'zod';
+import {
+  canonicalChatWatcherEntrySchema,
+  isCanonicalChatWatcherTrigger,
+  type CanonicalChatWatcherEntry,
+} from '@canopy/protocol/app-advisor-watchers/chat-watchers';
 import type { AgentJson } from '../response';
 import type { AgentJsonSchema } from '../tools/definition';
 
@@ -7,117 +12,25 @@ import type { AgentJsonSchema } from '../tools/definition';
  * strict entry schemas, mixed-batch parsing and their JSON schema.
  */
 
-export const CANONICAL_CHAT_WATCHER_TRIGGERS = [
-  'project_task_chat_completion',
-  'project_new_chat_started',
-  'bot_task_chat_completion',
-  'bot_new_chat_started',
-] as const;
-export type CanonicalChatWatcherTrigger =
-  (typeof CANONICAL_CHAT_WATCHER_TRIGGERS)[number];
-
-/**
- * The chat triggers that address a worktree or Cowork chat directly. Where
- * canonical chat watchers are offered they are accepted compatibility
- * aliases, not advertised.
- */
-export const LEGACY_CHAT_WATCHER_TRIGGERS = [
-  'worktree_chat_completion',
-  'standalone_chat_completion',
-  'worktree_new_chat_started',
-  'standalone_new_chat_started',
-] as const;
-
-export function isLegacyChatWatcherTrigger(
-  value: unknown,
-): value is (typeof LEGACY_CHAT_WATCHER_TRIGGERS)[number] {
-  return LEGACY_CHAT_WATCHER_TRIGGERS.some((trigger) => trigger === value);
-}
-
-// Opaque public IDs, with no normalization before strict validation.
-const idSchema = z.string().min(1).max(512).regex(/\S/);
-const metadata = {
-  label: z.string().max(160).optional(),
-  followUpInstruction: z.string().max(8000).optional(),
-  allowDuplicate: z.boolean().optional(),
-};
-export const projectChatWatcherAddressSchema = z
-  .object({
-    projectId: idSchema,
-    taskId: idSchema,
-    chatId: idSchema,
-  })
-  .strict();
-export const projectChatWatcherScopeSchema = z
-  .object({
-    projectId: idSchema,
-    taskId: idSchema.optional(),
-  })
-  .strict();
-export const botChatWatcherAddressSchema = z
-  .object({
-    botId: idSchema,
-    taskId: idSchema,
-    chatId: idSchema,
-  })
-  .strict();
-export const botChatWatcherScopeSchema = z
-  .object({
-    botId: idSchema,
-    taskId: idSchema.optional(),
-  })
-  .strict();
-
-export const projectTaskChatCompletionWatcherSchema = z
-  .object({
-    ...metadata,
-    trigger: z.literal('project_task_chat_completion'),
-    target: projectChatWatcherAddressSchema,
-    armForNextCompletion: z.boolean().optional(),
-  })
-  .strict();
-export const projectNewChatStartedWatcherSchema = z
-  .object({
-    ...metadata,
-    trigger: z.literal('project_new_chat_started'),
-    target: projectChatWatcherScopeSchema,
-  })
-  .strict();
-export const botTaskChatCompletionWatcherSchema = z
-  .object({
-    ...metadata,
-    trigger: z.literal('bot_task_chat_completion'),
-    target: botChatWatcherAddressSchema,
-    armForNextCompletion: z.boolean().optional(),
-  })
-  .strict();
-export const botNewChatStartedWatcherSchema = z
-  .object({
-    ...metadata,
-    trigger: z.literal('bot_new_chat_started'),
-    target: botChatWatcherScopeSchema,
-  })
-  .strict();
-export const canonicalChatWatcherEntrySchema = z.discriminatedUnion('trigger', [
-  projectTaskChatCompletionWatcherSchema,
-  projectNewChatStartedWatcherSchema,
-  botTaskChatCompletionWatcherSchema,
+export {
+  CANONICAL_CHAT_WATCHER_TRIGGERS,
+  LEGACY_CHAT_WATCHER_TRIGGERS,
+  botChatWatcherAddressSchema,
+  botChatWatcherScopeSchema,
   botNewChatStartedWatcherSchema,
-]);
-export type CanonicalChatWatcherEntry = z.infer<
-  typeof canonicalChatWatcherEntrySchema
->;
-export const canonicalChatWatcherEnvelopeSchema = z
-  .object({
-    watchers: z.array(canonicalChatWatcherEntrySchema).min(1).max(10),
-  })
-  .strict();
+  botTaskChatCompletionWatcherSchema,
+  canonicalChatWatcherEntrySchema,
+  canonicalChatWatcherEnvelopeSchema,
+  isCanonicalChatWatcherTrigger,
+  isLegacyChatWatcherTrigger,
+  projectChatWatcherAddressSchema,
+  projectChatWatcherScopeSchema,
+  projectNewChatStartedWatcherSchema,
+  projectTaskChatCompletionWatcherSchema,
+  type CanonicalChatWatcherEntry,
+  type CanonicalChatWatcherTrigger,
+} from '@canopy/protocol/app-advisor-watchers/chat-watchers';
 
-export function isCanonicalChatWatcherTrigger(
-  value: unknown,
-): value is CanonicalChatWatcherTrigger {
-  return CANONICAL_CHAT_WATCHER_TRIGGERS.some((trigger) => trigger === value);
-}
 /**
  * Whether watcher tools offering `triggers` offer canonical project and bot
  * chat watchers, which also page active watchers by canonical target.

@@ -30,6 +30,7 @@ import { createDurableVaultSubject } from './durable-subject';
 import {
   GITHUB_PAT_OWNED_FAMILY_ROW,
   LINEAR_TOKEN_FAMILY_ROW,
+  USER_ENVIRONMENT_SECRETS_FAMILY_ROW,
   type DaemonVaultFamilyRow,
 } from '../../families';
 import {
@@ -40,6 +41,15 @@ import {
   VAULT_FAMILY_CLEARED,
   type VaultFamilyJournal,
 } from '../family-custody';
+import {
+  createDefaultEnvironmentConfig,
+  defaultEnvironmentNames,
+} from '../../../../user-environment';
+import {
+  createUserEnvironmentVault,
+  UserEnvironmentNotReadyError,
+} from '../../user-environment-copy';
+import { encodeUserEnvironmentDocument } from '../../user-environment-document';
 
 // The shared V0 kit, unchanged, on the durable store (CAN-5448).
 runVaultRepositoryConformance({ describe, it }, createDurableVaultSubject);
@@ -1443,6 +1453,279 @@ describe('family custody journal (CF-0b)', () => {
       // current bytes restores the copy (an owned family would stay cleared).
       await expect(write(target, 'reseeded', true)).resolves.toEqual(committed);
       expect(await target.stored()).toBe('reseeded');
+    } finally {
+      target.dispose();
+    }
+  });
+
+  // CAN-10295: the production environments row, a journaled document mirror.
+  it('converges the environments mirror on its journal: the document bound to its generation, deleted when it moves, its 900 KB bound, and no clear', async () => {
+    const row = USER_ENVIRONMENT_SECRETS_FAMILY_ROW;
+    expect(row).toMatchObject({
+      state: 'active',
+      custody: 'mirror',
+      seed: 'converge',
+      clear: 'never',
+      codec: 'document',
+      journalSlot: 'user-environment-secrets',
+      maxBytes: 900_000,
+    });
+    const denied = { kind: 'blocked', reason: 'denied' } as const;
+    const target = await subject(row);
+    try {
+      const document = '{"version":2,"environments":[]}';
+      await expect(write(target, document, true)).resolves.toEqual(committed);
+      const [entry] = await target.reader.repository.list();
+      expect(entry).toMatchObject({
+        family: 'user-environment-secrets',
+        label: 'Environments',
+        revision: 0,
+      });
+      expect(target.journal.read()).toMatchObject({
+        kind: 'read',
+        record: {
+          family: 'user-environment-secrets',
+          custody: 'mirror',
+          by: 'seed',
+          fence: {
+            source: identity,
+            pin: { ref: entry?.ref, revision: 0 },
+            legacyGeneration: generation('ciphertext one'),
+          },
+        },
+      });
+      await expect(write(target, 'other', true)).resolves.toEqual(unchanged);
+      expect(await target.stored()).toBe(document);
+      // Every clear is refused; the legacy file stays authoritative.
+      await expect(target.authority.clear()).resolves.toEqual(denied);
+      expect(await target.reader.repository.list()).toEqual([entry]);
+      // Main rewrote its file: the copy bound to the old generation is
+      // deleted on the next read, never served.
+      target.legacy.current = 'ciphertext two';
+      await expect(
+        target.authority.resolve('execution-secret'),
+      ).resolves.toEqual(stale);
+      expect(await target.reader.repository.list()).toEqual([]);
+      // The row's bound, below the vault's 1 MB entry.
+      await expect(write(target, 'x'.repeat(900_001), true)).resolves.toEqual(
+        denied,
+      );
+      expect(await target.reader.repository.list()).toEqual([]);
+      await expect(write(target, 'y'.repeat(900_000), true)).resolves.toEqual(
+        committed,
+      );
+      expect((await target.stored())?.length).toBe(900_000);
+    } finally {
+      target.dispose();
+    }
+  });
+
+  const environmentNames = defaultEnvironmentNames('Canopy');
+  const documentWith = (value: string): string => {
+    const config = createDefaultEnvironmentConfig(
+      '2026-12-16T00:00:00.000Z',
+      environmentNames,
+    );
+    const [first, ...rest] = config.environments;
+    if (!first) throw new Error('No default environment');
+    return encodeUserEnvironmentDocument({
+      ...config,
+      environments: [
+        { ...first, variables: [{ key: 'K', value, secret: true }] },
+        ...rest,
+      ],
+    });
+  };
+  const seedAs = (
+    legacy: string,
+    material: string,
+  ): Parameters<VaultFamilyAuthority['importIfAbsent']>[0] => ({
+    source: identity,
+    legacyGeneration: generation(legacy),
+    material: Buffer.from(material),
+  });
+  const notReadyReason = (call: () => unknown): unknown => {
+    try {
+      return call();
+    } catch (error) {
+      return error instanceof UserEnvironmentNotReadyError
+        ? error.reason
+        : error;
+    }
+  };
+
+  // CAN-10295: the injector's copy carries the generation its authority
+  // checked, so a file that goes A→B→A around a refresh serves nothing.
+  it('labels the environments copy with the generation its authority checked, and admits only a document it decodes', async () => {
+    const target = await subject(USER_ENVIRONMENT_SECRETS_FAMILY_ROW);
+    // The file reads B only while the authority checks it.
+    let during: string | null = null;
+    const raced: VaultFamilyAuthority = {
+      ...target.authority,
+      resolve: async (purpose) => {
+        const settled = target.legacy.current;
+        if (during !== null) target.legacy.current = during;
+        try {
+          return await target.authority.resolve(purpose);
+        } finally {
+          target.legacy.current = settled;
+        }
+      },
+    };
+    const vault = createUserEnvironmentVault({
+      authority: raced,
+      identity,
+      legacyGeneration: () =>
+        Promise.resolve(
+          target.legacy.current && generation(target.legacy.current),
+        ),
+      names: environmentNames,
+    });
+    const notReady = (): unknown =>
+      notReadyReason(() => vault.injector.inject());
+    try {
+      target.legacy.current = 'ciphertext B';
+      await expect(
+        target.authority.importIfAbsent(
+          seedAs('ciphertext B', documentWith('from-B')),
+        ),
+      ).resolves.toEqual(committed);
+      // A→B→A: both of the injector's reads see A, the authority sees B and
+      // serves B's copy. It is never cached as A's, with no commit to follow.
+      target.legacy.current = 'ciphertext A';
+      during = 'ciphertext B';
+      await expect(vault.injector.prime()).rejects.toMatchObject({
+        reason: 'stale',
+      });
+      expect(notReady()).toBe('stale');
+      during = null;
+      // An undecodable document never claims A's generation...
+      for (const material of ['{not json', '{"version":2}', '[]'])
+        await expect(
+          vault.family.authority.importIfAbsent(
+            seedAs('ciphertext A', material),
+          ),
+        ).resolves.toEqual({ kind: 'blocked', reason: 'denied' });
+      expect(target.journal.read()).toMatchObject({
+        record: { fence: { legacyGeneration: generation('ciphertext B') } },
+      });
+      // ...so A's write-through commits rather than answering `unchanged`.
+      await expect(
+        vault.family.authority.importIfAbsent(
+          seedAs('ciphertext A', documentWith('from-A')),
+        ),
+      ).resolves.toEqual(committed);
+      await vault.injector.prime();
+      expect(vault.injector.inject()).toEqual({ K: 'from-A' });
+    } finally {
+      target.dispose();
+    }
+  });
+
+  // CAN-10295: readings apply in the order they happen, so a prime never
+  // launches with a copy older than the file it read; and a removed file
+  // still lets the authority delete the copy it no longer binds.
+  it('never serves an older environments copy when readings finish out of order, and deletes the copy once the file is gone', async () => {
+    const target = await subject(USER_ENVIRONMENT_SECRETS_FAMILY_ROW);
+    // While `holding`, each injector reading waits for the test to answer it.
+    let holding = false;
+    const answers: Array<(value: string | null) => void> = [];
+    // Deletes the file right after the authority's check, before the
+    // injector's own reading.
+    let deleteAfterResolve = false;
+    const raced: VaultFamilyAuthority = {
+      ...target.authority,
+      resolve: async (purpose) => {
+        try {
+          return await target.authority.resolve(purpose);
+        } finally {
+          if (deleteAfterResolve) target.legacy.current = null;
+          deleteAfterResolve = false;
+        }
+      },
+    };
+    const vault = createUserEnvironmentVault({
+      authority: raced,
+      identity,
+      legacyGeneration: () =>
+        holding
+          ? new Promise<string | null>((answer) => answers.push(answer))
+          : Promise.resolve(
+              target.legacy.current && generation(target.legacy.current),
+            ),
+      names: environmentNames,
+    });
+    const settle = async (): Promise<void> => {
+      for (let turn = 0; turn < 50; turn++) await Promise.resolve();
+    };
+    const entries = async (): Promise<number> =>
+      (await target.reader.repository.list()).length;
+    const seed = async (legacy: string, value: string): Promise<void> => {
+      target.legacy.current = legacy;
+      await expect(
+        vault.family.authority.importIfAbsent(
+          seedAs(legacy, documentWith(value)),
+        ),
+      ).resolves.toEqual(committed);
+      await vault.injector.prime();
+      expect(vault.injector.inject()).toEqual({ K: value });
+    };
+    try {
+      await seed('ciphertext A', 'from-A');
+      holding = true;
+      const first = vault.injector.prime();
+      await settle();
+      const second = vault.injector.prime();
+      await settle();
+      holding = false;
+      // Main rewrote its file and its write-through hasn't committed. The
+      // newest pending reading answers A, then the oldest B; with readings
+      // run one at a time they're the same, and the second prime reads B.
+      target.legacy.current = 'ciphertext B';
+      answers.at(-1)?.(generation('ciphertext A'));
+      await settle();
+      answers[0]?.(generation('ciphertext B'));
+      const settled = await Promise.allSettled([first, second]);
+      expect(settled.map(({ status }) => status)).toEqual([
+        'fulfilled',
+        'rejected',
+      ]);
+      expect(settled[1]).toMatchObject({ reason: { reason: 'stale' } });
+      expect(notReadyReason(() => vault.injector.inject())).toBe('stale');
+
+      // The by-reference reader without a file: no reference resolves, and
+      // the stale copy is deleted rather than kept at rest.
+      await seed('ciphertext B', 'from-B');
+      expect(await entries()).toBe(1);
+      target.legacy.current = null;
+      await expect(
+        vault.executionSource.values(new AbortController().signal),
+      ).resolves.toEqual(new Map());
+      expect(await entries()).toBe(0);
+      // The injector's refresh without a file: the default config, and the
+      // same deletion.
+      await seed('ciphertext C', 'from-C');
+      expect(await entries()).toBe(1);
+      target.legacy.current = null;
+      await vault.injector.prime();
+      expect(vault.injector.inject()).toEqual({});
+      expect(await entries()).toBe(0);
+      // Deleted after the authority checked it, a file leaves its copy for
+      // one prime; the next prime, still without a file, deletes it.
+      await seed('ciphertext D', 'from-D');
+      target.legacy.current = 'ciphertext E';
+      await expect(
+        target.authority.importIfAbsent(
+          seedAs('ciphertext E', documentWith('from-E')),
+        ),
+      ).resolves.toEqual(committed);
+      deleteAfterResolve = true;
+      await vault.injector.prime();
+      expect(vault.injector.inject()).toEqual({});
+      expect(await entries()).toBe(1);
+      await vault.injector.prime();
+      expect(vault.injector.inject()).toEqual({});
+      expect(await entries()).toBe(0);
     } finally {
       target.dispose();
     }

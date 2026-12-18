@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import nodeCrypto, { createHash, randomUUID } from 'node:crypto';
 import { existsSync, promises as fsModule } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -706,6 +706,11 @@ describe('daemon host', () => {
     // CAN-9909: forward proxy env vars and branded speech-model dev override URLs;
     // preserve control-bearing proxy URLs as a fail-closed invalid sentinel.
     const speechOut = join(root, 'env-speech.json');
+    // CAN-9909: the brand's Cursor home relocation reaches the daemon under
+    // the upper-case name it reads: case variants fold on Windows only, and
+    // disagreeing variants or control characters are omitted. The value is
+    // resolved verbatim, never trimmed, as chat discovery reads it.
+    const cursorHome = join(root, 'cursor home');
     const { supervisor: speechSupervisor } = host({
       environmentSource: {
         ...(windows
@@ -714,11 +719,22 @@ describe('daemon host', () => {
               USERPROFILE: root,
               APPDATA: root,
               Https_Proxy: 'http://proxy.internal:3128',
+              Canopy_Cursor_User_Home: `${cursorHome} `,
+              OTHER_CURSOR_USER_HOME: join(root, 'a'),
+              Other_Cursor_User_Home: join(root, 'b'),
+              // Variants that differ only in surrounding whitespace disagree.
+              SPACED_CURSOR_USER_HOME: join(root, 'c'),
+              Spaced_Cursor_User_Home: ` ${join(root, 'c')}`,
             }
           : {
               HOME: root,
               HTTPS_PROXY: 'http://proxy.internal:3128',
+              CANOPY_CURSOR_USER_HOME: `${cursorHome} `,
+              other_cursor_user_home: join(root, 'a'),
             }),
+        BAD_CURSOR_USER_HOME: `${cursorHome}\nbad`,
+        // A trailing control character omits it too, never trimmed away.
+        TRAILING_CURSOR_USER_HOME: `${cursorHome}\n`,
         NO_PROXY: 'localhost\t127.0.0.1',
         ALL_PROXY: 'http://all-proxy.internal:8080',
         HTTP_PROXY: '\n',
@@ -756,10 +772,118 @@ describe('daemon host', () => {
         'HTTP_PROXY',
         'invalid://control-char-in-proxy-env',
       );
+      expect(environment).toHaveProperty(
+        'CANOPY_CURSOR_USER_HOME',
+        resolve(`${cursorHome} `),
+      );
+      expect(environment).not.toHaveProperty('OTHER_CURSOR_USER_HOME');
+      expect(environment).not.toHaveProperty('Other_Cursor_User_Home');
+      expect(environment).not.toHaveProperty('other_cursor_user_home');
+      expect(environment).not.toHaveProperty('BAD_CURSOR_USER_HOME');
+      expect(environment).not.toHaveProperty('TRAILING_CURSOR_USER_HOME');
+      expect(environment).not.toHaveProperty('SPACED_CURSOR_USER_HOME');
       expect(environment).not.toHaveProperty('SENTINEL_SECRET');
     } finally {
       await speechSupervisor.terminateDaemon(speechChild, signal);
     }
+
+    // CAN-9909: the provider homes the launcher resolved reach the daemon
+    // exactly, over anything forwarded from the environment, so both read
+    // the same folders (on Windows the child otherwise gets no HOME).
+    // CODEX_HOME and the Cursor home are forwarded verbatim, control
+    // characters included, so the daemon never reads another folder; a
+    // blank one is omitted along with what was forwarded under its name. An
+    // absent codexHome leaves the environment's CODEX_HOME as forwarded.
+    const mainHome = join(root, 'main home');
+    const homesBase = windows
+      ? { SystemRoot: process.env.SystemRoot, USERPROFILE: root, APPDATA: root }
+      : { HOME: root };
+    for (const testCase of [
+      {
+        homes: {
+          home: mainHome,
+          codexHome: join(mainHome, '.codex'),
+          cursorUserHome: {
+            name: 'CANOPY_CURSOR_USER_HOME',
+            value: `${cursorHome} `,
+          },
+        },
+        expected: {
+          HOME: resolve(mainHome),
+          CODEX_HOME: resolve(join(mainHome, '.codex')),
+          CANOPY_CURSOR_USER_HOME: resolve(`${cursorHome} `),
+        },
+      },
+      {
+        homes: {
+          codexHome: '  ',
+          cursorUserHome: {
+            name: 'CANOPY_CURSOR_USER_HOME',
+            value: `${cursorHome}\n`,
+          },
+        },
+        expected: {
+          HOME: windows ? undefined : root,
+          CODEX_HOME: undefined,
+          CANOPY_CURSOR_USER_HOME: resolve(`${cursorHome}\n`),
+        },
+      },
+      {
+        homes: {
+          home: mainHome,
+          cursorUserHome: { name: 'CANOPY_CURSOR_USER_HOME', value: '  ' },
+        },
+        expected: {
+          HOME: resolve(mainHome),
+          CODEX_HOME: resolve(join(root, 'other codex')),
+          CANOPY_CURSOR_USER_HOME: undefined,
+        },
+      },
+    ]) {
+      const homesOut = join(root, 'env-homes.json');
+      const { supervisor: homesSupervisor } = host({
+        environmentSource: {
+          ...homesBase,
+          CODEX_HOME: join(root, 'other codex'),
+          CANOPY_CURSOR_USER_HOME: join(root, 'other cursor'),
+        },
+        providerHomes: testCase.homes,
+      }).ports;
+      const homesChild = await homesSupervisor.spawnDaemon({
+        executable: node,
+        args: ['-e', script, homesOut],
+        signal,
+      });
+      try {
+        await expect(homesChild.exited).resolves.toEqual({
+          code: 0,
+          signal: null,
+        });
+        const environment: unknown = JSON.parse(
+          await fs.readFile(homesOut, 'utf8'),
+        );
+        for (const [key, value] of Object.entries(testCase.expected)) {
+          if (value === undefined) expect(environment).not.toHaveProperty(key);
+          else expect(environment).toHaveProperty(key, value);
+        }
+      } finally {
+        await homesSupervisor.terminateDaemon(homesChild, signal);
+      }
+    }
+    // A Cursor home name that is not a relocation variable is a defect.
+    await expect(
+      host({
+        environmentSource: homesBase,
+        providerHomes: {
+          codexHome: join(mainHome, '.codex'),
+          cursorUserHome: { name: 'PATH', value: mainHome },
+        },
+      }).ports.supervisor.spawnDaemon({
+        executable: node,
+        args: ['-e', script, join(root, 'env-bad.json')],
+        signal,
+      }),
+    ).rejects.toMatchObject({ payload: { kind: 'failed_precondition' } });
   });
 
   it('rejects before any child exists for missing or foreign executables and oversized handles', async () => {
@@ -1053,6 +1177,7 @@ describe('daemon host', () => {
     });
     expect(ordinarySpawn).not.toHaveBeenCalled();
     expect(spawn).toHaveBeenCalledTimes(1);
+    expect(daemon.migrationChannel).toBe(true);
     const [request, auth, forwardedSignal] = spawn.mock.calls[0];
     expect(forwardedSignal).toBe(signal);
     expect(auth.secret).toMatch(/^[0-9a-f]{64}$/);
@@ -1068,9 +1193,130 @@ describe('daemon host', () => {
     expect(JSON.stringify(request.environment)).not.toContain(auth.secret);
     await launch.ports.supervisor.terminateDaemon(daemon, signal);
 
+    // CAN-5865 Unit A: the launcher hardens before any per-launch secret, and
+    // a declined or failed hardening is an ordinary owned spawn.
+    const order: string[] = [];
+    // Each mint is named by its bytes, so the migration secret is told apart
+    // from the owner secret that rotation draws from the same source.
+    const { randomBytes } = nodeCrypto;
+    const mint = jest
+      .spyOn(nodeCrypto, 'randomBytes')
+      .mockImplementation((size: number) => {
+        const bytes = randomBytes(size);
+        order.push(`mint:${bytes.toString('hex')}`);
+        return bytes;
+      });
+    const hardenedCredential = createDaemonOwnerCredential();
+    const rotate = hardenedCredential.rotate.bind(hardenedCredential);
+    jest.spyOn(hardenedCredential, 'rotate').mockImplementation(() => {
+      order.push('rotate');
+      return rotate();
+    });
+    // Recorded on settlement, so a mint started while hardening is still
+    // pending lands ahead of it.
+    const hardenLauncher = jest.fn(async (given: AbortSignal) => {
+      expect(given).toBe(signal);
+      await Promise.resolve();
+      order.push('hardened');
+      return true;
+    });
+    spawn.mockImplementation(() => {
+      order.push('spawn');
+      return Promise.resolve(child);
+    });
+    const hardened = host({
+      ownedChildren: { spawn: ordinarySpawn },
+      migration: { spawn, hardenLauncher },
+      ownerCredential: hardenedCredential,
+    });
+    const hardenedDaemon = await hardened.ports.supervisor.spawnDaemon({
+      executable: node,
+      args: ['--migration-channel'],
+      claimHandle,
+      signal,
+    });
+    expect(spawn).toHaveBeenCalledTimes(2);
+    const [hardenedRequest, hardenedAuth] = spawn.mock.calls[1];
+    const hardenedHandoff: unknown = JSON.parse(hardenedRequest.stdin ?? '');
+    const hardenedOwnerSecret = String(
+      Reflect.get(
+        Object(Reflect.get(Object(hardenedHandoff), 'owner')),
+        'secret',
+      ),
+    );
+    expect(order).toEqual([
+      'hardened',
+      `mint:${hardenedAuth.secret}`,
+      'rotate',
+      `mint:${hardenedOwnerSecret}`,
+      'spawn',
+    ]);
+    expect(hardenedDaemon.migrationChannel).toBe(true);
+    expect(hardenedRequest.args).toEqual(['--migration-channel']);
+    await hardened.ports.supervisor.terminateDaemon(hardenedDaemon, signal);
+    const declinedSpawn = jest.fn<
+      ReturnType<CanopyOwnedDaemonChildren['spawn']>,
+      Parameters<CanopyOwnedDaemonChildren['spawn']>
+    >(() => Promise.resolve(child));
+    for (const decline of [
+      (): Promise<boolean> => Promise.resolve(false),
+      (): Promise<boolean> => Promise.reject(new Error('readback refused')),
+    ]) {
+      const declined = host({
+        ownedChildren: { spawn: declinedSpawn },
+        migration: { spawn, hardenLauncher: decline },
+      });
+      expect(declined.daemon.migrationChannel).toBe(true);
+      const plain = await declined.ports.supervisor.spawnDaemon({
+        executable: node,
+        args: ['--migration-channel', '--keep'],
+        claimHandle,
+        signal,
+      });
+      const calls = declinedSpawn.mock.calls;
+      const plainRequest = calls[calls.length - 1]?.[0];
+      expect(plainRequest?.args).toEqual(['--keep']);
+      // The launcher reports the role from this, so a fallback is no launcher.
+      expect(plain.migrationChannel).toBeUndefined();
+      expect(plainRequest?.stdin).toBe(JSON.stringify(claimHandle));
+      expect(plainRequest?.environment.CANOPY_DAEMON_CLAIM_HANDOFF).toBe(
+        'stdin-v1',
+      );
+      await declined.ports.supervisor.terminateDaemon(plain, signal);
+    }
+    expect(declinedSpawn).toHaveBeenCalledTimes(2);
+    expect(spawn).toHaveBeenCalledTimes(2);
+    // Nothing was minted for a launch that was not hardened.
+    expect(mint).toHaveBeenCalledTimes(2);
+    mint.mockRestore();
+    // Cancellation during hardening spawns nothing.
+    const cancel = new AbortController();
+    const reason = new Error('launch cancelled');
+    const cancelled = host({
+      ownedChildren: { spawn: declinedSpawn },
+      migration: {
+        spawn,
+        hardenLauncher: () => {
+          cancel.abort(reason);
+          return Promise.reject(new Error('hardening interrupted'));
+        },
+      },
+    });
+    await expect(
+      cancelled.ports.supervisor.spawnDaemon({
+        executable: node,
+        args: ['--migration-channel'],
+        signal: cancel.signal,
+      }),
+    ).rejects.toBe(reason);
+    expect(declinedSpawn).toHaveBeenCalledTimes(2);
+    expect(spawn).toHaveBeenCalledTimes(2);
+    expect(ordinarySpawn).not.toHaveBeenCalled();
+
     // CAN-5771 D19: a Windows launch hands its owner secret and its own
-    // identity over stdin (stdin-owner-v2), with no startup claim, and
-    // presents the desktop peer proof only once that spawn is recorded.
+    // identity over stdin (stdin-owner-v2), with its startup claim when it
+    // holds one (CAN-10274), and presents the desktop peer proof only once
+    // that spawn is recorded.
     const ownerCredential = createDaemonOwnerCredential();
     const ownedSpawn = jest.fn<
       ReturnType<CanopyOwnedDaemonChildren['spawn']>,
@@ -1103,23 +1349,71 @@ describe('daemon host', () => {
     });
     const { dataRootHash } = windowsLaunch;
     expect(ownerCredential.peerProof(dataRootHash)).toBeUndefined();
-    // A pipe daemon refuses startup claims, so a Windows claim handoff
-    // fails closed before any spawn or owner secret rotation.
-    await expect(
-      windowsLaunch.ports.supervisor.spawnDaemon({
-        executable: node,
-        args: [],
-        claimHandle: { claimId: 'bearer-claim-secret' },
-        signal,
-      }),
-    ).rejects.toMatchObject({
-      payload: {
-        kind: 'failed_precondition',
-        message: 'Core executable could not be started.',
+    expect(ownerCredential.spawnedPid()).toBeNull();
+    // CAN-10274: the claim token rides the owner payload on stdin only.
+    const windowsClaim = { claimId: 'bearer-claim-secret' };
+    const claimed = await windowsLaunch.ports.supervisor.spawnDaemon({
+      executable: node,
+      args: [],
+      claimHandle: windowsClaim,
+      signal,
+    });
+    expect(ownedSpawn).toHaveBeenCalledTimes(1);
+    const [claimedRequest] = ownedSpawn.mock.calls[0];
+    expect(claimedRequest.environment.CANOPY_DAEMON_CLAIM_HANDOFF).toBe(
+      'stdin-owner-v2',
+    );
+    const claimedHandoff: unknown = JSON.parse(claimedRequest.stdin ?? '');
+    const claimedSecret = String(
+      Reflect.get(
+        Object(Reflect.get(Object(claimedHandoff), 'owner')),
+        'secret',
+      ),
+    );
+    expect(claimedSecret).toMatch(/^[0-9a-f]{64}$/);
+    expect(claimedHandoff).toEqual({
+      claim: windowsClaim,
+      owner: {
+        secret: claimedSecret,
+        pid: 4242,
+        startIdentity: 'win32-launcher-start',
       },
     });
-    expect(ownedSpawn).not.toHaveBeenCalled();
-    expect(ownerCredential.spawnedPid()).toBeNull();
+    expect(JSON.stringify(claimedRequest.args)).not.toContain(
+      'bearer-claim-secret',
+    );
+    expect(JSON.stringify(claimedRequest.environment)).not.toContain(
+      'bearer-claim-secret',
+    );
+    await windowsLaunch.ports.supervisor.terminateDaemon(claimed, signal);
+    ownedSpawn.mockClear();
+    // A declined Windows migration is a plain spawn, claim included.
+    const declinedWindows = host({
+      platform: 'win32',
+      ownedChildren: { spawn: ownedSpawn },
+      migration: { spawn, hardenLauncher: () => Promise.resolve(false) },
+    });
+    const declinedPlain = await declinedWindows.ports.supervisor.spawnDaemon({
+      executable: node,
+      args: ['--migration-channel'],
+      claimHandle: windowsClaim,
+      signal,
+    });
+    expect(ownedSpawn).toHaveBeenCalledTimes(1);
+    const [declinedRequest] = ownedSpawn.mock.calls[0];
+    expect(declinedRequest.args).toEqual([]);
+    expect(declinedPlain.migrationChannel).toBeUndefined();
+    expect(declinedRequest.stdin).toBe(JSON.stringify(windowsClaim));
+    expect(declinedRequest.environment.CANOPY_DAEMON_CLAIM_HANDOFF).toBe(
+      'stdin-v1',
+    );
+    expect(spawn).toHaveBeenCalledTimes(2);
+    await declinedWindows.ports.supervisor.terminateDaemon(
+      declinedPlain,
+      signal,
+    );
+    ownedSpawn.mockClear();
+    // A launch without a claim port (the CAN-10258 lease) still sends null.
     const owned = await windowsLaunch.ports.supervisor.spawnDaemon({
       executable: node,
       args: [],
@@ -1162,24 +1456,29 @@ describe('daemon host', () => {
   // so libuv's kill-on-close job cannot end it and hide a regression.
   const windowsIt = windows ? it : undefined;
 
+  // CAN-10274: the CLI host's Windows path, through the native stdin pipe.
   windowsIt?.(
-    'refuses a startup claim handoff on Windows and forwards only allowed storage overrides',
+    'hands the claim over stdin on Windows, never argv or env, and forwards only allowed storage overrides',
     async () => {
       await verifyStorageOverrideEnvironment();
+      const out = join(root, 'child.txt');
+      const script = `let s='';process.stdin.on('data',d=>s+=d).on('end',()=>require('fs').writeFileSync(process.argv[1],[s,process.env.CANOPY_DAEMON_CLAIM_HANDOFF??'-',JSON.stringify([process.argv,process.env])].join('\\n')))`;
+      // A Windows data root's backslashes double under JSON escaping.
+      const handle = { claimId: 'bearer-claim-secret', dataRoot: root };
       const { supervisor } = host().ports;
-      await expect(
-        supervisor.spawnDaemon({
-          executable: node,
-          args: ['-e', ''],
-          claimHandle: { claimId: 'bearer-claim-secret' },
-          signal,
-        }),
-      ).rejects.toMatchObject({
-        payload: {
-          kind: 'failed_precondition',
-          message: 'Core executable could not be started.',
-        },
-      });
+      const run = async (claimHandle?: object): Promise<string[]> => {
+        const command = { executable: node, args: ['-e', script, out], signal };
+        const child = await supervisor.spawnDaemon({ ...command, claimHandle });
+        await expect(child.exited).resolves.toEqual({ code: 0, signal: null });
+        await supervisor.terminateDaemon(child, signal);
+        return (await fs.readFile(out, 'utf8')).split('\n');
+      };
+      const [stdin = '', marker, visible] = await run(handle);
+      expect(stdin).toBe(JSON.stringify(handle));
+      expect(marker).toBe('stdin-v1');
+      expect(visible).not.toContain('bearer-claim-secret');
+      expect(visible).not.toContain('env-leak');
+      expect((await run()).slice(0, 2)).toEqual(['', '-']);
     },
     30_000,
   );

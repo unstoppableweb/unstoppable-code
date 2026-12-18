@@ -32,6 +32,7 @@ import {
 } from '@canopy/protocol/canopy-core';
 
 import {
+  canopyCancelledError,
   canopyUnavailableError,
   type SpawnFailureDetails,
 } from '../../../runtime/errors';
@@ -1953,11 +1954,24 @@ export class PipelineHostSupervisor implements PipelineExecutionWorker {
     return parsed.data;
   }
 
+  /**
+   * `abandoned`, asked once the host is ready, ends a sweep before it is
+   * sent: no call is left to answer. A sent sweep runs to its request timeout.
+   */
   public async sweep(
     params: WorkerPipelineRecoverySweepParams,
+    abandoned?: () => boolean,
   ): Promise<WorkerPipelineRecoverySweepResult> {
+    let host: LiveHost;
     try {
-      const host = await this.liveHost();
+      host = await this.liveHost();
+    } catch {
+      throw canopyUnavailableError('Workflow recovery is unavailable.', {
+        kind: 'same_idempotency_key',
+      });
+    }
+    if (abandoned?.()) throw canopyCancelledError();
+    try {
       const value = await this.send(
         host,
         { op: 'sweep', executionIds: [...params.executionIds] },

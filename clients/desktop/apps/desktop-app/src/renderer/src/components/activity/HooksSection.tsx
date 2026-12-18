@@ -24,6 +24,7 @@ import {
   type HookAction,
 } from '@canopy/desktop-shared/hooks';
 import { getModelDisplayName } from '@canopy/desktop-shared/types';
+import { resolvePausedHookKeys } from '@canopy/protocol/canopy-core';
 import { resolvePipelineModelAliasLenient } from '@canopy/execution-engine/pipelines/normalize-pipeline';
 import type {
   HookRunResponse,
@@ -527,8 +528,12 @@ export function useHooksSectionHostModel({
     ? buildHookEntries(project, worktreeId, appliedProjectWorktreeHooks)
     : [];
 
-  const pausedKeySet = new Set(pausedHookKeys);
   const entryKeys = entries.map((entry) => entry.hook.hookKey);
+  // A bare trigger name stored by an older writer stands for its hooks, so a
+  // toggle edits and sends scoped keys only (CAN-10338).
+  const pausedKeySet = new Set(
+    resolvePausedHookKeys(pausedHookKeys, entryKeys),
+  );
   const configuredHookKeys = new Set(entryKeys);
   const hasConfiguredHookForWatcher = (
     target: Extract<

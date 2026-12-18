@@ -15,6 +15,8 @@ import { botNamesFor } from '@canopy/protocol/ui-labels';
 /** The Bots section rows, in order. `null` while Bots are unavailable. */
 export interface BotsSectionModel {
   readonly rows: readonly BotRecord[];
+  /** The registry could not be read: the section stays and says so. */
+  readonly failed?: boolean;
 }
 
 /** A project's pinned Bot rows, keyed by project ID. */
@@ -80,7 +82,9 @@ export function deriveBotsSection(
   const cached = sectionModels.get(snapshot);
   if (cached !== undefined) return cached;
   let model: BotsSectionModel | null = null;
-  if (snapshot.status === 'ready') {
+  if (snapshot.status === 'failed') {
+    model = { rows: [], failed: true };
+  } else if (snapshot.status === 'ready') {
     const listed = snapshot.bots.filter(
       (bot) => live(bot) && bot.showInSidebar,
     );
@@ -93,6 +97,8 @@ export function deriveBotsSection(
       .sort(compareByName);
     model = {
       rows: [...seated, ...(defaultBot ? [defaultBot] : []), ...rest],
+      // The Bots last read stay listed; the failed read is said above them.
+      ...(snapshot.stale === true ? { failed: true } : {}),
     };
   }
   sectionModels.set(snapshot, model);

@@ -1000,6 +1000,22 @@ export async function archivedContainerHoldsChatReadOnly(
   );
 }
 
+/**
+ * Whether the archive's chats are already in native v2 storage (CAN-9908):
+ * reads only the authority manifest, so it writes nothing. A legacy archive
+ * is migrated by its first read in main, the archive's only writer.
+ */
+export async function archivedContainerChatsAreNative(
+  projectId: string,
+  containerId: string,
+): Promise<boolean> {
+  validateId(projectId, 'projectId');
+  validateId(containerId, 'containerId');
+  return (
+    (await archivedChatStorage(projectId, containerId).authority()) === 'v2'
+  );
+}
+
 export async function readArchivedContainerChats(
   projectId: string,
   containerId: string,

@@ -32,7 +32,10 @@ import {
   defineRuntimeModule,
   type RuntimeModule,
 } from '../../../kernel/runtime-profile-graph';
-import { CanopyOperationError } from '../../../runtime/errors';
+import {
+  CanopyOperationError,
+  canopyCancelledError,
+} from '../../../runtime/errors';
 import type {
   CanopyHandlerContext,
   CanopyRuntimeHandlerMaps,
@@ -468,6 +471,30 @@ export function createPipelineHostModule(
   const withSweep = createReceipts<WorkerPipelineRecoverySweepResult>(
     recoveryRequestConflict,
   );
+  // The open calls sharing each unsent sweep by request ID, with the request
+  // they made. A lost-reply resend joins the sweep its ended first send
+  // started; a request that conflicts never joins. The sweep is let go only
+  // when no call sharing it is open as it is about to be sent.
+  interface SweepCalls {
+    readonly request: string;
+    live: number;
+    readonly detach: (() => void)[];
+  }
+  const sweepCalls = new Map<string, SweepCalls>();
+  const sweepRequestOf = (params: WorkerPipelineRecoverySweepParams): string =>
+    stableStringify(
+      Object.fromEntries(
+        Object.entries(params).filter(([name]) => name !== '_meta'),
+      ),
+    );
+  const joinSweep = (calls: SweepCalls, signal: AbortSignal): void => {
+    calls.live += 1;
+    const ended = (): void => {
+      calls.live -= 1;
+    };
+    signal.addEventListener('abort', ended, { once: true });
+    calls.detach.push(() => signal.removeEventListener('abort', ended));
+  };
   // TODO CAN-9910 S4: add replay authorization (definition existence, worktree
   // split-lock, target validation) before each controlLocalRun call. The daemon
   // host cannot call authorizePipelineReplay (Electron-specific); authorization
@@ -536,24 +563,64 @@ export function createPipelineHostModule(
           ),
         'worker.pipeline.recovery.sweep': (
           params: WorkerPipelineRecoverySweepParams,
-        ): Promise<WorkerPipelineRecoverySweepResult> =>
-          withSweep('worker.pipeline.recovery.sweep', params, () =>
-            supervisor.sweep(params),
-          ),
+          context: CanopyHandlerContext,
+        ): Promise<WorkerPipelineRecoverySweepResult> => {
+          // An ended call sends no sweep, nor does one with no call left open
+          // once its host started. A sent one is bounded by the host request
+          // timeout and shared by its key, so it is not cut short.
+          if (context.signal.aborted)
+            return Promise.reject(canopyCancelledError());
+          const send = (): Promise<WorkerPipelineRecoverySweepResult> => {
+            const shared = sweepCalls.get(params.requestId);
+            if (shared?.request === sweepRequestOf(params))
+              joinSweep(shared, context.signal);
+            return withSweep('worker.pipeline.recovery.sweep', params, () => {
+              const calls: SweepCalls = {
+                request: sweepRequestOf(params),
+                live: 0,
+                detach: [],
+              };
+              sweepCalls.set(params.requestId, calls);
+              joinSweep(calls, context.signal);
+              return supervisor
+                .sweep(params, () => calls.live === 0)
+                .finally(() => {
+                  sweepCalls.delete(params.requestId);
+                  for (const detach of calls.detach) detach();
+                });
+            });
+          };
+          // An open call that joined an attempt abandoned before its send
+          // (every call it counted had ended) sends again instead.
+          return send().catch((error: unknown) => {
+            if (
+              context.signal.aborted ||
+              !(error instanceof CanopyOperationError) ||
+              error.payload.kind !== 'cancelled'
+            )
+              throw error;
+            return send();
+          });
+        },
       }
     : null;
   const runnerOperations = options.runnerOperations;
   const runnerHandlers: PipelineRunnerOnlyHandlers | null = runnerOperations
     ? {
-        'worker.pipeline.execution.checkpoint': async ({
-          executionId,
-          drainMs,
-        }) => ({
-          execution: await supervisor.checkpointExecution({
-            executionId,
-            drainMs,
-          }),
-        }),
+        'worker.pipeline.execution.checkpoint': async (
+          { executionId, drainMs },
+          context,
+        ) => {
+          // An ended call starts no rollover; a started one is bounded by
+          // `drainMs` plus the host's checkpoint timeout.
+          if (context.signal.aborted) throw canopyCancelledError();
+          return {
+            execution: await supervisor.checkpointExecution({
+              executionId,
+              drainMs,
+            }),
+          };
+        },
         // A runner has no other executor to resume its runs (CAN-6103, P8).
         'worker.pipeline.execution.resume':
           all.instructions['worker.pipeline.execution.resume'],

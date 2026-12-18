@@ -3,7 +3,10 @@ import type {
   WorkerGitWorktreeHealthGetParams,
   WorkerGitWorktreeHealthGetResult,
 } from '@canopy/protocol/canopy-core';
-import { CanopyOperationError } from '../../runtime/errors';
+import {
+  CanopyOperationError,
+  canopyCancelledError,
+} from '../../runtime/errors';
 import type { CanopyHandlerContext } from '../../runtime/types';
 import { WorkerGitScopeError } from './worker-git-branch-list';
 import {
@@ -83,6 +86,31 @@ export function toWorkerGitWorktreeHealthResult(
   };
 }
 
+/**
+ * The sources, each of whose reads starts only while the call is open: the
+ * host's file reads take no signal, so an ended call would read on.
+ */
+function untilCallEnds(
+  sources: WorktreeHealthSources,
+  signal: AbortSignal,
+): WorktreeHealthSources {
+  const open =
+    <Args extends unknown[], Value>(read: (...args: Args) => Promise<Value>) =>
+    (...args: Args): Promise<Value> =>
+      signal.aborted ? Promise.reject(canopyCancelledError()) : read(...args);
+  return {
+    worktreePath: sources.worktreePath,
+    readWorkspace: open(() => sources.readWorkspace()),
+    listRepositoryEntries: open(() => sources.listRepositoryEntries()),
+    readWorktreeRow: open(() => sources.readWorktreeRow()),
+    stat: open((path: string) => sources.stat(path)),
+    lstat: open((path: string) => sources.lstat(path)),
+    readText: open((path: string) => sources.readText(path)),
+    confirmWorkTree: open((path: string) => sources.confirmWorkTree(path)),
+    now: () => sources.now(),
+  };
+}
+
 export function createWorkerGitWorktreeHealthHandlers<Worktree>(
   host: WorkerGitWorktreeHealthHost<Worktree>,
 ): WorkerGitWorktreeHealthHandlers {
@@ -92,6 +120,8 @@ export function createWorkerGitWorktreeHealthHandlers<Worktree>(
       context,
     ): Promise<WorkerGitWorktreeHealthGetResult> => {
       assertWorkerGitServedSelection(params.scope, host);
+      // An ended call resolves no worktree: resolving reads its records.
+      if (context.signal.aborted) throw canopyCancelledError();
       let worktree: Worktree;
       try {
         worktree = await host.resolveWorktree(params, context);
@@ -99,9 +129,13 @@ export function createWorkerGitWorktreeHealthHandlers<Worktree>(
         if (error instanceof WorkerGitScopeError) throw scopeError(error);
         throw error;
       }
+      // The sources take the call's signal; an ended call reads no more and
+      // reports no result, even one its reads raced to.
+      if (context.signal.aborted) throw canopyCancelledError();
       const issue = await inspectWorktreeHealth(
-        host.sources(worktree, context),
+        untilCallEnds(host.sources(worktree, context), context.signal),
       );
+      if (context.signal.aborted) throw canopyCancelledError();
       host.observe?.(worktree, issue);
       return toWorkerGitWorktreeHealthResult(issue);
     },

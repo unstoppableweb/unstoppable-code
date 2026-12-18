@@ -295,6 +295,36 @@ it.each(['core', 'worker', 'core+worker'] as const)(
   },
 );
 
+it.each(['worker', 'core+worker'] as const)(
+  'fails phase 3 of a %s graph with the handler that outlived the drain (CAN-9910)',
+  async (profile) => {
+    const module = files();
+    const stuck: RuntimeModule = {
+      ...module,
+      handlers: {
+        ...module.handlers,
+        queries: {
+          ...module.handlers.queries,
+          // Ignores its abort, as a handler stuck in a write would.
+          'worker.filesystem.roots.list': () => new Promise<never>(() => {}),
+        },
+      },
+    };
+    const graph = create(profile, [stuck], caller);
+    await graph.start();
+    const query = kind(list(graph.dispatcher));
+    await new Promise((resolve) => setImmediate(resolve));
+    const { phases } = await graph.shutdown('test');
+    const cancelWork = phases.find(({ id }) => id === 3);
+    expect(cancelWork?.status).toBe('failed');
+    expect(cancelWork?.error).toContain('worker.filesystem.roots.list');
+    expect(phases.filter(({ id }) => id !== 3)).toMatchObject(
+      [1, 2, 4, 5, 6, 7].map((id) => ({ id, status: 'completed' })),
+    );
+    expect(await query).toBe('cancelled');
+  },
+);
+
 it('uses a host-bound worker caller and preserves both grant checks', async () => {
   const module = files();
   const seen = jest.fn(() => roots);

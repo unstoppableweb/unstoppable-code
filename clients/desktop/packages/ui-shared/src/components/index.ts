@@ -88,6 +88,7 @@ export * from '../primitives/Progress';
 export * from './ChartParts';
 export * from './ActivityHeatmapCell';
 export * from './UsageIndicator';
+export * from './UsageAccountRouting';
 export * from './CodexContextWindowControl';
 export * from '../primitives/PageHeader';
 export * from '../primitives/Heading';
@@ -268,6 +269,7 @@ export * from './PlanSourceMark';
 export * from './PlanProvenance';
 export * from './HighlightedSegments';
 export * from './Markdown';
+export { useTranscriptBlockWindow } from './use-transcript-block-window';
 export { MarkdownCodeBlock } from './MarkdownCodeBlock';
 export * from './SkillFilePreview';
 export * from './SkillFileExplorer';
@@ -277,6 +279,7 @@ export * from './SkillFileExplorer';
 export * from './StoreBadgeLink';
 export * from './MobileAppPromo';
 export * from './MobileAppQrPromo';
+export * from './StyledQrCode';
 export * from './CtaBanner';
 export * from '../primitives/Notice';
 export * from '../primitives/composer-notice-order';
@@ -335,7 +338,6 @@ export * from './AgentStateGlyph';
 export * from './WakeTurnBoundary';
 export * from './WakeParkedNotice';
 export * from './SidebarMoreRow';
-export * from './SidebarSectionToggle';
 export * from './SidebarRowAge';
 export * from '../primitives/CometSpinner';
 export * from './chat-look';
@@ -591,8 +593,11 @@ export {
   OLDER_FORMAT_CHAT_NOTICE_COPY,
 } from './OlderFormatChatNotice';
 export {
+  BOT_TARGET_OPTION_KEY,
   BotCreatorMark,
   BotGlyph,
+  BotTargetLabel,
+  BotTargetOption,
   BotGlyphControl,
   BotGlyphPicker,
   BotIdentityDirectoryProvider,
@@ -606,6 +611,8 @@ export {
   type BotCreatorMarkCopy,
   type BotCreatorMarkProps,
   type BotAvatarGenerator,
+  type BotTarget,
+  type BotTargetOptionProps,
 } from './bots';
 export * from './MediaEditOverlay';
 export * from './OrganizationFeedCard';

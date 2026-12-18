@@ -64,7 +64,7 @@ interface Options {
   readonly home: string;
   readonly warn: (facts: {
     readonly file: string;
-    readonly kind: 'attempt' | 'handoff' | 'write_failed';
+    readonly kind: 'attempt' | 'handoff' | 'migration_probe' | 'write_failed';
   }) => void;
 }
 const FILE_LIMIT = 256 * 1024;
@@ -117,6 +117,80 @@ async function checkedFile(path: string): Promise<FileHandle> {
   }
 }
 
+/**
+ * Whether the open log ends a line; true for an empty one. A partial append
+ * that failed leaves a fragment, and the next record must not join it
+ * (CAN-10397 R3).
+ */
+async function endsLine(path: string, log: FileHandle): Promise<boolean> {
+  const opened = await log.stat();
+  if (opened.size === 0) return true;
+  const reader = await open(
+    path,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
+  try {
+    if (!sameNode(await reader.stat(), opened))
+      throw new Error('Diagnostic identity changed.');
+    const last = Buffer.alloc(1);
+    await reader.read(last, 0, 1, opened.size - 1);
+    return last[0] === 0x0a;
+  } finally {
+    await reader.close();
+  }
+}
+
+/** The app version the role-off migration probe last ran for (CAN-10397). */
+const MIGRATION_PROBE_MARKER = 'migration-probe.json';
+const MARKER_LIMIT = 1024;
+
+/** The marker's app version: a private regular file's `appVersion`, else none. */
+async function readProbeMarker(path: string): Promise<string | undefined> {
+  // Non-blocking: a FIFO here opens at once and fails the regular-file check.
+  const handle = await open(
+    path,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
+  try {
+    const stats = await handle.stat();
+    if (!privateFile(stats) || stats.size > MARKER_LIMIT) return undefined;
+    const text = await handle.readFile('utf8');
+    const version: unknown = field(JSON.parse(text), 'appVersion');
+    return typeof version === 'string' ? version : undefined;
+  } finally {
+    await handle.close();
+  }
+}
+
+/** Replaces the marker whole: a fresh private file renamed over it. */
+async function writeProbeMarker(
+  path: string,
+  appVersion: string,
+): Promise<void> {
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  const handle = await open(
+    temporary,
+    constants.O_WRONLY |
+      constants.O_CREAT |
+      constants.O_EXCL |
+      constants.O_NOFOLLOW,
+    0o600,
+  );
+  // Any failure after the open removes the temporary file (CAN-10397 R2).
+  try {
+    try {
+      await handle.writeFile(JSON.stringify({ v: 1, appVersion }) + '\n');
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await rename(temporary, path);
+  } catch (error) {
+    await unlink(temporary).catch(() => undefined);
+    throw error;
+  }
+}
+
 export function createDaemonStartDiagnostics(options: Options): {
   wrap(services: PlatformOwnedChildServices): PlatformOwnedChildServices;
   endpoint(facts: EndpointFacts): void;
@@ -130,10 +204,24 @@ export function createDaemonStartDiagnostics(options: Options): {
    * briefly and recorded instead of being dropped at commit.
    */
   migrationDeclined(facts: DeclinedMigrationFacts): void;
+  /**
+   * CAN-10397: whether the role-off migration probe already ran for
+   * `appVersion`. A missing, unsafe, unreadable or corrupt marker is false.
+   * Never throws.
+   */
+  migrationProbed(appVersion: string): Promise<boolean>;
+  /** Records the probe ran for `appVersion`. A failed write warns; never throws. */
+  recordMigrationProbe(appVersion: string): Promise<void>;
+  /**
+   * CAN-10397: appends what the probe found to background-service.log.
+   * Whether it was written; never throws.
+   */
+  migrationProbe(found: object): Promise<boolean>;
   dispose(): void;
   flush(): Promise<void>;
 } {
   const file = join(options.directory, 'background-service.log');
+  const probeMarker = join(options.directory, MIGRATION_PROBE_MARKER);
   let endpoint: EndpointFacts | undefined;
   let writes = Promise.resolve();
   let latestAttemptId: string | undefined;
@@ -159,10 +247,12 @@ export function createDaemonStartDiagnostics(options: Options): {
     while (end < bytes.length && (bytes[end] & 0xc0) === 0x80) end--;
     return bytes.subarray(0, end).toString('utf8');
   }
+  /** Appends one line; whether it was written. */
   async function write(
-    kind: 'attempt' | 'handoff',
+    kind: 'attempt' | 'handoff' | 'migration_probe',
     facts: object,
-  ): Promise<void> {
+  ): Promise<boolean> {
+    let written = false;
     const line =
       JSON.stringify({
         v: 1,
@@ -202,16 +292,21 @@ export function createDaemonStartDiagnostics(options: Options): {
             await handle.close();
             handle = await checkedFile(file);
           }
-          await handle.writeFile(line);
+          await handle.writeFile(
+            (await endsLine(file, handle)) ? line : `\n${line}`,
+          );
           options.warn({ file: 'background-service.log', kind });
         } finally {
           await handle.close();
         }
+        // Only once close() reported no deferred write error (CAN-10397 R2).
+        written = true;
       })
       .catch(() => {
         options.warn({ file: 'background-service.log', kind: 'write_failed' });
       });
     await writes;
+    return written;
   }
   async function attempt(facts: AttemptFacts): Promise<void> {
     const { loadDiagnostic, stderrTail, ...closed } = facts;
@@ -421,6 +516,28 @@ export function createDaemonStartDiagnostics(options: Options): {
           };
         },
       };
+    },
+    async migrationProbed(appVersion): Promise<boolean> {
+      try {
+        return (await readProbeMarker(probeMarker)) === appVersion;
+      } catch {
+        return false;
+      }
+    },
+    async migrationProbe(found): Promise<boolean> {
+      try {
+        return await write('migration_probe', found);
+      } catch {
+        return false;
+      }
+    },
+    async recordMigrationProbe(appVersion): Promise<void> {
+      try {
+        await mkdir(options.directory, { recursive: true, mode: 0o700 });
+        await writeProbeMarker(probeMarker, appVersion);
+      } catch {
+        options.warn({ file: MIGRATION_PROBE_MARKER, kind: 'write_failed' });
+      }
     },
     dispose(): void {
       disposed = true;

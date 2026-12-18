@@ -1,9 +1,12 @@
 import { LEDGER_E2E_INSTRUCTION_DEFINITIONS } from '@canopy/protocol/canopy-core/core/ledger/e2e-operations';
 import { prepareCanopySecureStorage } from '@canopy/desktop-shared/node/build-storage-startup';
+import { resolveInheritedProviderHomes } from '@canopy/desktop-shared/node/cursor/inherited-roots';
 import { onInternalRootTrusteesAccepted } from '@canopy/core-platform/build-storage-startup';
+import { processUserDefaultOwner } from '@canopy/core-platform/default-owner';
 import {
   ELECTRON_MIGRATION_ROLE,
   createElectronMigrationLaunch,
+  probeRoleOffMigration,
 } from './migration-channel';
 import { noteSecurityPolicyLaunchHost } from './security-policy-block';
 import {
@@ -330,7 +333,7 @@ export interface ElectronDaemonHostInputs {
   readonly diagnosticsDirectory?: string;
   /**
    * The flip launch (CAN-5543): every spawn opens the W5 host, after
-   * `beforeSpawn` where the platform has a startup claim.
+   * `beforeSpawn` off Windows; the launcher refuses one there until L7a.
    */
   readonly w5?: { readonly beforeSpawn?: CanopyDaemonBeforeSpawn };
   /**
@@ -491,6 +494,31 @@ export function disposeDaemonStartDiagnostics(): void {
   startDiagnostics?.dispose();
 }
 
+/**
+ * CAN-10397: on macOS, why a migration launch would be declined here, probed
+ * with the role off once per app version, after startup goes
+ * interaction-idle (startup-background-tasks.ts). Its once-per-version marker
+ * sits beside the start diagnostics. Never throws.
+ */
+export function runRoleOffMigrationProbe(): Promise<void> {
+  if (hostPlatformOperatingSystem() !== 'darwin') return Promise.resolve();
+  return probeRoleOffMigration({
+    appVersion: app.getVersion(),
+    probed: async (version) =>
+      (await getDaemonStartDiagnostics()?.migrationProbed(version)) ?? false,
+    recordProbed: async (version) => {
+      await getDaemonStartDiagnostics()?.recordMigrationProbe(version);
+    },
+    // Recorded only once background-service.log has the line (CAN-10397 R1).
+    report: async (found) => {
+      logMainProcessInfo('Background service migration probe', found);
+      return (
+        (await getDaemonStartDiagnostics()?.migrationProbe(found)) ?? false
+      );
+    },
+  });
+}
+
 /** The key file and public record Remote Control's store uses (electron-remote-control.ts). */
 function deviceKeySource(): ReturnType<typeof createMigrationDeviceKeySource> {
   const dataDir = getDataDir();
@@ -502,6 +530,31 @@ function deviceKeySource(): ReturnType<typeof createMigrationDeviceKeySource> {
       path: join(dataDir, REMOTE_CONTROL_DEVICE_ID_FILE),
     },
   });
+}
+
+let userDefaultOwnerLogged = false;
+
+/**
+ * CAN-10357: main.log's record of the startup default-owner change, once per
+ * launch. Content-free, so feedback bundles may copy it. Nothing to say on
+ * client Windows, where the user already owns new files, or off Windows.
+ */
+function logUserDefaultOwner(): void {
+  if (userDefaultOwnerLogged) return;
+  userDefaultOwnerLogged = true;
+  const outcome = processUserDefaultOwner();
+  if (outcome?.state === 'set')
+    logMainProcessInfo('Made the user the default owner of new files', {
+      previous: outcome.previous,
+    });
+  else if (outcome?.state === 'failed')
+    logMainProcessWarn(
+      'Could not make the user the default owner of new files',
+      {
+        stage: outcome.stage,
+        ...(outcome.win32 !== undefined && { win32: outcome.win32 }),
+      },
+    );
 }
 
 /** Uses the H1 shared launch policy and the staged opaque native ownership adapter. */
@@ -538,6 +591,7 @@ export async function createElectronDaemonHost(
   };
 }> {
   const os = hostPlatformOperatingSystem();
+  logUserDefaultOwner();
   // Import-time startup checks hold their accepted nodes until this sink exists.
   onInternalRootTrusteesAccepted(({ path, role, acceptance }) =>
     reportAcceptedForeignTrustees(path, role, acceptance),
@@ -875,6 +929,8 @@ export async function createElectronDaemonHost(
         environment: false,
       }),
     },
+    // CAN-9909: the daemon reads exactly the provider folders main reads.
+    providerHomes: resolveInheritedProviderHomes(),
     prepareRuntime,
     expectedEndpoint: {
       kind: address.kind === 'unix-socket' ? 'socket' : 'pipe',
@@ -885,9 +941,8 @@ export async function createElectronDaemonHost(
       await privatePath(path, 'file', signal);
       signal.throwIfAborted();
     },
-    ...(os !== 'win32' && {
-      claim: createRecoverableCanopyStartupClaim(claimPort),
-    }),
+    // Windows too since CAN-10274: the token rides the owner stdin payload.
+    claim: createRecoverableCanopyStartupClaim(claimPort),
     ownerCredential,
     ...(ownerHandover && { ownerHandover }),
   });

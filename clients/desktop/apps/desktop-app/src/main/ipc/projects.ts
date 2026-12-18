@@ -43,6 +43,7 @@ import type { ProjectsLoadResult } from '@canopy/desktop-shared/workspace-read-r
 import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window';
 import { recordMetadataWork } from '@canopy/desktop-shared/node/work-counters';
 import { saveSidebarItems } from '../lib/sidebar-save-adapter';
+import { routeWorktreePipelineResultsMarkSeen } from '../lib/daemon-worktree-settings-route';
 import {
   projectedWorkspaceGuardedCommands,
   type ProjectedWorkspaceGuardedCommands,
@@ -832,6 +833,7 @@ export function registerProjectHandlers(
       );
       options?.preserveWorkspaceIds?.forEach(validatePreservedWorkspaceId);
       // Resolved before any write, so an untrusted sender changes nothing.
+      const caller = resolveCaller(event);
       const commands = metadataCommands(event);
       const worktreeCommands = guardedCommands(event);
       return serializeChatProjectOperation(
@@ -851,6 +853,8 @@ export function registerProjectHandlers(
               commands.saveMetadata({ ...update, source: 'projects_save' }),
             saveWorkspaceOrder: (order) => commands.saveWorkspaceOrder(order),
             updateWorktree: (update) => worktreeCommands.updateWorktree(update),
+            markPipelineResultsSeen: (update) =>
+              routeWorktreePipelineResultsMarkSeen(update, caller),
           });
           const preservedWorkspaceIds = getFailedWorkspaceIds(result);
           // The store ignores the save response and retains its submitted view.

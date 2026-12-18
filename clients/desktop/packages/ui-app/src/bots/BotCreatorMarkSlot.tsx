@@ -8,8 +8,6 @@ import {
 } from '@canopy/ui-shared';
 import { BOT_CREATOR_COPY } from './bots-copy';
 import { useBotMonitoring } from './bot-monitors-context';
-import { useBotHeldTask } from './bot-held-tasks-context';
-import { BotHeldTaskStatus } from './BotHeldTaskNotice';
 
 export interface BotCreatorMarkSlotProps {
   /** The row's recorded creator, when a Bot created it. */
@@ -54,11 +52,6 @@ export function BotCreatorMarkSlot({
   const { monitoring, store } = useBotMonitoring(
     identity ? { botId: identity.botId, projectId, taskId } : null,
   );
-  // CAN-10290: a task this Bot holds for a free slot reads Waiting.
-  const held = useBotHeldTask(
-    identity ? { projectId, taskId } : null,
-    identity?.botId,
-  );
   const [stopPending, setStopPending] = useState(false);
   const [stopFailed, setStopFailed] = useState(false);
   if (!identity) return null;
@@ -78,7 +71,9 @@ export function BotCreatorMarkSlot({
       },
     );
   };
-  const mark = (
+  // A held task's hourglass is the row's own status (CAN-10389), not part
+  // of the mark.
+  return (
     <BotCreatorMark
       glyph={identity.glyph}
       name={identity.name}
@@ -98,12 +93,5 @@ export function BotCreatorMarkSlot({
       stopPending={stopPending}
       {...(testIdSuffix === undefined ? {} : { testIdSuffix })}
     />
-  );
-  if (held === null) return mark;
-  return (
-    <span className="inline-flex items-center gap-1">
-      {mark}
-      <BotHeldTaskStatus testId={`bot-held-task-status${testIdSuffix ?? ''}`} />
-    </span>
   );
 }

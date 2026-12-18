@@ -471,6 +471,7 @@ export function createDaemonPreferenceDocument(
     readMayRecover: () => latch.state() !== 'closed',
     hooks: events.hooks,
     log,
+    platform: options.platform,
   });
   const { repository, codec } = preferences;
   const handlers = createCoreConfigDocumentHandlers({ preferences, events });

@@ -46,7 +46,11 @@ import {
 import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import { WorkStartToolCard } from './WorkStartToolCard';
-import { readWorkCardStart } from './work-card-stack';
+import {
+  foldedWorkCard,
+  readWorkCardStart,
+  WorkCardFoldContext,
+} from './work-card-stack';
 
 /**
  * Desktop wrapper that composes the shared `ToolCallCard` primitive. The
@@ -125,9 +129,18 @@ export const ToolCallBlock = memo(function ToolCallBlock({
   );
   // Work a Bot started (a Task, chat, worktree or workflow run) shows as an
   // inline work card in place of the tool row.
+  // In a turn, a later call for a task that already has a card folds into
+  // that card (CAN-10391): it shows as a tool row, and the first card shows
+  // what it added.
+  const workCardFolds = useContext(WorkCardFoldContext);
   const workStart = useMemo(
-    () => readWorkCardStart(toolName, input, result, botsEnabled),
-    [botsEnabled, toolName, input, result],
+    () =>
+      foldedWorkCard(
+        toolUseId,
+        readWorkCardStart(toolName, input, result, botsEnabled),
+        workCardFolds,
+      ),
+    [botsEnabled, toolName, input, result, toolUseId, workCardFolds],
   );
   // Clean rows stay colorless, including their opened output.
 

@@ -182,7 +182,7 @@ function formatAjvErrors(
 
 /**
  * Validate an arbitrary value against a caller-authored JSON schema. Shared
- * by App Advisor structured tool results (`report-structured-result.ts`) and
+ * by Claude worker structured results (`claude-worker-session-service.ts`) and
  * Cursor pipeline structured output (`cursor-prompt-runner.ts`) so both
  * enforce the requested schema the same way instead of trusting a bare
  * `JSON.parse`.

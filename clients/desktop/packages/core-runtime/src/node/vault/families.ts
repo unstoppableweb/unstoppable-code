@@ -6,6 +6,7 @@ export type DaemonVaultFamily =
   | 'github-pat'
   | 'github-pat.owned'
   | 'linear-token'
+  | 'user-environment-secrets'
   | 'copilot-account'
   | 'cloud-account'
   | 'remote-control-device-key';
@@ -180,6 +181,35 @@ export const LINEAR_TOKEN_FAMILY_ROW: DaemonVaultFamilyRow = Object.freeze({
 } as const);
 
 /**
+ * The user's environments (CAN-10295): one document holding every
+ * environment with plaintext values, the global runtimes and the workspace
+ * assignments. A mirror of main's `<secure>/environments.json`, seeded over
+ * `core.vault.family.seed` and fenced by its custody journal. The
+ * `stored-secret` `environment` read-table row stays legacy until custody
+ * moves.
+ */
+export const USER_ENVIRONMENT_SECRETS_FAMILY_ROW: DaemonVaultFamilyRow =
+  Object.freeze({
+    family: 'user-environment-secrets',
+    state: 'active',
+    owner: 'CAN-10295',
+    wire: Object.freeze({ op: 'family' }),
+    custody: 'mirror',
+    seed: 'converge',
+    clear: 'never',
+    codec: 'document',
+    label: 'Environments',
+    legacy: Object.freeze({ fileName: 'environments.json' }),
+    readPurposes: Object.freeze([VAULT_FAMILY_EXECUTION_PURPOSE]),
+    epoch: false,
+    selection: null,
+    executionRead: 'debt',
+    // Below the vault's 1 MB entry and the seed's 1,000,000-character bound.
+    maxBytes: 900_000,
+    journalSlot: 'user-environment-secrets',
+  } as const);
+
+/**
  * Closed custody table; reserving a family does not move its legacy writer.
  * `cloud-account` stays reserved unless trusted CAN-6997 composition selects
  * the daemon's independent login record. No client writer is transferred.
@@ -189,6 +219,7 @@ export const DAEMON_VAULT_FAMILY_ROWS: readonly DaemonVaultFamilyRow[] =
     GITHUB_PAT_FAMILY_ROW,
     GITHUB_PAT_OWNED_FAMILY_ROW,
     LINEAR_TOKEN_FAMILY_ROW,
+    USER_ENVIRONMENT_SECRETS_FAMILY_ROW,
     Object.freeze({
       family: 'copilot-account',
       state: 'reserved',

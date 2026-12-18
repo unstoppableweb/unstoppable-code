@@ -37,6 +37,7 @@ import { baseBranchRef } from '@canopy/ui-app';
 import {
   CANOPY_IN_PROCESS_WORKER_TARGET_ID,
   CORE_CONFIG_GIT_EXECUTABLE_INSTRUCTION_DEFINITIONS,
+  CORE_CONFIG_PROVIDER_CARRYOVER_QUERY_DEFINITIONS,
   decodeCanopyError,
   encodeCanopyError,
   WorkerGitBranchListParamsSchema,
@@ -48,11 +49,13 @@ import {
 import {
   CanopyClientError,
   createCanopyClient,
+  type CanopyAuthorityConnection,
   type CanopyClientQueryOptions,
 } from '@canopy/core-client';
 import {
   CanopyOutcomeUnknownError,
   markCanopyAnswer,
+  markCanopyInvalidResult,
 } from '@canopy/core-client/outcome';
 import { CanopyOperationError } from '@canopy/core-runtime';
 import {
@@ -61,7 +64,10 @@ import {
 } from '@canopy/core-platform';
 import { createGitReadHost } from '@canopy/core-platform/git-read/host';
 import { createGitWriteHost } from '@canopy/core-platform/git-write/host';
-import { connectCanopyClient } from '@canopy/core-client/node';
+import {
+  canopyDaemonRefusalError,
+  connectCanopyClient,
+} from '@canopy/core-client/node';
 import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 import {
   createGitBranch,
@@ -115,6 +121,16 @@ import {
   createDaemonGitExecutableSelectRoute,
   type DaemonGitExecutableSelect,
 } from '../canopy-runtime/daemon-git-executable-select-route';
+import {
+  createDaemonProviderCarryoverRoute,
+  type DaemonProviderCarryoverRead,
+} from '../canopy-runtime/daemon-provider-carryover-route';
+import {
+  resolveInheritedCursorRoots,
+  resolveInheritedProviderHomes,
+} from '@canopy/desktop-shared/node/cursor/inherited-roots';
+import { brandEnvName } from '@canopy/execution-engine/brand/env';
+import { createElectronDaemonConnectionService } from '../canopy-runtime/electron-daemon-connection';
 import * as corePlatform from '@canopy/core-platform';
 import * as preferencesStore from '../lib/preferences-store';
 import type { DaemonConfigUpdateClient } from '../canopy-runtime/daemon-config-update-route';
@@ -7061,6 +7077,602 @@ describe('CAN-9912 Browse for Git on the daemon', () => {
         }
       },
     );
+  });
+});
+
+// CAN-9909: Settings' provider carry-over summary is counted on the daemon
+// only, sent as a query on main's existing core.config.update session. No
+// fallback: an outage, or a daemon that doesn't serve the summary, refuses
+// typed and retryable, and main reads nothing in process.
+describe('CAN-9909 provider carry-over on the daemon', () => {
+  const summary = {
+    provider: 'codex',
+    skills: 2,
+    commands: 0,
+    plugins: 1,
+    attention: ['~/.codex/skills/bad'],
+  } as const;
+  const counted = summary;
+
+  function carryoverSession(
+    options: {
+      readonly serves?: boolean;
+      readonly answer?: () => Promise<unknown>;
+    } = {},
+  ): {
+    readonly client: DaemonConfigUpdateClient;
+    readonly query: jest.Mock<Promise<unknown>, [string, unknown, unknown?]>;
+    readonly owner: AbortController;
+  } {
+    const owner = new AbortController();
+    const query = jest.fn<Promise<unknown>, [string, unknown, unknown?]>(() =>
+      options.answer ? options.answer() : Promise.resolve(counted),
+    );
+    const client = {
+      query,
+      instruction: () => Promise.reject(new Error('no instruction')),
+      manifest: { has: () => options.serves ?? true },
+      signal: owner.signal,
+    } as unknown as DaemonConfigUpdateClient;
+    return { client, query, owner };
+  }
+
+  const route = (
+    options: Partial<
+      Parameters<typeof createDaemonProviderCarryoverRoute>[0]
+    > = {},
+  ): DaemonProviderCarryoverRead =>
+    createDaemonProviderCarryoverRoute({
+      platform: 'linux',
+      session: () => Promise.resolve(carryoverSession().client),
+      unreachableReason: () => null,
+      ...options,
+    });
+
+  // What the renderer decodes from the channel's real IPC rejection.
+  async function present(read: () => Promise<unknown>): Promise<unknown> {
+    const { toIpcRejection } = await import('../ipc/app-error-rejection');
+    const { decodeIpcAppError, formatIpcLegacyError } =
+      await import('@canopy/protocol/app-errors/ipc-rejection');
+    let thrown: unknown;
+    try {
+      await read();
+    } catch (error) {
+      thrown = error;
+    }
+    const channel = IPC_CHANNELS.settingsProviderCarryover;
+    const rejection = toIpcRejection(channel, thrown);
+    const decoded = decodeIpcAppError(
+      formatIpcLegacyError(channel, `${rejection.name}: ${rejection.message}`),
+    );
+    const code: unknown = Reflect.get(Object(decoded?.appError), 'code');
+    return { code, operationFailure: decoded?.operationFailure };
+  }
+
+  const outage = (reason: string): { payload: Record<string, unknown> } => ({
+    payload: {
+      kind: 'unavailable',
+      code: 'core.config.providerCarryover.daemonUnavailable',
+      details: { reason, effects: 'none' },
+      retry: { kind: 'same_request' },
+    },
+  });
+  const unserved = {
+    payload: {
+      kind: 'unavailable',
+      code: 'core.config.providerCarryover.unavailable',
+      retry: { kind: 'same_request' },
+    },
+  };
+
+  it('asks the daemon on the config-update session and returns its count', async () => {
+    const { client, query } = carryoverSession();
+    const session = jest.fn(() => Promise.resolve(client));
+    await expect(route({ session })('codex')).resolves.toEqual(summary);
+    expect(session).toHaveBeenCalledTimes(1);
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(query.mock.calls[0]?.[0]).toBe('core.config.providerCarryover.get');
+    expect(query.mock.calls[0]?.[1]).toEqual({ provider: 'codex' });
+  });
+
+  it('fails closed, typed and retryable, before or after the send, and never reads in process', async () => {
+    const never = jest.fn(() => Promise.reject(new Error('never asked')));
+    // An unsupported host, then a latched daemon: no session is asked for.
+    await expect(
+      route({ platform: null, session: never })('claude'),
+    ).rejects.toMatchObject(unserved);
+    await expect(
+      route({ reachable: () => false, session: never })('claude'),
+    ).rejects.toMatchObject(outage('latched'));
+    expect(never).not.toHaveBeenCalled();
+    // Unreachable while attaching.
+    await expect(
+      route({
+        session: () => Promise.reject(new Error('connect_timeout')),
+        unreachableReason: () => 'connect_timeout',
+      })('claude'),
+    ).rejects.toMatchObject(outage('connect_timeout'));
+    // The daemon refused the attach for now (a handoff pending): retryable.
+    await expect(
+      route({
+        session: () =>
+          Promise.reject(
+            canopyDaemonRefusalError('peer_held', 'Another app holds it.'),
+          ),
+      })('claude'),
+    ).rejects.toMatchObject(outage('refused'));
+    // A daemon that doesn't serve the summary, and a session already closed:
+    // nothing is sent.
+    const other = carryoverSession({ serves: false });
+    await expect(
+      route({ session: () => Promise.resolve(other.client) })('claude'),
+    ).rejects.toMatchObject(unserved);
+    expect(other.query).not.toHaveBeenCalled();
+    const closed = carryoverSession();
+    closed.owner.abort();
+    await expect(
+      route({ session: () => Promise.resolve(closed.client) })('claude'),
+    ).rejects.toMatchObject(outage('closed'));
+    expect(closed.query).not.toHaveBeenCalled();
+    // Sent, then the session closed with no answer: an outage, asked again
+    // as the same read.
+    const lost = carryoverSession({
+      answer: () => {
+        lost.owner.abort();
+        return Promise.reject(
+          new CanopyClientError({
+            kind: 'unavailable',
+            message: 'The connection closed.',
+            retry: { kind: 'same_request' },
+          }),
+        );
+      },
+    });
+    await expect(
+      route({ session: () => Promise.resolve(lost.client) })('claude'),
+    ).rejects.toMatchObject(outage('connection_lost'));
+    // Both refusals reach the renderer as a background service outage, never
+    // as an application defect.
+    for (const read of [
+      (): Promise<unknown> => route({ reachable: () => false })('claude'),
+      (): Promise<unknown> => route({ platform: null })('claude'),
+    ])
+      expect(await present(read)).toMatchObject({
+        code: 'external.background_service_unavailable',
+        operationFailure: {
+          status: 'unavailable',
+          retry: { kind: 'same_request' },
+          effects: 'none',
+        },
+      });
+  });
+
+  it("keeps the daemon's answer, and refuses another provider's count", async () => {
+    const refusal = markCanopyAnswer(
+      new CanopyClientError({
+        kind: 'permission_denied',
+        message: 'Not offered.',
+        retry: { kind: 'never' },
+      }),
+    );
+    const answered = carryoverSession({
+      answer: () => Promise.reject(refusal),
+    });
+    await expect(
+      route({ session: () => Promise.resolve(answered.client) })('codex'),
+    ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+    const another = carryoverSession({
+      answer: () => Promise.resolve({ ...counted, provider: 'claude' }),
+    });
+    await expect(
+      route({ session: () => Promise.resolve(another.client) })('codex'),
+    ).rejects.toMatchObject({ payload: { kind: 'internal' } });
+  });
+
+  // The daemon's launch environment is the single authority for the folders
+  // it counts: main launches it with the homes main itself resolves.
+  it('launches the daemon with the provider homes main reads, Windows HOME included', () => {
+    // Windows: HOME set apart from USERPROFILE, no CODEX_HOME. The daemon
+    // child gets USERPROFILE but no HOME of its own, so without the explicit
+    // HOME its Codex home would follow the OS home, not main's HOME. No
+    // CODEX_HOME is synthesized: Codex's own home (USERPROFILE on Windows)
+    // and the daemon's other CODEX_HOME readers stay where they were.
+    const cursorName = brandEnvName('CURSOR_USER_HOME');
+    const cursorHome = join(tmpdir(), 'cursor');
+    const main = {
+      HOME: join(tmpdir(), 'main-home'),
+      USERPROFILE: join(tmpdir(), 'profile'),
+      [cursorName]: cursorHome,
+    };
+    const homes = resolveInheritedProviderHomes(main);
+    expect(homes).toEqual({
+      home: main.HOME,
+      cursorUserHome: { name: cursorName, value: cursorHome },
+    });
+    // What the daemon child is launched with (see daemon-host.ts).
+    const daemon = {
+      USERPROFILE: main.USERPROFILE,
+      HOME: homes.home,
+      [homes.cursorUserHome.name]: homes.cursorUserHome.value,
+    };
+    expect(resolveInheritedCursorRoots(daemon)).toEqual(
+      resolveInheritedCursorRoots(main),
+    );
+    // A CODEX_HOME main sets is passed, trimmed as main reads it.
+    const relocated = { ...main, CODEX_HOME: ` ${join(tmpdir(), 'codex')} ` };
+    const withCodex = resolveInheritedProviderHomes(relocated);
+    expect(withCodex.codexHome).toBe(join(tmpdir(), 'codex'));
+    expect(
+      resolveInheritedCursorRoots({
+        ...daemon,
+        CODEX_HOME: withCodex.codexHome,
+      }),
+    ).toEqual(resolveInheritedCursorRoots(relocated));
+    // A Cursor home with surrounding spaces is read verbatim, as chat
+    // discovery reads it, never trimmed.
+    expect(
+      resolveInheritedProviderHomes({ [cursorName]: ' /x ' }).cursorUserHome
+        .value,
+    ).toBe(' /x ');
+  });
+
+  // The production session pool between the route and the client.
+  describe('through the session pool', () => {
+    const caller: CanopyCallerDescriptor = {
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'electron-main:config-updates',
+      authorityId: 'daemon-authority',
+      interfaceKind: 'desktop',
+      grants: ['core.config.read', 'core.config.write'],
+    };
+    type PoolClient = DaemonConfigUpdateClient &
+      Pick<CanopyAuthorityConnection, 'identity'> & {
+        close(): Promise<void>;
+        onLeaseEvicted(
+          listener: (event: {
+            leaseId: string;
+            reason: 'expired';
+            releasedRegistrationCount: number;
+          }) => void,
+        ): () => void;
+      };
+    /** A session over one fake client; `retire` ends the pool's session. */
+    function pool(
+      query: (retire: () => void) => Promise<unknown>,
+    ): DaemonProviderCarryoverRead {
+      const owner = new AbortController();
+      const lifetime = new AbortController();
+      let revision = 0;
+      const client = {
+        identity: { authorityId: 'daemon-authority', profile: 'interface' },
+        signal: lifetime.signal,
+        manifest: { has: () => true },
+        query: jest.fn(() => query(() => void service.dispose())),
+        instruction: jest.fn((name: string) => {
+          if (!name.startsWith('core.client.lease.'))
+            return Promise.reject(new Error('no instruction'));
+          if (name === 'core.client.lease.release') return Promise.resolve({});
+          revision += 1;
+          return Promise.resolve({
+            leaseId: 'lease',
+            revision,
+            renewAfterMs: 15_000,
+            expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          });
+        }),
+        onLeaseEvicted: () => (): void => undefined,
+        close: () => {
+          lifetime.abort();
+          return Promise.resolve();
+        },
+      } as unknown as PoolClient;
+      const service = createElectronDaemonConnectionService<PoolClient>({
+        enabled: true,
+        authorityId: 'daemon-authority',
+        attach: () => Promise.resolve(client),
+      });
+      services.push(service);
+      return route({
+        session: async () => (await service.get(caller, owner.signal)).client,
+      });
+    }
+    const services: { dispose(): Promise<void> }[] = [];
+    afterEach(async () => {
+      await Promise.all(services.splice(0).map((s) => s.dispose()));
+    });
+
+    it('reads a pool that closes while attaching as a retryable outage', async () => {
+      let attaching!: () => void;
+      const started = new Promise<void>((resolve) => (attaching = resolve));
+      const service = createElectronDaemonConnectionService<PoolClient>({
+        enabled: true,
+        authorityId: 'daemon-authority',
+        attach: (signal) => {
+          attaching();
+          return new Promise<PoolClient>((_resolve, reject) =>
+            signal.addEventListener(
+              'abort',
+              () => reject(new Error('The attach was stopped.')),
+              {
+                once: true,
+              },
+            ),
+          );
+        },
+      });
+      const owner = new AbortController();
+      const read = route({
+        session: async () => (await service.get(caller, owner.signal)).client,
+      })('codex');
+      await started;
+      await service.dispose();
+      await expect(read).rejects.toMatchObject(outage('refused'));
+    });
+
+    it('keeps a malformed answer a defect when the session retires behind it', async () => {
+      // The client refused the reply against the result schema, and the
+      // session retires before the pool settles the call.
+      const read = pool((retire) => {
+        const error = markCanopyInvalidResult(
+          new CanopyClientError({
+            kind: 'internal',
+            message:
+              'core.config.providerCarryover.get returned an invalid result.',
+            retry: { kind: 'never' },
+          }),
+        );
+        retire();
+        return Promise.reject(error);
+      })('codex');
+      await expect(read).rejects.toMatchObject({
+        payload: { kind: 'internal' },
+      });
+      // Any other failure on a session that retired is still that outage.
+      const lost = pool((retire) => {
+        retire();
+        return Promise.reject(
+          new CanopyClientError({
+            kind: 'internal',
+            message: 'Unmarked.',
+            retry: { kind: 'never' },
+          }),
+        );
+      })('codex');
+      await expect(lost).rejects.not.toMatchObject({
+        payload: { kind: 'internal' },
+      });
+    });
+  });
+
+  // Through a real client on a framed connection: a malformed answer stays
+  // the client's own validation failure (a defect, not an outage), while a
+  // call cut off or reset after the send is an outage.
+  describe('through a real client', () => {
+    async function waitFor(condition: () => boolean): Promise<void> {
+      for (let waited = 0; !condition(); waited += 10) {
+        if (waited > 10_000) throw new Error('Timed out waiting.');
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    }
+    async function wired(): Promise<{
+      readonly client: DaemonConfigUpdateClient;
+      readonly server: Awaited<
+        ReturnType<typeof createInMemoryFramedPair>
+      >['server'];
+    }> {
+      const { client: connection, server } = await createInMemoryFramedPair();
+      const connecting = createCanopyClient({
+        connection,
+        clientName: 'provider-carryover-golden',
+        clientVersion: '1.0.0',
+        definitions: {
+          queries: CORE_CONFIG_PROVIDER_CARRYOVER_QUERY_DEFINITIONS,
+          instructions: {},
+          streams: {},
+        },
+      });
+      const init = await server.receive();
+      if (!('id' in init) || init.id == null)
+        throw new Error('missing initialize');
+      await server.send({
+        jsonrpc: '2.0',
+        id: init.id,
+        result: {
+          runtime: {
+            runtimeId: 'runtime',
+            hostId: 'host',
+            authorityId: 'local',
+            profile: 'core+worker',
+            daemonEpoch: 'epoch',
+            protocolVersions: [1],
+            state: 'ready',
+            buildVersion: '1.0.0',
+          },
+          selectedProtocolVersion: 1,
+          capabilities: {
+            operations: ['core.config.providerCarryover.get'],
+            events: [],
+            streams: [],
+          },
+          limits: {},
+          authentication: { required: true, methods: [] },
+        },
+      });
+      const client = (await connecting) as unknown as DaemonConfigUpdateClient;
+      return { client, server };
+    }
+    async function sentId(
+      server: Awaited<ReturnType<typeof wired>>['server'],
+    ): Promise<string | number> {
+      const call = await server.receive();
+      if (!('id' in call) || call.id == null || !('method' in call))
+        throw new Error('expected the summary query');
+      expect(call.method).toBe('core.config.providerCarryover.get');
+      return call.id;
+    }
+
+    it('tells a malformed answer from a lost one', async () => {
+      // A count outside the result schema: the client's internal refusal.
+      const malformed = await wired();
+      const bad = route({
+        session: () => Promise.resolve(malformed.client),
+      })('codex');
+      malformed.server
+        .send({
+          jsonrpc: '2.0',
+          id: await sentId(malformed.server),
+          result: { ...counted, skills: -1 },
+        })
+        .catch(() => undefined);
+      await expect(bad).rejects.toMatchObject({
+        payload: { kind: 'internal' },
+      });
+      await expect(bad).rejects.not.toMatchObject({
+        payload: { code: 'core.config.providerCarryover.daemonUnavailable' },
+      });
+      expect(malformed.client.signal.aborted).toBe(false);
+      malformed.server.close();
+      // The same malformed reply with the connection closing right behind
+      // it, before the route looks at the error (the production session's
+      // wrapper adds turns): still the defect.
+      const closing = await wired();
+      const held: DaemonConfigUpdateClient = {
+        instruction: closing.client.instruction,
+        manifest: closing.client.manifest,
+        signal: closing.client.signal,
+        query: ((...args: unknown[]): Promise<unknown> =>
+          (
+            Reflect.apply(
+              closing.client.query,
+              closing.client,
+              args,
+            ) as Promise<unknown>
+          ).catch(async (error: unknown) => {
+            await waitFor(() => closing.client.signal.aborted);
+            throw error;
+          })) as DaemonConfigUpdateClient['query'],
+      };
+      const badThenClosed = route({
+        session: () => Promise.resolve(held),
+      })('codex');
+      await closing.server.send({
+        jsonrpc: '2.0',
+        id: await sentId(closing.server),
+        result: { ...counted, skills: -1 },
+      });
+      closing.server.close();
+      await expect(badThenClosed).rejects.toMatchObject({
+        payload: { kind: 'internal' },
+      });
+      await expect(badThenClosed).rejects.not.toMatchObject({
+        payload: { code: 'core.config.providerCarryover.daemonUnavailable' },
+      });
+      // Sent, then the transport ended the call.
+      const cut = await wired();
+      const cutOff = route({ session: () => Promise.resolve(cut.client) })(
+        'codex',
+      );
+      await sentId(cut.server);
+      await cut.server.send({ jsonrpc: '2.0', id: 9_999, result: {} });
+      await expect(cutOff).rejects.toMatchObject(outage('connection_lost'));
+      // Sent, then the connection reset with no reply.
+      const reset = await wired();
+      const lost = route({ session: () => Promise.resolve(reset.client) })(
+        'codex',
+      );
+      await sentId(reset.server);
+      reset.server.close();
+      await expect(lost).rejects.toMatchObject(outage('connection_lost'));
+      // The daemon's answer stands.
+      const good = await wired();
+      const read = route({ session: () => Promise.resolve(good.client) })(
+        'codex',
+      );
+      await good.server.send({
+        jsonrpc: '2.0',
+        id: await sentId(good.server),
+        result: counted,
+      });
+      await expect(read).resolves.toEqual(summary);
+      good.server.close();
+    });
+  });
+
+  // The registered Settings handler: production wiring over main's session.
+  describe('settings:provider-carryover', () => {
+    const spies: jest.SpyInstance[] = [];
+    afterEach(() => {
+      spies.splice(0).forEach((spy) => spy.mockRestore());
+    });
+
+    async function registeredHandler(): Promise<
+      (event: unknown, request: unknown) => Promise<unknown>
+    > {
+      const { registerSettingsHandlers } = await import('../ipc/settings');
+      registerSettingsHandlers({
+        dispatcher: {} as unknown as Parameters<
+          typeof registerSettingsHandlers
+        >[0]['dispatcher'],
+        resolveCaller: () => {
+          throw new Error('The carry-over summary needs no caller.');
+        },
+      });
+      const handler = mockHandlers.get(IPC_CHANNELS.settingsProviderCarryover);
+      if (!handler) throw new Error('Missing provider carry-over handler.');
+      return handler;
+    }
+
+    it('forwards to the daemon, and refuses typed with no daemon or an unknown provider', async () => {
+      const { client, query } = carryoverSession();
+      const get = jest.fn(() => Promise.resolve({ client }));
+      const filesContext = jest
+        .spyOn(electronDaemonAccess, 'getElectronDaemonFilesContext')
+        .mockResolvedValue({
+          authorityId: 'daemon-authority',
+          canonicalDataRoot: tmpdir(),
+        });
+      spies.push(
+        jest
+          .spyOn(getElectronDaemonHealth(), 'isLatched')
+          .mockReturnValue(false),
+        filesContext,
+        jest
+          .spyOn(electronDaemonAccess, 'getElectronDaemonConnections')
+          .mockReturnValue({ get } as unknown as ReturnType<
+            typeof electronDaemonAccess.getElectronDaemonConnections
+          >),
+      );
+      const handler = await registeredHandler();
+      const event = { sender: new FakeSender(1) };
+      await expect(handler(event, 'codex')).resolves.toEqual(summary);
+      // Main's one config-update caller, never a window's.
+      expect(get).toHaveBeenCalledWith(
+        expect.objectContaining({
+          clientInstanceId: 'electron-main:config-updates',
+          grants: ['core.config.read', 'core.config.write'],
+        }),
+        expect.anything(),
+      );
+      // An unknown provider is refused before any session is asked for.
+      await expect(handler(event, 'gemini')).rejects.toThrow(
+        'Unknown provider for carry-over summary.',
+      );
+      expect(get).toHaveBeenCalledTimes(1);
+      expect(query).toHaveBeenCalledTimes(1);
+      // No daemon host: refused typed, nothing read in process.
+      filesContext.mockRejectedValue(new Error('no daemon host'));
+      expect(await present(() => handler(event, 'claude'))).toEqual({
+        code: 'external.background_service_unavailable',
+        operationFailure: {
+          status: 'unavailable',
+          code: 'core.config.providerCarryover.daemonUnavailable',
+          retry: { kind: 'same_request' },
+          effects: 'none',
+        },
+      });
+      expect(get).toHaveBeenCalledTimes(1);
+      expect(query).toHaveBeenCalledTimes(1);
+    });
   });
 });
 

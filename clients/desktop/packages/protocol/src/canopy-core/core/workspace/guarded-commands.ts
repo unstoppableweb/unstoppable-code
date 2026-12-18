@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { SelectionRefOwnerSchema } from '../../../plugins/selection-ref-owner';
 import { isSafePortableRelativePath } from '../../../safe-relative-path';
 import { CanopyRequestMetadataSchema } from '../../common';
+import { isHostAbsolutePath } from './host-paths';
 import { CoreWorkspaceCloudSettingsSchema } from './reads';
 import {
   defineCanopyInstruction,
@@ -451,9 +452,21 @@ export const CoreWorkspaceSourceStartPageSchema = startPageSchema(false);
  * `core.workspace.cowork.update`'s minor schema revision (CAN-6093): a caller
  * that sends it may save a cloud project's Trash retention
  * (`settings.deletionRetentionDays`) and gets the stored settings back as
- * `cloudSettings`. Only the web core advertises it.
+ * `cloudSettings`. The web core advertises it; revision 3 includes it.
  */
 export const CORE_WORKSPACE_COWORK_UPDATE_SCHEMA_REVISION = 2;
+
+/**
+ * Schema revision 3 of `core.workspace.cowork.update` (CAN-10387): no wire
+ * change. A core advertising it stamps every Work Entry's recency itself
+ * when a save turns Auto Delete on, before deciding, so its client skips its
+ * own stamp. It builds on revision 2 (protocol rule 5): such a core accepts
+ * `revision: 2` and serves the cloud Trash retention for a project that has
+ * one. Only the desktop daemon advertises it; its Cowork projects have no
+ * cloud Trash, so it refuses `deletionRetentionDays` as `unserved` and
+ * answers no `cloudSettings`.
+ */
+export const CORE_WORKSPACE_COWORK_UPDATE_WORK_ENTRY_BASELINE_REVISION = 3;
 
 /**
  * The cap on Cowork presets and on each of their selection lists: the values
@@ -657,6 +670,55 @@ export const CoreWorktreeReorderErrorSchema = CanopyErrorPayloadSchema.extend({
   retry: CanopyKeyedRetryDirectiveSchema,
 });
 
+// --- core.worktree.pipelineResults.markSeen (CAN-9912) ---------------------
+
+/** The most pipeline execution ids one seen/unseen delta may name (CAN-9223). */
+export const CORE_WORKTREE_PIPELINE_RESULTS_SEEN_MAX_ITEMS = 1_000;
+
+const nonHostPathString = z
+  .string()
+  .min(1)
+  .max(512)
+  .refine((value) => !isHostAbsolutePath(value), 'Unexpected host path.');
+
+export const CoreWorktreePipelineResultsMarkSeenParamsSchema = z.strictObject({
+  workspaceId: slug,
+  worktreeId: slug,
+  /** The worktree row's `createdAt`; a recreated id is refused as not found. */
+  expectedCreatedAt: nonHostPathString,
+  seen: z
+    .array(nonHostPathString)
+    .max(CORE_WORKTREE_PIPELINE_RESULTS_SEEN_MAX_ITEMS),
+  unseen: z
+    .array(nonHostPathString)
+    .max(CORE_WORKTREE_PIPELINE_RESULTS_SEEN_MAX_ITEMS),
+  _meta: keyedMeta,
+});
+export type CoreWorktreePipelineResultsMarkSeenParams = z.output<
+  typeof CoreWorktreePipelineResultsMarkSeenParamsSchema
+>;
+
+export const CoreWorktreePipelineResultsMarkSeenResultSchema = openResult({
+  newlySeen: z.array(nonHostPathString),
+});
+export type CoreWorktreePipelineResultsMarkSeenResult = z.output<
+  typeof CoreWorktreePipelineResultsMarkSeenResultSchema
+>;
+
+export const CoreWorktreePipelineResultsMarkSeenErrorSchema =
+  CanopyErrorPayloadSchema.extend({
+    code: z
+      .enum([
+        'core.worktree.readOnly',
+        'core.worktree.notFound',
+        'core.worktree.listUnavailable',
+        'core.worktree.revisionConflict',
+        ...WORKTREE_KEYED_CODES,
+      ])
+      .optional(),
+    retry: CanopyKeyedRetryDirectiveSchema,
+  });
+
 const guarded = {
   plane: 'core',
   version: 1,
@@ -713,5 +775,13 @@ export const CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS =
       params: CoreWorktreeReorderParamsSchema,
       result: CoreWorktreeReorderResultSchema,
       error: CoreWorktreeReorderErrorSchema,
+    }),
+    'core.worktree.pipelineResults.markSeen': defineCanopyInstruction({
+      ...guarded,
+      domain: 'worktree',
+      requiredGrants: ['core.worktree.write'],
+      params: CoreWorktreePipelineResultsMarkSeenParamsSchema,
+      result: CoreWorktreePipelineResultsMarkSeenResultSchema,
+      error: CoreWorktreePipelineResultsMarkSeenErrorSchema,
     }),
   });

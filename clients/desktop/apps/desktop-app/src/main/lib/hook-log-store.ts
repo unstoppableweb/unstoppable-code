@@ -2,7 +2,7 @@ import {
   HookInvocationStore,
   type HookInvocationRef,
   type PersistedHookInvocation,
-} from '@canopy/core-runtime/node/initiated-work';
+} from '@canopy/core-runtime/node/initiated-work/hook-invocation-store';
 import type {
   HookDescriptor,
   HookRunResponse,
@@ -17,7 +17,7 @@ import { getHookInvocationsDir } from './paths';
  * worktree data directory and the desktop's atomic writer.
  */
 
-export { MAX_RETAINED_HOOK_RUNS_PER_HOOK } from '@canopy/core-runtime/node/initiated-work';
+export { MAX_RETAINED_HOOK_RUNS_PER_HOOK } from '@canopy/core-runtime/node/initiated-work/hook-invocation-store';
 
 export type PersistedHookRunFile = PersistedHookInvocation<HookDescriptor>;
 export type HookRunLogRef = HookInvocationRef<HookDescriptor>;

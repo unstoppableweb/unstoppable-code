@@ -176,6 +176,7 @@ import {
   updateBotSettings,
   type BotInstalledFrom,
 } from '../../bots/bot-settings';
+import { localPromptModelFields } from '@canopy/desktop-shared/lib/automation-install';
 import { sharedRoutineCreateRequest } from '../../bots/share/bot-routines-install';
 import { provenance } from '../../bots/share/import-shared-bot';
 import { createMainSharedBotUpdateChecker } from '../../bots/share/main-bot-update';
@@ -8678,6 +8679,91 @@ describe('workflow schedules (CAN-5782)', () => {
     }
   });
 
+  it("reads a shared workflow's save impact from the daemon's committed store (CAN-9910)", async () => {
+    const port = await import('../../lib/daemon-automation-store-route');
+    const client = await import('../../automations/canopy-server-client');
+    // PIPELINE_CHANNELS.SHARED_UPDATE_IMPACT, as the workflow editor asks it.
+    const impact = (): Promise<unknown> =>
+      invokeIpc(
+        PIPELINE_CHANNELS.SHARED_UPDATE_IMPACT,
+        GOLDEN_SHARED_REMOTE_ID,
+      );
+    const read = port.readAutomationState;
+    const pipelineId = await savedId();
+    const id = createdId(
+      await invokeIpc(
+        IPC_CHANNELS.automationsCreate,
+        schedule(pipelineId, { topic: 'save impact' }),
+      ),
+    );
+    expect(id).toBeTruthy();
+    // Only the daemon's committed row (core.automation.state.get, through the
+    // store port) links the schedule to a share; main's own copy never saw
+    // the link.
+    const remote = {
+      remoteId: 'golden-impact-share',
+      contentHash: 'c'.repeat(64),
+      shareScope: 'private',
+    };
+    const reads = jest
+      .spyOn(port, 'readAutomationState')
+      .mockImplementation(async () => {
+        const committed = await read();
+        if (!committed.state) return committed;
+        const activities = committed.state.activities.map((row) =>
+          rowOf(row, 'id', id) ? Object.assign({}, row, { remote }) : row,
+        );
+        return { ...committed, state: { ...committed.state, activities } };
+      });
+    // A share lookup (core.automation.shared.get) that fails can't prove the
+    // schedule unaffected.
+    const shared = jest
+      .spyOn(client, 'getSharedAutomation')
+      .mockRejectedValue(new Error('offline'));
+    try {
+      expect(await impact()).toEqual({
+        success: true,
+        data: {
+          automations: [{ id, name: 'Golden schedule', kind: 'shared' }],
+        },
+      });
+      expect(shared).toHaveBeenCalledWith(remote.remoteId);
+      // A share that runs this workflow is affected; one that runs another
+      // workflow is not, so its schedule never asks before a save.
+      const linked = (remoteId: string): never =>
+        ({
+          automation: {
+            action: {
+              type: 'worktree_pipeline',
+              pipeline: { source: 'shared', remoteId },
+            },
+          },
+        }) as never;
+      shared.mockResolvedValueOnce(linked(GOLDEN_SHARED_REMOTE_ID));
+      expect(await impact()).toEqual({
+        success: true,
+        data: {
+          automations: [{ id, name: 'Golden schedule', kind: 'shared' }],
+        },
+      });
+      shared.mockResolvedValueOnce(linked('another-shared-workflow'));
+      expect(await impact()).toEqual({
+        success: true,
+        data: { automations: [] },
+      });
+      // An unreadable store leaves the impact unknown: main's copy never
+      // answers for it, so the editor asks before saving.
+      reads.mockRejectedValue(daemonUnavailable());
+      expect(await impact()).toMatchObject({ success: false });
+    } finally {
+      shared.mockRestore();
+      reads.mockRestore();
+      await invokeIpc(IPC_CHANNELS.automationsDelete, { id });
+      if (pipelineId && getStoredPipeline(pipelineId).success)
+        deleteStoredPipeline(pipelineId);
+    }
+  });
+
   it('finishes a workflow delete whose schedule removal was refused once state reads again', async () => {
     const port = await import('../../lib/daemon-automation-store-route');
     const commit = port.commitAutomationState;
@@ -10519,7 +10605,11 @@ describe("updating a shared Bot's workflow routines (CAN-9550)", () => {
         );
       else
         await createSharedBotRoutine(
-          sharedRoutineCreateRequest(botId, { ...routine, action }),
+          sharedRoutineCreateRequest(
+            botId,
+            { ...routine, action },
+            localPromptModelFields,
+          ),
           { importKey: `add-${botId}`, sharedRoutineId: routine.id },
         );
       if (on && action.kind === 'workflow')

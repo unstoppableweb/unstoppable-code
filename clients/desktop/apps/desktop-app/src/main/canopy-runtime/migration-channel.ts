@@ -13,6 +13,7 @@ import {
   type OwnedChildServices,
   type PeerIdentityServices,
 } from '@canopy/core-platform';
+import type { PlatformOperatingSystem } from '@canopy/core-runtime';
 import {
   authenticateMigrationDestination,
   encodeMigrationFrame,
@@ -27,9 +28,12 @@ import { getBundledBinDir } from '@canopy/desktop-shared/pipelines/config-paths'
 import { createCanopyFramedConnection } from '@canopy/core-transport';
 import {
   migrationChannelDuplex,
-  migrationFirstFrame,
   type MigrationByteChannel,
 } from '@canopy/core-transport/node/migration-channel';
+import {
+  migrationChannelVersion,
+  openMigrationChannel,
+} from '@canopy/core-transport/node/migration-records';
 import { createCanopyClient } from '@canopy/core-client';
 import type {
   CanopyDaemonMigrationLaunch,
@@ -116,6 +120,8 @@ export type PackagedDaemonMigrationOutcome =
   | {
       readonly outcome: 'seal-refused';
       readonly reason: 'seal' | 'requirement' | 'unavailable' | 'unknown';
+      /** The failing Security call's OSStatus, when one failed (CAN-10397). */
+      readonly status?: number;
     };
 
 const SEAL_REFUSALS = ['seal', 'requirement', 'unavailable'] as const;
@@ -125,9 +131,13 @@ function sealRefusal(
   read: object,
 ): Extract<PackagedDaemonMigrationOutcome, { outcome: 'seal-refused' }> {
   const reason: unknown = 'reason' in read ? read.reason : undefined;
+  const status: unknown = 'status' in read ? read.status : undefined;
   return {
     outcome: 'seal-refused',
     reason: SEAL_REFUSALS.find((each) => each === reason) ?? 'unknown',
+    ...(typeof status === 'number' &&
+      Number.isSafeInteger(status) &&
+      status !== 0 && { status }),
   };
 }
 
@@ -146,10 +156,13 @@ export interface ElectronMigrationDaemonFacts {
  * name. Anything else, or no compiled team, yields none, so no migration.
  * Only an enabled role in a MIGRATION_RELEASE_FLAVORS build reads (CAN-9055
  * B3: internal until B4), and on a worker thread: the strict check hashes the
- * whole app, about a second that main's thread must not wait on.
+ * whole app, about a second that main's thread must not wait on. A `probe`
+ * (CAN-10397) runs every step with the role off and reports what the launch
+ * would have had, but never returns facts, so no launch migrates by it.
  */
 export async function packagedDaemonMigration({
   role = ELECTRON_MIGRATION_ROLE,
+  probe = false,
   teamId = typeof __CANOPY_SIGNING_TEAM_ID__ === 'string'
     ? __CANOPY_SIGNING_TEAM_ID__
     : '',
@@ -159,6 +172,8 @@ export async function packagedDaemonMigration({
   report,
 }: {
   readonly role?: { readonly enabled: boolean };
+  /** Report every step with the role off, and return no facts (CAN-10397). */
+  readonly probe?: boolean;
   readonly teamId?: string;
   readonly flavor?: string;
   /** The addon's readSealedDaemonCdhash result, read off main's thread. */
@@ -171,7 +186,7 @@ export async function packagedDaemonMigration({
     report?.(outcome);
     return undefined;
   };
-  if (!role.enabled) return none({ outcome: 'role-off' });
+  if (!role.enabled && !probe) return none({ outcome: 'role-off' });
   if (!MIGRATION_RELEASE_FLAVORS.includes(flavor))
     return none({ outcome: 'flavor' });
   if (hostPlatformOperatingSystem() !== 'darwin')
@@ -215,6 +230,7 @@ export async function packagedDaemonMigration({
     typeof read.cdhash !== 'string'
   )
     return none(sealRefusal(read));
+  if (probe) return none({ outcome: 'ready' });
   report?.({ outcome: 'ready' });
   return {
     peerIdentity: createPeerIdentityServices({ os: 'darwin', nativePath }),
@@ -224,6 +240,64 @@ export async function packagedDaemonMigration({
       binding: { kind: 'cdhash', cdhash: read.cdhash },
     },
   };
+}
+
+/** What one role-off probe found (CAN-10397): closed codes and versions only. */
+export type MigrationProbeReport = PackagedDaemonMigrationOutcome & {
+  readonly flavor: string;
+  readonly appVersion: string;
+};
+
+/**
+ * CAN-10397: while the launch role is off, find out once per app version
+ * whether a migration launch would be declined on this computer, and why,
+ * without migrating: every facts step runs, the sealed read included, on its
+ * worker thread, and no facts are returned, so no channel is spawned and no
+ * key is read. Only a MIGRATION_RELEASE_FLAVORS build probes. The host runs
+ * it after startup goes interaction-idle. A probe is recorded only once its
+ * report was written, and one whose sealed read got no answer is tried again
+ * on a later launch. Never throws: a failure is reported, as a closed code,
+ * and swallowed.
+ */
+export async function probeRoleOffMigration({
+  appVersion,
+  probed,
+  recordProbed,
+  report,
+  role = ELECTRON_MIGRATION_ROLE,
+  flavor = compiledFlavor(),
+  facts = packagedDaemonMigration,
+}: {
+  readonly appVersion: string;
+  /** Whether this app version was already probed; false when unknown. */
+  readonly probed: (appVersion: string) => Promise<boolean>;
+  readonly recordProbed: (appVersion: string) => Promise<void>;
+  /** Whether the report was durably written. */
+  readonly report: (
+    found: MigrationProbeReport | { readonly failed: 'probe' },
+  ) => Promise<boolean>;
+  readonly role?: { readonly enabled: boolean };
+  readonly flavor?: string;
+  readonly facts?: typeof packagedDaemonMigration;
+}): Promise<void> {
+  try {
+    if (role.enabled || !MIGRATION_RELEASE_FLAVORS.includes(flavor)) return;
+    if (await probed(appVersion)) return;
+    let found: PackagedDaemonMigrationOutcome | undefined;
+    await facts({
+      probe: true,
+      flavor,
+      report: (outcome) => {
+        found = outcome;
+      },
+    });
+    if (found === undefined) return;
+    const written = await report({ ...found, flavor, appVersion });
+    if (written && found.outcome !== 'seal-no-answer')
+      await recordProbed(appVersion);
+  } catch {
+    await report({ failed: 'probe' }).catch(() => false);
+  }
 }
 
 /**
@@ -340,6 +414,8 @@ export function createElectronMigrationLaunch(
         readonly deviceKey?: ElectronMigrationDeviceKey;
         /** Told how each launch's migration ended. */
         readonly report?: (outcome: ElectronMigrationLaunchOutcome) => void;
+        /** The host's in production; picks the channel version (CAN-5865 Unit B). */
+        readonly os?: PlatformOperatingSystem;
       },
 ): CanopyDaemonMigrationLaunch | undefined {
   if (!options.enabled) return undefined;
@@ -352,6 +428,10 @@ export function createElectronMigrationLaunch(
     true,
   );
   const { children, diagnose } = options;
+  // CAN-5865 Unit B: v2 records on Windows only; Darwin stays on v1.
+  const version = migrationChannelVersion(
+    options.os ?? hostPlatformOperatingSystem(),
+  );
   const spawnWithChannel = async (
     request: Parameters<OwnedChildServices['spawn']>[0],
   ): Promise<OwnedChildLaunch> => {
@@ -386,7 +466,7 @@ export function createElectronMigrationLaunch(
       try {
         signal.throwIfAborted();
         // One clock: the launch deadline bounds the prelude, as every startup step.
-        transport = await migrationFirstFrame(
+        transport = await openMigrationChannel(
           channel,
           'launcher',
           () => {
@@ -408,6 +488,7 @@ export function createElectronMigrationLaunch(
             return authenticated.authenticated;
           },
           signal,
+          { version, auth },
         );
         stage = 'handshake';
         const duplex = migrationChannelDuplex(transport);

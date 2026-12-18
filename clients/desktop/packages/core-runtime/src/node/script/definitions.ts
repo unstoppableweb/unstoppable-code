@@ -596,3 +596,14 @@ export function planLocalScriptChanges(
   }
   return changes;
 }
+
+export function toScriptOverrides(
+  resolved: ResolvedScriptMap,
+): ReturnType<typeof normalizeScriptInputMap> {
+  const overrides: Parameters<typeof normalizeScriptInputMap>[0] = {};
+  for (const [name, field] of Object.entries(resolved)) {
+    if (field?.definition) overrides[name] = field.definition;
+    else if (field?.source.endsWith('-disabled')) overrides[name] = null;
+  }
+  return normalizeScriptInputMap(overrides);
+}

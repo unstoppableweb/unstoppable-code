@@ -9,6 +9,13 @@ import {
   validateSharedAutomationDocument,
 } from '../../../automations';
 import {
+  isCuratedAutomationDetail,
+  isCuratedAutomationSummary,
+} from '../../../automation-catalog';
+import { isCuratedCatalogKey } from '../../../plugin-catalog';
+import { serializedByteLength } from '../../../agents';
+import { PipelinePackageSummarySchema } from '../pipeline/shared';
+import {
   CanopyQueryRequestMetadataSchema,
   CanopyUnkeyedInstructionRequestMetadataSchema,
 } from '../../common';
@@ -62,6 +69,9 @@ export const CORE_AUTOMATION_SHARED_OPERATIONS = [
   'core.automation.shared.delete',
   'core.automation.shared.publishToPublic',
   'core.automation.shared.revokePublic',
+  // CAN-9910: the curated catalog, read under the same cloud account lease.
+  'core.automation.curated.list',
+  'core.automation.curated.get',
 ] as const;
 
 // One URL path segment: never a separator, `.` or `..`.
@@ -174,6 +184,97 @@ export type AutomationSharedRevokePublicParams = z.output<
   typeof AutomationSharedRevokePublicParamsSchema
 >;
 
+const ACTION_TYPES = [
+  'app_advisor_prompt',
+  'standalone_prompt',
+  'worktree_prompt',
+  'worktree_pipeline',
+] as const;
+
+/**
+ * CAN-9910: the curated workflow catalog (`/api/v1/curated-automations`),
+ * one signed read each. Electron main keeps the page cache, the credential
+ * check and the content hash check; the daemon keeps no pages.
+ */
+export const AutomationCuratedListParamsSchema = z.strictObject({
+  limit: z.number().int().min(1).max(100).optional(),
+  cursor: z.string().min(1).max(2_048).optional(),
+  q: z.string().max(256).optional(),
+  category: z.string().max(64).optional(),
+  actionType: z.enum(ACTION_TYPES).optional(),
+  credentialGeneration: generation,
+  _meta: CanopyQueryRequestMetadataSchema.optional(),
+});
+export type AutomationCuratedListParams = z.output<
+  typeof AutomationCuratedListParamsSchema
+>;
+export const AutomationCuratedGetParamsSchema = z.strictObject({
+  key: z.string().min(1).max(64).refine(isCuratedCatalogKey),
+  credentialGeneration: generation,
+  _meta: CanopyQueryRequestMetadataSchema.optional(),
+});
+const CuratedKeySchema = z.string().min(1).max(64).refine(isCuratedCatalogKey);
+const CuratedNullableText = (max: number): z.ZodNullable<z.ZodString> =>
+  z.string().max(max).nullable();
+// A catalog row's bounded metadata, as main's `isCuratedAutomationSummary`
+// reads it. Unknown keys are dropped: they never cross to the desktop.
+const curatedSummary = {
+  key: CuratedKeySchema,
+  name: z.string().min(1).max(200),
+  shortDescription: z.string().max(256),
+  icon: z.string().max(128),
+  triggerKind: z.literal('cron'),
+  cronExpression: z.string().min(1).max(256),
+  actionType: z.enum(ACTION_TYPES),
+  pipelineSource: z.enum(['bundled', 'inline', 'curated']).nullable(),
+  referencedCuratedPipelineKey: CuratedKeySchema.nullable(),
+  pluginCount: z.number().int().min(0).max(10_000),
+  contentHash: z.string().regex(/^[a-f0-9]{64}$/),
+  contentSizeBytes: z.number().int().min(1).max(MAX_SHARED_AUTOMATION_BYTES),
+  categories: z.array(z.string().max(64)).max(20),
+  popular: z.boolean(),
+  sortOrder: z.number().int().min(-1_000_000).max(1_000_000),
+  revision: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+  authorName: CuratedNullableText(96),
+  authorUrl: CuratedNullableText(512),
+  docsUrl: CuratedNullableText(512),
+  createdAt: z.string().max(40),
+  updatedAt: z.string().max(40),
+};
+// The checks the shape can't state (trimmed names, parseable dates) stay
+// main's own validator, so the daemon refuses exactly what main refused.
+export const AutomationCuratedSummarySchema = z
+  .object(curatedSummary)
+  .refine(isCuratedAutomationSummary);
+/** One catalog page; one invalid row refuses the page, as main did. */
+export const AutomationCuratedListResultSchema = z.object({
+  version: z.literal(1),
+  data: z.array(AutomationCuratedSummarySchema).max(100),
+  nextCursor: z.string().max(2_048).nullable(),
+});
+/**
+ * One entry with its document. The document crosses unchanged, because main
+ * verifies its size and SHA-256 content hash over the exact bytes it reads.
+ */
+export const AutomationCuratedDetailSchema = z
+  .object({
+    ...curatedSummary,
+    // Bounded as sent, not as normalized: main accepts no document larger
+    // than its content size, which is itself within this budget.
+    automation: z
+      .looseObject({})
+      .refine(isSharedAutomationDocument)
+      .refine(
+        (document) =>
+          serializedByteLength(document) <= MAX_SHARED_AUTOMATION_BYTES,
+      ),
+    // Structurally checked and projected as the shared pipeline detail reads
+    // it; its size is bounded by the daemon's response cap, since the hosted
+    // summary repeats affected steps per resource and has no smaller limit.
+    package: PipelinePackageSummarySchema.optional(),
+  })
+  .refine(isCuratedAutomationDetail);
+
 // Project the hosted wire contract: unknown keys never cross to the desktop.
 // Kinds stay open text: web adds them without a desktop release, and the
 // direct client never validated them.
@@ -220,12 +321,7 @@ const SummarySchema = z.object({
 // beside the document (the opt-in pin reader has its own request).
 export const AutomationSharedDetailSchema = SummarySchema.extend({
   triggerKind: z.enum(['cron', 'one_time']),
-  actionType: z.enum([
-    'app_advisor_prompt',
-    'standalone_prompt',
-    'worktree_prompt',
-    'worktree_pipeline',
-  ]),
+  actionType: z.enum(ACTION_TYPES),
   automation: z.looseObject({}).refine(isSharedAutomationDocument),
 });
 
@@ -296,6 +392,16 @@ export const CORE_AUTOMATION_SHARED_QUERY_DEFINITIONS =
       ...query,
       params: AutomationSharedGetParamsSchema,
       result: AutomationSharedDetailSchema,
+    }),
+    'core.automation.curated.list': defineCanopyQuery({
+      ...query,
+      params: AutomationCuratedListParamsSchema,
+      result: AutomationCuratedListResultSchema,
+    }),
+    'core.automation.curated.get': defineCanopyQuery({
+      ...query,
+      params: AutomationCuratedGetParamsSchema,
+      result: AutomationCuratedDetailSchema,
     }),
   });
 

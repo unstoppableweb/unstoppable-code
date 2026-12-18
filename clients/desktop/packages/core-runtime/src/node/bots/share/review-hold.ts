@@ -1,0 +1,184 @@
+/**
+ * CAN-9833: a routine a shared Bot's Add wrote is held for review. The
+ * sharer wrote its prompt, so nothing runs it until the person has looked at
+ * it and turned it on in the app.
+ *
+ * - The routine is one record, written off with its hold and the Add's key
+ *   in one write (`AutomationsService.createUnbound`).
+ * - While held it stays a chat routine and never converts to a workflow
+ *   (`convertsToOwnedChatPipeline`), so there is no second record to hold.
+ * - Every chat run passes `refusesNativeChatDispatch`, which refuses it.
+ * - Only the person's own editor turns it on; that write clears the hold
+ *   (`AutomationsService.update`, through {@link reviewHoldUpdateRefusal}).
+ *
+ * CAN-9550: a held workflow routine, and the person's own schedule of a
+ * workflow an Update rewrote, hold the workflow itself:
+ * `reviewHeldWorkflowRefusal` (`workflow-schedules.ts`) decides it.
+ */
+
+/**
+ * CAN-9910 BS-4: the narrow shapes these rules read, so this module needs no
+ * `@canopy/desktop-shared`. Main's records and requests satisfy them.
+ */
+export interface ReviewHoldAction {
+  readonly type: string;
+  readonly pipelineId?: string;
+  readonly pipelineSource?: string;
+}
+
+export interface ReviewHoldActivity {
+  readonly reviewHold?: string;
+  readonly sharedBotImport?: object;
+  readonly action: ReviewHoldAction;
+}
+
+export interface ReviewHoldUpdateRequest {
+  readonly action?: ReviewHoldAction;
+  readonly enabled?: boolean;
+}
+
+export const SHARED_BOT_REVIEW_HOLD = 'shared-bot';
+
+export const REVIEW_HOLD_RUN_MESSAGE =
+  'This routine came with a shared Bot. Review it and turn it on before it runs.';
+
+export const REVIEW_HOLD_TURN_ON_MESSAGE =
+  'This routine came with a shared Bot. Only you can turn it on, in the app, after reviewing it.';
+
+/** CAN-9550: the person's own schedule of a workflow a share brought. */
+export const REVIEW_HOLD_OWN_RUN_MESSAGE =
+  'This runs a workflow that came with a shared Bot. Review the workflow and turn this on before it runs.';
+
+export const REVIEW_HOLD_OWN_TURN_ON_MESSAGE =
+  'This runs a workflow that came with a shared Bot. Only you can turn it on, in the app, after reviewing the workflow.';
+
+export const REVIEW_HOLD_ACTION_MESSAGE =
+  'This routine came with a shared Bot. It stays a chat routine until you turn it on.';
+
+/** CAN-9550: a workflow no one has turned a routine of on yet. */
+export const REVIEW_HOLD_WORKFLOW_MESSAGE =
+  'This workflow came with a shared Bot. Review it and turn its routine on first.';
+
+/** An Add or Update stopped between the workflow and its routine. */
+export const REVIEW_HOLD_UNFINISHED_MESSAGE =
+  'This workflow came with a shared Bot that didn’t finish adding or updating. Add or update the Bot again, or delete this workflow.';
+
+export const REVIEW_HOLD_WORKFLOW_ACTION_MESSAGE =
+  'This runs a workflow that came with a shared Bot. It keeps that workflow until you turn it on.';
+
+export const REVIEW_HOLD_SAVE_MESSAGE =
+  'This runs a workflow that came with a shared Bot. Review the workflow, then use the switch to turn this on. Save other changes with it off.';
+
+export const REVIEW_HOLD_MOVE_MESSAGE =
+  'This runs a workflow that came with a shared Bot. Review the workflow and turn this on before you move it.';
+
+export const REVIEW_HOLD_DELETE_MESSAGE =
+  'This workflow came with a shared Bot. Review it and turn this on before you remove it, or delete the workflow.';
+
+/**
+ * The first block of the id of every workflow a shared Bot brought. The
+ * store's own ids are random or hashed, so the id alone tells one apart.
+ */
+export const SHARED_BOT_WORKFLOW_ID_PREFIX = 'b07b07b0';
+
+export function isSharedBotWorkflowId(pipelineId: string): boolean {
+  return pipelineId.startsWith(`${SHARED_BOT_WORKFLOW_ID_PREFIX}-`);
+}
+
+/** Held: any stored hold, whatever its value, fails closed. */
+export function isReviewHeld(
+  activity: Pick<ReviewHoldActivity, 'reviewHold'>,
+): boolean {
+  return activity.reviewHold !== undefined;
+}
+
+/** Whether a share brought this record itself, not only the workflow it runs. */
+function cameWithSharedBot({
+  sharedBotImport,
+}: Pick<ReviewHoldActivity, 'sharedBotImport'>): boolean {
+  return sharedBotImport !== undefined;
+}
+
+/** Why Run now is refused for a held `activity`. */
+export function reviewHoldRunMessage(
+  activity: Pick<ReviewHoldActivity, 'sharedBotImport'>,
+): string {
+  return cameWithSharedBot(activity)
+    ? REVIEW_HOLD_RUN_MESSAGE
+    : REVIEW_HOLD_OWN_RUN_MESSAGE;
+}
+
+/**
+ * Why an update of `activity` is refused while it is held: it would make it
+ * anything but the chat routine or the workflow's schedule it is, or turn it
+ * on from anyone but the person's own editor. CAN-9550: a workflow's schedule
+ * turns on only in an update of nothing else, so a form opened before an
+ * Update can't turn on text the person hasn't seen. Null when the update may
+ * go ahead.
+ */
+export function reviewHoldUpdateRefusal(
+  activity: ReviewHoldActivity,
+  request: ReviewHoldUpdateRequest,
+  personEditor: boolean,
+): string | null {
+  if (!isReviewHeld(activity)) return null;
+  const { action: stored } = activity;
+  if (stored.type === 'worktree_pipeline') {
+    const next = request.action;
+    if (
+      next !== undefined &&
+      (next.type !== 'worktree_pipeline' ||
+        next.pipelineId !== stored.pipelineId ||
+        (next.pipelineSource !== stored.pipelineSource &&
+          // One with no source runs this workflow; the form names it.
+          (stored.pipelineSource !== undefined ||
+            next.pipelineSource !== 'user')))
+    )
+      return REVIEW_HOLD_WORKFLOW_ACTION_MESSAGE;
+    if (
+      request.enabled === true &&
+      personEditor &&
+      Object.entries(request).some(
+        ([key, value]) =>
+          value !== undefined && key !== 'id' && key !== 'enabled',
+      )
+    )
+      return REVIEW_HOLD_SAVE_MESSAGE;
+  } else if (
+    request.action !== undefined &&
+    request.action.type !== 'app_advisor_prompt'
+  )
+    return REVIEW_HOLD_ACTION_MESSAGE;
+  if (request.enabled === true && !personEditor)
+    return cameWithSharedBot(activity)
+      ? REVIEW_HOLD_TURN_ON_MESSAGE
+      : REVIEW_HOLD_OWN_TURN_ON_MESSAGE;
+  return null;
+}
+
+/**
+ * CAN-9529 S7b (rule U6): a shared Bot update's chat action over the stored
+ * one. The prompt and model fields are the update's; every other field
+ * (plugin picks, plan mode, sidebar group) stays as the person left it.
+ */
+export function sharedBotUpdateAction<Action extends { readonly type: string }>(
+  stored: Action,
+  next: Action,
+): Action {
+  if (
+    stored.type !== 'app_advisor_prompt' ||
+    next.type !== 'app_advisor_prompt'
+  )
+    return next;
+  const merged: Record<string, unknown> = { ...stored, ...next };
+  const chat = next as Action & {
+    readonly promptReferences?: unknown;
+    readonly model?: unknown;
+    readonly modelConfig?: unknown;
+  };
+  if (chat.promptReferences === undefined) delete merged.promptReferences;
+  if (chat.model === undefined) delete merged.model;
+  if (chat.modelConfig === undefined) delete merged.modelConfig;
+  delete merged.thinking;
+  return merged as Action;
+}

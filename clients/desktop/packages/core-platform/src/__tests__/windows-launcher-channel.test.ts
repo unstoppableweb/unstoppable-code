@@ -11,11 +11,19 @@ import {
   connectWindowsLauncherChannel,
   createOwnedChildServices,
   createPolledChannel,
+  hardenWindowsLauncher,
   OWNED_CHILD_FILE,
   type OwnedChildLaunch,
   windowsChannelPeer,
 } from '../supervision/owned-child';
-import { loadOwnedChildProbe } from './fixtures/owned-child-probe';
+import {
+  loadOwnedChildProbe,
+  ownedChildProbeFile,
+} from './fixtures/owned-child-probe';
+import {
+  migrationChannelVersion,
+  openMigrationChannel,
+} from '@canopy/core-transport/node/migration-records';
 
 // CAN-5843 W1, plan §6/§9: native custody only, never migration admission.
 // host.launch / loaded.launch retain their ordinary execution behavior; W1
@@ -45,6 +53,7 @@ const diagnostics = new WeakMap<
 >();
 let native: object = {};
 let probe: object = {};
+let restoreDebugPrivilege = false;
 
 function handleCount(): number {
   const method: unknown = Reflect.get(probe, 'handleCount');
@@ -56,6 +65,34 @@ function handleCount(): number {
   return count;
 }
 
+function probeCall(name: string, ...args: unknown[]): unknown {
+  const method: unknown = Reflect.get(probe, name);
+  if (typeof method !== 'function')
+    throw new Error(`Native probe method absent: ${name}`);
+  return Reflect.apply(method, probe, args);
+}
+
+// A hardened channel root refuses process.kill's PROCESS_QUERY_INFORMATION
+// open (EPERM); the limited open it still grants sees it run.
+function running(pid: number): boolean {
+  const state = probeCall('inspect', pid);
+  return (
+    typeof state === 'object' &&
+    state !== null &&
+    Reflect.get(state, 'running') === true
+  );
+}
+
+const MAXIMUM_ALLOWED = 0x2000000;
+
+/** A fresh open's granted mask, or 'refused' for ERROR_ACCESS_DENIED only. */
+function access(result: unknown): number | 'refused' {
+  const granted: unknown = Reflect.get(object(result), 'granted');
+  if (typeof granted === 'number') return granted;
+  if (Reflect.get(object(result), 'error') === 5) return 'refused';
+  throw new Error(`Unexpected open result ${JSON.stringify(result)}`);
+}
+
 function call(name: string, ...args: unknown[]): unknown {
   const method: unknown = Reflect.get(native, name);
   if (typeof method !== 'function')
@@ -63,10 +100,30 @@ function call(name: string, ...args: unknown[]): unknown {
   return Reflect.apply(method, native, args);
 }
 
+// A kept reduced primary-thread handle cannot name its process, so it shows
+// only in this process-wide count; compare it before and after a spawn.
+function unknownThreads(): number {
+  const count: unknown = Reflect.get(
+    object(probeCall('retainedAccess', process.pid)),
+    'unknownThreads',
+  );
+  if (typeof count !== 'number')
+    throw new Error('Invalid unknown thread count');
+  return count;
+}
+
 function object(value: unknown): object {
   if (typeof value !== 'object' || value === null)
     throw new Error('Missing native handle');
   return value;
+}
+
+/** A per-spawn migration secret, as the desktop host mints one (CAN-5865 Unit B). */
+function unitBAuth(): { secret: string; dataRootHash: string } {
+  return {
+    secret: randomBytes(32).toString('hex'),
+    dataRootHash: 'b'.repeat(64),
+  };
 }
 
 function pipeName(nonce: string): string {
@@ -111,9 +168,15 @@ const { spawn } = require('node:child_process');
     await channel.write(Buffer.alloc(Number(input.slice(end)), 0x61));
     process.exit(0);
   }
+  let inherited = null;
+  if (process.env.W1_SENTINEL) {
+    const loaded = { exports: {} };
+    process.dlopen(loaded, process.env.W1_PROBE);
+    inherited = loaded.exports.eventName(Number(process.env.W1_SENTINEL));
+  }
   const peer = api.windowsChannelPeer(channel);
   await channel.write(Buffer.from(JSON.stringify({
-    pid: peer.pid, ticks: String(peer.creationTime), input: input.slice(end)
+    pid: peer.pid, ticks: String(peer.creationTime), input: input.slice(end), inherited
   }) + '\\n'));
   if (process.env.W1_MODE === 'exit-frame-connected') {
     await channel.read(AbortSignal.timeout(10000));
@@ -162,6 +225,7 @@ async function launch(
   mode = '',
   stdin = '',
   gate = '',
+  extra: Readonly<Record<string, string>> = {},
 ): Promise<OwnedChildLaunch> {
   const services = createOwnedChildServices({ os: 'win32', nativePath: addon });
   const dir = await mkdtemp(path.join(tmpdir(), 'w1-diagnostic-'));
@@ -177,6 +241,7 @@ async function launch(
       W1_ADDON: addon,
       W1_GATE: gate,
       W1_DIAGNOSTIC: diagnostic,
+      ...extra,
     },
     stdin,
   });
@@ -310,7 +375,30 @@ suite('Windows private launcher channel (W1)', () => {
     process.dlopen(loaded, addon); // Missing/old addon fails qualification, never skips.
     native = loaded.exports;
     probe = await loadOwnedChildProbe();
+    // The custody threat model's attacker has no SeDebugPrivilege, which
+    // bypasses every process DACL; an elevated runner's token may enable it.
+    // Children copy the disabled state.
+    const before = object(probeCall('debugPrivilege'));
+    // Shows in a red run's log whether the token carried it.
+    process.stderr.write(
+      `[W1 custody] SeDebugPrivilege at start: ${JSON.stringify(before)}\n`,
+    );
+    const held: unknown = Reflect.get(before, 'held');
+    restoreDebugPrivilege = Reflect.get(before, 'enabled') === true;
+    expect(probeCall('debugPrivilege', false)).toEqual({
+      held,
+      enabled: false,
+    });
   }, 600_000);
+
+  // Later contract files can share this process (--runInBand, --maxWorkers=1).
+  afterAll(() => {
+    if (restoreDebugPrivilege)
+      expect(probeCall('debugPrivilege', true)).toEqual({
+        held: true,
+        enabled: true,
+      });
+  });
 
   afterEach(async () => {
     const errors: unknown[] = [];
@@ -358,6 +446,47 @@ suite('Windows private launcher channel (W1)', () => {
       ).toBe('duplex');
     },
   );
+
+  // CAN-5865 Unit B: Windows selects v2 records. The fixture echoes every byte
+  // after its report, so it plays a peer that reflects the daemon's own records.
+  it('refuses its own v2 records reflected over the channel, and closes for good', async () => {
+    expect(migrationChannelVersion('win32')).toBe('v2');
+    const { channel } = await launch();
+    await readLine(channel);
+    const records = await openMigrationChannel(
+      channel,
+      'daemon',
+      () => windowsChannelPeer(channel).state === 'connected',
+      AbortSignal.timeout(10000),
+      { version: 'v2', auth: unitBAuth() },
+    );
+    await records.write(Buffer.from('reflected'));
+    await expect(records.read(AbortSignal.timeout(10000))).rejects.toThrow(
+      'Migration records refused.',
+    );
+    await expect(records.write(Buffer.from('x'))).rejects.toThrow(
+      'Migration channel closed.',
+    );
+    expect(windowsChannelPeer(channel)).toEqual({ state: 'refused' });
+  });
+
+  it('reads a v2 channel its child ends without a sealed close as a truncation', async () => {
+    const { channel } = await launch();
+    await readLine(channel);
+    const records = await openMigrationChannel(
+      channel,
+      'daemon',
+      () => windowsChannelPeer(channel).state === 'connected',
+      AbortSignal.timeout(10000),
+      { version: 'v2', auth: unitBAuth() },
+    );
+    // Raw, past the records: the fixture's `exit` ends its echo and closes.
+    await channel.write(Buffer.from('exit'));
+    await expect(records.read(AbortSignal.timeout(10000))).rejects.toThrow(
+      'Migration channel truncated.',
+    );
+    await expect(records.read()).rejects.toThrow('Migration channel closed.');
+  });
 
   it('refuses malformed, oversized and NUL stdin before launch', async () => {
     for (const input of ['x'.repeat(4097), '\0', '🔐'.repeat(1025)])
@@ -425,7 +554,7 @@ suite('Windows private launcher channel (W1)', () => {
       ).rejects.toBe(reason);
       expect(windowsChannelPeer(channel)).toEqual({ state: 'refused' });
       // The receiver has not read: the write must have stalled at the native bound.
-      expect(() => process.kill(child.pid, 0)).not.toThrow();
+      expect(running(child.pid)).toBe(true);
     } finally {
       clearTimeout(timer);
       await writeFile(gate, 'read');
@@ -448,7 +577,7 @@ suite('Windows private launcher channel (W1)', () => {
         channel.close();
         expect(JSON.parse(await awaitFile(gate))).toEqual({ state: 'refused' });
       }
-      expect(() => process.kill(child.pid, 0)).not.toThrow();
+      expect(running(child.pid)).toBe(true);
       expect(windowsChannelPeer(channel)).toEqual({ state: 'refused' });
       await expect(channel.write(Buffer.from('stale'))).rejects.toThrow();
     },
@@ -505,6 +634,194 @@ suite('Windows private launcher channel (W1)', () => {
       expect(JSON.parse(await awaitFile(gate))).toEqual({ state: 'refused' });
     } finally {
       clearTimeout(timer);
+      hosted.kill();
+      await closed;
+    }
+  }, 30000);
+
+  // CAN-5865 Unit A. Fresh opens and retained handles only: the full handles
+  // inside CreateProcessW stay copyable by a racing same-user process.
+  it('retains only reduced root handles and refuses dangerous fresh opens of a channel root', async () => {
+    // I8: an inheritable launcher handle reaches a libuv child but not the
+    // root, whose handle list names only the stdin reader and NUL output.
+    // Inheritance keeps the handle value, so each child looks there.
+    const sentinel = object(probeCall('inheritableEvent'));
+    const handle = String(Reflect.get(sentinel, 'handle'));
+    const suffix = `\\${String(Reflect.get(sentinel, 'name'))}`;
+    let inherited: unknown;
+    let control: unknown;
+    let launched: OwnedChildLaunch;
+    const unknownBefore = unknownThreads();
+    try {
+      launched = await launch('', '', '', {
+        W1_PROBE: ownedChildProbeFile(),
+        W1_SENTINEL: handle,
+      });
+      inherited = Reflect.get(
+        object(JSON.parse(await readLine(launched.channel))),
+        'inherited',
+      );
+      const { stdout } = await run(
+        process.execPath,
+        [
+          '-e',
+          'const l={exports:{}};process.dlopen(l,process.argv[1]);process.stdout.write(JSON.stringify(l.exports.eventName(Number(process.argv[2]))))',
+          ownedChildProbeFile(),
+          handle,
+        ],
+        { windowsHide: true },
+      );
+      control = JSON.parse(stdout);
+    } finally {
+      expect(probeCall('closeHandle', Number(handle))).toBe(true);
+    }
+    expect(typeof control === 'string' && control.endsWith(suffix)).toBe(true);
+    expect(typeof inherited === 'string' && inherited.endsWith(suffix)).toBe(
+      false,
+    );
+    const { child } = launched;
+    expect(probeCall('retainedAccess', child.pid)).toMatchObject({
+      process: [0x101001],
+      thread: [],
+      unknownThreads: unknownBefore,
+    });
+    const processRights: Record<string, number> = {
+      CREATE_THREAD: 0x2,
+      VM_OPERATION_WRITE: 0x28,
+      VM_READ: 0x10,
+      DUP_HANDLE: 0x40,
+      CREATE_PROCESS: 0x80,
+      SET_INFORMATION: 0x200,
+      QUERY_INFORMATION: 0x400,
+      SUSPEND_RESUME: 0x800,
+      WRITE_DAC: 0x40000,
+      WRITE_OWNER: 0x80000,
+    };
+    for (const [name, mask] of Object.entries(processRights))
+      expect([name, access(probeCall('openProcess', child.pid, mask))]).toEqual(
+        [name, 'refused'],
+      );
+    expect(access(probeCall('openProcess', child.pid, MAXIMUM_ALLOWED))).toBe(
+      0x121001,
+    );
+    // Task Manager's open still ends it (R13).
+    expect(access(probeCall('openProcess', child.pid, 0x1))).toBe(0x1);
+    const threadRights: Record<string, number> = {
+      SUSPEND_RESUME: 0x2,
+      GET_CONTEXT: 0x8,
+      SET_CONTEXT: 0x10,
+      WRITE_DAC: 0x40000,
+    };
+    for (const [name, mask] of Object.entries(threadRights))
+      expect([
+        name,
+        access(probeCall('openPrimaryThread', child.pid, mask)),
+      ]).toEqual([name, 'refused']);
+    expect(
+      access(probeCall('openPrimaryThread', child.pid, MAXIMUM_ALLOWED)),
+    ).toBe(0x120800);
+    let killed: unknown;
+    try {
+      process.kill(child.pid, 0);
+    } catch (error) {
+      killed = error;
+    }
+    expect(killed).toMatchObject({ code: 'EPERM' });
+    // A plain root keeps ordinary descriptors but the same reduced handles.
+    const plainUnknownBefore = unknownThreads();
+    const plain = await createOwnedChildServices({
+      os: 'win32',
+      nativePath: addon,
+    }).spawn({
+      executable: process.execPath,
+      args: ['-e', 'setInterval(() => {}, 1000)'],
+      environment: environment(),
+    });
+    try {
+      expect(probeCall('retainedAccess', plain.pid)).toMatchObject({
+        process: [0x101001],
+        thread: [],
+        unknownThreads: plainUnknownBefore,
+      });
+      expect(access(probeCall('openProcess', plain.pid, 0x10))).toBe(0x10);
+    } finally {
+      await plain.terminate(AbortSignal.timeout(10000));
+    }
+  });
+
+  it('hardens a launcher so both channel ends read back custody', async () => {
+    // Refused before any native call; this process itself stays unhardened.
+    expect(() => hardenWindowsLauncher(OWNED_CHILD_FILE)).toThrow(
+      'Owned child processes are unavailable on this host.',
+    );
+    const receiver = `
+(async () => {
+  setTimeout(() => process.exit(25), 20000).unref();
+  const api = await import(${JSON.stringify(moduleUrl)});
+  const channel = api.connectWindowsLauncherChannel(process.env.W1_ADDON, require('node:fs').readFileSync(0, 'utf8'));
+  const image = api.captureWindowsMigrationPeer(channel);
+  await channel.write(Buffer.from(JSON.stringify(image ? image.custody : null) + '\\n'));
+  if (image) image.close();
+  await channel.read(AbortSignal.timeout(15000));
+})().catch(() => process.exit(21));`;
+    const host = `
+(async () => {
+  const api = await import(${JSON.stringify(moduleUrl)});
+  api.hardenWindowsLauncher(process.env.W1_ADDON);
+  api.hardenWindowsLauncher(process.env.W1_ADDON); // repeatable
+  const launched = await api.createOwnedChildServices({ os: 'win32', nativePath: process.env.W1_ADDON }).spawnWithChannel({
+    executable: process.execPath, args: ['-e', ${JSON.stringify(receiver)}], environment: process.env
+  });
+  let line = '';
+  while (!line.includes('\\n')) {
+    const bytes = await launched.channel.read(AbortSignal.timeout(10000));
+    if (!bytes) throw new Error('No child custody report');
+    line += Buffer.from(bytes).toString();
+  }
+  const image = api.captureWindowsMigrationPeer(launched.channel);
+  process.stdout.write(JSON.stringify({ child: JSON.parse(line), launcher: image ? image.custody : null }) + '\\n');
+  if (image) image.close();
+  setInterval(() => {}, 1000);
+})().catch(error => { process.stderr.write(String(error.stack || error)); process.exit(23); });`;
+    const hosted = spawn(process.execPath, ['-e', host], {
+      env: { ...environment(), W1_ADDON: addon },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    const closed = new Promise<void>((resolve) =>
+      hosted.once('close', () => resolve()),
+    );
+    let stderr = '';
+    hosted.stderr.on('data', (bytes: Buffer) => {
+      stderr += bytes.toString();
+    });
+    const timer = setTimeout(() => hosted.kill(), 20000);
+    try {
+      const line = await new Promise<string>((resolve, reject) => {
+        let text = '';
+        hosted.once('error', reject);
+        hosted.once('exit', () =>
+          reject(new Error('Hardened launcher exited early: ' + stderr)),
+        );
+        hosted.stdout.on('data', (bytes: Buffer) => {
+          text += bytes.toString();
+          if (text.includes('\n')) resolve(text);
+        });
+      });
+      expect(JSON.parse(line)).toEqual({
+        child: { localHardened: true, peerHardened: true },
+        launcher: { localHardened: true, peerHardened: true },
+      });
+      const pid = hosted.pid ?? 0;
+      expect(access(probeCall('openProcess', pid, 0x10))).toBe('refused');
+      expect(access(probeCall('openProcess', pid, 0x40))).toBe('refused');
+      expect(access(probeCall('openProcess', pid, MAXIMUM_ALLOWED))).toBe(
+        0x121001,
+      );
+      expect(access(probeCall('openProcess', pid, 0x1))).toBe(0x1);
+    } finally {
+      clearTimeout(timer);
+      // Node's own handle predates the hardening, so kill() still works.
       hosted.kill();
       await closed;
     }

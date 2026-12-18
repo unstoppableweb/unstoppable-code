@@ -628,6 +628,11 @@ export class ChatSearchService {
   /** Live-tab updates past their debounce whose task is still running. */
   private readonly runningLiveUpdates = new Map<string, PendingUpdate>();
   /**
+   * Every update past its debounce whose task is still running. An archived
+   * container's read can write its chat storage, so close waits for these.
+   */
+  private readonly runningTasks = new Set<Promise<void>>();
+  /**
    * Live update keys whose whole scope this process has indexed. Only these
    * let a per-chat update record the source fingerprint; elsewhere it would
    * hide unindexed chats from the next scan.
@@ -1904,11 +1909,12 @@ export class ChatSearchService {
       this.db = null;
       await this.indexer.close();
     }
-    await Promise.allSettled(
-      [this.activeScanPromise, this.initialScanPromise].filter(
+    await Promise.allSettled([
+      ...[this.activeScanPromise, this.initialScanPromise].filter(
         (value): value is Promise<void> => value !== null,
       ),
-    );
+      ...this.runningTasks,
+    ]);
     this.db?.close();
     this.db = null;
     this.indexer = null;
@@ -2906,12 +2912,14 @@ export class ChatSearchService {
       if (!pending || pending.timer !== timer) return;
       this.pendingUpdates.delete(key);
       if (pending.liveTabsUpdate) this.runningLiveUpdates.set(key, pending);
-      void this.runIncrementalTask(pending.task).then(
+      const running = this.runIncrementalTask(pending.task).then(
         () => this.settleRunningUpdate(key, pending),
         (error: unknown) => {
           // A scope deleted under the update (archiving a standalone chat,
           // CAN-6556) is stale too: its removal reaches the index on its own.
+          // After close, the closed index rejects whatever the task still asks.
           if (
+            this.closed ||
             error instanceof StaleSearchProjectionError ||
             readErrorClassification(error)?.code === 'external.state_changed'
           ) {
@@ -2925,6 +2933,8 @@ export class ChatSearchService {
           this.settleRunningUpdate(key, pending, { error });
         },
       );
+      this.runningTasks.add(running);
+      void running.finally(() => this.runningTasks.delete(running));
     }, delayMs);
     timer.unref?.();
     this.pendingUpdates.set(key, { timer, task, liveTabsUpdate, waiters });

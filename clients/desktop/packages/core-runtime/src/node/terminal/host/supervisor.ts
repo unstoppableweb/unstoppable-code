@@ -68,6 +68,13 @@ export class TerminalHostRequestError extends Error {
   }
 }
 
+/** A request its caller aborted before the host answered it. */
+const abortedRequest = (): TerminalHostRequestError =>
+  new TerminalHostRequestError({
+    code: 'unavailable',
+    message: 'The terminal host request was aborted.',
+  });
+
 const REQUEST_TIMEOUT_MS = 15_000;
 const IDLE_STOP_MS = 5_000;
 const MAX_EARLY_EXITS = 64;
@@ -382,20 +389,32 @@ export class TerminalHostSupervisor {
     this.scheduleIdleStop(host);
   }
 
+  /**
+   * An abort answers the caller at once; input already posted still reaches
+   * the terminal, as it would from a caller that stopped waiting.
+   */
   public async write(
     terminalId: string,
     data: string,
+    signal?: AbortSignal,
   ): Promise<TerminalHostTerminal> {
-    return hostTerminal(await this.request({ op: 'write', terminalId, data }));
+    return hostTerminal(
+      await this.request({ op: 'write', terminalId, data }, undefined, signal),
+    );
   }
 
   public async resize(
     terminalId: string,
     cols: number,
     rows: number,
+    signal?: AbortSignal,
   ): Promise<TerminalHostTerminal> {
     return hostTerminal(
-      await this.request({ op: 'resize', terminalId, cols, rows }),
+      await this.request(
+        { op: 'resize', terminalId, cols, rows },
+        undefined,
+        signal,
+      ),
     );
   }
 
@@ -413,9 +432,18 @@ export class TerminalHostSupervisor {
     );
   }
 
-  /** Stops the terminal's process tree and waits until it is gone. */
-  public async release(terminalId: string, signal?: string): Promise<boolean> {
+  /**
+   * Stops the terminal's process tree and waits until it is gone. `abort`
+   * refuses a release not yet sent; once sent it finishes, so its exit reason
+   * is always recorded.
+   */
+  public async release(
+    terminalId: string,
+    signal?: string,
+    abort?: AbortSignal,
+  ): Promise<boolean> {
     if (!this.isLive(terminalId)) return false;
+    if (abort?.aborted) throw abortedRequest();
     return (
       (await this.request({
         op: 'release',
@@ -425,9 +453,9 @@ export class TerminalHostSupervisor {
     );
   }
 
-  public async list(): Promise<TerminalHostTerminal[]> {
+  public async list(signal?: AbortSignal): Promise<TerminalHostTerminal[]> {
     if (!this.host) return [];
-    const value = await this.request({ op: 'list' });
+    const value = await this.request({ op: 'list' }, undefined, signal);
     return Array.isArray(value) ? value.map(hostTerminal) : [];
   }
 
@@ -542,6 +570,7 @@ export class TerminalHostSupervisor {
   private request(
     request: TerminalHostRequest,
     host: LiveHost = this.current(),
+    signal?: AbortSignal,
   ): Promise<unknown> {
     const slow = request.op === 'release' || request.op === 'stop';
     return this.send(
@@ -550,6 +579,7 @@ export class TerminalHostSupervisor {
       slow
         ? SLOW_REQUEST_TIMEOUT_MS
         : (this.options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS),
+      signal,
     );
   }
 
@@ -585,13 +615,16 @@ export class TerminalHostSupervisor {
         cleanup();
         reject(error);
       };
+      let posted = false;
       const onAbort = (): void => {
-        fail(
-          new TerminalHostRequestError({
-            code: 'unavailable',
-            message: 'The terminal host stop was aborted.',
-          }),
-        );
+        if (!posted || request.op === 'stop') {
+          fail(abortedRequest());
+          return;
+        }
+        // The caller is answered now, but the request stays pending, so its
+        // timeout still ends a host that stopped answering.
+        signal?.removeEventListener('abort', onAbort);
+        reject(abortedRequest());
       };
       const timer = setTimeout(() => {
         fail(
@@ -643,10 +676,13 @@ export class TerminalHostSupervisor {
       signal?.addEventListener('abort', onAbort, { once: true });
       if (signal?.aborted) {
         onAbort();
+        // Never sent, so no reply re-arms the idle stop cleared above.
+        this.scheduleIdleStop(host);
         return;
       }
       try {
         host.process.postMessage({ kind: 'request', id, request });
+        posted = true;
       } catch (error) {
         fail(
           new TerminalHostRequestError({

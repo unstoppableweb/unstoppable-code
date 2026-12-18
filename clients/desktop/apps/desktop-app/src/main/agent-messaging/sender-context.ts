@@ -3,6 +3,7 @@ import {
   type ChatAgentSentInfo,
 } from '@canopy/protocol/remote-control/shell';
 import { chatAgentSent } from '@canopy/protocol/remote-control/shell/external-agent-sender';
+import { AGENT_SENT_BOT_NAME_MAX_LENGTH } from '@canopy/protocol/remote-control/shell/input-delivery';
 import {
   APP_ADVISOR_PROJECT_ID,
   APP_ADVISOR_WORKTREE_ID,
@@ -480,6 +481,21 @@ async function readSenderBotRecord(
   return saved.record;
 }
 
+/**
+ * A custom Bot sender's stored name, captured with its message so the
+ * message still names the Bot once it is deleted or archived (CAN-10391).
+ * Display only: an unreadable registry leaves it out and never fails the
+ * send. The default Bot can't be deleted and keeps its label.
+ */
+async function capturedSenderBotName(
+  botId: string,
+): Promise<{ botName?: string }> {
+  if (!isBotId(botId) || botId === APP_ADVISOR_BOT_ID) return {};
+  const record = await readSenderBotRecord(botId, '').catch(() => null);
+  const name = record?.name.trim().slice(0, AGENT_SENT_BOT_NAME_MAX_LENGTH);
+  return name ? { botName: name } : {};
+}
+
 async function resolveBotSender(
   source: AgentSenderRuntimeSource,
   botId: BotId,
@@ -936,6 +952,9 @@ export async function buildAgentSenderRequest(
       sender: resolved.sender,
       chatTitle: resolved.chatTitle,
       projectLabel: resolved.projectLabel,
+      ...(resolved.sender.kind === 'bot'
+        ? await capturedSenderBotName(resolved.sender.botId)
+        : {}),
     };
     return {
       agentSent,

@@ -33,9 +33,16 @@ export function resolveClaudeProjectsDir(env: EnvLike = process.env): string {
   return path.join(resolveClaudeConfigDir(env), 'projects');
 }
 
+export function resolveExplicitCodexHome(
+  env: EnvLike = process.env,
+): string | undefined {
+  return env.CODEX_HOME?.trim() || undefined;
+}
+
 export function resolveCodexHome(env: EnvLike = process.env): string {
-  const configured = env.CODEX_HOME?.trim();
-  return configured || path.join(env.HOME ?? homedir(), '.codex');
+  return (
+    resolveExplicitCodexHome(env) ?? path.join(env.HOME ?? homedir(), '.codex')
+  );
 }
 
 export function resolveCodexSessionsDir(env: EnvLike = process.env): string {

@@ -1,5 +1,6 @@
 import type { TurnFileRecord } from '../../turn-files';
 import * as gitFacts from '../worker/git-facts';
+import * as canopyCore from '../index';
 import { CORE_CHAT_HISTORY_ARCHIVE_QUERY_DEFINITIONS } from '../core/chat/history-archive';
 import {
   CORE_INTEGRATION_CREDENTIAL_INSTRUCTIONS,
@@ -69,6 +70,14 @@ import {
 } from '../../remote-control/shell/input-delivery';
 import { z } from 'zod';
 import type { CanopyQueryDefinition } from '../definitions';
+import {
+  CLOUD_SPEECH_MODELS,
+  VOICE_DELIVERY_CUES,
+  renderCloudSpeechText,
+  withoutStageDirections,
+  type CloudSpeechModel,
+} from '../core/voice/speech';
+import { VoiceAgentReplySchema } from '../core/voice/conversation';
 import {
   CORE_PIPELINE_EXECUTION_QUERY_DEFINITIONS,
   PIPELINE_EXECUTION_GRANTS,
@@ -336,6 +345,7 @@ type _QueryNamesAreExact = Expect<
     | 'core.integration.list'
     | 'core.integration.resource.list'
     | 'core.integration.resource.get'
+    | 'core.integration.githubCli.status.read'
     | 'core.pullRequest.get'
     | 'core.pullRequest.list'
     | 'core.pullRequest.mergeQueue.get'
@@ -452,6 +462,7 @@ type _CoreNamesAreExact = Expect<
     | 'core.integration.list'
     | 'core.integration.resource.list'
     | 'core.integration.resource.get'
+    | 'core.integration.githubCli.status.read'
     | 'core.pullRequest.get'
     | 'core.pullRequest.list'
     | 'core.pullRequest.mergeQueue.get'
@@ -1999,6 +2010,7 @@ describe('universal Canopy query registry', () => {
       'core.integration.list',
       'core.integration.resource.list',
       'core.integration.resource.get',
+      'core.integration.githubCli.status.read',
       'core.pullRequest.get',
       'core.pullRequest.list',
       'core.pullRequest.mergeQueue.get',
@@ -3348,6 +3360,7 @@ describe('common request and error contracts', () => {
       'core.initiatedWork.source.get',
       'core.initiatedWork.source.list',
       'core.integration.get',
+      'core.integration.githubCli.status.read',
       'core.integration.list',
       'core.integration.resource.get',
       'core.integration.resource.list',
@@ -5462,8 +5475,9 @@ describe('core.config preferences document contract (CAN-7926)', () => {
       'globalApprovalRules',
       'accountProxyLocalRoutingStrategy',
       'terminalSettingsRevision',
+      'appAdvisorBotMode',
     ]);
-    expect(new Set(CONFIG_DOCUMENT_PROTECTED_KEYS).size).toBe(16);
+    expect(new Set(CONFIG_DOCUMENT_PROTECTED_KEYS).size).toBe(17);
     expect(
       update.error.safeParse({
         kind: 'invalid_argument',
@@ -7557,5 +7571,278 @@ describe('Home Cowork file index on core-daemon (CAN-9912 Ruling 08:25)', () => 
       ],
     ] as const)
       expect(result?.safeParse(value).success).toBe(accepted);
+  });
+});
+
+describe('voice delivery cues stay typed until the cloud request', () => {
+  // A cue is one of a small allowlist beside clean words. Only a catalog
+  // model that maps it renders its markup, at the request; every other
+  // reader (captions, the chat, the local voice) gets the words alone.
+  const [v4] = CLOUD_SPEECH_MODELS;
+  const plain: CloudSpeechModel = { ...v4, deliveryTags: undefined };
+
+  it('renders the documented ElevenLabs tags before the words', () => {
+    expect(
+      VOICE_DELIVERY_CUES.map((cue) => renderCloudSpeechText(v4, 'Okay.', cue)),
+    ).toEqual([
+      '[warmly] Okay.',
+      '[curious] Okay.',
+      '[thoughtful] Okay.',
+      '[chuckles] Okay.',
+      '[reassuring] Okay.',
+    ]);
+  });
+
+  it('leaves the words alone without a cue or a capable model', () => {
+    // Ordinary brackets are the speaker's words, not a cue.
+    expect(renderCloudSpeechText(v4, 'See [1].', undefined)).toBe('See [1].');
+    expect(renderCloudSpeechText(plain, 'Okay.', 'amused')).toBe('Okay.');
+  });
+
+  it('lets only the typed cue direct a capable model', () => {
+    // A direction in the words (a reply read aloud) is dropped; other
+    // brackets are the speaker's and stay.
+    expect(
+      renderCloudSpeechText(
+        v4,
+        'Sure [Laughs]. (sighs softly) Use [main].',
+        undefined,
+      ),
+    ).toBe('Sure. Use [main].');
+    expect(
+      withoutStageDirections('He said [sic], see [1] (happy path) (Whisper).'),
+    ).toBe('He said [sic], see [1] (happy path) (Whisper).');
+    expect(withoutStageDirections('Edit .env [laughs], then (pause).')).toBe(
+      'Edit .env, then (pause).',
+    );
+    expect(renderCloudSpeechText(plain, 'Sure [laughs].', undefined)).toBe(
+      'Sure [laughs].',
+    );
+  });
+
+  it('carries a reply cue on the wire only from the allowlist', () => {
+    const reply = { say: 'Fair enough.', handoff: null };
+    expect(VoiceAgentReplySchema.parse(reply)).toEqual(reply);
+    expect(
+      VoiceAgentReplySchema.parse({ ...reply, delivery: 'amused' }).delivery,
+    ).toBe('amused');
+    for (const delivery of ['[laughs]', 'whispers', ''])
+      expect(
+        VoiceAgentReplySchema.safeParse({ ...reply, delivery }).success,
+      ).toBe(false);
+  });
+});
+
+describe('execution budget table (CAN-9910 drain D1)', () => {
+  const { CANOPY_EXECUTION_BUDGET, canopyOperationExecutionBudget } =
+    canopyCore;
+  // Every operation the canopy-core module exports through a registry map,
+  // with its kinds (as scripts/lib/core-protocol-snapshot.mjs collects them).
+  const kinds = new Map<string, Set<unknown>>();
+  for (const registry of Object.values(canopyCore)) {
+    if (registry === null || typeof registry !== 'object') continue;
+    if (Array.isArray(registry) || '_zod' in registry) continue;
+    const entries = Object.entries(registry);
+    const isDefinition = (value: unknown): value is { kind: unknown } =>
+      typeof value === 'object' &&
+      value !== null &&
+      'kind' in value &&
+      ['query', 'instruction', 'stream'].includes(String(value.kind));
+    if (entries.length === 0 || !entries.every(([, v]) => isDefinition(v)))
+      continue;
+    for (const [name, definition] of entries)
+      if (isDefinition(definition))
+        kinds.set(name, (kinds.get(name) ?? new Set()).add(definition.kind));
+  }
+  const names = [...CANOPY_EXECUTION_BUDGET.keys()];
+
+  it('lists only defined queries and instructions, never a stream', () => {
+    expect(kinds.size).toBeGreaterThan(1000);
+    for (const name of names)
+      expect([name, [...(kinds.get(name) ?? [])]]).toEqual([
+        name,
+        [expect.stringMatching(/^(query|instruction)$/)],
+      ]);
+  });
+
+  it('gives every entry a non-empty reason and a known budget', () => {
+    for (const [name, entry] of CANOPY_EXECUTION_BUDGET) {
+      expect([name, entry.reason.trim().length > 0]).toEqual([name, true]);
+      expect(['exempt', 'bounded']).toContain(entry.budget);
+    }
+  });
+
+  it('keeps a sorted, reviewed exemption list and defaults to bounded', () => {
+    expect(names).toEqual([...names].sort());
+    expect(
+      names.filter((n) => CANOPY_EXECUTION_BUDGET.get(n)?.budget === 'exempt'),
+    ).toEqual([
+      'core.agentSharing.import',
+      'core.agentSharing.package.analyze',
+      'core.agentSharing.package.commit',
+      'core.approval.pending.open',
+      'core.archive.container.restore',
+      'core.catalog.entry.import',
+      'core.catalog.entry.publish',
+      'core.catalog.entry.upsert',
+      'core.catalog.plugin.install',
+      'core.catalog.plugin.installBuiltIn',
+      'core.catalog.plugin.installExternal',
+      'core.catalog.plugin.installForHarnesses',
+      'core.catalog.plugin.retryHarnessInstall',
+      'core.catalog.pluginMarketplace.add',
+      'core.catalog.pluginMarketplace.refresh',
+      'core.catalog.pluginMarketplace.update',
+      'core.catalog.recommendedPlugins.apply',
+      'core.catalog.skill.install',
+      'core.chat.transfer.export',
+      'core.chat.transfer.import',
+      'core.initiatedWork.hookRun.start',
+      'core.integration.cloudAccount.signIn.start',
+      'core.memory.chats.learn',
+      'core.memory.consolidation.rebuild',
+      'core.memory.consolidation.run',
+      'core.ollama.install',
+      'core.ollama.model.install',
+      'core.workspace.import',
+      'core.workspace.sourceChanges.apply',
+      'core.workspaceRecovery.execute',
+      'core.worktree.create',
+      'worker.agent.helper.run',
+      'worker.agent.provider.antigravityRuntime.install',
+      'worker.agent.signIn.run',
+      'worker.agent.subagent.run',
+      'worker.agent.turn.run',
+      'worker.codeGraph.build',
+      'worker.codeGraph.snapshot.export',
+      'worker.codeGraph.snapshot.import',
+      'worker.git.checkout',
+      'worker.git.commit',
+      'worker.git.fetch',
+      'worker.git.merge',
+      'worker.git.pull',
+      'worker.git.push',
+      'worker.git.remote.attach',
+      'worker.git.repository.clone',
+      'worker.git.worktree.add',
+      'worker.script.execute',
+    ]);
+    expect(names).toHaveLength(99);
+    for (const name of [
+      'core.vault.executionSecret.read',
+      'core.vault.executionSecret.reject',
+      'core.publication.comment.create',
+      'core.publication.comment.list',
+      'core.publication.comment.reply',
+      'core.publication.comment.update',
+      'core.orgProject.links.list',
+      'toString',
+      '__proto__',
+      'constructor',
+    ]) {
+      // Class A or another ticket's ops (CAN-10311, CAN-10301, CAN-10302).
+      expect(names).not.toContain(name);
+      expect(canopyOperationExecutionBudget(name)).toBe('bounded');
+    }
+    expect(canopyOperationExecutionBudget('worker.agent.turn.run')).toBe(
+      'exempt',
+    );
+  });
+
+  it('defines core.orgProject.folder.inspect with proven-peer grant and closed path-free result union (CAN-9912)', () => {
+    const def =
+      canopyCore.CORE_ORG_PROJECT_FOLDER_INSPECTION_QUERY_DEFINITIONS[
+        'core.orgProject.folder.inspect'
+      ];
+    expect(def.requiredGrants).toEqual([
+      canopyCore.CORE_ORG_PROJECT_FOLDER_INSPECTION_GRANTS.read,
+    ]);
+    expect(
+      def.params.safeParse({ organizationId: 'org-1', path: '/repo' }).success,
+    ).toBe(true);
+    expect(
+      def.params.safeParse({
+        organizationId: 'org-1',
+        path: '/repo',
+        allowInsideDataDir: true,
+      }).success,
+    ).toBe(false);
+    for (const sample of [
+      { kind: 'cowork' },
+      {
+        kind: 'code',
+        target: { projectId: 'p1', projectName: 'Repo' },
+        repository: { host: 'github.com', owner: 'acme', name: 'repo' },
+        personalWorkspaceId: 'ws-1',
+      },
+      { kind: 'multi-repo', repositoryCount: 2 },
+      {
+        kind: 'refused',
+        reason: 'outside-organization',
+        repositories: ['ext'],
+      },
+    ]) {
+      expect(def.result.safeParse(sample).success).toBe(true);
+    }
+    expect(
+      def.result.safeParse({ kind: 'cowork', path: '/secret/host/path' })
+        .success,
+    ).toBe(false);
+    for (const bad of [
+      '/etc/passwd',
+      'a/b',
+      'Tools / experiments',
+      'C:\\secret\\repo',
+      'C:private-repo',
+      'bad\nname',
+      '',
+    ]) {
+      expect(
+        def.result.safeParse({
+          kind: 'refused',
+          reason: 'outside-organization',
+          repositories: [bad],
+        }).success,
+      ).toBe(false);
+    }
+    const singleSlash = canopyCore.toWireOrgProjectFolderInspectResult({
+      kind: 'refused',
+      reason: 'outside-organization',
+      repositories: ['Tools / experiments'],
+    });
+    expect(singleSlash).toEqual({
+      kind: 'refused',
+      reason: 'outside-organization',
+    });
+    expect(def.result.safeParse(singleSlash).success).toBe(true);
+
+    const strippedOnly = canopyCore.toWireOrgProjectFolderInspectResult({
+      kind: 'refused',
+      reason: 'outside-organization',
+      repositories: [
+        'Tools / experiments',
+        '/etc/passwd',
+        'C:\\secret',
+        'C:private-repo',
+        '',
+      ],
+    });
+    expect(strippedOnly).toEqual({
+      kind: 'refused',
+      reason: 'outside-organization',
+    });
+    expect(def.result.safeParse(strippedOnly).success).toBe(true);
+
+    const mixed = canopyCore.toWireOrgProjectFolderInspectResult({
+      kind: 'refused',
+      reason: 'outside-organization',
+      repositories: ['Tools / experiments', 'ext-repo', 'bad\nname'],
+    });
+    expect(mixed).toEqual({
+      kind: 'refused',
+      reason: 'outside-organization',
+      repositories: ['ext-repo'],
+    });
+    expect(def.result.safeParse(mixed).success).toBe(true);
   });
 });

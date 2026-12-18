@@ -8,6 +8,7 @@ import {
 import { readDesktopPreferencesRecord } from '@canopy/core-runtime/node/filesystem/directory-read-preferences';
 import {
   createCoreDelegationControlModules,
+  type CoreDelegationControlModuleOptions,
   type CoreDelegationControlModules,
   type CoreDelegationLocalRuntime,
 } from '@canopy/core-runtime/node/agent/delegation-control';
@@ -54,6 +55,7 @@ export interface DaemonDelegationControlOverrides {
   readonly localRuntime?: CoreDelegationLocalRuntime;
   readonly lifetimeCap?: number;
   readonly hostRequestTimeoutMs?: number;
+  readonly scopeFence?: CoreDelegationControlModuleOptions['scopeFence'];
 }
 
 export interface DaemonDelegationControlOptions extends DaemonDelegationControlOverrides {
@@ -65,7 +67,7 @@ export interface DaemonDelegationControlOptions extends DaemonDelegationControlO
   readonly resolveScope?: FilesystemScopeResolver;
 }
 
-async function readLifetimeLimitPreference(
+export async function readLifetimeLimitPreference(
   dataRoot: string,
 ): Promise<
   | { readonly readable: true; readonly value: unknown }
@@ -164,7 +166,33 @@ function createIndexedWorkspaceLookup(
   };
 }
 
-function isCustomBotWorkspace(projectId: string): boolean {
+/**
+ * The scope's `delegation` directory under the daemon's data root, as desktop
+ * resolves it: app-managed workspaces live under `app-workspaces`.
+ */
+export function createDaemonDelegationDirectory(
+  dataRoot: string,
+  isIndexedWorkspace: (
+    projectId: string,
+  ) => boolean = createIndexedWorkspaceLookup(dataRoot),
+): (scope: {
+  readonly projectId: string;
+  readonly worktreeId: string;
+}) => string {
+  return ({ projectId, worktreeId }) =>
+    join(
+      dataRoot,
+      isAppManagedDelegationWorkspace(projectId, isIndexedWorkspace)
+        ? 'app-workspaces'
+        : 'workspaces',
+      projectId,
+      'worktree-data',
+      worktreeStorageKey(projectId, worktreeId),
+      'delegation',
+    );
+}
+
+export function isCustomBotWorkspace(projectId: string): boolean {
   return projectId !== APP_ADVISOR_PROJECT_ID && isBotProjectId(projectId);
 }
 
@@ -310,22 +338,16 @@ export function createDaemonDelegationControlModules(
     });
 
   return createCoreDelegationControlModules({
-    delegationDirectory: ({ projectId, worktreeId }) =>
-      join(
-        dataRoot,
-        isAppManagedDelegationWorkspace(projectId, isIndexedWorkspace)
-          ? 'app-workspaces'
-          : 'workspaces',
-        projectId,
-        'worktree-data',
-        worktreeStorageKey(projectId, worktreeId),
-        'delegation',
-      ),
+    delegationDirectory: createDaemonDelegationDirectory(
+      dataRoot,
+      isIndexedWorkspace,
+    ),
     isRefusedScope: ({ projectId }) => isCustomBotWorkspace(projectId),
     worktreeExists,
     validateMessageScope,
     readConfiguredLifetimeLimit: () => readLifetimeLimitPreference(dataRoot),
     ...(options.localRuntime ? { localRuntime: options.localRuntime } : {}),
+    ...(options.scopeFence ? { scopeFence: options.scopeFence } : {}),
     ...(options.lifetimeCap !== undefined
       ? { lifetimeCap: options.lifetimeCap }
       : {}),

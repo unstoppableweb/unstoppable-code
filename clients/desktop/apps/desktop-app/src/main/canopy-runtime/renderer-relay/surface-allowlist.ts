@@ -28,6 +28,10 @@ const ADMIN_PREFIXES: readonly string[] = [
   'core.catalog.mcpAccount.',
   // Electron main's own desktop invocable inventory cache and resolver (CAN-9911).
   'core.catalog.invocableInventory.',
+  // Electron main's own skill share nudges and use counts (CAN-9911).
+  'core.catalog.skillShareNudge.',
+  // Electron main's own skill suggestion state and banners (CAN-9911).
+  'core.catalog.skillSuggestion.',
   // Scheduler records and unprojected run history require the verified desktop peer.
   'core.automation.',
   // Electron main's own harness assignments and catalog facts (CAN-5092).
@@ -49,6 +53,8 @@ const ADMIN_PREFIXES: readonly string[] = [
   'core.agent.deferredTools.',
   // Electron main's own Claude CLI and Codex app-server PID records (CAN-9909).
   'core.agent.processPids.',
+  // Electron main's own Codex reconstruction seed publishes (CAN-9909 P4a).
+  'core.agent.codexReconstructionSeed.',
   // Electron main's own PR watcher refresh ledger (CAN-9912).
   'core.pullRequest.watchLedger.',
   // Electron main's own plugin catalog and cache publication (CAN-9911 T03).
@@ -66,6 +72,9 @@ const ADMIN_PREFIXES: readonly string[] = [
   // A code project's sidebar group writes go to the daemon from Electron main
   // only, after its own window and pairing checks (CAN-9912 B-1).
   'core.sidebar.group.',
+  // A Cowork or Bot project's Work Entry reorder, pin and registry list go to
+  // the daemon from Electron main only (CAN-9912 L6 W5).
+  'core.workEntry.',
   // Bot decision Overrides: main's IPC only, after its Bot modes check.
   'core.chat.botDecision.',
   // The organization project catalog acts under the daemon's Cloud account

@@ -19,6 +19,10 @@ export function createPerformanceLaunchObserver() {
   return {
     evidence,
     record(stage, details = {}) {
+      if (stage === 'renderer-preload-evidence') {
+        evidence.rendererPreload = details.evidence;
+        return;
+      }
       if (!LAUNCH_STAGES.has(stage)) return;
       if (stage === 'launch-observation-truncated') {
         evidence.truncated = true;

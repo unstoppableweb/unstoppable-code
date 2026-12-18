@@ -8,6 +8,7 @@ import {
   mkdtempSync,
   realpathSync,
   readFileSync,
+  rmSync,
   writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -210,6 +211,9 @@ async function qualify() {
           `--outputFile=${results}`,
         ],
         env,
+        // Every phase-3 suite in one band; with electron's 180 s this stays
+        // inside the 1800 s outer limit in windows-phase3-qualification.test.ts.
+        1_500_000,
       );
     } catch (error) {
       contractsError =
@@ -292,26 +296,44 @@ async function qualify() {
     delete electronEnv.ELECTRON_RUN_AS_NODE;
     delete electronEnv.CANOPY_PIPE_PROBE_USER;
     delete electronEnv.CANOPY_PIPE_PROBE_PASSWORD;
-    run(
-      'electron',
-      electron,
-      [entry, directory, executable, addon, electronHelper, runtimeRoot],
-      electronEnv,
-      180_000,
-    );
-    const observed = z
-      .object({
-        executable: z.string(),
-        daemonExecutable: z.string(),
-        electron: z.string().min(1),
-        entry: z.string(),
-        packaged: z.boolean(),
-        cases: z.array(z.string()),
-      })
-      .passthrough()
-      .parse(
-        JSON.parse(readFileSync(join(directory, 'electron.json'), 'utf8')),
+    let observed;
+    try {
+      run(
+        'electron',
+        electron,
+        [entry, directory, executable, addon, electronHelper, runtimeRoot],
+        electronEnv,
+        180_000,
       );
+      observed = z
+        .object({
+          executable: z.string(),
+          daemonExecutable: z.string(),
+          electron: z.string().min(1),
+          entry: z.string(),
+          packaged: z.boolean(),
+          cases: z.array(z.string()),
+        })
+        .passthrough()
+        .parse(
+          JSON.parse(readFileSync(join(directory, 'electron.json'), 'utf8')),
+        );
+    } finally {
+      // Removed here, not in the fixture: Electron main loads native addons
+      // from runtimeRoot, and Windows can't delete them until electron.exe exits.
+      try {
+        rmSync(runtimeRoot, {
+          recursive: true,
+          force: true,
+          maxRetries: 5,
+          retryDelay: 200,
+        });
+      } catch (error) {
+        // Best-effort: the runner deletes its owner-only TEMP after the run.
+        receipt.electronFixtureCleanup =
+          error instanceof Error ? error.message : 'cleanup failed';
+      }
+    }
     assert.equal(
       resolve(observed.executable).toLowerCase(),
       resolve(electron).toLowerCase(),

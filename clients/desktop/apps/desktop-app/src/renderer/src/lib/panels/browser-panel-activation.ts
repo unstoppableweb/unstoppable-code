@@ -48,7 +48,10 @@ import { isInAppBrowserAvailable } from '@/lib/remote-control/in-app-browser-ava
 import { isBrowserPageCovered } from '@/lib/browserNativeOverlay';
 import type { BrowserPanelActivationTarget } from '@/lib/browserPanelActivation';
 import { APP_ADVISOR_PROJECT_ID } from '@canopy/desktop-shared/types';
-import { isMainContentCoveredByAppAdvisorDock } from '@/stores/appAdvisorDockCover';
+import {
+  isMainContentCoveredByAppAdvisorDock,
+  isMainContentCoveredByLiveShare,
+} from '@/stores/mainContentCover';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useSidebarPageHandoffStore } from '@/stores/sidebarPageHandoffStore';
 import { selectBrowserHandoff, useBrowserStore } from '@/stores/browserStore';
@@ -295,7 +298,7 @@ function panelChatScope(
  * container the person is looking at), in a group that is neither collapsed
  * nor behind another group's maximize or a dialog. While Settings or another page
  * covers the main shell (Project Settings), no grid is on screen; while the docked Orchestrator
- * covers the main content, only its own grid is.
+ * covers the main content, only its own grid is; while a live share does, none is.
  */
 function isShownPanel(location: PanelInstanceLocation): boolean {
   if (!shownLayouts.has(location.layoutKey)) return false;
@@ -305,6 +308,8 @@ function isShownPanel(location: PanelInstanceLocation): boolean {
   ) {
     return false;
   }
+  // An open live share covers every grid, the Orchestrator page's included.
+  if (isMainContentCoveredByLiveShare()) return false;
   if (
     isMainContentCoveredByAppAdvisorDock() &&
     !location.layoutKey.startsWith(`${APP_ADVISOR_PROJECT_ID}/`)

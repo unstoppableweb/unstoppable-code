@@ -6,7 +6,7 @@ import {
   leadingSkillInvocation,
   MAX_PROMPT_INPUT_CHARS,
   toolShapeEntry,
-} from './normalize';
+} from '@canopy/core-runtime/node/catalog/skill-suggestions/normalize';
 
 /**
  * Live-turn taps for repeat-task skill suggestions (CAN-385), called from the

@@ -569,10 +569,18 @@ export async function fetchSkillFolderHash(
   repo: string,
   skillPath: string,
   branch?: string,
+  signal?: AbortSignal,
 ): Promise<string | null> {
   try {
+    signal?.throwIfAborted();
     const token = await getGitHubToken();
-    const { tree, treeSha } = await fetchGitHubTree(owner, repo, token, branch);
+    const { tree, treeSha } = await fetchGitHubTree(
+      owner,
+      repo,
+      token,
+      branch,
+      signal,
+    );
 
     // Root-level skills ('.' or '') use the root tree SHA
     if (!skillPath || skillPath === '.') {
@@ -595,11 +603,18 @@ export async function fetchSkillFolderHash(
 export async function checkForUpdate(
   _skillName: string,
   entry: SkillLockEntry,
+  signal?: AbortSignal,
 ): Promise<boolean> {
   const [owner, repo] = entry.source.split('/');
   if (!owner || !repo) return false;
 
-  const currentHash = await fetchSkillFolderHash(owner, repo, entry.skillPath);
+  const currentHash = await fetchSkillFolderHash(
+    owner,
+    repo,
+    entry.skillPath,
+    undefined,
+    signal,
+  );
 
   if (!currentHash) return false;
   return currentHash !== entry.skillFolderHash;

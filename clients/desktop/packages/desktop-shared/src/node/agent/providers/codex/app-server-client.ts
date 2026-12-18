@@ -22,6 +22,7 @@ import {
   type ProviderRunGeneration,
   type ProviderRunHandle,
 } from './host-bridge';
+import { checkWithBotMode, type CodexBotModeCall } from './bot-mode-request';
 import {
   CANOPY_INJECTED_TOOL_REGISTRY,
   isCanopyAskUserToolName,
@@ -5841,26 +5842,60 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     }
   }
 
+  /**
+   * The one funnel every Codex approval request goes through (CAN-10459):
+   * the session's Bot mode gate decides `call` as one op before any of
+   * Canopy's own checks, and again after they allow. `call` is required, so
+   * no request reaches a check without the gate.
+   */
   private async checkApprovalRequirements(
     requirements: readonly CodexApprovalRequirement[],
+    call: CodexBotModeCall,
     subagentId?: string,
     signal?: AbortSignal,
   ): Promise<ApprovalOutcome | undefined> {
-    for (const requirement of requirements) {
-      const outcome = await this.checkApproval(
-        requirement.check,
-        requirement.display,
-        subagentId,
-        signal,
-      );
-      if (!outcome) {
-        return undefined;
-      }
-      if (outcome.decision !== 'allow') {
-        return outcome;
-      }
-    }
-    return { decision: 'allow' };
+    // A dead request asks nobody: no Bot row for a cancelled turn.
+    if (signal?.aborted) return undefined;
+    if (this.approvalChecksCancelled || !this.approvalSession)
+      return { decision: 'deny' };
+    return checkWithBotMode(
+      this.approvalSession,
+      call,
+      requirements.map((requirement) => requirement.check),
+      async () => {
+        for (const requirement of requirements) {
+          const outcome = await this.checkApproval(
+            requirement.check,
+            requirement.display,
+            subagentId,
+            signal,
+          );
+          if (!outcome) {
+            return undefined;
+          }
+          if (outcome.decision !== 'allow') {
+            return outcome;
+          }
+        }
+        return { decision: 'allow' };
+      },
+    );
+  }
+
+  /** One check through the gated funnel (CAN-10459). */
+  private checkGatedApproval(
+    approvalCheck: ApprovalCheck,
+    display: ApprovalCheckDisplay,
+    call: CodexBotModeCall,
+    subagentId?: string,
+    signal?: AbortSignal,
+  ): Promise<ApprovalOutcome | undefined> {
+    return this.checkApprovalRequirements(
+      [{ check: approvalCheck, display }],
+      call,
+      subagentId,
+      signal,
+    );
   }
 
   /**
@@ -5993,20 +6028,25 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
         return;
       }
       const reason = readString(params, 'reason');
-      const outcome = await this.checkApproval(
-        {
-          kind: 'tool',
-          toolName: `codex:write-stdin:${approvalId}`,
-        },
-        {
-          title: 'Terminal input approval',
-          details: {
-            kind: 'tool',
-            toolName: 'Terminal input',
-            ...(reason ? { inputSummary: reason } : {}),
+      const outcome = await this.checkApprovalRequirements(
+        [
+          {
+            check: {
+              kind: 'tool',
+              toolName: `codex:write-stdin:${approvalId}`,
+            },
+            display: {
+              title: 'Terminal input approval',
+              details: {
+                kind: 'tool',
+                toolName: 'Terminal input',
+                ...(reason ? { inputSummary: reason } : {}),
+              },
+              toolUseId: codexToolUseId(approvalId),
+            },
           },
-          toolUseId: codexToolUseId(approvalId),
-        },
+        ],
+        { kind: 'write-stdin' },
         subagentId,
         signal,
       );
@@ -6106,6 +6146,13 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
 
     const outcome = await this.checkApprovalRequirements(
       requirements,
+      {
+        kind: 'command',
+        ...(command?.trim() ? { command } : {}),
+        ...(cwd ? { cwd } : {}),
+        ...(networkHost ? { network: networkHost } : {}),
+        permissions: parsedOverlay.normalizedPermissions,
+      },
       subagentId,
       signal,
     );
@@ -6181,6 +6228,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
 
     const outcome = await this.checkApprovalRequirements(
       requirements,
+      { kind: 'checks' },
       subagentId,
       signal,
     );
@@ -6224,6 +6272,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     const outcome: ApprovalOutcome | undefined = parsedPermissions
       ? await this.checkApprovalRequirements(
           parsedPermissions.requirements,
+          { kind: 'checks' },
           subagentId,
           signal,
         )
@@ -6264,7 +6313,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     }
     const command = formatLegacyCommand(commandArgs);
 
-    const outcome = await this.checkApproval(
+    const outcome = await this.checkGatedApproval(
       { kind: 'command', command, ...(cwd ? { cwd } : {}) },
       {
         title: 'Codex wants to run a command',
@@ -6282,6 +6331,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
           pattern: command,
         },
       },
+      { kind: 'command', command, ...(cwd ? { cwd } : {}) },
       subagentId,
       signal,
     );
@@ -6352,6 +6402,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
 
     const outcome = await this.checkApprovalRequirements(
       requirements,
+      { kind: 'checks' },
       subagentId,
       signal,
     );
@@ -6402,7 +6453,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
 
     let outcome: ApprovalOutcome | undefined = { decision: 'deny' };
     if (approvalQuestionIds.length > 0 && server && tool) {
-      outcome = await this.checkApproval(
+      outcome = await this.checkGatedApproval(
         { kind: 'mcp', server, tool },
         {
           title: `Codex wants to use ${tool}`,
@@ -6413,6 +6464,10 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
           },
           suggestedTarget: { kind: 'mcp', server, tool },
           toolUseId: codexToolUseId(itemId),
+        },
+        {
+          kind: 'mcp',
+          args: item ? Reflect.get(item, 'arguments') : undefined,
         },
         subagentId,
         signal,
@@ -6475,7 +6530,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
       const toolTitle = readString(meta, 'tool_title') ?? tool;
       const paramsDisplay = readString(meta, 'tool_params_display');
 
-      const outcome = await this.checkApproval(
+      const outcome = await this.checkGatedApproval(
         { kind: 'mcp', server: serverName, tool },
         {
           title: `Codex wants to use ${toolTitle}`,
@@ -6486,6 +6541,13 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
             ...(paramsDisplay ? { paramsDisplay } : {}),
           },
           suggestedTarget: { kind: 'mcp', server: serverName, tool },
+        },
+        // The call's own arguments bind its row; the display only if absent.
+        {
+          kind: 'mcp',
+          args: Object.prototype.hasOwnProperty.call(meta, 'tool_params')
+            ? meta.tool_params
+            : paramsDisplay,
         },
         subagentId,
         signal,
@@ -6826,7 +6888,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     const toolTitle =
       (metadata ? readString(metadata, 'tool_title') : undefined) ??
       toolCall.toolName;
-    const outcome = await this.checkApproval(
+    const outcome = await this.checkGatedApproval(
       {
         kind: 'mcp',
         server: toolCall.serverName,
@@ -6846,6 +6908,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
           tool: toolCall.toolName,
         },
       },
+      { kind: 'mcp', args: toolCall.normalizedArguments },
       this.resolveSubagentId(extractApprovalThreadId(params)),
       signal,
     );

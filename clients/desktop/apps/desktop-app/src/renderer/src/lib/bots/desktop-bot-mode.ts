@@ -2,7 +2,8 @@
  * Bot modes UI on desktop (CAN-10158): reads what decides a Bot's mode and
  * shows it through `resolveBotMode`, the one resolver main also enforces
  * with (`apps/desktop-app/src/main/bots/bot-mode.ts`). Saves go through S1
- * (a Bot's own mode, the `defaultBotMode` preference); the organization's
+ * (a Bot's own mode, the Orchestrator's included, through
+ * `bots:settings:save`; the `defaultBotMode` preference); the organization's
  * values are read through the hosted settings client, the same
  * `organization.settings.config` read main makes.
  *
@@ -91,9 +92,18 @@ async function settled<T>(read: () => Promise<T>): Promise<Read<T>> {
   }
 }
 
-/** A built-in Bot stores no mode of its own (CAN-10151). */
+/**
+ * The Bot's own mode. The Orchestrator has no settings file and keeps its
+ * own in preferences (CAN-10427); every other Bot in its settings.
+ */
 async function readOverride(botId: string): Promise<BotMode | null> {
-  if (botId === APP_ADVISOR_BOT_ID) return null;
+  if (botId === APP_ADVISOR_BOT_ID) {
+    const preferences = await window.api.loadPreferences();
+    // Stand-ins from a failed read are no answer.
+    if (!holdsStoredPreferences(preferences))
+      throw new Error('Preferences could not be read.');
+    return parseBotMode(preferences.appAdvisorBotMode) ?? null;
+  }
   const bots = window.api?.bots;
   if (!bots) throw new Error('Bot settings are not available here.');
   const settings = await bots.loadSettings({ botId });
@@ -296,9 +306,7 @@ export function useDesktopBotMode(
     const botMode = shown === null ? override.value : shown.value;
     view = {
       effective: resolveBotMode({ ...resolverInput, botMode }),
-      fallback: resolveBotMode({ ...resolverInput, botMode: null }),
       override: botMode,
-      overrideSupported: botId !== APP_ADVISOR_BOT_ID,
       max: inputs.org === null ? null : inputs.org.policy.maxMode,
       org:
         inputs.org === null

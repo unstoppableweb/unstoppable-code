@@ -109,7 +109,16 @@ import {
   earlierPrimaryProvider,
 } from '@/lib/bots/bot-history';
 import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
-import { BOT_CONVERSATIONS_COPY } from '@canopy/ui-app/bots';
+import {
+  BOT_CONVERSATIONS_COPY,
+  useBotHeldTaskKeys,
+} from '@canopy/ui-app/bots';
+import { splitWorktreeKey } from '@/stores/chat/utils';
+import { useProjectsStore } from '@/stores/projectsStore';
+import {
+  getSidebarProjectEntries,
+  useStandaloneChatStore,
+} from '@/stores/standaloneChatStore';
 import type { AgentProviderType } from '@canopy/desktop-shared/types';
 import {
   isLabsExperimentEnabled,
@@ -173,6 +182,7 @@ function browserDisplayLabel(
 export function panelTabDisplayTitle(
   tab: PanelTabModel,
   terminalNames = useTerminalStore.getState().terminalCustomNames,
+  heldKeys: ReadonlySet<string> = NO_HELD_KEYS,
 ): string {
   // Chat/file tabs resolve the same LIVE title the visible label renders
   // (`BoundChatTabLabel`); the panel view-model's own `title` is the stored
@@ -192,10 +202,23 @@ export function panelTabDisplayTitle(
       const earlier = botsEnabled
         ? earlierPrimaryProvider(useChatStore.getState().worktreeChats, bound)
         : null;
+      const heldTitle =
+        tab.kind === 'file-diff'
+          ? undefined
+          : heldTaskTabTitle(
+              chatTab,
+              heldScopeKey(
+                useChatStore.getState().worktreeChats,
+                bound,
+                heldKeys,
+              ),
+              useStandaloneChatStore.getState(),
+              useProjectsStore.getState().projects,
+            );
       const live =
         tab.kind === 'file-diff'
           ? chatTab.title
-          : chatTabDisplayLabel(chatTab, earlier, botsEnabled);
+          : (heldTitle ?? chatTabDisplayLabel(chatTab, earlier, botsEnabled));
       if (live !== undefined && live !== '') {
         return live;
       }
@@ -738,12 +761,13 @@ export function usePanelTabTitleResolvers(): {
   isTabTitlePrivate: (tab: PanelTabModel) => boolean;
 } {
   const terminalNames = useTerminalStore((state) => state.terminalCustomNames);
+  const heldKeys = useBotHeldTaskKeys();
   return useMemo(
     () => ({
-      getTabTitle: (tab) => panelTabDisplayTitle(tab, terminalNames),
+      getTabTitle: (tab) => panelTabDisplayTitle(tab, terminalNames, heldKeys),
       isTabTitlePrivate: (tab) => isPanelTabTitlePrivate(tab, terminalNames),
     }),
-    [terminalNames],
+    [terminalNames, heldKeys],
   );
 }
 
@@ -919,6 +943,74 @@ export function renderPanelTabTooltip(tab: PanelTabModel): ReactNode | null {
 // Label components
 // ---------------------------------------------------------------------------
 
+const NO_HELD_KEYS: ReadonlySet<string> = new Set();
+
+/**
+ * The worktree key of the chat tab, when that task is held for a free slot
+ * (CAN-10389); null otherwise.
+ */
+function heldScopeKey(
+  worktreeChats: ReturnType<typeof useChatStore.getState>['worktreeChats'],
+  tabId: string,
+  heldKeys: ReadonlySet<string>,
+): string | null {
+  if (heldKeys.size === 0) return null;
+  for (const [key, chats] of Object.entries(worktreeChats))
+    if (chats.tabs.some((candidate) => candidate.id === tabId))
+      return heldKeys.has(key) ? key : null;
+  return null;
+}
+
+/**
+ * A held Bot task's chat has never run, so it has no title of its own: it
+ * reads its task's title, as the task's sidebar row does (its Cowork entry's
+ * title, else its worktree's name), until the chat is named or described
+ * (CAN-10389). Undefined when that does not apply or the title is unknown.
+ */
+function heldTaskTabTitle(
+  tab: { readonly customTitle?: string; readonly description?: string },
+  scopeKey: string | null,
+  standalone: ReturnType<typeof useStandaloneChatStore.getState>,
+  projects: ReturnType<typeof useProjectsStore.getState>['projects'],
+): string | undefined {
+  // A chat with its own name or a generated description has run (or been
+  // named): the held read is behind it, and its own label stands.
+  if (scopeKey === null || tab.customTitle?.trim() || tab.description?.trim())
+    return undefined;
+  const { projectId, worktreeId } = splitWorktreeKey(scopeKey);
+  const entryTitle = getSidebarProjectEntries(standalone, projectId).find(
+    (entry) => entry.id === worktreeId,
+  )?.title;
+  const project = projects.find((candidate) => candidate.id === projectId);
+  const worktreeName =
+    project !== undefined && 'worktrees' in project
+      ? project.worktrees.find((worktree) => worktree.uuid === worktreeId)
+          ?.displayName
+      : undefined;
+  return (entryTitle ?? worktreeName)?.trim() || undefined;
+}
+
+/** {@link heldTaskTabTitle} for one bound chat tab, kept live. */
+function useHeldTaskTabTitle(
+  tab:
+    | { readonly customTitle?: string; readonly description?: string }
+    | undefined,
+  tabId: string,
+): string | undefined {
+  const heldKeys = useBotHeldTaskKeys();
+  const scopeKey = useChatStore((state) =>
+    heldScopeKey(state.worktreeChats, tabId, heldKeys),
+  );
+  const projects = useProjectsStore((state) =>
+    scopeKey === null ? null : state.projects,
+  );
+  return useStandaloneChatStore((state) =>
+    tab === undefined || projects === null
+      ? undefined
+      : heldTaskTabTitle(tab, scopeKey, state, projects),
+  );
+}
+
 /**
  * A chat tab's strip label. A Bot's Primary chat reads "Primary chat" while
  * Bots is on, whatever title its topic was given, so its role stays clear
@@ -976,6 +1068,7 @@ function BoundChatTabLabel({
   fallbackTitle: string;
 }): JSX.Element {
   const tab = useBoundChatTab(tabId);
+  const heldTitle = useHeldTaskTabTitle(tab, tabId);
   const earlierPrimary = useEarlierPrimaryProvider(tabId);
   const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
   const glyphStatus = useFillLeadingGlyphStatus(tabId);
@@ -988,14 +1081,20 @@ function BoundChatTabLabel({
       ? fallbackTitle
       : isFileTab
         ? tab.title
-        : chatTabDisplayLabel(tab, earlierPrimary, botsEnabled);
+        : (heldTitle ?? chatTabDisplayLabel(tab, earlierPrimary, botsEnabled));
   // A chat's title is user-authored, so session replay masks it; the
-  // Primary's role name is not.
+  // Primary's role name is not; a held task's title always is.
   return isFileTab ? (
     <>{label}</>
   ) : (
     <>
-      <span className={primaryRole ? undefined : POSTHOG_REPLAY_MASK_CLASS}>
+      <span
+        className={
+          primaryRole && heldTitle === undefined
+            ? undefined
+            : POSTHOG_REPLAY_MASK_CLASS
+        }
+      >
         {label}
       </span>
       {glyphStatus !== null ? (

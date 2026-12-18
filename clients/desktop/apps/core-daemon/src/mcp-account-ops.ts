@@ -7,8 +7,11 @@ import {
 import {
   CORE_CATALOG_MCP_ACCOUNT_INSTRUCTION_DEFINITIONS,
   CORE_CATALOG_MCP_ACCOUNT_QUERY_DEFINITIONS,
+  CORE_CATALOG_MCP_ACCOUNT_GET_SIGN_IN_REVISION,
+  CORE_CATALOG_MCP_ACCOUNT_SCHEMA_REVISIONS,
   MCP_ACCOUNT_AUTHORIZATION_URL_MAX_CHARS,
   McpScopeAccountsListSchema,
+  mcpAccountSignInError,
   planMcpAccountCopySlots,
   type CORE_CATALOG_MCP_ACCOUNT_COPY_CODES,
   type McpAccountCopyDeviceServerParams,
@@ -111,6 +114,21 @@ function notProvisioned(): CanopyOperationError {
     code: 'core.catalog.mcpAccount.notProvisioned',
     message: 'Cloud account not provisioned on this daemon.',
     retry: { kind: 'never' },
+  });
+}
+
+/**
+ * A sign-in await's poll (get revision 2) whose custody could not be read,
+ * or whose cloud answered 5xx: nothing to fall back to, try again (CAN-9913).
+ */
+function awaitPollUnavailable(
+  code?: 'core.catalog.mcpAccount.connectionFailed',
+): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'unavailable',
+    ...(code ? { code } : {}),
+    message: 'Cloud account unavailable. Try again in a moment.',
+    retry: { kind: 'same_request' },
   });
 }
 
@@ -240,8 +258,12 @@ type McpAccountAuthority = Pick<
 async function requireApiKey(
   authority: McpAccountAuthority,
   metadata: CanopyHandlerContext['metadata'],
+  awaitPoll = false,
 ): Promise<CloudCredentials> {
   const read = await authority.read();
+  // Unreadable custody is not a missing credential: an await's poll must
+  // not read as a decline that main answers with its own (CAN-9913).
+  if (read.kind === 'unavailable' && awaitPoll) throw awaitPollUnavailable();
   if (read.kind !== 'ok' || !read.record?.apiKey) throw notProvisioned();
   // Before any cloud call, and before the session check so a stale record
   // of another account still answers the pre-effect mismatch: never act
@@ -261,6 +283,8 @@ async function requireApiKey(
     cacheKey: JSON.stringify([read.record.accountId, credentialGeneration]),
     assertCurrent: async () => {
       const current = await authority.read();
+      if (current.kind === 'unavailable' && awaitPoll)
+        throw awaitPollUnavailable();
       if (
         current.kind !== 'ok' ||
         current.sessionExpired ||
@@ -382,7 +406,13 @@ async function discoverCapabilities(
   wellKnownNamespace: string,
   credentials: CloudCredentials,
   call: CallBounds | undefined,
+  awaitPoll = false,
 ): Promise<readonly string[]> {
+  // An await's poll may try a lost reply or a 5xx again (CAN-9913).
+  const failed = (): CanopyOperationError =>
+    awaitPoll
+      ? awaitPollUnavailable('core.catalog.mcpAccount.connectionFailed')
+      : connectionFailedError();
   let answer: { status: number; body: unknown };
   try {
     answer = await cloudJson(fetcher, baseUrl, credentials, call, {
@@ -390,9 +420,10 @@ async function discoverCapabilities(
     });
   } catch (error) {
     if (error instanceof CanopyOperationError) throw error;
-    throw connectionFailedError();
+    throw failed();
   }
   if (answer.status === 404) return [];
+  if (serverErrorStatus(answer.status)) throw failed();
   if (answer.status < 200 || answer.status > 299 || !isRecord(answer.body))
     throw connectionFailedError();
   const caps: unknown = answer.body.capabilities;
@@ -779,19 +810,27 @@ export function createDaemonMcpAccountOps(options?: {
     return cloudFetch(input, init).finally(dropListCache);
   };
 
-  async function requireCloud(context: CanopyHandlerContext): Promise<{
+  async function requireCloud(
+    context: CanopyHandlerContext,
+    awaitPoll = false,
+  ): Promise<{
     credentials: CloudCredentials;
     baseUrl: string;
     capabilities: readonly string[];
   }> {
     if (!authority || !cloud) throw hostUnattached();
-    const credentials = await requireApiKey(authority, context.metadata);
+    const credentials = await requireApiKey(
+      authority,
+      context.metadata,
+      awaitPoll,
+    );
     const capabilities = await discoverCapabilities(
       fetcher,
       cloud.baseUrl,
       cloud.wellKnownNamespace,
       credentials,
       callBounds(context),
+      awaitPoll,
     );
     // The connections API itself, as main checks before every request: a
     // cloud without it gets no request, and main answers in process.
@@ -897,6 +936,8 @@ export function createDaemonMcpAccountOps(options?: {
       },
       streams: {},
     },
+    // `get` revision 2 carries a PENDING row's sign-in code (CAN-9913).
+    schemaRevisions: CORE_CATALOG_MCP_ACCOUNT_SCHEMA_REVISIONS,
     handlers: {
       queries: {
         'core.catalog.mcpAccount.list': async ({ full, fresh }, context) => {
@@ -924,8 +965,10 @@ export function createDaemonMcpAccountOps(options?: {
             fetchedAt: list.fetchedAt,
           });
         },
-        'core.catalog.mcpAccount.get': async ({ id }, context) => {
-          const { credentials, baseUrl } = await requireCloud(context);
+        'core.catalog.mcpAccount.get': async ({ id, revision }, context) => {
+          const poll =
+            revision === CORE_CATALOG_MCP_ACCOUNT_GET_SIGN_IN_REVISION;
+          const { credentials, baseUrl } = await requireCloud(context, poll);
           const { status, body } = await cloudJson(
             fetcher,
             baseUrl,
@@ -937,8 +980,23 @@ export function createDaemonMcpAccountOps(options?: {
             },
           );
           if (status === 404) throw notFoundError();
+          // A poll may try a 5xx again; a definite refusal is final.
+          if (poll && serverErrorStatus(status))
+            throw awaitPollUnavailable(
+              'core.catalog.mcpAccount.connectionFailed',
+            );
           if (status < 200 || status > 299) throw connectionFailedError();
-          return readConnectionFromPayload(body);
+          const connection = readConnectionFromPayload(body);
+          if (!poll) return connection;
+          // Revision 2: only a PENDING row's sign-in refusal code passes, so
+          // main's await ends at once instead of timing out (CAN-9913).
+          const lastError = mcpAccountSignInError(
+            connection.status,
+            isRecord(body) && isRecord(body.connection)
+              ? body.connection.lastError
+              : undefined,
+          );
+          return lastError === null ? connection : { ...connection, lastError };
         },
         'core.catalog.mcpAccount.tools.listUpstream': async (
           { id },

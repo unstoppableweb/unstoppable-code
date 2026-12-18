@@ -243,6 +243,7 @@ export class ScriptExecutionWorker {
       projectId: string;
       worktreeId: string;
       scriptKey: string;
+      record: NonNullable<WorkerScriptExecuteParams['record']>;
       stop: AbortController;
       settled: Promise<WorkerScriptExecuteResult | null>;
     }
@@ -332,6 +333,31 @@ export class ScriptExecutionWorker {
     )
       return 'absent';
     return this.unstarted.has(executionId) ? 'starting' : 'running';
+  }
+
+  /**
+   * Logged runs not yet started, which may be in neither the registry nor
+   * the run log yet; a run leaves this list as the registry takes it.
+   */
+  startingRuns(): {
+    readonly projectId: string;
+    readonly worktreeId: string;
+    readonly scriptKey: string;
+    readonly invocation: NonNullable<
+      WorkerScriptExecuteParams['record']
+    >['invocation'];
+    readonly script: NonNullable<WorkerScriptExecuteParams['record']>['script'];
+  }[] {
+    return Array.from(
+      this.starting.values(),
+      ({ projectId, worktreeId, scriptKey, record }) => ({
+        projectId,
+        worktreeId,
+        scriptKey,
+        invocation: record.invocation,
+        script: record.script,
+      }),
+    );
   }
 
   /** The observers of a run another host executes. */
@@ -427,6 +453,7 @@ export class ScriptExecutionWorker {
         projectId: scope.workspaceId,
         worktreeId: scope.worktreeId,
         scriptKey: record.script.scriptKey,
+        record,
         stop,
         settled: new Promise((resolve) => {
           settle.done = resolve;

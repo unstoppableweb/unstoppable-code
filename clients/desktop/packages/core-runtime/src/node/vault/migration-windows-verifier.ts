@@ -48,12 +48,22 @@ export interface WindowsMigrationCapture {
   readonly digest: string;
   readonly commandLine: string;
   readonly signing: MigrationWindowsArtifact['signing'];
+  /**
+   * CAN-5865 Unit A, read at capture: whether this process and the peer carry
+   * the hardened process DACL. Fresh opens only: handles taken earlier, and
+   * the window inside CreateProcessW, stay open (Stage 0b R4–R6).
+   */
+  readonly custody?: {
+    readonly localHardened: boolean;
+    readonly peerHardened: boolean;
+  };
   current(): boolean;
   close(): void;
 }
 
 export type WindowsVerificationRefusal =
   | 'closed'
+  | 'custody'
   | 'replay'
   | 'no-native-peer'
   | 'trust-unavailable'
@@ -125,6 +135,8 @@ function trustState(trust: PreparedWindowsMigrationTrust, role: Role): string {
 export function createWindowsMigrationVerifier(options: {
   readonly trust: PreparedWindowsMigrationTrust;
   readonly capture: (channel: object) => WindowsMigrationCapture | null;
+  /** Qualification only: refuse unless both ends carry the hardened DACL. */
+  readonly requireCustody?: boolean;
 }): WindowsMigrationVerifier {
   const spent = new WeakSet<object>();
   const entries = new Map<
@@ -189,6 +201,12 @@ export function createWindowsMigrationVerifier(options: {
       capture = options.capture(channel);
       if (!capture) return refuse('no-native-peer');
       if (capture.role !== role) return refuse('role');
+      if (
+        options.requireCustody === true &&
+        (capture.custody?.localHardened !== true ||
+          capture.custody.peerHardened !== true)
+      )
+        return refuse('custody');
       if (
         role === 'launcher'
           ? capture.localParentPid !== capture.identity.pid

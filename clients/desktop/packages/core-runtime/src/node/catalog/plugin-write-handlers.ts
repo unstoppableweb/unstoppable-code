@@ -9,7 +9,10 @@ import {
   type CanopyRetryDirective,
   type CatalogPluginInstallExternalParams,
 } from '@canopy/protocol/canopy-core';
-import { CanopyOperationError } from '../../runtime/errors';
+import {
+  CanopyOperationError,
+  canopyCancelledError,
+} from '../../runtime/errors';
 import type {
   CanopyDispatcherInstructionHandlerMap,
   CanopyHandlerContext,
@@ -372,8 +375,18 @@ export function createCoreCatalogPluginWriteHandlers(
         // Resolved: replay the recorded outcome, even when it is `undefined`.
         return existing.value;
       }
+      const { signal } = context;
+      if (signal.aborted) throw canopyCancelledError();
       remember(receiptKey, { fingerprint, status: 'pending' });
-      return enqueue(async () => {
+      // A call cancelled while it waits for an earlier write settles at once
+      // and never starts its own; one that has started finishes and records
+      // its outcome, so the host is never left with half a write.
+      let started = false;
+      const queued = enqueue(async () => {
+        if (signal.aborted) throw canopyCancelledError();
+        started = true;
+        // From here a cancel is answered as outcome unknown, not `cancelled`.
+        context.markDispatched?.();
         try {
           // Every method `execute` calls was checked above.
           const value = await execute(host as CoreCatalogPluginWriteHost);
@@ -391,6 +404,18 @@ export function createCoreCatalogPluginWriteHandlers(
           }
           throw error;
         }
+      });
+      return new Promise<T>((resolve, reject) => {
+        const onAbort = (): void => {
+          if (started) return;
+          // Frees the key: the skipped write records nothing.
+          receipts.delete(receiptKey);
+          reject(canopyCancelledError());
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        queued.then(resolve, reject).finally(() => {
+          signal.removeEventListener('abort', onAbort);
+        });
       });
     };
   };
@@ -443,6 +468,9 @@ export function createCoreCatalogPluginWriteHandlers(
         await runAddMarketplace(params, context, (host) =>
           host.addMarketplace({
             repo,
+            ...(params.fromShare !== undefined && {
+              fromShare: params.fromShare,
+            }),
             operation: operationRef(params, context),
           }),
         ),

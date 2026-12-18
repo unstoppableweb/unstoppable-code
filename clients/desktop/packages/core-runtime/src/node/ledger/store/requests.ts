@@ -1,4 +1,5 @@
 import {
+  LEDGER_RECEIPT_KEYS_MAX,
   LedgerActorRefSchema,
   LedgerAddEntryParamsSchema,
   LedgerAttributionSchema,
@@ -68,8 +69,7 @@ type LedgerReceiptOperation =
   | LedgerCommandOperation
   | typeof LEDGER_HANDBACK_RECEIPT_OPERATION;
 
-/** At most this many keys per receipt-key lookup. */
-export const LEDGER_RECEIPT_KEYS_MAX = 100;
+export { LEDGER_RECEIPT_KEYS_MAX };
 
 /** Maximum host-resolved actors in one bounded managed-delegation query. */
 export const LEDGER_WORK_SUMMARY_ACTOR_IDS_MAX = 1_024;

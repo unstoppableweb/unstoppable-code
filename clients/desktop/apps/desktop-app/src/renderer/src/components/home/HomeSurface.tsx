@@ -224,6 +224,7 @@ import {
 } from '@canopy/execution-engine/lib/gateway-model-availability';
 import { useHomeEffectiveModelSettings } from './useHomeEffectiveModelSettings';
 import { HomeWorkspacePicker } from './HomeWorkspacePicker';
+import { sendHomeDraftToBot, useHomeBotTarget } from './homeBotTarget';
 import { HomeBranchPicker } from './HomeBranchPicker';
 import { HomeBaseBranchPicker } from './HomeBaseBranchPicker';
 import {
@@ -410,6 +411,9 @@ function HomeSurfaceContent({
   // already-resolved cwd with no pending-execution enqueue to attach a watcher
   // destination to.
   const taskWatcherGroups = useWatcherRecipientGroups();
+  // CAN-10441: with the Orchestrator as the target, a send goes to its chat
+  // and the project's own controls step aside.
+  const homeBot = useHomeBotTarget();
 
   const {
     workspaceId,
@@ -528,7 +532,10 @@ function HomeSurfaceContent({
     (startupDeadline.expired || remoteHostUnavailable)
       ? 'unavailable'
       : resolvedReadiness;
-  const composerDisabled = targetReadiness !== 'ready';
+  // The bot target does not wait for a project or Chats to be ready, but
+  // Home waits the moment it takes to learn whether it starts on the bot.
+  const composerDisabled =
+    homeBot.pending || (!homeBot.selected && targetReadiness !== 'ready');
   const retrySendTarget = (): void => {
     startupDeadline.retry();
     if (!contextReady) {
@@ -708,7 +715,10 @@ function HomeSurfaceContent({
       // would dispatch as a code project. Its registration changes the seed
       // key, which retries this.
       if (seededWorkspaceId !== null) {
-        selectWorkspace(seededWorkspaceId, { preserveDraft: true });
+        selectWorkspace(seededWorkspaceId, {
+          preserveDraft: true,
+          keepBotTarget: true,
+        });
         // CAN-7326: the last project failed to load, so say where new tasks
         // go instead. `selectWorkspace`
         // clears the record, so this must follow it.
@@ -844,7 +854,7 @@ function HomeSurfaceContent({
     // A draft another context owns is kept as a card, never thrown away
     // (CAN-6798). An account change takes its draft with the account.
     if (!accountChanged && !homeDraftIsBeingSent()) keepHomeDraftApart();
-    selectWorkspace(rebind.workspaceId);
+    selectWorkspace(rebind.workspaceId, { keepBotTarget: true });
     resetEditor(editor);
     setEditorValue(createEmptyValue());
     setDraft({ text: '', fileReferences: [] });
@@ -871,7 +881,7 @@ function HomeSurfaceContent({
         setEditorValue(createEmptyValue());
         setDraft({ text: '', fileReferences: [] });
       }
-      selectWorkspace(rebind.workspaceId);
+      selectWorkspace(rebind.workspaceId, { keepBotTarget: true });
     },
     [editor, selectWorkspace, setDraft],
   );
@@ -1214,8 +1224,11 @@ function HomeSurfaceContent({
   const selectedWorkspace = workspaceId
     ? projects.find((project) => project.id === workspaceId)
     : undefined;
-  const homeTargetKind =
-    selectedWorkspace?.type === 'cowork' ? 'cowork' : branchTarget.kind;
+  const homeTargetKind = homeBot.selected
+    ? 'bot'
+    : selectedWorkspace?.type === 'cowork'
+      ? 'cowork'
+      : branchTarget.kind;
   // Work mode keeps the worktree/branch picker (and the base-branch picker
   // that hangs off it) out of the New Task composer (CAN-1817): the send
   // still targets a new worktree, the user just never has to choose one.
@@ -1411,6 +1424,14 @@ function HomeSurfaceContent({
     const items = event.clipboardData?.items;
     if (!items || !Array.from(items).some((item) => item.kind === 'file'))
       return;
+    // The bot target sends text only, so a pasted file is refused with the
+    // way to attach it.
+    if (homeBot.selected) {
+      event.preventDefault();
+      event.stopPropagation();
+      setSendError('To attach files, choose Chats or a project.');
+      return;
+    }
     // A cloud project has no folder to stage files in, and no local IPC may
     // carry its id: the pasted files are held until Send uploads them to the
     // new task's chat (CAN-6763).
@@ -1539,6 +1560,12 @@ function HomeSurfaceContent({
       pendingAttachmentImportIds,
       isSending,
     } = useHomeComposerStore.getState();
+    if (homeBot.selected) {
+      if (isSending || draftText.trim().length === 0) return;
+      e.preventDefault();
+      void handleSend();
+      return;
+    }
     if (
       composerDisabled ||
       isSending ||
@@ -1593,7 +1620,7 @@ function HomeSurfaceContent({
     setEditorValue(createEmptyValue());
     setDraft({ text: '', fileReferences: [] });
     homeComposerDraftContextKey = null;
-    selectWorkspace(prevWorkspaceId);
+    selectWorkspace(prevWorkspaceId, { keepBotTarget: true });
   }
 
   /** Detaches `attached` once it has run, unless it was replaced meanwhile. */
@@ -1644,6 +1671,9 @@ function HomeSurfaceContent({
   function handleSend(
     origin: 'user' | 'github-connect-resume' = 'user',
   ): HomeSendAttempt {
+    // The bot target sends only what the person typed, never a resend.
+    if (homeBot.selected)
+      return origin === 'user' ? sendHomeDraftToBot() : null;
     const sendAccountEpoch = useWorkspaceContextStore.getState().accountEpoch;
     const {
       mode,
@@ -1813,13 +1843,17 @@ function HomeSurfaceContent({
       homeScope,
       workspaceId,
       seedFallbackNotice !== null,
-    ) || linkProjectPreview !== null;
+    ) ||
+    linkProjectPreview !== null ||
+    homeBot.target !== null;
   // While the project picker previews a pasted link's destination, the
   // branch and directory pickers would describe the other, still-selected
   // project; the link panel under the composer names the branch instead.
   // Only their display is withheld: hiding them through `showBranchPicker`
   // would reset the selected project's branch choice (CAN-1817).
-  const selectionPickersVisible = linkProjectPreview === null;
+  // The bot target has no branch or folder to pick either.
+  const selectionPickersVisible =
+    linkProjectPreview === null && !homeBot.selected;
   const showComposerContext =
     showWorkspacePicker ||
     (selectionPickersVisible &&
@@ -1883,7 +1917,7 @@ function HomeSurfaceContent({
         }
         aboveNotices={[
           // Notice rows stay outside the composer; their frame owns the boundary.
-          targetReadiness === 'unavailable' ? (
+          targetReadiness === 'unavailable' && !homeBot.selected ? (
             // CAN-7038: Personal's Chats couldn't be set up in time. The
             // draft and selection stay; Try again re-observes a request still
             // running rather than stacking another behind it.
@@ -2192,7 +2226,10 @@ function HomeSurfaceContent({
                   editor={editor}
                   hintDraftRevision={hintDraftRevision}
                   disabled={composerDisabled}
-                  targetPending={targetReadiness === 'pending'}
+                  targetPending={
+                    !homeBot.selected && targetReadiness === 'pending'
+                  }
+                  botTarget={homeBot.selected}
                   shortcutEnabled={variant === 'page'}
                   onSend={() => {
                     void handleSend();
@@ -2200,7 +2237,8 @@ function HomeSurfaceContent({
                   sendSpokenTurn={() => handleSend()}
                   billingSendGuardRef={billingSendGuardRef}
                   onEditorExternallyChanged={handleEditorExternallyChanged}
-                  commands={composerCommands}
+                  // The bot gets text only: a project's commands don't run there.
+                  commands={homeBot.selected ? [] : composerCommands}
                   commandsRefreshing={slashCommandsRefreshing}
                   isCodex={isCodexProvider}
                   onSelectCommand={handlePopupSelectCommand}
@@ -2257,7 +2295,7 @@ function HomeSurfaceContent({
             {/* CAN-3606: the pasted-link destination, in every state, sits
                 centered under the composer rather than in the picker
                 overhang, so the composer and headline never move. */}
-            {linkTargetVisible && !billingGateShown && (
+            {linkTargetVisible && !billingGateShown && !homeBot.selected && (
               <div
                 data-testid="home-link-target-slot"
                 className="flex justify-center px-4 pt-4"
@@ -2272,7 +2310,7 @@ function HomeSurfaceContent({
             <div data-testid="home-mcp-sign-in">
               {/* Signs in this computer's MCP servers; a cloud chat's servers
                   are its web core catalog's, read once it opens. */}
-              {mode === 'chat' && !cloudTarget && (
+              {mode === 'chat' && !cloudTarget && !homeBot.selected && (
                 <HomeMcpSignInStrip
                   selections={pluginSelections}
                   ownerKey={`${workspaceId ?? ''}/${draftGeneration}/${mode}`}
@@ -2321,6 +2359,7 @@ function HomeSurfaceContent({
                     nothing can pay for while the billing setup gate shows. */}
                 {variant === 'page' &&
                   !billingGateShown &&
+                  !homeBot.selected &&
                   selectedWorkspace &&
                   selectedWorkspace.type !== 'cowork' && (
                     <HomeWorkspaceReadiness

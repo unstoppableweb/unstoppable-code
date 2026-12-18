@@ -86,18 +86,6 @@ jest.mock('../../pipelines/daemon-pipeline-owner', (): object => {
         : Promise.resolve(),
   };
 });
-// CAN-10101: a stable build's IPC rejection, for the cases that read it.
-let mockStableAppErrors = false;
-jest.mock('../../ipc/app-error-policy', (): object => {
-  const actual = jest.requireActual<{ ipcShowsRawErrorDetail: () => boolean }>(
-    '../../ipc/app-error-policy',
-  );
-  return {
-    ...actual,
-    ipcShowsRawErrorDetail: (): boolean =>
-      !mockStableAppErrors && actual.ipcShowsRawErrorDetail(),
-  };
-});
 // CAN-10058: main loads the Bot proposals code from its built leaf; here the
 // same loader reads the leaf's source instead.
 jest.mock('../bot-proposals-lazy', (): object => {
@@ -197,6 +185,7 @@ import { settleDetachedWork } from '@canopy/desktop-shared/node/lib/detached-wor
 import type { W5CommitLogFileStore } from '../w5-commit-log-file-store';
 import { installRoutedW5GoldenStore } from './fixtures/w5-routed-golden-store';
 import * as worktreeGit from '../git';
+import * as createPorts from '../worktree-create-ports';
 import { ANIMAL_NAMES, getWorktreeIdClaimPrefix } from '../animals';
 import {
   getWorkspaceConfigPath,
@@ -323,6 +312,51 @@ import {
 } from '@canopy/protocol/chat-targets';
 
 const TEST_TIMEOUT_MS = 60_000;
+
+/** CAN-10304: the desktop create's port calls, pinned for the daemon's create. */
+const TRACES = {
+  singleRepo: {
+    // A new branch is added at its base as a start point.
+    created: [
+      'claim.readTaken',
+      'claim.claim',
+      'row.build',
+      'step.commit',
+      'decisions.applyWorktreeCreationReservation',
+      'dirs.prepareParent',
+      'decisions.applyReservedWorktreeRecord',
+      'git.add trace/new startPoint',
+      'decisions.applyWorktreeSetupRecord',
+    ],
+    existing: [
+      'claim.readTaken',
+      'claim.claim',
+      'row.build',
+      'step.commit',
+      'decisions.applyWorktreeCreationReservation',
+      'dirs.prepareParent',
+      'decisions.applyReservedWorktreeRecord',
+      'git.add trace/existing existingBranch',
+      'decisions.applyWorktreeSetupRecord',
+    ],
+  },
+  // The keyed wire create makes the same calls; its replay answers from
+  // the stored outcome and makes none.
+  wire: {
+    created: [
+      'claim.readTaken',
+      'claim.claim',
+      'row.build',
+      'step.commit',
+      'decisions.applyWorktreeCreationReservation',
+      'dirs.prepareParent',
+      'decisions.applyReservedWorktreeRecord',
+      'git.add trace/wire startPoint',
+      'decisions.applyWorktreeSetupRecord',
+    ],
+    replay: [],
+  },
+} as const;
 const SINGLE = 'single';
 const MULTI = 'multi';
 const SOURCED = 'sourced';
@@ -432,6 +466,61 @@ function checkoutsOn(repo: string, branch: string): string[] {
     if (line === `branch refs/heads/${branch}`) checkouts.push(current);
   }
   return checkouts;
+}
+
+const reservationPorts = createPorts.worktreeCreateReservationPorts;
+const singleRepoPorts = createPorts.singleRepoWorktreeCreatePorts;
+
+/**
+ * CAN-10304: each create port call in order, so the daemon's create can be
+ * held to the desktop's; Git add also names its branch and mode. The
+ * lifecycle port is left out: the daemon starts no setup by design.
+ */
+function traced(): string[] {
+  const trace: string[] = [];
+  const record = <T extends object>(port: string, value: T): T =>
+    new Proxy(value, {
+      get(target, key, receiver) {
+        const member: unknown = Reflect.get(target, key, receiver);
+        if (typeof member !== 'function') return member;
+        return (...args: unknown[]): unknown => {
+          const call = `${port}.${String(key)}`;
+          if (call === 'git.add') {
+            const mode = args[2];
+            trace.push(
+              `git.add ${String(args[1])} ${
+                isRecord(mode) ? String(mode.kind) : 'new'
+              }`,
+            );
+          } else trace.push(call);
+          return Reflect.apply(member, target, args);
+        };
+      },
+    });
+  jest
+    .spyOn(createPorts, 'worktreeCreateReservationPorts')
+    .mockImplementation((binding) => {
+      const ports = reservationPorts(binding);
+      return {
+        claim: record('claim', ports.claim),
+        row: record('row', ports.row),
+        step: record('step', ports.step),
+        decisions: record('decisions', ports.decisions),
+      };
+    });
+  jest
+    .spyOn(createPorts, 'singleRepoWorktreeCreatePorts')
+    .mockImplementation((binding) => {
+      const ports = singleRepoPorts(binding);
+      return {
+        ...ports,
+        decisions: record('decisions', ports.decisions),
+        git: record('git', ports.git),
+        branchFacts: record('branchFacts', ports.branchFacts),
+        dirs: record('dirs', ports.dirs),
+      };
+    });
+  return trace;
 }
 
 /**
@@ -578,6 +667,36 @@ describe('worktree create capture (CAN-4097 L5-0, real git and fs)', () => {
     if (originalDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
     else process.env.CANOPY_DATA_DIR = originalDataDir;
   }, TEST_TIMEOUT_MS);
+
+  describe("create's port trace, as the daemon must keep it (CAN-10304)", () => {
+    // The desktop's create runs the shared orchestration over these ports;
+    // the daemon's create (C1) builds the same ports, so it must make the
+    // same calls in the same order.
+
+    it(
+      'single-repo: a new branch from a base and an existing branch',
+      async () => {
+        const trace = traced();
+        await createWorktreeFromSelection({
+          workspaceId: SINGLE,
+          workspaceKind: 'single-repo',
+          branch: { kind: 'new', branchName: 'trace/new' },
+          base: { kind: 'branch', baseBranch: 'develop' },
+        });
+        const created = trace.splice(0);
+        git(singleRepo, ['branch', 'trace/existing', 'main']);
+        await createWorktreeFromSelection({
+          workspaceId: SINGLE,
+          workspaceKind: 'single-repo',
+          branch: { kind: 'existing', branchName: 'trace/existing' },
+          base: { kind: 'branch', baseBranch: 'develop' },
+        });
+        const existing = trace.splice(0);
+        expect({ created, existing }).toEqual(TRACES.singleRepo);
+      },
+      TEST_TIMEOUT_MS,
+    );
+  });
 
   describe('Git modes leave the checkout they name', () => {
     it(
@@ -1756,7 +1875,24 @@ describe('worktree create capture (CAN-4097 L5-0, real git and fs)', () => {
     }
 
     it(
-      "CAN-10087: a custom Bot's relayed create_from and create_from_link record the Bot from main's relay record; a person's, the Orchestrator's, another window's, a reused, an unknown and another action's relay record none; at the Bot's limit a create_from is held (CAN-10290 S2a) and a prompted link is refused",
+      'CAN-10304: a keyed wire create makes the port calls the daemon must keep, and its replay makes none',
+      async () => {
+        const trace = traced();
+        const params = {
+          workspaceId: SINGLE,
+          branch: 'trace/wire',
+          baseBranch: 'develop',
+        };
+        const first = await wireCreate(params, 'trace-wire');
+        const created = trace.splice(0);
+        expect(await wireCreate(params, 'trace-wire')).toEqual(first);
+        expect({ created, replay: trace.splice(0) }).toEqual(TRACES.wire);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      "CAN-10087: a custom Bot's relayed create_from and create_from_link record the Bot from main's relay record; a person's, the Orchestrator's, another window's, a reused, an unknown and another action's relay record none; at the Bot's limit a create_from is held (CAN-10290 S2a), and so is a prompted link, whose answer says botHold (S2b)",
       async () => {
         const botId = 'bot_01m8tdffjbbnz65jchh8st2gth';
         const RELAY_WINDOW = 41;
@@ -1874,81 +2010,47 @@ describe('worktree create capture (CAN-4097 L5-0, real git and fs)', () => {
           expect(await readHeldStartRows(botId)).not.toContainEqual(
             expect.objectContaining({ text: expect.anything() as unknown }),
           );
-          // CAN-10092: a create_from_link with a prompt, whose window sends
-          // the prompt itself, is still refused at the limit until S2b, and
-          // creates nothing.
+          // CAN-10290 S2b: a create_from_link with a prompt is held too, and
+          // its answer says so, so the window holds back the prompt for main.
           const prompted: AppAdvisorAction = {
             type: 'worktree.create_from_link',
             url: 'https://example.com',
             prompt: 'Brief',
           };
-          const rowsBefore = (await readWorkspaceWorktrees(SINGLE)).length;
-          const atLimit = await relay(
-            'request-bot-at-limit',
-            projectIdForBotId(botId),
-            prompted,
-          );
-          const refused = await single(atLimit).then(
-            () => {
-              throw new Error('Expected the create to be refused');
-            },
-            (error: unknown) => error,
-          );
-          if (!(refused instanceof IpcAppErrorRejection))
-            throw new Error('Expected an IPC app error rejection');
-          expect(refused.message).toContain(
-            'This Bot is at its limit of 1 task at once. It can start another when one finishes.',
-          );
-          // CAN-10101: classified, so every build presents the catalog
-          // sentence, never "Something went wrong."
-          const catalogSentence = {
-            title:
-              'This Bot is already running as many tasks as it can at once.',
-            description: 'It can start another when one finishes.',
-          };
-          expect(JSON.parse(refused.message)).toMatchObject({
-            appError: {
-              code: 'external.bot_work_limit',
-              kind: 'external',
-              copy: {
-                title:
-                  'This Bot is already running as many tasks as it can at once.',
-                description: 'It can start another when one finishes.',
-              },
-            },
-          });
-          // A stable build replaces the reason with the code and keeps the
-          // catalog sentence; the renderer's relay gives the Bot that sentence.
-          mockStableAppErrors = true;
-          try {
-            const stable = await single(
-              await relay(
-                'request-bot-at-limit-stable',
+          const promptedHandler = handlers.get(IPC_CHANNELS.worktreeCreate);
+          if (!promptedHandler)
+            throw new Error('worktreeCreate is unregistered');
+          const promptedAnswer = await promptedHandler(
+            fromWindow(RELAY_WINDOW),
+            {
+              existingWorktreeIds: [],
+              projectId: SINGLE,
+              relayedAction: await relay(
+                'request-bot-at-limit',
                 projectIdForBotId(botId),
                 prompted,
               ),
-            ).then(
-              () => {
-                throw new Error('Expected the create to be refused');
-              },
-              (error: unknown) => error,
-            );
-            if (!(stable instanceof IpcAppErrorRejection))
-              throw new Error('Expected an IPC app error rejection');
-            expect(JSON.parse(stable.message)).toMatchObject({
-              appError: {
-                code: 'external.bot_work_limit',
-                copy: catalogSentence,
-                detail: { message: 'external.bot_work_limit' },
-              },
-              legacy: `Error: ${catalogSentence.title} ${catalogSentence.description}`,
-            });
-            expect(stable.message).not.toContain('Something went wrong');
-          } finally {
-            mockStableAppErrors = false;
-          }
-          expect(await readWorkspaceWorktrees(SINGLE)).toHaveLength(rowsBefore);
-          expect(await readHeldStartRows(botId)).toHaveLength(1);
+            },
+          );
+          await settleDetachedWork();
+          expect(promptedAnswer).toMatchObject({ botHold: true });
+          const promptedRow = await rowOf(SINGLE, idOf(promptedAnswer));
+          expect(promptedRow.createdBy).toEqual({ kind: 'bot', botId });
+          expect(await readHeldStartRows(botId)).toEqual([
+            expect.objectContaining({ taskId: heldRow.uuid }),
+            expect.objectContaining({ taskId: promptedRow.uuid }),
+          ]);
+          // CAN-10101: the refusal left (its running tasks unreadable) and
+          // the work limit stay classified, so no build shows "Something
+          // went wrong."
+          expect(
+            readErrorClassification(
+              new WorktreeCreationRefusedError(
+                'bot-work-limit',
+                'This Bot is at its limit of 1 task at once.',
+              ),
+            )?.code,
+          ).toBe('external.bot_work_limit');
           // CAN-10092: the first Bot is at its limit of one task while its
           // new worktree starts, so a second Bot makes the link create.
           const linkBotId = 'bot_01m8tdffjbbnz65jchh8st2gtj';

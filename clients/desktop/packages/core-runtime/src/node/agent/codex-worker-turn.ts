@@ -4,12 +4,22 @@ import type { WorkerAgentTurnRunParams } from '@canopy/protocol/canopy-core';
  * The narrow shape of a Codex chat turn the daemon agent host serves
  * (CAN-9909 G0-3a). Today a Codex launch meets no hosted gate in the
  * daemon's worker, so the host's Codex harness admits only what it can run
- * without main: a new thread in a worktree chat, on the native subscription,
+ * without main: a new or resumed thread in a worktree chat, on the native
+ * subscription,
  * with no attachment, plan mode, plugin, delegation or extra tool surface.
  * Everything else is refused before the host posts ready, so the run's
- * enqueue permission is never spent on it. Session continuation (resume,
- * reconstruction seeds, fork) comes with G0-4a.
+ * enqueue permission is never spent on it. G0-4a P2 adds resume; forks and
+ * reconstruction seeds come later.
  */
+
+/** How a Codex turn starts its thread; null for a fork or a seed. */
+export function codexSessionShape(
+  session: NonNullable<WorkerAgentTurnRunParams['launch']>['session'],
+): 'new' | 'resume' | null {
+  if (session.reconstructionSeedId !== null || session.fork !== null)
+    return null;
+  return session.providerSessionId === null ? 'new' : 'resume';
+}
 
 export type HostedCodexRefusal =
   | 'harness'
@@ -38,12 +48,7 @@ export function hostedCodexTurnRefusal(
     return 'harness';
   if (params.model === null) return 'model';
   const { session, billing, capabilities } = launch;
-  if (
-    session.providerSessionId !== null ||
-    session.reconstructionSeedId !== null ||
-    session.fork !== null
-  )
-    return 'session';
+  if (codexSessionShape(session) === null) return 'session';
   if (launch.surface !== 'worktree') return 'surface';
   if (
     launch.executionContext !== null &&

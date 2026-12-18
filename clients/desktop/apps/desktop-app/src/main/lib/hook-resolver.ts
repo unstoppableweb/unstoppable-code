@@ -14,6 +14,7 @@ import type { CoreHookSourceLayerKey } from '@canopy/protocol/canopy-core';
 import {
   collectHookSourceLayers,
   resolveLayeredHookSources,
+  toHookOverridesWith,
   type HookSourceField,
   type HookSourceLayerRead,
   type HookSourceMap,
@@ -31,7 +32,6 @@ import {
 } from './source-layer-resolution';
 import { readWorkspaceConfig } from './workspace-persistence';
 import { recordOrganizationHookBindings } from './workspace-ownership';
-import { toHookOverridesWith } from '@canopy/core-runtime/node/worktree/worktree-effective';
 
 /*
  * Host side of hook source resolution. The layering policy lives in

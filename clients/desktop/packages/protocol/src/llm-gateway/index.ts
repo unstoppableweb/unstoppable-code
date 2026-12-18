@@ -276,11 +276,33 @@ export type AiCreditsNoBillingSourceReason =
   | 'organization_pool_unavailable'
   | 'personal_wallet_empty';
 
+/**
+ * The `reason` on an `invalid_request` refusal whose request body passed a
+ * gateway's size limit (CAN-10317). A reason rather than a new code, so an
+ * older `parseCanopyProxyError` still reads the code it knows.
+ */
+export const GATEWAY_REQUEST_TOO_LARGE_REASON = 'request_too_large';
+
+/**
+ * The `message` on a gateway size refusal. It names no payer: the same limit
+ * applies to AI Credits and to an organization's own AI gateway.
+ */
+export const GATEWAY_REQUEST_TOO_LARGE_MESSAGE =
+  'This request is larger than the gateway accepts.';
+
+export type CanopyProxyErrorReason =
+  | AiCreditsNoBillingSourceReason
+  | typeof GATEWAY_REQUEST_TOO_LARGE_REASON;
+
 export interface CanopyProxyError {
   code: CanopyProxyErrorCode;
   recovery?: 'sign_in' | 'add_credits';
-  /** Machine-readable reason for a `no_billing_source` refusal. */
-  reason?: AiCreditsNoBillingSourceReason;
+  /**
+   * Machine-readable reason: the empty billing source of a
+   * `no_billing_source` refusal, or `request_too_large` on an
+   * `invalid_request` refusal.
+   */
+  reason?: CanopyProxyErrorReason;
   /** The proxy's own `message` field, when the body survived intact. */
   message: string | null;
   /** Correlation id bridging a rendered notice to the diagnostics sink. */
@@ -305,6 +327,7 @@ const PROXY_ERROR_CODES: ReadonlySet<string> = new Set([
 // writes the marker and `code` first precisely so these still land.
 const PROXY_CODE_PATTERN = /"code"\s*:\s*"([a-z_]+)"/;
 const PROXY_CORRELATION_ID_PATTERN = /"correlation_id"\s*:\s*"([^"]+)"/;
+const PROXY_REASON_PATTERN = /"reason"\s*:\s*"([a-z_]+)"/;
 
 function isProxyErrorCode(value: string): value is CanopyProxyErrorCode {
   return PROXY_ERROR_CODES.has(value);
@@ -374,6 +397,48 @@ export function isCanopyProxyErrorBody(message: string): boolean {
   }
 }
 
+// How each harness renders the HTTP status ahead of a relayed body. It must
+// be the status line the body starts on, not a 413 named anywhere else.
+const HTTP_413_PREFIX_PATTERN =
+  /(?:API Error:\s*|unexpected status\s+)413\b[^{\n]*$/;
+
+function hasHttp413Prefix(message: string): boolean {
+  const bodyStart = message.indexOf('{');
+  return (
+    bodyStart > 0 && HTTP_413_PREFIX_PATTERN.test(message.slice(0, bodyStart))
+  );
+}
+
+function readProxyErrorReason(
+  message: string,
+  parsed: Record<string, unknown> | null,
+  code: CanopyProxyErrorCode,
+): CanopyProxyErrorReason | undefined {
+  const raw = parsed
+    ? readProxyString(parsed, 'reason')
+    : (PROXY_REASON_PATTERN.exec(message)?.[1] ?? null);
+  switch (raw) {
+    case 'organization_pool_unavailable':
+    case 'personal_wallet_empty':
+      return raw;
+    case GATEWAY_REQUEST_TOO_LARGE_REASON:
+      return code === 'invalid_request' ? raw : undefined;
+  }
+  // A hosted size refusal from before the reason existed: the marked
+  // `invalid_request` arrived with a 413.
+  return code === 'invalid_request' && hasHttp413Prefix(message)
+    ? GATEWAY_REQUEST_TOO_LARGE_REASON
+    : undefined;
+}
+
+/** A marked size refusal, which no retry of the same history can pass. */
+export function isGatewayRequestTooLarge(error: CanopyProxyError): boolean {
+  return (
+    error.code === 'invalid_request' &&
+    error.reason === GATEWAY_REQUEST_TOO_LARGE_REASON
+  );
+}
+
 export function parseCanopyProxyError(
   message: string,
 ): CanopyProxyError | null {
@@ -389,21 +454,13 @@ export function parseCanopyProxyError(
     rawCode !== null && isProxyErrorCode(rawCode)
       ? rawCode
       : 'proxy_internal_error';
+  const reason = readProxyErrorReason(message, parsed, code);
   return {
     code,
     ...(parsed?.recovery === 'sign_in' || parsed?.recovery === 'add_credits'
       ? { recovery: parsed.recovery }
       : {}),
-    ...(parsed &&
-    (readProxyString(parsed, 'reason') === 'organization_pool_unavailable' ||
-      readProxyString(parsed, 'reason') === 'personal_wallet_empty')
-      ? {
-          reason: readProxyString(
-            parsed,
-            'reason',
-          ) as AiCreditsNoBillingSourceReason,
-        }
-      : {}),
+    ...(reason ? { reason } : {}),
     message: parsed ? readProxyString(parsed, 'message') : null,
     correlationId:
       (parsed ? readProxyString(parsed, 'correlation_id') : null) ??

@@ -78,6 +78,11 @@ export const CANOPY_HOST_EXECUTION_OPERATIONS: ReadonlySet<string> = new Set([
   'worker.git.checkout.repoShadow.reconcile',
   // CAN-5087: keyed, but `_execution` is outside params, so a keyed repeat joins the running execution and never runs it with another environment.
   'worker.script.execute',
+  // CAN-10303: a routed worktree repair's branch probe and checkout adds run
+  // with main's repository-write environment, as the in-process repair's Git
+  // does. Keyed, but `_execution` is outside params, so a keyed repeat
+  // replays the saved outcome and never runs the repair with another one.
+  'core.worktree.repair',
   // CAN-3166: keyed manual hook run carries the worktree child environment in `_execution`; a keyed repeat joins the running execution.
   'core.initiatedWork.hookRun.start',
   // CAN-5086: a pipeline start carries its launch in pipelineLaunch; keyed, but a keyed replay never runs a launch again.

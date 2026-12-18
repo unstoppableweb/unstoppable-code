@@ -18,6 +18,7 @@ import type {
 } from '@canopy/desktop-shared/types';
 import type { TaskMonitoringReceipt } from '@canopy/agent-actions/families/projects/receipts';
 import type { AgentChatWorktreeResult } from '../lib/agent-chat-worktree';
+import { applyAgentWorktreeTitle } from './agent-worktree-title';
 
 /*
  * CAN-5997: App Advisor's worktree settings reads and writes, worktree
@@ -73,7 +74,9 @@ export interface AdvisorWorktreeActionHost {
     worktreeId: string;
     patch:
       | { hidden: boolean }
-      | { branchGroupingOverride: 'group' | 'ungroup' | null };
+      | { branchGroupingOverride: 'group' | 'ungroup' | null }
+      // CAN-10391: an agent's asked title for the worktree it created.
+      | { label: string };
     idempotencyKey: string;
   }): Promise<WorktreeData>;
   setPausedHookKeys(request: {
@@ -88,6 +91,8 @@ export interface AdvisorWorktreeActionHost {
     workspaceId: string;
     baseWorktreeId?: string;
     baseBranch?: string;
+    /** CAN-10391: the asked title, for a Bot's creation monitor. */
+    title?: string;
     idempotencyKey: string;
   }): Promise<
     | AgentChatWorktreeResult
@@ -228,19 +233,21 @@ async function updateSettings(
     action.worktreeId,
   );
   if ('error' in target) return failure(target.error);
-  if (action.hidden !== undefined)
-    await host.updateWorktree({
-      workspaceId: action.projectId,
-      worktreeId: action.worktreeId,
-      patch: { hidden: action.hidden },
-      idempotencyKey: call.keyFor('hidden'),
-    });
+  // Paused hooks first: an unknown key is refused before any other setting
+  // is written.
   if (action.pausedHookKeys !== undefined)
     await host.setPausedHookKeys({
       projectId: action.projectId,
       worktreeId: action.worktreeId,
       pausedHookKeys: action.pausedHookKeys,
       idempotencyKey: call.keyFor('paused-hooks'),
+    });
+  if (action.hidden !== undefined)
+    await host.updateWorktree({
+      workspaceId: action.projectId,
+      worktreeId: action.worktreeId,
+      patch: { hidden: action.hidden },
+      idempotencyKey: call.keyFor('hidden'),
     });
   if (action.branchGroupingOverride !== undefined)
     await host.updateWorktree({
@@ -291,6 +298,7 @@ async function createWorktree(
     workspaceId: action.workspaceId,
     ...(action.baseWorktreeId ? { baseWorktreeId: action.baseWorktreeId } : {}),
     ...(action.baseBranch ? { baseBranch: action.baseBranch } : {}),
+    ...(action.title !== undefined ? { title: action.title } : {}),
     idempotencyKey: call.keyFor('worktree'),
   });
   if (created.status === 'needs-repair')
@@ -311,12 +319,17 @@ async function createWorktree(
     await host.selectWorktree(action.workspaceId, created.worktreeId);
   return {
     ok: true,
-    result: {
-      workspaceId: action.workspaceId,
-      worktreeId: created.worktreeId,
-      // CAN-8697: a Bot's worktree carries its creator mark and monitor.
-      ...('monitoring' in created ? { monitoring: created.monitoring } : {}),
-    },
+    result: await applyAgentWorktreeTitle(
+      action.title,
+      {
+        workspaceId: action.workspaceId,
+        worktreeId: created.worktreeId,
+        // CAN-8697: a Bot's worktree carries its creator mark and monitor.
+        ...('monitoring' in created ? { monitoring: created.monitoring } : {}),
+      },
+      (request) => host.updateWorktree(request),
+      call.keyFor('title'),
+    ),
   };
 }
 

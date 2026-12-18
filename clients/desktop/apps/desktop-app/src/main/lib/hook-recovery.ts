@@ -1,9 +1,11 @@
 import {
   hookTargetKey,
   recordedHookPause,
-  type InitiatedWorkResumer,
-  type InitiatedWorkResumption,
-} from '@canopy/core-runtime/node/initiated-work';
+} from '@canopy/core-runtime/node/initiated-work/hook-firing';
+import type {
+  InitiatedWorkResumer,
+  InitiatedWorkResumption,
+} from '@canopy/core-runtime/node/initiated-work/engine';
 import type { OperationRecovery } from '@canopy/core-runtime/node/operations';
 import type {
   HookRunRequest,

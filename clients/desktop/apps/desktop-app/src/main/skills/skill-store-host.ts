@@ -71,10 +71,10 @@ const skillStoreHostPorts: Pick<SkillStoreHostPorts, SkillStoreHostPortName> = {
   getSkillFilePathValidationError: (filePath) =>
     skillNames.getSkillFilePathValidationError(filePath),
   getGitHubToken: () => discovery.getGitHubToken(),
-  fetchGitHubTree: (owner, repo, token, branch) =>
-    discovery.fetchGitHubTree(owner, repo, token, branch),
-  discoverSkillsFromGitHub: (owner, repo, branch, subPath) =>
-    discovery.discoverSkillsFromGitHub(owner, repo, branch, subPath),
+  fetchGitHubTree: (owner, repo, token, branch, signal) =>
+    discovery.fetchGitHubTree(owner, repo, token, branch, signal),
+  discoverSkillsFromGitHub: (owner, repo, branch, subPath, signal) =>
+    discovery.discoverSkillsFromGitHub(owner, repo, branch, subPath, signal),
 };
 
 configureSkillStoreHost(skillStoreHostPorts);

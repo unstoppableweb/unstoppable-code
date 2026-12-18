@@ -11,6 +11,7 @@ import {
   type WorktreeEffectiveOverrides,
 } from '@canopy/desktop-shared/types';
 import type { WorktreePrStatus } from '@canopy/desktop-shared/types/github';
+import { isHookKeyPaused } from '@canopy/protocol/canopy-core';
 import {
   createProjectHookDescriptor,
   createWorkspaceRootHookDescriptor,
@@ -66,10 +67,11 @@ export function isPrHookActiveForRepo(args: {
   repoId: string | undefined;
   triggerName: string;
 }): boolean {
+  const paused = new Set(args.pausedHookKeys);
   return args.entries.some((entry) => {
     const { hook } = entry;
     if (hook.triggerName !== args.triggerName) return false;
-    if (args.pausedHookKeys.includes(hook.hookKey)) return false;
+    if (isHookKeyPaused(paused, hook.hookKey)) return false;
     if (!args.isMultiRepo) return hook.target === 'project';
     if (args.repoId === WORKSPACE_ROOT_REPO_ID) {
       return hook.target === 'workspace-root';

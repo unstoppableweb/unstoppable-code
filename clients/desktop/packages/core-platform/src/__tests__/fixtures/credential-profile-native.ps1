@@ -1,4 +1,5 @@
-# Shared only by the owned Windows credential test fixtures.
+# Shared only by the owned Windows credential test fixtures and the CI process
+# identity harness launcher (scripts/windows-process-identity-harness.ps1).
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -98,6 +99,14 @@ public static class ProfileCredentialChild {
     Run(user,password,node,command,root,systemRoot,budgetMilliseconds,maximumWaitMilliseconds,root,null);
   }
   public static void Run(string user,string password,string node,string command,string root,string systemRoot,int budgetMilliseconds,int maximumWaitMilliseconds,string temporaryRoot,string hostDiagnostic) {
+    // Private credential fixture material is never inherited by the child.
+    Launch(user,password,node,command,root,"SystemRoot=" + systemRoot + "\0TEMP=" + temporaryRoot + "\0TMP=" + temporaryRoot + "\0\0",budgetMilliseconds,maximumWaitMilliseconds,hostDiagnostic);
+  }
+  // A null block makes CreateProcessWithLogonW build the user's own profile environment, never this host's.
+  public static void RunWithProfileEnvironment(string user,string password,string application,string command,string cwd,int budgetMilliseconds,int maximumWaitMilliseconds,string hostDiagnostic) {
+    Launch(user,password,application,command,cwd,null,budgetMilliseconds,maximumWaitMilliseconds,hostDiagnostic);
+  }
+  static void Launch(string user,string password,string node,string command,string root,string environment,int budgetMilliseconds,int maximumWaitMilliseconds,string hostDiagnostic) {
     if (budgetMilliseconds <= 0 || maximumWaitMilliseconds <= 0) throw new Exception("profile-launch-deadline-exceeded");
     long deadline = clock.ElapsedMilliseconds + budgetMilliseconds;
     var startup = new STARTUPINFO(); startup.cb = Marshal.SizeOf(startup);
@@ -114,17 +123,15 @@ public static class ProfileCredentialChild {
         startup.input = input; startup.output = output; startup.error = output;
         Trace("host-streams:ready");
       }
-      RunProcess(user,password,node,command,root,systemRoot,deadline,maximumWaitMilliseconds,temporaryRoot,ref startup);
+      RunProcess(user,password,node,command,root,environment,deadline,maximumWaitMilliseconds,ref startup);
     } finally {
       if (input != IntPtr.Zero && input != new IntPtr(-1)) CloseHandle(input);
       if (output != IntPtr.Zero && output != new IntPtr(-1)) CloseHandle(output);
       if (hostDiagnostic != null) Trace("host-streams:closed");
     }
   }
-  static void RunProcess(string user,string password,string node,string command,string root,string systemRoot,long deadline,int maximumWaitMilliseconds,string temporaryRoot,ref STARTUPINFO startup) {
+  static void RunProcess(string user,string password,string node,string command,string root,string environment,long deadline,int maximumWaitMilliseconds,ref STARTUPINFO startup) {
     PROCESS_INFORMATION process;
-    // Private credential fixture material is never inherited by the child.
-    string environment = "SystemRoot=" + systemRoot + "\0TEMP=" + temporaryRoot + "\0TMP=" + temporaryRoot + "\0\0";
     Trace("job-create:start");
     IntPtr job = CreateJobObject(IntPtr.Zero,null);
     var limit = new EXTENDED_LIMIT(); limit.basic.flags = 0x2000;

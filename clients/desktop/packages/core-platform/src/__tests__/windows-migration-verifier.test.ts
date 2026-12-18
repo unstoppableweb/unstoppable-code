@@ -126,7 +126,8 @@ async function launch(
   const image = api.captureWindowsMigrationPeer(channel);
   if (!image) throw new Error('No native launcher image');
   const trust = (${trustFixture.toString()})(image);
-  const verifier = createWindowsMigrationVerifier({ trust, capture: api.captureWindowsMigrationPeer });
+  const verifier = createWindowsMigrationVerifier({ trust, capture: api.captureWindowsMigrationPeer,
+    requireCustody: ${JSON.stringify(scenario)} === 'custody' });
   const result = verifier.verifyLauncher(channel);
   // Injected post-launch policy is intentional fixture evidence, not unit T
   // prelaunch package authentication or a signed Canopy release.
@@ -166,7 +167,7 @@ async function launch(
   }
   await channel.write(Buffer.from(JSON.stringify({ admitted, retiredSessions, afterInvalidate, verified: result.verified, reason: result.reason,
     pid: image.identity.pid, creationTime: String(image.identity.creationTime),
-    role: image.role, signing: image.signing.status }) + '\\n'));
+    role: image.role, signing: image.signing.status, custody: image.custody }) + '\\n'));
   image.close();
   await channel.read(AbortSignal.timeout(15000));
   verifier.close(); channel.close();
@@ -273,6 +274,25 @@ suite(
         expect(image.role).toBe('daemon');
         expect(image.parentPid).toBe(process.pid);
         expect(image.signing.status).toBe('valid');
+        // CAN-5865 Unit A: the channel root is hardened; this launcher is not.
+        expect(image.custody).toEqual({
+          localHardened: false,
+          peerHardened: true,
+        });
+        const custodial = createWindowsMigrationVerifier({
+          trust: trustFixture(image),
+          capture: (candidate) =>
+            candidate === channel ? captureWindowsMigrationPeer(channel) : null,
+          requireCustody: true,
+        });
+        try {
+          expect(custodial.verifyDestination(channel)).toEqual({
+            verified: false,
+            reason: 'custody',
+          });
+        } finally {
+          custodial.close();
+        }
         const verifier = createWindowsMigrationVerifier({
           trust: trustFixture(image),
           capture: (candidate) =>
@@ -298,6 +318,15 @@ suite(
       } finally {
         image.close();
       }
+    }, 30000);
+
+    it('reports channel-root custody and refuses an unhardened launcher when custody is required', async () => {
+      const { channel } = await launch(process.execPath, 'custody');
+      expect(await report(channel)).toMatchObject({
+        verified: false,
+        reason: 'custody',
+        custody: { localHardened: true, peerHardened: false },
+      });
     }, 30000);
 
     it('qualifies W3 signed Node through W1/W2/scoped trust, NOT genuine signed-Canopy exact-package admission', async () => {

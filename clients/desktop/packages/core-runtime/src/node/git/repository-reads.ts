@@ -99,6 +99,11 @@ export type GitRepositoryRead =
   /** `ls-remote --symref origin HEAD`, which contacts the remote */
   | {
       readonly kind: 'remote-head';
+      /**
+       * No askpass variable or `core.askPass` helper, on every host; cached
+       * credentials still answer. The Windows branch list and the review
+       * fingerprint (CAN-10349).
+       */
       readonly silent?: true;
       /**
        * CAN-9912: silent on every host, fsmonitor off, no askpass variable or
@@ -116,7 +121,7 @@ export type GitRepositoryRead =
     }
   /** `rev-parse --is-inside-work-tree` */
   | { readonly kind: 'inside-work-tree' }
-  /** The `core.review.get` fingerprint reads (CAN-8939); macOS and Linux only. */
+  /** The `core.review.get` fingerprint reads (CAN-8939; Windows CAN-10349). */
   | GitReviewFingerprintRead
   /** `symbolic-ref --quiet HEAD`: the full ref of the current branch (CAN-6803) */
   | { readonly kind: 'symbolic-head' }
@@ -236,6 +241,12 @@ export class GitRepositoryReadError extends Error {
    * a dropped share). Not Git's answer about the folder (CAN-9912).
    */
   readonly directoryUnentered: boolean;
+  /**
+   * `exit_status` only: Git exited 128 on an untranslated `-C` read because
+   * the folder is not a Git repository (CAN-8418 / CAN-9912), distinct from
+   * dubious ownership, a bad `core.bare`, or an unentered directory.
+   */
+  readonly notGitRepository: boolean;
 
   constructor(
     code: GitIgnoreHostFailureCode,
@@ -243,6 +254,7 @@ export class GitRepositoryReadError extends Error {
       readonly exitCode?: number | null;
       readonly lazyFetchBlocked?: boolean;
       readonly directoryUnentered?: boolean;
+      readonly notGitRepository?: boolean;
       readonly expired?: 'timeout' | 'deadline_exceeded';
     } = {},
   ) {
@@ -255,6 +267,8 @@ export class GitRepositoryReadError extends Error {
     this.expired = code === 'cleanup_unconfirmed' ? detail.expired : undefined;
     this.directoryUnentered =
       code === 'exit_status' && detail.directoryUnentered === true;
+    this.notGitRepository =
+      code === 'exit_status' && detail.notGitRepository === true;
   }
 }
 

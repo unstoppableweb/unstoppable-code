@@ -5701,15 +5701,17 @@ export async function readChatArchivedEntryOfDirectory(
 /**
  * Every committed chat, live and archived, of one storage directory whose
  * scope id is `scopeId` (CAN-9199 B2: an archived container), transcripts
- * included. Read-only through the lease-free committed view: nothing is
- * migrated, leased or repaired. Undefined when the directory is not
- * V2-authoritative. Keeps store construction inside core-runtime (S4).
+ * included; or, with `selection`, only what it selects (CAN-9908: one
+ * archived chat's page). Read-only through the lease-free committed view:
+ * nothing is migrated, leased or repaired. Undefined when the directory is
+ * not V2-authoritative. Keeps store construction inside core-runtime (S4).
  */
 export async function readCommittedChatStateOfDirectory(
   directory: string,
   scopeId: string,
   legacy: LegacyChatScopePaths,
   ownershipRows: readonly StorageOwnershipRow[],
+  selection?: ChatReadSelection,
 ): Promise<CanonicalChatState | undefined> {
   const store = new ChatStorageV2(directory, scopeId, [
     legacy.tabs,
@@ -5717,11 +5719,13 @@ export async function readCommittedChatStateOfDirectory(
     legacy.journal,
   ]);
   if ((await store.authority()) !== 'v2') return undefined;
-  const { live, archive } = await store.indexes();
-  return new ChatStateV2Backend(store, {
+  const backend = new ChatStateV2Backend(store, {
     writerPrincipal: 'daemon',
     ownershipRows,
-  }).committedState({
+  });
+  if (selection) return backend.committedState(selection);
+  const { live, archive } = await store.indexes();
+  return backend.committedState({
     chatIds: [
       ...live.tabs.map((tab) => tab.id),
       ...archive.archived.map((entry) => entry.tab.id),

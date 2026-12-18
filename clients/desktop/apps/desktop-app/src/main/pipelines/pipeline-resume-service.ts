@@ -292,6 +292,8 @@ export async function resumePipelineExecutionFromMain(
       request.repoPath ||
       request.env,
     ),
+    // Where this Resume's replay resolves the run's actions (CAN-9909).
+    request.repoPath === undefined ? {} : { repoPath: request.repoPath },
   );
   return { status: resumeStatusOf(settled.outcome), state: settled.state };
 }

@@ -3,7 +3,10 @@ import type {
   ExecutionSecretRead,
   ExecutionSecretReader,
 } from '../execution-secrets/types';
-import { storedSecretRef } from '../execution-secrets/stored-secret-ref';
+import {
+  ENVIRONMENT_SECRET_RECORD,
+  storedSecretRef,
+} from '../execution-secrets/stored-secret-ref';
 import type { McpServerDiskRepository } from '../catalog/mcp-server-repository';
 import {
   MCP_OAUTH_CLIENT_SECRET_SLOT,
@@ -15,6 +18,7 @@ import {
   type DaemonVaultFamilyRow,
 } from './families';
 import type { VaultFamilyAuthority } from './github-credential-authority';
+import type { UserEnvironmentExecutionSource } from './user-environment-copy';
 
 /** Which family holds each integration token. */
 const INTEGRATION_TOKEN_FAMILIES = Object.freeze({
@@ -38,6 +42,8 @@ export interface DaemonExecutionSecretReaderOptions {
   readonly families?: readonly VaultFamilyExecutionSource[];
   /** `stored-secret` `mcp.server` sources, read from the plaintext server files. */
   readonly mcpServers?: McpServerExecutionSecretFiles;
+  /** `stored-secret` `environment` sources, read from the family's vault copy. */
+  readonly environment?: UserEnvironmentExecutionSource;
 }
 
 async function readFamily(
@@ -77,8 +83,9 @@ async function readMcpServer(
 
 /**
  * The daemon's in-process `ExecutionSecretReader` (CAN-10238, r6 §7.1 part
- * 1), for consumers Lane 3 or Lane 5 hosts in the daemon. Nothing crosses
- * the wire. Each source kind has its own branch:
+ * 1), for consumers hosted in the daemon: Lane 4's pipelines and scripts
+ * (CAN-9910), Lane 3's `harness.spawnEnv` (CAN-9909) and Lane 5. Nothing
+ * crosses the wire. Each source kind has its own branch:
  *
  * - `integration-token`: through the family's authority, so a mirror copy is
  *   fence- and generation-checked per read, as the PAT's resolve is. A
@@ -87,6 +94,10 @@ async function readMcpServer(
  * - `stored-secret` `mcp.server` (CAN-10294): the server's file, read
  *   strictly under the repository's disk lock, with references computed as
  *   main computes them. No vault family holds these.
+ * - `stored-secret` `environment` (CAN-10295): the `user-environment-secrets`
+ *   family's copy, admitted as `families` are. A record other than
+ *   `config` is `missing` with no read, as in main; with no file every
+ *   reference is `missing`, and an unseeded or stale copy throws.
  *
  * Any other source, and every `agent.chat` secret (q-7), is `unsupported`.
  * Each source is read once per call; a blocked copy or damaged file throws,
@@ -104,10 +115,18 @@ export function createDaemonExecutionSecretReader(
     )
       families.set(row.family, authority);
   const { mcpServers } = options;
+  const environment =
+    options.environment?.row.state === 'active' &&
+    options.environment.row.readPurposes.includes(
+      VAULT_FAMILY_EXECUTION_PURPOSE,
+    )
+      ? options.environment
+      : undefined;
   return {
     read: async (bindings, signal): Promise<readonly ExecutionSecretRead[]> => {
       const tokens = new Map<DaemonVaultFamily, Promise<ExecutionSecretRead>>();
       const servers = new Map<string, Promise<ReadonlyMap<string, string>>>();
+      let environmentValues: Promise<ReadonlyMap<string, string>> | undefined;
       const results: ExecutionSecretRead[] = [];
       for (const { source } of bindings) {
         signal.throwIfAborted();
@@ -124,6 +143,24 @@ export function createDaemonExecutionSecretReader(
             tokens.set(family, read);
           }
           results.push(await read);
+          continue;
+        }
+        if (
+          source.kind === 'stored-secret' &&
+          source.family === 'environment' &&
+          environment
+        ) {
+          if (source.record !== ENVIRONMENT_SECRET_RECORD) {
+            results.push({ status: 'missing' });
+            continue;
+          }
+          environmentValues ??= environment.values(signal);
+          const value = (await environmentValues).get(source.ref);
+          results.push(
+            value === undefined
+              ? { status: 'missing' }
+              : { status: 'ok', value },
+          );
           continue;
         }
         if (

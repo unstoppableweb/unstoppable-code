@@ -60,9 +60,11 @@ import { openAgentArtifactNavigation } from './agent-artifact-navigation';
 import { useDisplayedTaskReply } from './displayed-transcript';
 import {
   readCodeChatTurn,
+  readWorkEntryStopped,
   useWorkCardProject,
   type ChatTurnRead,
 } from './work-card-sources';
+import { useBotHeldTask } from '@canopy/ui-app/bots';
 import {
   pollsFast,
   runCardStatus,
@@ -149,6 +151,7 @@ type TaskStateSource =
 /** One read; `unsupported` stops reading, null keeps the last status. */
 async function readTaskTurn(
   source: TaskStateSource,
+  held: boolean,
 ): Promise<ChatTurnRead | 'unsupported' | null> {
   if (source.kind === 'code-chat') return readCodeChatTurn(source);
   const response = await window.api.workEntries.list({
@@ -161,9 +164,18 @@ async function readTaskTurn(
     return response.entries.length === 0 ? 'unsupported' : null;
   }
   const unread = (entry.unreadChats?.length ?? 0) > 0;
+  const active = entry.hasActiveChat === true;
   return {
-    active: entry.hasActiveChat === true,
+    active,
     replyShown: unread || entry.lastMessageAt !== undefined,
+    // Only once no turn runs, as a code chat's tab is read (CAN-10389).
+    stopped:
+      !active &&
+      !held &&
+      (await readWorkEntryStopped({
+        projectId: source.projectId,
+        entryId: source.taskId,
+      })),
     unread,
   };
 }
@@ -185,6 +197,7 @@ function useTaskState(
   source: TaskStateSource | null,
   visible: boolean,
   fast: boolean,
+  held: boolean,
 ): WorkEntryState | null {
   const [state, setState] = useState<WorkEntryState | null>(null);
   const seenActive = useRef(false);
@@ -192,6 +205,9 @@ function useTaskState(
   const reportedFailure = useRef(false);
   const fastRef = useRef(fast);
   fastRef.current = fast;
+  // Held outranks Stopped, so a held card skips the chat read (CAN-10389).
+  const heldRef = useRef(held);
+  heldRef.current = held;
   const key = sourceKey(source);
   const sourceRef = useRef(source);
   sourceRef.current = source;
@@ -216,7 +232,7 @@ function useTaskState(
       );
     };
     const read = (): void => {
-      void readTaskTurn(current)
+      void readTaskTurn(current, heldRef.current)
         .then((turn) => {
           if (cancelled || turn === null) return;
           if (turn === 'unsupported') {
@@ -227,6 +243,7 @@ function useTaskState(
           const next: WorkEntryState = {
             active: turn.active,
             replied: !turn.active && (seenActive.current || turn.replyShown),
+            stopped: !turn.active && turn.stopped === true,
             unread: turn.unread,
           };
           fastRef.current = fastRef.current || turn.active;
@@ -234,6 +251,7 @@ function useTaskState(
             previous !== null &&
             previous.active === next.active &&
             previous.replied === next.replied &&
+            previous.stopped === next.stopped &&
             previous.unread === next.unread
               ? previous
               : next,
@@ -341,14 +359,18 @@ function open(route: WorkOpenRoute): void {
 /**
  * A Task card's turn-state source: a Bot's Task or a Cowork Task reads its
  * Work Entry; a code project's Task or chat reads the chat the receipt
- * named. A worktree or a workflow run has none, and neither has a chat
- * nobody named or a project not yet read.
+ * named, and so does a worktree that names a chat. A bare worktree or a
+ * workflow run has none, and neither has a chat nobody named or a project
+ * not yet read.
  */
 function taskStateSource(
   work: WorkStart,
   project: SidebarItem | undefined,
 ): TaskStateSource | null {
-  if (work.kind === 'workflow-run' || work.kind === 'worktree') return null;
+  if (work.kind === 'workflow-run') return null;
+  // A worktree card reads the chat folded into it (CAN-10391) or named by
+  // its receipt; a bare worktree has none.
+  if (work.kind === 'worktree' && work.chatId === null) return null;
   if (work.taskId === null) return null;
   if (work.botId !== null) {
     return isBotId(work.botId)
@@ -410,10 +432,21 @@ export const WorkStartToolCard = memo(function WorkStartToolCard({
   const signals = useMirrorSignals(statusKey);
   // Polls fast while the card last showed Working or Waiting.
   const lastFast = useRef(false);
+  // CAN-10389: a task held for a free slot reads Waiting with the hourglass.
+  // Held tasks live in the person's projects, so the receipt's project and
+  // task name it.
+  const held = useBotHeldTask(
+    work.kind !== 'workflow-run' &&
+      work.projectId !== null &&
+      work.taskId !== null
+      ? { projectId: work.projectId, taskId: work.taskId }
+      : null,
+  );
   const entryState = useTaskState(
     taskStateSource(work, project),
     onScreen,
     lastFast.current,
+    held !== null,
   );
   const runStatus = useRunStatus(
     work.kind === 'workflow-run' ? work.executionId : null,
@@ -424,7 +457,12 @@ export const WorkStartToolCard = memo(function WorkStartToolCard({
     statusKey === null ? null : { key: statusKey, chatId: work.chatId },
   );
   const resultPosted = reply.posted;
-  const taskStatus = taskCardStatus(signals, entryState, resultPosted);
+  const taskStatus = taskCardStatus(
+    signals,
+    entryState,
+    resultPosted,
+    held !== null,
+  );
   const status: WorkCardStatus =
     (work.kind === 'workflow-run' ? runStatus : taskStatus) ??
     work.receiptStatus;

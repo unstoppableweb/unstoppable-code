@@ -13,6 +13,7 @@ import {
   type HostedClaudeFacts,
 } from './agent-claude-turn-admission';
 import {
+  canopyCancelledError,
   canopyCapabilityUnavailableError,
   canopyInvalidArgumentError,
   canopyUnavailableError,
@@ -652,11 +653,17 @@ class ServingAgentHost {
    * served; it reaches the host the turn runs on and answers with the
    * host's result. A run this worker does not hold running, or whose host
    * ends first, answers `runNotFound`; a silent host times out unavailable.
+   * A call aborted before it is sent never reaches the host; once sent it is
+   * marked dispatched, so a later abort is an unknown outcome (S2b-ii).
    */
   control(
     params: WorkerAgentTurnControlParams,
+    signal?: AbortSignal,
+    markDispatched?: () => void,
   ): Promise<WorkerAgentTurnControlResult> {
     const { turnRunId, control } = params;
+    // Never sent, so nothing was applied.
+    if (signal?.aborted) return Promise.reject(canopyCancelledError());
     const turn = this.running.get(turnRunId);
     if (!turn || turn.terminal || turn.phase !== 'consumed')
       return Promise.reject(turnRunNotFoundError());
@@ -712,7 +719,7 @@ class ServingAgentHost {
       );
       timer.unref?.();
       if (
-        !this.post(turn.host, {
+        this.post(turn.host, {
           protocol: DAEMON_AGENT_HOST_PROTOCOL,
           kind: 'turn.control',
           turnRunId,
@@ -720,6 +727,8 @@ class ServingAgentHost {
           control,
         })
       )
+        markDispatched?.();
+      else
         entry.settle({
           kind: 'turn.control.result',
           turnRunId,
@@ -1589,7 +1598,8 @@ export function createDaemonAgentWorker(
   return {
     turns: {
       run: (params, signal, sink) => serving.run(params, signal, sink),
-      control: (params) => serving.control(params),
+      control: (params, signal, markDispatched) =>
+        serving.control(params, signal, markDispatched),
       steer: (params) => serving.steer(params),
     },
     bindTurn: (params, attempt, signal, sink) =>

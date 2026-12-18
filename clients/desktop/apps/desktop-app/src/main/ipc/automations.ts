@@ -174,6 +174,7 @@ import {
   previewAutomationPipelines,
 } from '../pipelines/automation-pipeline-install';
 import {
+  curatedCatalogContext,
   getCuratedAutomation,
   listCuratedAutomations,
 } from '../automations/curated-automation-catalog';
@@ -953,8 +954,8 @@ export function registerAutomationsHandlers(
     [ListCuratedAutomationsRequest?],
     ListCuratedAutomationsResult
   >(IPC_CHANNELS.automationsCuratedList, async (_event, request = {}) => {
-    await assertCanopyCloudCapability(AUTOMATION_CATALOG_CAPABILITY);
-    return listCuratedAutomations(request);
+    // CAN-9910: one account for the capability check and the read.
+    return listCuratedAutomations(request, await curatedCatalogContext());
   });
 
   registerIpcHandler<[string], CuratedAutomationDetail>(
@@ -963,8 +964,7 @@ export function registerAutomationsHandlers(
       if (!isCuratedCatalogKey(key)) {
         throw new Error('Invalid curated workflow key.');
       }
-      await assertCanopyCloudCapability(AUTOMATION_CATALOG_CAPABILITY);
-      return getCuratedAutomation(key);
+      return getCuratedAutomation(key, await curatedCatalogContext());
     },
   );
 

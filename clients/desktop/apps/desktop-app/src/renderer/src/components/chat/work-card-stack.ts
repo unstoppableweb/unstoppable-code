@@ -85,8 +85,144 @@ export function rowRendersNothing(blocks: readonly DisplayBlock[]): boolean {
   return blocks.every(rendersNothing);
 }
 
-function workCardId(block: DisplayBlock, botsEnabled: boolean): string | null {
+/**
+ * One card per task in a turn (CAN-10391). A Bot that starts code work makes
+ * a worktree, its chat and its first message: three calls that all name one
+ * task. The first card for a task is the *host*; every later work card in
+ * the same turn that names that task is a *guest*: it stays an ordinary tool
+ * row (folding into the turn's steps like any other call), and the host
+ * card shows what the guests added: the chat (so it opens and tracks it),
+ * the first given title, the branch, and Queued when any of them queued.
+ *
+ * `workCardFolds` is the one place this is decided. `TurnGroupRenderer`
+ * computes it once from the turn's own messages and hands it to every
+ * reader through `WorkCardFoldContext`: `ToolCallBlock` (card or tool row),
+ * `workCardStackSlots` and `useWorkStartRows` (guests are not cards).
+ * Workflow runs and work naming no task never fold. Standalone transcript
+ * rows and sub-transcripts get no folds: one card per call, as before.
+ */
+export interface WorkCardFolds {
+  /** Tool use ids of guest calls: shown as tool rows, not cards. */
+  readonly guests: ReadonlySet<string>;
+  /** Each host card's work with its guests merged in, by tool use id. */
+  readonly hosts: ReadonlyMap<string, WorkStart>;
+}
+
+export const NO_WORK_CARD_FOLDS: WorkCardFolds = {
+  guests: new Set(),
+  hosts: new Map(),
+};
+
+function taskKey(work: WorkStart): string | null {
+  if (work.kind === 'workflow-run' || work.taskId === null) return null;
+  if (work.botId !== null) return `bot:${work.botId}:${work.taskId}`;
+  return work.projectId === null
+    ? null
+    : `project:${work.projectId}:${work.taskId}`;
+}
+
+function mergeWork(host: WorkStart, guests: readonly WorkStart[]): WorkStart {
+  const members = [host, ...guests];
+  const given = members.find((work) => work.titleGiven);
+  return {
+    ...host,
+    // A message preview never names a task: without a given title the
+    // host's own fallback (or the worktree's sidebar name) stays.
+    title: given?.title ?? host.title,
+    titleGiven: given !== undefined,
+    chatId: members.find((work) => work.chatId !== null)?.chatId ?? null,
+    branch: members.find((work) => work.branch !== null)?.branch ?? null,
+    receiptStatus: members.some((work) => work.receiptStatus === 'queued')
+      ? 'queued'
+      : 'started',
+  };
+}
+
+/** Hosts and guests among a turn's messages, in block order. */
+export function workCardFolds(
+  messages: readonly DisplayMessage[],
+  botsEnabled: boolean,
+): WorkCardFolds {
+  if (!botsEnabled) return NO_WORK_CARD_FOLDS;
+  const tasks = new Map<
+    string,
+    { hostId: string; host: WorkStart; guests: WorkStart[] }
+  >();
+  const guests = new Set<string>();
+  for (const message of messages) {
+    for (const block of message.blocks) {
+      if (block.type !== 'tool_use') continue;
+      const work = readWorkCardStart(
+        block.toolName,
+        block.input,
+        block.result,
+        botsEnabled,
+      );
+      const key = work === null ? null : taskKey(work);
+      if (work === null || key === null) continue;
+      const task = tasks.get(key);
+      if (task === undefined) {
+        tasks.set(key, { hostId: block.toolUseId, host: work, guests: [] });
+      } else if (task.hostId !== block.toolUseId) {
+        task.guests.push(work);
+        guests.add(block.toolUseId);
+      }
+    }
+  }
+  if (guests.size === 0) return NO_WORK_CARD_FOLDS;
+  const hosts = new Map<string, WorkStart>();
+  for (const task of tasks.values()) {
+    if (task.guests.length > 0)
+      hosts.set(task.hostId, mergeWork(task.host, task.guests));
+  }
+  return { guests, hosts };
+}
+
+/**
+ * The folds for a turn's messages, keyed by their content, so a streaming
+ * delta that changes no card keeps the same object (and the same
+ * `keepsOwnRow` built from it).
+ */
+export function useWorkCardFolds(
+  messages: readonly DisplayMessage[],
+  botsEnabled: boolean,
+): WorkCardFolds {
+  const folds = useMemo(
+    () => workCardFolds(messages, botsEnabled),
+    [messages, botsEnabled],
+  );
+  const signature = useMemo(
+    () => JSON.stringify([[...folds.guests], [...folds.hosts]]),
+    [folds],
+  );
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed by content
+  return useMemo(() => folds, [signature]);
+}
+
+export const WorkCardFoldContext =
+  createContext<WorkCardFolds>(NO_WORK_CARD_FOLDS);
+
+/**
+ * The card a tool call shows given its turn's folds: a guest shows none, a
+ * host shows its merged work.
+ */
+export function foldedWorkCard(
+  toolUseId: string | undefined,
+  work: WorkStart | null,
+  folds: WorkCardFolds,
+): WorkStart | null {
+  if (work === null || toolUseId === undefined) return work;
+  if (folds.guests.has(toolUseId)) return null;
+  return folds.hosts.get(toolUseId) ?? work;
+}
+
+function workCardId(
+  block: DisplayBlock,
+  botsEnabled: boolean,
+  folds: WorkCardFolds,
+): string | null {
   return block.type === 'tool_use' &&
+    !folds.guests.has(block.toolUseId) &&
     readWorkCardStart(
       block.toolName,
       block.input,
@@ -156,6 +292,7 @@ const NO_SLOTS: ReadonlyMap<string, WorkCardStackSlot> = new Map();
 export function workCardStackSlots(
   rows: readonly WorkCardStackRow[],
   botsEnabled: boolean,
+  folds: WorkCardFolds = NO_WORK_CARD_FOLDS,
 ): ReadonlyMap<string, WorkCardStackSlot> {
   if (!botsEnabled) return NO_SLOTS;
   const slots = new Map<string, WorkCardStackSlot>();
@@ -186,7 +323,7 @@ export function workCardStackSlots(
     }
     if (rowRendersNothing(row.blocks)) continue;
     const visible = row.blocks.filter((block) => !rendersNothing(block));
-    const ids = visible.map((block) => workCardId(block, botsEnabled));
+    const ids = visible.map((block) => workCardId(block, botsEnabled, folds));
     const cardsOnly = ids.every((id) => id !== null);
     if (!(cardsOnly && previousRowCardsOnly)) flush();
     ids.forEach((id, index) => {
@@ -214,10 +351,11 @@ export function workCardStackSlots(
 export function useWorkCardStackSlots(
   rows: readonly WorkCardStackRow[],
   botsEnabled: boolean,
+  folds: WorkCardFolds = NO_WORK_CARD_FOLDS,
 ): ReadonlyMap<string, WorkCardStackSlot> {
   const slots = useMemo(
-    () => workCardStackSlots(rows, botsEnabled),
-    [rows, botsEnabled],
+    () => workCardStackSlots(rows, botsEnabled, folds),
+    [rows, botsEnabled, folds],
   );
   const signature = useMemo(() => JSON.stringify([...slots]), [slots]);
   // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed by content

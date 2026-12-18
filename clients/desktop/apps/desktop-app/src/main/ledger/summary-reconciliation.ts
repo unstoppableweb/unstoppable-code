@@ -1,5 +1,5 @@
 import { readdir } from 'node:fs/promises';
-import { LEDGER_RECEIPT_KEYS_MAX } from '@canopy/core-runtime/node/ledger/store/requests';
+import { LEDGER_RECEIPT_KEYS_MAX } from '@canopy/protocol/canopy-core';
 import {
   APP_ADVISOR_PROJECT_ID,
   type WorktreeSummarySnapshot,

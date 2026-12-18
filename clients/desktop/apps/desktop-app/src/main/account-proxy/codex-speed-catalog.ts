@@ -56,7 +56,15 @@ export function parseAccountProxyCodexCatalog(
     const model = parseCodexSpeedCatalogWireModel(entry);
     if (model) models.push(model);
   }
-  return { models, truncated: body.models.length > MAX_MODELS };
+  // An account with a model prefix publishes each model again as
+  // `<prefix>/<model>`, a route to that account alone (CAN-10365); it is the
+  // same model, not another one to list.
+  const slugs = new Set(models.map((model) => model.model));
+  const own = models.filter((model) => {
+    const slash = model.model.indexOf('/');
+    return slash <= 0 || !slugs.has(model.model.slice(slash + 1));
+  });
+  return { models: own, truncated: body.models.length > MAX_MODELS };
 }
 
 /**

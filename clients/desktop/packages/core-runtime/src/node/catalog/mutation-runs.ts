@@ -49,8 +49,11 @@ type KeyedParams = { _meta: { idempotencyKey: string } } & Record<
   unknown
 >;
 
-export interface CatalogMutationRequest<Result extends CanopyJsonValue> {
-  kind: CoreCatalogMutationKind;
+export interface CatalogMutationRequest<
+  Result extends CanopyJsonValue,
+  Kind extends string = CoreCatalogMutationKind,
+> {
+  kind: Kind;
   context: CanopyHandlerContext;
   /** Full params; the fingerprint excludes `_meta`. */
   params: KeyedParams;
@@ -174,7 +177,9 @@ function failure(error: unknown): {
  * recorded outcome, or replays a restart's interruption as a failure. The
  * effect never runs twice for one (caller, kind, key).
  */
-export class CatalogMutationRuns {
+export class CatalogMutationRuns<
+  Kind extends string = CoreCatalogMutationKind,
+> {
   private readonly operations: OperationServicePort;
   /** Terminal outcomes whose ledger write failed, by operation id. */
   private readonly unrecorded = new Map<string, TerminalOutcome>();
@@ -203,7 +208,7 @@ export class CatalogMutationRuns {
 
   /** Runs `effect` at most once per (caller, kind, key) and returns its result. */
   async run<Result extends CanopyJsonValue>(
-    request: CatalogMutationRequest<Result>,
+    request: CatalogMutationRequest<Result, Kind>,
   ): Promise<Result> {
     const admitted = await this.admit(request, request.scope);
     const operationId = admitted.operation.operationId;
@@ -232,7 +237,7 @@ export class CatalogMutationRuns {
   /** Runs the effect once and records its outcome, unless it is unsettled. */
   private attempt<Result extends CanopyJsonValue>(
     operationId: string,
-    request: CatalogMutationRequest<Result>,
+    request: CatalogMutationRequest<Result, Kind>,
     reconcile: boolean,
   ): Promise<Result> {
     const running = (async (): Promise<Result> => {
@@ -355,7 +360,7 @@ export class CatalogMutationRuns {
 
   private async admit(
     request: {
-      kind: CoreCatalogMutationKind;
+      kind: string;
       context: CanopyHandlerContext;
       params: KeyedParams;
       keyReused: () => CanopyOperationError;

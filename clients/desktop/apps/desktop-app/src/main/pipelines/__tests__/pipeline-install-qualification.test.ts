@@ -3052,3 +3052,686 @@ describe('Pipeline advisor snapshot reads IPC daemon routing (CAN-9910 P-Adv)', 
     );
   });
 });
+
+import type * as PipelineWorkerAdapter from '../../canopy-runtime/worker-pipeline-adapter';
+import type * as PipelineRuntimeErrors from '@canopy/core-runtime/runtime/errors';
+import type * as PipelineReadRoute from '../../lib/daemon-pipeline-read-route';
+import type * as PipelineCoreClient from '@canopy/core-client';
+import type * as PipelineCoreClientNode from '@canopy/core-client/node';
+
+// CAN-9913: worker.pipeline.execution.get and .list fail closed for main's
+// windows on a daemon outage; other callers keep the in-process fallback.
+describe('Pipeline execution reads fail closed for windows (CAN-9913)', () => {
+  const localGet = jest.fn();
+  const localList = jest.fn();
+  const getContext = jest.fn();
+  const dial = jest.fn();
+  const query = jest.fn();
+  const isLatched = jest.fn();
+  const noteFallback = jest.fn();
+
+  let createWorkerPipelineAdapter: typeof PipelineWorkerAdapter.createWorkerPipelineAdapter;
+  let CanopyOperationError: typeof PipelineRuntimeErrors.CanopyOperationError;
+  let CanopyClientError: typeof PipelineCoreClient.CanopyClientError;
+  let markUnreachable: typeof PipelineIpcConnection.markUnreachable;
+  let canopyDaemonRefusalError: typeof PipelineCoreClientNode.canopyDaemonRefusalError;
+  let createCanopyDispatcher: typeof PipelineIpcRuntime.createCanopyDispatcher;
+  let readRoute: typeof PipelineReadRoute;
+  let hostPlatform: typeof PipelineIpcPlatform;
+
+  const view = (executionId: string, startedAt: string): unknown => ({
+    execution: { executionId, startedAt },
+  });
+  const local = { execution: null };
+  const localPage = {
+    executions: [view('exec-main', '2026-12-16T10:00:00.000Z')],
+    nextCursor: null,
+  };
+  const daemonPage = {
+    executions: [view('exec-daemon', '2026-12-16T11:00:00.000Z')],
+    nextCursor: null,
+  };
+  const caller = (
+    principalId: string,
+    clientInstanceId: string,
+    interfaceKind: 'desktop' | 'mcp' = 'desktop',
+  ): PipelineProtocolCore.CanopyCallerDescriptor => ({
+    principalId,
+    clientInstanceId,
+    authorityId: 'local-desktop',
+    interfaceKind,
+    grants: [protocol.WORKER_PIPELINE_GRANTS.read],
+  });
+  const WINDOWS = [
+    caller('local-desktop-user', 'electron-web-contents:7'),
+    caller('local-desktop-renderer:main', 'renderer-relay:1'),
+  ];
+  const OTHERS = [
+    caller('remote-device:controller-1', 'remote-bridge:3'),
+    caller('local-desktop-user', 'agent-action:list-runs', 'mcp'),
+  ];
+  const OUTAGES = [
+    'latched',
+    'host_unavailable',
+    'start_failed',
+    'connection_lost',
+    'lapsed',
+    'expired',
+  ] as const;
+  // The daemon's own workflow host failing under the read: windows only, since
+  // other callers get the daemon's typed refusal as before.
+  // A shutting-down daemon answers a code-free unavailable (its dispatcher
+  // closes before the control-plane socket), and the startup handoff leaves
+  // its peer_held / version_skew attach refusals untagged. A read in flight
+  // when the shutdown grace lapses is answered `cancelled`, retry never.
+  const DAEMON_REFUSALS = [
+    'host_spawn',
+    'host_lost',
+    'shutdown',
+    'inflight_shutdown',
+    'lease_moved',
+    'daemon_deadline',
+    'peer_held',
+    'version_skew',
+  ] as const;
+  const WINDOW_OUTAGES = [...OUTAGES, ...DAEMON_REFUSALS] as const;
+  const UNAVAILABLE = {
+    kind: 'unavailable',
+    code: 'worker.pipeline.hostUnavailable',
+    message: 'The background service is unavailable. Try again.',
+    retry: { kind: 'same_request' },
+  };
+
+  /**
+   * The daemon's real answer to a read its dispatcher aborts once the shutdown
+   * grace lapses (dispatcher.ts shutdown), as the wire carries it to main.
+   */
+  async function inFlightShutdown(
+    name: 'worker.pipeline.execution.get' | 'worker.pipeline.execution.list',
+  ): Promise<never> {
+    const hang = (): Promise<never> => new Promise(() => undefined);
+    const definitions = protocol.WORKER_PIPELINE_QUERY_DEFINITIONS;
+    const dispatcher = createCanopyDispatcher({
+      profile: 'worker',
+      definitions: {
+        queries: {
+          'worker.pipeline.execution.get':
+            definitions['worker.pipeline.execution.get'],
+          'worker.pipeline.execution.list':
+            definitions['worker.pipeline.execution.list'],
+        },
+        instructions: {},
+        streams: {},
+      },
+      handlers: {
+        queries: {
+          'worker.pipeline.execution.get': hang,
+          'worker.pipeline.execution.list': hang,
+        },
+        instructions: {},
+        streams: {},
+      },
+      shutdownTimeoutMs: 0,
+    });
+    const options = {
+      caller: caller('local-desktop-user', 'electron-main:pipeline-reads'),
+      metadata: {},
+    };
+    const read =
+      name === 'worker.pipeline.execution.get'
+        ? dispatcher.query(name, { executionId: 'exec-main' }, options)
+        : dispatcher.query(name, {}, options);
+    void dispatcher.shutdown();
+    const error: unknown = await read.then(
+      () => new Error('served'),
+      (rejection: unknown) => rejection,
+    );
+    if (!(error instanceof CanopyOperationError)) throw error;
+    throw new CanopyClientError(error.payload);
+  }
+
+  /** The daemon's own refusal setUp injected last, as the wire carries it. */
+  let injected: { payload: unknown } | null = null;
+
+  function setUp(outage: (typeof WINDOW_OUTAGES)[number] | null): void {
+    injected = null;
+    isLatched.mockReturnValue(outage === 'latched');
+    const session = new AbortController();
+    if (outage === 'host_unavailable')
+      getContext.mockRejectedValueOnce(new Error('no host'));
+    if (outage === 'start_failed')
+      dial.mockRejectedValueOnce(
+        markUnreachable(new Error('dial'), 'start_failed'),
+      );
+    if (outage === 'connection_lost')
+      query.mockImplementationOnce(() => {
+        session.abort();
+        return Promise.reject(new Error('disconnected'));
+      });
+    if (outage === 'lapsed')
+      query.mockRejectedValueOnce(
+        new CanopyOperationError({
+          kind: 'not_found',
+          message:
+            'This operation requires a live client lease on this connection.',
+          retry: { kind: 'never' },
+        }),
+      );
+    // Daemon refusals reach the route as the client's wire error class.
+    if (outage === 'expired')
+      query.mockRejectedValueOnce(
+        new CanopyClientError({
+          kind: 'not_found',
+          message: 'The client lease expired.',
+          retry: { kind: 'never' },
+        }),
+      );
+    if (outage === 'host_spawn' || outage === 'host_lost')
+      query.mockRejectedValueOnce(
+        (injected = new CanopyClientError({
+          kind: 'unavailable',
+          code:
+            outage === 'host_spawn'
+              ? 'worker.pipeline.hostUnavailable'
+              : 'worker.pipeline.hostLost',
+          message: 'The background workflow service could not start.',
+          retry: { kind: 'never' },
+        })),
+      );
+    if (outage === 'shutdown')
+      query.mockRejectedValueOnce(
+        (injected = new CanopyClientError({
+          kind: 'unavailable',
+          message: 'The core is shutting down.',
+          retry: { kind: 'same_request' },
+        })),
+      );
+    if (outage === 'inflight_shutdown')
+      query.mockImplementationOnce(inFlightShutdown);
+    // The control plane fences a read whose lease rebound elsewhere.
+    // The daemon ended the read at a deadline the window did not set.
+    if (outage === 'daemon_deadline')
+      query.mockRejectedValueOnce(
+        (injected = new CanopyClientError({
+          kind: 'deadline_exceeded',
+          message: 'The request deadline passed.',
+          retry: { kind: 'same_request' },
+        })),
+      );
+    if (outage === 'lease_moved')
+      query.mockRejectedValueOnce(
+        (injected = new CanopyClientError({
+          kind: 'failed_precondition',
+          message: readRoute.LEASE_MOVED_MESSAGE,
+          retry: { kind: 'never' },
+        })),
+      );
+    if (outage === 'peer_held' || outage === 'version_skew')
+      dial.mockRejectedValueOnce(
+        (injected = canopyDaemonRefusalError(
+          outage,
+          'The background service cannot serve this app.',
+        )),
+      );
+    dial.mockResolvedValue({ client: { signal: session.signal, query } });
+  }
+
+  async function run(
+    op: 'get' | 'list',
+    who: PipelineProtocolCore.CanopyCallerDescriptor,
+    signal = new AbortController().signal,
+    metadata: { deadlineAt?: string } = {},
+  ): Promise<unknown> {
+    const adapter = createWorkerPipelineAdapter(() =>
+      Promise.resolve(Object.create(null)),
+    );
+    const context = { requestId: 'req-1', caller: who, metadata, signal };
+    return op === 'get'
+      ? await adapter.queries['worker.pipeline.execution.get'](
+          { executionId: 'exec-main' },
+          context,
+        )
+      : await adapter.queries['worker.pipeline.execution.list']({}, context);
+  }
+
+  beforeAll(() => {
+    jest.resetModules();
+    jest.isolateModules(() => {
+      jest.doMock('../../execution-secrets/owner', () => ({
+        getDesktopExecutionSecrets: (): object => ({}),
+      }));
+      const pipelineRuntime = jest.requireActual<object>(
+        '@canopy/core-runtime/node/pipeline',
+      );
+      jest.doMock('@canopy/core-runtime/node/pipeline', () => ({
+        ...pipelineRuntime,
+        createWorkerPipelineHandlers: (): object => ({
+          queries: {
+            'worker.pipeline.execution.get': localGet,
+            'worker.pipeline.execution.list': localList,
+          },
+          instructions: {},
+          streams: {},
+        }),
+      }));
+      jest.doMock('../../canopy-runtime/electron-daemon-access', () => ({
+        getElectronDaemonFilesContext: (): unknown => getContext(),
+        getElectronDaemonConnections: (): object => ({ get: dial }),
+      }));
+      jest.doMock('../../canopy-runtime/electron-daemon-health', () => ({
+        getElectronDaemonHealth: (): object => ({
+          isLatched,
+          noteFallback,
+          setConsumerEnabled: jest.fn(),
+        }),
+      }));
+      // The route never imports the runtime client, so it loads first.
+      const route = jest.requireActual<typeof PipelineReadRoute>(
+        '../../lib/daemon-pipeline-read-route',
+      );
+      readRoute = route;
+      jest.doMock(
+        '../../canopy-runtime/electron-daemon-runtime-client',
+        () => ({
+          DAEMON_DOMAIN_IDS: { pipelineReads: 'core.pipelines.reads' },
+          getDaemonDomainRoute: (): typeof PipelineReadRoute => route,
+        }),
+      );
+      ({ createWorkerPipelineAdapter } = jest.requireActual<
+        typeof PipelineWorkerAdapter
+      >('../../canopy-runtime/worker-pipeline-adapter'));
+      ({ CanopyOperationError } = jest.requireActual<
+        typeof PipelineRuntimeErrors
+      >('@canopy/core-runtime/runtime/errors'));
+      ({ CanopyClientError } = jest.requireActual<typeof PipelineCoreClient>(
+        '@canopy/core-client',
+      ));
+      ({ markUnreachable } = jest.requireActual<typeof PipelineIpcConnection>(
+        '../../canopy-runtime/electron-daemon-connection',
+      ));
+      ({ canopyDaemonRefusalError } = jest.requireActual<
+        typeof PipelineCoreClientNode
+      >('@canopy/core-client/node'));
+      ({ createCanopyDispatcher } = jest.requireActual<
+        typeof PipelineIpcRuntime
+      >('@canopy/core-runtime'));
+      hostPlatform = jest.requireActual<typeof PipelineIpcPlatform>(
+        '@canopy/core-platform',
+      );
+    });
+  });
+
+  beforeEach(() => {
+    for (const mock of [localGet, localList, getContext, dial, query])
+      mock.mockReset();
+    noteFallback.mockReset();
+    isLatched.mockReset();
+    getContext.mockResolvedValue({ authorityId: 'local-desktop' });
+    localGet.mockResolvedValue(local);
+    localList.mockResolvedValue(localPage);
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  afterAll(() => {
+    jest.dontMock('../../execution-secrets/owner');
+    jest.dontMock('@canopy/core-runtime/node/pipeline');
+    jest.dontMock('../../canopy-runtime/electron-daemon-access');
+    jest.dontMock('../../canopy-runtime/electron-daemon-health');
+    jest.dontMock('../../canopy-runtime/electron-daemon-runtime-client');
+  });
+
+  it.each(['darwin', 'linux', 'win32'] as const)(
+    'throws unavailable for a window on every outage on %s and reads nothing in process',
+    async (os) => {
+      jest
+        .spyOn(hostPlatform, 'hostPlatformOperatingSystem')
+        .mockReturnValue(os);
+      for (const op of ['get', 'list'] as const)
+        for (const who of WINDOWS)
+          for (const outage of WINDOW_OUTAGES) {
+            noteFallback.mockClear();
+            setUp(outage);
+            await expect(run(op, who)).rejects.toHaveProperty(
+              'payload',
+              UNAVAILABLE,
+            );
+            expect(localGet).not.toHaveBeenCalled();
+            expect(localList).not.toHaveBeenCalled();
+            const unreachable =
+              outage === 'host_unavailable' ||
+              outage === 'start_failed' ||
+              outage === 'connection_lost';
+            expect(noteFallback.mock.calls).toEqual(
+              unreachable ? [['pipelines', outage]] : [],
+            );
+          }
+    },
+  );
+
+  it('keeps Remote Control and agent callers on the in-process fallback', async () => {
+    jest
+      .spyOn(hostPlatform, 'hostPlatformOperatingSystem')
+      .mockReturnValue('win32');
+    for (const who of OTHERS)
+      for (const outage of OUTAGES) {
+        setUp(outage);
+        await expect(run('get', who)).resolves.toEqual(local);
+        setUp(outage);
+        await expect(run('list', who)).resolves.toEqual(localPage);
+      }
+    expect(localGet).toHaveBeenCalledTimes(OTHERS.length * OUTAGES.length);
+    expect(localList).toHaveBeenCalledTimes(OTHERS.length * OUTAGES.length);
+  });
+
+  it("passes the daemon's own refusal to Remote Control and agent callers", async () => {
+    jest
+      .spyOn(hostPlatform, 'hostPlatformOperatingSystem')
+      .mockReturnValue('win32');
+    for (const op of ['get', 'list'] as const)
+      for (const who of OTHERS)
+        for (const outage of DAEMON_REFUSALS) {
+          setUp(outage);
+          const refusal: unknown = await run(op, who).then(
+            () => null,
+            (error: unknown) => error,
+          );
+          // The daemon's payload unchanged: in flight, the dispatcher's cancel.
+          expect(refusal).toHaveProperty(
+            'payload',
+            injected?.payload ?? {
+              kind: 'cancelled',
+              message: 'The operation was cancelled.',
+              retry: { kind: 'never' },
+            },
+          );
+        }
+    expect(localGet).not.toHaveBeenCalled();
+  });
+
+  it('matches the lease-moved refusal the control plane sends', async () => {
+    // The refusal is code-free, so the route matches its exact text.
+    const source = await readFile(
+      join(
+        __dirname,
+        '../../../../../../packages/core-runtime/src/node/daemon/control-plane.ts',
+      ),
+      'utf8',
+    );
+    expect(source).toContain(`message: '${readRoute.LEASE_MOVED_MESSAGE}'`);
+  });
+
+  it('fails a window closed when the daemon stalls past its wait, leaving shared health alone', async () => {
+    jest
+      .spyOn(hostPlatform, 'hostPlatformOperatingSystem')
+      .mockReturnValue('linux');
+    const stalled = (): Promise<never> => new Promise(() => undefined);
+    jest.useFakeTimers();
+    try {
+      for (const op of ['get', 'list'] as const) {
+        // A setup stalled before its lease.
+        setUp(null);
+        noteFallback.mockClear();
+        dial.mockImplementationOnce(stalled);
+        let answered = expect(run(op, WINDOWS[0])).rejects.toHaveProperty(
+          'payload',
+          UNAVAILABLE,
+        );
+        await jest.advanceTimersByTimeAsync(readRoute.WINDOW_DAEMON_WAIT_MS);
+        await answered;
+        // A read hung on an open session: its own query is cancelled.
+        setUp(null);
+        let sent: AbortSignal | undefined;
+        query.mockImplementationOnce(
+          (
+            _name: string,
+            _params: unknown,
+            options: { signal: AbortSignal },
+          ) => {
+            sent = options.signal;
+            return stalled();
+          },
+        );
+        answered = expect(run(op, WINDOWS[0])).rejects.toHaveProperty(
+          'payload',
+          UNAVAILABLE,
+        );
+        await jest.advanceTimersByTimeAsync(readRoute.WINDOW_DAEMON_WAIT_MS);
+        await answered;
+        expect(sent?.aborted).toBe(true);
+        expect(noteFallback).not.toHaveBeenCalled();
+      }
+      // One shared setup: the window gives up at its wait, Remote Control
+      // waits on and is served, and the expired window read is never sent.
+      setUp(null);
+      let open: (session: unknown) => void = () => undefined;
+      const opening = new Promise((resolve) => {
+        open = resolve;
+      });
+      dial.mockImplementation(() => opening);
+      const asked = query.mock.calls.length;
+      const windowAnswer = expect(
+        run('get', WINDOWS[0]),
+      ).rejects.toHaveProperty('payload', UNAVAILABLE);
+      const remote = run('get', OTHERS[0]);
+      await jest.advanceTimersByTimeAsync(readRoute.WINDOW_DAEMON_WAIT_MS);
+      await windowAnswer;
+      const served = {
+        execution: view('exec-daemon', '2026-12-16T11:00:00.000Z'),
+      };
+      query.mockResolvedValueOnce(served);
+      open({ client: { signal: new AbortController().signal, query } });
+      await expect(remote).resolves.toEqual(served);
+      expect(query).toHaveBeenCalledTimes(asked + 1);
+      expect(noteFallback).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+    expect(localGet).not.toHaveBeenCalled();
+    expect(localList).not.toHaveBeenCalled();
+  });
+
+  it.each(['get', 'list'] as const)(
+    "ends an expired window %s on the daemon at the window's deadline",
+    async (op) => {
+      jest
+        .spyOn(hostPlatform, 'hostPlatformOperatingSystem')
+        .mockReturnValue('darwin');
+      jest.useFakeTimers();
+      const name =
+        op === 'get'
+          ? 'worker.pipeline.execution.get'
+          : 'worker.pipeline.execution.list';
+      let handled: AbortSignal | undefined;
+      const hang = (
+        _params: unknown,
+        context: { signal: AbortSignal },
+      ): Promise<never> => {
+        handled = context.signal;
+        return new Promise<never>(() => undefined);
+      };
+      const definitions = protocol.WORKER_PIPELINE_QUERY_DEFINITIONS;
+      const dispatcher = createCanopyDispatcher({
+        profile: 'worker',
+        definitions: {
+          queries: {
+            'worker.pipeline.execution.get':
+              definitions['worker.pipeline.execution.get'],
+            'worker.pipeline.execution.list':
+              definitions['worker.pipeline.execution.list'],
+          },
+          instructions: {},
+          streams: {},
+        },
+        handlers: {
+          queries: {
+            'worker.pipeline.execution.get': hang,
+            'worker.pipeline.execution.list': hang,
+          },
+          instructions: {},
+          streams: {},
+        },
+        shutdownTimeoutMs: 60_000,
+      });
+      const daemonCaller = caller(
+        'local-desktop-user',
+        'electron-main:pipeline-reads',
+      );
+      try {
+        setUp(null);
+        // The daemon sees only what crosses the wire: params and `_meta`.
+        query.mockImplementationOnce(
+          (_name: string, _params: unknown, options: { metadata?: object }) => {
+            const sent = {
+              caller: daemonCaller,
+              metadata: options.metadata ?? {},
+            };
+            const read =
+              name === 'worker.pipeline.execution.get'
+                ? dispatcher.query(name, { executionId: 'exec-main' }, sent)
+                : dispatcher.query(name, {}, sent);
+            return read.catch((error: unknown) => {
+              throw error instanceof CanopyOperationError
+                ? new CanopyClientError(error.payload)
+                : error;
+            });
+          },
+        );
+        const answered = expect(run(op, WINDOWS[0])).rejects.toHaveProperty(
+          'payload',
+          UNAVAILABLE,
+        );
+        await jest.advanceTimersByTimeAsync(readRoute.WINDOW_DAEMON_WAIT_MS);
+        await answered;
+        expect(handled?.aborted).toBe(true);
+        // Its slot is free: the dispatcher holds no call, so shutdown drains now.
+        let drained = false;
+        void dispatcher.shutdown().then(() => {
+          drained = true;
+        });
+        await jest.advanceTimersByTimeAsync(0);
+        expect(drained).toBe(true);
+      } finally {
+        jest.useRealTimers();
+      }
+      expect(localGet).not.toHaveBeenCalled();
+      expect(localList).not.toHaveBeenCalled();
+    },
+  );
+
+  it("sends the daemon a window caller's earlier deadline", async () => {
+    jest
+      .spyOn(hostPlatform, 'hostPlatformOperatingSystem')
+      .mockReturnValue('win32');
+    const deadlineAt = new Date(Date.now() + 2_000).toISOString();
+    for (const op of ['get', 'list'] as const) {
+      setUp(null);
+      let sent: { metadata?: { deadlineAt?: string } } | undefined;
+      query.mockImplementationOnce(
+        (
+          _name: string,
+          _params: unknown,
+          options: { metadata?: { deadlineAt?: string } },
+        ) => {
+          sent = options;
+          return Promise.resolve(op === 'get' ? local : daemonPage);
+        },
+      );
+      await run(op, WINDOWS[0], new AbortController().signal, { deadlineAt });
+      expect(sent?.metadata?.deadlineAt).toBe(deadlineAt);
+    }
+  });
+
+  it("keeps a window's own cancel as cancelled and reads nothing in process", async () => {
+    jest
+      .spyOn(hostPlatform, 'hostPlatformOperatingSystem')
+      .mockReturnValue('linux');
+    const cancelled = {
+      kind: 'cancelled',
+      message: 'The operation was cancelled.',
+      retry: { kind: 'never' },
+    } as const;
+    for (const op of ['get', 'list'] as const) {
+      const own = new AbortController();
+      setUp(null);
+      // Rejects only once the signal the adapter passed on aborts.
+      query.mockImplementationOnce(
+        (
+          _name: string,
+          _params: unknown,
+          { signal }: { signal: AbortSignal },
+        ) =>
+          new Promise((_resolve, reject) => {
+            signal.addEventListener('abort', () =>
+              reject(new CanopyClientError(cancelled)),
+            );
+            own.abort();
+          }),
+      );
+      await expect(run(op, WINDOWS[0], own.signal)).rejects.toMatchObject({
+        payload: cancelled,
+      });
+    }
+    expect(localGet).not.toHaveBeenCalled();
+    expect(localList).not.toHaveBeenCalled();
+  });
+
+  it('serves a window from the daemon, merges main page and reads a run the daemon lacks in process', async () => {
+    jest
+      .spyOn(hostPlatform, 'hostPlatformOperatingSystem')
+      .mockReturnValue('win32');
+    const [ownWindow] = WINDOWS;
+    const served = {
+      execution: view('exec-daemon', '2026-12-16T11:00:00.000Z'),
+    };
+    setUp(null);
+    query.mockResolvedValueOnce(served);
+    await expect(run('get', ownWindow)).resolves.toEqual(served);
+    expect(localGet).not.toHaveBeenCalled();
+
+    // Main's page waits for the daemon's: nothing local while it is pending.
+    let answer: (page: unknown) => void = () => undefined;
+    query.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+    const asked = query.mock.calls.length;
+    const listed = run('list', ownWindow);
+    for (let turn = 0; turn < 100 && query.mock.calls.length === asked; turn++)
+      await new Promise((resolve) => setImmediate(resolve));
+    expect(query).toHaveBeenCalledTimes(asked + 1);
+    expect(localList).not.toHaveBeenCalled();
+    answer(daemonPage);
+    await expect(listed).resolves.toEqual({
+      executions: [...daemonPage.executions, ...localPage.executions],
+      nextCursor: null,
+    });
+    expect(localList).toHaveBeenCalledTimes(1);
+
+    query.mockRejectedValueOnce(
+      new CanopyOperationError({
+        kind: 'not_found',
+        code: 'worker.pipeline.executionNotFound',
+        message: 'No such run.',
+        retry: { kind: 'never' },
+      }),
+    );
+    await expect(run('get', ownWindow)).resolves.toEqual(local);
+    expect(localGet).toHaveBeenCalledTimes(1);
+
+    const refused = {
+      kind: 'permission_denied',
+      message: 'Refused.',
+      retry: { kind: 'never' },
+    } as const;
+    query.mockRejectedValueOnce(new CanopyOperationError(refused));
+    await expect(run('list', ownWindow)).rejects.toMatchObject({
+      payload: refused,
+    });
+    expect(localList).toHaveBeenCalledTimes(1);
+  });
+});

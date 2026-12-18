@@ -6,6 +6,13 @@ import { promisify } from 'node:util';
 import { OWNED_CHILD_FILE } from '../../supervision/owned-child';
 
 const root = path.resolve(__dirname, '../../../../..');
+let loadedFile = '';
+
+/** The loaded probe's path, for a child that loads it too (CAN-5865 I8). */
+export function ownedChildProbeFile(): string {
+  if (!loadedFile) throw new Error('Owned-child probe is not loaded');
+  return loadedFile;
+}
 
 export async function loadOwnedChildProbe(): Promise<object> {
   let file = process.env.CANOPY_OWNED_CHILD_PROBE;
@@ -31,5 +38,6 @@ export async function loadOwnedChildProbe(): Promise<object> {
   }
   const loaded = { exports: {} };
   process.dlopen(loaded, path.resolve(root, file));
+  loadedFile = path.resolve(root, file);
   return loaded.exports;
 }

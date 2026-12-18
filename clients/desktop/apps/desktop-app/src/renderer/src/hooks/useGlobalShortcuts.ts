@@ -8,6 +8,7 @@ import { useNavigationStore } from '@/stores/navigationStore';
 import { useNavigationHistoryStore } from '@/stores/navigationHistoryStore';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 import { useChatStore } from '@/stores/chatStore';
+import { isMainContentCoveredByLiveShare } from '@/stores/mainContentCover';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 import { useBrowserStore } from '@/stores/browserStore';
 import { useSidebarStore } from '@/stores/sidebarStore';
@@ -428,6 +429,13 @@ export function handleGlobalShortcutKeyDown(
   // Suppress navigation/chat shortcuts while the Settings overlay is open
   // so ⌘1–9, ⌘T, ⌘N, ⌘W don't invisibly mutate state behind the overlay.
   if (navigation.settingsOpen) {
+    return;
+  }
+
+  // Same under an open live share (CAN-10474): the pages under it are
+  // hidden and inert, but this listener is on the window, so ⌘W would close
+  // the viewer's own hidden chat tab while they type in the share.
+  if (isMainContentCoveredByLiveShare()) {
     return;
   }
 

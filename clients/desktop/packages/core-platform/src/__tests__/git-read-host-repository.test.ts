@@ -180,6 +180,43 @@ describe('repository reads', () => {
     },
   );
 
+  // CAN-8418 / CAN-9912: tell Git's own "not a git repository" exit 128 apart
+  // from dubious ownership, unentered -C folders, and non-`-C` (localized) runs.
+  it.each([
+    ['is not a git repo', 'fatal: not a git repository (or any of the parent directories): .git\n', '/work/widget', 128, null, false, true], // prettier-ignore
+    ['has a broken gitfile', 'fatal: gitfile does not point to a valid repository\n', '/work/widget', 128, null, false, true], // prettier-ignore
+    ['reports dubious ownership on a folder named "not a git repository"', "fatal: detected dubious ownership in repository at '/work/not a git repository'\n", '/work/not a git repository', 128, null, false, false], // prettier-ignore
+    ['reports multiline dubious ownership echoing fatal text on line 2', "fatal: detected dubious ownership in repository at '/work/a\nfatal: not a git repository'\n", '/work/a', 128, null, false, false], // prettier-ignore
+    ['reports multiline bad core.bare echoing fatal text on line 2', "fatal: bad boolean config value 'x\nfatal: not a git repository' for 'core.bare'\n", '/work/a', 128, null, false, false], // prettier-ignore
+    ['cannot enter a folder named "not a git repository"', "fatal: cannot change to '/work/not a git repository': Permission denied\n", '/work/not a git repository', 128, null, true, false], // prettier-ignore
+    ['cannot enter a dangling -C symlink', "fatal: cannot change to '/work/dangling': No such file or directory\n", '/work/dangling', 128, null, true, false], // prettier-ignore
+    ['exits with a non-128 status', 'fatal: not a git repository\n', '/work/widget', 1, null, false, false], // prettier-ignore
+    ['is killed by a signal', 'fatal: not a git repository\n', '/work/widget', null, 'SIGTERM', false, false], // prettier-ignore
+    ['names no -C folder', 'fatal: not a git repository\n', undefined, 128, null, false, false], // prettier-ignore
+  ] as const)(
+    'reports notGitRepository when Git %s',
+    async (_, stderr, directory, code, signal, unentered, notRepo) => {
+      const world = macWorld({
+        repository: {
+          'git-dir': { ...output('', code ?? 0), code, signal, stderr },
+        },
+      });
+      const error = await failure(
+        read(fakeHost(world), {
+          kind: 'git-dir',
+          ...(directory === undefined ? {} : { directory }),
+        }),
+      );
+      expect(error).toBeInstanceOf(GitRepositoryReadError);
+      expect(error).toMatchObject({
+        code: 'exit_status',
+        exitCode: code,
+        directoryUnentered: unentered,
+        notGitRepository: notRepo,
+      });
+    },
+  );
+
   it("keeps an absent object's exit code 1 and nothing else of Git's output", async () => {
     const world = macWorld({
       repository: { 'git-object-exists': { ...output('', 1), stderr: 'fatal: x' } }, // prettier-ignore

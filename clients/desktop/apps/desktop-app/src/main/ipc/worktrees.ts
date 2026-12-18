@@ -349,6 +349,15 @@ export function registerWorktreeHandlers(
         workspaceId: request.projectId,
         source: 'single_repo',
       });
+      // CAN-10290 S2b: a Bot's create that now waits with no first message
+      // says so, so its window holds back the prompt (main holds it).
+      if (
+        relayed &&
+        (await (
+          await import('../bots/bot-work-limit')
+        ).botHoldOf(request.projectId, response.id))
+      )
+        return { ...response, botHold: true };
       return response;
     },
   );

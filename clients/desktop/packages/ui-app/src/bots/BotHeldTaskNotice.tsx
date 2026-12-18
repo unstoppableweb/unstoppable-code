@@ -2,6 +2,8 @@
 
 import type { JSX } from 'react';
 import { Notice, NoticeButton } from '@canopy/ui-shared/primitives/Notice';
+import { QueuedMessageBubble } from '@canopy/ui-shared/components/chat';
+import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { BOT_HELD_TASK_COPY } from './bots-copy';
 
 export interface BotHeldTaskNoticeProps {
@@ -48,20 +50,20 @@ export function BotHeldTaskNotice({
 }
 
 /**
- * A held task's quiet row status (CAN-10290): the word Waiting in the row's
- * supporting ink. No icon, no red.
+ * A held task's first message, greyed as queued in its chat until a slot
+ * frees (CAN-10389). It takes the empty chat's place, so the chat reads as
+ * waiting to start rather than empty. Display only: main sends it.
  */
-export function BotHeldTaskStatus({
-  testId = 'bot-held-task-status',
+export function BotHeldTaskQueuedMessage({
+  text,
+  testId = 'bot-held-task-queued-message',
 }: {
+  readonly text: string;
   readonly testId?: string;
 }): JSX.Element {
   return (
-    <span
-      className="shrink-0 whitespace-nowrap text-xs fg-tertiary"
-      data-testid={testId}
-    >
-      {BOT_HELD_TASK_COPY.status}
-    </span>
+    <div className={REPLAY_BLOCK_CLASS} data-testid={testId}>
+      <QueuedMessageBubble message={{ id: testId, text }} />
+    </div>
   );
 }

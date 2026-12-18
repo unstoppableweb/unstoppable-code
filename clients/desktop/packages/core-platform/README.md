@@ -90,7 +90,48 @@ handle and verifies a native ACL/identity receipt; unavailable native checks
 return `unverifiable`. Windows verifies current-user ownership and the
 DACL without repairing it. SYSTEM and Administrators are permitted privileged
 trustees. Unsupported ACL forms, unavailable identity and read failures fail
-closed. Elevated files owned by Administrators are refused. Every refusal
+closed. A path owned by Administrators, which is what an elevated run on
+Windows Server creates by default, is refused with the cause
+`elevated_default_owner` when the owner is its only fault; with a null DACL
+or an entry for another account it stays `foreign_owner`, the cause for any
+other owner but the user, so the shared-folder warning still shows.
+The app, the CLI and the daemon prevent new ones at start (CAN-10357):
+`default-owner.ts` makes the token user the default owner through the
+owned-child addon's `ensureUserDefaultOwner`, so their files and their
+children's files are the user's even when an administrator runs them elevated
+on Windows Server. It never throws; when it fails the check still refuses.
+
+The check never repairs an owner. Paths that an older version created while
+running elevated on Windows Server stay owned by Administrators and are still
+refused, so the background service does not start. When the app's own checks
+refuse one (the data root and `runtime/` before launch, the descriptor and
+token before attaching), `main.log` records `elevated_default_owner`; a
+refusal inside the daemon shows only as a failed start. The fix is a one-time
+change of owner, run from an elevated Windows PowerShell as the user who runs
+the app. It gives the user only what Administrators own, so another account's
+object is still refused, and it skips reparse points without following them:
+
+```powershell
+$root = "<data root>"
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$pending = [Collections.Generic.Stack[IO.FileSystemInfo]]::new()
+$pending.Push((Get-Item -LiteralPath $root -Force -ErrorAction Stop))
+while ($pending.Count) {
+  $item = $pending.Pop()
+  if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+  $acl = Get-Acl -LiteralPath $item.FullName
+  if ($acl -and $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544') {
+    icacls.exe $item.FullName /setowner "*$me" > $null
+    if ($LASTEXITCODE) { Write-Warning "Owner unchanged: $($item.FullName)" }
+  }
+  if ($item -is [IO.DirectoryInfo]) { Get-ChildItem -LiteralPath $item.FullName -Force | ForEach-Object { $pending.Push($_) } }
+}
+```
+
+`<data root>` is the build's compiled root under the user profile, for example
+`$env:USERPROFILE\.canopy` for stable Canopy (every build and brand:
+[desktop persistence](../../docs/desktop-persistence.md)). Secure storage
+nests under each root, so the walk covers it. Every refusal
 also carries a closed `cause` (such as `foreign_trustee`, `foreign_owner` or
 `unverifiable`) that diagnostics may report; its `reason` text can name a path
 or SID and stays out of telemetry and shared logs.

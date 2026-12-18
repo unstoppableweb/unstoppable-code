@@ -65,6 +65,8 @@ import { refreshPrivateMemoryRows } from '@/lib/privateMemory';
 export interface SidebarWorkspacesModel {
   setupDialog?: ReactNode;
   placeholderRows: SidebarOrgProjectPlaceholder[];
+  /** The organization catalog could not be read; see the placeholders hook. */
+  catalogUnavailable: boolean;
   linkedPersonalWorkspaceIds: readonly string[];
   startPlaceholderSetup: (
     projectId: string,
@@ -301,10 +303,6 @@ export function useSidebarWorkspaces(): SidebarWorkspacesModel {
   // the chat page's own `initialize()` has ever run, so without this the
   // active cowork project's Work Entries are simply absent — and the Chats
   // section renders an empty body under a live header.
-  //
-  // It lived in `SidebarWorkspacesSection` until the shared surface started
-  // rendering the same rows, at which point the flag path mounted the rows
-  // without the effects that feed them.
   const chatProjectsLoaded = useStandaloneChatStore(
     (state) => state.chatProjectsLoaded,
   );
@@ -490,6 +488,7 @@ export function useSidebarWorkspaces(): SidebarWorkspacesModel {
   const {
     setupDialog,
     placeholderRows,
+    catalogUnavailable,
     linkedPersonalWorkspaceIds,
     linkedProjectIds,
     linksResolvedOrganizationId,
@@ -872,6 +871,7 @@ export function useSidebarWorkspaces(): SidebarWorkspacesModel {
   return {
     setupDialog,
     placeholderRows,
+    catalogUnavailable,
     linkedPersonalWorkspaceIds,
     startPlaceholderSetup,
     cancelPlaceholderSetup,

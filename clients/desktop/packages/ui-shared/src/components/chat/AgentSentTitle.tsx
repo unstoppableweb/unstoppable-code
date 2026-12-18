@@ -98,18 +98,22 @@ function agentSentSenderInReceivingContext(
 }
 
 /**
- * The name a foreign sender shows when its live Bot is not resolved. The
- * sender context captures the Orchestrator label for every Bot sender, so a
- * Bot may show its captured label only when it is Orchestrator; any other
- * unresolved Bot is "Unknown Bot", never another Bot's name. A project shows
- * its captured label. Captured labels are display text only, never authority.
+ * The name a foreign sender shows when its live Bot is not resolved. A Bot
+ * shows the name captured with the message (CAN-10391), so a deleted Bot
+ * keeps its own name. The sender context captures the Orchestrator label as
+ * every Bot's `projectLabel`, so without a captured name a Bot may show that
+ * label only when it is Orchestrator; any other unresolved Bot is
+ * "Unknown Bot", never another Bot's name. A project shows its captured
+ * label. Captured labels are display text only, never authority.
  */
 function agentSentCapturedSenderName(
   sender: ChatAgentSentChatSender,
-  projectLabel: string,
+  agentSent: ChatAgentSentInfo,
 ): string {
-  const label = projectLabel.trim();
+  const label = agentSent.projectLabel.trim();
   if (sender.kind === 'bot') {
+    const botName = agentSent.botName?.trim() ?? '';
+    if (botName !== '') return botName;
     return sender.botId === APP_ADVISOR_BOT_ID && label !== ''
       ? label
       : 'Unknown Bot';
@@ -239,7 +243,7 @@ function ChatAgentSentTitle({
             className={`min-w-0 truncate ${REPLAY_MASK_CLASS}${inline ? '' : ' font-normal fg-tertiary'}`}
           >
             {sender.kind === 'bot'
-              ? agentSentCapturedSenderName(sender, agentSent.projectLabel)
+              ? agentSentCapturedSenderName(sender, agentSent)
               : agentSent.projectLabel}
           </span>
         </>
@@ -398,7 +402,7 @@ function chatAgentSentFromLineSender(
           : 'Project',
     name: sameContext
       ? chatTitle || 'Untitled chat'
-      : agentSentCapturedSenderName(sender, agentSent.projectLabel),
+      : agentSentCapturedSenderName(sender, agentSent),
     tooltip: sameContext ? '' : chatTitle,
   };
 }

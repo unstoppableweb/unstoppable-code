@@ -83,6 +83,12 @@ import {
   CORE_MEMORY_SNAPSHOT_RESTORE_CALLER_GRANTS,
   createDaemonMemorySnapshotRestoreModule,
 } from '../../../core-daemon/src/memory-snapshot-restore-module';
+import { daemonMemoryConsolidationShared } from '../../../core-daemon/src/memory-consolidation-run';
+import {
+  beginLocalMemoryConsolidationRun,
+  endLocalMemoryConsolidationRun,
+  isLocalMemoryConsolidationRunning,
+} from '@canopy/memory-store/sync/consolidation-run-tracker';
 import type { LocalMemoryClient } from '@canopy/app-core/local-memory';
 import type { CoreWorkspaceReadsLoader } from '@canopy/core-runtime/node/workspace/core-workspace-read-module';
 import type { CoreWorkspaceReadHandlers } from '@canopy/core-runtime/node/workspace/core-workspace-read-handlers';
@@ -1460,6 +1466,80 @@ posix('the daemon memory snapshot restore (CAN-9910 M2a)', () => {
       await wsRuntime.shutdown('test');
     }
   });
+
+  // CAN-9910 MS(b): the daemon's consolidation tracker, its sync engine's
+  // first enable and its snapshot restore take one run registry, so one
+  // scope never runs two of them at once.
+  it('runs one consolidate, rebuild, restore or first enable of a scope at a time', async () => {
+    const memDir = join(dataRoot, 'memory');
+    await mkdir(join(memDir, 'topics'), { recursive: true });
+    await writeFile(join(memDir, 'MEMORY.md'), '# Current Memory\n');
+    await seedSnapshotFixture(memDir, VALID_SNAPSHOT_ID);
+    const expectedRevision = memoryReplacementRevision(
+      await listMemoryReplacementFiles(memDir, dataRoot),
+    );
+    const restore = (key: string): Promise<unknown> =>
+      runtime.dispatcher.instruction(
+        'core.memory.snapshot.restore',
+        {
+          target: { scope: 'user' },
+          snapshotId: VALID_SNAPSHOT_ID,
+          expectedRevision,
+          _meta: { idempotencyKey: key },
+        },
+        { caller: RESTORE_CALLER, metadata: { idempotencyKey: key } },
+      );
+    const busy = {
+      status: 'skipped',
+      reason: 'already-running',
+      previousSnapshotId: null,
+    };
+    const { runTracker } = daemonMemoryConsolidationShared({
+      resolveScope: () => null,
+      consolidate: () => Promise.reject(new Error('not used')),
+    });
+
+    // A first enable holds the scope: no consolidate and no restore.
+    expect(beginLocalMemoryConsolidationRun(memDir, 'first_enable')).toBe(true);
+    try {
+      expect(runTracker.isRunning(memDir)).toBe(true);
+      expect(runTracker.begin(memDir, 'consolidation')).toBe(false);
+      await expect(restore('ms-b-first-enable')).resolves.toEqual(busy);
+    } finally {
+      endLocalMemoryConsolidationRun(memDir);
+    }
+
+    // A rebuild holds it: no first enable and no restore.
+    expect(runTracker.begin(memDir, 'rebuild')).toBe(true);
+    try {
+      expect(runTracker.isRebuilding(memDir)).toBe(true);
+      expect(beginLocalMemoryConsolidationRun(memDir, 'first_enable')).toBe(
+        false,
+      );
+      await expect(restore('ms-b-rebuild')).resolves.toEqual(busy);
+    } finally {
+      runTracker.end(memDir);
+    }
+    expect(await readFile(join(memDir, 'MEMORY.md'), 'utf8')).toBe(
+      '# Current Memory\n',
+    );
+
+    // Two restores at once: one restores, the other finds the scope held.
+    const results = await Promise.all([
+      restore('ms-b-restore-a'),
+      restore('ms-b-restore-b'),
+    ]);
+    expect(results).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ status: 'restored', reason: null }),
+        busy,
+      ]),
+    );
+    expect(isLocalMemoryConsolidationRunning(memDir)).toBe(false);
+    expect(await readFile(join(memDir, 'MEMORY.md'), 'utf8')).toBe(
+      '# Snapshot Memory\n',
+    );
+  });
 });
 
 // D6 disposition coverage: verifies that the operation each IPC channel
@@ -2830,6 +2910,8 @@ describe('memory Explorer fails closed on a daemon outage for local windows (CAN
     let register: typeof LocalMemoryIpc.registerLocalMemoryHandlers;
     let channels: typeof DesktopSharedTypes.IPC_CHANNELS;
     let isolated: {
+      beginLocalMemoryConsolidationRun: typeof beginLocalMemoryConsolidationRun;
+      endLocalMemoryConsolidationRun: typeof endLocalMemoryConsolidationRun;
       isLocalMemoryConsolidationRunning: (dir: string) => boolean;
       markUnreachable: typeof markUnreachable;
       CanopyClientError: typeof CanopyClientError;
@@ -3146,6 +3228,68 @@ describe('memory Explorer fails closed on a daemon outage for local windows (CAN
         );
         expect(mockInstruction).not.toHaveBeenCalled();
         nothingInProcess();
+      },
+    );
+
+    it.each(consolidation)(
+      'busy %s answers a bridge from daemon status and refuses a latched outage without reading in main',
+      async (channel) => {
+        mockIpcBridgeSender.mockReturnValue('device-1');
+        expect(isolated.beginLocalMemoryConsolidationRun(scopeDir)).toBe(true);
+        try {
+          session();
+          const status = { running: true, pendingNotes: 2 };
+          mockQuery.mockResolvedValue(status);
+          await expect(invoke(channel)).resolves.toMatchObject(
+            channel === 'localMemoryConsolidate'
+              ? status
+              : { rebuild: { reason: 'already-running' }, status },
+          );
+          expect(mockQuery).toHaveBeenCalledWith(
+            'core.memory.consolidation.status.get',
+            { target: { scope: 'user' } },
+          );
+          mockLatched = true;
+          expect(
+            decodeIpcAppError(await ipcRejection(channel))?.operationFailure,
+          ).toEqual({ status: 'unavailable', retry: { kind: 'never' } });
+          expect(mockQuery).toHaveBeenCalledTimes(1);
+          expect(mockInstruction).not.toHaveBeenCalled();
+          expect(isolated.isLocalMemoryConsolidationRunning(scopeDir)).toBe(
+            true,
+          );
+          nothingInProcess();
+        } finally {
+          isolated.endLocalMemoryConsolidationRun(scopeDir);
+        }
+      },
+    );
+
+    it.each(consolidation)(
+      'busy %s refuses an older peer with no status operation without reading in main',
+      async (channel) => {
+        expect(isolated.beginLocalMemoryConsolidationRun(scopeDir)).toBe(true);
+        try {
+          session();
+          mockQuery.mockRejectedValue(
+            new isolated.CanopyClientError({
+              kind: 'capability_unavailable',
+              message: 'core.memory.consolidation.status.get is not offered',
+              retry: { kind: 'never' },
+            }),
+          );
+          expect(
+            decodeIpcAppError(await ipcRejection(channel))?.operationFailure,
+          ).toEqual({ status: 'unavailable', retry: { kind: 'never' } });
+          expect(mockQuery).toHaveBeenCalledTimes(1);
+          expect(mockInstruction).not.toHaveBeenCalled();
+          expect(isolated.isLocalMemoryConsolidationRunning(scopeDir)).toBe(
+            true,
+          );
+          nothingInProcess();
+        } finally {
+          isolated.endLocalMemoryConsolidationRun(scopeDir);
+        }
       },
     );
 

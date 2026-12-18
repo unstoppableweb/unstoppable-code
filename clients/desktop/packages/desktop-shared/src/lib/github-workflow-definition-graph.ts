@@ -3,10 +3,16 @@ import type {
   GitHubWorkflowDefinitionGraph,
   GitHubWorkflowGraphJob,
 } from '../types/github-watchers';
+import {
+  MAX_GITHUB_WORKFLOW_GRAPH_JOBS,
+  MAX_GITHUB_WORKFLOW_GRAPH_NAMES,
+} from '@canopy/protocol/github-workflows';
+export {
+  MAX_GITHUB_WORKFLOW_GRAPH_JOBS,
+  MAX_GITHUB_WORKFLOW_GRAPH_NAMES,
+} from '@canopy/protocol/github-workflows';
 
 /** Upper bounds for a persisted definition graph; larger graphs are dropped. */
-export const MAX_GITHUB_WORKFLOW_GRAPH_JOBS = 200;
-export const MAX_GITHUB_WORKFLOW_GRAPH_NAMES = 500;
 export const MAX_GITHUB_WORKFLOW_GRAPH_NAME_LENGTH = 200;
 /** Reusable workflows read for one run; extra `uses:` jobs collapse to one node. */
 export const MAX_GITHUB_WORKFLOW_CALLED_FILES = 10;

@@ -15,25 +15,24 @@ import {
   WorkspaceIndexUnreadableError,
 } from './sidebar-items';
 import { IdentifierValidationError, validateId } from './validation';
-import {
-  WorkspaceMetadataRefusedError,
-  type WorkspaceMetadataPatch,
-  type WorkspaceMetadataUpdateRequest,
+import { WorkspaceMetadataRefusedError } from '@canopy/core-runtime/node/w5/workspace-metadata/metadata';
+import type {
+  WorkspaceMetadataPatch,
+  WorkspaceMetadataUpdateRequest,
 } from './workspace-metadata';
 import {
   readWorkspaceConfigDetailed,
   readWorkspaceWorktreesDetailed,
   WorktreeRegistryUnreadableError,
 } from './workspace-persistence';
-import { applyWorktreeListUpdate } from './workspace-record-decision-port';
 import {
   diffWorktreePipelineResultsSeen,
   type WorktreePipelineResultsSeenChange,
 } from './worktree-pipeline-results-seen';
 import {
-  updateWorktree,
   WorktreeUpdateRefusedError,
   type WorktreeMetadataPatch,
+  type WorktreeUpdateRequest,
 } from './worktree-update';
 
 export interface SidebarSaveRequest {
@@ -55,13 +54,18 @@ export interface SidebarSaveRequest {
    */
   saveWorkspaceOrder: (workspaceOrder: readonly string[]) => Promise<unknown>;
   /**
-   * Each worktree's patch: the IPC projection of the registered
-   * `core.worktree.update` (W7b-1b); defaults to the in-process command.
-   * The save never reads its outcome.
+   * Each worktree's patch (`core.worktree.update`). The save never reads its
+   * outcome.
    */
-  updateWorktree?: (
-    request: Parameters<typeof updateWorktree>[0],
-  ) => Promise<unknown>;
+  updateWorktree: (request: WorktreeUpdateRequest) => Promise<unknown>;
+  /** Daemon-only `core.worktree.pipelineResults.markSeen` (CAN-9912). */
+  markPipelineResultsSeen: (request: {
+    workspaceId: string;
+    worktreeId: string;
+    expectedCreatedAt: string;
+    seen: readonly string[];
+    unseen: readonly string[];
+  }) => Promise<{ newlySeen: readonly string[] }>;
 }
 
 export type SidebarSaveRefusal = 'invalid-request' | 'index-unavailable';
@@ -199,9 +203,10 @@ export interface SidebarPipelineResultsSeenRequest {
   worktreeId: string;
   createdAt: string;
   change: WorktreePipelineResultsSeenChange;
+  markPipelineResultsSeen: SidebarSaveRequest['markPipelineResultsSeen'];
 }
 
-/** Applies only the seen/unseen delta to the same incarnation under its lock. */
+/** Applies only the seen/unseen delta to the same incarnation on the daemon. */
 export async function recordSidebarPipelineResultsSeen(
   request: SidebarPipelineResultsSeenRequest,
 ): Promise<void> {
@@ -212,22 +217,17 @@ export async function recordSidebarPipelineResultsSeen(
     );
   validateId(request.workspaceId, 'workspaceId');
   validateId(request.worktreeId, 'worktreeId');
-  const { newlySeen } = await applyWorktreeListUpdate(
-    request.workspaceId,
-    {
-      kind: 'pipelineResults.markSeen',
-      worktree: { uuid: request.worktreeId, createdAt: request.createdAt },
-      seen: request.change.seen,
-      unseen: request.change.unseen,
-    },
-    { requireAuthoritativeRead: true, requireExistingList: true },
-  );
+  const { newlySeen } = await request.markPipelineResultsSeen({
+    workspaceId: request.workspaceId,
+    worktreeId: request.worktreeId,
+    expectedCreatedAt: request.createdAt,
+    seen: request.change.seen,
+    unseen: request.change.unseen,
+  });
   if (newlySeen.length)
-    markForeignPipelineResultsSeen(
-      request.workspaceId,
-      request.worktreeId,
-      newlySeen,
-    );
+    markForeignPipelineResultsSeen(request.workspaceId, request.worktreeId, [
+      ...newlySeen,
+    ]);
 }
 
 /**
@@ -334,7 +334,7 @@ export async function saveSidebarItems(
           if (previous) {
             const patch = worktreePatch(worktree, previous, stored);
             if (Object.keys(patch).length)
-              await (request.updateWorktree ?? updateWorktree)({
+              await request.updateWorktree({
                 workspaceId: incoming.id,
                 worktreeId: worktree.uuid,
                 expectedCreatedAt: worktree.createdAt,
@@ -353,6 +353,7 @@ export async function saveSidebarItems(
               worktreeId: worktree.uuid,
               createdAt: worktree.createdAt,
               change,
+              markPipelineResultsSeen: request.markPipelineResultsSeen,
             });
         }
       } catch (error) {

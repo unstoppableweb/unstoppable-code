@@ -18,7 +18,6 @@ import { isApprovalMode } from '@canopy/desktop-shared/lib/approval-engine';
 import { isChatInterfaceMode } from '@canopy/desktop-shared/node/preferences/field-normalizers';
 import {
   buildShareablePluginDisplay,
-  getExecutionHarnessForModel,
   requireProviderForModel,
   IPC_CHANNELS,
   isTerminalBackedInterfaceMode,
@@ -94,6 +93,7 @@ import { notifyCanonicalChatStarted } from '../services/active-chat-input';
 import { resolveConfiguredPrompt } from './configured-prompt-resolution';
 import { buildSubmittedMessageText } from './chat-submitted-message';
 import { resolveWorktreeCwd } from './resolve-worktree';
+import { resolveFreshPinHarness } from '../models/fresh-pin-harness';
 
 import { validateId } from './validation';
 import { getHookChatClaims, getHookQueue } from './hook-initiated-work';
@@ -850,7 +850,9 @@ async function prepareHookChatLaunch(args: {
   }
 
   const providerType = requireProviderForModel(model);
-  const executionHarness = getExecutionHarnessForModel(model);
+  const executionHarness = resolveFreshPinHarness(model, {
+    intent: 'hook-launch',
+  });
   if (!executionHarness) {
     throw new Error(
       `No execution harness is available for hook chat model "${model}"`,
@@ -1732,7 +1734,9 @@ export async function updateQueuedHookChatModel(args: {
     const requestSequence = queuedEntry.latestModelUpdateSequence + 1;
     queuedEntry.latestModelUpdateSequence = requestSequence;
     const nextProviderType = requireProviderForModel(args.model);
-    const nextExecutionHarness = getExecutionHarnessForModel(args.model);
+    const nextExecutionHarness = resolveFreshPinHarness(args.model, {
+      intent: 'hook-queue-model-change',
+    });
     if (!nextExecutionHarness) {
       throw new Error(
         `No execution harness is available for hook chat model "${args.model}"`,

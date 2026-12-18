@@ -1026,6 +1026,7 @@ const mockHoldLocalSendForWorktreeSetup = jest.fn(
   },
 );
 const mockAnswerPendingQuestion = jest.fn().mockResolvedValue(false);
+const mockRememberContinuationSummary = jest.fn();
 const mockEnsureChatForTrustedSend = jest.fn().mockResolvedValue(undefined);
 const mockCommitAutomationStartBanner = jest.fn().mockResolvedValue(undefined);
 const mockRepairAcceptedUserPrompt = jest.fn().mockResolvedValue(undefined);
@@ -1196,7 +1197,9 @@ jest.mock('../services/chat-state-service', () => ({
     commitTurnOverrideModelFor: (): Promise<void> => Promise.resolve(),
     // The continuation summary memo (CAN-9101) is the service's own state.
     beginContinuationSummary: (): number => 1,
-    rememberContinuationSummary: (): void => undefined,
+    get rememberContinuationSummary() {
+      return mockRememberContinuationSummary;
+    },
     get consumeTranscript() {
       return mockConsumeTranscript;
     },
@@ -1745,6 +1748,7 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
       // The summary runs, on this computer's transcript, never the caller's text.
       expect(generate).toHaveBeenCalledTimes(1);
       expect(generate.mock.calls[0]?.[0]).not.toContain('made up');
+      expect(mockRememberContinuationSummary).toHaveBeenCalledTimes(1);
       // Once that computer is unpaired, no summary runs for it.
       mockRemoteSenders.set(4242, () => false);
       generate.mockClear();
@@ -1758,6 +1762,28 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
     } finally {
       mockRemoteSenders.delete(4242);
     }
+  });
+
+  it("summarizes a chat over a gateway's size limit from its own transcript text (CAN-10317)", async () => {
+    const utils =
+      await import('@canopy/desktop-shared/node/agent/session/utils');
+    const generate = jest.mocked(utils.generateHandoffSummary);
+    generate.mockClear();
+    await getHandler(IPC_CHANNELS.chatGenerateHandoffSummary)(
+      { sender: { id: 1 } },
+      {
+        projectId: 'proj-1',
+        worktreeId: 'wt-1',
+        chatId: 'chat-1',
+        kind: 'oversized-chat',
+        conversationText: 'User: text the caller made up',
+      },
+    );
+    // The bounded text main reads from the transcript, never the caller's.
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect(generate.mock.calls[0]?.[0]).not.toContain('made up');
+    // Its summary is never remembered for a later continuation fork.
+    expect(mockRememberContinuationSummary).not.toHaveBeenCalled();
   });
 
   beforeEach(() => {
@@ -11306,6 +11332,76 @@ describe('the Ollama IPC handlers on core-daemon (CAN-9909 P1)', () => {
       expect(mockOllamaDaemon.preferences.port).toBe(11534);
     } finally {
       fetchProbe.mockRestore();
+    }
+  });
+
+  it('forwards ollama:set-configuration and ollama:redetect-installation and ends sessions only on the daemon item (CAN-9909)', async () => {
+    const sessions = await import('@canopy/core-runtime/node/agent/session');
+    const byProvider = jest
+      .spyOn(sessions, 'destroySessionsByProvider')
+      .mockResolvedValue(undefined);
+    const fetchProbe = jest
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('connect ECONNREFUSED'));
+    const saved = { ...mockOllamaDaemon.preferences };
+    try {
+      registerOllamaHandlers(() => null);
+      const event = { sender: { id: 89 } };
+      await getHandler(IPC_CHANNELS.ollamaSetConfiguration)(event, {
+        mode: 'manual',
+        port: 11537,
+      });
+      await getHandler(IPC_CHANNELS.ollamaRedetectInstallation)(event);
+      expect(mockOllamaDaemon.calls).toEqual(
+        expect.arrayContaining([
+          'core.ollama.configuration.set',
+          'core.ollama.installation.detect',
+        ]),
+      );
+      expect(byProvider).not.toHaveBeenCalled();
+      mockOllamaDaemon.onItem?.({ kind: 'providerModelsChanged' });
+      await Promise.resolve();
+      expect(byProvider).toHaveBeenCalledTimes(1);
+      expect(byProvider).toHaveBeenCalledWith('ollama');
+    } finally {
+      Object.assign(mockOllamaDaemon.preferences, saved);
+      initOllamaModels(SEEDED_OLLAMA_MODELS);
+      fetchProbe.mockRestore();
+      byProvider.mockRestore();
+    }
+  });
+
+  it('keeps only the picker for ollama:browse-installation: the raw pick goes to the daemon, and sessions end only on core.ollama.events (CAN-9909)', async () => {
+    const electron = await import('electron');
+    const sessions = await import('@canopy/core-runtime/node/agent/session');
+    const byProvider = jest
+      .spyOn(sessions, 'destroySessionsByProvider')
+      .mockResolvedValue(undefined);
+    const picker = jest
+      .spyOn(electron.dialog, 'showOpenDialog')
+      .mockResolvedValue({
+        canceled: false,
+        filePaths: ['/nonexistent/Ollama.app'],
+      });
+    try {
+      registerOllamaHandlers(() => null);
+      await Promise.resolve(
+        getHandler(IPC_CHANNELS.ollamaBrowseInstallation)({
+          sender: { id: 89 },
+        }),
+      ).catch(() => undefined);
+      expect(picker).toHaveBeenCalledTimes(1);
+      const picks = mockOllamaDaemon.sent
+        .filter(
+          ({ operation }) => operation === 'core.ollama.executablePath.set',
+        )
+        .map(({ params }) => (params as { path?: unknown }).path);
+      expect(picks).toEqual(['/nonexistent/Ollama.app']);
+      expect(byProvider).not.toHaveBeenCalled();
+    } finally {
+      initOllamaModels(SEEDED_OLLAMA_MODELS);
+      picker.mockRestore();
+      byProvider.mockRestore();
     }
   });
 

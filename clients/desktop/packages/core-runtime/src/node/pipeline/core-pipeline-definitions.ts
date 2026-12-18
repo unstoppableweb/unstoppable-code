@@ -390,7 +390,7 @@ interface Replay<T> {
   /** The in-flight promise; omitted once a receipt settles so replays revalidate. */
   readonly result?: Promise<T>;
   /** The step a retry finishes. */
-  readonly resume?: (signal: AbortSignal) => Promise<T>;
+  readonly resume?: (signal: AbortSignal, onWrite?: () => void) => Promise<T>;
   /** What survives a restart: the write's intent, then its receipt. */
   readonly receipt?: PipelineDefinitionReplayReceipt;
   /** Whether the host has stored this entry's receipt. */
@@ -409,7 +409,7 @@ interface ReplayHandling<T, P extends object = object> {
   /** The step a retry finishes when the write committed before failing. */
   readonly resumeOf?: (error: unknown) =>
     | {
-        resume: (signal: AbortSignal) => Promise<T>;
+        resume: (signal: AbortSignal, onWrite?: () => void) => Promise<T>;
         receipt: PipelineDefinitionReplayReceipt;
       }
     | undefined;
@@ -504,7 +504,10 @@ function sameReceipt(
 
 function upsertResumeOf(error: unknown):
   | {
-      resume: (signal: AbortSignal) => Promise<PipelineDefinitionUpsertResult>;
+      resume: (
+        signal: AbortSignal,
+        onWrite?: () => void,
+      ) => Promise<PipelineDefinitionUpsertResult>;
       receipt: PipelineDefinitionReplayReceipt;
     }
   | undefined {
@@ -528,8 +531,11 @@ function upsertResumeOf(error: unknown):
           ...(checksum === undefined ? {} : { checksum }),
         };
   return {
-    resume: async (signal): Promise<PipelineDefinitionUpsertResult> => ({
-      definition: await cause.resume(signal),
+    resume: async (
+      signal,
+      onWrite,
+    ): Promise<PipelineDefinitionUpsertResult> => ({
+      definition: await cause.resume(signal, onWrite),
     }),
     // Only a request that set the enabled state leaves one to record, and
     // not once a newer enabled state has been recorded since its attempt,
@@ -559,7 +565,10 @@ function upsertCommittedReceiptOf(
 
 function importResumeOf(error: unknown):
   | {
-      resume: (signal: AbortSignal) => Promise<PipelineDefinitionImportResult>;
+      resume: (
+        signal: AbortSignal,
+        onWrite?: () => void,
+      ) => Promise<PipelineDefinitionImportResult>;
       receipt: PipelineDefinitionReplayReceipt;
     }
   | undefined {
@@ -596,8 +605,11 @@ function importResumeOf(error: unknown):
           remoteVersion,
         };
   return {
-    resume: async (signal): Promise<PipelineDefinitionImportResult> => ({
-      definition: await cause.resume(signal),
+    resume: async (
+      signal,
+      onWrite,
+    ): Promise<PipelineDefinitionImportResult> => ({
+      definition: await cause.resume(signal, onWrite),
       remoteDefinitionId: sourceDefinitionId,
       remoteVersion,
     }),
@@ -1191,6 +1203,8 @@ function createReplayLedger(
         },
       });
 
+      const latch = createPipelineDefinitionWriteLatch();
+
       // A committed write is answered even when its receipt could not be
       // stored: failing it would make a caller that sends a new key per
       // attempt write again. The receipt replays in this process and is
@@ -1229,6 +1243,8 @@ function createReplayLedger(
         params: P,
         run: () => Promise<T>,
         intent: ReplayIntent<T> | undefined,
+        /** Reports this request's own attempt reaching a write (CAN-9910). */
+        wrote: () => void,
       ): Promise<T> => {
         const fingerprint = pipelineDefinitionRequestFingerprint(params);
         for (let gate = pendingGateFor(key); gate; gate = pendingGateFor(key))
@@ -1363,10 +1379,20 @@ function createReplayLedger(
         }
         context.signal.throwIfAborted();
         const stored = previous?.receipt;
+        // A first run may write from here on, so a later abort is not
+        // definite; a resume or a stored receipt's restore marks only just
+        // before it writes the enabled state it still owes.
+        if (!previous?.resume && !stored) wrote();
         const result = previous?.resume
-          ? previous.resume(context.signal)
+          ? previous.resume(context.signal, () => {
+              context.signal.throwIfAborted();
+              wrote();
+            })
           : stored
-            ? handling.restore(stored, context.signal, params, context)
+            ? handling.restore(stored, context.signal, params, {
+                ...context,
+                markDispatched: wrote,
+              })
             : run();
         // A receipt already stored stays in every snapshot while this runs.
         const pending: Replay<T> = previous?.receipt
@@ -1516,7 +1542,6 @@ function createReplayLedger(
       // Serialize it per key. Other writes join their in-flight dispatch after
       // preflight, with the final gate and map check done without yielding.
       const turns = new Map<string, Promise<void>>();
-
       return async (context, params, run, intent): Promise<T> => {
         context.signal.throwIfAborted();
         // Only the owner names a write's receipt (CAN-7524 with CAN-8244):
@@ -1529,37 +1554,104 @@ function createReplayLedger(
           delete fingerprintParams.ownerReceipt;
           params = fingerprintParams as P;
         }
-        await load();
-        if (beforeAdmitWrite) {
-          await beforeAdmitWrite(operation);
-          context.signal.throwIfAborted();
-        }
         // The owner's key, and its pin, which the receipt is saved with.
         const ownerKey = ownerReceipt?.key;
-        if (ownerKey !== undefined && ownerReceipt?.pinUntilPromoted === true)
-          pinnedKeys.add(ownerKey);
         // prettier-ignore
         const key = ownerKey ?? pipelineDefinitionReplayKey(
           context.caller,
           context.metadata.idempotencyKey,
         );
-        if (!intent) return answer(key, context, params, run, undefined);
-        const prior = turns.get(key);
-        const turn = (async (): Promise<T> => {
-          if (prior) await prior;
-          return answer(key, context, params, run, intent);
-        })();
-        const done = turn.then(
-          (): void => undefined,
-          (): void => undefined,
-        );
-        turns.set(key, done);
-        try {
-          return await turn;
-        } finally {
-          if (turns.get(key) === done) turns.delete(key);
-        }
+        // Joined before admission waits, so a same-key request cancelled
+        // while another attempt writes is never answered as definite.
+        return latch.join(key, context, async (wrote): Promise<T> => {
+          await load();
+          if (beforeAdmitWrite) {
+            await beforeAdmitWrite(operation);
+            context.signal.throwIfAborted();
+          }
+          if (ownerKey !== undefined && ownerReceipt?.pinUntilPromoted === true)
+            pinnedKeys.add(ownerKey);
+          if (!intent)
+            return answer(key, context, params, run, undefined, wrote);
+          const prior = turns.get(key);
+          const turn = (async (): Promise<T> => {
+            if (prior) await prior;
+            return answer(key, context, params, run, intent, wrote);
+          })();
+          const done = turn.then(
+            (): void => undefined,
+            (): void => undefined,
+          );
+          turns.set(key, done);
+          try {
+            return await turn;
+          } finally {
+            if (turns.get(key) === done) turns.delete(key);
+          }
+        });
       };
+    },
+  };
+}
+
+/**
+ * Same-key requests share whether an attempt for their key is writing
+ * (CAN-9910). Each joins for its whole life, running, joining or queued, and
+ * reports through `wrote` once its own attempt reaches a write. While any
+ * such attempt is live, every joined request, and any that joins then, is
+ * marked dispatched, so its later abort answers outcome unknown; a request
+ * that overlaps no write stays definite. Marks already given stand. A key is
+ * forgotten once its last request settles.
+ */
+export interface PipelineDefinitionWriteLatch {
+  join<R>(
+    key: string,
+    context: CanopyHandlerContext,
+    attempt: (wrote: () => void) => Promise<R>,
+  ): Promise<R>;
+}
+
+export function createPipelineDefinitionWriteLatch(): PipelineDefinitionWriteLatch {
+  const latches = new Map<
+    string,
+    { writers: number; readonly marks: Set<() => void> }
+  >();
+  const mark = (marker: () => void): void => {
+    try {
+      marker();
+    } catch {
+      // A failing marker must not stop the others or leak the key.
+    }
+  };
+  return {
+    async join<R>(
+      key: string,
+      context: CanopyHandlerContext,
+      attempt: (wrote: () => void) => Promise<R>,
+    ): Promise<R> {
+      const latch = latches.get(key) ?? { writers: 0, marks: new Set() };
+      latches.set(key, latch);
+      const marker = (): void => context.markDispatched?.();
+      latch.marks.add(marker);
+      let writing = false;
+      let settled = false;
+      const wrote = (): void => {
+        // A settled request's callback no longer reports a write.
+        if (writing || settled) return;
+        writing = true;
+        latch.writers += 1;
+        for (const each of latch.marks) mark(each);
+      };
+      try {
+        if (latch.writers > 0) mark(marker);
+        return await attempt(wrote);
+      } finally {
+        settled = true;
+        if (writing) latch.writers -= 1;
+        latch.marks.delete(marker);
+        if (latch.marks.size === 0 && latches.get(key) === latch)
+          latches.delete(key);
+      }
     },
   };
 }
@@ -1690,6 +1782,8 @@ async function restoreDefinition(
   scope: CanopyWorkspaceScope = {},
   /** The resent write's owner key, which a resumed enabled state is sent under. */
   replay?: { readonly ownerKey?: string },
+  /** Marks the resend dispatched just before a resumed enabled state is written. */
+  markWrite?: () => void,
 ): Promise<PipelineDefinition> {
   if (receipt.kind !== 'definition' && receipt.kind !== 'enablement')
     throw receiptMismatch();
@@ -1697,7 +1791,10 @@ async function restoreDefinition(
   if (receipt.checksum === undefined) throw receiptMismatch();
   const service = await host.load();
   if (receipt.kind === 'enablement') {
-    await service.resumeEnablement(receipt, replay, signal, scope);
+    await service.resumeEnablement(receipt, replay, signal, scope, () => {
+      signal.throwIfAborted();
+      markWrite?.();
+    });
   }
   const definition = await service.get(receipt.definitionId, scope, signal);
   // A later write, content edit, or enablement change leaves a different state
@@ -1923,6 +2020,7 @@ export function createCorePipelineDefinitionHandlers(
         signal,
         params.scope,
         ownerReplay(context),
+        () => context.markDispatched?.(),
       ),
     }),
     resumeOf: upsertResumeOf,
@@ -1968,7 +2066,7 @@ export function createCorePipelineDefinitionHandlers(
   >('core.pipeline.definition.import', {
     receiptOf: ({ definition, remoteDefinitionId, remoteVersion }) =>
       definitionReceipt(definition, remoteDefinitionId, remoteVersion),
-    restore: async (receipt, signal, params) => {
+    restore: async (receipt, signal, params, context) => {
       if (
         (receipt.kind !== 'definition' && receipt.kind !== 'enablement') ||
         !receipt.sourceDefinitionId ||
@@ -1981,6 +2079,8 @@ export function createCorePipelineDefinitionHandlers(
           receipt,
           signal,
           params.targetScope,
+          undefined,
+          () => context.markDispatched?.(),
         ),
         remoteDefinitionId: receipt.sourceDefinitionId,
         remoteVersion: receipt.remoteVersion,

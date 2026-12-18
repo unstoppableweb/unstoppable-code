@@ -3,6 +3,11 @@ import { performance as nodePerformance } from 'node:perf_hooks';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { percentile, summarize } from './statistics.mjs';
+import {
+  rendererPreloadHosts,
+  rendererPreloadEvidence,
+  rendererPreloadSnapshot,
+} from './renderer-collector-preload.mjs';
 
 const EXPECTED_FRAME_MS = 1000 / 60;
 const APP_METRICS_CONTEXT_RETRY_LIMIT = 1;
@@ -676,18 +681,23 @@ async function readAppMetrics(electronApp, timeoutMs) {
   }
 }
 
-async function installRendererCollector(
-  page,
+function rendererCollectorRegistration(
   intervalMs,
   ipcIntervalMs,
   ipcProbeTimeoutMs,
-  { longAnimationFrames = false } = {},
+  {
+    longAnimationFrames = false,
+    deferIpcProbe = false,
+    recordRegistration = false,
+  } = {},
 ) {
-  await page.evaluate(
+  return [
     ({
       configuredIntervalMs,
       configuredIpcIntervalMs,
       ipcTimeoutMs,
+      deferIpcProbe,
+      recordRegistration,
       observeLongAnimationFrames,
       maxLongAnimationFrames,
       maxLongAnimationFrameScripts,
@@ -854,12 +864,24 @@ async function installRendererCollector(
       document.addEventListener('keydown', onKeyDown, true);
       document.addEventListener('keyup', onKeyUp, true);
 
-      let ipcProbeInFlight = false;
+      let ipcStartedAt = null;
       let ipcSequence = 0;
-      const sampleIpc = async () => {
-        if (state.stopped || ipcProbeInFlight) return;
-        ipcProbeInFlight = true;
-        const sampleStartedAt = performance.now();
+      const recordIpc = (startedAt, result) => {
+        const outerMs = performance.now() - startedAt;
+        state.ipcSamples.push({
+          correlationId: `preferences-ipc-${++ipcSequence}`,
+          atMs: startedAt - state.startedAt,
+          outerMs,
+          ...(result.timeout
+            ? { timeout: true }
+            : result.error
+              ? { error: result.error }
+              : { handlerMs: outerMs, timeout: false }),
+        });
+      };
+      const sampleIpc = async (timeoutMs) => {
+        if (state.stopped || ipcStartedAt !== null) return;
+        ipcStartedAt = performance.now();
         let timeoutId = 0;
         try {
           const result = await Promise.race([
@@ -876,32 +898,24 @@ async function installRendererCollector(
             new Promise((resolve) => {
               timeoutId = window.setTimeout(
                 () => resolve({ timeout: true }),
-                ipcTimeoutMs,
+                timeoutMs,
               );
             }),
           ]);
-          if (state.stopped) return;
-          const outerMs = performance.now() - sampleStartedAt;
-          state.ipcSamples.push({
-            correlationId: `preferences-ipc-${++ipcSequence}`,
-            atMs: sampleStartedAt - state.startedAt,
-            outerMs,
-            ...(result.timeout
-              ? { timeout: true }
-              : result.error
-                ? { error: result.error }
-                : { handlerMs: outerMs, timeout: false }),
-          });
+          if (!state.stopped) recordIpc(ipcStartedAt, result);
         } finally {
           if (timeoutId) window.clearTimeout(timeoutId);
-          ipcProbeInFlight = false;
+          ipcStartedAt = null;
         }
       };
-      const ipcIntervalId = window.setInterval(
-        () => void sampleIpc(),
-        configuredIpcIntervalMs,
-      );
-      void sampleIpc();
+      let ipcIntervalId;
+      state.startIpcProbe = (timeoutMs = ipcTimeoutMs) => {
+        if (state.stopped || ipcIntervalId !== undefined) return;
+        const sample = () => sampleIpc(timeoutMs);
+        ipcIntervalId = window.setInterval(sample, configuredIpcIntervalMs);
+        void sample();
+      };
+      if (!deferIpcProbe) state.startIpcProbe();
 
       let observer = null;
       if (typeof PerformanceObserver === 'function') {
@@ -916,6 +930,8 @@ async function installRendererCollector(
             }
           });
           observer.observe({ type: 'longtask' });
+          if (recordRegistration)
+            state.observerRegisteredAt = performance.now();
           state.longTaskObserverAvailable = true;
         } catch {
           observer = null;
@@ -1005,12 +1021,113 @@ async function installRendererCollector(
       configuredIntervalMs: intervalMs,
       configuredIpcIntervalMs: ipcIntervalMs,
       ipcTimeoutMs: ipcProbeTimeoutMs,
+      deferIpcProbe,
+      recordRegistration,
       observeLongAnimationFrames: longAnimationFrames,
       maxLongAnimationFrames: MAX_LONG_ANIMATION_FRAMES,
       maxLongAnimationFrameScripts: MAX_LONG_ANIMATION_FRAME_SCRIPTS,
       maxInputEvents: MAX_INPUT_EVENTS,
     },
+  ];
+}
+
+async function installRendererCollector(page, ...options) {
+  await page.evaluate(...rendererCollectorRegistration(...options));
+}
+
+export function performanceRendererInitScript(sampleIntervalMs, frameBudgets) {
+  const [register, options] = rendererCollectorRegistration(
+    Math.min(sampleIntervalMs, 100),
+    sampleIntervalMs,
+    5_000,
+    {
+      longAnimationFrames: frameBudgets,
+      deferIpcProbe: true,
+      recordRegistration: true,
+    },
   );
+  return `(${register})(${JSON.stringify(options)})`;
+}
+
+export async function readRendererRegistration(page) {
+  const host = rendererPreloadHosts.get(page.context?.());
+  const evidence = rendererPreloadEvidence.get(host);
+  const nativeFailure = async () => {
+    if (!host) return '';
+    const native = await raceWithTimeout(
+      Promise.resolve().then(() =>
+        host.evaluate(
+          () => globalThis.__CANOPY_RENDERER_PRELOAD_STEPS__ ?? null,
+        ),
+      ),
+      2_000,
+    );
+    const error = native?.registration?.error;
+    return error ? `; native preload: ${error}` : '';
+  };
+  const selectedContentsId = evidence?.selected?.contentsId;
+  const registration = await raceWithTimeout(
+    page.evaluate(rendererPreloadSnapshot),
+    2_000,
+  );
+  if (!registration || registration.timeout || registration.error)
+    throw new Error(
+      `Renderer preload proof could not be read: ${registration?.timeout ? 'timeout' : (registration?.error ?? 'empty response')}${await nativeFailure()}`,
+    );
+  const {
+    observerRegisteredAt: registeredAt,
+    domContentLoadedEventStart: domContentLoadedAt,
+    timeOrigin,
+  } = registration;
+  const { pageTrace } = registration;
+  const frameMatches = Boolean(
+    pageTrace?.frameToken &&
+    pageTrace.frameToken === evidence?.selected?.frameToken,
+  );
+  const pidMatches =
+    Number.isInteger(pageTrace?.pid) &&
+    pageTrace.pid === evidence?.selected?.pid;
+  const registeredContentsId =
+    frameMatches && pidMatches && registration.longTaskObserverAvailable
+      ? selectedContentsId
+      : null;
+  if (evidence)
+    evidence.renderer = {
+      ...registration,
+      selectedContentsId,
+      registeredContentsId,
+      frameMatches,
+      pidMatches,
+    };
+  if (
+    !registration.longTaskObserverAvailable ||
+    !Number.isFinite(registeredAt) ||
+    !Number.isFinite(timeOrigin) ||
+    registeredAt < 0 ||
+    !Number.isFinite(domContentLoadedAt) ||
+    domContentLoadedAt <= 0 ||
+    registeredAt > domContentLoadedAt ||
+    (evidence &&
+      (!registration.bridgeSync ||
+        pageTrace?.skipped !== null ||
+        pageTrace?.bridgeResult !== 'completed' ||
+        !Number.isInteger(registeredContentsId)))
+  ) {
+    // Limit: a proof timeout after successful registration does not carry the
+    // native times in this error. The close record carries them in
+    // launchObservations.rendererPreload.main or monitoring.raw.rendererRegistration.evidence.main when complete.
+    throw new Error(
+      `Renderer observer registration was missing or later than DOMContentLoaded, or came from a different window: ${JSON.stringify({ ...registration, selectedContentsId, registeredContentsId, frameMatches, pidMatches })}${await nativeFailure()}`,
+    );
+  }
+  return {
+    registeredAt,
+    domContentLoadedAt,
+    timeOrigin,
+    selectedContentsId,
+    registeredContentsId,
+    evidence,
+  };
 }
 
 async function readTranscriptWorkSnapshot(page) {
@@ -1408,6 +1525,9 @@ export function buildSummary(raw) {
   );
 
   return {
+    ...(raw.rendererRegistration && {
+      ipcSamplesMissing: raw.ipcSamples.length === 0,
+    }),
     ipcOuterMs: summarize(raw.ipcSamples.map((sample) => sample.outerMs)),
     ipcHandlerMs: summarize(
       raw.ipcSamples
@@ -2073,11 +2193,29 @@ export async function startPerformanceMonitor({
   probeTimeoutMs = 5_000,
   nativeTreeRootPid,
   resourceBoundarySamples = false,
+  stopRendererBeforeClosingResourceSample = false,
+  deferRecurringProbes = false,
+  installRendererCollectorFirst = false,
+  rendererRegistration,
   workCounters = false,
   estimateIpcBytes = false,
   frameBudgets = false,
   newCDPSession,
 }) {
+  const installRenderer = () =>
+    rendererRegistration
+      ? undefined
+      : installRendererCollector(
+          page,
+          Math.min(sampleIntervalMs, 100),
+          sampleIntervalMs,
+          probeTimeoutMs,
+          {
+            longAnimationFrames: frameBudgets,
+            deferIpcProbe: deferRecurringProbes,
+          },
+        );
+  if (installRendererCollectorFirst) await installRenderer();
   const initializeMainCollector = () =>
     electronApp.evaluate(() => {
       globalThis.__CANOPY_MAIN_TRANSCRIPT_PERF__ = {
@@ -2106,13 +2244,7 @@ export async function startPerformanceMonitor({
         placement,
       }
     : null;
-  await installRendererCollector(
-    page,
-    Math.min(sampleIntervalMs, 100),
-    sampleIntervalMs,
-    probeTimeoutMs,
-    { longAnimationFrames: frameBudgets },
-  );
+  if (!installRendererCollectorFirst) await installRenderer();
   // Opt-in, so other monitor callers keep their exact CDP footprint.
   const work = workCounters
     ? await startWorkCounters(page, {
@@ -2129,6 +2261,7 @@ export async function startPerformanceMonitor({
     resourceSamples: [],
     nativeTreeSamples: [],
     renderer: null,
+    ...(rendererRegistration && { rendererRegistration }),
     mainTranscript: null,
     ...(work ? { work: work.raw } : {}),
     ...(display ? { display } : {}),
@@ -2188,23 +2321,41 @@ export async function startPerformanceMonitor({
     }
   }
 
-  const resourceLoop = (async () => {
+  const startResourceLoop = async () => {
     while (!stopped) {
       const sampleStartedAt = nodePerformance.now();
       await sampleResources();
       await waitForNextSample(sampleStartedAt);
     }
-  })();
+  };
+  let resourceLoop;
+  const startRendererIpc = () =>
+    page.evaluate(
+      (timeoutMs) => window.__CANOPY_DESKTOP_PERF__?.startIpcProbe?.(timeoutMs),
+      probeTimeoutMs,
+    );
+  if (!deferRecurringProbes) {
+    if (rendererRegistration) await startRendererIpc();
+    resourceLoop = startResourceLoop();
+  }
 
   return {
     ...(work ? { sampleWork: () => work.sample() } : {}),
+    async startRecurringProbes() {
+      if (stopped || resourceLoop) return;
+      const ipc = startRendererIpc();
+      resourceLoop = startResourceLoop();
+      await ipc;
+    },
     async stop() {
       if (stopped) return { raw, summary: buildSummary(raw) };
       stopped = true;
       samplingAbortController.abort();
-      if (resourceBoundarySamples) {
-        // Short reload windows can finish before the periodic sample. Take a
-        // real closing sample, serialized with the opening one, before cleanup.
+      if (
+        resourceBoundarySamples &&
+        resourceLoop &&
+        !stopRendererBeforeClosingResourceSample
+      ) {
         await resourceLoop;
         await sampleResources();
       }
@@ -2225,7 +2376,17 @@ export async function startPerformanceMonitor({
         }),
         probeTimeoutMs,
       );
-      await Promise.allSettled([resourceLoop]);
+      if (
+        resourceBoundarySamples &&
+        resourceLoop &&
+        stopRendererBeforeClosingResourceSample
+      ) {
+        await rendererSnapshot;
+        await resourceLoop;
+        await sampleResources();
+      } else {
+        await Promise.allSettled([resourceLoop]);
+      }
       const rendererResult = await rendererSnapshot;
       await work?.detach();
       const mainTranscriptResult = await mainTranscriptSnapshot;

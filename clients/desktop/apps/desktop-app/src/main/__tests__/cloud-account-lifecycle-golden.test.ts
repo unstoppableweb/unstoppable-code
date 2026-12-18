@@ -24,6 +24,10 @@ import { BRAND } from '@canopy/brand/current';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import type * as CloudConfig from '../canopy-cloud/config';
 import type * as SkillCatalogRoute from '../lib/daemon-skill-catalog-route';
+import type * as CloudEndpointRoute from '../canopy-cloud/daemon-cloud-endpoint-route';
+import type * as FolderInspection from '../lib/org-member-folder-inspection';
+import type * as SettingsModule from '../ipc/settings';
+import type * as DaemonConnection from '../canopy-runtime/electron-daemon-connection';
 import type * as Instrumentation from '@canopy/desktop-instrumentation/node';
 import {
   CanopyOperationError,
@@ -939,13 +943,21 @@ describe('in-app sign-in (CAN-10018)', () => {
   }
 
   it('offers the server methods, and the browser login when the server has none', async () => {
-    expect(await invoke(IPC_CHANNELS.settingsCanopyCloudSignInMethods)).toEqual(
-      { kind: 'legacy' },
-    );
+    // Main's own read: what Settings answers when the route is off or the
+    // daemon is built for another Cloud (CAN-9905).
+    const { getCanopyCloudSignInMethodsForWindow } =
+      await import('../ipc/settings');
+    expect(await getCanopyCloudSignInMethodsForWindow()).toEqual({
+      kind: 'legacy',
+    });
     signInOptions = (): Response => Response.json(OPTIONS);
-    expect(await invoke(IPC_CHANNELS.settingsCanopyCloudSignInMethods)).toEqual(
-      { kind: 'direct', options: OPTIONS },
-    );
+    expect(await getCanopyCloudSignInMethodsForWindow()).toEqual({
+      kind: 'direct',
+      options: OPTIONS,
+    });
+    // Settings' channel itself asks core-daemon: its daemon answer, main's
+    // read for another Cloud and its outage answer are in the CAN-9905
+    // describe, over the real cloudAccount module.
   });
 
   it('registers the flow before the browser opens, goes straight to the provider and stores the account', async () => {
@@ -2660,8 +2672,20 @@ describe('daemon account provisioning from the app sign-in (CAN-9094)', () => {
     return parsed;
   };
 
-  /** The daemon's real account authority and module, with its Cloud offline. */
-  async function daemonAccount(): Promise<{
+  type MemoryVault = ReturnType<typeof createMemoryVaultRepository>;
+
+  /**
+   * The daemon's real account authority and module, with its Cloud offline.
+   * `vault` is the data that outlives a daemon restart; `keyRefused` models a
+   * Keychain that refuses this daemon build its vault key (CAN-10418): the
+   * production vault then answers every read and put `blocked: locked`.
+   */
+  async function daemonAccount(
+    from: {
+      readonly vault?: MemoryVault;
+      readonly keyRefused?: () => boolean;
+    } = {},
+  ): Promise<{
     readonly session: DaemonCloudAccountSession;
     /** Every provision this app's route delivered, as the daemon received it. */
     readonly sent: CoreCloudAccountProvisionParams[];
@@ -2676,12 +2700,26 @@ describe('daemon account provisioning from the app sign-in (CAN-9094)', () => {
     recover(): void;
     /** While unreachable, this app's client rejects as a down daemon does. */
     reach(up: boolean): void;
+    readonly vault: MemoryVault;
     stop(): Promise<void>;
   }> {
-    const memory = createMemoryVaultRepository();
+    const memory = from.vault ?? createMemoryVaultRepository();
+    const refused = (): boolean => from.keyRefused?.() === true;
+    const locked = { kind: 'blocked', reason: 'locked' } as const;
+    const writer = memory.writer(CLOUD_ACCOUNT_VAULT_FAMILY);
     const services = createDaemonCloudAccountServices({
-      repository: () => Promise.resolve(memory.repository),
-      writer: () => Promise.resolve(memory.writer(CLOUD_ACCOUNT_VAULT_FAMILY)),
+      repository: () =>
+        Promise.resolve({
+          ...memory.repository,
+          get: (ref) =>
+            refused() ? Promise.resolve(locked) : memory.repository.get(ref),
+        }),
+      writer: () =>
+        Promise.resolve({
+          ...writer,
+          put: (request) =>
+            refused() ? Promise.resolve(locked) : writer.put(request),
+        }),
       cloud: endpoint,
       fetch: () => Promise.resolve(new Response(null, { status: 503 })),
     });
@@ -2770,6 +2808,7 @@ describe('daemon account provisioning from the app sign-in (CAN-9094)', () => {
       reach: (next) => {
         up = next;
       },
+      vault: memory,
       stop: async () => {
         await graph.shutdown('test');
         await services.dispose();
@@ -2932,6 +2971,107 @@ describe('daemon account provisioning from the app sign-in (CAN-9094)', () => {
       expect(await daemon.held()).toBeNull();
       for (const params of daemon.sent)
         expect(params.expectedCredentialGeneration).toEqual(expect.any(Number));
+    } finally {
+      await daemon.stop();
+    }
+  });
+
+  it('a restarted daemon serves the signed-in account again without a new sign-in, and an emptied one is re-provisioned on the first connection (CAN-10418)', async () => {
+    const current = signedIn('csk-one');
+    const launch = (): ReturnType<typeof createDaemonCloudAccountRoute> =>
+      createDaemonCloudAccountRoute({
+        endpointAuthority: () => endpointAuthority,
+        selected: true,
+        current: () => Promise.resolve(current),
+      });
+    const first = await daemonAccount();
+    const firstLaunch = launch();
+    firstLaunch.observe(first.session);
+    await firstLaunch.idle();
+    expect(await first.held()).toBe('csk-one');
+    await first.stop();
+    // Same build, same data: the next app launch hands the account over
+    // again at the held fence, which keeps its generation.
+    const restarted = await daemonAccount({ vault: first.vault });
+    const emptied = await daemonAccount();
+    try {
+      const next = launch();
+      next.observe(restarted.session);
+      await next.idle();
+      expect(
+        restarted.sent.map((params) => params.expectedCredentialGeneration),
+      ).toEqual([1]);
+      expect(await restarted.held()).toBe('csk-one');
+      expect(next.provisioned(restarted.session.client)).toBe(true);
+      // A daemon that lost its account data gets the app's sign-in on its
+      // first observation; nobody signs in again.
+      next.observe(emptied.session);
+      await next.idle();
+      expect(emptied.sent).toHaveLength(1);
+      expect(await emptied.held()).toBe('csk-one');
+      expect(next.provisioned(emptied.session.client)).toBe(true);
+    } finally {
+      await restarted.stop();
+      await emptied.stop();
+    }
+  });
+
+  it('never writes over custody the daemon cannot read, logs why once, and provisions once it can read again (CAN-10418)', async () => {
+    const current = signedIn('csk-one');
+    const warnings: string[] = [];
+    const route = createDaemonCloudAccountRoute({
+      endpointAuthority: () => endpointAuthority,
+      selected: true,
+      current: () => Promise.resolve(current),
+      warn: (message) => warnings.push(message),
+    });
+    // Signed in under one build; the rebuilt dev daemon's Keychain then
+    // refuses it the vault key that holds the saved account.
+    const saved = await daemonAccount();
+    const handedOver = createDaemonCloudAccountRoute({
+      endpointAuthority: () => endpointAuthority,
+      selected: true,
+      current: () => Promise.resolve(current),
+    });
+    handedOver.observe(saved.session);
+    await handedOver.idle();
+    expect(await saved.held()).toBe('csk-one');
+    await saved.stop();
+    let refused = true;
+    const daemon = await daemonAccount({
+      vault: saved.vault,
+      keyRefused: () => refused,
+    });
+    try {
+      route.observe(daemon.session);
+      await route.idle();
+      // Each retry, as the next get or a recovered lease, stays quiet.
+      for (let retry = 0; retry < 2; retry += 1) {
+        daemon.recover();
+        route.observe(daemon.session);
+        await route.idle();
+      }
+      expect(daemon.sent).toEqual([]);
+      expect(route.provisioned(daemon.session.client)).toBe(false);
+      expect(warnings).toEqual([
+        '[cloud-account] this sign-in did not reach the daemon (custody_unavailable); the next connection retries',
+      ]);
+      expect(warnings.join()).not.toContain('csk-one');
+      // Readable again: the app's sign-in lands with no new sign-in.
+      refused = false;
+      daemon.recover();
+      route.observe(daemon.session);
+      await route.idle();
+      expect(await daemon.held()).toBe('csk-one');
+      expect(daemon.sent).toHaveLength(1);
+      expect(route.provisioned(daemon.session.client)).toBe(true);
+      expect(warnings).toHaveLength(1);
+      // A later refusal is a new transition, so it logs again.
+      refused = true;
+      daemon.recover();
+      route.observe(daemon.session);
+      await route.idle();
+      expect(warnings).toHaveLength(2);
     } finally {
       await daemon.stop();
     }
@@ -5002,6 +5142,107 @@ describe('org project catalog on core-daemon (CAN-9912 L6 A1)', () => {
     expect(catalog.peek(ORG)).toBeNull();
     catalog.dispose();
   });
+
+  it('a caller abort ends its wait for a first fetch and for a preference change, refuses an unsent change, and the catalog still catches up (CAN-9910)', async () => {
+    // core.orgProject.catalog.list and core.orgProject.catalog.setPreference
+    // pass their handler context's signal to these service calls.
+    const root = mkdtempSync(join(tmpdir(), 'org-catalog-abort-'));
+    const requests: PortRequest[] = [];
+    const held: (() => void)[] = [];
+    const service = createDaemonOrgProjectCatalog({
+      root,
+      requests: {
+        current: () =>
+          Promise.resolve({
+            kind: 'ready' as const,
+            accountId: 'acct-1',
+            credentialGeneration: 1,
+          }),
+        // Answers only when released; an aborted request fails, as the port's.
+        request: (input) => {
+          requests.push(input);
+          return new Promise((resolve, reject) => {
+            input.signal?.addEventListener(
+              'abort',
+              () => {
+                reject(new Error('aborted'));
+              },
+              { once: true },
+            );
+            held.push(() => {
+              resolve({
+                kind: 'response' as const,
+                credentialGeneration: 1,
+                accountId: 'acct-1',
+                status: 200,
+                body:
+                  input.method === 'PUT'
+                    ? {}
+                    : { data: [PROJECT], nextCursor: null, revision: 'r1' },
+                etag: '"e1"',
+              });
+            });
+          });
+        },
+        onAccountChanged: (): (() => void) => (): void => undefined,
+      },
+      capabilities: () => Promise.resolve(['org-projects-v1']),
+      available: (): boolean => true,
+      currentContext: () => Promise.resolve(ORG),
+      subscribeContext: (): (() => void) => (): void => undefined,
+    });
+    const sent = async (count: number): Promise<void> => {
+      for (let i = 0; i < 200 && requests.length < count; i += 1) await tick();
+      expect(requests).toHaveLength(count);
+    };
+    const cancelled = { payload: { kind: 'cancelled' } };
+    try {
+      await service.initialize();
+      const listing = new AbortController();
+      const listed = service.list(ORG, listing.signal);
+      await sent(1);
+      listing.abort();
+      await expect(listed).rejects.toMatchObject(cancelled);
+      // The fetch it stopped waiting for still lands for every other reader.
+      held.shift()?.();
+      await expect(service.list(ORG)).resolves.toMatchObject({
+        revision: 'r1',
+        error: null,
+      });
+
+      const unsent = new AbortController();
+      unsent.abort();
+      await expect(
+        service.setPreference(ORG, 'p-1', 'ADDED', unsent.signal),
+      ).rejects.toMatchObject(cancelled);
+      expect(requests).toHaveLength(1);
+
+      const change = new AbortController();
+      const changing = service.setPreference(
+        ORG,
+        'p-1',
+        'ADDED',
+        change.signal,
+      );
+      await sent(2);
+      expect(requests[1]).toMatchObject({
+        method: 'PUT',
+        signal: change.signal,
+      });
+      change.abort();
+      await expect(changing).rejects.toMatchObject(cancelled);
+      // The change may have applied, so the catalog refreshes anyway.
+      await sent(3);
+      expect(requests[2]?.method ?? 'GET').toBe('GET');
+    } finally {
+      // Let the held refresh land before the root goes, so no write recreates it.
+      for (const release of held) release();
+      await service.list(ORG).catch(() => undefined);
+      for (let i = 0; i < 20; i += 1) await tick();
+      service.dispose();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('shared skills through core-daemon (CAN-9911 S2)', () => {
@@ -6008,5 +6249,1618 @@ describe('org project links on core-daemon (CAN-10302)', () => {
     await expect(
       client.decideOrgProjectRelationship({ ...LINK, decision: 'dismiss' }),
     ).rejects.toThrow('Project not available');
+  });
+});
+
+describe('Cloud endpoint read on core-daemon (CAN-9905)', () => {
+  const URL_A = 'https://cloud.example.test';
+  const mockGet = jest.fn<Promise<{ client: unknown }>, [unknown, unknown]>();
+  // `methods: false` is PR A's daemon: endpoint.get without signInMethods.get.
+  const state = {
+    latched: false,
+    selected: true,
+    advertised: true,
+    methods: true,
+  };
+  // `stallMethods` answers endpoint.get and stalls only signInMethods.get.
+  let reply: 'answer' | 'refuse' | 'stall' | 'stallMethods' = 'answer';
+  // Settings' handlers registered against this describe's daemon fixture.
+  const settingsHandlers = new Map<string, Handler>();
+  let dispatch: (
+    caller: CanopyCallerDescriptor,
+    signal?: AbortSignal,
+  ) => Promise<unknown> = () => Promise.reject(new Error('no daemon'));
+  const warned = jest.fn<void, [string, { code: string; reason: string }]>();
+  const codes = (): string[] =>
+    warned.mock.calls.map(([, f]) => `${f.code}:${f.reason}`);
+  let configuredUrl: string | null = URL_A;
+  const configured = jest.fn((): string | null => configuredUrl);
+  let queried: unknown[] = [];
+  let stop: () => Promise<void> = () => Promise.resolve();
+  let route: typeof CloudEndpointRoute;
+  let connection: typeof DaemonConnection;
+  let stalls: (() => void)[] = [];
+  // The daemon's own fetch to its Cloud (sign-in methods only).
+  const cloudFetch = jest.fn<Promise<Response>, [string, RequestInit]>();
+
+  beforeAll(() => {
+    jest.isolateModules(() => {
+      jest.doMock('../canopy-runtime/electron-daemon-access', () => ({
+        getElectronDaemonConnections: (): unknown => ({ get: mockGet }),
+        getElectronDaemonFilesContext: (): Promise<unknown> =>
+          Promise.resolve({ authorityId: 'a', canonicalDataRoot: '/x' }),
+      }));
+      jest.doMock('../canopy-runtime/electron-daemon-health', () => ({
+        getElectronDaemonHealth: (): unknown => ({
+          isLatched: (): boolean => state.latched,
+        }),
+      }));
+      jest.doMock('../canopy-runtime/electron-daemon-runtime-client', () => ({
+        DAEMON_DOMAIN_IDS: { cloudAccount: 'cloudAccount' },
+        getDaemonDomainRoute: (): object | null => (state.selected ? {} : null),
+      }));
+      jest.doMock('@canopy/core-platform', () => ({
+        ...jest.requireActual<object>('@canopy/core-platform'),
+        hostPlatformOperatingSystem: (): string => 'win32',
+      }));
+      jest.doMock('../lib/main-process-logging', () => ({
+        logMainProcessWarn: warned,
+      }));
+      route = jest.requireActual('../canopy-cloud/daemon-cloud-endpoint-route');
+      connection = jest.requireActual(
+        '../canopy-runtime/electron-daemon-connection',
+      );
+      // Take this copy's handlers, and leave the suite's own in place.
+      const suite = new Map(handlers);
+      jest
+        .requireActual<typeof SettingsModule>('../ipc/settings')
+        .registerSettingsHandlers(settingsRuntime);
+      for (const [channel, handler] of handlers)
+        settingsHandlers.set(channel, handler);
+      handlers.clear();
+      for (const [channel, handler] of suite) handlers.set(channel, handler);
+    });
+  });
+
+  async function daemon(baseUrl: string | null): Promise<void> {
+    await stop();
+    const memory = createMemoryVaultRepository();
+    const services = createDaemonCloudAccountServices({
+      repository: () => Promise.resolve(memory.repository),
+      writer: () => Promise.resolve(memory.writer(CLOUD_ACCOUNT_VAULT_FAMILY)),
+      cloud: baseUrl
+        ? { baseUrl, wellKnownNamespace: 'canopy', apiNamespace: 'desktop-app' }
+        : null,
+      fetch: cloudFetch as unknown as typeof fetch,
+    });
+    const graph = createRuntimeProfileGraph({
+      profile: 'core',
+      modules: [services.module],
+      identity: { runtimeId: 'runtime', hostId: 'host', authorityId: null },
+      phaseDeadlineMs: 1000,
+      shutdownTimeoutMs: 50,
+    });
+    await graph.start();
+    stop = async (): Promise<void> => {
+      await graph.shutdown('test');
+      await services.dispose();
+    };
+    const query = async (
+      name: string,
+      params: unknown,
+      options?: { signal?: AbortSignal },
+    ): Promise<unknown> => {
+      queried.push({ name, params });
+      if (reply === 'refuse') throw new Error('permission_denied');
+      if (
+        reply === 'stall' ||
+        (reply === 'stallMethods' &&
+          name === 'core.integration.cloudAccount.signInMethods.get')
+      )
+        // Settles on its caller's abort, or when the daemon finally answers.
+        return new Promise((_, reject) => {
+          options?.signal?.addEventListener('abort', () => reject(new Error()));
+          stalls.push(() => reject(new Error('late')));
+        });
+      return graph.dispatcher.query(name, params, {
+        caller: mockGet.mock.calls.at(-1)?.[0] as CanopyCallerDescriptor,
+      });
+    };
+    dispatch = (caller, signal): Promise<unknown> =>
+      graph.dispatcher.query(
+        'core.integration.cloudAccount.signInMethods.get',
+        {},
+        { caller, ...(signal ? { signal } : {}) },
+      );
+    mockGet.mockResolvedValue({
+      client: {
+        manifest: {
+          has: (_: string, name: string): boolean =>
+            state.advertised &&
+            (state.methods ||
+              name !== 'core.integration.cloudAccount.signInMethods.get'),
+        },
+        query,
+      },
+    });
+  }
+  const read = (): string | null =>
+    route.getCanopyCloudBaseUrlInDaemon(configured);
+  /** Answers at once, then awaits the background verification it started. */
+  const verified = async (): Promise<string | null> => {
+    const value = read();
+    await route.verifyCloudEndpointInDaemon(value);
+    return value;
+  };
+
+  beforeEach(() => {
+    Object.assign(state, {
+      latched: false,
+      selected: true,
+      advertised: true,
+      methods: true,
+    });
+    reply = 'answer';
+    configuredUrl = URL_A;
+    queried = [];
+    configured.mockClear();
+    warned.mockClear();
+    mockGet.mockReset();
+    cloudFetch.mockReset();
+    mainRead.mockClear();
+    stalls = [];
+  });
+  afterEach(() => stop());
+
+  it('answers main’s Cloud and verifies it on the daemon with only the read grant', async () => {
+    await daemon(URL_A);
+    expect(await verified()).toBe(URL_A);
+    expect(queried).toEqual([
+      { name: 'core.integration.cloudAccount.endpoint.get', params: {} },
+    ]);
+    expect(mockGet.mock.calls[0]?.[0]).toMatchObject({
+      interfaceKind: 'desktop',
+      grants: ['core.integration.read'],
+    });
+    configuredUrl = `${URL_A}/`; // main's spelling of the same origin
+    expect(await verified()).toBe(`${URL_A}/`);
+    configuredUrl = null;
+    await daemon(null);
+    expect(await verified()).toBeNull();
+    expect(codes()).toEqual([]);
+    // Settings' handler answers this way (no daemon in this suite).
+    expect(await invoke(IPC_CHANNELS.settingsGetCanopyCloudBaseUrl)).toBe(
+      URL_A,
+    );
+  });
+
+  it('logs a daemon built for another Cloud, and main’s Cloud stands', async () => {
+    await daemon('https://other.example.test');
+    configuredUrl = null; // a hosted daemon behind a local-only app
+    expect(await verified()).toBeNull();
+    configuredUrl = URL_A; // a self-host app on another Cloud's daemon
+    expect(await verified()).toBe(URL_A);
+    await daemon(null); // a development daemon without a Cloud
+    configuredUrl = 'http://localhost:3000';
+    expect(await verified()).toBe('http://localhost:3000');
+    state.advertised = false; // a daemon without the read: not asked
+    expect(await verified()).toBe('http://localhost:3000');
+    state.selected = false; // an unselected composition: no session
+    expect(read()).toBe('http://localhost:3000');
+    expect(queried).toHaveLength(3);
+    expect(mockGet).toHaveBeenCalledTimes(4);
+    expect(codes()).toEqual([
+      'endpoint_mismatch:other_cloud',
+      'endpoint_mismatch:other_cloud',
+      'endpoint_mismatch:no_cloud',
+    ]);
+  });
+
+  it('logs a refusing, stalled, down or latched daemon without delaying the answer', async () => {
+    await daemon(URL_A);
+    reply = 'refuse';
+    expect(await verified()).toBe(URL_A);
+    jest.useFakeTimers();
+    try {
+      reply = 'stall';
+      let attach = (): void => {};
+      for (const session of [false, true]) {
+        if (session)
+          mockGet.mockReturnValue(
+            new Promise((_, reject) => {
+              attach = (): void => reject(new Error('late'));
+            }),
+          );
+        expect(read()).toBe(URL_A); // at once, while the daemon stalls
+        const pending = route.verifyCloudEndpointInDaemon(URL_A);
+        await jest.advanceTimersByTimeAsync(
+          route.DAEMON_CLOUD_ENDPOINT_DEADLINE_MS,
+        );
+        await pending;
+      }
+      // A wedged attach past its deadline queues no second admission, and
+      // its late failure is not logged again.
+      const calls = mockGet.mock.calls.length;
+      await route.verifyCloudEndpointInDaemon(URL_A);
+      expect(mockGet).toHaveBeenCalledTimes(calls);
+      attach();
+      await jest.advanceTimersByTimeAsync(0);
+    } finally {
+      jest.useRealTimers();
+    }
+    mockGet.mockRejectedValue(
+      connection.markUnreachable(new Error('down'), 'connection_lost'),
+    );
+    expect(await verified()).toBe(URL_A);
+    mockGet.mockClear();
+    state.latched = true;
+    expect(await verified()).toBe(URL_A);
+    expect(mockGet).not.toHaveBeenCalled();
+    expect(queried).toHaveLength(2);
+    expect(codes()).toEqual(
+      [
+        'declined',
+        'deadline_exceeded',
+        'deadline_exceeded',
+        'connection_lost',
+        'health_latched',
+      ].map((reason) => `daemon_unavailable:${reason}`),
+    );
+  });
+
+  const OPTIONS = {
+    version: 1,
+    providers: ['github', 'google'],
+    emailPassword: true,
+    signUpClosed: false,
+  } as const;
+  const answer = (status: number, body: unknown = OPTIONS): Response =>
+    new Response(JSON.stringify(body), { status });
+  const MAIN_READ = { kind: 'legacy', main: true } as unknown as Awaited<
+    ReturnType<typeof CloudEndpointRoute.getCanopyCloudSignInMethodsInDaemon>
+  >;
+  const mainRead = jest.fn(() => Promise.resolve(MAIN_READ));
+  const methods = (): ReturnType<
+    typeof CloudEndpointRoute.getCanopyCloudSignInMethodsInDaemon
+  > => route.getCanopyCloudSignInMethodsInDaemon(configured, mainRead);
+
+  it('answers the account screen from the daemon when its Cloud is main’s own', async () => {
+    await daemon(URL_A);
+    cloudFetch.mockResolvedValue(
+      answer(200, { ...OPTIONS, providers: ['github', 'bogus', 'google'] }),
+    );
+    expect(await methods()).toEqual({ kind: 'direct', options: OPTIONS });
+    expect(queried).toEqual([
+      { name: 'core.integration.cloudAccount.endpoint.get', params: {} },
+      { name: 'core.integration.cloudAccount.signInMethods.get', params: {} },
+    ]);
+    expect(mockGet.mock.calls[0]?.[0]).toMatchObject({
+      grants: ['core.integration.read'],
+    });
+    // Credential-free: no Authorization, cookie or redirect.
+    const [url, init] = cloudFetch.mock.calls[0] ?? [];
+    expect(url).toBe(`${URL_A}/api/v1/desktop-auth/options`);
+    expect(Object.keys(init ?? {}).sort()).toEqual([
+      'headers',
+      'redirect',
+      'signal',
+    ]);
+    expect(init?.headers).toEqual({ Accept: 'application/json' });
+    expect(init?.redirect).toBe('error');
+    configuredUrl = `${URL_A}/`; // main's spelling of the same origin
+    cloudFetch.mockReset().mockResolvedValue(answer(404));
+    expect(await methods()).toEqual({ kind: 'legacy' }); // final, no retry
+    expect(cloudFetch).toHaveBeenCalledTimes(1);
+    cloudFetch
+      .mockReset()
+      .mockResolvedValueOnce(answer(503))
+      .mockResolvedValueOnce(answer(200));
+    expect(await methods()).toEqual({ kind: 'direct', options: OPTIONS });
+    cloudFetch.mockReset().mockRejectedValue(new Error('offline'));
+    expect(await methods()).toEqual({ kind: 'legacy' }); // tried twice
+    expect(cloudFetch).toHaveBeenCalledTimes(2);
+    cloudFetch.mockReset().mockResolvedValue(answer(200, { version: 2 }));
+    expect(await methods()).toEqual({ kind: 'legacy' });
+    // An oversized body is not an options body; an unused 503 body is
+    // cancelled before the retry.
+    cloudFetch
+      .mockReset()
+      .mockResolvedValue(
+        answer(200, { ...OPTIONS, pad: 'x'.repeat(70 * 1024) }),
+      );
+    expect(await methods()).toEqual({ kind: 'legacy' });
+    const cancelled = jest.fn();
+    cloudFetch
+      .mockReset()
+      .mockResolvedValueOnce(
+        new Response(new ReadableStream({ cancel: cancelled }), {
+          status: 503,
+        }),
+      )
+      .mockResolvedValueOnce(answer(200));
+    expect(await methods()).toEqual({ kind: 'direct', options: OPTIONS });
+    expect(cancelled).toHaveBeenCalledTimes(1);
+    // An attempt with no answer is bounded at 10 s, then tried once more.
+    jest.useFakeTimers();
+    try {
+      cloudFetch
+        .mockReset()
+        .mockImplementationOnce(
+          (_, request) =>
+            new Promise((_resolve, reject) =>
+              request.signal?.addEventListener('abort', () =>
+                reject(new Error('timeout')),
+              ),
+            ),
+        )
+        .mockResolvedValueOnce(answer(200));
+      const slow = methods();
+      await jest.advanceTimersByTimeAsync(10_000);
+      expect(await slow).toEqual({ kind: 'direct', options: OPTIONS });
+      expect(cloudFetch).toHaveBeenCalledTimes(2);
+      // Headers then a stalled body: the same bound, then the retry.
+      cloudFetch
+        .mockReset()
+        .mockImplementationOnce((_, request) =>
+          Promise.resolve(
+            new Response(
+              new ReadableStream({
+                start(controller): void {
+                  request.signal?.addEventListener('abort', () =>
+                    controller.error(new Error('timeout')),
+                  );
+                },
+              }),
+              { status: 200 },
+            ),
+          ),
+        )
+        .mockResolvedValueOnce(answer(200));
+      const stalledBody = methods();
+      await jest.advanceTimersByTimeAsync(10_000);
+      expect(await stalledBody).toEqual({ kind: 'direct', options: OPTIONS });
+      expect(cloudFetch).toHaveBeenCalledTimes(2);
+    } finally {
+      jest.useRealTimers();
+    }
+    configuredUrl = null; // a build without a Cloud asks nothing
+    await daemon(null);
+    cloudFetch.mockReset();
+    expect(await methods()).toEqual({ kind: 'legacy' });
+    expect(cloudFetch).not.toHaveBeenCalled();
+    expect(mainRead).not.toHaveBeenCalled();
+    expect(codes()).toEqual([]);
+  });
+
+  it('reads main’s own Cloud only for a daemon built for another one', async () => {
+    await daemon('https://other.example.test');
+    cloudFetch.mockResolvedValue(answer(200));
+    expect(await methods()).toBe(MAIN_READ);
+    // The other Cloud's methods are never asked for.
+    expect(queried).toEqual([
+      { name: 'core.integration.cloudAccount.endpoint.get', params: {} },
+    ]);
+    expect(cloudFetch).not.toHaveBeenCalled();
+    state.methods = false; // an endpoint-only daemon for another Cloud
+    expect(await methods()).toBe(MAIN_READ);
+    state.methods = true;
+    await daemon(null); // a development daemon without a Cloud
+    expect(await methods()).toBe(MAIN_READ);
+    state.selected = false; // an unselected composition: main's read, no session
+    const sessions = mockGet.mock.calls.length;
+    expect(await methods()).toBe(MAIN_READ);
+    expect(mockGet).toHaveBeenCalledTimes(sessions);
+    expect(mainRead).toHaveBeenCalledTimes(4);
+    // Main without a Cloud has nothing of its own to ask.
+    state.selected = true;
+    configuredUrl = null;
+    await daemon(URL_A);
+    expect(await methods()).toEqual({ kind: 'legacy' });
+    expect(mainRead).toHaveBeenCalledTimes(4);
+    expect(cloudFetch).not.toHaveBeenCalled();
+    expect(codes()).toEqual([
+      'endpoint_mismatch:other_cloud',
+      'endpoint_mismatch:other_cloud',
+      'endpoint_mismatch:no_cloud',
+      'endpoint_mismatch:other_cloud',
+    ]);
+  });
+
+  it('answers Settings’ channel from the daemon on main’s Cloud, and from main on another', async () => {
+    const viaSettings = (): Promise<unknown> =>
+      Promise.resolve(
+        settingsHandlers.get(IPC_CHANNELS.settingsCanopyCloudSignInMethods)?.(
+          {},
+        ),
+      );
+    await daemon(URL_A); // main's configured Cloud in this suite
+    cloudFetch.mockResolvedValue(answer(200));
+    expect(await viaSettings()).toEqual({ kind: 'direct', options: OPTIONS });
+    expect(cloudFetch).toHaveBeenCalledTimes(1);
+    const MAIN = { ...OPTIONS, providers: ['sso-server'] };
+    signInOptions = (): Response => Response.json(MAIN);
+    await daemon('https://other.example.test');
+    cloudFetch.mockClear();
+    expect(await viaSettings()).toEqual({ kind: 'direct', options: MAIN });
+    expect(cloudFetch).not.toHaveBeenCalled();
+    // An unreachable daemon: the browser login, as for an unreachable server.
+    mockGet.mockRejectedValue(
+      connection.markUnreachable(new Error('down'), 'connection_lost'),
+    );
+    expect(await viaSettings()).toEqual({ kind: 'legacy' });
+    expect(codes()).toEqual([
+      'endpoint_mismatch:other_cloud',
+      'daemon_unavailable:connection_lost',
+    ]);
+  });
+
+  it('sends one options request at a time for every daemon caller', async () => {
+    await daemon(URL_A);
+    let answerCloud = (): void => {};
+    cloudFetch.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          answerCloud = (): void =>
+            resolve(new Response(`\uFEFF${JSON.stringify(OPTIONS)}`));
+        }),
+    );
+    const caller = {
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'another-reader',
+      authorityId: 'a',
+      interfaceKind: 'desktop',
+      grants: ['core.integration.read'],
+    } as unknown as CanopyCallerDescriptor;
+    // The caller that started the read cancels: only its own wait ends.
+    const first = new AbortController();
+    const cancelled = dispatch(caller, first.signal);
+    const reads = [dispatch(caller), dispatch(caller)];
+    await new Promise((resolve) => setImmediate(resolve));
+    first.abort();
+    await expect(cancelled).rejects.toThrow();
+    reads.push(dispatch(caller));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(cloudFetch).toHaveBeenCalledTimes(1);
+    answerCloud(); // a body with a BOM still parses, as Response.json() did
+    for (const read of reads)
+      expect(await read).toEqual({ kind: 'direct', options: OPTIONS });
+    // Waiters are bounded: past the cap a caller answers legacy at once.
+    cloudFetch.mockClear();
+    const starter = new AbortController();
+    const dropped = dispatch(caller, starter.signal);
+    const held = Array.from({ length: 31 }, () => dispatch(caller));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(await dispatch(caller)).toEqual({ kind: 'legacy' }); // 33rd
+    // A cancelled waiter frees its slot at once, on the same fetch.
+    starter.abort();
+    await expect(dropped).rejects.toThrow();
+    held.push(dispatch(caller));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(cloudFetch).toHaveBeenCalledTimes(1);
+    answerCloud();
+    for (const read of held)
+      expect(await read).toEqual({ kind: 'direct', options: OPTIONS });
+  });
+
+  it('bounds each attempt even when both stall, then reads afresh', async () => {
+    await daemon(URL_A);
+    const caller = {
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'another-reader',
+      authorityId: 'a',
+      interfaceKind: 'desktop',
+      grants: ['core.integration.read'],
+    } as unknown as CanopyCallerDescriptor;
+    jest.useFakeTimers();
+    try {
+      cloudFetch.mockImplementation(
+        (_, request) =>
+          new Promise((_resolve, reject) =>
+            request.signal?.addEventListener('abort', () =>
+              reject(new Error('timeout')),
+            ),
+          ),
+      );
+      let done = false;
+      const stalled = dispatch(caller).finally(() => {
+        done = true;
+      });
+      await jest.advanceTimersByTimeAsync(9_999);
+      expect(cloudFetch).toHaveBeenCalledTimes(1);
+      await jest.advanceTimersByTimeAsync(1); // the first attempt's 10 s
+      expect(cloudFetch).toHaveBeenCalledTimes(2);
+      await jest.advanceTimersByTimeAsync(9_999);
+      expect(done).toBe(false);
+      await jest.advanceTimersByTimeAsync(1); // the second attempt's 10 s
+      expect(await stalled).toEqual({ kind: 'legacy' });
+      expect(cloudFetch).toHaveBeenCalledTimes(2);
+      cloudFetch.mockReset().mockResolvedValue(answer(200));
+      expect(await dispatch(caller)).toEqual({
+        kind: 'direct',
+        options: OPTIONS,
+      });
+      expect(cloudFetch).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('bounds a slow session and the methods read by one 25 s deadline', async () => {
+    await daemon(URL_A);
+    const ready = mockGet.getMockImplementation();
+    if (!ready) throw new Error('the daemon fixture sets the session');
+    jest.useFakeTimers();
+    try {
+      // A 20 s attach, then main's Cloud and a methods read that stalls.
+      mockGet.mockImplementation(
+        (...args) =>
+          new Promise((resolve) => {
+            setTimeout(() => resolve(ready(...args)), 20_000);
+          }),
+      );
+      reply = 'stallMethods';
+      let done = false;
+      const first = methods();
+      void first.finally(() => {
+        done = true;
+      });
+      await jest.advanceTimersByTimeAsync(24_999);
+      expect(queried).toHaveLength(2);
+      expect(done).toBe(false); // still waiting a millisecond before 25 s
+      await jest.advanceTimersByTimeAsync(1);
+      expect(await first).toEqual({ kind: 'legacy' }); // 25 s in total
+      expect(methods()).toBe(first); // held while the daemon still works
+      expect(mockGet).toHaveBeenCalledTimes(1);
+      for (const late of stalls) late();
+      await jest.advanceTimersByTimeAsync(0);
+      reply = 'answer';
+      cloudFetch.mockResolvedValue(answer(200));
+      const fresh = methods();
+      await jest.advanceTimersByTimeAsync(20_000);
+      expect(await fresh).toEqual({ kind: 'direct', options: OPTIONS });
+      expect(mockGet).toHaveBeenCalledTimes(2);
+    } finally {
+      jest.useRealTimers();
+    }
+    expect(codes()).toEqual(['daemon_unavailable:deadline_exceeded']);
+  });
+
+  it('refuses a caller without core.integration.read before any request', async () => {
+    await daemon(URL_A);
+    cloudFetch.mockResolvedValue(answer(200));
+    await expect(
+      dispatch({
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'electron-main:cloud-endpoint',
+        authorityId: 'a',
+        interfaceKind: 'desktop',
+        grants: [],
+      } as unknown as CanopyCallerDescriptor),
+    ).rejects.toThrow();
+    expect(cloudFetch).not.toHaveBeenCalled();
+  });
+
+  it('answers legacy for a refusing, stalled, down or latched daemon, one read at a time', async () => {
+    await daemon(URL_A);
+    state.advertised = false; // a daemon without the reads
+    expect(await methods()).toEqual({ kind: 'legacy' });
+    state.advertised = true;
+    state.methods = false; // main's Cloud, but no methods read
+    expect(await methods()).toEqual({ kind: 'legacy' });
+    state.methods = true;
+    reply = 'refuse';
+    expect(await methods()).toEqual({ kind: 'legacy' });
+    jest.useFakeTimers();
+    try {
+      reply = 'stallMethods'; // main's Cloud, then the daemon's fetch stalls
+      const first = methods();
+      expect(methods()).toBe(first); // concurrent calls share one read
+      await jest.advanceTimersByTimeAsync(
+        route.DAEMON_CLOUD_SIGN_IN_METHODS_DEADLINE_MS,
+      );
+      expect(await first).toEqual({ kind: 'legacy' });
+      // The daemon is still working past main's deadline: no second query
+      // until it answers.
+      expect(methods()).toBe(first);
+      expect(queried).toHaveLength(4);
+      for (const late of stalls) late();
+      await jest.advanceTimersByTimeAsync(0);
+      reply = 'answer';
+      // A wedged attach holds the guard past its deadline: no second
+      // admission until it settles, then a fresh read.
+      let attach = (): void => {};
+      mockGet.mockReturnValue(
+        new Promise((_, reject) => {
+          attach = (): void => reject(new Error('late'));
+        }),
+      );
+      const wedged = methods();
+      await jest.advanceTimersByTimeAsync(
+        route.DAEMON_CLOUD_SIGN_IN_METHODS_DEADLINE_MS,
+      );
+      expect(await wedged).toEqual({ kind: 'legacy' });
+      const calls = mockGet.mock.calls.length;
+      expect(methods()).toBe(wedged);
+      expect(mockGet).toHaveBeenCalledTimes(calls);
+      attach();
+      await jest.advanceTimersByTimeAsync(0);
+      mockGet.mockRejectedValue(
+        connection.markUnreachable(new Error('down'), 'connection_lost'),
+      );
+      expect(await methods()).toEqual({ kind: 'legacy' });
+      expect(mockGet).toHaveBeenCalledTimes(calls + 1);
+    } finally {
+      jest.useRealTimers();
+    }
+    mockGet.mockClear();
+    state.latched = true;
+    expect(await methods()).toEqual({ kind: 'legacy' });
+    expect(mockGet).not.toHaveBeenCalled();
+    expect(mainRead).not.toHaveBeenCalled();
+    expect(codes()).toEqual(
+      [
+        'not_offered',
+        'not_offered',
+        'declined',
+        'deadline_exceeded',
+        'deadline_exceeded',
+        'connection_lost',
+        'health_latched',
+      ].map((reason) => `daemon_unavailable:${reason}`),
+    );
+  });
+});
+
+describe('chat transfer list on core-daemon (CAN-9199 L2 T1)', () => {
+  // Pins what main's session transfer host answers for the list once it goes
+  // to core.chat.transfer.list on the daemon: only the daemon calls the
+  // Cloud, pinned to the account main has signed in, and every unmet
+  // precondition fails closed before a daemon call.
+  const ct = {
+    platform: 'linux' as PlatformOperatingSystem | null,
+    latched: false,
+    accountId: 'acct-1' as string | null,
+    key: 'key-1',
+    // Main holds no account snapshot yet: the stored state is read instead.
+    cold: false,
+    guest: false,
+    admitted: 'acct-1' as string | undefined,
+    otherRoot: false,
+    reply: (): Promise<unknown> => Promise.resolve(undefined),
+  };
+  const initial = { ...ct };
+  const callers: unknown[] = [];
+  const sent: unknown[][] = [];
+  const legacy = jest.fn();
+  const actual = <T extends object>(path: string): T =>
+    jest.requireActual<T>(path);
+  interface Host {
+    list: (request: unknown) => Promise<unknown>;
+  }
+
+  const MOCKS: ReadonlyArray<[string, () => unknown]> = [
+    [
+      '@canopy/core-platform',
+      () => ({
+        ...actual('@canopy/core-platform'),
+        hostPlatformOperatingSystem: () => {
+          if (ct.platform === null) throw new Error('unknown host');
+          return ct.platform;
+        },
+      }),
+    ],
+    [
+      '../canopy-runtime/electron-daemon-health',
+      () => ({
+        getElectronDaemonHealth: () => ({
+          isLatched: (): boolean => ct.latched,
+          setConsumerEnabled: jest.fn(),
+          noteFallback: jest.fn(),
+        }),
+      }),
+    ],
+    [
+      '../canopy-runtime/electron-daemon-access',
+      () => {
+        const { getDataDir } = actual<{ getDataDir: () => string }>(
+          '../lib/paths',
+        );
+        const { signal } = new AbortController();
+        const call = (...args: unknown[]): Promise<unknown> => {
+          sent.push(args);
+          return ct.reply();
+        };
+        const client = { signal, query: call, instruction: call };
+        return {
+          getElectronDaemonFilesContext: () =>
+            Promise.resolve({
+              canonicalDataRoot: ct.otherRoot
+                ? join(tmpdir(), 'another-data-root')
+                : getDataDir(),
+              authorityId: 'a',
+            }),
+          getElectronDaemonConnections: () => ({
+            get: (caller: unknown) => {
+              callers.push(caller);
+              return Promise.resolve({ signal, client });
+            },
+          }),
+        };
+      },
+    ],
+    [
+      '../canopy-runtime/electron-daemon-runtime-client',
+      () => ({
+        ...actual('../canopy-runtime/electron-daemon-runtime-client'),
+        getDaemonDomainRoute: () => ({
+          admissionIdentity: () => Promise.resolve(ct.admitted),
+          admissionRefused: () => false,
+        }),
+      }),
+    ],
+    [
+      '../lib/canopy-cloud-account-store',
+      () => ({
+        ...actual('../lib/canopy-cloud-account-store'),
+        peekCanopyCloudAccountId: () => (ct.cold ? undefined : ct.accountId),
+        peekCanopyCloudAccount: () =>
+          ct.cold
+            ? null
+            : {
+                account: ct.accountId === null ? null : { id: ct.accountId },
+                apiKey: ct.key,
+                authMode: ct.guest ? 'guest' : 'oauth',
+              },
+        loadCanopyCloudAccountPublicState: () =>
+          Promise.resolve({
+            read: 'ok',
+            account: ct.accountId === null ? null : { id: ct.accountId },
+            authMode: ct.guest ? 'guest' : 'oauth',
+          }),
+      }),
+    ],
+    [
+      // Main's own session transfer must never serve the list.
+      '../lib/session-transfer',
+      () => ({ listSessionExports: legacy }),
+    ],
+  ];
+
+  // The host loads its route on each call, so each test runs isolated.
+  const withHost = (
+    run: (
+      host: Host,
+      ClientError: typeof CanopyClientErrorType,
+      dispatch: (params: object) => Promise<unknown>,
+    ) => Promise<void>,
+  ): Promise<void> =>
+    jest.isolateModulesAsync(async () => {
+      for (const [path, factory] of MOCKS) jest.doMock(path, factory);
+      const { createCoreChatTransferAdapter, createDesktopChatTransferHost } =
+        await import('../canopy-runtime/core-chat-transfer-adapter');
+      const { CanopyClientError } = await import('@canopy/core-client');
+      const { LOCAL_DESKTOP_AUTHORITY_ID } =
+        await import('../canopy-runtime/desktop-runtime-identity');
+      const host = createDesktopChatTransferHost();
+      // The dispatcher's handler over the same host.
+      const handler =
+        createCoreChatTransferAdapter(host).queries['core.chat.transfer.list'];
+      const dispatch = (params: object): Promise<unknown> =>
+        Promise.resolve(
+          handler(
+            params as never,
+            {
+              caller: {
+                authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+                interfaceKind: 'desktop',
+              },
+            } as never,
+          ),
+        );
+      await run(host as never, CanopyClientError, dispatch);
+    });
+  // jest hands an isolated require a mock instance already cached outside
+  // isolation before it calls this block's factory, and doMock/dontMock do
+  // not evict it. Earlier blocks leave such instances (another block's
+  // daemon health latch, its logging stub), so drop them first.
+  beforeAll(() => jest.resetModules());
+  afterAll(() => {
+    for (const [path] of MOCKS) jest.dontMock(path);
+  });
+  beforeEach(() => {
+    Object.assign(ct, initial);
+    callers.length = 0;
+    sent.length = 0;
+    legacy.mockReset();
+  });
+
+  it('lists through the daemon only, pinned to the signed-in account', () =>
+    withHost(async (host, ClientError) => {
+      ct.reply = (): Promise<unknown> =>
+        Promise.resolve({
+          transfers: [{ transferId: 'exp-1', title: 'T', repos: [] }],
+          nextCursor: 'c2',
+        });
+      await expect(
+        host.list({ q: 'a', cursor: 'c1', limit: 5 }),
+      ).resolves.toEqual({
+        data: [{ id: 'exp-1', title: 'T', repos: [] }],
+        nextCursor: 'c2',
+      });
+      expect(sent[0]).toEqual([
+        'core.chat.transfer.list',
+        { query: 'a', cursor: 'c1', limit: 5 },
+        expect.objectContaining({
+          metadata: { expectedCloudAccountId: 'acct-1' },
+        }),
+      ]);
+      expect(callers).toEqual([
+        expect.objectContaining({
+          clientInstanceId: 'electron-main:chat-transfer',
+          grants: ['core.chat.read'],
+        }),
+      ]);
+      // Another account signed in while the daemon read: its list is not shown.
+      ct.reply = (): Promise<unknown> => {
+        ct.accountId = 'acct-2';
+        return Promise.resolve({ transfers: [], nextCursor: null });
+      };
+      await expect(host.list({})).rejects.toMatchObject({
+        payload: { kind: 'failed_precondition' },
+      });
+      // A late 401 for the previous account does not sign out the new one.
+      Object.assign(ct, initial);
+      ct.reply = (): Promise<unknown> => {
+        ct.accountId = 'acct-2';
+        return Promise.reject(
+          new ClientError({
+            kind: 'unauthenticated',
+            message: 'Sign in to transfer chat sessions.',
+            retry: { kind: 'never' },
+          }),
+        );
+      };
+      await expect(host.list({})).rejects.toMatchObject({
+        payload: { kind: 'failed_precondition' },
+      });
+      // Same account, key renewed while the daemon read: a late 401 for the
+      // old key answers failed_precondition, not a sign-in prompt.
+      Object.assign(ct, initial);
+      const held401 = (): { reached: Promise<void>; release: () => void } => {
+        let release = (): void => undefined;
+        const reached = new Promise<void>((ok) => {
+          ct.reply = (): Promise<unknown> =>
+            new Promise((_, reject) => {
+              release = (): void =>
+                reject(
+                  new ClientError({
+                    kind: 'unauthenticated',
+                    message: 'Sign in to transfer chat sessions.',
+                    retry: { kind: 'never' },
+                  }),
+                );
+              ok();
+            });
+        });
+        return { reached, release: () => release() };
+      };
+      let pending = held401();
+      const late = host.list({}).catch((error: unknown) => error);
+      await pending.reached;
+      ct.key = 'key-2';
+      pending.release();
+      const answer = await late;
+      expect(answer).toMatchObject({
+        payload: { kind: 'failed_precondition' },
+      });
+      expect(answer).not.toMatchObject({
+        payload: { kind: 'unauthenticated' },
+      });
+      // With the key unchanged, the same 401 still asks for sign-in.
+      pending = held401();
+      const unchanged = host.list({}).catch((error: unknown) => error);
+      await pending.reached;
+      pending.release();
+      expect(await unchanged).toMatchObject({
+        payload: { kind: 'unauthenticated' },
+      });
+      expect(legacy).not.toHaveBeenCalled();
+    }));
+
+  it('fails closed before any daemon call, and keeps the daemon error kind', () =>
+    withHost(async (host, ClientError, dispatch) => {
+      const refused: Array<[Partial<typeof ct>, string]> = [
+        [{ platform: null }, 'unavailable'],
+        [{ latched: true }, 'unavailable'],
+        [{ accountId: null }, 'unauthenticated'],
+        // A guest cannot transfer chat sessions, as in main's session transfer.
+        [{ guest: true }, 'unauthenticated'],
+        // Cold read: no cached account, the stored state is a guest.
+        [{ cold: true, guest: true }, 'unauthenticated'],
+        [{ otherRoot: true }, 'unavailable'],
+        [{ admitted: 'acct-2' }, 'failed_precondition'],
+        [{ admitted: undefined }, 'unavailable'],
+      ];
+      for (const [state, kind] of refused) {
+        Object.assign(ct, initial, state);
+        await expect(host.list({})).rejects.toMatchObject({
+          payload: { kind },
+        });
+      }
+      expect(sent).toHaveLength(0);
+      Object.assign(ct, initial);
+      ct.reply = (): Promise<unknown> =>
+        Promise.reject(
+          new ClientError({
+            kind: 'permission_denied',
+            message: 'This account cannot transfer chat sessions.',
+            retry: { kind: 'never' },
+          }),
+        );
+      await expect(host.list({})).rejects.toMatchObject({
+        payload: { kind: 'permission_denied' },
+      });
+      // The dispatcher keeps the daemon's kind and retry for its callers.
+      ct.reply = (): Promise<unknown> =>
+        Promise.reject(
+          new ClientError({
+            kind: 'unavailable',
+            message: 'Chat sessions in the cloud could not be reached.',
+            retry: { kind: 'same_request' },
+          }),
+        );
+      await expect(dispatch({})).rejects.toMatchObject({
+        payload: { kind: 'unavailable', retry: { kind: 'same_request' } },
+      });
+      ct.reply = (): Promise<unknown> =>
+        Promise.reject(new Error('socket closed'));
+      await expect(host.list({})).rejects.toMatchObject({
+        payload: { kind: 'unavailable' },
+      });
+      expect(legacy).not.toHaveBeenCalled();
+    }));
+});
+
+describe('org member folder inspection pure move and wire sanitization (CAN-9912)', () => {
+  it('re-exports the moved inspector and sanitizes workspace names with slashes for the wire schema', async () => {
+    const coreFolder =
+      await import('@canopy/core-runtime/node/org-projects/folder-inspection');
+    const desktopInspector =
+      await import('../lib/org-member-folder-inspection');
+    const desktopMultiRepo =
+      await import('../lib/org-member-multi-repo-repositories');
+    const desktopRelationships =
+      await import('../lib/org-project-relationships');
+    const {
+      CoreOrgProjectFolderInspectResultSchema,
+      toWireOrgProjectFolderInspectResult,
+    } = await import('@canopy/protocol/canopy-core');
+
+    expect(desktopInspector.createOrgMemberFolderInspector).toBe(
+      coreFolder.createOrgMemberFolderInspector,
+    );
+    expect(desktopMultiRepo.resolveMultiRepoRepositories).toBe(
+      coreFolder.resolveMultiRepoRepositories,
+    );
+    expect(desktopRelationships.holdsOrganizationRepository).toBe(
+      coreFolder.holdsOrganizationRepository,
+    );
+
+    const makeInspector = (
+      repos: readonly { name: string; repoPath: string }[],
+    ): ReturnType<typeof coreFolder.createOrgMemberFolderInspector> =>
+      coreFolder.createOrgMemberFolderInspector({
+        realpath: (p) => Promise.resolve(p),
+        dataDir: {
+          root: () => '/app-data',
+          defaultCloneRoot: () => '/app-data/repos',
+        },
+        catalog: {
+          refresh: () =>
+            Promise.resolve({
+              context: 'org-1',
+              revision: 'rev-1',
+              projects: [],
+              fetchedAt: '2026-12-17T00:00:00.000Z',
+              stale: false,
+              error: null,
+            }),
+        },
+        sidebar: {
+          list: () =>
+            Promise.resolve([
+              {
+                id: 'ws-personal-multi',
+                name: 'Tools / experiments',
+                type: 'multi-repo' as const,
+                sourceRepoPath: '/work/tools',
+                repos,
+                owner: { type: 'personal' },
+              },
+            ]),
+          assertImportable: () => Promise.resolve(),
+        },
+        git: {
+          topLevel: () =>
+            Promise.resolve({
+              kind: 'repository' as const,
+              topLevel: '/work/tools',
+            }),
+          commonDir: () => Promise.resolve('/work/tools/.git'),
+          remoteUrl: (repoPath) =>
+            Promise.resolve(
+              repoPath === '/work/tools'
+                ? 'https://github.com/outside/root.git'
+                : 'https://github.com/outside/child.git',
+            ),
+        },
+        manifest: {
+          rejectUnsafe: () => Promise.resolve(),
+          hasMultipleRepos: () => Promise.resolve(false),
+          repositories: () => Promise.resolve([]),
+        },
+      });
+
+    // Legacy in-process output stays verbatim (pure move), while the wire
+    // sanitizer preserves the outside-organization refusal instead of failing
+    // schema validation.
+    const slashOnly = await makeInspector([]).inspect('org-1', '/work/tools');
+    expect(slashOnly).toEqual({
+      kind: 'refused',
+      reason: 'outside-organization',
+      repositories: ['Tools / experiments'],
+    });
+    expect(
+      CoreOrgProjectFolderInspectResultSchema.safeParse(slashOnly).success,
+    ).toBe(false);
+    const wireSlashOnly = toWireOrgProjectFolderInspectResult(slashOnly);
+    expect(wireSlashOnly).toEqual({
+      kind: 'refused',
+      reason: 'outside-organization',
+    });
+    expect(
+      CoreOrgProjectFolderInspectResultSchema.safeParse(wireSlashOnly).success,
+    ).toBe(true);
+
+    const mixed = await makeInspector([
+      { name: 'ext-repo', repoPath: '/work/tools/ext' },
+    ]).inspect('org-1', '/work/tools');
+    const wireMixed = toWireOrgProjectFolderInspectResult(mixed);
+    expect(wireMixed).toEqual({
+      kind: 'refused',
+      reason: 'outside-organization',
+      repositories: ['ext-repo'],
+    });
+    expect(
+      CoreOrgProjectFolderInspectResultSchema.safeParse(wireMixed).success,
+    ).toBe(true);
+  });
+});
+
+describe('org member folder inspection on core-daemon (CAN-9912)', () => {
+  const ORG_ID = '11111111-1111-4111-8111-111111111111';
+  const makeProject = (
+    id: string,
+    owner: string,
+    name: string,
+    use = true,
+  ): Record<string, unknown> => ({
+    id,
+    organizationId: ORG_ID,
+    name,
+    description: null,
+    kind: 'CODE',
+    purpose: 'project',
+    visibility: 'organization',
+    memberOwned: false,
+    location: 'LOCAL',
+    repository: {
+      provider: 'github',
+      host: 'github.com',
+      owner,
+      name,
+      verification: 'VERIFIED',
+      providerRepoId: id,
+    },
+    state: 'ACTIVE',
+    revision: 1,
+    authorizationVersion: 1,
+    defaultListed: true,
+    preference: 'FOLLOW_DEFAULTS',
+    listed: true,
+    capabilities: { administer: false, use, manageCloud: false },
+    instance: null,
+  });
+
+  const provenCaller = (
+    grants: readonly CanopyCallerDescriptor['grants'][number][],
+  ): CanopyCallerDescriptor => ({
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-main:org-project-links',
+    authorityId: 'auth-1',
+    interfaceKind: 'desktop',
+    grants: [...grants],
+  });
+
+  it('serves org folder inspection parity, W5 overlaps, CAN-8418 clone/notGitRepository rules, multi-repo sanitization, and grant refusal', async () => {
+    const { createCoreOrgProjectFolderInspectionModule, isQualifiedHostPath } =
+      await import('@canopy/core-runtime/node/org-projects/folder-inspection');
+    const { GitRepositoryReadError } =
+      await import('@canopy/core-runtime/node/git/repository-reads');
+    const { CORE_ORG_PROJECT_FOLDER_INSPECTION_GRANTS } =
+      await import('@canopy/protocol/canopy-core');
+
+    const { realpathSync } = await import('node:fs');
+    const base = realpathSync(
+      mkdtempSync(join(tmpdir(), 'org-folder-daemon-')),
+    );
+    const dataRoot = join(base, 'data');
+    const wsRoot = join(dataRoot, 'workspaces');
+    const reposRoot = join(dataRoot, 'repos');
+    const external = join(base, 'ext');
+    mkdirSync(wsRoot, { recursive: true });
+    mkdirSync(reposRoot, { recursive: true });
+    mkdirSync(external, { recursive: true });
+
+    const dirMatch = join(external, 'repo-match');
+    const dirNew = join(external, 'repo-new');
+    const dirNoAccess = join(external, 'repo-no-access');
+    const dirAmbig = join(external, 'repo-ambig');
+    const dirCowork = join(external, 'cowork-dir');
+    const dirMultiOk = join(external, 'multi-ok');
+    const dirMultiOut = join(external, 'multi-out');
+    const dirOrgTracked = join(external, 'org-tracked');
+    const dirOrgChild = join(dirOrgTracked, 'sub');
+    const dirPersonalSingle = join(external, 'personal-single');
+    const dirPersonalSlash = join(external, 'personal-slash');
+    const dirCloneOk = join(reposRoot, 'cloned-repo');
+    const dirCloneDubious = join(reposRoot, 'dubious-repo');
+    const dirCloneStaging = join(reposRoot, '.canopy-setup-1', 'staged');
+    const dirDataMisc = join(dataRoot, 'misc');
+    for (const d of [
+      dirMatch,
+      dirNew,
+      dirNoAccess,
+      dirAmbig,
+      dirCowork,
+      dirMultiOk,
+      dirMultiOut,
+      dirOrgTracked,
+      dirOrgChild,
+      dirPersonalSingle,
+      dirPersonalSlash,
+      dirCloneOk,
+      dirCloneDubious,
+      dirCloneStaging,
+      dirDataMisc,
+    ]) {
+      mkdirSync(d, { recursive: true });
+    }
+    for (const d of [
+      dirMatch,
+      dirNew,
+      dirNoAccess,
+      dirAmbig,
+      dirMultiOk,
+      dirMultiOut,
+      dirPersonalSingle,
+      dirPersonalSlash,
+      dirCloneOk,
+    ]) {
+      mkdirSync(join(d, '.git'), { recursive: true });
+    }
+
+    const writeW5 = (
+      id: string,
+      name: string,
+      type: 'single-repo' | 'multi-repo',
+      manifest: Record<string, unknown>,
+    ): Record<string, unknown> => {
+      mkdirSync(join(wsRoot, id), { recursive: true });
+      writeFileSync(
+        join(wsRoot, id, 'workspace.json'),
+        JSON.stringify({ version: 1, name, repos: [], ...manifest }),
+      );
+      return { id, name, type, color: '#000000' };
+    };
+    const w5Entries = [
+      writeW5('org-ws', 'OrgRepo', 'single-repo', {
+        type: 'single-repo',
+        repoPath: dirOrgTracked,
+        owner: {
+          type: 'organization',
+          organizationId: ORG_ID,
+          projectId: '22222222-2222-4222-8222-222222222222',
+          instanceId: '33333333-3333-4333-8333-333333333333',
+          bindingGeneration: 0,
+        },
+      }),
+      writeW5('personal-single', 'PersonalSingle', 'single-repo', {
+        type: 'single-repo',
+        repoPath: dirPersonalSingle,
+      }),
+      writeW5('personal-slash', 'Tools / experiments', 'multi-repo', {
+        type: 'multi-repo',
+        sourceRepoPath: dirPersonalSlash,
+        repos: [],
+      }),
+    ];
+    writeFileSync(
+      join(wsRoot, 'index.json'),
+      JSON.stringify({ version: 1, workspaces: w5Entries }),
+    );
+
+    const projects = [
+      makeProject('p-match', 'acme', 'alpha', true),
+      makeProject('p-beta', 'acme', 'beta', true),
+      makeProject('p-no-access', 'acme', 'locked', false),
+      makeProject('p-ambig-1', 'acme', 'dup', true),
+      makeProject('p-ambig-2', 'acme', 'dup', true),
+    ];
+
+    const remotes = new Map<string, string>([
+      [dirMatch, 'https://github.com/acme/alpha.git'],
+      [dirNew, 'https://github.com/acme/fresh.git'],
+      [dirNoAccess, 'https://github.com/acme/locked.git'],
+      [dirAmbig, 'https://github.com/acme/dup.git'],
+      [dirMultiOk, 'https://github.com/acme/alpha.git'],
+      [dirMultiOut, 'https://github.com/acme/alpha.git'],
+      [dirPersonalSingle, 'https://github.com/acme/alpha.git'],
+      [dirPersonalSlash, 'https://github.com/outside/root.git'],
+      [dirCloneOk, 'https://github.com/acme/fresh.git'],
+    ]);
+    let gitAvailable = true;
+    let catalogStale = false;
+    const unqualifiedGitTargets: string[] = [];
+    const gitReader = {
+      read: (
+        read: { kind: string; directory?: string },
+        cwd: string,
+      ): Promise<string> => {
+        const target = read.directory ?? cwd;
+        if (!isQualifiedHostPath(target, process.platform === 'win32')) {
+          unqualifiedGitTargets.push(target);
+          return Promise.reject(new Error(`unqualified git path: ${target}`));
+        }
+        if (read.kind === 'git-dir') {
+          if (target === dirCowork)
+            return Promise.reject(
+              new GitRepositoryReadError('exit_status', {
+                exitCode: 128,
+                notGitRepository: true,
+              }),
+            );
+          if (target === dirCloneDubious)
+            return Promise.reject(
+              new GitRepositoryReadError('exit_status', {
+                exitCode: 128,
+                notGitRepository: false,
+              }),
+            );
+          return Promise.resolve('.git\n');
+        }
+        if (read.kind === 'toplevel') return Promise.resolve(`${target}\n`);
+        if (read.kind === 'common-dir') return Promise.resolve('.git\n');
+        if (read.kind === 'origin-url') {
+          const url = remotes.get(target);
+          return url
+            ? Promise.resolve(`${url}\n`)
+            : Promise.reject(
+                new GitRepositoryReadError('exit_status', { exitCode: 2 }),
+              );
+        }
+        if (read.kind === 'remote-names') return Promise.resolve('');
+        return Promise.reject(new Error(`unexpected git read ${read.kind}`));
+      },
+    };
+
+    const canopyJson = {
+      candidates: (dir: string): readonly string[] => [
+        join(dir, 'canopy.json'),
+      ],
+      read: (
+        dir: string,
+      ): Promise<
+        | { kind: 'absent' }
+        | {
+            kind: 'valid';
+            file: { repos?: { id: string; name: string; url: string }[] };
+          }
+      > => {
+        if (dir === dirMultiOk)
+          return Promise.resolve({
+            kind: 'valid',
+            file: {
+              repos: [
+                {
+                  id: 'r-beta',
+                  name: 'beta',
+                  url: 'https://github.com/acme/beta.git',
+                },
+              ],
+            },
+          });
+        if (dir === dirMultiOut)
+          return Promise.resolve({
+            kind: 'valid',
+            file: {
+              repos: [
+                {
+                  id: 'r-ext',
+                  name: 'ext-repo',
+                  url: 'https://github.com/other/ext.git',
+                },
+              ],
+            },
+          });
+        return Promise.resolve({ kind: 'absent' });
+      },
+    };
+
+    const folderModule = createCoreOrgProjectFolderInspectionModule({
+      catalog: {
+        refresh: () =>
+          Promise.resolve({
+            context: ORG_ID,
+            revision: 'rev-1',
+            projects: projects as never,
+            fetchedAt: '2026-12-17T00:00:00.000Z',
+            stale: catalogStale,
+            error: catalogStale ? ('unavailable' as const) : null,
+          }),
+      },
+      dataRoot,
+      git: () => (gitAvailable ? (gitReader as never) : undefined),
+      gitTimeoutMs: 2_000,
+      canopyJson: canopyJson as never,
+      platform: process.platform,
+    });
+    const graph = createRuntimeProfileGraph({
+      profile: 'core+worker',
+      modules: [folderModule],
+      identity: { runtimeId: 'rt', hostId: 'host', authorityId: 'auth-1' },
+      phaseDeadlineMs: 1_000,
+      shutdownTimeoutMs: 50,
+    });
+    await graph.start();
+    try {
+      const inspect = (
+        path: string,
+        grants: readonly CanopyCallerDescriptor['grants'][number][] = [
+          CORE_ORG_PROJECT_FOLDER_INSPECTION_GRANTS.read,
+        ],
+      ): Promise<unknown> =>
+        graph.dispatcher.query(
+          'core.orgProject.folder.inspect',
+          { organizationId: ORG_ID, path },
+          { caller: provenCaller(grants) },
+        );
+
+      // Org member code match, new repo, no-access, ambiguous, cowork
+      await expect(inspect(dirMatch)).resolves.toEqual({
+        kind: 'code',
+        target: { projectId: 'p-match', projectName: 'alpha' },
+        repository: { host: 'github.com', owner: 'acme', name: 'alpha' },
+      });
+      await expect(inspect(dirNew)).resolves.toEqual({
+        kind: 'code',
+        target: 'new',
+        repository: { host: 'github.com', owner: 'acme', name: 'fresh' },
+      });
+      await expect(inspect(dirNoAccess)).resolves.toEqual({
+        kind: 'refused',
+        reason: 'no-access',
+      });
+      await expect(inspect(dirAmbig)).resolves.toEqual({
+        kind: 'refused',
+        reason: 'ambiguous',
+      });
+      await expect(inspect(dirCowork)).resolves.toEqual({ kind: 'cowork' });
+
+      // Multi-repo match + outside-organization
+      await expect(inspect(dirMultiOk)).resolves.toEqual({
+        kind: 'multi-repo',
+        repositoryCount: 2,
+      });
+      await expect(inspect(dirMultiOut)).resolves.toEqual({
+        kind: 'refused',
+        reason: 'outside-organization',
+        repositories: ['ext-repo'],
+      });
+
+      // W5 tracked-root overlaps & Personal adoption + slash-name wire sanitization
+      await expect(inspect(dirOrgTracked)).resolves.toEqual({
+        kind: 'refused',
+        reason: 'already-org-project',
+      });
+      await expect(inspect(dirOrgChild)).resolves.toEqual({
+        kind: 'refused',
+        reason: 'overlaps-project',
+      });
+      await expect(inspect(dirPersonalSingle)).resolves.toEqual({
+        kind: 'code',
+        target: { projectId: 'p-match', projectName: 'alpha' },
+        repository: { host: 'github.com', owner: 'acme', name: 'alpha' },
+        personalWorkspaceId: 'personal-single',
+      });
+      await expect(inspect(dirPersonalSlash)).resolves.toEqual({
+        kind: 'refused',
+        reason: 'outside-organization',
+      });
+
+      // CAN-8418 data-dir, app-clone exemption, staging, dubious ownership
+      await expect(inspect(dirDataMisc)).resolves.toEqual({
+        kind: 'refused',
+        reason: 'app-data-folder',
+      });
+      await expect(inspect(dirCloneStaging)).resolves.toEqual({
+        kind: 'refused',
+        reason: 'app-data-folder',
+      });
+      await expect(inspect(dirCloneOk)).resolves.toEqual({
+        kind: 'code',
+        target: 'new',
+        repository: { host: 'github.com', owner: 'acme', name: 'fresh' },
+      });
+      await expect(inspect(dirCloneDubious)).resolves.toEqual({
+        kind: 'refused',
+        reason: 'unreadable',
+      });
+
+      // Invalid path, Windows & POSIX qualified path checks, stale catalog & split mode fail closed
+      expect(isQualifiedHostPath('\\folder', true)).toBe(false);
+      expect(isQualifiedHostPath('C:folder', true)).toBe(false);
+      expect(isQualifiedHostPath('\\\\?\\C:\\folder', true)).toBe(false);
+      expect(isQualifiedHostPath('C:\\folder', true)).toBe(true);
+      expect(isQualifiedHostPath('\\\\server\\share\\folder', true)).toBe(true);
+      expect(isQualifiedHostPath('/folder', false)).toBe(true);
+      expect(isQualifiedHostPath('relative/folder', false)).toBe(false);
+      expect(isQualifiedHostPath('\\folder', false)).toBe(false);
+      const winMod = createCoreOrgProjectFolderInspectionModule({
+        catalog: { refresh: () => Promise.reject(new Error('unused')) },
+        dataRoot,
+        git: () => undefined,
+        gitTimeoutMs: 2_000,
+        canopyJson: canopyJson as never,
+        platform: 'win32',
+      });
+      const winInspect =
+        winMod.handlers.queries['core.orgProject.folder.inspect'];
+      const ctx = {
+        caller: provenCaller([CORE_ORG_PROJECT_FOLDER_INSPECTION_GRANTS.read]),
+        signal: new AbortController().signal,
+      } as never;
+      await expect(
+        winInspect({ organizationId: ORG_ID, path: '\\folder' }, ctx),
+      ).resolves.toEqual({ kind: 'refused', reason: 'unreadable' });
+      await expect(
+        winInspect({ organizationId: ORG_ID, path: 'C:folder' }, ctx),
+      ).resolves.toEqual({ kind: 'refused', reason: 'unreadable' });
+      await expect(inspect('relative/path')).resolves.toEqual({
+        kind: 'refused',
+        reason: 'unreadable',
+      });
+      await expect(inspect(`${dirMatch}\0bad`)).resolves.toEqual({
+        kind: 'refused',
+        reason: 'unreadable',
+      });
+      catalogStale = true;
+      await expect(inspect(dirMatch)).resolves.toEqual({
+        kind: 'refused',
+        reason: 'unreadable',
+      });
+      catalogStale = false;
+      gitAvailable = false;
+      await expect(inspect(dirMatch)).resolves.toEqual({
+        kind: 'refused',
+        reason: 'unreadable',
+      });
+      gitAvailable = true;
+
+      // Proven-peer-only grant enforcement
+      await expect(
+        inspect(dirMatch, ['core.orgProject.links.read']),
+      ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+
+      // Persisted multi-repo with an unqualified child path must fail closed
+      // even when its root matches an organization repository.
+      const badChildEntry = writeW5(
+        'personal-bad-child',
+        'OrgRootBadChild',
+        'multi-repo',
+        {
+          type: 'multi-repo',
+          sourceRepoPath: dirMatch,
+          repos: [
+            { id: 'rel-child', name: 'rel-child', repoPath: 'relative/child' },
+          ],
+        },
+      );
+      writeFileSync(
+        join(wsRoot, 'index.json'),
+        JSON.stringify({
+          version: 1,
+          workspaces: [...w5Entries, badChildEntry],
+        }),
+      );
+      await expect(inspect(dirMatch)).resolves.toEqual({
+        kind: 'refused',
+        reason: 'unreadable',
+      });
+      expect(unqualifiedGitTargets).toEqual([]);
+    } finally {
+      await graph.shutdown('test');
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it('desktop route fails closed on latched or unreachable daemon with zero main fallback', async () => {
+    const query = jest.fn();
+    const getConn = jest.fn();
+    let latched = false;
+    let mod: typeof FolderInspection | null = null;
+    jest.isolateModules(() => {
+      jest.doMock('../canopy-runtime/electron-daemon-access', () => ({
+        getElectronDaemonFilesContext: (): Promise<unknown> =>
+          Promise.resolve({ authorityId: 'auth-1', canonicalDataRoot: '/x' }),
+        getElectronDaemonConnections: (): unknown => ({
+          get: (caller: CanopyCallerDescriptor): Promise<unknown> => {
+            getConn(caller);
+            return Promise.resolve({
+              client: { query },
+              signal: new AbortController().signal,
+            });
+          },
+        }),
+      }));
+      jest.doMock('../canopy-runtime/electron-daemon-health', () => ({
+        getElectronDaemonHealth: (): unknown => ({
+          isLatched: (): boolean => latched,
+        }),
+      }));
+      mod = jest.requireActual('../lib/org-member-folder-inspection');
+    });
+    if (mod === null) throw new Error('folder inspection module not loaded');
+    const route: typeof FolderInspection = mod;
+
+    expect(IPC_CHANNELS.orgProjectsInspectFolder).toBe(
+      'org-projects:inspect-folder',
+    );
+    expect(route.DAEMON_ORG_PROJECT_FOLDER_INSPECTION_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
+
+    // Happy path routes to core.orgProject.folder.inspect with peer-only grant
+    query.mockResolvedValueOnce({ kind: 'cowork' });
+    await expect(
+      route.inspectOrgMemberFolderInDaemon(ORG_ID, '/work/folder'),
+    ).resolves.toEqual({ kind: 'cowork' });
+    expect(query).toHaveBeenLastCalledWith('core.orgProject.folder.inspect', {
+      organizationId: ORG_ID,
+      path: '/work/folder',
+    });
+    expect(getConn).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        clientInstanceId: 'electron-main:org-project-links',
+        grants: ['core.orgProject.folderInspection.read'],
+      }),
+    );
+
+    // Daemon error fails closed to unreadable (no main fallback)
+    query.mockRejectedValueOnce(new Error('daemon disconnected'));
+    await expect(
+      route.inspectOrgMemberFolderInDaemon(ORG_ID, '/work/folder'),
+    ).resolves.toEqual({ kind: 'refused', reason: 'unreadable' });
+
+    // Latched daemon fails closed without opening a session
+    route.resetOrgMemberFolderInspectorForTests();
+    getConn.mockClear();
+    latched = true;
+    await expect(
+      route.inspectOrgMemberFolderInDaemon(ORG_ID, '/work/folder'),
+    ).resolves.toEqual({ kind: 'refused', reason: 'unreadable' });
+    expect(getConn).not.toHaveBeenCalled();
   });
 });

@@ -32,6 +32,7 @@ import {
   type CoworkWorkEntryData,
 } from '@canopy/desktop-shared/types';
 import { hasMigrationRun, markMigrationRun } from './migrations';
+import { isChatStateConstructionAdmitted } from '../services/chat-state-construction-gate';
 import { reportStartupStepFailure } from './startup-step';
 import { readWorkspaceIndexEntries } from './sidebar-items';
 import { readChatTabsFileForIndex } from './chat-tabs-reader';
@@ -166,6 +167,9 @@ export async function migrateWorkspaceChatsToWorkEntries(
 }
 
 export async function migrateCoworkChatsToWorkEntries(): Promise<void> {
+  // CAN-9909 Z-STRT: the split writes main's chat state, which it never
+  // builds once the daemon hosts chats; skip without marking the migration.
+  if (!isChatStateConstructionAdmitted()) return;
   if (await hasMigrationRun(COWORK_WORK_ENTRIES_MIGRATION_KEY)) {
     return;
   }

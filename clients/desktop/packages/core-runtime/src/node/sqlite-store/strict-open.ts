@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import type { PlatformOperatingSystem } from '../../platform/platform-services';
 import { openCheckedFolderForFlush } from './checked-flush';
+import { markOwnershipUncertain } from './connection-state';
 import {
   SQLITE_STORE_FOUNDATION_VERSION,
   type SqliteStoreDefinition,
@@ -48,6 +49,10 @@ export interface StoreOpenOptions {
   readonly definition: SqliteStoreDefinition;
   readonly now: () => Date;
   readonly createFor?: StoreCreateAuthorization;
+  readonly takeIdentityGrant?: (
+    file: string,
+    observed: BigIntStats,
+  ) => Promise<void>;
   /**
    * Verify the ACL on the checked canonical path and bind the verdict to the
    * observed file identity. Inspect it outside the SQLite host process, for
@@ -70,7 +75,11 @@ interface WritableStoreConnection {
 interface ProtectedStoreConnection {
   readonly readOnly: true;
   readonly schemaVersion: number;
-  readonly read: (methodName: string, args: unknown) => Promise<unknown>;
+  readonly read: (
+    methodName: string,
+    args: unknown,
+    requireLive?: () => void,
+  ) => Promise<unknown>;
   readonly close: () => Promise<void>;
 }
 
@@ -241,13 +250,14 @@ function protectedConnection(
   return {
     readOnly: true,
     schemaVersion,
-    read: (methodName, args): Promise<unknown> => {
+    read: (methodName, args, requireLive): Promise<unknown> => {
       if (closing !== undefined || trustRefused) {
         return Promise.reject(new SqliteStoreError('STORE_UNAVAILABLE'));
       }
       const result = pending.then(async (): Promise<unknown> => {
         if (trustRefused) throw new SqliteStoreError('STORE_UNAVAILABLE');
         await checkReadTrust();
+        requireLive?.();
         try {
           return read(methodName, args);
         } finally {
@@ -462,6 +472,10 @@ export async function openSqliteStore(
       }
       before = await inspectCleanFile(verifyAcl);
     }
+    if (options.takeIdentityGrant !== undefined) {
+      await options.takeIdentityGrant(file, before);
+      requireSameFile(before, await inspectCleanFile());
+    }
     checkBeforeWrite = async (): Promise<void> => {
       requireSameFile(before, await inspectCleanFile());
     };
@@ -592,6 +606,7 @@ export async function openSqliteStore(
       } catch {
         // The typed refusal stays the result. A failed protected close keeps
         // its handle in quarantine.
+        markOwnershipUncertain(refusal);
       }
       throw refusal;
     }

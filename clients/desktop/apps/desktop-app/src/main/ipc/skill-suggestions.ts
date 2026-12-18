@@ -69,9 +69,10 @@ export function validateSkillSuggestionResolveRequest(
 }
 
 /**
- * Repeat-task skill suggestion IPC (CAN-385). `getPending` and `list` return
- * nothing while the feature gate is closed; `resolve` stays available so
- * pending resolution retries can drain.
+ * Repeat-task skill suggestion IPC (CAN-385), answered by core-daemon, the
+ * state's single writer (CAN-9911). `getPending` and `list` return nothing
+ * while the feature gate is closed; `resolve` stays available so pending
+ * resolution retries can drain.
  */
 export function registerSkillSuggestionHandlers(
   resolveCaller: DesktopIpcCallerResolver,
@@ -94,13 +95,17 @@ export function registerSkillSuggestionHandlers(
   });
   registerIpcHandler<[unknown], IPCResult<PendingSkillSuggestion | null>>(
     SKILL_SUGGESTION_CHANNELS.getPending,
-    (event, value) => {
+    async (event, value) => {
       resolveCaller(event);
       const origin = validateSkillSuggestionOrigin(value);
       remember(event.sender);
+      // Served by core-daemon (CAN-9911); an outage shows no banner.
       return {
         success: true,
-        data: skillSuggestionSurfacing.getPending(origin, event.sender.id),
+        data: await skillSuggestionSurfacing.getPending(
+          origin,
+          event.sender.id,
+        ),
       };
     },
   );

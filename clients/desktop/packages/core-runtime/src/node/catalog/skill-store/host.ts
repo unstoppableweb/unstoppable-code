@@ -109,6 +109,8 @@ export interface SkillStoreHostPorts {
     repo: string,
     token: string | null,
     branch?: string,
+    /** Checked before each branch it tries (CAN-9910 D2e). */
+    signal?: AbortSignal,
   ): Promise<{
     tree: SkillStoreGitHubTreeEntry[];
     resolvedBranch: string;
@@ -119,6 +121,8 @@ export interface SkillStoreHostPorts {
     repo: string,
     branch?: string,
     subPath?: string,
+    /** Checked before each SKILL.md request (CAN-9910 D2e). */
+    signal?: AbortSignal,
   ): Promise<{
     skills: AvailableSkill[];
     resolvedBranch: string;
@@ -189,7 +193,68 @@ export interface SkillStoreHostPorts {
   }): Promise<void>;
 }
 
+/** A shared skill read: only the fields the write core uses. */
+export type SharedSkillSource = Pick<
+  SharedSkillDetail,
+  'id' | 'name' | 'rawSkill' | 'contentHash'
+> & { readonly package?: { readonly digest: string } };
+export type PublicSkillSource = Pick<
+  PublicSkillShareSnapshot,
+  'name' | 'rawSkill' | 'contentHash'
+> &
+  Partial<Pick<PublicSkillShareSnapshot, 'scopedShare' | 'sourceRemoteId'>>;
+export type PublicCollectionMembers = Pick<
+  PublicCollectionShareSnapshot,
+  'contentHash' | 'customSkills'
+>;
+
+/**
+ * CAN-9911 PR3a-2c: ports a host answers asynchronously (core-daemon asks
+ * Electron main over a channel), bound instead of their main forms. Each
+ * read is only what the wire carries. Main binds none of them, so its
+ * synchronous ports and call order stay as they are.
+ */
+export interface SkillStorePeerPorts {
+  skillResourceContextEnabled(): Promise<boolean>;
+  /** The lock entry, when there is one, is the source's own provenance. */
+  isInstalledSkillSourceId(
+    sourceId: string,
+    provenance?: { sourceType: string; source: string },
+  ): Promise<boolean>;
+  reportInstallFailure(
+    error: unknown,
+    source: SkillInstallFailureSource,
+  ): Promise<{ appError?: AppError }>;
+  recordSharedItemInstall(input: SkillSharedItemInstallRecord): Promise<void>;
+  getSharedSkill(skillId: string): Promise<SharedSkillSource>;
+  recordSharedSkillInstall(
+    detail: SharedSkillSource,
+    localId: string,
+    localContentHash?: string,
+    contextSnapshot?: string,
+    role?: 'primary' | 'dependency',
+  ): Promise<(() => Promise<void>) | undefined>;
+  /** Main refuses a scoped share before it answers. */
+  getPublicSkillShareSnapshot(externalId: string): Promise<PublicSkillSource>;
+  /** Only the one pinned member `skillId` comes back. */
+  getPublicCollectionShareSnapshot(
+    externalId: string,
+    skillId: string,
+  ): Promise<PublicCollectionMembers>;
+}
+
 let bound: Partial<SkillStoreHostPorts> = {};
+let peer: SkillStorePeerPorts | null = null;
+const PEER_PORTS: ReadonlySet<string> = new Set<keyof SkillStorePeerPorts>([
+  'skillResourceContextEnabled',
+  'isInstalledSkillSourceId',
+  'reportInstallFailure',
+  'recordSharedItemInstall',
+  'getSharedSkill',
+  'recordSharedSkillInstall',
+  'getPublicSkillShareSnapshot',
+  'getPublicCollectionShareSnapshot',
+]);
 
 /**
  * Main binds the store and service separately. Reject the entire batch if
@@ -200,11 +265,28 @@ export function configureSkillStoreHost(
 ): void {
   const additions = { ...ports };
   for (const name of Object.keys(additions)) {
-    if (Object.getOwnPropertyDescriptor(bound, name)?.value !== undefined) {
+    if (
+      Object.getOwnPropertyDescriptor(bound, name)?.value !== undefined ||
+      (peer && PEER_PORTS.has(name))
+    ) {
       throw new Error(`The skill store host has already bound ${name}.`);
     }
   }
   bound = { ...bound, ...additions };
+}
+
+/** Binds the peer forms once, and only where no main form is bound. */
+export function configureSkillStorePeer(ports: SkillStorePeerPorts): void {
+  if (peer) throw new Error('The skill store host has already bound a peer.');
+  for (const name of PEER_PORTS)
+    if (Object.getOwnPropertyDescriptor(bound, name)?.value !== undefined)
+      throw new Error(`The skill store host has already bound ${name}.`);
+  peer = ports;
+}
+
+/** The bound peer ports; null under main, which answers synchronously. */
+export function skillStorePeer(): SkillStorePeerPorts | null {
+  return peer;
 }
 
 export function resetSkillStoreHostForTests(): void {
@@ -212,6 +294,47 @@ export function resetSkillStoreHostForTests(): void {
     throw new Error('Only tests can reset the skill store host.');
   }
   bound = {};
+  peer = null;
+}
+
+// Main's detail, kept for the receipt that records the very read it came from.
+const mainReads = new WeakMap<SharedSkillSource, SharedSkillDetail>();
+
+/** Main's read: one `.then` turn after the port's, which only records it. */
+export function readSharedSkill(skillId: string): Promise<SharedSkillSource> {
+  if (peer) return peer.getSharedSkill(skillId);
+  return bind('getSharedSkill')(skillId).then((detail) => {
+    mainReads.set(detail, detail);
+    return detail;
+  });
+}
+
+/** Records a receipt for a read `readSharedSkill` returned, and no other. */
+export function recordSharedSkillRead(
+  detail: SharedSkillSource,
+  localId: string,
+  localContentHash?: string,
+  contextSnapshot?: string,
+  role?: 'primary' | 'dependency',
+): Promise<(() => Promise<void>) | undefined> {
+  if (peer)
+    return peer.recordSharedSkillInstall(
+      detail,
+      localId,
+      localContentHash,
+      contextSnapshot,
+      role,
+    );
+  const full = mainReads.get(detail);
+  if (!full)
+    return Promise.reject(new Error('The shared skill was not read here.'));
+  return bind('recordSharedSkillInstall')(
+    full,
+    localId,
+    localContentHash,
+    contextSnapshot,
+    role,
+  );
 }
 
 type Port = keyof SkillStoreHostPorts;

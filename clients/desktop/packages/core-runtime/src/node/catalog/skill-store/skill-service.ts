@@ -3,7 +3,15 @@ import {
   assertStoredSkillContext,
   isSkillOriginPlan,
   planSkillInstallOriginCopy,
-  recordSharedSkillInstall,
+  readSharedSkill,
+  recordSharedSkillRead,
+  type SharedSkillSource,
+  type PublicCollectionMembers,
+  type PublicSkillSource,
+  type SkillSharedItemInstallRecord,
+  type SkillInstallFailureSource,
+  type SkillStorePeerPorts,
+  skillStorePeer,
   skillOriginBinding,
   skillOriginSnapshot,
   type SkillOriginPlan,
@@ -38,10 +46,10 @@ import {
   parseFrontmatterAndBody,
   safeReadText,
   prepareSkillUninstall,
-  getSharedSkill,
   getPublicCollectionShareSnapshot,
   getPublicSkillShareSnapshot,
 } from './host';
+import type { AppError } from '@canopy/protocol/app-errors';
 import { isInstallReceipt } from '@canopy/protocol/install-receipt';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -65,7 +73,6 @@ import type {
   FetchAvailableSkillsResponse,
   SkillContentResponse,
   SkillUpdateProgress,
-  SharedSkillDetail,
 } from '@canopy/protocol/skills';
 import type {
   PublicShareSkillOrigin,
@@ -191,9 +198,13 @@ async function readDeletedRemotes(): Promise<Set<string> | null> {
  * list that can't be read is left as found: recovery already restores no
  * link while it stands.
  */
-async function recordDeletedRemote(remoteId: string): Promise<void> {
+async function recordDeletedRemote(
+  remoteId: string,
+  abort?: SkillUpdateAbort,
+): Promise<void> {
   const listed = await readDeletedRemotes();
   if (listed === null || listed.has(remoteId)) return;
+  abort?.beforeCommit?.();
   await writeFileAtomically(
     getDeletedShareRemotesPath(),
     JSON.stringify([...listed, remoteId]),
@@ -271,9 +282,11 @@ function writeSkillShareLinks(
 function writeSkillRemoteMetadataUnlocked(
   localId: string,
   remote: ShareRemoteMetadata,
+  beforeCommit?: () => void,
 ): void {
   const { links, damagedBytes } = readSkillShareLinksFile();
   links[localId] = { ...remote };
+  beforeCommit?.();
   writeSkillShareLinks(links, damagedBytes);
 }
 
@@ -345,9 +358,10 @@ export function writeSkillRemoteMetadata(
   localId: string,
   remote: ShareRemoteMetadata,
   since = skillLinkGeneration(),
-  options: { replaceOnly?: boolean } = {},
+  options: { replaceOnly?: boolean } & SkillUpdateAbort = {},
 ): Promise<void> {
   return runSkillMutation(async () => {
+    options.signal?.throwIfAborted();
     const walk = walkSkillLinkMoves(localId, since);
     const current = walk.path[walk.path.length - 1] ?? localId;
     if (
@@ -356,13 +370,14 @@ export function writeSkillRemoteMetadata(
       !(await followedLinkWriteRefused(walk.path, remote)) &&
       !(options.replaceOnly === true && replacesOtherLink(current, remote))
     ) {
-      writeSkillRemoteMetadataUnlocked(current, remote);
+      writeSkillRemoteMetadataUnlocked(current, remote, options.beforeCommit);
     } else if (!replacesOtherLink(current, remote)) {
       // The cloud has this copy's newer hash, and its link stayed at that
       // name (kept by an uninstall, or moved by a rename): it gets the hash,
       // so the next update isn't refused. No link is ever created here.
-      writeSkillRemoteMetadataUnlocked(current, remote);
+      writeSkillRemoteMetadataUnlocked(current, remote, options.beforeCommit);
     } else {
+      options.signal?.throwIfAborted();
       logMainProcessWarn(
         "[skills] A share link wasn't saved: its skill was renamed, replaced or removed while it was shared",
       );
@@ -372,17 +387,20 @@ export function writeSkillRemoteMetadata(
 
 export function clearSkillRemoteMetadataByRemoteId(
   remoteId: string,
+  abort?: SkillUpdateAbort,
 ): Promise<number> {
   return runSkillMutation(async () => {
+    abort?.signal?.throwIfAborted();
     // An interrupted rename may hold this share's link only in its intent.
     // Take it out first, or list the remote (an intent can't be read, or
     // moved this link), so no recovery, this one or one after an exit here,
     // restores the link.
-    if (!(await forgetRemoteInIntents(remoteId)))
-      await recordDeletedRemote(remoteId);
-    await listRemoteForUninstalls(remoteId);
+    if (!(await forgetRemoteInIntents(remoteId, abort)))
+      await recordDeletedRemote(remoteId, abort);
+    await listRemoteForUninstalls(remoteId, abort);
     // Then settle the rename, so the delete sees where its link is now.
-    await recoverInterruptedCustomSaves();
+    await recoverInterruptedCustomSaves(abort);
+    abort?.signal?.throwIfAborted();
     const links = readSkillShareLinks();
     let count = 0;
     for (const [localId, remote] of Object.entries(links)) {
@@ -390,10 +408,13 @@ export function clearSkillRemoteMetadataByRemoteId(
       delete links[localId];
       count += 1;
     }
-    if (count > 0) writeSkillShareLinks(links);
+    if (count > 0) {
+      abort?.beforeCommit?.();
+      writeSkillShareLinks(links);
+    }
     // Only now: until the stored links are gone, an uninstall record still
     // holds the link, so finishing it drops a stored one by value.
-    await forgetRemoteInUninstalls(remoteId);
+    await forgetRemoteInUninstalls(remoteId, abort);
     return count;
   });
 }
@@ -437,6 +458,7 @@ function undoSkillRemoteMove(
   restoreSource = true,
   restoreDestination = true,
   deleted: (remoteId: string) => boolean = () => false,
+  beforeCommit?: () => void,
 ): void {
   const { links, damagedBytes } = readSkillShareLinksFile();
   const current = links[destinationLocalId];
@@ -460,6 +482,7 @@ function undoSkillRemoteMove(
   } else {
     delete links[destinationLocalId];
   }
+  beforeCommit?.();
   writeSkillShareLinks(links, damagedBytes);
 }
 
@@ -1297,11 +1320,14 @@ export async function installSkillsReporting(
     return { success: true, data: outcomes };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    const peer = skillStorePeer();
     return {
       success: false,
       error: message,
       data: outcomes,
-      ...reportInstallFailure(error, 'skill.install'),
+      ...(peer
+        ? await peerFailureReport(peer, error, 'skill.install')
+        : reportInstallFailure(error, 'skill.install')),
     };
   }
 }
@@ -1360,6 +1386,21 @@ async function removeSkillUnlocked(
     // Read before any await: an install that takes no skill lock and writes
     // its own entry meanwhile is never recorded as this uninstall's.
     const lock = lockEntry();
+    // A peer host classifies the source (its lock entry is the provenance)
+    // before the checks below, which cover the wait, so nothing new awaits
+    // between them and the rename. A custom source is never an installed one,
+    // so under a peer it is answered here (main's own port is unbound).
+    const peer = skillStorePeer();
+    const installed = !peer
+      ? undefined
+      : isCustomSourceId(sourceId)
+        ? false
+        : await peer.isInstalledSkillSourceId(
+            sourceId,
+            lock
+              ? { sourceType: lock.sourceType, source: lock.source }
+              : undefined,
+          );
     const identity = await entryIdentity(skillDir);
     // The caller's check runs last: nothing from here to the rename awaits.
     await validateCurrent?.();
@@ -1376,7 +1417,7 @@ async function removeSkillUnlocked(
     const link = shareLinks[localId];
     const clearsLink =
       link !== undefined &&
-      !keepsInstalledCloudCopyLink(sourceId, localId, link);
+      !keepsInstalledCloudCopyLink(sourceId, localId, link, installed);
     // Written before anything changes, so a restart finishes or undoes it.
     const id = randomUUID();
     const intent: UninstallIntent = {
@@ -1578,18 +1619,31 @@ async function forgetUninstalledCopy(intent: UninstallIntent): Promise<void> {
  * can't be parsed is kept aside for support and gates nothing. Returns the
  * lowercased local ids whose uninstall couldn't be finished.
  */
-async function recoverInterruptedUninstalls(): Promise<Set<string>> {
+async function recoverInterruptedUninstalls(
+  abort?: SkillUpdateAbort,
+): Promise<Set<string>> {
   const root = getSkillsRootDir();
   const pending = new Set<string>();
   const names = await fsp.readdir(root).catch(ifMissing<string[]>([]));
+  let aborted = false;
+  const commit = (): void => {
+    try {
+      abort?.beforeCommit?.();
+    } catch (error) {
+      aborted = true;
+      throw error;
+    }
+  };
   for (const name of names) {
     if (!isUninstallIntentName(name)) continue;
+    abort?.signal?.throwIfAborted();
     const id = name.slice(UNINSTALL_INTENT_PREFIX.length, -'.json'.length);
     const file = path.join(root, name);
     let intent: UninstallIntent | null = null;
     try {
       intent = await readUninstallIntent(file);
       if (intent === null) {
+        commit();
         await fsp.rename(file, `${file}.unreadable`);
         logMainProcessWarn(
           `[skills] Kept an unreadable interrupted uninstall record aside (${id})`,
@@ -1599,11 +1653,14 @@ async function recoverInterruptedUninstalls(): Promise<Set<string>> {
       const current = await entryIdentity(
         getSkillDir(intent.sourceId, intent.skillName),
       );
-      if (current === null) await finishUninstall(id, intent);
-      else if (
+      if (current === null) {
+        commit();
+        await finishUninstall(id, intent);
+      } else if (
         current !== intent.identity ||
-        !(await undoUninstall(id, intent))
+        !(await undoUninstall(id, intent, commit))
       ) {
+        commit();
         // Another install took the name: this copy's link, ledger entry and
         // receipt still go, and its lock entry and update status stay with
         // that install.
@@ -1616,6 +1673,7 @@ async function recoverInterruptedUninstalls(): Promise<Set<string>> {
         await fsp.rm(file, { force: true });
       }
     } catch (error) {
+      if (aborted) throw error;
       // A record not yet read could name any skill; the next run retries.
       pending.add(
         intent
@@ -1649,6 +1707,7 @@ async function readUninstallIntent(
 async function undoUninstall(
   id: string,
   intent: UninstallIntent,
+  beforeCommit?: () => void,
 ): Promise<boolean> {
   const localId = `${intent.sourceId}/${intent.skillName}`;
   const current = readSkillShareLinks()[localId];
@@ -1660,6 +1719,7 @@ async function undoUninstall(
     intent.identity
   )
     return false;
+  beforeCommit?.();
   if (intent.link && current === undefined) {
     // A deleted share, or a list that can't be read, gets no link back.
     if (deleted !== null && !deleted.has(intent.link.remoteId))
@@ -1680,15 +1740,20 @@ async function undoUninstall(
  * link back, whichever step an exit stops at. One that can't be parsed is
  * never undone.
  */
-async function listRemoteForUninstalls(remoteId: string): Promise<void> {
+async function listRemoteForUninstalls(
+  remoteId: string,
+  abort?: SkillUpdateAbort,
+): Promise<void> {
   const root = getSkillsRootDir();
   for (const name of await fsp.readdir(root).catch(ifMissing([]))) {
+    abort?.signal?.throwIfAborted();
     if (!isUninstallIntentName(name)) continue;
     const intent = await readUninstallIntent(path.join(root, name)).catch(
       () => undefined,
     );
+    abort?.signal?.throwIfAborted();
     if (intent === undefined || intent?.link?.remoteId === remoteId) {
-      await recordDeletedRemote(remoteId);
+      await recordDeletedRemote(remoteId, abort);
       return;
     }
   }
@@ -1699,13 +1764,19 @@ async function listRemoteForUninstalls(remoteId: string): Promise<void> {
  * remote is listed and the stored links are cleared, so undoing one never
  * puts it back.
  */
-async function forgetRemoteInUninstalls(remoteId: string): Promise<void> {
+async function forgetRemoteInUninstalls(
+  remoteId: string,
+  abort?: SkillUpdateAbort,
+): Promise<void> {
   const root = getSkillsRootDir();
   for (const name of await fsp.readdir(root).catch(ifMissing([]))) {
+    abort?.signal?.throwIfAborted();
     if (!isUninstallIntentName(name)) continue;
     const file = path.join(root, name);
     const intent = await readUninstallIntent(file).catch(() => null);
+    abort?.signal?.throwIfAborted();
     if (intent?.link?.remoteId === remoteId) {
+      abort?.beforeCommit?.();
       // A rewrite that fails still restores no link: the remote is listed.
       await writeFileAtomically(
         file,
@@ -1751,8 +1822,10 @@ export async function assertNoUninstallRecord(): Promise<void> {
  * while an uninstall it might collide with can't be finished. Under the
  * mutation lock.
  */
-export async function assertNoPendingUninstall(): Promise<void> {
-  if ((await recoverInterruptedUninstalls()).size > 0)
+export async function assertNoPendingUninstall(
+  abort?: SkillUpdateAbort,
+): Promise<void> {
+  if ((await recoverInterruptedUninstalls(abort)).size > 0)
     throw new Error(PENDING_UNINSTALL_ERROR);
 }
 
@@ -1767,8 +1840,9 @@ function keepsInstalledCloudCopyLink(
   sourceId: string,
   localId: string,
   link: ShareRemoteMetadata,
+  installed = isInstalledSkillSourceId(sourceId),
 ): boolean {
-  if (!isInstalledSkillSourceId(sourceId)) return false;
+  if (!installed) return false;
   const consent =
     CloudCopyConsentStore.inSkillsRoot(getSkillsRootDir()).get(localId);
   return (
@@ -2080,38 +2154,72 @@ async function readOriginIntent(
   return intent;
 }
 
+function createRecoveryCommit(abort?: SkillUpdateAbort): {
+  readonly check: () => void;
+  readonly commit: () => void;
+  readonly isAborted: () => boolean;
+} {
+  let aborted = false;
+  return {
+    check: () => abort?.signal?.throwIfAborted(),
+    commit: () => {
+      try {
+        abort?.signal?.throwIfAborted();
+        abort?.beforeCommit?.();
+      } catch (error) {
+        aborted = true;
+        throw error;
+      }
+    },
+    isAborted: () => aborted || abort?.signal?.aborted === true,
+  };
+}
+
+type RecoveryCommit = ReturnType<typeof createRecoveryCommit>;
+
 /**
  * Takes a deleted share's remote out of every pending intent, so no recovery
  * can put its link back. False when the remote must be listed instead: a
  * swap or its intent can't be read, or an intent moved its link, whose plan
  * still puts the new name's earlier link back.
  */
-async function forgetRemoteInIntents(remoteId: string): Promise<boolean> {
+async function forgetRemoteInIntents(
+  remoteId: string,
+  abort?: SkillUpdateAbort,
+): Promise<boolean> {
   const sourceDir = getSourceDir(CUSTOM_SOURCE_ID);
   let forgotten = true;
+  const guard = createRecoveryCommit(abort);
   const names = await fsp.readdir(sourceDir).catch((error: unknown) => {
     if (!hasFileSystemErrorCode(error, 'ENOENT')) forgotten = false;
     return [];
   });
+  guard.check();
   for (const name of names) {
     if (!isGenerated(name, CUSTOM_SWAP_PREFIX)) continue;
+    guard.check();
     const swapDir = path.join(sourceDir, name);
     try {
       // Recovery never reconciles a swap it skips, nor a committed one.
       if (!(await isSafeRecoveryPath(swapDir))) continue;
+      guard.check();
       const committed = await fsp
         .lstat(path.join(swapDir, SWAP_COMMITTED))
         .then(() => true, ifMissing(false));
       const intent = committed ? null : await readOriginIntent(swapDir);
+      guard.check();
       const link = intent?.link;
       if (!intent || !link) continue;
       if (link.remote.remoteId === remoteId) forgotten = false;
-      else if (link.previousDestination?.remoteId === remoteId)
+      else if (link.previousDestination?.remoteId === remoteId) {
+        guard.commit();
         await writeOriginIntent(swapDir, {
           ...intent,
           link: { ...link, previousDestination: null },
         });
-    } catch {
+      }
+    } catch (error) {
+      if (guard.isAborted()) throw error;
       forgotten = false;
     }
   }
@@ -2128,20 +2236,26 @@ async function reconcileOrigin(
   swapDir: string,
   // The old name holds another writer's folder: the link never goes back there.
   keptAside = false,
+  guard?: RecoveryCommit,
 ): Promise<void> {
   const sourceDir = getSourceDir(CUSTOM_SOURCE_ID);
   const to = path.join(sourceDir, intent.to);
   if ((await folderIdentity(to)) === intent.stage) {
+    guard?.check();
     // An exit left the new copy live beside the old: never an organization
     // copy without its receipt. Its own live alias isn't recorded again, so
     // an older hash never goes back over a later update's.
     const binding =
       intent.receipt && (await skillOriginBinding(intent.receipt));
+    guard?.check();
     if (binding !== 'foreign') {
-      if (intent.receipt && binding === 'unbound')
+      if (intent.receipt && binding === 'unbound') {
+        guard?.commit();
         await applySkillInstallOriginCopy(intent.receipt);
+      }
       return;
     }
+    guard?.commit();
     // Another origin holds the name, so the first commit would have refused:
     // this save's own copy goes aside for a person, and the rename is undone.
     await fsp.rename(
@@ -2150,6 +2264,7 @@ async function reconcileOrigin(
     );
     await syncDirectory(sourceDir);
   }
+  guard?.check();
   // The link goes back only to the folder the restore put at the old name:
   // another skill may hold that name since.
   const claim = keptAside
@@ -2169,12 +2284,15 @@ async function reconcileOrigin(
   const empty = await fsp.lstat(to).then(() => false, ifMissing(true));
   // A list that can't be read restores no link at all: it fails closed.
   const deleted = await readDeletedRemotes();
+  guard?.check();
   try {
-    if (empty && intent.receipt)
+    if (empty && intent.receipt) {
+      guard?.commit();
       await undoSkillInstallOriginCopy(intent.receipt);
+    }
   } finally {
     // The link is undone even when the receipt undo fails.
-    if (intent.link) {
+    if (!guard?.isAborted() && intent.link) {
       // Another writer's folder never gets the name's earlier link:
       // keep-in-step would upload it to that cloud copy (CAN-8028). Checked
       // again last, with no await before the write: an install that takes no
@@ -2188,6 +2306,7 @@ async function reconcileOrigin(
         restoreSource,
         stillEmpty,
         (remoteId) => deleted === null || deleted.has(remoteId),
+        guard?.commit,
       );
     }
   }
@@ -2198,12 +2317,16 @@ async function reconcileOrigin(
  * link the rename left there goes, or keep-in-step would upload that folder
  * to this cloud copy.
  */
-function dropKeptAsideLink(intent: SkillOriginIntent): void {
+function dropKeptAsideLink(
+  intent: SkillOriginIntent,
+  beforeCommit?: () => void,
+): void {
   if (!intent.link) return;
   const from = `${CUSTOM_SOURCE_ID}/${intent.from}`;
   const { links, damagedBytes } = readSkillShareLinksFile();
   if (links[from]?.remoteId !== intent.link.remote.remoteId) return;
   delete links[from];
+  beforeCommit?.();
   writeSkillShareLinks(links, damagedBytes);
   logMainProcessWarn(
     "[skills] A share link was removed: an interrupted rename's old name now holds another skill",
@@ -2228,11 +2351,13 @@ async function restoreIntoClaim(
   // Only for the folder this save just took out: moving a link entry moves
   // the link, not its target.
   trustEntryLinks = false,
+  guard?: RecoveryCommit,
 ): Promise<boolean> {
   const from = path.join(swapDir, moved);
   const record = path.join(swapDir, SWAP_CLAIMED);
   if (!(await isSafeRecoveryPath(from)) || !(await isSafeRecoveryPath(to)))
     return false;
+  guard?.check();
   // SKILL.md moves last: listing, the editor and a package install's reuse
   // check see the folder only once it is whole.
   // In any case: macOS and Windows volumes resolve `skill.md` as SKILL.md.
@@ -2241,16 +2366,21 @@ async function restoreIntoClaim(
   const entries = (await fsp.readdir(from)).sort(
     (x, y) => isMain(x) - isMain(y),
   );
+  guard?.check();
   if (!trustEntryLinks)
-    for (const entry of entries)
+    for (const entry of entries) {
+      guard?.check();
       if ((await fsp.lstat(path.join(from, entry))).isSymbolicLink())
         return false;
+    }
   const recorded = await fsp.readFile(record, 'utf8').catch(ifMissing(null));
+  guard?.check();
   if (recorded !== null) {
     // A resume only into the folder recorded: a vanished claim, or another
     // folder at the name, keeps the copy aside.
     if (!claimMatches(recorded, await folderIdentity(to))) return false;
   } else {
+    guard?.commit();
     try {
       await fsp.mkdir(to);
     } catch (error) {
@@ -2280,15 +2410,18 @@ async function restoreIntoClaim(
     }
   }
   for (const entry of entries) {
+    guard?.check();
     const dest = path.join(to, entry);
     // An installer that takes no skill lock may have written here.
     if (await fsp.lstat(dest).then(() => true, ifMissing(false))) return false;
+    guard?.commit();
     await fsp.rename(path.join(from, entry), dest);
   }
   // The moves are durable before the swap can go; a failed flush keeps the
   // swap and its record, so the next run resumes.
   await syncDirectory(to);
   await syncDirectory(path.dirname(swapDir));
+  guard?.commit();
   await fsp.rmdir(from);
   return true;
 }
@@ -2309,20 +2442,25 @@ const isGenerated = (name: string, prefix: string): boolean =>
  * copies' names whose swap a failure left unresolved, and whether a swap
  * couldn't even be listed, so its name is unknown.
  */
-async function recoverInterruptedCustomSaves(): Promise<{
+async function recoverInterruptedCustomSaves(
+  abort?: SkillUpdateAbort,
+): Promise<{
   unresolved: Set<string>;
   unidentified: boolean;
 }> {
   const sourceDir = getSourceDir(CUSTOM_SOURCE_ID);
   const unresolved = new Set<string>();
   let unidentified = false;
+  const guard = createRecoveryCommit(abort);
   // Only a missing folder is empty: any other listing error could hide a
   // swap, so every save waits for the next successful listing.
   const names = await fsp.readdir(sourceDir).catch((error: unknown) => {
     if (!hasFileSystemErrorCode(error, 'ENOENT')) unidentified = true;
     return [];
   });
+  guard.check();
   for (const name of names) {
+    guard.check();
     const entryPath = path.join(sourceDir, name);
     let pending: string[] = [];
     let listed = false;
@@ -2341,10 +2479,12 @@ async function recoverInterruptedCustomSaves(): Promise<{
         continue;
       }
       if (leftover) {
+        guard.commit();
         await fsp.rm(entryPath, { recursive: true, force: true });
         continue;
       }
       const inside = await fsp.readdir(entryPath, { withFileTypes: true });
+      guard.check();
       listed = true;
       // Any child but the markers, a legacy `.helper` included; a file, such
       // as an interrupted atomic write's temp, never is the old copy.
@@ -2361,6 +2501,7 @@ async function recoverInterruptedCustomSaves(): Promise<{
           unidentified = true;
           throw error;
         });
+      guard.check();
       if (moved && !committed) {
         // The rule a package install applies, not a new custom name's: an
         // installed skill may be named `Build_Helper`.
@@ -2371,17 +2512,20 @@ async function recoverInterruptedCustomSaves(): Promise<{
             entryPath,
             moved,
             path.join(sourceDir, moved),
+            false,
+            guard,
           ));
         if (!restored) {
           // Settled first: a failure keeps the swap for the next run, but
           // never a link the exit left at the old name.
           if (origin) {
             try {
-              await reconcileOrigin(origin, entryPath, true);
+              await reconcileOrigin(origin, entryPath, true, guard);
             } finally {
-              dropKeptAsideLink(origin);
+              if (!guard.isAborted()) dropKeptAsideLink(origin, guard.commit);
             }
           }
+          guard.commit();
           await fsp.rename(
             entryPath,
             path.join(sourceDir, `${CUSTOM_KEPT_PREFIX}${swapId(name)}`),
@@ -2392,9 +2536,11 @@ async function recoverInterruptedCustomSaves(): Promise<{
           continue;
         }
       }
-      if (origin) await reconcileOrigin(origin, entryPath);
+      if (origin) await reconcileOrigin(origin, entryPath, false, guard);
+      guard.commit();
       await discardSwap(entryPath);
     } catch (error) {
+      if (guard.isAborted()) throw error;
       // Lowercased: macOS and Windows volumes resolve a case variant as it.
       for (const copy of [...pending, origin?.from, origin?.to])
         if (copy) unresolved.add(copy.toLowerCase());
@@ -2410,13 +2556,17 @@ async function recoverInterruptedCustomSaves(): Promise<{
     .readdir(getSkillsRootDir())
     .catch(ifMissing<string[]>([]))
     .catch(() => null);
+  abort?.signal?.throwIfAborted();
   if (
     unresolved.size === 0 &&
     !unidentified &&
     rootNames !== null &&
-    !rootNames.some(isUninstallIntentName)
-  )
+    !rootNames.some(isUninstallIntentName) &&
+    rootNames.includes(DELETED_SHARE_REMOTES_FILE)
+  ) {
+    abort?.beforeCommit?.();
     await fsp.rm(getDeletedShareRemotesPath(), { force: true }).catch(() => {});
+  }
   return { unresolved, unidentified };
 }
 
@@ -2780,7 +2930,12 @@ async function saveCustomSkillUnlocked(
       const to = `${CUSTOM_SOURCE_ID}/${skillName}`;
       // Read before the plan: a change after it is one the commit refuses.
       const binding = await skillOriginSnapshot(from);
-      const receipt = skillResourceContextEnabled()
+      const peer = skillStorePeer();
+      const receipt = (
+        peer
+          ? await peer.skillResourceContextEnabled()
+          : skillResourceContextEnabled()
+      )
         ? ((await planSkillInstallOriginCopy(from, to)) ?? null)
         : null;
       const links = readSkillShareLinks();
@@ -2822,10 +2977,13 @@ async function saveCustomSkillUnlocked(
     return { success: true, data: { name: skillName } };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    const peer = skillStorePeer();
     return {
       success: false,
       error: message,
-      ...reportInstallFailure(error, 'skill.save_custom'),
+      ...(peer
+        ? await peerFailureReport(peer, error, 'skill.save_custom')
+        : reportInstallFailure(error, 'skill.save_custom')),
     };
   } finally {
     if (stagingDir) {
@@ -3067,10 +3225,18 @@ async function readSkillFileOf(
 /** Main import boundary: authorize source bytes and persist scoped provenance. */
 export async function writeRawSkillForContext(
   input: WriteRawSkillRequest,
+  abort?: SkillUpdateAbort,
 ): Promise<WriteRawSkillResult> {
+  // A peer host is asked once, before anything else is read.
+  const peer = skillStorePeer();
+  const peerEnabled = peer
+    ? await peer.skillResourceContextEnabled()
+    : undefined;
+  abort?.signal?.throwIfAborted();
+  const enabled = (): boolean => peerEnabled ?? skillResourceContextEnabled();
   if (input.replaceInstalled !== undefined) {
     if (
-      !skillResourceContextEnabled() ||
+      !enabled() ||
       typeof input.sourceRemoteId !== 'string' ||
       !input.sourceRemoteId.trim() ||
       input.publicShare !== undefined
@@ -3083,21 +3249,25 @@ export async function writeRawSkillForContext(
   }
   // A share write picks its own name, so any interrupted uninstall that can't
   // be finished holds it back: it could otherwise take that uninstall's name.
-  if (!skillResourceContextEnabled()) {
+  if (!enabled()) {
     await assertNoUninstallRecord();
-    return writeRawSkill(input);
+    return writeRawSkill(input, abort?.beforeCommit);
   }
   // Capture before waiting for another mutation or doing any network reads.
   const snapshot = await skillContextSnapshot();
   return runSkillMutation(async () => {
+    abort?.signal?.throwIfAborted();
     await assertSkillContextSnapshot(snapshot);
-    await assertNoPendingUninstall();
+    abort?.signal?.throwIfAborted();
+    await assertNoPendingUninstall(abort);
+    abort?.signal?.throwIfAborted();
     if (input.sourceRemoteId) {
       // A collection member rides on the collection's subscription.
       return writeSharedSkillForContext(input.sourceRemoteId, {
         subscribe: input.inCollection !== true,
         replacement: input.replaceInstalled,
         snapshot,
+        abort,
       });
     }
     if (input.publicShare !== undefined) {
@@ -3106,7 +3276,7 @@ export async function writeRawSkillForContext(
       // TypeError or a misleading "changed" rejection.
       if (!isPublicShareSkillOrigin(input.publicShare))
         throw new Error('Invalid share id.');
-      return writePublicShareSkillForContext(input.publicShare);
+      return writePublicShareSkillForContext(input.publicShare, abort);
     }
     throw new Error('A shared skill source is required.');
   });
@@ -3158,7 +3328,7 @@ function validateReplacement(
 }
 
 function assertReviewedSource(
-  detail: SharedSkillDetail,
+  detail: SharedSkillSource,
   replacement: NonNullable<WriteRawSkillRequest['replaceInstalled']>,
 ): void {
   if (
@@ -3208,11 +3378,12 @@ function replacementFile(skillName: string): string {
 }
 
 async function replaceSharedSkill(
-  detail: SharedSkillDetail,
+  detail: SharedSkillSource,
   aliases: ReadonlySet<string>,
   replacement: NonNullable<WriteRawSkillRequest['replaceInstalled']>,
   snapshot: string,
   subscribe: boolean,
+  abort?: SkillUpdateAbort,
 ): Promise<WriteRawSkillResult> {
   const skillName = replacement.skillName;
   const skillId = `${CUSTOM_SOURCE_ID}/${skillName}`;
@@ -3275,6 +3446,7 @@ async function replaceSharedSkill(
   }
   // A crash before journal publication can leave only the reserved stage file.
   // It carries no authority and can be discarded before a freshly reviewed write.
+  abort?.beforeCommit?.();
   await fsp.rm(stage, { force: true });
 
   let renamed = false;
@@ -3300,7 +3472,7 @@ async function replaceSharedSkill(
     await assertStoredSkillContext(skillId);
     // Reauthorization can itself await a source read. Compare the reviewed
     // revision after that read, not only before it.
-    const fresh = await getSharedSkill(detail.id);
+    const fresh = await readSharedSkill(detail.id);
     if (fresh.id !== detail.id)
       throw skillWriteError(
         'source-conflict',
@@ -3308,11 +3480,18 @@ async function replaceSharedSkill(
       );
     assertReviewedSource(fresh, replacement);
     await assertSkillContextSnapshot(snapshot);
-    if (!skillResourceContextEnabled())
+    const peer = skillStorePeer();
+    if (
+      peer
+        ? !(await peer.skillResourceContextEnabled())
+        : !skillResourceContextEnabled()
+    )
       throw skillWriteError(
         'replacement-unsupported',
         'Skill updates are unavailable. Review the skill again.',
       );
+    // The peer's answer awaited: check the context again after it.
+    if (peer) await assertSkillContextSnapshot(snapshot);
     // No await between this comparison and rename: managed writers hold the
     // mutation lock. An external editor can still race the filesystem operation;
     // atomic rename is not a filesystem compare-and-swap primitive.
@@ -3325,7 +3504,7 @@ async function replaceSharedSkill(
     fs.renameSync(stage, file);
     renamed = true;
     await syncDirectory(directory);
-    receiptRollback = await recordSharedSkillInstall(
+    receiptRollback = await recordSharedSkillRead(
       fresh,
       skillId,
       undefined,
@@ -3375,14 +3554,16 @@ async function replaceSharedSkill(
   let subscriptionComplete = true;
   if (subscribe) {
     try {
-      recordSharedItemInstall({
+      const recorded = recordSubscription({
         kind: 'skill',
         remoteId: detail.id,
         sourceKind: 'shared',
         contentHash: nextHash,
         localId: skillId,
       });
-    } catch {
+      if (recorded) await recorded;
+    } catch (error) {
+      if (isOutcomeUnknownRefusal(error)) throw error;
       result.subscriptionWarning = 'subscription-update-failed';
       subscriptionComplete = false;
     }
@@ -3390,6 +3571,47 @@ async function replaceSharedSkill(
   if (subscriptionComplete)
     await fsp.rm(journal, { force: true }).catch(() => undefined);
   return result;
+}
+
+/** As main's report, a peer's never changes the caller's result. */
+function peerFailureReport(
+  peer: SkillStorePeerPorts,
+  error: unknown,
+  source: SkillInstallFailureSource,
+): Promise<{ appError?: AppError }> {
+  // Started inside the chain, so a synchronous throw is caught as well.
+  return Promise.resolve()
+    .then(() => peer.reportInstallFailure(error, source))
+    .catch(() => ({}));
+}
+
+const isOutcomeUnknownRefusal = (error: unknown): boolean =>
+  error instanceof Error &&
+  'reason' in error &&
+  error.reason === 'outcomeUnknown';
+
+/** Main records synchronously; only a peer host's record is awaited. */
+function recordSubscription(
+  input: SkillSharedItemInstallRecord,
+): Promise<void> | undefined {
+  const peer = skillStorePeer();
+  if (peer) return peer.recordSharedItemInstall(input);
+  recordSharedItemInstall(input);
+  return undefined;
+}
+
+async function withSubscriptionWarning(
+  written: WriteRawSkillResult,
+  recorded: Promise<void> | false | undefined,
+): Promise<WriteRawSkillResult> {
+  if (!recorded) return written;
+  try {
+    await recorded;
+    return written;
+  } catch (error) {
+    if (isOutcomeUnknownRefusal(error)) throw error;
+    return { ...written, subscriptionWarning: 'subscription-update-failed' };
+  }
 }
 
 async function stageReplacementBytes(
@@ -3437,10 +3659,11 @@ async function writeSharedSkillForContext(
     subscribe: boolean;
     replacement?: WriteRawSkillRequest['replaceInstalled'];
     snapshot: string;
+    abort?: SkillUpdateAbort;
   },
 ): Promise<WriteRawSkillResult> {
   const snapshot = options.snapshot;
-  const detail = await getSharedSkill(sourceRemoteId);
+  const detail = await readSharedSkill(sourceRemoteId);
   if (options.replacement && detail.id !== sourceRemoteId)
     throw skillWriteError(
       'source-conflict',
@@ -3455,6 +3678,7 @@ async function writeSharedSkillForContext(
       options.replacement,
       snapshot,
       options.subscribe,
+      options.abort,
     );
   // An identical receipted copy is this install, so re-importing it (from a
   // collection or App Advisor) stays idempotent. Any other receipted copy needs
@@ -3474,7 +3698,8 @@ async function writeSharedSkillForContext(
       resolveAvailableCustomSkillName(detail.name, rawSkill, reusableIds);
     const skillId = `${CUSTOM_SOURCE_ID}/${resolved.skillName}`;
     await assertStoredSkillContext(skillId);
-    const rollback = await recordSharedSkillInstall(detail, skillId);
+    options.abort?.beforeCommit?.();
+    const rollback = await recordSharedSkillRead(detail, skillId);
     let written: { skillId: string; skillName: string } | null;
     try {
       await assertSkillContextSnapshot(snapshot);
@@ -3484,15 +3709,16 @@ async function writeSharedSkillForContext(
       throw error;
     }
     if (written) {
-      if (options.subscribe)
-        recordSharedItemInstall({
+      const recorded =
+        options.subscribe &&
+        recordSubscription({
           kind: 'skill',
           remoteId: detail.id,
           sourceKind: 'shared',
           contentHash: detail.contentHash,
           localId: written.skillId,
         });
-      return written;
+      return withSubscriptionWarning(written, recorded);
     }
     // Another import claimed the name while this one awaited its checks; the
     // receipt named that destination, so release it and check the next one.
@@ -3587,7 +3813,8 @@ const PUBLIC_SHARE_ID_PATTERN =
  */
 async function writePublicShareSkillForContext(
   origin: PublicShareSkillOrigin,
-): Promise<{ skillId: string; skillName: string }> {
+  abort?: SkillUpdateAbort,
+): Promise<WriteRawSkillResult> {
   // Renderer-supplied; the id reaches a request path, so it is checked here
   // the same way the share deep-link handler checks its external id. Catalog
   // and link ids are already lowercase; any other spelling is normalized.
@@ -3605,7 +3832,10 @@ async function writePublicShareSkillForContext(
     // A Public collection pins its custom skills inside its own snapshot; they
     // have no standalone share. Re-read that snapshot and take the bytes the
     // recipient reviewed from it.
-    const collection = await getPublicCollectionShareSnapshot(collectionId);
+    const peer = skillStorePeer();
+    const collection: PublicCollectionMembers = peer
+      ? await peer.getPublicCollectionShareSnapshot(collectionId, externalId)
+      : await getPublicCollectionShareSnapshot(collectionId);
     const pinned = collection.customSkills.find(
       (skill) => skill.id.toLowerCase() === externalId,
     );
@@ -3616,7 +3846,10 @@ async function writePublicShareSkillForContext(
       throw new Error('The shared collection changed. Open the link again.');
     published = pinned;
   } else {
-    const share = await getPublicSkillShareSnapshot(externalId);
+    const peer = skillStorePeer();
+    const share: PublicSkillSource = peer
+      ? await peer.getPublicSkillShareSnapshot(externalId)
+      : await getPublicSkillShareSnapshot(externalId);
     // A link that resolved through the authenticated team or organization
     // fallback is owned content and must come back through the receipt path.
     if (share.scopedShare === true || share.sourceRemoteId !== undefined)
@@ -3665,24 +3898,29 @@ async function writePublicShareSkillForContext(
       assertNameClaimAttempts(attempt);
       continue;
     }
+    abort?.beforeCommit?.();
     const written = claimRawSkillWrite(resolved, published.rawSkill);
     if (written) {
       // A collection's pinned skill rides on the collection's subscription.
-      if (!origin.collection)
-        recordSharedItemInstall({
+      const recorded =
+        !origin.collection &&
+        recordSubscription({
           kind: 'skill',
           remoteId: externalId,
           sourceKind: 'public',
           contentHash: origin.contentHash,
           localId: written.skillId,
         });
-      return written;
+      return withSubscriptionWarning(written, recorded);
     }
     assertNameClaimAttempts(attempt);
   }
 }
 
-export function writeRawSkill(input: { skillName: string; rawSkill: string }): {
+export function writeRawSkill(
+  input: { skillName: string; rawSkill: string },
+  beforeCommit?: () => void,
+): {
   skillId: string;
   skillName: string;
 } {
@@ -3692,24 +3930,42 @@ export function writeRawSkill(input: { skillName: string; rawSkill: string }): {
       'Another skill change is in progress. Try again.',
     );
   for (let attempt = 1; ; attempt += 1) {
-    const written = claimRawSkillWrite(
-      resolveAvailableCustomSkillName(input.skillName, input.rawSkill),
+    const resolved = resolveAvailableCustomSkillName(
+      input.skillName,
       input.rawSkill,
     );
+    beforeCommit?.();
+    const written = claimRawSkillWrite(resolved, input.rawSkill);
     if (written) return written;
     assertNameClaimAttempts(attempt);
   }
 }
 
+/**
+ * A caller's abort for a skill update or check (CAN-9910 D2e): checked
+ * between network steps and before the swap. `beforeCommit` runs once the
+ * swap is certain; past it the update finishes.
+ */
+export interface SkillUpdateAbort {
+  readonly signal?: AbortSignal;
+  readonly beforeCommit?: () => void;
+}
+
+const UPDATE_CANCELLED = 'The skill update was cancelled.';
+
 export async function updateSkill(
   sourceId: string,
   skillName: string,
+  abort: SkillUpdateAbort = {},
 ): Promise<IPCResultWithAppError<void>> {
   if (isBuiltinSourceId(sourceId)) {
     return { success: false, error: 'Built-in skills cannot be updated.' };
   }
+  const { signal } = abort;
+  let committed = false;
   try {
     await assertStoredSkillContext(`${sourceId}/${skillName}`);
+    signal?.throwIfAborted();
     const lock = readLockFile();
     const lockKey = getLockKey(sourceId, skillName);
     const entry = lock.skills[lockKey];
@@ -3724,14 +3980,25 @@ export async function updateSkill(
 
     const { owner, repo } = parsed;
     const token = await getGitHubToken();
-    const { tree, resolvedBranch } = await fetchGitHubTree(owner, repo, token);
+    signal?.throwIfAborted();
+    const { tree, resolvedBranch } = await fetchGitHubTree(
+      owner,
+      repo,
+      token,
+      undefined,
+      signal,
+    );
+    signal?.throwIfAborted();
 
     // Re-discover skills to find this specific one
     const { skills } = await discoverSkillsFromGitHub(
       owner,
       repo,
       resolvedBranch,
+      undefined,
+      signal,
     );
+    signal?.throwIfAborted();
     const skill = skills.find((s) => sanitizeName(s.name) === skillName);
     if (!skill) {
       return {
@@ -3757,9 +4024,17 @@ export async function updateSkill(
       tree,
       sourceDir,
       token,
+      {
+        signal,
+        beforeCommit: () => {
+          committed = true;
+          abort.beforeCommit?.();
+        },
+      },
     );
 
-    // Update lock entry
+    // Update lock entry. Past the swap, so the hash read takes no signal: a
+    // committed update finishes.
     const hash = await fetchSkillFolderHash(
       owner,
       repo,
@@ -3777,19 +4052,29 @@ export async function updateSkill(
 
     return { success: true, data: undefined };
   } catch (error) {
+    // Nothing was swapped in: not an install failure.
+    if (signal?.aborted && !committed)
+      return { success: false, error: UPDATE_CANCELLED };
     const message = error instanceof Error ? error.message : String(error);
+    const peer = skillStorePeer();
     return {
       success: false,
       error: message,
-      ...reportInstallFailure(error, 'skill.update'),
+      ...(peer
+        ? await peerFailureReport(peer, error, 'skill.update')
+        : reportInstallFailure(error, 'skill.update')),
     };
   }
 }
 
 export async function checkUpdates(
   progress?: SkillUpdateProgressReporter,
+  abort: SkillUpdateAbort = {},
 ): Promise<IPCResult<Record<string, boolean>>> {
+  const { signal } = abort;
   try {
+    // Before the lock read, which can migrate a legacy lock (CAN-9910 D2e).
+    signal?.throwIfAborted();
     progress?.({
       operation: 'check-updates',
       status: 'running',
@@ -3799,9 +4084,12 @@ export async function checkUpdates(
     const result: Record<string, boolean> = {};
 
     for (const [key, entry] of Object.entries(lock.skills)) {
+      signal?.throwIfAborted();
       const { skillName } = parseLockKey(key);
-      result[key] = await checkForUpdate(skillName, entry);
+      result[key] = await checkForUpdate(skillName, entry, signal);
     }
+    // An aborted check records no status (CAN-9910 D2e).
+    signal?.throwIfAborted();
 
     const latestLock = readLockFile();
     const cachedStatus = readSkillUpdateStatus();
@@ -3819,6 +4107,7 @@ export async function checkUpdates(
       }
     }
 
+    abort.beforeCommit?.();
     writeSkillUpdateStatus(mergedResult);
     progress?.({
       operation: 'check-updates',
@@ -3829,7 +4118,11 @@ export async function checkUpdates(
 
     return { success: true, data: mergedResult };
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = signal?.aborted
+      ? 'The skill update check was cancelled.'
+      : error instanceof Error
+        ? error.message
+        : String(error);
     progress?.({
       operation: 'check-updates',
       status: 'error',

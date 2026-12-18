@@ -53,6 +53,7 @@ import { resolveInvocationWorkOwner } from '../agents/work-owner';
 import { resolveClaudeModAdmissionLaunch } from '@canopy/desktop-shared/node/claude/claude-mod-admission-launch';
 import { mergeClaudeModAdmissionSettings } from '@canopy/execution-engine/node/plugins/claude-mod-admission';
 import { markObservedHelperTaskAiCreditsRouted } from './helper-observed-task';
+import { getEffectiveClaudeWorkerModePreferences } from './claude-tui-workers';
 import {
   codexStructuredHelperRunner,
   runStructuredHelper,
@@ -488,8 +489,16 @@ async function runClaudeSummaryQuery(
       systemPrompt,
     );
     const preferences = await readPreferencesFile().catch(() => null);
+    // The effective mode, not the saved one: with Claude workers off (the
+    // flag, and any ownership check the shared helper adds) a saved
+    // 'terminal' must take the strict SDK path below rather than the
+    // structured helper's generic one.
+    const workerMode = preferences
+      ? getEffectiveClaudeWorkerModePreferences(preferences)
+          .canopyBackgroundProcessesMode
+      : null;
     if (
-      preferences?.canopyBackgroundProcessesMode === 'terminal' &&
+      workerMode === 'terminal' &&
       invocation.harness === 'claude' &&
       pluginRuntime.claudePlugins.length === 0
     ) {
@@ -529,6 +538,8 @@ async function runClaudeSummaryQuery(
         },
         permission: structuredHelperReadOnlyPermission(),
         settingSources: ['user', 'project', 'local'],
+        // Kept if the dispatcher's own mode read falls back to the SDK query.
+        strictMcpConfig: true,
       });
       return {
         generated: workerResult.value

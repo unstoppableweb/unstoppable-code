@@ -511,9 +511,30 @@ function scheduledAutomationTargetKeys(
   return keys;
 }
 
+/** How long a chat watcher holds its target after it was set or last changed. */
+export const CHAT_WATCHER_HOLD_MS = 10 * 60_000;
+
+/** Live chat sessions: a turn, queued input or a background task. */
+function liveSessions(): ReturnType<typeof getAllActiveSessionInfos> {
+  return getAllActiveSessionInfos().filter(
+    (session) =>
+      session.turnActive ||
+      session.pendingMessageCount > 0 ||
+      (session.activeBackgroundTaskCount ?? 0) > 0,
+  );
+}
+
+/**
+ * The targets active watchers hold. With `chats`, a chat-completion watcher
+ * holds its target only while the target chat has live work, or within
+ * CHAT_WATCHER_HOLD_MS of being set or changed (an Orchestrator arms it, then
+ * sends): an idle chat completes nothing until new work starts there, and new
+ * work keeps the target busy on its own. Its destination is always held.
+ */
 export function collectWatcherTargetKeys(
   watchers: AppAdvisorWatcherSummary[],
   chatOwners: ReadonlyMap<string, string>,
+  chats?: { live: ReadonlySet<string>; now: number },
 ): Set<string> {
   const keys = new Set<string>();
   for (const watcher of watchers) {
@@ -528,6 +549,15 @@ export function collectWatcherTargetKeys(
       ),
     );
     const target = watcher.target;
+    if (
+      chats &&
+      target.kind === 'worktree_chat' &&
+      watcher.status === 'active' &&
+      !chats.live.has(`${target.projectId}\0${target.chatId}`) &&
+      chats.now - Date.parse(watcher.updatedAt ?? watcher.createdAt) >=
+        CHAT_WATCHER_HOLD_MS
+    )
+      continue;
     if (
       target.kind === 'worktree_chat' ||
       target.kind === 'worktree_chat_scope' ||
@@ -551,13 +581,10 @@ async function runtimeBusyReasons(
     return ['agent'];
   if (worktreeBlocksClose(candidate.workspaceId, candidate.targetId))
     return ['background work'];
-  const activeSessions = getAllActiveSessionInfos().filter(
+  const activeSessions = liveSessions().filter(
     (session) =>
       session.projectId === candidate.workspaceId &&
-      session.worktreeId === candidate.targetId &&
-      (session.turnActive ||
-        session.pendingMessageCount > 0 ||
-        (session.activeBackgroundTaskCount ?? 0) > 0),
+      session.worktreeId === candidate.targetId,
   );
   if (activeSessions.length) return activeSessions.map(() => 'agent');
   const worktree =
@@ -1242,6 +1269,11 @@ export async function workspaceTargetBusyReasons(
     | 'listWorkEntryChatSummaries'
   > = defaultDependencies,
   knownChatOwners?: ReadonlyMap<string, string>,
+  /**
+   * False for an explicit arm (CAN-10089): a chat watcher on an idle chat
+   * doesn't hold it; see collectWatcherTargetKeys. Inactivity keeps them.
+   */
+  idleChatWatchersHold = true,
 ): Promise<WorkspaceTargetBusyReason[]> {
   const chatOwners = new Map(knownChatOwners);
   if (
@@ -1266,7 +1298,22 @@ export async function workspaceTargetBusyReasons(
       .map((run) => run.activityId),
   );
   const reasons: WorkspaceTargetBusyReason[] = [];
-  if (collectWatcherTargetKeys(watchers, chatOwners).has(key))
+  if (
+    collectWatcherTargetKeys(
+      watchers,
+      chatOwners,
+      idleChatWatchersHold
+        ? undefined
+        : {
+            live: new Set(
+              liveSessions().map(
+                (session) => `${session.projectId}\0${session.chatId}`,
+              ),
+            ),
+            now: Date.now(),
+          },
+    ).has(key)
+  )
     reasons.push('watcher');
   if (
     collectScheduledAutomationTargetKeys(automations.activities, running).has(
@@ -1446,15 +1493,8 @@ export function createActiveTargetActivityTracker(deps: {
 
 export function collectActiveAutoArchiveTargetKeys(): Set<string> {
   const targets = new Set<string>();
-  for (const session of getAllActiveSessionInfos()) {
-    if (
-      session.turnActive ||
-      session.pendingMessageCount > 0 ||
-      (session.activeBackgroundTaskCount ?? 0) > 0
-    ) {
-      targets.add(targetKey(session.projectId, session.worktreeId));
-    }
-  }
+  for (const session of liveSessions())
+    targets.add(targetKey(session.projectId, session.worktreeId));
   for (const handle of getActivePipelineExecutionHandles()) {
     const state = handle.getState();
     if (state.project_id && state.worktree_id) {

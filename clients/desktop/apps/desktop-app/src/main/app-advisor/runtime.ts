@@ -131,6 +131,7 @@ import {
   dispatchAdvisorWorktreeAction,
   isAdvisorWorktreeAction,
 } from './advisor-worktree-actions';
+import { applyAgentWorktreeTitle } from './agent-worktree-title';
 import {
   dispatchAdvisorWorkspaceAction,
   isAdvisorWorkspaceAction,
@@ -2351,7 +2352,7 @@ export function createAppAdvisorToolRuntime(
             message: APP_ADVISOR_ACTION_TEXTS.coreReachedRenderer(action.type),
           },
         };
-      const rawResponse = action.type.startsWith('automation.')
+      const relayedResponse = action.type.startsWith('automation.')
         ? await dispatchAutomation(rendererAction)
         : signal || onLateResponse
           ? await requestAppAdvisorRendererTool(
@@ -2363,6 +2364,30 @@ export function createAppAdvisorToolRuntime(
               rendererRequest,
               actionSurfaces,
             );
+      // CAN-10391: the window creates the worktree; main names it, from its
+      // own copy of the action, once the answer names the worktree.
+      const rawResponse: typeof relayedResponse =
+        (action.type === 'worktree.create_from' ||
+          action.type === 'worktree.create_from_link') &&
+        action.title !== undefined
+          ? {
+              ...relayedResponse,
+              result: await applyAgentWorktreeTitle(
+                action.title,
+                relayedResponse.result,
+                // Loaded inside the write, so a failure only skips the name.
+                async (request) =>
+                  (await import('./advisor-worktree-action-host'))
+                    .mainAdvisorWorktreeActionHost({
+                      getMainWindow: surfaces.getMainWindow,
+                      // Naming never selects; selection stays the window's.
+                      selectWorktree: async () => {},
+                    })
+                    .updateWorktree(request),
+                `app-advisor-action:${destination.chatId}:${requestId}:title`,
+              ),
+            }
+          : relayedResponse;
       const actionReceipts = rawResponse.ok
         ? agentArtifactsForActionResult(action, rawResponse.result)
         : [];

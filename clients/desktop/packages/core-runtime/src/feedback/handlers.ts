@@ -9,7 +9,7 @@ import type {
   TurnFeedbackReason,
 } from '@canopy/protocol/turn-feedback';
 
-import { CanopyOperationError } from '../runtime/errors';
+import { canopyCancelledError, CanopyOperationError } from '../runtime/errors';
 import type {
   CanopyDispatcherHandlerMap,
   CanopyDispatcherInstructionHandlerMap,
@@ -61,6 +61,8 @@ export interface CoreFeedbackHost {
       method: 'GET' | 'POST' | 'PATCH' | 'DELETE';
       body?: object;
       workOwner?: string;
+      /** The caller's abort; ends the request (CAN-9910). */
+      signal?: AbortSignal;
     },
   ): Promise<unknown>;
   /** Whether a failed call keeps the rating queued (offline, signed out, 401, 429, 5xx). */
@@ -351,13 +353,13 @@ export function createCoreFeedbackHandlers(
       },
     },
     queries: {
-      'core.feedback.turn.list': async (params) => {
+      'core.feedback.turn.list': async (params, context) => {
         turnsOn();
         let rows: unknown[] = [];
         try {
           const listed = await host.cloud(
             `${TURNS}?clientChatId=${encodeURIComponent(params.clientChatId)}`,
-            { method: 'GET' },
+            { method: 'GET', signal: context.signal },
           );
           if (
             typeof listed === 'object' &&
@@ -369,6 +371,8 @@ export function createCoreFeedbackHandlers(
         } catch {
           rows = [];
         }
+        // An aborted read is not an empty server list.
+        if (context.signal.aborted) throw canopyCancelledError();
         const accountId = await host.accountId();
         const byMessage = new Map<string, TurnSummary>();
         for (const row of rows) {

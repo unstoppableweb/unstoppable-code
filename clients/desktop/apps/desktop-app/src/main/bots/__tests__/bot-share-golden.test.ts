@@ -53,7 +53,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import os, { homedir, tmpdir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { ChatTabPluginSelections } from '@canopy/protocol/plugins/selections';
@@ -180,6 +180,7 @@ import type * as PluginService from '../../plugins/plugin-service';
 import type * as PluginCatalogStore from '../../plugins/plugin-catalog-store';
 import type * as PluginCopyProviderEvidence from '../../plugins/plugin-copy-provider-evidence';
 import type * as PluginHandlers from '../../plugins/plugin-handlers';
+import type * as PluginWriteRoute from '../../lib/daemon-plugin-write-route';
 import type * as SharedImportPortModule from '../../app-advisor/shared-import-port';
 import type { SharedImportPort } from '@canopy/desktop-shared/lib/shared-import/port';
 import { installSharedPluginRefWithOutcome } from '@canopy/desktop-shared/lib/shared-import/public-share-plugin-install';
@@ -208,6 +209,7 @@ import type {
   SharedBotRoutineCreate,
   SharedBotRoutineKey,
 } from '../share/bot-routines-install';
+import { localPromptModelFields } from '@canopy/desktop-shared/lib/automation-install';
 import { sharedRoutineCreateRequest } from '../share/bot-routines-install';
 import {
   applySharedBotUpdate,
@@ -11351,6 +11353,7 @@ describe("Installing a shared Bot's missing skills and plugins (CAN-9774)", () =
         importAgent?: IpcHandler;
         installIpc?: (event: object, ...args: unknown[]) => Promise<unknown>;
         port?: typeof SharedImportPortModule;
+        writeRoute?: PluginWriteRoute.DaemonPluginWriteRoute;
       } = {};
       forgetDoMock('../../plugins/shareable-plugin-resolution');
       jest.resetModules();
@@ -11579,10 +11582,15 @@ describe("Installing a shared Bot's missing skills and plugins (CAN-9774)", () =
         loaded.port = jest.requireActual(
           '../../app-advisor/shared-import-port',
         );
+        loaded.writeRoute = jest.requireActual<typeof PluginWriteRoute>(
+          '../../lib/daemon-plugin-write-route',
+        ).daemonPluginWriteRoute;
       });
       const { service, templates, resolution, resolver, importAgent } = loaded;
       const { installIpc, port, authoring, automationInstall } = loaded;
+      const { writeRoute } = loaded;
       if (
+        !writeRoute ||
         !service ||
         !templates ||
         !authoring ||
@@ -11722,8 +11730,17 @@ describe("Installing a shared Bot's missing skills and plugins (CAN-9774)", () =
           },
         },
         mainPort: port.mainSharedImportPort,
-        customizeIpcInstall: (url) =>
-          installIpc({ sender: { id: 1 } }, 'acme', 'Changelog', url),
+        customizeIpcInstall: (url) => {
+          // core-daemon hands the write back (no plugin host), so main's own
+          // install runs; a window's outage refuses instead (CAN-9913).
+          jest
+            .spyOn(writeRoute, 'installExternal')
+            .mockImplementationOnce(async (_request, inProcess) => ({
+              routed: false,
+              result: await inProcess({ daemonDeclined: true }),
+            }));
+          return installIpc({ sender: { id: 1 } }, 'acme', 'Changelog', url);
+        },
         importAgent: (installMissing, plugins = [DYNAMIC], link = {}) => {
           const agent = {
             version: 1,
@@ -14624,7 +14641,11 @@ describe('Updating a shared Bot’s copy (CAN-9529 S7b)', () => {
     for (const shared of document.routines) {
       if (shared.action.kind !== 'chat') continue;
       create(
-        sharedRoutineCreateRequest(BOT, { ...shared, action: shared.action }),
+        sharedRoutineCreateRequest(
+          BOT,
+          { ...shared, action: shared.action },
+          localPromptModelFields,
+        ),
         {
           importKey: 'add-key',
           sharedRoutineId: shared.id,
@@ -16104,8 +16125,13 @@ describe('Owner cloud transport for core-daemon’s update check (CAN-9910 B4b)'
  * daemon writes, and unrelated catalog updates still publish. Its paths are
  * never sent raw, and any other path outside the admitted roots still
  * refuses the publication.
+ *
+ * The home folder is an admitted root, so each test gets its own home beside
+ * the other folders. Otherwise a TMPDIR under the real home admits them all.
  */
 describe('A Claude config folder outside the admitted roots (CAN-9911 T03)', () => {
+  let home: string;
+  let homeSpy: jest.SpyInstance<string, []>;
   let root: string;
   let claudeDir: string;
   let elsewhere: string;
@@ -16120,6 +16146,8 @@ describe('A Claude config folder outside the admitted roots (CAN-9911 T03)', () 
   };
 
   beforeEach(() => {
+    home = realpathSync(mkdtempSync(join(tmpdir(), 'c9911-home-')));
+    homeSpy = jest.spyOn(os, 'homedir').mockReturnValue(home);
     root = realpathSync(mkdtempSync(join(tmpdir(), 'c9911-claude-root-')));
     claudeDir = realpathSync(mkdtempSync(join(tmpdir(), 'c9911-claude-cfg-')));
     elsewhere = realpathSync(mkdtempSync(join(tmpdir(), 'c9911-elsewhere-')));
@@ -16128,10 +16156,11 @@ describe('A Claude config folder outside the admitted roots (CAN-9911 T03)', () 
   });
 
   afterEach(() => {
+    homeSpy.mockRestore();
     restore('CANOPY_DATA_DIR', previous.data);
     restore('CLAUDE_CONFIG_DIR', previous.claude);
     restore('CODEX_HOME', previous.codex);
-    for (const dir of [root, claudeDir, elsewhere])
+    for (const dir of [home, root, claudeDir, elsewhere])
       rmSync(dir, { recursive: true, force: true });
   });
 

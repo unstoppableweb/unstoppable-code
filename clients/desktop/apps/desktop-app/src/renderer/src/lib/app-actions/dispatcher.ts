@@ -5,6 +5,7 @@ import type {
   WorkflowChatLocator,
 } from '@canopy/desktop-shared/types';
 import { toAppError } from '@canopy/protocol/app-errors';
+import { resolvePausedHookKeys } from '@canopy/protocol/canopy-core';
 import {
   captureWorkflowOwnerSelection,
   mountedWorkflowAssistantBinding,
@@ -255,7 +256,10 @@ import { normalizeUuid } from '@canopy/execution-engine/lib/workspace-owner';
 import { isRetiredTemporaryWorkspace } from '@canopy/desktop-shared/lib/workspace-visibility';
 import { openImportProjectsModal } from '@/stores/importProjectsModalStore';
 import { openRepoRulesModal } from '@/stores/repoRulesModalStore';
-import { useProjectsStore } from '@/stores/projectsStore';
+import {
+  useProjectsStore,
+  type CreateWorktreeOptions,
+} from '@/stores/projectsStore';
 import { useBranchFromStore } from '@/stores/branchFromStore';
 import { useBaseBranchAlignmentStore } from '@/stores/baseBranchAlignmentStore';
 import { useUsageLimitResumePromptStore } from '@/stores/usageLimitResumePromptStore';
@@ -9986,6 +9990,12 @@ const linkWorktreeChatPorts: LinkWorktreeChatPorts = {
   },
   createTab: createWorktreeChatTab,
   send: sendFirstChatMessage,
+  committed: async ({ projectId, worktreeId, chatId }) => {
+    const creation = pendingTabCreationDetails(projectId, worktreeId, chatId);
+    if (!creation) return undefined;
+    if ((await creation.promise) !== 'accepted') return false;
+    return creation.getRevision() ?? false;
+  },
 };
 
 /**
@@ -10000,6 +10010,32 @@ const linkWorktreeChatPorts: LinkWorktreeChatPorts = {
  */
 function createdProjectOpens(request: AppAdvisorActionRequest): boolean {
   return request.source === 'ui';
+}
+
+/**
+ * CAN-10391: where a worktree create's refusal goes. An agent's create
+ * (`source` is set by the trusted caller, never the payload) returns its
+ * refusal to that agent only, so the person sees no error card for a failure
+ * the agent reads and acts on. The window's own create keeps the card.
+ */
+function worktreeCreateFailure(request: AppAdvisorActionRequest): {
+  options: Pick<CreateWorktreeOptions, 'failureToCaller'>;
+  read: () => InlineFailure | null;
+} {
+  if (request.source !== 'assistant')
+    return {
+      options: {},
+      read: () => useProjectsStore.getState().worktreeError,
+    };
+  const captured: { failure: InlineFailure | null } = { failure: null };
+  return {
+    options: {
+      failureToCaller: (failure) => {
+        captured.failure = failure;
+      },
+    },
+    read: () => captured.failure,
+  };
 }
 
 /**
@@ -11678,6 +11714,7 @@ async function routeAction(
               destination.branchTarget,
               destination.branches,
             );
+      const linkCreateFailure = worktreeCreateFailure(request);
       const created = await useProjectsStore
         .getState()
         .createWorktree(destination.workspaceId, {
@@ -11686,6 +11723,7 @@ async function routeAction(
           background: !createdProjectOpens(request),
           ...linkCreateOptions,
           ...relayedActionOf(request),
+          ...linkCreateFailure.options,
         });
       if (!created)
         return {
@@ -11693,9 +11731,7 @@ async function routeAction(
           error: {
             code: 'execution_failed',
             message:
-              worktreeFailureAgentText(
-                useProjectsStore.getState().worktreeError,
-              ) ??
+              worktreeFailureAgentText(linkCreateFailure.read()) ??
               'Couldn’t create the worktree. The project remains available.',
             retryable: true,
           },
@@ -11714,6 +11750,7 @@ async function routeAction(
           foreground: createdProjectOpens(request),
           stillAdmitted: () =>
             signal?.aborted !== true && homeLinkScopeKey() === scope,
+          ...(created.botHold ? { hold: true as const } : {}),
         },
         linkWorktreeChatPorts,
       );
@@ -11744,6 +11781,7 @@ async function routeAction(
           },
         };
       }
+      const createFailure = worktreeCreateFailure(request);
       const created = await useProjectsStore
         .getState()
         .createWorktree(action.workspaceId, {
@@ -11752,6 +11790,7 @@ async function routeAction(
           ...resolved.createOptions,
           ...(action.baseBranch ? { baseBranch: action.baseBranch } : {}),
           ...relayedActionOf(request),
+          ...createFailure.options,
         });
       if (!created) {
         const state = useProjectsStore.getState();
@@ -11765,7 +11804,7 @@ async function routeAction(
                 ? `Worktree creation needs repair before it can continue: ${pendingRepair.repairIssues
                     .map((issue) => issue.message)
                     .join('; ')}`
-                : (worktreeFailureAgentText(state.worktreeError) ??
+                : (worktreeFailureAgentText(createFailure.read()) ??
                   'Failed to create worktree.'),
             retryable: pendingRepair === null,
           },
@@ -12174,7 +12213,11 @@ async function routeAction(
           },
         };
       }
-      const next = new Set(worktree.pausedHookKeys ?? []);
+      const next = new Set(
+        resolvePausedHookKeys(worktree.pausedHookKeys ?? [], [
+          ...knownHookKeys,
+        ]),
+      );
       if (action.all === true) {
         if (action.type === 'hook.pause') {
           for (const entry of entries) next.add(entry.hook.hookKey);

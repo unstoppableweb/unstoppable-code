@@ -1,7 +1,6 @@
 import type { BrowserWindow } from 'electron';
 import {
   requireProviderForModel,
-  getExecutionHarnessForModel,
   IPC_CHANNELS,
   normalizeThinkingForProvider,
   resolveKnownModel,
@@ -28,6 +27,7 @@ import {
   requireLaneAwareDefaultSelection,
 } from './default-model-lane-resolver';
 import { getChatStateService } from '../services/chat-state-service';
+import { resolveFreshPinHarness } from '../models/fresh-pin-harness';
 import { resolvePersistedApprovalMode } from './approval-mode-resolution';
 import { newChatPluginDefaultsStamp } from '@canopy/desktop-shared/lib/effective-plugin-selections';
 
@@ -213,7 +213,9 @@ async function resolveModelAndThinking(
     throw new NoDispatchableModelError('billing-lane');
   }
   const providerType = requireProviderForModel(model);
-  const executionHarness = getExecutionHarnessForModel(model);
+  const executionHarness = resolveFreshPinHarness(model, {
+    intent: 'rebase-chat',
+  });
   if (
     !explicitModel &&
     usesAntigravityDefault &&

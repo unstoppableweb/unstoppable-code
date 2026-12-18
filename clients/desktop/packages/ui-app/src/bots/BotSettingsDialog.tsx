@@ -394,7 +394,7 @@ function EditableBotSettings({
 export function BotSettingsDialog(
   props: BotSettingsDialogProps,
 ): JSX.Element | null {
-  const { dialog, settingsClient, projects, onClose } = props;
+  const { dialog, settingsClient, projects, triggers, onClose } = props;
   const gone = dialog.bot === null;
   useEffect(() => {
     if (gone) onClose();
@@ -415,7 +415,15 @@ export function BotSettingsDialog(
       title={title}
       // Read-only identity; the Slack tab still lists and removes the Bot's
       // terms, a removal the computer serves to this controller (CAN-9847).
-      sections={['defaults', 'slack']}
+      // With the Bot's read-only triggers (CAN-10466), Slack sits in
+      // Triggers, as on desktop (CAN-10305).
+      sections={
+        triggers === undefined
+          ? ['defaults', 'slack']
+          : ['defaults', 'slack', 'triggers']
+      }
+      slackPlacement={triggers === undefined ? 'tab' : 'triggers'}
+      {...(triggers === undefined ? {} : { triggers })}
       defaultsLabel={BOT_SETTINGS_COPY.generalTab}
       testIdPrefix={PREFIX}
       slackAgent={botSlackAgent(dialog)}
@@ -454,22 +462,33 @@ export interface ReadOnlyBotSettingsDialogProps {
   readonly botId: string;
   /** Projects the Bot may be pinned to, to name its pins. */
   readonly projects: readonly BotIdentityProject[];
+  /**
+   * The Bot's read-only Triggers tab (CAN-10466), given its Slack settings
+   * as the first sub-tab. Absent, Slack keeps its own tab.
+   */
+  readonly triggers?: (slack: ReactNode | null) => ReactNode;
   readonly onClose: () => void;
 }
 
 /**
  * A custom Bot's settings where the host has no person-scoped route to
  * change them (Remote Control and cloud on the web): the Bot's identity from
- * the registry read, read-only.
+ * the registry read, and its triggers where the host reads them, read-only.
  */
 export function ReadOnlyBotSettingsDialog({
   snapshot,
   botId,
   projects,
+  triggers,
   onClose,
 }: ReadOnlyBotSettingsDialogProps): JSX.Element | null {
   const dialog = useBotSettingsDialog(undefined, snapshot, botId);
   return (
-    <BotSettingsDialog dialog={dialog} projects={projects} onClose={onClose} />
+    <BotSettingsDialog
+      dialog={dialog}
+      projects={projects}
+      {...(triggers === undefined ? {} : { triggers })}
+      onClose={onClose}
+    />
   );
 }

@@ -570,10 +570,14 @@ async function runSample({ result, options, outputPath, mockServers, sample }) {
     console.log(`[perf] Running ${scenarioName}...`);
     const startedAt = Date.now();
     let scenario;
+    let cleanupConfirmed;
     const host = usesLocalSmokePolicy(result) ? startHostMeasurement() : null;
     try {
       scenario = await runPerformanceScenario(scenarioName, options.config, {
         ...options,
+        onDelegationCleanup: (confirmed) => {
+          cleanupConfirmed = confirmed;
+        },
         crashDumpOutputDir: path.join(
           diagnosticOutputDir(
             outputPath,
@@ -591,6 +595,8 @@ async function runSample({ result, options, outputPath, mockServers, sample }) {
         error,
       );
     }
+    if (scenarioName === 'delegation-heavy-history')
+      scenario.cleanupConfirmed = cleanupConfirmed === true;
     if (host) scenario.hostMeasurement = host.stop();
     if (sample !== null) scenario.sample = sample;
     result.scenarios.push(scenario);
@@ -609,7 +615,10 @@ async function runSample({ result, options, outputPath, mockServers, sample }) {
       options.diagnosticsMode !== 'always'
         ? 'off'
         : options.diagnosticsMode;
-    if (shouldRunPerformanceDiagnostics(diagnosticMode, scenario)) {
+    if (
+      scenarioName !== 'delegation-heavy-history' &&
+      shouldRunPerformanceDiagnostics(diagnosticMode, scenario)
+    ) {
       await attachDiagnosticReplay({
         scenario,
         scenarioName,

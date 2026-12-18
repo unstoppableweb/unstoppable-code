@@ -108,8 +108,9 @@ export function mainAdvisorWorktreeActionHost(options: {
     },
     createWorktree: async (request) => {
       const creator = creatingBot(options.chatProjectId);
+      const { title, ...createRequest } = request;
       const created = await createAgentChatWorktree({
-        ...request,
+        ...createRequest,
         callerSource: 'app-advisor',
         // CAN-10290 S2a: a Bot's own create waits at its limit, not refused.
         ...(creator ? { createdBy: creator, botHoldable: true as const } : {}),
@@ -129,7 +130,7 @@ export function mainAdvisorWorktreeActionHost(options: {
       const monitoring = await startCreationMonitorInDaemon(creator, {
         projectId: request.workspaceId,
         taskId: created.worktreeId,
-        title: null,
+        title: title ?? null,
       });
       return { ...created, monitoring };
     },

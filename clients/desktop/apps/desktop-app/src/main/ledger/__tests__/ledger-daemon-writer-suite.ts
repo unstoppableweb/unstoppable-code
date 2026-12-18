@@ -1476,12 +1476,15 @@ export function registerLedgerDaemonWriterSuite(): void {
   describe("Agent Ledger sync: a late facts read never turns the daemon's sync back on (CAN-9905)", () => {
     const MOCKED = [
       '../daemon-ledger-lifecycle-route',
+      '../daemon-ledger-route',
       '../../lib/install-identity',
       '../../lib/installation-generation',
       '../../lib/canopy-cloud-account-store',
       '../../services/telemetry-sync-service',
     ];
     const mockControls: unknown[] = [];
+    /** The order sent beside each control, by index (CAN-9905 A2b). */
+    const mockOrders: unknown[] = [];
     /** Each facts read waits on its own release, in call order. */
     const mockReads: Array<(deviceId: string) => void> = [];
     /** When set, each dispatched control stays in flight until settled here. */
@@ -1496,6 +1499,8 @@ export function registerLedgerDaemonWriterSuite(): void {
     /** The summaries visibility the next sharing snapshot reads. */
     let mockSharingVisibility = 'off';
     let mockSharingChanged: () => void = () => undefined;
+    /** Main's Ledger host channel (re)attaching (CAN-9905 A2b reattach). */
+    let mockHostChannelAttached: () => void = () => undefined;
     let sync: typeof SyncHostModule;
 
     const enables = (): unknown[] =>
@@ -1509,14 +1514,24 @@ export function registerLedgerDaemonWriterSuite(): void {
 
     beforeAll(() => {
       jest.doMock('../daemon-ledger-lifecycle-route', () => ({
-        controlLedgerSyncOnDaemon: (control: unknown): Promise<void> => {
+        controlLedgerSyncOnDaemon: (
+          control: unknown,
+          order?: unknown,
+        ): Promise<void> => {
           mockControls.push(control);
+          mockOrders.push(order);
           const held = mockHeldSends;
           return held === null
             ? Promise.resolve()
             : new Promise((resolve, reject) =>
                 held.push({ resolve: () => resolve(), reject }),
               );
+        },
+      }));
+      jest.doMock('../daemon-ledger-route', () => ({
+        onLedgerHostChannelAttached: (listener: () => void): (() => void) => {
+          mockHostChannelAttached = listener;
+          return (): void => undefined;
         },
       }));
       jest.doMock('../../lib/install-identity', () => ({
@@ -1558,12 +1573,14 @@ export function registerLedgerDaemonWriterSuite(): void {
 
     beforeEach(async () => {
       mockControls.length = 0;
+      mockOrders.length = 0;
       mockReads.length = 0;
       mockHeldSends = null;
       mockFailNextSharingRead = false;
       mockSharingVisibility = 'off';
       mockAccountReads = null;
       mockSharingChanged = (): void => undefined;
+      mockHostChannelAttached = (): void => undefined;
       await jest.isolateModulesAsync(async () => {
         sync = await import('../sync-host');
       });
@@ -1891,6 +1908,178 @@ export function registerLedgerDaemonWriterSuite(): void {
       mockReads[2]('device-c');
       await settle();
       expect(sent()).toEqual(['enable:device-a', 'facts:device-c']);
+    });
+
+    it("A2b: On, Off and stop carry this run's epoch with their generation as seq; facts, request and rebind carry none", async () => {
+      sync.setLedgerSyncEnabled(true);
+      mockReads[0]('device-a');
+      await settle();
+      mockSharingChanged();
+      mockReads[1]('device-b');
+      await settle();
+      sync.requestLedgerSync();
+      await sync.rebindLedgerGuestScopes('guest', 'account');
+      sync.setLedgerSyncEnabled(false);
+      sync.setLedgerSyncEnabled(true);
+      mockReads[2]('device-c');
+      await settle();
+      await sync.stopLedgerSync();
+      expect(sent()).toEqual([
+        'enable:device-a',
+        'facts:device-b',
+        'request',
+        'rebindGuest',
+        'enable',
+        'enable:device-c',
+        'stop',
+      ]);
+      const epoch = (mockOrders[0] as { epoch: string }).epoch;
+      expect(epoch).toMatch(/^[0-9a-f-]{36}$/);
+      expect(mockOrders).toEqual([
+        { epoch, seq: 1 },
+        undefined,
+        undefined,
+        undefined,
+        { epoch, seq: 2 },
+        { epoch, seq: 3 },
+        { epoch, seq: 4 },
+      ]);
+    });
+
+    it('A2b: an On that failed is owed again with the same seq (an equal seq, which A1 admits as a retry)', async () => {
+      mockHeldSends = [];
+      sync.setLedgerSyncEnabled(true);
+      mockReads[0]('device-a');
+      await settle();
+      mockHeldSends[0].reject(new Error('daemon unavailable'));
+      await settle();
+      mockSharingChanged();
+      mockReads[1]('device-b');
+      await settle();
+      mockHeldSends[1].resolve();
+      await settle();
+      expect(sent()).toEqual(['enable:device-a', 'enable:device-b']);
+      const epoch = (mockOrders[0] as { epoch: string }).epoch;
+      expect(mockOrders).toEqual([
+        { epoch, seq: 1 },
+        { epoch, seq: 1 },
+      ]);
+    });
+
+    it("A2b: a host channel reattach re-sends the On with its generation's seq, and sends nothing after Off", async () => {
+      sync.setLedgerSyncEnabled(true);
+      mockReads[0]('device-a');
+      await settle();
+      mockHostChannelAttached();
+      mockReads[1]('device-b');
+      await settle();
+      sync.setLedgerSyncEnabled(false);
+      mockHostChannelAttached();
+      await settle();
+      expect(mockReads).toHaveLength(2);
+      expect(sent()).toEqual(['enable:device-a', 'enable:device-b', 'enable']);
+      const epoch = (mockOrders[0] as { epoch: string }).epoch;
+      expect(mockOrders).toEqual([
+        { epoch, seq: 1 },
+        { epoch, seq: 1 },
+        { epoch, seq: 2 },
+      ]);
+    });
+  });
+
+  describe('Agent Ledger sync order reaches only a daemon that serves it, and only with On, Off or stop (CAN-9905 A2b)', () => {
+    const mockParams: unknown[] = [];
+    let mockRevision: number | undefined;
+    let route: typeof LifecycleRouteModule;
+    const order = { epoch: 'main-run', seq: 3 };
+    const facts = {
+      deviceId: 'device-a',
+      installationGeneration: 1,
+      summaries: 'off' as const,
+      summariesProhibited: false,
+      lapsedOrganizationIds: [],
+      fastTiming: false,
+    };
+
+    beforeAll(() => {
+      jest.doMock('../daemon-ledger-route', () => ({
+        onLedgerStore: (
+          _operation: string,
+          call: (session: unknown) => Promise<unknown>,
+        ): Promise<unknown> =>
+          call({
+            signal: new AbortController().signal,
+            manifest: {
+              schemaRevisions:
+                mockRevision === undefined
+                  ? undefined
+                  : new Map([['core.ledger.sync.control', mockRevision]]),
+            },
+            instruction: (_name: string, params: unknown) => {
+              mockParams.push(params);
+              return Promise.resolve({ accepted: true });
+            },
+          }),
+      }));
+    });
+
+    afterAll(() => {
+      jest.dontMock('../daemon-ledger-route');
+    });
+
+    beforeEach(async () => {
+      mockParams.length = 0;
+      await jest.isolateModulesAsync(async () => {
+        route = await import('../daemon-ledger-lifecycle-route');
+      });
+    });
+
+    const stripMeta = (): unknown[] =>
+      mockParams.map((params) => {
+        const { _meta, ...rest } = params as {
+          _meta: { idempotencyKey: unknown };
+        };
+        expect(typeof _meta.idempotencyKey).toBe('string');
+        return rest;
+      });
+
+    it('a daemon without revision 2 gets exactly the control, never order', async () => {
+      for (const revision of [undefined, 1]) {
+        mockRevision = revision;
+        await route.controlLedgerSyncOnDaemon({ action: 'stop' }, order);
+        await route.controlLedgerSyncOnDaemon(
+          { action: 'enable', enabled: true, facts },
+          order,
+        );
+      }
+      expect(stripMeta()).toEqual([
+        { control: { action: 'stop' } },
+        { control: { action: 'enable', enabled: true, facts } },
+        { control: { action: 'stop' } },
+        { control: { action: 'enable', enabled: true, facts } },
+      ]);
+    });
+
+    it('a daemon serving revision 2 gets order with On, Off and stop only; facts stay facts, unordered', async () => {
+      mockRevision = 2;
+      await route.controlLedgerSyncOnDaemon(
+        { action: 'enable', enabled: true, facts },
+        order,
+      );
+      await route.controlLedgerSyncOnDaemon(
+        { action: 'enable', enabled: false },
+        order,
+      );
+      await route.controlLedgerSyncOnDaemon({ action: 'stop' }, order);
+      await route.controlLedgerSyncOnDaemon({ action: 'facts', facts }, order);
+      await route.controlLedgerSyncOnDaemon({ action: 'request' });
+      expect(stripMeta()).toEqual([
+        { control: { action: 'enable', enabled: true, facts }, order },
+        { control: { action: 'enable', enabled: false }, order },
+        { control: { action: 'stop' }, order },
+        { control: { action: 'facts', facts } },
+        { control: { action: 'request' } },
+      ]);
     });
   });
 

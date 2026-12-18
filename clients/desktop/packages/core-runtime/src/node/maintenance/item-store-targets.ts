@@ -751,16 +751,18 @@ export function createItemStoreMaintenanceTargets(
       principals: ['electron_main', 'desktop_cli'],
       schemaVersion: 1,
     }),
+    // The daemon is the one writer of a code workspace's notes (CAN-9912).
     dataDescriptor(dataRoot, {
       row: 'workspace_notes',
       patterns: ['<data>/workspaces/{}/notes'],
-      principals: ['electron_main'],
+      principals: ['daemon'],
       schemaVersion: 1,
     }),
+    // The daemon is the one writer of a code workspace's prompts (CAN-9912).
     dataDescriptor(dataRoot, {
       row: 'workspace_prompts',
       patterns: ['<data>/workspaces/{}/prompts'],
-      principals: ['electron_main'],
+      principals: ['daemon'],
       schemaVersion: 1,
     }),
     // Local-only workspaces; source-backed ones write to the repository.

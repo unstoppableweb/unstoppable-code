@@ -477,6 +477,121 @@ describe('lock writes from user actions only', () => {
     expect(fs.readFileSync(lockPath(), 'utf8')).toBe(newer);
   }, 30_000);
 
+  test('an update aborted while it downloads swaps nothing and keeps the lock (CAN-9910 D2e)', async () => {
+    const dir = await nestedDir('x');
+    writeSkill(dir, 'x');
+    const lockText = writeLock({
+      version: 2,
+      skills: { [`${SOURCE}/x`]: { ...entry('x'), sourceId: SOURCE } },
+    });
+    const caller = new AbortController();
+    // The caller goes away while the only file downloads.
+    mockHttpsGetBuffer.mockImplementation(() => {
+      caller.abort();
+      return skillFile('new');
+    });
+    const beforeCommit = jest.fn();
+    jest.resetModules();
+    const { updateSkill } = await import('../skill-service');
+
+    await expect(
+      updateSkill(SOURCE, 'x', { signal: caller.signal, beforeCommit }),
+    ).resolves.toEqual({
+      success: false,
+      error: 'The skill update was cancelled.',
+    });
+    expect(beforeCommit).not.toHaveBeenCalled();
+    expect(fs.readFileSync(join(dir, 'SKILL.md'), 'utf8')).toContain('name: x');
+    expect(fs.readFileSync(lockPath(), 'utf8')).toBe(lockText);
+    expect(
+      fs.readdirSync(join(dir, '..')).filter((n) => n.startsWith('.install-')),
+    ).toEqual([]);
+  }, 30_000);
+
+  test('an update aborted once it commits finishes and records the lock (CAN-9910 D2e)', async () => {
+    const dir = await nestedDir('x');
+    writeSkill(dir, 'x');
+    writeLock({
+      version: 2,
+      skills: { [`${SOURCE}/x`]: { ...entry('x'), sourceId: SOURCE } },
+    });
+    const order: string[] = [];
+    mockHttpsGetBuffer.mockImplementation(() => {
+      order.push('download');
+      return skillFile('new');
+    });
+    mockBeforeTree.mockImplementation(() => order.push('tree'));
+    const caller = new AbortController();
+    jest.resetModules();
+    const { updateSkill } = await import('../skill-service');
+
+    const beforeCommit = jest.fn(() => {
+      order.push('commit');
+      caller.abort();
+    });
+    await expect(
+      updateSkill(SOURCE, 'x', { signal: caller.signal, beforeCommit }),
+    ).resolves.toEqual({ success: true, data: undefined });
+    expect(beforeCommit).toHaveBeenCalledTimes(1);
+    // As on develop, the lock hash is read after the swap.
+    expect(order.slice(-3)).toEqual(['download', 'commit', 'tree']);
+    expect(fs.readFileSync(join(dir, 'SKILL.md'), 'utf8')).toContain(
+      'name: new',
+    );
+    expect(storedLock().skills).toMatchObject({
+      [`${SOURCE}/x`]: { skillFolderHash: '' },
+    });
+  }, 30_000);
+
+  test('an update check marks itself committed just before it writes the status (CAN-9910 D2e)', async () => {
+    writeLock({
+      version: 2,
+      skills: { [`${SOURCE}/x`]: { ...entry('x'), sourceId: SOURCE } },
+    });
+    const statusPath = join(skillsDir(), 'update-status.json');
+    jest.resetModules();
+    const { checkUpdates } = await import('../skill-service');
+    let statusAtCommit: boolean | undefined;
+    const beforeCommit = jest.fn(() => {
+      statusAtCommit = fs.existsSync(statusPath);
+    });
+
+    await expect(
+      checkUpdates(undefined, {
+        signal: new AbortController().signal,
+        beforeCommit,
+      }),
+    ).resolves.toMatchObject({ success: true });
+    expect(beforeCommit).toHaveBeenCalledTimes(1);
+    expect(statusAtCommit).toBe(false);
+    expect(fs.existsSync(statusPath)).toBe(true);
+  }, 30_000);
+
+  test('an aborted update check writes no update status (CAN-9910 D2e)', async () => {
+    writeLock({
+      version: 2,
+      skills: { [`${SOURCE}/x`]: { ...entry('x'), sourceId: SOURCE } },
+    });
+    const statusPath = join(skillsDir(), 'update-status.json');
+    const statusText = JSON.stringify({ [`${SOURCE}/x`]: true });
+    fs.writeFileSync(statusPath, statusText);
+    const caller = new AbortController();
+    // The caller goes away while the only skill is checked.
+    mockBeforeTree.mockImplementation(() => caller.abort());
+    jest.resetModules();
+    const { checkUpdates } = await import('../skill-service');
+
+    const beforeCommit = jest.fn();
+    await expect(
+      checkUpdates(undefined, { signal: caller.signal, beforeCommit }),
+    ).resolves.toEqual({
+      success: false,
+      error: 'The skill update check was cancelled.',
+    });
+    expect(fs.readFileSync(statusPath, 'utf8')).toBe(statusText);
+    expect(beforeCommit).not.toHaveBeenCalled();
+  }, 30_000);
+
   test('an uninstall against a refused lock keeps the skill folder and the lock', async () => {
     const newer = writeLock({ version: 3, skills: {} });
     writeSkill(await nestedDir('x'), 'x');

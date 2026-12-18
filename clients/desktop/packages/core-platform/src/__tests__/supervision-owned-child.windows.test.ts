@@ -175,6 +175,8 @@ if (options.probe) {
   process.dlopen(loaded, options.probe);
   probe = loaded.exports;
 }
+// CAN-5865 I8: what this process holds at the launcher's sentinel handle value.
+if (probe && options.inherit) fs.writeFileSync(file('.inherit'), JSON.stringify(probe.eventName(options.inherit)));
 // A reader holding the previous report can fail the rename; the next one retries.
 const report = () => {
   if (!probe) return;
@@ -286,6 +288,8 @@ interface FixtureOptions {
   readonly detached?: boolean;
   /** Also start a detached leaf (role `job`) that reports the owned job. */
   readonly witness?: boolean;
+  /** A launcher sentinel handle value to look up (CAN-5865 I8). */
+  readonly inherit?: number;
 }
 
 const encode = (options: FixtureOptions): string =>
@@ -560,11 +564,30 @@ afterAll(() => {
 
 windowsDescribe('windows owned child', () => {
   it('records the Jest process job (Q4) and owns a probe root and its nested libuv child in one job', async () => {
-    const { child, out } = await launch('context', {
-      probe: probeFile,
-      witness: true,
-      next: { role: 'child', probe: probeFile },
-    });
+    // CAN-5865 I8: the root's handle list keeps out an inheritable launcher
+    // handle (the channel suite shows a libuv child does inherit it).
+    const sentinel = callProbe('inheritableEvent');
+    const handle = field(sentinel, 'handle');
+    if (typeof handle !== 'number') throw new Error('probe gave no sentinel');
+    let launched: Awaited<ReturnType<typeof launch>>;
+    try {
+      launched = await launch('context', {
+        probe: probeFile,
+        witness: true,
+        next: { role: 'child', probe: probeFile },
+        inherit: handle,
+      });
+    } finally {
+      expect(callProbe('closeHandle', handle)).toBe(true);
+    }
+    const { child, out } = launched;
+    const inherited = await until(
+      () => readJson(`${out}.root.inherit`),
+      'root sentinel report',
+    );
+    expect(text(inherited).endsWith(`\\${text(field(sentinel, 'name'))}`)).toBe(
+      false,
+    );
     const helper = self(
       await until(() => report(out, 'child'), 'child report'),
     );

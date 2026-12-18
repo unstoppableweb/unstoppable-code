@@ -7,7 +7,7 @@ import {
   type WorkerPipelineNativeRouteEvidence,
 } from '@canopy/protocol/canopy-core';
 import type { DaemonPipelineModelSelection } from '@canopy/execution-engine/node/pipelines/daemon-eligibility';
-import { buildModelRegistrySnapshot } from '@canopy/execution-engine/node/pipelines/executor/model-registry-snapshot';
+import { freshPinModelRegistrySnapshot } from '../models/fresh-pin-harness';
 import { isOllamaModel } from '@canopy/execution-engine/model-catalog';
 import { isForbiddenCodexSpawnEnvironmentKey } from '@canopy/execution-engine/node/codex-runtime/profile';
 import {
@@ -100,7 +100,8 @@ export async function inspectNativePipelineLaunch(input: {
   const policyScope = resolveEnforcementOwner({ kind: 'personal' })
     ? 'owner'
     : 'union';
-  const catalog = input.modelCatalog ?? buildModelRegistrySnapshot();
+  const catalog =
+    input.modelCatalog ?? freshPinModelRegistrySnapshot('pipeline-admission');
   const blockers = new Set<NativePipelineRouteBlocker>();
   const routes: WorkerPipelineNativeRouteEvidence['routes'] = [];
   let governed = params.owner !== 'personal';

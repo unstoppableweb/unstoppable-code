@@ -43,6 +43,11 @@ export interface CanopyDaemonSpawnCommand {
 
 export interface CanopySpawnedDaemon {
   readonly pid: number;
+  /**
+   * Set only when the child actually received the migration channel; a host
+   * that dropped a requested channel (CAN-5865) leaves it unset.
+   */
+  readonly migrationChannel?: true;
   readonly exited: Promise<{
     readonly code: number | null;
     readonly signal: string | null;

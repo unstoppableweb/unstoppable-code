@@ -570,6 +570,9 @@ class PortableIpcCanopyClient implements CanopyClient {
         ...(ports.suggestedBotsSupported !== undefined
           ? { suggestedBotsSupported: ports.suggestedBotsSupported }
           : {}),
+        ...(ports.botTriggersSupported !== undefined
+          ? { botTriggersSupported: ports.botTriggersSupported }
+          : {}),
       });
     const editTokensSupported = ports.deliveryEditTokensSupported;
     if (editTokensSupported !== undefined) {

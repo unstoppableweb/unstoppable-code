@@ -123,10 +123,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** The provider call identity, when the Claude CLI sends one. */
+/**
+ * The provider call identity, when the Claude CLI sends one within the
+ * protocol's 512-character id bound; a longer one pairs nothing (S2b-ii).
+ */
 function toolUseIdFrom(meta: unknown): string | undefined {
   const toolUseId = isRecord(meta) ? meta['claudecode/toolUseId'] : undefined;
-  return typeof toolUseId === 'string' && toolUseId.length > 0
+  return typeof toolUseId === 'string' &&
+    toolUseId.length > 0 &&
+    toolUseId.length <= 512
     ? toolUseId
     : undefined;
 }

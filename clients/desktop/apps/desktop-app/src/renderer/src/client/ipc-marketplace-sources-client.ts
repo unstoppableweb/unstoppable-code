@@ -1,4 +1,10 @@
-import { createIpcMarketplaceSourceAddSession } from './marketplace-source-add-session';
+import {
+  createIpcMarketplaceSourceAddSession,
+  preSendAddRefusal,
+} from './marketplace-source-add-session';
+import { resolveClientAppError } from '@canopy/desktop-instrumentation/client';
+import { toAppError } from '@canopy/protocol/app-errors';
+import { resolveIpcOperationFailure } from '@/lib/ipc-operation-failure';
 import type {
   MarketplaceSource,
   MarketplaceSourcePluginInstallResult,
@@ -190,6 +196,11 @@ export function createIpcMarketplaceSourcesClient(
                 sync.upsert(marketplace);
               },
               operations: marketplaceSourceOperations,
+              readSendRefusal: (error) =>
+                preSendAddRefusal(
+                  toAppError(resolveClientAppError(error)),
+                  resolveIpcOperationFailure(error),
+                ),
             }),
         }
       : {}),

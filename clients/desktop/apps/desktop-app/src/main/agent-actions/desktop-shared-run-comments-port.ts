@@ -10,6 +10,10 @@ import {
   type PublicationCommentMutationResult,
 } from '@canopy/protocol/canopy-core';
 import type { CanopyInjectedToolRuntime } from '../canopy-tools/core';
+import {
+  sendPublicationCommentWrite,
+  type PublicationCommentWrite,
+} from '../lib/daemon-publication-comment-route';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
 import { getDesktopCanopyRuntime } from '../canopy-runtime/desktop-runtime-access';
 import {
@@ -111,32 +115,61 @@ async function approveWrite(
   }
 }
 
+/** The core write an agent action's request names. */
+function commentWrite(
+  chat: SharedRunCommentChat,
+  request: SharedRunCommentWrite,
+): PublicationCommentWrite {
+  switch (request.type) {
+    case 'shared_run.comment.create':
+      return {
+        name: 'core.publication.comment.create',
+        params: { ...chat, body: request.body, anchor: request.anchor },
+      };
+    case 'shared_run.comment.reply':
+      return {
+        name: 'core.publication.comment.reply',
+        params: { ...chat, threadId: request.threadId, body: request.body },
+      };
+    case 'shared_run.comment.update':
+      return {
+        name: 'core.publication.comment.update',
+        params: { ...chat, threadId: request.threadId, status: request.status },
+      };
+  }
+}
+
+/**
+ * One write under the tool call's key: through core-daemon while signed in,
+ * where a write the daemon declines is a typed, retryable failure, and in
+ * process only when no account id is available (CAN-10301).
+ */
 function send(
   dispatcher: DesktopCanopyDispatcher,
   chat: SharedRunCommentChat,
   request: SharedRunCommentWrite,
-  options: Parameters<DesktopCanopyDispatcher['instruction']>[2],
+  options: Parameters<DesktopCanopyDispatcher['instruction']>[2] & {
+    metadata: { idempotencyKey: string };
+  },
 ): Promise<PublicationCommentMutationResult> {
-  switch (request.type) {
-    case 'shared_run.comment.create':
-      return dispatcher.instruction(
-        'core.publication.comment.create',
-        { ...chat, body: request.body, anchor: request.anchor },
-        options,
-      );
-    case 'shared_run.comment.reply':
-      return dispatcher.instruction(
-        'core.publication.comment.reply',
-        { ...chat, threadId: request.threadId, body: request.body },
-        options,
-      );
-    case 'shared_run.comment.update':
-      return dispatcher.instruction(
-        'core.publication.comment.update',
-        { ...chat, threadId: request.threadId, status: request.status },
-        options,
-      );
-  }
+  const write = commentWrite(chat, request);
+  return sendPublicationCommentWrite(
+    write,
+    {
+      idempotencyKey: options.metadata.idempotencyKey,
+      ...(options.signal ? { signal: options.signal } : {}),
+    },
+    () => {
+      switch (write.name) {
+        case 'core.publication.comment.create':
+          return dispatcher.instruction(write.name, write.params, options);
+        case 'core.publication.comment.reply':
+          return dispatcher.instruction(write.name, write.params, options);
+        case 'core.publication.comment.update':
+          return dispatcher.instruction(write.name, write.params, options);
+      }
+    },
+  );
 }
 
 /**

@@ -256,11 +256,32 @@ const EMPTY_SLACK_AGENTS: SlackAgentsRecord = {
   unrouted: [],
 };
 
+/**
+ * A later channel's conversations with the owner's custom Bots (CAN-10497),
+ * kept in `messaging-conversations.json` under `channelAgents`, by channel:
+ * an additive key at {@link LATER_RECORD_VERSION} that every desktop since
+ * CAN-9039 writes back as read. Never inside `channels`, whose parts keep
+ * only their own fields. Unlike Slack's, a chat is never unrouted: a chat
+ * with no row stays with the Orchestrator when its record holds the chat.
+ */
+interface ChannelAgentsRecord {
+  /** Each custom Bot's conversations entry for the channel, and its chats. */
+  readonly bots: readonly BotConversations[];
+  /** The agent each chat's messages go to now, oldest first. */
+  readonly threads: readonly SlackThreadAgent[];
+}
+
+const EMPTY_CHANNEL_AGENTS: ChannelAgentsRecord = { bots: [], threads: [] };
+
 /** `messaging-conversations.json` at {@link LATER_RECORD_VERSION}. */
 interface LaterRecord {
   readonly channels: Partial<Record<LaterChannel, ChannelConversations>>;
   /** Slack's conversations with the owner's custom Bots (CAN-9804). */
   readonly slackAgents: SlackAgentsRecord;
+  /** Every later channel's conversations with custom Bots (CAN-10497). */
+  readonly channelAgents: Partial<Record<LaterChannel, ChannelAgentsRecord>>;
+  /** Keys under `channelAgents` this desktop doesn't know, written back as read. */
+  readonly otherChannelAgents: Readonly<Record<string, unknown>>;
   /** Channels this desktop doesn't know, written back as read. */
   readonly otherChannels: Readonly<Record<string, unknown>>;
   /** Every other top-level key, written back as read. */
@@ -292,6 +313,8 @@ const EMPTY_SLACK_RECORD: SlackRecord = { ...EMPTY_CHANNEL, rest: {} };
 const EMPTY_LATER_RECORD: LaterRecord = {
   channels: {},
   slackAgents: EMPTY_SLACK_AGENTS,
+  channelAgents: {},
+  otherChannelAgents: {},
   otherChannels: {},
   rest: {},
 };
@@ -358,8 +381,22 @@ function ownFields(next: ChannelConversations): ChannelConversations {
  */
 function parseSlackAgents(value: unknown): SlackAgentsRecord {
   if (!isRecord(value)) return EMPTY_SLACK_AGENTS;
-  const bots = Array.isArray(value.bots)
-    ? value.bots.flatMap((part): BotConversations[] =>
+  const unrouted = Array.isArray(value.unrouted)
+    ? value.unrouted.filter(
+        (chatId): chatId is string => typeof chatId === 'string',
+      )
+    : [];
+  return {
+    bots: parseBotParts(value.bots),
+    threads: parseThreadAgents(value.threads),
+    unrouted,
+  };
+}
+
+/** Custom Bots' parts: a row that doesn't read as a custom Bot's is dropped. */
+function parseBotParts(value: unknown): BotConversations[] {
+  return Array.isArray(value)
+    ? value.flatMap((part): BotConversations[] =>
         isRecord(part) &&
         typeof part.botId === 'string' &&
         isBotId(part.botId) &&
@@ -368,8 +405,12 @@ function parseSlackAgents(value: unknown): SlackAgentsRecord {
           : [],
       )
     : [];
-  const threads = Array.isArray(value.threads)
-    ? value.threads.flatMap((row): SlackThreadAgent[] =>
+}
+
+/** Each chat's agent: a row that doesn't read as one is dropped. */
+function parseThreadAgents(value: unknown): SlackThreadAgent[] {
+  return Array.isArray(value)
+    ? value.flatMap((row): SlackThreadAgent[] =>
         isRecord(row) &&
         typeof row.chatId === 'string' &&
         typeof row.botId === 'string' &&
@@ -378,12 +419,33 @@ function parseSlackAgents(value: unknown): SlackAgentsRecord {
           : [],
       )
     : [];
-  const unrouted = Array.isArray(value.unrouted)
-    ? value.unrouted.filter(
-        (chatId): chatId is string => typeof chatId === 'string',
-      )
-    : [];
-  return { bots, threads, unrouted };
+}
+
+/**
+ * The later channels' Bot parts (CAN-10497), parsed closed: each known
+ * channel's part keeps only its `bots` and `threads` rows that read as such;
+ * a part that isn't an object, or a `channelAgents` that isn't one, reads as
+ * empty. A key that isn't a later channel is kept as read.
+ */
+function parseChannelAgents(
+  value: unknown,
+): Pick<LaterRecord, 'channelAgents' | 'otherChannelAgents'> {
+  if (!isRecord(value)) return { channelAgents: {}, otherChannelAgents: {} };
+  const channelAgents: Partial<Record<LaterChannel, ChannelAgentsRecord>> = {};
+  const parts = Object.entries(value);
+  for (const [key, part] of parts) {
+    if (isLaterChannel(key) && isRecord(part))
+      channelAgents[key] = {
+        bots: parseBotParts(part.bots),
+        threads: parseThreadAgents(part.threads),
+      };
+  }
+  return {
+    channelAgents,
+    otherChannelAgents: Object.fromEntries(
+      parts.filter(([key]) => !isLaterChannel(key)),
+    ),
+  };
 }
 
 /** Slack's record, or null when the file holds something else. */
@@ -419,11 +481,17 @@ function parseLaterRecord(
   return {
     channels,
     slackAgents: parseSlackAgents(value.slackAgents),
+    ...parseChannelAgents(value.channelAgents),
     // Built as own keys, so even a `__proto__` key is written back as read.
     otherChannels: Object.fromEntries(
       parts.filter(([key]) => !isLaterChannel(key)),
     ),
-    rest: otherKeys(value, ['version', 'channels', 'slackAgents']),
+    rest: otherKeys(value, [
+      'version',
+      'channels',
+      'slackAgents',
+      'channelAgents',
+    ]),
   };
 }
 
@@ -620,9 +688,36 @@ async function writeLaterRecord(record: LaterRecord): Promise<void> {
               unrouted: record.slackAgents.unrouted,
             },
           }),
+      ...channelAgentsField(record),
     },
     'app_advisor_messaging_conversations',
   );
+}
+
+/**
+ * `channelAgents` as written: each known channel's part with its own fields
+ * only, and every other key as read; omitted when it holds nothing, so a
+ * record without Bot parts is written as it always was.
+ */
+function channelAgentsField(record: LaterRecord): {
+  readonly channelAgents?: Record<string, unknown>;
+} {
+  // Built as own keys, so even a `__proto__` key is written back as read.
+  const written: Record<string, unknown> = Object.fromEntries(
+    Object.entries(record.otherChannelAgents),
+  );
+  for (const [channel, part] of Object.entries(record.channelAgents)) {
+    if (
+      part === undefined ||
+      (part.bots.length === 0 && part.threads.length === 0)
+    )
+      continue;
+    written[channel] = {
+      bots: part.bots.map((bot) => ({ botId: bot.botId, ...ownFields(bot) })),
+      threads: part.threads,
+    };
+  }
+  return Object.keys(written).length === 0 ? {} : { channelAgents: written };
 }
 
 /** One channel's part for entry resolution, and how to write it back. */
@@ -682,6 +777,19 @@ async function readSlackAgentsForReads(): Promise<SlackAgentsRecord> {
 }
 
 /**
+ * A later channel's Bot parts for reads (CAN-10497): empty when the file
+ * can't serve them, as the channel's own part reads then.
+ */
+async function readChannelAgentsForReads(
+  channel: LaterChannel,
+): Promise<ChannelAgentsRecord> {
+  const record = await peekLaterRecord().catch((): null => null);
+  return record !== null && 'channelAgents' in record
+    ? (record.channelAgents[channel] ?? EMPTY_CHANNEL_AGENTS)
+    : EMPTY_CHANNEL_AGENTS;
+}
+
+/**
  * Where one channel's conversations live (CAN-9804): the Orchestrator's
  * entry for every channel, or, for Slack only, a custom Bot's own Slack
  * conversations entry in its home. Each home keeps its own entry, chats and
@@ -714,6 +822,24 @@ function botSlackHome(botId: BotId): ConversationsHome {
         (part) => part.botId === botId,
       ) ?? EMPTY_CHANNEL,
     lock: () => lockedBotPart(botId),
+  };
+}
+
+/** Where a home's turns are read: its project and its part. */
+type ReadableHome = Pick<ConversationsHome, 'projectId' | 'botId' | 'read'>;
+
+/**
+ * A custom Bot's conversations for a later channel, in its home (CAN-10497),
+ * read only: this desktop never writes one.
+ */
+function botChannelHome(channel: LaterChannel, botId: BotId): ReadableHome {
+  return {
+    projectId: projectIdForBotId(botId),
+    botId,
+    read: async () =>
+      (await readChannelAgentsForReads(channel)).bots.find(
+        (part) => part.botId === botId,
+      ) ?? EMPTY_CHANNEL,
   };
 }
 
@@ -946,6 +1072,30 @@ export async function slackChatReadProject(
   if (await isConversationsChat('slack', entryId, chatId))
     return APP_ADVISOR_PROJECT_ID;
   const part = (await readSlackAgentsForReads()).bots.find((each) =>
+    holdsChat(each, entryId, chatId),
+  );
+  if (part === undefined) return null;
+  const projectId = projectIdForBotId(part.botId);
+  return (await listWorkEntryIds(projectId)).includes(entryId)
+    ? projectId
+    : null;
+}
+
+/**
+ * The project a later channel's session reads `chatId` in `entryId` from,
+ * or null when it may not read it (CAN-10497): the Orchestrator's for a chat
+ * in its conversations, or a custom Bot's for a chat that channel recorded in
+ * that Bot's own entry, while it is live in the Bot's project. Never another
+ * channel's chat, nor Slack's.
+ */
+export async function channelChatReadProject(
+  channel: LaterChannel,
+  entryId: string,
+  chatId: string,
+): Promise<string | null> {
+  if (await isConversationsChat(channel, entryId, chatId))
+    return APP_ADVISOR_PROJECT_ID;
+  const part = (await readChannelAgentsForReads(channel)).bots.find((each) =>
     holdsChat(each, entryId, chatId),
   );
   if (part === undefined) return null;
@@ -1864,7 +2014,7 @@ export async function readChatTurnStatus(
  * deleted since (CAN-7604, generalized by CAN-9004 and CAN-9804).
  */
 async function readHomeTurnStatus(
-  home: ConversationsHome,
+  home: ReadableHome,
   channel: MessagingChannelId,
   port: HostedOrchestratorChatReads,
   request: { readonly chatId: string; readonly userMessageId: string },
@@ -1921,12 +2071,69 @@ export function readConversationTurnStatus(
   request: { readonly chatId: string; readonly userMessageId: string },
 ): Promise<HostedSlackTurnStatus> {
   if (channel === 'slack') return readSlackTurnStatus(port, request);
-  return readHomeTurnStatus(
-    orchestratorHome(channel),
-    channel,
-    port,
-    request,
-    false,
+  return readLaterTurnStatus(channel, port, request);
+}
+
+/**
+ * Where the turn a later channel's message started stands (CAN-10497), in
+ * whichever home holds it: the Orchestrator's, or a custom Bot's, whose name
+ * it then carries for the reply's line. The Orchestrator's status never names
+ * an agent, whatever it is called, so its replies read as they always have.
+ */
+async function readLaterTurnStatus(
+  channel: LaterChannel,
+  port: HostedOrchestratorChatReads,
+  request: { readonly chatId: string; readonly userMessageId: string },
+): Promise<HostedSlackTurnStatus> {
+  let missing: HostedSlackTurnStatus | undefined;
+  for (const home of await laterHomesHolding(channel, request.chatId)) {
+    const status = await readHomeTurnStatus(
+      home,
+      channel,
+      port,
+      request,
+      false,
+    );
+    if (status.state !== 'not_found') {
+      if (home.botId === APP_ADVISOR_BOT_ID) return status;
+      const bot = await readSlackTurnBot(home.botId);
+      return bot === null || bot.name === null
+        ? status
+        : { ...status, agent: { kind: 'bot', name: bot.name } };
+    }
+    // The first not_found that names an entry, else the first: with only
+    // the Orchestrator's home that is its own answer, as before.
+    if (
+      missing === undefined ||
+      (missing.worktreeId === undefined && status.worktreeId !== undefined)
+    )
+      missing = status;
+  }
+  return missing ?? { state: 'not_found' };
+}
+
+/**
+ * Every home whose conversations for a later channel hold `chatId`, the
+ * agent it is routed to first, then the Orchestrator's (CAN-10497): a tab
+ * that moved keeps its earlier turns in the home it left.
+ */
+async function laterHomesHolding(
+  channel: LaterChannel,
+  chatId: string,
+): Promise<readonly ReadableHome[]> {
+  const agents = await readChannelAgentsForReads(channel);
+  const routed = agents.threads.find((row) => row.chatId === chatId)?.botId;
+  const botIds: BotId[] = [
+    ...(routed === undefined ? [] : [routed]),
+    APP_ADVISOR_BOT_ID,
+    ...agents.bots
+      .filter((part) => part.chats.some((chat) => chat.chatId === chatId))
+      .map((part) => part.botId),
+  ];
+  return [...new Set(botIds)].map((botId) =>
+    botId === APP_ADVISOR_BOT_ID
+      ? orchestratorHome(channel)
+      : botChannelHome(channel, botId),
   );
 }
 

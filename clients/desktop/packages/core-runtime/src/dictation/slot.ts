@@ -152,8 +152,18 @@ export function createSpeechModelSlot<Entry extends StoredSpeechModel, Model>(
         revision,
       };
     }
-    const installed = await host.isInstalled(model);
-    const stored = await storedIds();
+    // An install, cancel or removal that settles during the reads leaves an
+    // answer from before it beside its newer revision (a model reported
+    // missing just as it arrives), so read again until the slot holds still.
+    // Only a running job bumps without settling, and it reports itself.
+    let seen: number;
+    let installed: boolean;
+    let stored: string[];
+    do {
+      seen = revision;
+      installed = await host.isInstalled(model);
+      stored = await storedIds();
+    } while (!job && revision !== seen);
     const base = {
       model: options.publicModel(model),
       sourceConfigured: host.sourceConfigured(),

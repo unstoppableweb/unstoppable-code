@@ -10,11 +10,15 @@ import {
 } from '@canopy/desktop-shared/types';
 import { splitFlatChatTabsIntoEntries } from './cowork-work-entry-migration';
 import { hasMigrationRun, markMigrationRun } from './migrations';
+import { isChatStateConstructionAdmitted } from '../services/chat-state-construction-gate';
 
 export const APP_ADVISOR_WORK_ENTRIES_MIGRATION_KEY =
   'app_advisor_work_entries';
 
 export async function migrateAppAdvisorChatsToWorkEntries(): Promise<void> {
+  // CAN-9909 Z-STRT: as for Cowork chats, no split and no marker once the
+  // daemon hosts chats.
+  if (!isChatStateConstructionAdmitted()) return;
   if (await hasMigrationRun(APP_ADVISOR_WORK_ENTRIES_MIGRATION_KEY)) {
     return;
   }

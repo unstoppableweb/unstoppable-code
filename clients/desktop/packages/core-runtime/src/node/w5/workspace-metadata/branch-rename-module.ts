@@ -33,7 +33,8 @@ export const W5_HOSTED_BRANCH_RENAME_OPERATIONS: readonly string[] = [
 const INDEX_UNAVAILABLE_MESSAGE =
   "Couldn't update this project because the project list couldn't be read. Try again.";
 
-async function admitWorkspace(
+/** The workspace once in a readable index (CAN-3820; repair, CAN-10303). */
+export async function admitW5Workspace(
   binding: W5DaemonMetadataBinding,
   workspaceId: string,
 ): Promise<void> {
@@ -152,7 +153,7 @@ export function createW5HostedBranchRenameModule(
                     'read-only-scope',
                     W5_READ_ONLY_SCOPE_MESSAGE,
                   );
-                await admitWorkspace(binding, params.workspaceId);
+                await admitW5Workspace(binding, params.workspaceId);
                 await admitWorktree(
                   binding,
                   params.workspaceId,

@@ -4,7 +4,10 @@ import {
   summarizeCommandFailure,
 } from '@canopy/ui-shared';
 import { inlineFailureText } from '@/lib/inline-app-error';
-import { showsRawErrorDetail } from '@canopy/protocol/app-errors';
+import {
+  showsRawErrorDetail,
+  type AppErrorCode,
+} from '@canopy/protocol/app-errors';
 import {
   presentRendererAppError,
   rendererAppErrorDisplayPolicy,
@@ -13,6 +16,17 @@ import { useProjectsStore } from '@/stores/projectsStore';
 import { pinToast, unpinToast } from '@/stores/toastStore';
 
 const TOAST_ID = 'worktree-error';
+
+/**
+ * CAN-10290 S2b R22: a Bot's work limit is not an error. Its start waits;
+ * the rare refusal left (its running tasks unreadable) goes to the Bot, so
+ * no card, and so no error report (the card is what records one).
+ */
+const QUIET_WORKTREE_ERROR_CODES: ReadonlySet<AppErrorCode> =
+  new Set<AppErrorCode>([
+    'external.bot_work_limit',
+    'external.bot_work_limit_unreadable',
+  ]);
 
 /**
  * The last worktree create, repair, join, archive or delete failure, as an
@@ -46,8 +60,13 @@ export function WorktreeErrorNotice(): JSX.Element | null {
   const title = copy?.description ? copy.title : undefined;
   const cardMessage = copy?.description ?? message;
 
+  const quiet =
+    worktreeError !== null &&
+    typeof worktreeError.error !== 'string' &&
+    QUIET_WORKTREE_ERROR_CODES.has(worktreeError.error.code);
+
   useEffect(() => {
-    if (worktreeError === null || message === '') {
+    if (worktreeError === null || message === '' || quiet) {
       unpinToast(TOAST_ID);
       return;
     }
@@ -88,6 +107,7 @@ export function WorktreeErrorNotice(): JSX.Element | null {
   }, [
     worktreeError,
     message,
+    quiet,
     title,
     cardMessage,
     details,

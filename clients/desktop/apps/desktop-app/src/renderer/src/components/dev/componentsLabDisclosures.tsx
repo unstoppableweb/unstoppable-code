@@ -4,13 +4,11 @@ import {
   DisclosureButton,
   DisclosureChevron,
   DisclosureToggle,
-  SidebarSectionToggle,
   SidebarMoreRow,
   type DisclosureChevronDirection,
   type DisclosureToggleVariant,
 } from '@canopy/ui-shared/components';
 import {
-  FocusOnMount,
   SpecimenCell,
   SpecimenGrid,
   SpecimenPanel,
@@ -256,91 +254,6 @@ function DisclosureToggleSection(): JSX.Element {
   );
 }
 
-function SidebarSectionToggleSection(): JSX.Element {
-  const [open, setOpen] = useState(true);
-  return (
-    <SpecimenPanel title="SidebarSectionToggle">
-      <SpecimenGrid min={220}>
-        <SpecimenCell label="chats, open (chevron on hover or focus)">
-          <div className="group/chats flex w-52">
-            <SidebarSectionToggle
-              section="chats"
-              label="Chats"
-              open
-              onClick={noop}
-            />
-          </div>
-        </SpecimenCell>
-        <SpecimenCell label="chats, collapsed">
-          <div className="group/chats flex w-52">
-            <SidebarSectionToggle
-              section="chats"
-              label="Chats"
-              open={false}
-              onClick={noop}
-            />
-          </div>
-        </SpecimenCell>
-        <SpecimenCell label="chats, stuck over its rows">
-          <div className="group/chats flex w-52">
-            <SidebarSectionToggle
-              section="chats"
-              label="Chats"
-              open
-              stuck
-              ariaLabel="Back to Chats"
-              onClick={noop}
-            />
-          </div>
-        </SpecimenCell>
-        <SpecimenCell label="chats, long name truncates">
-          <div className="group/chats flex w-32">
-            <SidebarSectionToggle
-              section="chats"
-              label="A very long chats workspace name"
-              open={false}
-              onClick={noop}
-            />
-          </div>
-        </SpecimenCell>
-        <SpecimenCell label="workspaces, live">
-          <div className="group/workspaces flex w-52">
-            <SidebarSectionToggle
-              section="workspaces"
-              label="Projects"
-              open={open}
-              onClick={(): void => setOpen((value) => !value)}
-            />
-          </div>
-        </SpecimenCell>
-        <SpecimenCell label="workspaces, collapsed, touch target">
-          <div className="group/workspaces flex w-52">
-            <SidebarSectionToggle
-              section="workspaces"
-              label="Projects"
-              open={false}
-              touchTarget
-              onClick={noop}
-            />
-          </div>
-        </SpecimenCell>
-        <SpecimenCell label="focused">
-          <FocusOnMount>
-            <div className="group/chats flex w-52">
-              <SidebarSectionToggle
-                section="chats"
-                label="Chats"
-                open
-                onClick={noop}
-              />
-            </div>
-          </FocusOnMount>
-        </SpecimenCell>
-      </SpecimenGrid>
-    </SpecimenPanel>
-  );
-}
-
 function SidebarMoreRowSection(): JSX.Element {
   const [expanded, setExpanded] = useState(false);
   return (
@@ -396,7 +309,6 @@ export function DisclosuresSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">
       <DisclosureSection />
-      <SidebarSectionToggleSection />
       <SidebarMoreRowSection />
       <DisclosureToggleSection />
       <DisclosureButtonSection />

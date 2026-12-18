@@ -3,6 +3,7 @@ import { CanopyClientError } from '@canopy/core-client';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   CORE_SUMMARY_GRANTS,
+  CORE_WORK_ENTRY_READ_GRANT,
   CORE_WORKTREE_BASE_BRANCH_GRANTS,
   CORE_WORKTREE_REPO_ENTRIES_GRANTS,
   type CanopyCallerDescriptor,
@@ -164,6 +165,7 @@ async function queryOnSharedSession<Result>(
       CORE_SUMMARY_GRANTS.read,
       CORE_WORKTREE_BASE_BRANCH_GRANTS.read,
       CORE_WORKTREE_REPO_ENTRIES_GRANTS.read,
+      CORE_WORK_ENTRY_READ_GRANT,
     ],
   };
   let session: ElectronDaemonClient;

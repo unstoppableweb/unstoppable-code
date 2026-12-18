@@ -144,7 +144,7 @@ export type GitReadCommand =
     }
   | { readonly kind: 'git-untracked-files'; readonly executable: string }
   | { readonly kind: 'git-unmerged-files'; readonly executable: string }
-  /** The `core.review.get` fingerprint reads (CAN-8939), macOS and Linux. */
+  /** The `core.review.get` fingerprint reads (CAN-8939; Windows CAN-10349). */
   | {
       readonly kind: 'git-review-read';
       readonly executable: string;
@@ -172,8 +172,8 @@ export type GitReadCommand =
 
 export type GitReadCommandKind = GitReadCommand['kind'];
 
-/** Every repository read, all admitted in the Windows manifest. */
-type RepositoryCommandKind = RepositoryManifestKind;
+/** The manifest's kinds a read's kind maps to; review reads map through {@link reviewCommandFor}. */
+type RepositoryCommandKind = Exclude<RepositoryManifestKind, 'git-review-read'>;
 
 /** The exact repository command manifest Windows runs in native jobs (CAN-5943, CAN-9905). */
 type RepositoryManifestKind =
@@ -199,7 +199,8 @@ type RepositoryManifestKind =
   | 'git-unmerged-files'
   | 'git-object-exists'
   | 'git-blob-size'
-  | 'git-blob-content';
+  | 'git-blob-content'
+  | 'git-review-read';
 
 /** A selected Git and the `git version` text its validation parsed. */
 export interface SelectedGit {
@@ -390,9 +391,6 @@ export function bareInitEnvironment(
   });
 }
 
-/** Reads outside the Windows manifest (currently `git-review-read`) stay POSIX-only. */
-const POSIX: readonly PlatformOperatingSystem[] = ['darwin', 'linux'];
-
 const REPOSITORY_HOSTS: readonly PlatformOperatingSystem[] = [
   'darwin',
   'linux',
@@ -439,6 +437,9 @@ export const REPOSITORY_CLOSURE: Readonly<
   'git-object-exists': { workingTree: false, helpers: 'lazy-fetch' },
   'git-blob-size': { workingTree: false, helpers: 'lazy-fetch' },
   'git-blob-content': { workingTree: false, helpers: 'lazy-fetch' },
+  // CAN-10349: one entry for all five reads. The patch and untracked listing
+  // read the working tree, and the patch may lazy fetch (CAN-8939).
+  'git-review-read': { workingTree: true, helpers: 'filters-or-lazy-fetch' },
 });
 
 /**
@@ -498,7 +499,7 @@ const AVAILABLE: Readonly<
   'git-object-exists': REPOSITORY_HOSTS,
   'git-blob-size': REPOSITORY_HOSTS,
   'git-blob-content': REPOSITORY_HOSTS,
-  'git-review-read': POSIX,
+  'git-review-read': REPOSITORY_HOSTS,
 };
 
 /**
@@ -673,8 +674,8 @@ function isolatedRefOptions(
 }
 
 /**
- * A review fingerprint read's command (CAN-8939): macOS and Linux only,
- * outside the Windows manifest. The read is validated and copied before the
+ * A review fingerprint read's command (CAN-8939). Windows runs it in the
+ * native-job manifest (CAN-10349). The read is validated and copied before the
  * host check, as every repository read's arguments are.
  */
 function reviewCommandFor(
@@ -690,9 +691,10 @@ function reviewCommandFor(
 
 /**
  * The review patch's environment (CAN-8939): non-interactive, without any
- * variable whose name contains `ASKPASS` (`GIT_ASKPASS`, `SSH_ASKPASS`,
- * `SSH_ASKPASS_REQUIRE`), as a routed repository write drops them, so no
- * inherited askpass helper runs for its lazy fetch. `GIT_ALLOW_PROTOCOL` is
+ * inherited variable whose name contains `ASKPASS` (`GIT_ASKPASS`,
+ * `SSH_ASKPASS`, `SSH_ASKPASS_REQUIRE`), as a routed repository write drops
+ * them, and with SSH's askpass off, so no askpass helper runs for its lazy
+ * fetch. `GIT_ALLOW_PROTOCOL` is
  * set last, over any inherited value, so only the patch's transports run.
  */
 function reviewPatchEnvironment(
@@ -704,15 +706,21 @@ function reviewPatchEnvironment(
   });
 }
 
-/** Non-interactive, without any variable whose name contains `ASKPASS`. */
+/**
+ * Non-interactive, without any inherited variable whose name contains
+ * `ASKPASS`, then `SSH_ASKPASS_REQUIRE=never` (one spelling): with
+ * `SSH_ASKPASS` unset, OpenSSH would otherwise fall back to its built-in
+ * askpass helper when it has a display but no terminal.
+ */
 function withoutAskpass(environment: GitReadEnvironment): GitReadEnvironment {
-  return Object.freeze(
-    Object.fromEntries(
+  return Object.freeze({
+    ...Object.fromEntries(
       Object.entries(nonInteractiveEnvironment(environment)).filter(
         ([key]) => !key.toUpperCase().includes('ASKPASS'),
       ),
     ),
-  );
+    SSH_ASKPASS_REQUIRE: 'never',
+  });
 }
 
 /**
@@ -763,7 +771,7 @@ export function gitRepositoryCommandFor(
   switch (command) {
     case 'git-remote-head': {
       available();
-      const silent = os === 'win32' && field('silent') === true;
+      const silent = field('silent') === true;
       const isolated = field('isolated') === true;
       return (file) => ({
         kind: command,
@@ -1495,10 +1503,9 @@ export function planGitReadCommand(
     case 'git-remote-head': {
       // Environment removal alone still lets Git consult core.askPass.
       // Keep credential helpers available for cached credentials.
-      // An isolated read (CAN-9912) is silent on every host.
-      const silent =
-        (os === 'win32' && command.silent === true) ||
-        command.isolated === true;
+      // Silent (CAN-10349) and isolated (CAN-9912) reads are silent on every
+      // host; the branch list asks for silence on Windows only.
+      const silent = command.silent === true || command.isolated === true;
       return repository(
         command,
         [

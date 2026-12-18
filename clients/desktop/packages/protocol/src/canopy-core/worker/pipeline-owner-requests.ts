@@ -26,6 +26,14 @@ import { ExplorerMemoryTargetSchema } from '../core/memory/explorer';
 import { PIPELINE_DEFINITION_QUERY_ERROR_CODES } from '../core/pipeline/operations';
 import { MemoryTargetSchema } from '../core/memory/maintenance';
 import { CatalogPluginHarnessesSchema } from '../core/catalog/snapshot';
+import { CoreWorktreeSlashCommandsListResultSchema } from '../core/worktree/operations';
+import {
+  CatalogInvocableInventoryResolveParamsSchema,
+  InvocableInventoryEnableRefSchema,
+  InvocableInventoryEntrySchema,
+  InvocableInventoryProviderSchema,
+  InvocableInventorySelectionsSchema,
+} from '../core/catalog/invocable-inventory';
 import { WorkerPipelinePluginSelectionsSchema } from './pipeline-host-values';
 import {
   WorkerPipelineModelAliasResolutionsSchema,
@@ -318,7 +326,7 @@ export const WORKER_PIPELINE_OWNER_SERVED_REVISIONS = Object.freeze({
   'owner.memory.consolidation.resolveModel': 2,
   'owner.memory.consolidation.runHelper': 2,
   'owner.memory.consolidation.restageImport': 1,
-  'owner.catalog.mainFacts': 1,
+  'owner.catalog.mainFacts': 2,
   'owner.pipeline.botModeStep': 1,
   'owner.automation.run.execute': 2,
   'owner.w5.liveState.fence': 1,
@@ -346,6 +354,9 @@ export function workerPipelineOwnerRequestRevision(request: {
   readonly phase?: unknown;
   readonly ownerKey?: unknown;
   readonly target?: unknown;
+  readonly invocableChat?: { readonly enableRef?: unknown };
+  readonly invocableResolve?: unknown;
+  readonly invocableCompatPrepare?: unknown;
 }): number | undefined {
   if (request.action === 'owner.definition.effects') {
     if (request.phase === 'finish' || request.phase === 'rollback') return 4;
@@ -368,6 +379,12 @@ export function workerPipelineOwnerRequestRevision(request: {
       target.scope === 'bot';
     return bot ? 2 : 1;
   }
+  if (request.action === 'owner.catalog.mainFacts')
+    return request.invocableResolve !== undefined ||
+      request.invocableCompatPrepare !== undefined ||
+      request.invocableChat?.enableRef !== undefined
+      ? 2
+      : 1;
   return OWNER_SERVED_REVISION_BY_ACTION.get(request.action);
 }
 
@@ -838,6 +855,45 @@ export const WorkerPipelineCatalogChatTabSchema = z.strictObject({
     .partial()
     .optional(),
   inheritedPluginDefaultsVersion: z.number().int().min(0).optional(),
+});
+
+/** As many skill rows as one inventory load can hold. */
+export const WORKER_PIPELINE_INVOCABLE_SKILL_REFS_MAX = 20_000;
+const invocableSkillRef = z.strictObject({
+  sourceId: catalogFactName.min(1),
+  skillName: catalogFactName.min(1),
+});
+
+/**
+ * One chat's composer facts for `core.catalog.invocableInventory.chatList`
+ * (CAN-9911), read-only and non-secret, while main owns chats (asked with
+ * `chatTabs`): the selections a turn runs, an Agent's merged in after main's
+ * context check, the providers derived from its model, its saved discovery.
+ */
+export const WorkerPipelineCatalogInvocableChatSchema = z.strictObject({
+  localSelections: WorkerPipelinePluginSelectionsSchema.optional(),
+  enabledLocalSelections: WorkerPipelinePluginSelectionsSchema.optional(),
+  provider: InvocableInventoryProviderSchema,
+  discoveryProviderType: z.string().min(1).max(64).optional(),
+  /** The tab's saved discovery, as `core.worktree.slashCommands.list` projects one. */
+  discovery: CoreWorktreeSlashCommandsListResultSchema.optional(),
+  skippedMods: z
+    .array(
+      z.strictObject({
+        pluginId: catalogFactName.min(1),
+        reason: catalogFactDescription,
+      }),
+    ) // prettier-ignore
+    .max(512)
+    .optional(),
+  extraDisabledPluginRefs: z
+    .array(
+      z.strictObject({
+        marketplaceId: catalogFactName.min(1),
+        pluginName: catalogFactName.min(1),
+      }),
+    ) // prettier-ignore
+    .max(WORKER_PIPELINE_CATALOG_FACTS_ROWS_MAX),
 });
 
 const CatalogAccountConnectionSchema = z.strictObject({
@@ -1634,6 +1690,43 @@ export const WORKER_PIPELINE_OWNER_REQUEST_MEMBERS = [
       .strictObject({ workspaceId: id, worktreeId: id })
       .nullable()
       .optional(),
+    /** One chat's composer facts (CAN-9911 chatList); absent when not asked. */
+    invocableChat: z
+      .strictObject({
+        workspaceId: id,
+        worktreeId: id,
+        chatId: id,
+        /** chatResolve: also answer the turn's selections with this row enabled. */
+        enableRef: InvocableInventoryEnableRefSchema.optional(),
+      })
+      .optional(),
+    /**
+     * chatResolve: main's resolve request for one row of that chat, from the
+     * selections its turns run (main authorizes Collections and skills and
+     * hashes the Claude project scope; no host path crosses).
+     */
+    invocableResolve: z
+      .strictObject({
+        workspaceId: id,
+        worktreeId: id,
+        chatId: id,
+        providerType: InvocableInventoryProviderSchema,
+        entry: InvocableInventoryEntrySchema,
+        selections: InvocableInventorySelectionsSchema,
+      })
+      .optional(),
+    /** chatResolve, for a prepare core-daemon declined: main's existing prepare (named residual). */
+    invocableCompatPrepare: z
+      .strictObject({
+        marketplaceId: id,
+        pluginName: z.string().min(1).max(256),
+      })
+      .optional(),
+    /** Inventory skill rows to authorize against main's organization and resource context. */
+    invocableSkillRefs: z
+      .array(invocableSkillRef)
+      .max(WORKER_PIPELINE_INVOCABLE_SKILL_REFS_MAX)
+      .optional(),
   }),
   /**
    * Whether one step of a run Bots started may run now (CAN-10162 R5): the
@@ -2358,6 +2451,18 @@ export const WorkerPipelineOwnerResultSchema = z.discriminatedUnion('kind', [
     chatTabs: z
       .array(WorkerPipelineCatalogChatTabSchema)
       .max(WORKER_PIPELINE_CATALOG_FACTS_ROWS_MAX)
+      .optional(),
+    /** Present when asked; null when that chat is not one of the worktree's chat tabs. */
+    invocableChat:
+      WorkerPipelineCatalogInvocableChatSchema.nullable().optional(),
+    /** Present when asked: whether main's own prepare succeeded. */
+    invocableCompatPrepared: z.boolean().optional(),
+    /** Present when asked: main's resolve request for the row. */
+    invocableResolve: CatalogInvocableInventoryResolveParamsSchema.optional(),
+    /** Present when asked: the `<sourceId>/<skillName>` keys main refused. */
+    excludedSkillKeys: z
+      .array(z.string().min(3).max(1_025))
+      .max(WORKER_PIPELINE_INVOCABLE_SKILL_REFS_MAX)
       .optional(),
   }),
   /** A refusal's fixed text names only the mode, never step input. */

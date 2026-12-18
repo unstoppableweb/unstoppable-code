@@ -56,7 +56,9 @@ import {
   getWorkspaceChatJournalFilePath,
 } from './paths';
 import {
+  activateWorkEntryRegistryDurably,
   notifyWorkEntryListChanged,
+  retireWorkEntryRegistryDurably,
   workEntryRepository,
   type WorkEntryRegistryWriteOptions,
 } from './work-entry-repository';
@@ -102,6 +104,7 @@ const EMPTY_FILE = EMPTY_WORK_ENTRIES_FILE;
 // The registry queue, deletion fence and install live in the repository
 // composition; this module keeps summaries, reuse and the lifecycle fences.
 export {
+  notifyWorkEntryListChanged,
   onWorkEntryListChanged,
   setWorkEntryRegistryReconciler,
   type WorkEntryListChangeListener,
@@ -147,6 +150,13 @@ export function probeWorkEntryRegistryInstalled(
  * validation failure must abort before an authoritative file can be
  * overwritten with incomplete data, or a projection can read it as empty.
  */
+/** The registry's content revision, as `expectedRevision` checks it. */
+export async function readWorkEntryRegistryRevision(
+  workspaceId: string,
+): Promise<string> {
+  return (await workEntryRepository.readWithRevision(workspaceId)).revision;
+}
+
 export async function readWorkEntriesFileStrict(
   workspaceId: string,
 ): Promise<CoworkWorkEntriesFile> {
@@ -859,12 +869,12 @@ export async function refreshWorkEntrySummaryStamp(
 
 /**
  * Tombstones a removed workspace, cancels future registry writes, and waits
- * for every mutation already queued before its directory is removed.
+ * for every mutation already queued before its directory is removed. Takes the
+ * indexed workspace id the purge removes, never a legacy alias (CAN-9912).
  */
 export async function clearWorkEntrySummariesForWorkspace(
-  projectId: string,
+  workspaceId: string,
 ): Promise<void> {
-  const workspaceId = resolveWorkEntryWorkspaceId(projectId);
   const pendingMutation = workEntryRepository.retire(workspaceId);
   const prefix = `${workspaceId}/`;
   liveSummaries.forEach((_summary, key) => {
@@ -881,9 +891,33 @@ export async function clearWorkEntrySummariesForWorkspace(
   }
 }
 
-/** Allows a deliberately re-created workspace id to own a fresh registry. */
-export function activateWorkEntryWorkspace(projectId: string): void {
-  workEntryRepository.activate(resolveWorkEntryWorkspaceId(projectId));
+/**
+ * CAN-9912: core-daemon's registry writes can't see the in-memory fence.
+ * Deletion leaves this durable marker before any cleanup deletes data, so a
+ * failed marker write aborts with nothing deleted.
+ */
+export function retireWorkEntryWorkspaceDurably(
+  workspaceId: string,
+): Promise<void> {
+  return retireWorkEntryRegistryDurably(workspaceId);
+}
+
+/**
+ * Lifts both deletion fences for an indexed workspace id: a re-created
+ * workspace, or a deletion whose index removal provably rolled back. Main
+ * ignores its own marker, so only another process waits on the lift, which
+ * never rejects.
+ */
+export async function activateWorkEntryWorkspace(
+  workspaceId: string,
+): Promise<void> {
+  workEntryRepository.activate(workspaceId);
+  await activateWorkEntryRegistryDurably(workspaceId).catch((error: unknown) =>
+    logMainProcessWarn('Failed to lift the Work Entry registry fence', {
+      workspaceId,
+      error: error instanceof Error ? error.message : String(error),
+    }),
+  );
 }
 
 /**
@@ -928,6 +962,18 @@ function entryRecencyMs(meta: CoworkWorkEntryMeta): number {
   return Number.isFinite(ms) ? ms : 0;
 }
 
+// Daemon rows through this process's own codec; `null` reads it here.
+function parseDaemonRows(
+  rows: readonly unknown[] | undefined,
+): CoworkWorkEntriesFile | null {
+  if (rows === undefined) return null;
+  try {
+    return parseWorkEntriesFile(JSON.stringify({ version: 1, entries: rows }));
+  } catch {
+    return null;
+  }
+}
+
 /** Derived work-entry list for the sidebar/pickers in persisted manual order. */
 export async function listWorkEntries(
   projectId: string,
@@ -937,12 +983,20 @@ export async function listWorkEntries(
      * retried projections. A missing registry still reads as empty.
      */
     strictRead?: boolean;
+    /**
+     * The registry rows core-daemon read (CAN-9912 L6 W5), used instead of
+     * this process's own read when this process's codec accepts them all.
+     * Summaries and the backfill stay here.
+     */
+    rows?: readonly unknown[];
   },
 ): Promise<CoworkWorkEntryMeta[]> {
   const workspaceId = resolveWorkEntryWorkspaceId(projectId);
-  let file = await readWorkEntriesFile(workspaceId, {
+  let file = parseDaemonRows(options?.rows);
+  file ??= await readWorkEntriesFile(workspaceId, {
     strict: options?.strictRead === true,
   });
+  // A backfill answers its own repository read: never daemon rows beside it.
   if (await entriesNeedSummaryHydration(workspaceId, file)) {
     file = await backfillMissingSummaries(workspaceId);
   }

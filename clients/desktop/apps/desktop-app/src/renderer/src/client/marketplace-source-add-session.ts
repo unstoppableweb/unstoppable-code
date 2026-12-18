@@ -4,6 +4,8 @@ import type {
   MarketplaceSource,
   MarketplaceSourceOperations,
 } from '@canopy/app-core/client';
+import type { AppError } from '@canopy/protocol/app-errors';
+import type { IpcOperationFailure } from '@canopy/protocol/app-errors/ipc-rejection';
 import type {
   PluginsAPI,
   MarketplaceInfo,
@@ -30,11 +32,50 @@ const reservations = new WeakMap<
   Map<string, RegistrationLease>
 >();
 
+/** Main's refusal of an add before anything was sent: nothing was written. */
+export interface MarketplaceAddSendRefusal {
+  readonly error: string;
+  readonly recorded?: true;
+}
+
+/**
+ * Main's refusal of a window's add while the background service is
+ * unavailable (CAN-9913), as the renderer receives it: the outage's code and
+ * a code-free unavailable failure that names no effects and no same-key
+ * retry. Only that refusal proves nothing was written; anything else, a
+ * miss included, stays a write that may have happened.
+ */
+export function preSendAddRefusal(
+  appError: AppError | undefined,
+  failure: IpcOperationFailure | undefined,
+): MarketplaceAddSendRefusal | null {
+  if (
+    !appError ||
+    !failure ||
+    (appError.code !== 'external.service_unavailable' &&
+      appError.code !== 'external.background_service_unavailable') ||
+    failure.status !== 'unavailable' ||
+    failure.code !== undefined ||
+    failure.effects !== undefined ||
+    (failure.retry.kind !== 'after_refresh' && failure.retry.kind !== 'never')
+  )
+    return null;
+  const { title, description } = appError.copy;
+  return {
+    error: description === undefined ? title : `${title} ${description}`,
+    ...(appError.recordedBy !== undefined ? { recorded: true as const } : {}),
+  };
+}
+
 export interface IpcMarketplaceSourceAddOptions {
   readonly add: PluginsAPI['addMarketplace'];
   readonly list: () => Promise<readonly MarketplaceInfo[]>;
   readonly upsert: (source: MarketplaceInfo) => void;
   readonly operations: MarketplaceSourceOperations;
+  /** The add's rejection as a pre-send refusal, or null when it may have written. */
+  readonly readSendRefusal?: (
+    error: unknown,
+  ) => MarketplaceAddSendRefusal | null;
 }
 
 export function createIpcMarketplaceSourceAddSession(
@@ -193,7 +234,18 @@ export function createIpcMarketplaceSourceAddSession(
         options.upsert(marketplace);
         publish({ phase: 'complete', result: { sourceId: source.id } });
       } catch (error) {
-        if (writing) {
+        // A pre-send outage refusal wrote nothing: release the reservation
+        // so the source can be added again once the service is back.
+        const refusal = writing
+          ? (options.readSendRefusal?.(error) ?? null)
+          : null;
+        if (refusal)
+          publish({
+            phase: 'input',
+            error: refusal.error,
+            ...(refusal.recorded ? { recorded: true as const } : {}),
+          });
+        else if (writing) {
           lease.uncertain = true;
           await reconcile();
         } else

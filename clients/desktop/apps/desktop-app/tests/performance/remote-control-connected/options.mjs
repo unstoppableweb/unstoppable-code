@@ -52,6 +52,8 @@ export const REMOTE_CONTROL_UNSUPPORTED_SCENARIOS = Object.freeze({
   'w5-store-reload':
     'it reloads the renderer before capture, which drops the connection hooks',
   'w5-store-startup': 'it captures from DOMContentLoaded',
+  'delegation-heavy-history':
+    'it captures from DOMContentLoaded and uses its own heavy-history startup fixture',
   'home-cowork-legacy': 'it captures from DOMContentLoaded',
 });
 

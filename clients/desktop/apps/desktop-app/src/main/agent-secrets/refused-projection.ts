@@ -201,6 +201,8 @@ const CANOPY_STAMPS = {
   // Delivery adds it after the commit; the history read still shows the visual.
   canopy_tool_visuals: "stripped: a visual reference carries the agent's title",
   canopy_persisted_messages: 'stripped: the chat messages themselves',
+  canopy_staged_user_prompt: "stripped: carries the person's staged prompt",
+  canopy_claims_chat_start: 'stripped: host-only chat-start claim',
 } as const satisfies Fields;
 
 const STAMPED = { ...ROUTING, ...CANOPY_STAMPS } as const satisfies Fields;

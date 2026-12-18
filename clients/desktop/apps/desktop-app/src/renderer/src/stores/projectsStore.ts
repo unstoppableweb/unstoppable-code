@@ -9,7 +9,10 @@ import {
   takeHeldWorkspaceRevision,
   withRevisionRefresh,
 } from './workspace-revision-edits';
-import type { WorkspaceReadRevisions } from '@canopy/desktop-shared/workspace-read-revisions';
+import type {
+  ProjectsLoadResult,
+  WorkspaceReadRevisions,
+} from '@canopy/desktop-shared/workspace-read-revisions';
 import {
   AppErrorSchema,
   createAppError,
@@ -648,6 +651,11 @@ export interface ProjectsState {
   loadProjects: (options?: {
     silent?: boolean;
     requireSuccess?: boolean;
+    /**
+     * Receives the answer of the load that settled this call, which may be a
+     * later one; the store can change again before the caller resumes.
+     */
+    onSettled?: (settledBy: ProjectsLoadResult) => void;
   }) => Promise<void>;
   branchInfoRequest: { projectId: string; worktreeId: string } | null;
   requestBranchInfo: (projectId: string, worktreeId: string) => void;
@@ -687,7 +695,13 @@ export interface ProjectsState {
     projectId: string,
     options?: CreateWorktreeOptions,
   ) => Promise<
-    { id: string; setupPhase?: 'git-pending' | 'git-ready' } | undefined
+    | {
+        id: string;
+        setupPhase?: 'git-pending' | 'git-ready';
+        /** CAN-10290 S2b: main holds this Bot create's prompt. */
+        botHold?: true;
+      }
+    | undefined
   >;
   registerCreatedWorkspaceWorktree: (
     projectId: string,
@@ -987,7 +1001,7 @@ const activeArchiveSuppressedLoadFilters = new Set<Set<string>>();
 let projectsLoadGeneration = 0;
 const projectsLoadCompletionResolvers = new Map<
   number,
-  (error?: Error) => void
+  (error?: Error, settledBy?: ProjectsLoadResult) => void
 >();
 
 interface E2eProjectsLoadBarrier {
@@ -1284,11 +1298,15 @@ async function waitAtE2eProjectsLoadBarrier(): Promise<E2eProjectsLoadBarrier | 
   return barrier;
 }
 
-function resolveProjectsLoadsThrough(generation: number, error?: Error): void {
+function resolveProjectsLoadsThrough(
+  generation: number,
+  error?: Error,
+  settledBy?: ProjectsLoadResult,
+): void {
   projectsLoadCompletionResolvers.forEach((resolve, pendingGeneration) => {
     if (pendingGeneration > generation) return;
     projectsLoadCompletionResolvers.delete(pendingGeneration);
-    resolve(error);
+    resolve(error, settledBy);
   });
 }
 
@@ -2200,6 +2218,12 @@ export interface CreateWorktreeOptions {
    * record a calling Bot from its own relay record.
    */
   relayedAction?: RelayedActionReference;
+  /**
+   * CAN-10391: an agent's create. A refusal goes to this callback, for the
+   * agent's reply, instead of the window's worktree error card, and the
+   * create neither clears nor replaces a card the person has open.
+   */
+  failureToCaller?: (failure: InlineFailure) => void;
   /**
    * A client-claimed worktree id (a UUID). Main keeps it when no worktree
    * holds it; the created id is authoritative.
@@ -5285,9 +5309,17 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
       const generation = ++projectsLoadGeneration;
       const inventoryStartedAt = Date.now();
       const completionPromise = new Promise<void>((resolve, reject) => {
-        projectsLoadCompletionResolvers.set(generation, (error) => {
-          if (options?.requireSuccess && error) reject(error);
-          else resolve();
+        projectsLoadCompletionResolvers.set(generation, (error, settledBy) => {
+          if (options?.requireSuccess && error) {
+            reject(error);
+            return;
+          }
+          try {
+            if (!error && settledBy) options?.onSettled?.(settledBy);
+          } catch (callbackError) {
+            reportClientAppError(callbackError);
+          }
+          resolve();
         });
       });
       let resolveActiveProjectsLoad: () => void = () => undefined;
@@ -5313,6 +5345,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
         let heldE2eBarrier: E2eProjectsLoadBarrier | null = null;
         let settlementStage = 'ipc';
         let loadFailure: Error | undefined;
+        let appliedFile: ProjectsLoadResult | undefined;
         const archiveSuppressedFilterKeys = new Set(
           archiveSuppressedWorktreeKeys,
         );
@@ -5427,6 +5460,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
           if (file.stale !== true) {
             authoritativeProjectsLoadEpoch += 1;
           }
+          appliedFile = file;
           settlementStage = 'post-apply';
           if (__CANOPY_E2E__)
             observeFirstProjectsLoadRenderer(
@@ -5528,7 +5562,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
             activeProjectsLoadPromise = null;
           }
           if (generation === projectsLoadGeneration) {
-            resolveProjectsLoadsThrough(generation, loadFailure);
+            resolveProjectsLoadsThrough(generation, loadFailure, appliedFile);
           }
           if (__CANOPY_E2E__)
             observeFirstProjectsLoadRenderer(

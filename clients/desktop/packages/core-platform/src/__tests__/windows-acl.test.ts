@@ -197,6 +197,22 @@ describe('secure files: Windows ACL receipts accepting foreign trustees (CAN-791
       receipt({ owner: OTHER, aces: allow(OTHER) }),
       'foreign_owner',
     ],
+    [
+      'Administrators as owner, as an elevated Windows Server run leaves it (CAN-10357)',
+      receipt({ owner: 'S-1-5-32-544', aces: [...privileged, denyAll] }),
+      'elevated_default_owner',
+    ],
+    [
+      'Administrators as owner with a null DACL, keeping the shared-folder cause',
+      receipt({ owner: 'S-1-5-32-544', dacl: false, aces: [] }),
+      'foreign_owner',
+    ],
+    [
+      'Administrators as owner granting another account, keeping the shared-folder cause',
+      receipt({ owner: 'S-1-5-32-544', aces: allow(USER, OTHER) }),
+      'foreign_owner',
+    ],
+    ['LocalSystem as owner', receipt({ owner: 'S-1-5-18' }), 'foreign_owner'],
     ['a null DACL', receipt({ dacl: false, aces: [] }), 'null_dacl'],
     [
       'a reparse point',

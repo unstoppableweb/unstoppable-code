@@ -1,6 +1,7 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
   closeSync,
+  copyFileSync,
   existsSync,
   mkdtempSync,
   openSync,
@@ -1250,6 +1251,42 @@ int main(void) { char c; if (write(3, "hi\\n", 3) != 3) return 9; return (int)re
       },
       20_000,
     );
+  });
+});
+
+// CAN-10397: a refused static read carries the failing Security call's
+// OSStatus beside its reason, which stays as it was, for the role-off probe.
+darwinDescribe('static read refusal status', () => {
+  it('carries the OSStatus of the call that refused, beside the unchanged reason', () => {
+    const file = path.join(dir, 'status-true');
+    copyFileSync('/usr/bin/true', file);
+    const identity = { team: 'ABCDE12345', identifier: 'status-true' };
+    // Ad-hoc signed: not Developer ID under the team (errSecCSReqFailed).
+    execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', file], {
+      stdio: 'pipe',
+    });
+    expect(peers().readStaticCdhash(file, identity)).toEqual({
+      ok: false,
+      reason: 'requirement',
+      status: -67050,
+    });
+    // Unsigned (errSecCSUnsigned).
+    execFileSync('/usr/bin/codesign', ['--remove-signature', file], {
+      stdio: 'pipe',
+    });
+    expect(peers().readStaticCdhash(file, identity)).toEqual({
+      ok: false,
+      reason: 'requirement',
+      status: -67062,
+    });
+    // No file: the static code can't be made.
+    const missing = peers().readStaticCdhash(
+      path.join(dir, 'status-absent'),
+      identity,
+    );
+    expect(missing).toMatchObject({ ok: false, reason: 'unavailable' });
+    expect(Number.isSafeInteger(Reflect.get(missing, 'status'))).toBe(true);
+    expect(Reflect.get(missing, 'status')).not.toBe(0);
   });
 });
 

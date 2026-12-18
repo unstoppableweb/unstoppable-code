@@ -229,8 +229,8 @@ export async function listSkillsInDaemon(
       const answer = await session.query('core.catalog.skill.list', params);
       return { skills: answer.skills.map(labelled) };
     },
-    (down, outage) => {
-      if (failClosed && (down === true || outage === true))
+    (down) => {
+      if (failClosed && down === true)
         throw new CanopyOperationError({
           kind: 'unavailable',
           message: SKILLS_DOWN,
@@ -241,10 +241,11 @@ export async function listSkillsInDaemon(
   );
 }
 
-// `outage`: another data root or a lapsed lease (down only when failing closed).
+// `down`: latched, unreachable, another data root or a lapsed lease (CAN-9913),
+// for every caller; the skill list refuses on it only with `failClosed`.
 async function guardedRead<T>(
   query: Ask<T>,
-  inProcess: (down?: boolean, outage?: boolean) => T | Promise<T>,
+  inProcess: (down?: boolean) => T | Promise<T>,
 ): Promise<T> {
   if (getElectronDaemonHealth().isLatched()) return inProcess(true);
   if (await contextGateOn()) {
@@ -270,13 +271,13 @@ async function guardedRead<T>(
     const declined = declinedReason(error);
     if (declined !== null) {
       noteFallback('daemon_declined', declined);
-      return inProcess(false, leaseLapsed(error));
+      return inProcess(leaseLapsed(error));
     }
     throw error instanceof CanopyClientError
       ? new CanopyOperationError(error.payload, error)
       : error;
   }
-  if (answer === IN_PROCESS) return inProcess(false, true);
+  if (answer === IN_PROCESS) return inProcess(true);
   if (
     skillLinkGeneration() !== generation ||
     skillMutationPending() ||

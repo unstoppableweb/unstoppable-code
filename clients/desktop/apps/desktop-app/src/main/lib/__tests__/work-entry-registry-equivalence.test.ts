@@ -69,7 +69,13 @@ import {
   removeWorkspaceNonW5Children,
 } from '../w5-workspace-directory-removal';
 import type * as CorePlatform from '@canopy/core-platform';
+import { CanopyClientError } from '@canopy/core-client';
+import { markCanopyAnswer } from '@canopy/core-client/outcome';
 import * as DaemonAccess from '../../canopy-runtime/electron-daemon-access';
+import {
+  daemonUnreachableReason,
+  markUnreachable,
+} from '../../canopy-runtime/electron-daemon-connection';
 import * as DaemonHealth from '../../canopy-runtime/electron-daemon-health';
 import * as AgentHostRoute from '@canopy/desktop-shared/node/agent-host-route/selector';
 import * as AtomicFile from '../atomic-file';
@@ -84,6 +90,7 @@ import {
   activateWorkEntryWorkspace,
   appendWorkEntryRows,
   clearWorkEntrySummariesForWorkspace,
+  retireWorkEntryWorkspaceDurably,
   createWorkEntry,
   listWorkEntries,
   listWorkEntryChatSummaries,
@@ -189,16 +196,25 @@ import {
   relayAllows,
 } from '../../canopy-runtime/renderer-relay/surface-allowlist';
 import * as BridgeWindow from '../../remote-control/host/bridge-window';
+import * as WorktreeAccess from '../../canopy-runtime/electron-daemon-worktree-access';
 import { SIDEBAR_CHANGE_AUTHORIZATION_REVOKED_MESSAGE } from '../../services/chat-dispatch-authorization';
 import * as SidebarItemGroupsService from '../../services/sidebar-item-groups-service';
 import * as WorkspacePersistence from '../workspace-persistence';
 import {
   createDaemonWorktreeSettingsRoute,
   registerDaemonWorktreeSettingsRoute,
+  WORKTREE_SETTINGS_DAEMON_UNAVAILABLE_CODE,
   type DaemonWorktreeSettingsClient,
 } from '../daemon-worktree-settings-route';
+import { assertPinInTime } from '@canopy/core-runtime/node/work-entries/daemon-host';
+import {
+  WORK_ENTRY_LIST_DEADLINE,
+  WORK_ENTRY_PIN_SETTLE,
+  WORK_ENTRY_REORDER_SETTLE,
+} from '../../canopy-runtime/daemon-work-entry-route';
 import { createDesktopPipelineHostActions } from '../../pipelines/host-actions';
 import { W5CommitRefusedError } from '@canopy/core-runtime/node/w5/commit-log/errors';
+import { createW5WorkEntryHost } from '@canopy/core-runtime/node/work-entries/daemon-host';
 
 // Workspace creation for import only: W5 rows on the historical Electron writer.
 jest.mock('@canopy/core-runtime/storage', () =>
@@ -326,6 +342,14 @@ const MISSING_SUMMARY = {
   sourceMtimeNs: 'missing',
 };
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+// main's own pre-send refusal when the daemon session cannot open (CAN-9912).
+const DAEMON_OUTAGE = {
+  kind: 'unavailable',
+  code: WORKTREE_SETTINGS_DAEMON_UNAVAILABLE_CODE,
+  message: 'The background service is unavailable. Try again.',
+  details: { reason: 'start_failed', effects: 'none' },
+  retry: { kind: 'same_request' },
+};
 
 /**
  * `unregistered`: a workspace directory with no registry row, so no
@@ -906,7 +930,7 @@ describe.each<Kind>(['cowork', 'app-advisor', 'bot'])('%s registry', (kind) => {
     expect(await raw(ws)).toBe(bytes([a]));
     expect(listChanged).toEqual([]);
 
-    activateWorkEntryWorkspace(ws.id);
+    await activateWorkEntryWorkspace(ws.id);
     await createWorkEntry(ws.id, { id: 'b' });
     expect(await raw(ws)).toBe(
       bytes([{ id: 'b', createdAt: T0, lastTouchedAt: T0 }, a]),
@@ -948,7 +972,7 @@ describe.each<Kind>(['cowork', 'app-advisor', 'bot'])('%s registry', (kind) => {
     expect(reconciler.calls).toHaveLength(1);
     expect(groupPublishes).toEqual([]);
     expect(listChanged).toEqual([]);
-    activateWorkEntryWorkspace(ws.id);
+    await activateWorkEntryWorkspace(ws.id);
   });
 
   test('summary sync and stamp refresh persist under the registry lock', async () => {
@@ -3968,8 +3992,19 @@ describe('CAN-4727: work-entries:update through the desktop dispatcher', () => {
   // Migration golden for the update channel, captured on develop before the
   // channel moved onto the desktop dispatcher: the registry bytes each patch
   // leaves, every refusal the direct path gives, and when the standalone
-  // summary and the telemetry refresh fire.
+  // summary and the telemetry refresh fire. Since CAN-9912 L6 W5 a local
+  // window's pin is core-daemon's, so these run as a paired remote window,
+  // which keeps every patch in process.
   describe('the work-entries:update channel', () => {
+    let remoteWindow: jest.SpyInstance<boolean, [{ id: number }]>;
+    beforeEach(() => {
+      remoteWindow = jest
+        .spyOn(BridgeWindow, 'isRemoteBridgeSender')
+        .mockReturnValue(true);
+    });
+    afterEach(() => {
+      remoteWindow.mockRestore();
+    });
     function updateHandler(): (event: unknown, request: unknown) => unknown {
       const calls = jest.mocked(registerIpcHandler).mock.calls;
       for (let index = calls.length - 1; index >= 0; index -= 1) {
@@ -4224,7 +4259,12 @@ describe('CAN-4727: work-entries:update through the desktop dispatcher', () => {
       await expect(
         update({ projectId: ws.id, entryId: 'a', title: 'Renamed' }),
       ).resolves.toBeUndefined();
-      expect(served.mock.calls).toEqual([[ws.id, 'a', { title: 'Renamed' }]]);
+      // The host also gets the call's signal (CAN-9912 L6 W5); the desktop
+      // host does not use it.
+      expect(served.mock.calls.map((call) => call.slice(0, 3))).toEqual([
+        [ws.id, 'a', { title: 'Renamed' }],
+      ]);
+      expect(served.mock.calls[0]?.[3]?.signal).toBeInstanceOf(AbortSignal);
       expect(mockDaemonConnect).not.toHaveBeenCalled();
     });
 
@@ -4420,11 +4460,544 @@ describe('CAN-4727: work-entries:update through the desktop dispatcher', () => {
   });
 });
 
+describe("core-daemon's pin deadline guard (CAN-9912 L6 W5)", () => {
+  // The daemon checks it before the registry write, the rename and each
+  // retry. The clock decides too: the signal's timer may run late.
+  test('refuses past the absolute deadline even while the signal is live', () => {
+    const live = new AbortController().signal;
+    const at = Date.parse('2026-12-17T04:00:00.000Z');
+    const deadlineAt = new Date(at).toISOString();
+    const refused = (
+      call: Parameters<typeof assertPinInTime>[0],
+      now: number,
+    ): unknown => {
+      try {
+        assertPinInTime(call, now);
+      } catch (error) {
+        return error instanceof CanopyOperationError && error.payload.kind;
+      }
+      return 'allowed';
+    };
+    expect(refused({ signal: live, deadlineAt }, at - 1)).toBe('allowed');
+    expect(refused({ signal: live, deadlineAt }, at)).toBe('deadline_exceeded');
+    expect(refused({ signal: live, deadlineAt }, at + 5_000)).toBe(
+      'deadline_exceeded',
+    );
+    const aborted = new AbortController();
+    aborted.abort('deadline');
+    expect(refused({ signal: aborted.signal, deadlineAt }, at - 1)).toBe(
+      'deadline_exceeded',
+    );
+    expect(refused({ signal: live }, at + 5_000)).toBe('allowed');
+  });
+});
+
+describe("a local window's Work Entry pin on core-daemon (CAN-9912 L6 W5)", () => {
+  // Only a pin from this computer's own window is sent; a title or status
+  // keeps main's reservation and archive lock in process, as does a paired
+  // remote window. Main runs the summary and telemetry refresh after the
+  // daemon answers, as the in-process host does after its write.
+  const platform = jest.requireMock<{
+    hostPlatformOperatingSystem: jest.Mock<string, []>;
+  }>('@canopy/core-platform');
+  function update(request: CoworkWorkEntryUpdateRequest): Promise<unknown> {
+    const calls = jest.mocked(registerIpcHandler).mock.calls;
+    for (let index = calls.length - 1; index >= 0; index -= 1) {
+      const [channel, handler] = calls[index];
+      if (channel === IPC_CHANNELS.workEntriesUpdate)
+        return Promise.resolve(
+          Reflect.apply(handler, undefined, [{ sender: { id: 1 } }, request]),
+        );
+    }
+    throw new Error('No work-entries:update handler');
+  }
+  const rows = [
+    { id: 'a', createdAt: T0, lastTouchedAt: T0 },
+    { id: 'b', createdAt: T0 },
+  ];
+  const answers: (() => Promise<unknown>)[] = [];
+  const instruction = jest.fn<
+    Promise<unknown>,
+    [string, Record<string, unknown>, { metadata: { idempotencyKey: string } }]
+  >(() =>
+    (
+      answers.shift() ??
+      ((): Promise<never> => Promise.reject(new Error('No answer')))
+    )(),
+  );
+  let offered = true;
+  const session = jest.fn(() =>
+    Promise.resolve({
+      instruction,
+      signal: new AbortController().signal,
+      manifest: {
+        has: (kind: string, name: string): boolean =>
+          offered && kind === 'operations' && name === 'core.workEntry.update',
+        schemaRevisions: new Map(),
+      },
+    } as unknown as DaemonWorktreeSettingsClient),
+  );
+  const signals: string[] = [];
+  const groupSignals: string[] = [];
+  const restores: (() => void)[] = [];
+  let pairedWindow: jest.SpyInstance<boolean, [{ id: number }]>;
+  let runtime: ReturnType<typeof createDesktopRuntime> | undefined;
+  let dispatched: jest.SpyInstance;
+
+  silenceDaemon();
+  describe.each(['darwin', 'win32'] as const)('on %s', (operatingSystem) => {
+    beforeEach(() => {
+      platform.hostPlatformOperatingSystem.mockReturnValue(operatingSystem);
+      pairedWindow = jest
+        .spyOn(BridgeWindow, 'isRemoteBridgeSender')
+        .mockReturnValue(false);
+      offered = true;
+      answers.length = 0;
+      instruction.mockClear();
+      session.mockClear();
+      signals.length = 0;
+      groupSignals.length = 0;
+      jest
+        .spyOn(StandaloneChatService, 'emitStandaloneWorkEntrySummary')
+        .mockImplementation(() => {
+          signals.push('summary');
+        });
+      jest.spyOn(TelemetrySync, 'getTelemetrySyncService').mockReturnValue({
+        refreshWorktreeMetadata: (_workspaceId: string, entryId: string) => {
+          signals.push(`telemetry:${entryId}`);
+          return Promise.resolve();
+        },
+      } as unknown as ReturnType<typeof TelemetrySync.getTelemetrySyncService>);
+      runtime = createDesktopRuntime();
+      dispatched = jest.spyOn(runtime, 'instruction');
+      registerWorkEntryHandlers();
+      restores.push(
+        SidebarItemGroups.onSidebarItemGroupsChanged((id) =>
+          groupSignals.push(id),
+        ),
+        registerDaemonWorktreeSettingsRoute(
+          createDaemonWorktreeSettingsRoute({
+            platform: operatingSystem,
+            session,
+            unreachableReason: daemonUnreachableReason,
+            readWorktreeRevision: () => Promise.resolve(null),
+          }),
+        ),
+      );
+    });
+    afterEach(async () => {
+      for (const restore of restores.splice(0)) restore();
+      pairedWindow.mockRestore();
+      platform.hostPlatformOperatingSystem.mockImplementation(
+        jest.requireActual<typeof CorePlatform>('@canopy/core-platform')
+          .hostPlatformOperatingSystem,
+      );
+      await runtime?.shutdown();
+      runtime = undefined;
+    });
+    async function payload(promise: Promise<unknown>): Promise<unknown> {
+      try {
+        await promise;
+      } catch (error) {
+        if (error instanceof CanopyOperationError) return error.payload;
+        throw error;
+      }
+      throw new Error('Expected a typed refusal');
+    }
+
+    test('sends a pin once with a fresh key, runs nothing in process, and refreshes after the answer', async () => {
+      const ws = workspace('cowork');
+      await seed(ws, `${bytes(rows)}\n`);
+      answers.push(
+        () => Promise.resolve({ updated: true }),
+        () => Promise.resolve({ updated: true }),
+      );
+      await expect(
+        update({ projectId: ws.id, entryId: 'a', pinned: true }),
+      ).resolves.toBeUndefined();
+      await update({ projectId: ws.id, entryId: 'a', pinned: false });
+      expect(
+        instruction.mock.calls.map(([name, params]) => [name, params]),
+      ).toEqual([
+        [
+          'core.workEntry.update',
+          { workspaceId: ws.id, entryId: 'a', pinned: true },
+        ],
+        [
+          'core.workEntry.update',
+          { workspaceId: ws.id, entryId: 'a', pinned: false },
+        ],
+      ]);
+      const keys = instruction.mock.calls.map(
+        ([, , call]) => call.metadata.idempotencyKey,
+      );
+      expect(keys).toEqual([
+        expect.stringMatching(UUID),
+        expect.stringMatching(UUID),
+      ]);
+      expect(new Set(keys).size).toBe(2);
+      expect(dispatched).not.toHaveBeenCalled();
+      expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
+      expect(groupSignals).toEqual([ws.id, ws.id]);
+      expect(signals).toEqual([
+        'summary',
+        'telemetry:a',
+        'summary',
+        'telemetry:a',
+      ]);
+    });
+
+    test('a pin the daemon did not write refreshes no groups but still signals', async () => {
+      const ws = workspace('bot');
+      answers.push(() => Promise.resolve({ updated: false }));
+      await update({ projectId: ws.id, entryId: 'missing', pinned: true });
+      expect(instruction).toHaveBeenCalledTimes(1);
+      expect(dispatched).not.toHaveBeenCalled();
+      expect(groupSignals).toEqual([]);
+      // A Bot project republishes no standalone summary, as in process.
+      expect(signals).toEqual(['telemetry:missing']);
+    });
+
+    test('a title, a status or a paired remote window keeps the in-process dispatcher', async () => {
+      const ws = workspace('cowork');
+      await seed(ws, `${bytes(rows)}\n`);
+      setClock(T1);
+      await update({
+        projectId: ws.id,
+        entryId: 'a',
+        title: 'T',
+        pinned: true,
+      });
+      await update({ projectId: ws.id, entryId: 'b', status: 'done' });
+      pairedWindow.mockReturnValue(true);
+      await update({ projectId: ws.id, entryId: 'b', pinned: true });
+      expect(instruction).not.toHaveBeenCalled();
+      expect(dispatched).toHaveBeenCalledTimes(3);
+      expect(await raw(ws)).toBe(
+        bytes([
+          {
+            ...rows[0],
+            lastTouchedAt: T1,
+            hasUserChanges: true,
+            title: 'T',
+            pinned: true,
+          },
+          {
+            ...rows[1],
+            hasUserChanges: true,
+            status: 'done',
+            lastTouchedAt: T1,
+            pinned: true,
+          },
+        ]),
+      );
+    });
+
+    test('a daemon that does not offer the pin keeps it in process, with the same bytes', async () => {
+      const ws = workspace('cowork');
+      await seed(ws, `${bytes(rows)}\n`);
+      offered = false;
+      await update({ projectId: ws.id, entryId: 'a', pinned: true });
+      expect(instruction).not.toHaveBeenCalled();
+      expect(dispatched).toHaveBeenCalledTimes(1);
+      expect(await raw(ws)).toBe(
+        bytes([{ ...rows[0], hasUserChanges: true, pinned: true }, rows[1]]),
+      );
+    });
+
+    test('an unreachable daemon refuses the pin with the exact outage and writes nothing in process', async () => {
+      const ws = workspace('cowork');
+      await seed(ws, `${bytes(rows)}\n`);
+      session.mockImplementationOnce(() =>
+        Promise.reject(
+          markUnreachable(new Error('daemon down'), 'start_failed'),
+        ),
+      );
+      expect(
+        await payload(update({ projectId: ws.id, entryId: 'a', pinned: true })),
+      ).toEqual(DAEMON_OUTAGE);
+      expect(instruction).not.toHaveBeenCalled();
+      expect(dispatched).not.toHaveBeenCalled();
+      expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
+      expect(signals).toEqual([]);
+    });
+
+    test('a lost answer is reported as one that may have saved, never resent or run in process, and refreshes as the registry settles', async () => {
+      const ws = workspace('cowork');
+      await seed(ws, `${bytes(rows)}\n`);
+      const bounds = {
+        ...WORK_ENTRY_PIN_SETTLE,
+        pollsMs: [...WORK_ENTRY_PIN_SETTLE.pollsMs],
+      };
+      WORK_ENTRY_PIN_SETTLE.pollsMs = [200, 300, 400];
+      const electron = jest.requireMock<{
+        BrowserWindow: { getAllWindows: () => unknown[] };
+      }>('electron');
+      const rendererSend = jest.fn();
+      const windows = jest
+        .spyOn(electron.BrowserWindow, 'getAllWindows')
+        .mockReturnValue([
+          {
+            isDestroyed: (): boolean => false,
+            webContents: { id: 7, send: rendererSend },
+          },
+        ]);
+      try {
+        answers.push(() => Promise.reject(new Error('connection lost')));
+        expect(
+          await payload(
+            update({ projectId: ws.id, entryId: 'a', pinned: true }),
+          ),
+        ).toMatchObject({ kind: 'unavailable' });
+        const [[, , call]] = instruction.mock.calls;
+        // The daemon starts it only before the pin's deadline.
+        expect(
+          Date.parse(
+            (call.metadata as { deadlineAt?: string }).deadlineAt ?? '',
+          ),
+        ).toBeGreaterThan(Date.now());
+        expect(dispatched).not.toHaveBeenCalled();
+        expect(signals).toEqual([]);
+        expect(groupSignals).toEqual([ws.id]);
+        expect(listChanged).toEqual([ws.id]);
+        // The daemon's late commit, after main's first read: the next read
+        // sees it and refreshes.
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        await seed(
+          ws,
+          bytes([{ ...rows[0], hasUserChanges: true, pinned: true }, rows[1]]),
+        );
+        for (let tick = 0; tick < 300 && listChanged.length < 3; tick += 1)
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        expect(listChanged).toEqual([ws.id, ws.id, ws.id]);
+        // Each refresh also tells this computer's windows to reload the rows.
+        expect(rendererSend.mock.calls).toEqual(
+          Array.from({ length: 3 }, () => [
+            IPC_CHANNELS.standaloneChatMetaUpdated,
+            { projectId: ws.id },
+          ]),
+        );
+        expect(instruction).toHaveBeenCalledTimes(1);
+        expect(dispatched).not.toHaveBeenCalled();
+      } finally {
+        windows.mockRestore();
+        Object.assign(WORK_ENTRY_PIN_SETTLE, bounds);
+      }
+    });
+
+    test('a refusal the daemon gave before deciding is neither polled nor run in process', async () => {
+      const ws = workspace('cowork');
+      await seed(ws, `${bytes(rows)}\n`);
+      answers.push(() =>
+        Promise.reject(
+          new CanopyOperationError({
+            kind: 'failed_precondition',
+            message: 'core-daemon updates only a Work Entry pin.',
+            retry: { kind: 'never' },
+          }),
+        ),
+      );
+      expect(
+        await payload(update({ projectId: ws.id, entryId: 'a', pinned: true })),
+      ).toMatchObject({ kind: 'failed_precondition' });
+      expect(groupSignals).toEqual([]);
+      expect(listChanged).toEqual([]);
+      expect(dispatched).not.toHaveBeenCalled();
+    });
+
+    test('a pin from a bridge torn down after the call was queued keeps the in-process dispatcher', async () => {
+      const ws = workspace('cowork');
+      await seed(ws, `${bytes(rows)}\n`);
+      const gone = jest
+        .spyOn(BridgeWindow, 'listGoneRemoteBridgeIds')
+        .mockReturnValue([1]);
+      try {
+        await update({ projectId: ws.id, entryId: 'a', pinned: true });
+      } finally {
+        gone.mockRestore();
+      }
+      expect(instruction).not.toHaveBeenCalled();
+      expect(dispatched).toHaveBeenCalledTimes(1);
+      expect(await raw(ws)).toBe(
+        bytes([{ ...rows[0], hasUserChanges: true, pinned: true }, rows[1]]),
+      );
+    });
+
+    test('a daemon refusal keeps its payload and nothing runs in process', async () => {
+      const ws = workspace('cowork');
+      await seed(ws, `${bytes(rows)}\n`);
+      const refused = {
+        kind: 'failed_precondition',
+        code: 'core.workEntry.notWorkEntryWorkspace',
+        message: 'Project is not a cowork project',
+        retry: { kind: 'never' },
+      } as const;
+      answers.push(() => Promise.reject(new CanopyOperationError(refused)));
+      expect(
+        await payload(update({ projectId: ws.id, entryId: 'a', pinned: true })),
+      ).toMatchObject(refused);
+      expect(dispatched).not.toHaveBeenCalled();
+      expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
+    });
+  });
+});
+
+describe('work-entries:list rows on core-daemon (CAN-9912 L6 W5)', () => {
+  // A local window's list projects the rows core-daemon read; a paired
+  // remote window, a daemon that cannot answer and rows main's codec rejects
+  // keep main's own read. A summary backfill answers main's own repository read.
+  const platform = jest.requireMock<{
+    hostPlatformOperatingSystem: jest.Mock<string, []>;
+  }>('@canopy/core-platform');
+  const summarized = (id: string): object => ({
+    id,
+    createdAt: T0,
+    title: `Entry ${id}`,
+    summary: MISSING_SUMMARY,
+  });
+  function list(projectId: string): Promise<{ entries: { id: string }[] }> {
+    const calls = jest.mocked(registerIpcHandler).mock.calls;
+    for (let index = calls.length - 1; index >= 0; index -= 1) {
+      const [channel, handler] = calls[index];
+      if (channel === IPC_CHANNELS.workEntriesList) {
+        const result: unknown = Reflect.apply(handler, undefined, [
+          { sender: { id: 1 } },
+          { projectId },
+        ]);
+        return Promise.resolve(result) as Promise<{
+          entries: { id: string }[];
+        }>;
+      }
+    }
+    throw new Error('No work-entries:list handler');
+  }
+  const ids = async (projectId: string): Promise<string[]> =>
+    (await list(projectId)).entries.map(({ id }) => id);
+
+  let pairedWindow: jest.SpyInstance<boolean, [{ id: number }]>;
+  const spyDaemon = (): jest.SpiedFunction<
+    typeof WorktreeAccess.onDaemonShared
+  > => jest.spyOn(WorktreeAccess, 'onDaemonShared');
+  let daemon: ReturnType<typeof spyDaemon>;
+  const daemonAnswer = (entries: object[]): void => {
+    daemon.mockResolvedValue({ entries, revision: 'r-daemon' });
+  };
+  beforeEach(() => {
+    registerWorkEntryHandlers();
+    pairedWindow = jest
+      .spyOn(BridgeWindow, 'isRemoteBridgeSender')
+      .mockReturnValue(false);
+    daemon = spyDaemon().mockResolvedValue(null);
+  });
+  afterEach(() => {
+    platform.hostPlatformOperatingSystem.mockImplementation(
+      jest.requireActual<typeof CorePlatform>('@canopy/core-platform')
+        .hostPlatformOperatingSystem,
+    );
+  });
+
+  describe.each(['darwin', 'win32'])('on %s', (operatingSystem) => {
+    beforeEach(() => {
+      platform.hostPlatformOperatingSystem.mockReturnValue(operatingSystem);
+    });
+
+    test("a local window projects the daemon's rows in its order", async () => {
+      const ws = workspace('cowork');
+      await seed(ws, bytes([summarized('a'), summarized('b')]));
+      daemonAnswer([summarized('b'), summarized('a')]);
+      expect(await ids(ws.id)).toEqual(['b', 'a']);
+      expect(daemon).toHaveBeenCalledTimes(1);
+      const [operation, send] = daemon.mock.calls[0] ?? [];
+      expect(operation).toBe('core.workEntry.list');
+      const query = jest.fn<
+        Promise<null>,
+        [
+          string,
+          unknown,
+          { signal: AbortSignal; metadata: { deadlineAt: string } },
+        ]
+      >(() => Promise.resolve(null));
+      if (typeof send !== 'function') throw new Error('No daemon send');
+      await Promise.resolve(Reflect.apply(send, undefined, [{ query }]));
+      expect(query).toHaveBeenCalledTimes(1);
+      const [name, params, options] = query.mock.calls[0] ?? [];
+      expect([name, params]).toEqual([
+        'core.workEntry.list',
+        { workspaceId: ws.id },
+      ]);
+      // Bounded by the list's deadline, in main and on the daemon.
+      expect(options?.signal).toBeInstanceOf(AbortSignal);
+      expect(Date.parse(options?.metadata.deadlineAt ?? '')).toBeGreaterThan(
+        Date.now(),
+      );
+    });
+
+    test("a summary backfill answers main's own read, never the daemon's rows", async () => {
+      const ws = workspace('cowork');
+      const a = { id: 'a', title: 'Kept', createdAt: T0 };
+      await seed(ws, bytes([a]));
+      daemonAnswer([a, { id: 'ghost', createdAt: T0 }]);
+      expect(await ids(ws.id)).toEqual(['a']);
+      expect(await raw(ws)).toBe(bytes([{ ...a, summary: MISSING_SUMMARY }]));
+    });
+
+    test.each([
+      ['a paired remote window', 'paired'],
+      ['a daemon that does not answer', 'null'],
+      ['a daemon refusal', 'refused'],
+      ['a daemon that misses the deadline', 'stalled'],
+      ['a daemon query that misses the deadline', 'stalled-query'],
+      ["rows main's codec rejects", 'invalid'],
+    ])("%s keeps main's own read", async (_name, kind) => {
+      const ws = workspace('cowork');
+      await seed(ws, bytes([summarized('a'), summarized('b')]));
+      if (kind === 'paired') {
+        pairedWindow.mockReturnValue(true);
+        daemonAnswer([summarized('b')]);
+      }
+      if (kind === 'refused')
+        daemon.mockRejectedValue(new Error('permission_denied'));
+      const deadline = WORK_ENTRY_LIST_DEADLINE.ms;
+      if (kind === 'stalled') {
+        WORK_ENTRY_LIST_DEADLINE.ms = 5;
+        daemon.mockReturnValue(new Promise<never>(() => undefined));
+      }
+      // The query itself stalls: the deadline aborts it.
+      const stalledQuery = jest.fn<
+        Promise<never>,
+        [string, unknown, { signal: AbortSignal }]
+      >(() => new Promise<never>(() => undefined));
+      if (kind === 'stalled-query') {
+        WORK_ENTRY_LIST_DEADLINE.ms = 5;
+        daemon.mockImplementation((_operation, send) =>
+          Promise.resolve(
+            Reflect.apply(send, undefined, [{ query: stalledQuery }]),
+          ),
+        );
+      }
+      if (kind === 'invalid')
+        daemonAnswer([summarized('b'), { id: 'c', createdAt: T0, title: 42 }]);
+      try {
+        expect(await ids(ws.id)).toEqual(['a', 'b']);
+      } finally {
+        WORK_ENTRY_LIST_DEADLINE.ms = deadline;
+      }
+      if (kind === 'paired') expect(daemon).not.toHaveBeenCalled();
+      if (kind === 'stalled-query')
+        expect(
+          stalledQuery.mock.calls.map(([, , { signal }]) => signal.aborted),
+        ).toEqual([true]);
+      expect(await raw(ws)).toBe(bytes([summarized('a'), summarized('b')]));
+    });
+  });
+});
+
 describe('CAN-4727: work-entries:reorder through the desktop dispatcher', () => {
   // Migration golden for the channel: its bytes, order, signals and
   // refusals under the Cowork, App Advisor and Bot roots, captured on develop
-  // before the channel moved onto the desktop dispatcher, and the family's
-  // silence toward the daemon without an enablement.
+  // before the channel moved onto the desktop dispatcher. Since CAN-9912 L6
+  // W5 only a paired remote window keeps that path, silent toward the
+  // daemon; a local window's reorder is decided by core-daemon.
   describe('the work-entries:reorder channel', () => {
     const platform = jest.requireMock<{
       hostPlatformOperatingSystem: jest.Mock<string, []>;
@@ -4544,8 +5117,307 @@ describe('CAN-4727: work-entries:reorder through the desktop dispatcher', () => 
     });
 
     describe.each(['darwin', 'win32'])('on %s', (operatingSystem) => {
+      let pairedWindow: jest.SpyInstance<boolean, [{ id: number }]>;
       beforeEach(() => {
         platform.hostPlatformOperatingSystem.mockReturnValue(operatingSystem);
+        pairedWindow = jest
+          .spyOn(BridgeWindow, 'isRemoteBridgeSender')
+          .mockReturnValue(true);
+      });
+      afterEach(() => {
+        pairedWindow.mockRestore();
+      });
+
+      test("a local window's reorder goes to core-daemon and, unreachable, refuses without writing in process (CAN-9912 L6 W5)", async () => {
+        pairedWindow.mockReturnValue(false);
+        const ws = workspace('cowork');
+        await seed(ws, `${bytes(rows)}\n`);
+        if (!runtime) throw new Error('No runtime');
+        const dispatch = jest.spyOn(runtime, 'instruction');
+        let outage: unknown;
+        try {
+          await reorder({ projectId: ws.id, entryIds: ['c', 'a', 'b'] });
+        } catch (error) {
+          outage = error instanceof CanopyOperationError && error.payload;
+        }
+        // No trusted host here: main refuses before opening a session.
+        expect(outage).toEqual({
+          ...DAEMON_OUTAGE,
+          details: { reason: 'host_unavailable', effects: 'none' },
+        });
+        expect(dispatch).not.toHaveBeenCalled();
+        expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
+        expect(listChanged).toEqual([]);
+      });
+
+      describe("a local window's reorder on a daemon session (CAN-9912 L6 W5)", () => {
+        const answers: (() => Promise<unknown>)[] = [];
+        const instruction = jest.fn<
+          Promise<unknown>,
+          [
+            string,
+            Record<string, unknown>,
+            { metadata: { idempotencyKey: string } },
+          ]
+        >(() =>
+          (
+            answers.shift() ??
+            ((): Promise<never> => Promise.reject(new Error('No answer')))
+          )(),
+        );
+        const groupSignals: string[] = [];
+        const restores: (() => void)[] = [];
+        const session = jest.fn(() =>
+          Promise.resolve({
+            instruction,
+            signal: new AbortController().signal,
+            manifest: {
+              has: (kind: string, name: string): boolean =>
+                kind === 'operations' && name === 'core.workEntry.reorder',
+              schemaRevisions: new Map(),
+            },
+          } as unknown as DaemonWorktreeSettingsClient),
+        );
+        const settle = { ...WORK_ENTRY_REORDER_SETTLE };
+        beforeEach(() => {
+          pairedWindow.mockReturnValue(false);
+          answers.length = 0;
+          instruction.mockClear();
+          session.mockClear();
+          groupSignals.length = 0;
+          WORK_ENTRY_REORDER_SETTLE.ms = 1;
+          restores.push(
+            SidebarItemGroups.onSidebarItemGroupsChanged((id) =>
+              groupSignals.push(id),
+            ),
+            registerDaemonWorktreeSettingsRoute(
+              createDaemonWorktreeSettingsRoute({
+                platform: operatingSystem === 'win32' ? 'win32' : 'darwin',
+                session,
+                unreachableReason: daemonUnreachableReason,
+                readWorktreeRevision: () => Promise.resolve(null),
+              }),
+            ),
+          );
+        });
+        afterEach(() => {
+          for (const restore of restores.splice(0)) restore();
+          Object.assign(WORK_ENTRY_REORDER_SETTLE, settle);
+        });
+        const keys = (): string[] =>
+          instruction.mock.calls.map(
+            ([, , call]) => call.metadata.idempotencyKey,
+          );
+        async function settled(): Promise<void> {
+          for (let tick = 0; tick < 200 && listChanged.length === 0; tick += 1)
+            await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+
+        test('contacts the daemon and, when it fails to start, returns the exact outage and writes nothing', async () => {
+          const ws = workspace('cowork');
+          await seed(ws, `${bytes(rows)}\n`);
+          session.mockImplementationOnce(() =>
+            Promise.reject(
+              markUnreachable(new Error('daemon down'), 'start_failed'),
+            ),
+          );
+          let outage: unknown;
+          try {
+            await reorder({ projectId: ws.id, entryIds: ['c', 'a', 'b'] });
+          } catch (error) {
+            outage = error instanceof CanopyOperationError && error.payload;
+          }
+          expect(session).toHaveBeenCalledTimes(1);
+          expect(outage).toEqual(DAEMON_OUTAGE);
+          expect(instruction).not.toHaveBeenCalled();
+          expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
+          expect(listChanged).toEqual([]);
+        });
+
+        test('sends once, runs nothing in process, and signals after the write', async () => {
+          const ws = workspace('cowork');
+          await seed(ws, `${bytes(rows)}\n`);
+          if (!runtime) throw new Error('No runtime');
+          const dispatch = jest.spyOn(runtime, 'instruction');
+          answers.push(() =>
+            Promise.resolve({ written: true, revision: 'r1' }),
+          );
+          await expect(
+            reorder({ projectId: ws.id, entryIds: ['c', 'a', 'b'] }),
+          ).resolves.toBeUndefined();
+          expect(
+            instruction.mock.calls.map(([name, params]) => [name, params]),
+          ).toEqual([
+            [
+              'core.workEntry.reorder',
+              {
+                workspaceId: ws.id,
+                entryIds: ['c', 'a', 'b'],
+                expectedRevision: workEntryRegistryRevision(rows),
+              },
+            ],
+          ]);
+          expect(keys()).toEqual([expect.stringMatching(UUID)]);
+          expect(dispatch).not.toHaveBeenCalled();
+          expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
+          expect(listChanged).toEqual([ws.id]);
+          expect(groupSignals).toEqual([ws.id]);
+        });
+
+        test('a Bot reorder that wrote nothing signals nothing', async () => {
+          const ws = workspace('bot');
+          answers.push(() =>
+            Promise.resolve({ written: false, revision: null }),
+          );
+          await expect(
+            reorder({ projectId: ws.id, entryIds: [] }),
+          ).resolves.toBeUndefined();
+          expect(instruction).toHaveBeenCalledTimes(1);
+          expect(listChanged).toEqual([]);
+          expect(groupSignals).toEqual([]);
+        });
+
+        const lost = (): Promise<never> =>
+          Promise.reject(new Error('connection closed'));
+        const typed =
+          (
+            kind: 'conflict' | 'unavailable',
+            code: `core.${string}.${string}`,
+          ): (() => Promise<never>) =>
+          (): Promise<never> =>
+            Promise.reject(
+              new CanopyOperationError({
+                kind,
+                code,
+                message: code,
+                retry:
+                  kind === 'conflict'
+                    ? { kind: 'after_refresh', resource: 'core.workEntry' }
+                    : { kind: 'same_idempotency_key' },
+              }),
+            );
+        async function calls(count: number): Promise<void> {
+          for (
+            let tick = 0;
+            tick < 200 && instruction.mock.calls.length < count;
+            tick += 1
+          )
+            await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        const params = (index: number): unknown =>
+          instruction.mock.calls[index]?.[1];
+
+        test.each([
+          [
+            'the first committed: the replay answers its outcome',
+            (): Promise<unknown> =>
+              Promise.resolve({ written: true, revision: 'r1' }),
+          ],
+          [
+            'the first conflicted: the rerun refuses as well',
+            typed('conflict', 'core.workEntry.revisionConflict'),
+          ],
+        ])(
+          'a lost answer refreshes only once the same key settles (%s), and the next reorder waits',
+          async (_name, outcome) => {
+            const ws = workspace('cowork');
+            await seed(ws, `${bytes(rows)}\n`);
+            let answer: () => void = () => undefined;
+            answers.push(
+              lost,
+              typed('unavailable', 'core.workEntry.requestInProgress'),
+              () =>
+                new Promise<void>((resolve) => {
+                  answer = resolve;
+                }).then(outcome),
+              () => Promise.resolve({ written: true, revision: 'r2' }),
+            );
+            expect(
+              await refusal(
+                reorder({ projectId: ws.id, entryIds: ['c', 'a', 'b'] }),
+              ),
+            ).toEqual({
+              kind: 'unavailable',
+              retry: { kind: 'after_refresh', resource: 'workspaces' },
+            });
+            // Nothing is known yet: no refresh before the daemon answers.
+            expect(listChanged).toEqual([]);
+            const next = reorder({
+              projectId: ws.id,
+              entryIds: ['b', 'a', 'c'],
+            });
+            await calls(3);
+            expect(instruction).toHaveBeenCalledTimes(3);
+            expect(listChanged).toEqual([]);
+            answer();
+            await settled();
+            expect(listChanged[0]).toBe(ws.id);
+            await expect(next).resolves.toBeUndefined();
+            const expectedRevision = workEntryRegistryRevision(rows);
+            for (const index of [0, 1, 2])
+              expect(params(index)).toEqual({
+                workspaceId: ws.id,
+                entryIds: ['c', 'a', 'b'],
+                expectedRevision,
+              });
+            expect(params(3)).toEqual({
+              workspaceId: ws.id,
+              entryIds: ['b', 'a', 'c'],
+              expectedRevision,
+            });
+            const sent = keys();
+            expect(new Set(sent.slice(0, 3)).size).toBe(1);
+            expect(sent[3]).not.toBe(sent[0]);
+            expect(listChanged).toEqual([ws.id, ws.id]);
+            expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
+          },
+        );
+
+        test('a final daemon answer to a resend ends the settle: one refresh, no more resends', async () => {
+          const ws = workspace('cowork');
+          await seed(ws, `${bytes(rows)}\n`);
+          answers.push(lost, () =>
+            Promise.reject(
+              markCanopyAnswer(
+                new CanopyClientError({
+                  kind: 'internal',
+                  message: 'The registry lock timed out.',
+                  retry: { kind: 'never' },
+                }),
+              ),
+            ),
+          );
+          expect(
+            await refusal(
+              reorder({ projectId: ws.id, entryIds: ['c', 'a', 'b'] }),
+            ),
+          ).not.toBe('resolved');
+          await settled();
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          expect(instruction).toHaveBeenCalledTimes(2);
+          expect(listChanged).toEqual([ws.id]);
+        });
+
+        test('a reorder the daemon refused before writing is never resent', async () => {
+          const ws = workspace('cowork');
+          await seed(ws, `${bytes(rows)}\n`);
+          answers.push(
+            typed('unavailable', 'core.workEntry.workspaceUnavailable'),
+          );
+          // The window gets the typed refusal, not "may have been saved".
+          expect(
+            await refusal(
+              reorder({ projectId: ws.id, entryIds: ['c', 'a', 'b'] }),
+            ),
+          ).toEqual({
+            kind: 'unavailable',
+            retry: { kind: 'same_idempotency_key' },
+          });
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          expect(instruction).toHaveBeenCalledTimes(1);
+          expect(listChanged).toEqual([]);
+          expect(groupSignals).toEqual([]);
+        });
       });
 
       test.each(['cowork', 'app-advisor', 'bot'] as const)(
@@ -5922,5 +6794,136 @@ describe('the cross-process registry lock in Electron main (CAN-9912)', () => {
         () => false,
       ),
     ).toBe(false);
+  });
+
+  // Cowork deletion's order: the durable marker, then the summaries clear.
+  const retireAndClear = async (workspaceId: string): Promise<void> => {
+    await retireWorkEntryWorkspaceDurably(workspaceId);
+    await clearWorkEntrySummariesForWorkspace(workspaceId);
+  };
+
+  test('workspace purge keeps the retired marker until the index removal commits; the folder stage lifts it under the lock', async () => {
+    const ws = workspace('cowork');
+    await seed(ws, bytes([{ id: 'a', createdAt: T0 }]));
+    await retireAndClear(ws.id);
+    const marker = '.work-entries.retired';
+    expect(JSON.parse(await readFile(join(ws.root, marker), 'utf8'))).toEqual(
+      expect.objectContaining({ pid: process.pid }),
+    );
+    await writeFile(join(ws.root, 'notes.txt'), 'x');
+    await removeWorkspaceNonW5Children(ws.id);
+    // Before the commit, another process's writer must still be fenced.
+    expect(await readdir(ws.root)).toEqual([marker]);
+    await removeWorkspaceDirectoryAfterRecordRemoval(ws.id);
+    expect(
+      await access(ws.root).then(
+        () => true,
+        () => false,
+      ),
+    ).toBe(false);
+    await activateWorkEntryWorkspace(ws.id);
+  });
+
+  test('deletion fences and lifts the indexed workspace the purge removes, even when the legacy map names its id', async () => {
+    const ws = workspace('cowork');
+    const other = workspace('cowork');
+    await seed(ws, bytes([{ id: 'a', createdAt: T0 }]));
+    await seed(other, bytes([{ id: 'a', createdAt: T0 }]));
+    await writeCoworkMigrationMap({ [ws.id]: other.id });
+    try {
+      await retireAndClear(ws.id);
+      expect(await readdir(ws.root)).toContain('.work-entries.retired');
+      expect(await readdir(other.root)).toEqual(['work-entries.json']);
+      await activateWorkEntryWorkspace(ws.id);
+      expect(await readdir(ws.root)).toEqual(['work-entries.json']);
+    } finally {
+      coworkMigrationMapTestExports.resetCache();
+    }
+  });
+
+  test('a rolled-back deletion lifts the retired marker', async () => {
+    const ws = workspace('cowork');
+    await seed(ws, bytes([{ id: 'a', createdAt: T0 }]));
+    await retireAndClear(ws.id);
+    expect((await readdir(ws.root)).sort()).toEqual(
+      ['.work-entries.retired', 'work-entries.json'].sort(),
+    );
+    const lifted = activateWorkEntryWorkspace(ws.id);
+    await createWorkEntry(ws.id, { id: 'b' });
+    await lifted;
+    // A lift still queued runs before a later deletion's marker.
+    await retireAndClear(ws.id);
+    const queued = activateWorkEntryWorkspace(ws.id);
+    await retireAndClear(ws.id);
+    await queued;
+    expect(await readdir(ws.root)).toContain('.work-entries.retired');
+    await activateWorkEntryWorkspace(ws.id);
+    expect(await readdir(ws.root)).toEqual(['work-entries.json']);
+  });
+});
+
+/*
+ * CAN-10387: core-daemon stamps the Cowork Auto Delete baseline before it
+ * decides core.workspace.cowork.update (revision 3). Its touch-all writes
+ * main's bytes, publishes nothing itself (main publishes once the save
+ * settles, refused included), and refuses a deleted workspace with nothing
+ * written.
+ */
+describe('core-daemon Auto Delete stamp (core.workspace.cowork.update revision 3, CAN-10387)', () => {
+  const daemonHost = (
+    indexed: boolean | null,
+  ): ReturnType<typeof createW5WorkEntryHost> =>
+    createW5WorkEntryHost({
+      root: join(dataRoot, 'workspaces'),
+      appWorkspacesRoot: join(dataRoot, 'app-workspaces'),
+      rename: (source, target) => rename(source, target),
+      guardBotStorage: () => Promise.resolve(),
+      readManifest: () => Promise.resolve({ authority: 'absent' }),
+      isIndexed: () => Promise.resolve(indexed),
+      orderGroups: (state) => state.groups,
+    });
+
+  test("writes main's touch-all bytes and publishes nothing", async () => {
+    const rows = [
+      { id: 'one', createdAt: T0, lastTouchedAt: T0, pinned: true },
+      { id: 'two', createdAt: T1, extra: { kept: 1 } },
+    ];
+    const byMain = workspace('cowork');
+    const byDaemon = workspace('cowork');
+    await seed(byMain, bytes(rows));
+    await seed(byDaemon, bytes(rows));
+    await touchAllWorkEntries(byMain.id, '2026-11-21T00:00:00Z');
+    expect(groupPublishes).toEqual([byMain.id]);
+    // The spy sees only main's re-export; the shared store's own publisher
+    // reaches its listeners directly.
+    const notified: string[] = [];
+    const stop = SidebarItemGroups.onSidebarItemGroupsChanged((id) =>
+      notified.push(id),
+    );
+    try {
+      await daemonHost(true).touchAll(byDaemon.id, '2026-11-21T00:00:00Z');
+    } finally {
+      stop();
+    }
+    expect(notified).toEqual([]);
+    expect(await raw(byDaemon)).toBe(await raw(byMain));
+    expect(groupPublishes).toEqual([byMain.id]);
+    expect(listChanged).toEqual([]);
+    expect(await strays(byDaemon)).toEqual([]);
+  });
+
+  test('refuses an invalid stamp and a deleted or unlisted workspace, writing nothing', async () => {
+    const ws = workspace('cowork');
+    const text = bytes([{ id: 'one', createdAt: T0 }]);
+    await seed(ws, text);
+    expect(
+      await rejection(daemonHost(true).touchAll(ws.id, 'not-a-date')),
+    ).toBe('Invalid work entry lastTouchedAt');
+    await expect(daemonHost(false).touchAll(ws.id, T2)).rejects.toThrow();
+    await expect(daemonHost(null).touchAll(ws.id, T2)).rejects.toThrow();
+    expect(await raw(ws)).toBe(text);
+    const gone = workspace('cowork');
+    await expect(daemonHost(true).touchAll(gone.id, T2)).rejects.toThrow();
+    await expect(access(gone.root)).rejects.toThrow();
   });
 });

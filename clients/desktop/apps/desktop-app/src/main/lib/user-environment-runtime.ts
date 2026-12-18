@@ -1,4 +1,5 @@
 import { codexProfileDigest } from '@canopy/execution-engine/node/codex-runtime/profile-digest-key';
+import { userEnvironmentForInjection } from '@canopy/core-runtime/node/vault';
 import { readFileSync, statSync } from 'node:fs';
 import type {
   EnvironmentConfigData,
@@ -261,12 +262,11 @@ function getEnvironmentConfigForInjection(): EnvironmentConfigData {
 function getUserEnvironmentForInjection(
   context?: ResolveEnvironmentRequest,
 ): Record<string, string> {
-  const config = getEnvironmentConfigForInjection();
-  const request = context ?? { runtime: 'canopy' };
-  const resolved = resolveEnvironmentForRuntime(config, request);
-  return request.values === 'public'
-    ? resolved.publicApplied
-    : resolved.applied;
+  // The daemon's injector serves the same projection (CAN-10295).
+  return userEnvironmentForInjection(
+    getEnvironmentConfigForInjection(),
+    context,
+  );
 }
 
 export interface CodexRuntimeEnvironmentProfile {

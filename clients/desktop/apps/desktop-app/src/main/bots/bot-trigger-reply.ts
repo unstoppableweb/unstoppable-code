@@ -15,31 +15,43 @@
  * completed and was not abandoned gives text, read from the turn that
  * carried the message on (its own, or the one that resumed it after a
  * restart). Each event runs as its own turn, so one issue's answer never
- * lands on another. The answers are joined
- * into one comment, one section per Bot. The cloud keeps it to one comment
- * per event, so a resend after a lost answer posts nothing new; a call
- * Linear or the cloud couldn't take now is sent again, at most five times.
+ * lands on another. One answer is the comment's whole text; several are
+ * joined into one comment, one section per Bot. The Bots' names go along,
+ * and the cloud credits the comment to the Bot, or to the owner's Bots when
+ * there are several (CAN-10413); a lone Bot's icon goes along as its avatar
+ * (CAN-10458). The cloud keeps it to one comment per
+ * event, so a resend after a lost answer posts nothing new; a call Linear
+ * or the cloud couldn't take now is sent again, at most five times.
  * Logs carry counts and outcomes only, never text, names or issues.
  */
 import { mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
 import {
+  APP_ADVISOR_BOT_ID,
   BOT_PRIMARY_SCOPE_ID,
   isBotId,
+  isBotProjectId,
   projectIdForBotId,
   type BotId,
 } from '@canopy/protocol/chat-targets';
+import type { BotGlyph } from '@canopy/protocol/bot-glyph';
 import {
   BOT_TRIGGER_REPLY_PATH,
   BOT_TRIGGER_REPLY_TEXT_MAX,
+  BotIconAvatarSchema,
   BotTriggerReplyResultSchema,
+  type BotIconAvatar,
   type BotTriggerReplyOutcome,
 } from '@canopy/protocol/bots/bot-trigger-reply';
 import { writeFileAtomically } from '../lib/atomic-file';
 import { isMissingFileError } from '../lib/fs-utils';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { getDataDir } from '../lib/paths';
+import {
+  chatTurnEnded,
+  type ChatTurnStateCommit,
+} from '../services/chat-turn-state-handoff';
 import { isBotTriggersEnabled } from './bot-triggers-rollout';
 
 const MINUTE_MS = 60_000;
@@ -52,6 +64,11 @@ const RECORD_KEEP_MS = 7 * 24 * 60 * MINUTE_MS;
 /** Waits before each new send of a post that didn't go through. */
 const RETRY_DELAYS_MS = [1, 5, 15, 60].map((minutes) => minutes * MINUTE_MS);
 const PASS_INTERVAL_MS = MINUTE_MS;
+/**
+ * After a turn ends, one more pass this soon: the turn's final answer can
+ * reach its transcript just after the commit that ended it.
+ */
+const TURN_END_RETRY_MS = 2_000;
 
 const RecordSchema = z.strictObject({
   accountId: z.string().min(1).max(256),
@@ -88,6 +105,15 @@ const filePath = (): string =>
   join(getDataDir(), 'bot-triggers', 'replies.json');
 
 let lock: Promise<void> = Promise.resolve();
+/** The installed turn wake's removal; one per main process. */
+let turnWake: (() => void) | null = null;
+/**
+ * Whether a turn's end may let a record post (CAN-10410's turn wake reads
+ * it): true until a pass has read the records, from each note until the
+ * next pass, and after a pass that leaves one of this account's records
+ * waiting and not held back for a retry. The minute timer is the backstop.
+ */
+let mayWait = true;
 
 function withLock<T>(run: () => Promise<T>): Promise<T> {
   const current = lock.then(run, run);
@@ -149,6 +175,7 @@ export function noteBotTriggerReplyTargets(
   now: number = Date.now(),
 ): Promise<void> {
   if (targets.length === 0) return Promise.resolve();
+  mayWait = true;
   return update((file) => {
     const record: ReplyRecord = file.records[dedupeKey] ?? {
       accountId,
@@ -222,17 +249,64 @@ export interface BotTriggerReplyDeps {
     target: BotTriggerReplyTarget,
     recordAgeMs: number,
   ): Promise<BotTriggerReplyTurn>;
-  /** A Bot's name now, for its section; null when it is gone. */
-  botName(botId: string): Promise<string | null>;
+  /** A Bot's name and glyph now; null when it is gone. */
+  bot(botId: string): Promise<ReplyBot | null>;
   /** The cloud call; a thrown error reads as `unreachable`. */
-  post(dedupeKey: string, text: string): Promise<BotTriggerReplyOutcome>;
+  post(
+    dedupeKey: string,
+    reply: BotTriggerReply,
+  ): Promise<BotTriggerReplyOutcome>;
   now(): number;
 }
 
-/** The answers joined: one section per Bot, quoted, within the cap. */
-export function botTriggerReplyText(
-  answers: readonly { readonly name: string; readonly text: string }[],
-): string {
+/** A Bot as its answer names it. */
+export interface ReplyBot {
+  readonly name: string;
+  readonly glyph: BotGlyph;
+}
+
+/**
+ * What a reply sends: its text, the names of the Bots it answers for and,
+ * for one Bot with an icon, that icon.
+ */
+export interface BotTriggerReply {
+  readonly text: string;
+  readonly botNames: readonly string[];
+  readonly botIcon?: BotIconAvatar;
+}
+
+/**
+ * An icon glyph as the comment's avatar: its name and theme colour, a custom
+ * colour as the neutral one, so only shared pictures are asked for. Emoji,
+ * images and the default mark have none.
+ */
+function botIconAvatar(glyph: BotGlyph): BotIconAvatar | undefined {
+  if (glyph.kind !== 'icon') return undefined;
+  const parsed = BotIconAvatarSchema.safeParse({
+    name: glyph.name,
+    color: glyph.color.kind === 'theme' ? glyph.color.key : 'neutral',
+  });
+  return parsed.success ? parsed.data : undefined;
+}
+
+/**
+ * One answer is the text alone: the cloud credits the comment to its Bot.
+ * Several are joined, one quoted section per Bot under its name. Within the
+ * cap either way.
+ */
+export function botTriggerReply(
+  answers: readonly (ReplyBot & { readonly text: string })[],
+): BotTriggerReply {
+  const botNames = answers.map(({ name }) => name);
+  const [only] = answers;
+  if (answers.length === 1 && only !== undefined) {
+    const botIcon = botIconAvatar(only.glyph);
+    return {
+      text: withinCap(only.text.trim()),
+      botNames,
+      ...(botIcon === undefined ? {} : { botIcon }),
+    };
+  }
   const text = answers
     .map(
       ({ name, text: answer }) =>
@@ -243,6 +317,10 @@ export function botTriggerReplyText(
           .join('\n')}`,
     )
     .join('\n\n');
+  return { text: withinCap(text), botNames };
+}
+
+function withinCap(text: string): string {
   return text.length <= BOT_TRIGGER_REPLY_TEXT_MAX
     ? text
     : `${text.slice(0, BOT_TRIGGER_REPLY_TEXT_MAX - 2)}\n…`;
@@ -271,7 +349,7 @@ async function answerRecord(
     Date.parse(record.nextAttemptAt) > now
   )
     return record;
-  const answers: { name: string; text: string }[] = [];
+  const answers: (ReplyBot & { text: string })[] = [];
   for (const bot of record.bots) {
     const turn = await deps.turn(bot, age).catch((error: unknown) => {
       // A read that fails now (a chat changing under it, a transcript too
@@ -284,14 +362,14 @@ async function answerRecord(
       continue;
     }
     if (turn.kind === 'none') continue;
-    const name = await deps.botName(bot.botId);
-    if (name !== null) answers.push({ name, text: turn.text });
+    const answering = await deps.bot(bot.botId);
+    if (answering !== null) answers.push({ ...answering, text: turn.text });
   }
   if (answers.length === 0)
     return { ...record, state: 'done', outcome: 'nothing' };
   let outcome: BotTriggerReplyOutcome;
   try {
-    outcome = await deps.post(dedupeKey, botTriggerReplyText(answers));
+    outcome = await deps.post(dedupeKey, botTriggerReply(answers));
   } catch (error) {
     logMainProcessWarn('Bot triggers: a reply post failed', error);
     outcome = 'unreachable';
@@ -351,8 +429,16 @@ export async function runBotTriggerReplyPass(
         current.records[dedupeKey] = { ...next, bots: now.bots };
       }
     }
-    waiting = Object.values(current.records).some(
-      (record) => record.state === 'waiting',
+    const records = Object.values(current.records);
+    waiting = records.some((record) => record.state === 'waiting');
+    // What a turn's end can post: this account's records not held back.
+    const at = deps.now();
+    mayWait = records.some(
+      (record) =>
+        record.state === 'waiting' &&
+        record.accountId === accountId &&
+        (record.nextAttemptAt === undefined ||
+          Date.parse(record.nextAttemptAt) <= at),
     );
     return answered.size > 0;
   });
@@ -381,9 +467,13 @@ async function desktopTurn(
     projectId: projectIdForBotId(botId),
     worktreeId: BOT_PRIMARY_SCOPE_ID,
   };
-  const { getChatStateService } =
+  const { getAdmittedChatStateService } =
     await import('../services/chat-state-service');
-  const settled = await getChatStateService().settledTurn({
+  // CAN-9909 Z-STRT: main cannot read a daemon-hosted chat's turn yet, so
+  // the reply waits (until its settle limit) instead of being discarded.
+  const chatState = getAdmittedChatStateService();
+  if (!chatState) return { kind: 'wait' };
+  const settled = await chatState.settledTurn({
     ...scope,
     chatId: entry.chatId,
     userMessageId,
@@ -426,24 +516,30 @@ const DESKTOP_DEPS: BotTriggerReplyDeps = {
     }
   },
   turn: desktopTurn,
-  botName: async (botId) => {
+  bot: async (botId) => {
     const { getBotRegistryStore } = await import('./store-runtime');
     const store = getBotRegistryStore();
     await store.loadForRead();
-    return (
-      store
-        .snapshot()
-        .find((record) => record.botId === botId && record.deletedAt === null)
-        ?.name ?? null
-    );
+    const record = store
+      .snapshot()
+      .find((entry) => entry.botId === botId && entry.deletedAt === null);
+    return record === undefined
+      ? null
+      : { name: record.name, glyph: record.glyph };
   },
-  post: async (dedupeKey, text) => {
+  post: async (dedupeKey, { text, botNames, botIcon }) => {
     const { requestCanopyCloudJson } = await import('../canopy-cloud/client');
     const answer = await requestCanopyCloudJson<unknown>(
       BOT_TRIGGER_REPLY_PATH,
       {
         method: 'POST',
-        body: JSON.stringify({ schemaVersion: 1, dedupeKey, text }),
+        body: JSON.stringify({
+          schemaVersion: 1,
+          dedupeKey,
+          text,
+          botNames,
+          ...(botIcon === undefined ? {} : { botIcon }),
+        }),
       },
     );
     const parsed = BotTriggerReplyResultSchema.safeParse(answer);
@@ -551,4 +647,54 @@ export function startBotTriggerReplies(): () => void {
     if (timer !== null) clearTimeout(timer);
     timer = null;
   };
+}
+
+/**
+ * CAN-10410: a turn that ends in a custom Bot's chat runs a pass at once
+ * (one at a time) and one more shortly after the last such end, while a
+ * record may post, so an answer posts when its turn ends rather than at the
+ * next minute's pass, which stays as the backstop. Installed beside the
+ * chat state; returns its removal. Installing again replaces the wake.
+ */
+export function installBotTriggerReplyTurnWake(
+  onTurnStateCommitted: (
+    listener: (commit: ChatTurnStateCommit) => void,
+  ) => () => void,
+): () => void {
+  turnWake?.();
+  let queued = false;
+  let soon: ReturnType<typeof setTimeout> | null = null;
+  const orchestrator = projectIdForBotId(APP_ADVISOR_BOT_ID);
+  const unsubscribe = onTurnStateCommitted((commit) => {
+    const { projectId, worktreeId } = commit.scope;
+    if (
+      stopped ||
+      !mayWait ||
+      !isBotProjectId(projectId) ||
+      projectId === orchestrator ||
+      worktreeId !== BOT_PRIMARY_SCOPE_ID ||
+      !chatTurnEnded(commit)
+    )
+      return;
+    if (!queued) {
+      queued = true;
+      void scheduleBotTriggerReplies().finally(() => {
+        queued = false;
+      });
+    }
+    if (soon !== null) clearTimeout(soon);
+    soon = setTimeout(() => {
+      soon = null;
+      if (!stopped && mayWait) void scheduleBotTriggerReplies();
+    }, TURN_END_RETRY_MS);
+    soon.unref();
+  });
+  const remove = (): void => {
+    unsubscribe();
+    if (soon !== null) clearTimeout(soon);
+    soon = null;
+    if (turnWake === remove) turnWake = null;
+  };
+  turnWake = remove;
+  return remove;
 }

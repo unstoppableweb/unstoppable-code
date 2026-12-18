@@ -308,7 +308,12 @@ export type DaemonChatTurnHandoff = (claimed: {
    */
   readonly liveShareQuote: string | null;
 }) => Promise<
-  'accepted' | 'accept_failed' | 'harness_unavailable' | 'outcome_unknown'
+  | 'accepted'
+  | 'accept_failed'
+  | 'harness_unavailable'
+  | 'outcome_unknown'
+  /** Z-AQ6: another run owns the chat's foreground; nothing was spent. */
+  | 'foreground_held'
 >;
 
 export interface DaemonChatTurnAttemptsOptions {
@@ -324,6 +329,14 @@ export interface DaemonChatTurnAttemptsOptions {
    * from the daemon queue's own turn ownership. Absent: nothing parks.
    */
   readonly wakeBlocker?: (
+    key: DaemonChatTurnAttemptKey,
+  ) => { readonly turnId: string } | undefined;
+  /**
+   * Z-AQ6: the foreground turn currently holding the chat (a live hand-off
+   * reservation or a published turn). Checked inside every rejection
+   * transaction so no failed launch overwrites another run's runtime.
+   */
+  readonly foregroundBlocker?: (
     key: DaemonChatTurnAttemptKey,
   ) => { readonly turnId: string } | undefined;
   /**
@@ -363,6 +376,8 @@ export interface DaemonChatTurnAttemptsOptions {
     chatId: string,
     messageId: string,
     outcome: 'failed' | 'cancelled',
+    /** Z-AQ6: another run owns the chat, so its runtime is not this end's. */
+    foregroundHeld?: boolean,
   ) => ChatMutationList;
   readonly now?: () => number;
 }
@@ -450,6 +465,19 @@ export function chatTurnLaunchIntentDigest(
   intent: CoreChatTurnLaunchIntent,
 ): string {
   return createHash('sha256').update(stableStringify(intent)).digest('hex');
+}
+
+/**
+ * CAN-9908: whether an unclaimed attempt's stored intent (its send's, the
+ * first press's) is not this launch's; an unreadable one never matches.
+ */
+function storedIntentMoved(
+  intent: Readonly<Record<string, unknown>> | undefined,
+  digest: string,
+): boolean {
+  if (intent === undefined) return false;
+  const stored = CoreChatTurnLaunchIntentSchema.safeParse(intent);
+  return !stored.success || chatTurnLaunchIntentDigest(stored.data) !== digest;
 }
 
 async function readAttempts(
@@ -730,6 +758,36 @@ export function createDaemonChatTurnAttempts(
     };
   };
 
+  /**
+   * Z-AQ6: whether another run owns the chat's foreground when a failed
+   * launch settles, checked inside the rejection transaction over the
+   * committed state so no failed launch overwrites the owning run's
+   * persisted `status` or `activeTurn`.
+   */
+  const foregroundOwnedByOther = (
+    current: Awaited<ReturnType<ChatStateV2Repository['getState']>>,
+    input: Pick<LaunchInput, 'scope' | 'chatId' | 'messageId'>,
+    record: ChatTurnLaunchAttemptRecord,
+    foregroundHeld?: boolean,
+  ): boolean => {
+    if (foregroundHeld) return true;
+    const runId = record.claim?.turnRunId;
+    const key: DaemonChatTurnAttemptKey = {
+      scope: input.scope,
+      chatId: input.chatId,
+      messageId: input.messageId,
+      eventNamespace: record.eventNamespace,
+      admissionGeneration: record.admissionGeneration,
+    };
+    const fg = options.foregroundBlocker?.(key);
+    if (fg && fg.turnId !== runId) return true;
+    const wake = options.wakeBlocker?.(key);
+    if (wake && wake.turnId !== runId) return true;
+    const rt = current.runtimeByChatId[input.chatId];
+    if (rt?.turn?.current && rt.turn.current.id !== runId) return true;
+    return rt?.status !== undefined && LIVE_STATUSES.has(rt.status);
+  };
+
   /** One serialized transaction over the record; undefined when it moved. */
   const transition = async (
     repository: ChatStateV2Repository,
@@ -738,6 +796,7 @@ export function createDaemonChatTurnAttempts(
       record: ChatTurnLaunchAttemptRecord,
     ) => Omit<ChatTurnLaunchAttemptRecord, 'revision'> | undefined,
     end?: 'failed' | 'cancelled',
+    foregroundHeld?: boolean,
   ): Promise<ChatTurnLaunchAttemptRecord | undefined> => {
     let staged: ChatTurnLaunchAttemptRecord | undefined;
     await repository.transactWith(
@@ -748,8 +807,20 @@ export function createDaemonChatTurnAttempts(
         const change = record && next(record);
         if (!view || !change) return [];
         staged = view.put(change);
+        const held =
+          end === 'failed'
+            ? foregroundOwnedByOther(current, input, record, foregroundHeld)
+            : foregroundHeld;
         return end
-          ? [...options.endTurn(current, input.chatId, input.messageId, end)]
+          ? [
+              ...options.endTurn(
+                current,
+                input.chatId,
+                input.messageId,
+                end,
+                held,
+              ),
+            ]
           : [];
       },
       {
@@ -784,6 +855,7 @@ export function createDaemonChatTurnAttempts(
         const rt = current.runtimeByChatId[key.chatId];
         if (
           options.wakeBlocker?.(key) ||
+          options.foregroundBlocker?.(key) ||
           rt?.turn?.current !== undefined ||
           (rt?.status !== undefined && LIVE_STATUSES.has(rt.status))
         ) {
@@ -939,6 +1011,7 @@ export function createDaemonChatTurnAttempts(
     input: LaunchInput,
     state: 'accepted' | 'accept_failed' | 'rejected',
     reason?: CoreChatTurnLaunchRefusal,
+    foregroundHeld?: boolean,
   ): Promise<DaemonChatTurnLaunchResult> => {
     const settled = await transition(
       repository,
@@ -948,6 +1021,7 @@ export function createDaemonChatTurnAttempts(
           ? { ...record, state, ...(reason && { reason }) }
           : undefined,
       state === 'rejected' ? 'failed' : undefined,
+      foregroundHeld,
     );
     if (settled && state === 'rejected') countRefused(reason);
     const record =
@@ -1001,6 +1075,11 @@ export function createDaemonChatTurnAttempts(
     }
     if (record.state === 'stopped')
       throw chatTurnLaunchRefused('stopped_before_handoff');
+    // CAN-9908: a replay whose settings moved never replaces the intent its
+    // send stored. Not intent_changed: nothing launched, and the desktop reads
+    // that as a turn already running under the first press.
+    if (storedIntentMoved(record.intent, digest))
+      throw chatTurnLaunchRefused('not_admitted');
     if (record.state !== 'admitted' || claimRace)
       throw chatTurnLaunchRefused('receipt_spent');
     const attempt = {
@@ -1047,7 +1126,9 @@ export function createDaemonChatTurnAttempts(
     // Gate 8: admitted -> claimed, once; the losing racer rereads.
     const turnRunId = randomUUID();
     const claimed = await transition(repository, input, (current) =>
-      current.state === 'admitted' && !current.claim
+      current.state === 'admitted' &&
+      !current.claim &&
+      !storedIntentMoved(current.intent, digest)
         ? {
             ...current,
             state: 'claimed',
@@ -1136,8 +1217,16 @@ export function createDaemonChatTurnAttempts(
           inFlight.delete(record.attemptRef);
           return disposition(current);
         }
-        return outcome === 'harness_unavailable'
-          ? await settle(repository, input, 'rejected', outcome)
+        // Z-AQ6: refused behind another run, it ends only its own message.
+        return outcome === 'harness_unavailable' ||
+          outcome === 'foreground_held'
+          ? await settle(
+              repository,
+              input,
+              'rejected',
+              'harness_unavailable',
+              outcome === 'foreground_held',
+            )
           : await settle(repository, input, outcome);
       });
     } finally {

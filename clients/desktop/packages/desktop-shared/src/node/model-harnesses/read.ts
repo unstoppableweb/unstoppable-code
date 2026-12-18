@@ -13,9 +13,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 /**
  * Reads the saved model harness overrides without writing anything
  * (CAN-9905). The core daemon is the file's one writer
- * (`core.model.harnessOverrides.replace`); the desktop CLI only reads.
- * Electron main takes them from the daemon's assignment snapshot (CAN-9909,
- * CAN-5092) and calls this only while the daemon cannot answer. A missing, unreadable, damaged or newer-version
+ * (`core.model.harnessOverrides.replace`); the desktop CLI reads through it
+ * (`core.model.harnessAssignments.overrides.get`, CAN-4706). Electron main
+ * takes them from the daemon's assignment snapshot (CAN-9909, CAN-5092) and
+ * calls this only while the daemon cannot answer. A missing, unreadable, damaged or newer-version
  * file reads as no overrides and is left as it is; entries that are not a
  * model id mapped to a known harness are left out. A change reads the file
  * again through the daemon, which refuses it while the file cannot be read,

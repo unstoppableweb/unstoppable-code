@@ -5,17 +5,25 @@ import {
 } from '@canopy/core-client';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import {
+  canopyCancelledError,
+  canopyDeadlineExceededError,
   CanopyOperationError,
   DAEMON_LEASE_REQUIRED_MESSAGE,
 } from '@canopy/core-runtime/runtime/errors';
-import { type PlatformOperatingSystem } from '@canopy/core-runtime';
+import type {
+  CanopyHandlerContext,
+  PlatformOperatingSystem,
+} from '@canopy/core-runtime';
 import { CORE_WORKSPACE_CONTEXT_CALLER_GRANTS } from '@canopy/core-runtime/node/workspace/daemon-workspace-context';
 import { DAEMON_WORKSPACE_ITEMS_PEER_GRANT } from '@canopy/core-runtime/node/workspace/daemon-workspace-items';
 import {
   decodeWorkspaceItemId,
   type CoreWorkspaceItemScope,
 } from '@canopy/core-runtime/node/workspace/workspace-item-ids';
-import type { CoreWorkspaceItemHandlers } from '@canopy/core-runtime/node/workspace/workspace-items';
+import type {
+  CoreWorkspaceItemHandlers,
+  CoreWorkspaceItemScopeHost,
+} from '@canopy/core-runtime/node/workspace/workspace-items';
 import {
   CanopyErrorPayloadSchema,
   CORE_WORKSPACE_ITEM_GRANTS,
@@ -33,6 +41,7 @@ import {
   type CoreWorkspaceItemImportResult,
   type CoreWorkspaceItemListParams,
   type CoreWorkspaceItemListResult,
+  type CoreWorkspaceItemUpsertParams,
 } from '@canopy/protocol/canopy-core';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import type { BackgroundServiceUnreachableReason } from '@canopy/desktop-shared/lib/background-service-status';
@@ -59,12 +68,18 @@ import { getElectronDaemonHealth } from './electron-daemon-health';
 
 /**
  * Electron main's daemon route for code-workspace attachment items
- * (`core.workspace.item.{get,list,import,delete}`) and workspace navigation
- * context (`core.workspace.context.{get,set,syncAccount,events}`) (CAN-9912).
+ * (`core.workspace.item.{get,list,import,delete}`), code-workspace notes and
+ * prompts (`core.workspace.item.{get,list,upsert,delete}`), and workspace
+ * navigation context (`core.workspace.context.{get,set,syncAccount,events}`)
+ * (CAN-9912).
  *
- * Notes and prompts (`workspace_notes`, `workspace_prompts`) always stay in
- * process (CAN-4735). Cowork, Bot, Workflow Assistant, app-managed, and
- * shared-container viewer scopes also stay in process. Unselected platforms,
+ * The daemon is the one writer of code-workspace notes and prompts
+ * (`workspace_notes`, `workspace_prompts`): every caller's request for one
+ * goes there, sent as main's own peer, and nothing falls back to process. A
+ * daemon that cannot take it refuses it as `unavailable`. Cowork and Bot notes
+ * and prompts stay in process (CAN-4735). For attachments, Cowork, Bot,
+ * Workflow Assistant, app-managed, and shared-container viewer scopes also
+ * stay in process. Unselected platforms,
  * attached non-peers and unadvertised operations keep their local paths.
  * For eligible window writes, a latch, unreachable daemon or missing lease
  * before dispatch means `unavailable` (CAN-9913). Eligible window attachment
@@ -167,6 +182,11 @@ export interface DaemonWorkspaceItemsClient {
     options?: CanopyClientInstructionOptions,
   ): Promise<CoreWorkspaceItemImportResult>;
   instruction(
+    name: 'core.workspace.item.upsert',
+    params: CoreWorkspaceItemUpsertParams,
+    options?: CanopyClientInstructionOptions,
+  ): Promise<CoreWorkspaceItem>;
+  instruction(
     name: 'core.workspace.item.delete',
     params: CoreWorkspaceItemDeleteParams,
     options?: CanopyClientInstructionOptions,
@@ -221,6 +241,11 @@ export interface DaemonWorkspaceItemsRouteDependencies {
   readonly failClosed?: boolean;
 }
 
+type TextItemWriteContext = Pick<
+  CanopyHandlerContext,
+  'metadata' | 'signal' | 'markDispatched'
+>;
+
 export interface DaemonWorkspaceItemsRoute {
   select(): boolean;
   getWorkspaceItem(
@@ -240,6 +265,25 @@ export interface DaemonWorkspaceItemsRoute {
     params: CoreWorkspaceItemDeleteParams,
     idempotencyKey: string | undefined,
     inProcess: () => Promise<CoreWorkspaceItemDeleteResult>,
+  ): Promise<CoreWorkspaceItemDeleteResult>;
+  /** A code-workspace note or prompt `get`, on the daemon only. */
+  getTextItem(params: CoreWorkspaceItemGetParams): Promise<CoreWorkspaceItem>;
+  /** A code-workspace notes or prompts `list`, on the daemon only. */
+  listTextItems(
+    params: CoreWorkspaceItemListParams,
+  ): Promise<CoreWorkspaceItemListResult>;
+  /**
+   * A code-workspace note or prompt `upsert`, on the daemon only. A call
+   * whose `signal` aborts before the send is never sent.
+   */
+  upsertTextItem(
+    params: CoreWorkspaceItemUpsertParams,
+    context: TextItemWriteContext,
+  ): Promise<CoreWorkspaceItem>;
+  /** A code-workspace note or prompt `delete`, on the daemon only; as `upsertTextItem`. */
+  deleteTextItem(
+    params: CoreWorkspaceItemDeleteParams,
+    context: TextItemWriteContext,
   ): Promise<CoreWorkspaceItemDeleteResult>;
   getWorkspaceContext(
     inProcess: () => Promise<CoreWorkspaceContextSnapshot>,
@@ -265,6 +309,7 @@ const ITEM_GET = 'core.workspace.item.get';
 const CONTEXT_SYNC_ACCOUNT = 'core.workspace.context.syncAccount';
 const ITEM_LIST = 'core.workspace.item.list';
 const ITEM_IMPORT = 'core.workspace.item.import';
+const ITEM_UPSERT = 'core.workspace.item.upsert';
 const ITEM_DELETE = 'core.workspace.item.delete';
 const SAME_IDEMPOTENCY_KEY = 'same_idempotency_key';
 const UNAVAILABLE = 'unavailable';
@@ -375,6 +420,25 @@ function mayHaveCompletedImport(
       'The attachment import may have completed. Check the worktree attachments before trying again.',
     ...(idempotencyKey !== undefined ? { details: { idempotencyKey } } : {}),
     retry: { kind: SAME_IDEMPOTENCY_KEY },
+  });
+}
+
+/**
+ * A code-workspace note or prompt the daemon could not take. Main is not its
+ * writer, so there is nothing to fall back to: a write that may have been
+ * sent is retried with its key, a read is simply retried (CAN-9912).
+ */
+function textItemUnavailable(
+  idempotencyKey: string | undefined,
+): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: UNAVAILABLE,
+    message: 'The background service is unavailable. Try again.',
+    ...(idempotencyKey !== undefined ? { details: { idempotencyKey } } : {}),
+    retry: {
+      kind:
+        idempotencyKey === undefined ? 'same_request' : SAME_IDEMPOTENCY_KEY,
+    },
   });
 }
 
@@ -768,6 +832,92 @@ export function createDaemonWorkspaceItemsRoute(
     );
   }
 
+  /**
+   * A code-workspace note or prompt on the daemon. Its in-process path is a
+   * refusal, so no outage, older daemon or attached-only desktop can make
+   * main write the store (CAN-9912).
+   */
+  function runTextItem<Result>(
+    send: (client: DaemonWorkspaceItemsClient) => Promise<Result>,
+    operation: string,
+    idempotencyKey: string | undefined,
+    write: boolean,
+  ): Promise<Result> {
+    const refuse = (): Promise<Result> =>
+      Promise.reject(textItemUnavailable(idempotencyKey));
+    return runOnDaemon(send, refuse, {
+      operations: [operation],
+      allowEvictedLease: !write,
+      ...(write ? { itemWrite: { idempotencyKey } } : { itemRead: true }),
+    });
+  }
+
+  function getTextItem(
+    params: CoreWorkspaceItemGetParams,
+  ): Promise<CoreWorkspaceItem> {
+    return runTextItem(
+      (client) => client.query(ITEM_GET, params),
+      ITEM_GET,
+      undefined,
+      false,
+    );
+  }
+
+  function listTextItems(
+    params: CoreWorkspaceItemListParams,
+  ): Promise<CoreWorkspaceItemListResult> {
+    return runTextItem(
+      (client) => client.query(ITEM_LIST, params),
+      ITEM_LIST,
+      undefined,
+      false,
+    );
+  }
+
+  // Session acquisition can outlast the deadline timer. Only the client
+  // knows when its own pre-send checks have passed.
+  function textWriteOptions(
+    context: TextItemWriteContext,
+  ): CanopyClientInstructionOptions {
+    const { idempotencyKey, deadlineAt } = context.metadata;
+    if (context.signal.aborted) throw canopyCancelledError();
+    if (deadlineAt !== undefined && Date.parse(deadlineAt) <= Date.now())
+      throw canopyDeadlineExceededError();
+    return {
+      signal: context.signal,
+      markDispatched: context.markDispatched,
+      ...(deadlineAt === undefined
+        ? writeOptions(idempotencyKey)
+        : { metadata: { idempotencyKey, deadlineAt } }),
+    };
+  }
+
+  function upsertTextItem(
+    params: CoreWorkspaceItemUpsertParams,
+    context: TextItemWriteContext,
+  ): Promise<CoreWorkspaceItem> {
+    return runTextItem(
+      (client) =>
+        client.instruction(ITEM_UPSERT, params, textWriteOptions(context)),
+      ITEM_UPSERT,
+      context.metadata.idempotencyKey,
+      true,
+    );
+  }
+
+  function deleteTextItem(
+    params: CoreWorkspaceItemDeleteParams,
+    context: TextItemWriteContext,
+  ): Promise<CoreWorkspaceItemDeleteResult> {
+    return runTextItem(
+      (client) =>
+        client.instruction(ITEM_DELETE, params, textWriteOptions(context)),
+      ITEM_DELETE,
+      context.metadata.idempotencyKey,
+      true,
+    );
+  }
+
   function getWorkspaceContext(
     inProcess: () => Promise<CoreWorkspaceContextSnapshot>,
   ): Promise<CoreWorkspaceContextSnapshot> {
@@ -910,6 +1060,10 @@ export function createDaemonWorkspaceItemsRoute(
     listWorkspaceItems,
     importWorkspaceItems,
     deleteWorkspaceItem,
+    getTextItem,
+    listTextItems,
+    upsertTextItem,
+    deleteTextItem,
     getWorkspaceContext,
     setWorkspaceContext,
     syncWorkspaceContextAccount,
@@ -922,66 +1076,78 @@ export function createDaemonWorkspaceItemsRoute(
 // Production: main's own windows' attachment writes fail closed (CAN-9913).
 const defaultRoute = createDaemonWorkspaceItemsRoute({ failClosed: true });
 
-/** Route an attachment `core.workspace.item.get` to the daemon when eligible. */
-export function getWorkspaceItemInDaemon(
-  params: CoreWorkspaceItemGetParams,
-  inProcess: () => Promise<CoreWorkspaceItem>,
-): Promise<CoreWorkspaceItem> {
-  return defaultRoute.getWorkspaceItem(params, inProcess);
+/** Whether an item kind is a note or prompt. */
+function isTextItemKind(kind: string): kind is 'note' | 'prompt' {
+  return kind === 'note' || kind === 'prompt';
 }
 
-/** Route an attachment-only `core.workspace.item.list` to the daemon when eligible. */
-export function listWorkspaceItemsInDaemon(
-  params: CoreWorkspaceItemListParams,
-  inProcess: () => Promise<CoreWorkspaceItemListResult>,
-): Promise<CoreWorkspaceItemListResult> {
-  return defaultRoute.listWorkspaceItems(params, inProcess);
-}
-
-/** Route a portable (`inline` / `item`) attachment `core.workspace.item.import` to the daemon. */
-export function importWorkspaceItemsInDaemon(
-  params: CoreWorkspaceItemImportParams,
-  idempotencyKey: string | undefined,
-  inProcess: () => Promise<CoreWorkspaceItemImportResult>,
-): Promise<CoreWorkspaceItemImportResult> {
-  return defaultRoute.importWorkspaceItems(params, idempotencyKey, inProcess);
-}
-
-/** Route an attachment `core.workspace.item.delete` to the daemon when eligible. */
-export function deleteWorkspaceItemInDaemon(
-  params: CoreWorkspaceItemDeleteParams,
-  idempotencyKey: string | undefined,
-  inProcess: () => Promise<CoreWorkspaceItemDeleteResult>,
-): Promise<CoreWorkspaceItemDeleteResult> {
-  return defaultRoute.deleteWorkspaceItem(params, idempotencyKey, inProcess);
+/**
+ * Whether a scope is a code workspace's own notes and prompts store, which
+ * the daemon alone serves: workspace level, and classified `code` by the
+ * same scope host the in-process handlers use. An ID the host rejects is
+ * left to the handlers, which refuse it before reading anything.
+ */
+function isCodeTextItemScope(
+  scopes: CoreWorkspaceItemScopeHost,
+  scope: CoreWorkspaceItemScope,
+): boolean {
+  if (scope.worktreeId !== null) return false;
+  try {
+    return scopes.classify(scope) === 'code';
+  } catch {
+    return false;
+  }
 }
 
 /**
  * Wrap the desktop `core.workspace.item.*` handlers so eligible local desktop
- * attachment operations route to the daemon while notes and prompts remain in
- * process (CAN-4735).
+ * attachment operations route to the daemon, and every caller's
+ * code-workspace note and prompt operations run on the daemon alone; Cowork
+ * and Bot notes and prompts stay in process (CAN-4735). The caller's grants
+ * were checked by the dispatcher before the handler runs.
  */
 export function withDaemonWorkspaceItems(
   handlers: CoreWorkspaceItemHandlers,
+  scopes: CoreWorkspaceItemScopeHost,
+  route: DaemonWorkspaceItemsRoute = defaultRoute,
 ): CoreWorkspaceItemHandlers {
   const inProcessGet = handlers.queries[ITEM_GET];
   const inProcessList = handlers.queries[ITEM_LIST];
   const inProcessImport = handlers.instructions[ITEM_IMPORT];
+  const inProcessUpsert = handlers.instructions[ITEM_UPSERT];
   const inProcessDelete = handlers.instructions[ITEM_DELETE];
+  const textItemId = (itemId: string): boolean => {
+    const decoded = decodeWorkspaceItemId(itemId);
+    return (
+      decoded !== null &&
+      isTextItemKind(decoded.kind) &&
+      isCodeTextItemScope(scopes, decoded)
+    );
+  };
   return {
     queries: {
-      [ITEM_GET]: (params, context) =>
-        isDaemonRoutableCaller(context?.caller)
-          ? getWorkspaceItemInDaemon(params, async () =>
+      [ITEM_GET]: (params, context) => {
+        if (textItemId(params.itemId)) return route.getTextItem(params);
+        return isDaemonRoutableCaller(context?.caller)
+          ? route.getWorkspaceItem(params, async () =>
               inProcessGet(params, context),
             )
-          : inProcessGet(params, context),
-      [ITEM_LIST]: (params, context) =>
-        isDaemonRoutableCaller(context?.caller)
-          ? listWorkspaceItemsInDaemon(params, async () =>
+          : inProcessGet(params, context);
+      },
+      [ITEM_LIST]: (params, context) => {
+        // A workspace-level code scope holds no attachments, so the daemon
+        // answers a list that also names `attachment` exactly as main would.
+        if (
+          params.kinds.some(isTextItemKind) &&
+          isCodeTextItemScope(scopes, params)
+        )
+          return route.listTextItems(params);
+        return isDaemonRoutableCaller(context?.caller)
+          ? route.listWorkspaceItems(params, async () =>
               inProcessList(params, context),
             )
-          : inProcessList(params, context),
+          : inProcessList(params, context);
+      },
     },
     instructions: {
       [ITEM_IMPORT]: (params, context) => {
@@ -998,22 +1164,27 @@ export function withDaemonWorkspaceItems(
           }
           return inProcessImport(params, context);
         }
-        return importWorkspaceItemsInDaemon(
+        return route.importWorkspaceItems(
           params,
           context?.metadata.idempotencyKey,
           async () => inProcessImport(params, context),
         );
       },
-      'core.workspace.item.upsert':
-        handlers.instructions['core.workspace.item.upsert'],
-      [ITEM_DELETE]: (params, context) =>
-        isDaemonRoutableCaller(context?.caller)
-          ? deleteWorkspaceItemInDaemon(
+      [ITEM_UPSERT]: (params, context) =>
+        isTextItemKind(params.kind) && isCodeTextItemScope(scopes, params)
+          ? route.upsertTextItem(params, context)
+          : inProcessUpsert(params, context),
+      [ITEM_DELETE]: (params, context) => {
+        if (textItemId(params.itemId))
+          return route.deleteTextItem(params, context);
+        return isDaemonRoutableCaller(context?.caller)
+          ? route.deleteWorkspaceItem(
               params,
               context?.metadata.idempotencyKey,
               async () => inProcessDelete(params, context),
             )
-          : inProcessDelete(params, context),
+          : inProcessDelete(params, context);
+      },
     },
   };
 }

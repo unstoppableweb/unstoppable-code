@@ -8,11 +8,11 @@ import {
   type OperationServicePort,
 } from '../operations/service';
 
-import {
-  OperationLedgerRefusedError,
-  type OperationReceiptInput,
-  type OperationReceiptLookup,
-} from '../operations/ledger';
+import { OperationLedgerRefusedError } from '../operations/ledger/errors';
+import type {
+  OperationReceiptInput,
+  OperationReceiptLookup,
+} from '../operations/ledger/ledger';
 
 type ExistingHookChatClaim = Extract<
   HookChatClaim,

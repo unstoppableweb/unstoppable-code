@@ -22,6 +22,7 @@ import {
   CoreChatLifecycleResultSchema,
   CoreChatUpdateParamsSchema,
 } from '@canopy/protocol/canopy-core';
+import { CHAT_SEND_STEERED_REASON } from '@canopy/protocol/remote-control/shell/input-delivery';
 import { listFileTreeRoots } from '../../services/files-service';
 import {
   canopyUnavailableError,
@@ -5456,6 +5457,18 @@ describe('main chat send under the daemon route launches through core.chat.turn.
         chatId: 'chat-1',
         messageId: 'm-1',
         text: 'hello',
+        // CAN-9908: the frozen intent rides the send, so a queued send the
+        // launch never claims still carries it.
+        launchIntent: {
+          cwdRootId: 'root-a',
+          model: {
+            selectedModelId: 'claude-sonnet',
+            thinkingLevel: 'high',
+            speed: null,
+            contextWindow: null,
+          },
+          approval: { mode: 'auto', policyRevision: 3 },
+        },
       },
       {
         caller: windowCaller,
@@ -5474,6 +5487,10 @@ describe('main chat send under the daemon route launches through core.chat.turn.
       revision: 1,
       _meta: { idempotencyKey: params.launchRequestId },
     });
+    // The launch claims under the very intent the send stored.
+    expect((h.launch.mock.calls[0] as [{ intent: unknown }])[0].intent).toEqual(
+      (h.send.mock.calls[0] as [{ launchIntent: unknown }])[0].launchIntent,
+    );
 
     // Near miss: a send answered without a receipt refuses typed, and
     // nothing launches or runs in process.
@@ -5622,6 +5639,142 @@ describe('main chat send under the daemon route launches through core.chat.turn.
     await expect(
       refusal(send(composer('m-10b'), first.deps)),
     ).resolves.toMatchObject({ details: { reason: 'intent_changed' } });
+    // CAN-9908: a replay whose first press never launched (the daemon keeps
+    // the stored intent, not_admitted) says the turn did not start.
+    const unlaunched = harness({
+      launched: () =>
+        Promise.reject(
+          new CanopyOperationError({
+            kind: 'failed_precondition',
+            code: 'core.chat.turn.launch.refused',
+            message: 'not admitted',
+            details: { reason: 'not_admitted' },
+            retry: { kind: 'never' },
+          }),
+        ),
+      sent: (p) => ({
+        commandId: 'c',
+        revision: 1,
+        outcome: 'already_applied',
+        messageId: p.messageId,
+        launchReceipt: receipt,
+      }),
+    });
+    await expect(
+      refusal(send(composer('m-10c'), unlaunched.deps)),
+    ).resolves.toMatchObject({ details: { reason: 'not_admitted' } });
+  });
+
+  it('a send a steer took answers already_accepted on the daemon evidence (its replay names the steer), and a real Stop, an evicted attempt or a gone send stays a refusal (CAN-9908)', async () => {
+    const send = await route();
+    // [outcome, carries a launch receipt, names the steer]
+    type Answer = readonly [string, boolean, boolean];
+    // Each send answers in turn: the press, then the evidence replay.
+    const sends = (
+      ...answers: Answer[]
+    ): ((p: { messageId: string }) => unknown) => {
+      let call = 0;
+      return (p) => {
+        const [outcome, withReceipt, steered] = answers[
+          Math.min(call++, answers.length - 1)
+        ] ?? ['applied', true, false];
+        return {
+          commandId: 'c',
+          revision: 1,
+          outcome,
+          messageId: p.messageId,
+          ...(withReceipt && { launchReceipt: receipt }),
+          ...(steered && { reason: CHAT_SEND_STEERED_REASON }),
+        };
+      };
+    };
+    const refusedWith =
+      (reason: string): (() => Promise<unknown>) =>
+      () =>
+        Promise.reject(
+          new CanopyOperationError({
+            kind: 'failed_precondition',
+            code: 'core.chat.turn.launch.refused',
+            message: reason,
+            details: { reason },
+            retry: { kind: 'never' },
+          }),
+        );
+    const stopped = (): Promise<unknown> =>
+      Promise.resolve({
+        disposition: 'stopped',
+        reason: 'stopped_before_handoff',
+        ...binding,
+      });
+    // Taken before the replay: it names the steer, nothing launches.
+    const taken = harness({ sent: sends(['already_applied', false, true]) });
+    await expect(send(composer('m-12'), taken.deps)).resolves.toEqual({
+      disposition: 'already_accepted',
+    });
+    expect(taken.launch).not.toHaveBeenCalled();
+    expect(taken.send).toHaveBeenCalledTimes(1);
+    // Taken while the replay's launch ran, or before a first send's launch
+    // claimed it: the launch fails or stops, and the replay names the steer.
+    for (const [id, launched, first] of [
+      ['m-12b', refusedWith('stopped_before_handoff'), 'already_applied'],
+      ['m-12c', refusedWith('not_admitted'), 'already_applied'],
+      ['m-12d', stopped, 'applied'],
+    ] as const)
+      await expect(
+        send(
+          composer(id),
+          harness({
+            launched,
+            sent: sends([first, true, false], ['already_applied', false, true]),
+          }).deps,
+        ),
+      ).resolves.toEqual({ disposition: 'already_accepted' });
+    // Near misses stay refusals: a real Stop keeps its receipt; an evicted
+    // attempt's replay, a gone send or one not saved has no receipt to
+    // launch, so nothing is sent again.
+    await expect(
+      refusal(
+        send(
+          composer('m-12e'),
+          harness({
+            launched: stopped,
+            sent: sends(['already_applied', true, false]),
+          }).deps,
+        ),
+      ),
+    ).resolves.toMatchObject({ details: { reason: 'stopped_before_handoff' } });
+    for (const [id, outcome] of [
+      ['m-12f', 'already_applied'],
+      ['m-12g', 'not_found'],
+      ['m-12h', 'rejected'],
+    ] as const) {
+      const h = harness({
+        sent: sends([outcome, false, false], ['applied', true, false]),
+      });
+      await expect(send(composer(id), h.deps)).rejects.toBeInstanceOf(
+        CanopyOperationError,
+      );
+      expect(h.send).toHaveBeenCalledTimes(1);
+    }
+    // A steer still in flight: the evidence replay's unknown outcome stands
+    // (never the launch's stop as a refusal).
+    const unconfirmed = new CanopyOperationError({
+      kind: 'unavailable',
+      message: 'A steer has not confirmed this message yet.',
+      retry: { kind: 'never' },
+    });
+    const press = sends(['applied', true, false]);
+    let presses = 0;
+    await expect(
+      send(
+        composer('m-12i'),
+        harness({
+          launched: stopped,
+          sent: (p) =>
+            presses++ === 0 ? press(p) : Promise.reject(unconfirmed),
+        }).deps,
+      ),
+    ).rejects.toBe(unconfirmed);
   });
 
   it('a cwd that does not resolve refuses cwd_unbound before any read or send', async () => {

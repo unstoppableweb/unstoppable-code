@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import {
   W5_RECORD_PORT_GRANTS,
   type W5RecordPortTransport,
-} from '@canopy/core-runtime/node/w5/record-port';
+} from '@canopy/core-runtime/node/w5/record-port/contract';
 import {
   w5RecordPortTransportOver,
   type W5RecordPortClient,

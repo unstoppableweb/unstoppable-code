@@ -6,6 +6,7 @@ import {
   type GitWriteHost,
 } from '@canopy/core-platform';
 import { createGitReadHost } from '@canopy/core-platform/git-read/host';
+import type { UserEnvironmentPort } from '@canopy/core-platform/user-environment';
 import { createGitWriteHost } from '@canopy/core-platform/git-write/host';
 import type {
   PlatformOperatingSystem,
@@ -44,6 +45,16 @@ export interface DaemonDirectoryInputsOptions {
    * environment replaces it for that read only (CAN-5496).
    */
   readonly environment: Readonly<Record<string, string | undefined>>;
+  /**
+   * The daemon's user-environment resolver (CAN-10348). On macOS and Linux a
+   * repository read without a forwarded environment runs with the startup
+   * environment and the user's PATH from it, as main's Git did, so helpers
+   * and filters installed outside the system PATH (Homebrew git-lfs) run.
+   * Only PATH: the resolver never captures other variables ([SEC]
+   * capture.ts), and the startup environment keeps no GIT_* key
+   * (supervision/child.ts). Windows is unchanged.
+   */
+  readonly userEnvironment?: Pick<UserEnvironmentPort, 'snapshot'>;
   /** Test seam: replaces the Git read host, which is then never created. */
   readonly git?: GitIgnoreHostPort;
   /** With `git`: the repository reads; absent, every read is unavailable. */
@@ -106,9 +117,36 @@ const UNAVAILABLE_REPOSITORY: GitRepositoryReadPort = Object.freeze({
     Promise.reject(new GitRepositoryReadError('git_unavailable')),
 });
 
+/** A repository read's environment when the caller forwards none (CAN-10348). */
+function defaultRepositoryEnvironment(
+  options: Pick<
+    DaemonDirectoryInputsOptions,
+    'os' | 'environment' | 'userEnvironment'
+  >,
+): (() => Readonly<Record<string, string>>) | undefined {
+  const { userEnvironment } = options;
+  if (options.os === 'win32' || userEnvironment === undefined) return undefined;
+  const startup = Object.fromEntries(
+    Object.entries(options.environment).flatMap(([key, value]) =>
+      value === undefined ? [] : [[key, value]],
+    ),
+  );
+  return () => {
+    const user = userEnvironment.snapshot();
+    // Until a login-shell capture lands (pending or failed), the resolver's
+    // synthesized default would reorder PATH: keep the startup one.
+    return Object.freeze(
+      user.status.source === 'login_shell'
+        ? { ...startup, PATH: user.path.join(':') }
+        : startup,
+    );
+  };
+}
+
 function repositoryReader(
   port: GitRepositoryReadPort,
   preferences: DirectoryReadPreferenceSource,
+  defaultEnvironment?: () => Readonly<Record<string, string>>,
 ): GitRepositoryReader {
   const readSavedExecutablePath = async (
     signal: AbortSignal,
@@ -116,7 +154,7 @@ function repositoryReader(
     (await preferences.read(signal)).preferences.gitExecutablePath;
   const readRepositoryBytes = port.readRepositoryBytes;
   const reader: GitRepositoryReader = {
-    read: (read, cwd, { signal, environment }) =>
+    read: (read, cwd, { signal, environment = defaultEnvironment?.() }) =>
       port.readRepository({
         cwd,
         read,
@@ -126,7 +164,11 @@ function repositoryReader(
       }),
     ...(readRepositoryBytes
       ? {
-          readBlob: (read, cwd, { signal, environment }) =>
+          readBlob: (
+            read,
+            cwd,
+            { signal, environment = defaultEnvironment?.() },
+          ) =>
             readRepositoryBytes({
               cwd,
               read,
@@ -185,6 +227,7 @@ export function createDaemonDirectoryInputs(
     canonicalDataRoot,
     paths: { join, isAbsolute },
   });
+  const defaultEnvironment = defaultRepositoryEnvironment(options);
   const inputs = (git: GitIgnoreHostPort): ReadOnlyDirectoryInputs =>
     createReadOnlyDirectoryInputs({
       preferences,
@@ -197,6 +240,7 @@ export function createDaemonDirectoryInputs(
       git: repositoryReader(
         options.repository ?? UNAVAILABLE_REPOSITORY,
         preferences,
+        defaultEnvironment,
       ),
       writes: UNAVAILABLE_WRITES,
       services: [],
@@ -246,7 +290,7 @@ export function createDaemonDirectoryInputs(
   };
   return {
     directoryInputs: inputs(host.port),
-    git: repositoryReader(host.repository, preferences),
+    git: repositoryReader(host.repository, preferences, defaultEnvironment),
     writes: writeHost.port,
     // One phase-5 stop: started writes end, none killed (Q11), then reads.
     services: [gitReadService(host, close, () => unconfirmed)],

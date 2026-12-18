@@ -531,6 +531,9 @@ interface ReplayEntry<Result> {
   finish: (() => Promise<Result>) | null;
 }
 
+/** A partial write whose failure must replay without repeating the effect. */
+export class WorkspaceItemAppliedError extends CanopyOperationError {}
+
 /** The in-memory replay rule shared by the item instructions. */
 export function createWorkspaceItemReplayCache<Result>(
   limit = CORE_WORKSPACE_ITEM_REPLAY_LIMIT,
@@ -542,7 +545,8 @@ export function createWorkspaceItemReplayCache<Result>(
     result: Promise<Result>,
   ): Promise<Result> => {
     entry.result = result;
-    result.catch(() => {
+    result.catch((error: unknown) => {
+      if (error instanceof WorkspaceItemAppliedError) return;
       if (entries.get(key) !== entry || entry.result !== result) return;
       if (entry.finish) entry.result = null;
       else entries.delete(key);

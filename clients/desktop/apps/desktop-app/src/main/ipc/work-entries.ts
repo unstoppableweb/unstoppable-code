@@ -1,4 +1,7 @@
-import { isRemoteBridgeSender } from '../remote-control/host/bridge-window';
+import {
+  isRemoteBridgeSender,
+  listGoneRemoteBridgeIds,
+} from '../remote-control/host/bridge-window';
 import { randomUUID } from 'node:crypto';
 import {
   IPC_CHANNELS,
@@ -26,6 +29,12 @@ import {
   listWorkEntries,
   onWorkEntryListChanged,
 } from '../lib/cowork-work-entries';
+import {
+  listWorkEntryRowsOnDaemon,
+  reorderWorkEntriesOnDaemon,
+  updateWorkEntryPinOnDaemon,
+} from '../canopy-runtime/daemon-work-entry-route';
+import { afterWorkEntryUpdate } from '../canopy-runtime/core-work-entry-adapter';
 import { validateId } from '../lib/validation';
 import { assertBotAdmitsNewTask } from '../bots/bot-chat-scope';
 import { assertWritableScope } from '../lib/read-only-scope';
@@ -75,10 +84,13 @@ async function deleteWorkEntryThroughRuntime(
 
 /**
  * `work-entries:update` on the desktop dispatcher (CAN-4727). The checks run
- * first, in the direct path's order, so every refusal keeps its message.
+ * first, in the direct path's order, so every refusal keeps its message. A
+ * local window's pin alone is core-daemon's (CAN-9912 L6 W5); a title or
+ * status keeps main's runtime-start reservation and archive lock.
  */
 async function updateWorkEntryThroughRuntime(
   request: CoworkWorkEntryUpdateRequest,
+  local: boolean,
 ): Promise<void> {
   const workspaceId = assertWorkEntryWorkspace(request.projectId);
   validateId(request.entryId, 'entryId');
@@ -92,6 +104,18 @@ async function updateWorkEntryThroughRuntime(
   if (request.pinned !== undefined && typeof request.pinned !== 'boolean') {
     throw new Error('Invalid work entry pinned state');
   }
+  if (
+    local &&
+    request.pinned !== undefined &&
+    request.title === undefined &&
+    request.status === undefined &&
+    (await updateWorkEntryPinOnDaemon(
+      workspaceId,
+      request.entryId,
+      request.pinned,
+    ))
+  )
+    return afterWorkEntryUpdate(workspaceId, request.entryId);
   await preserveRuntimeCauseError(
     getActiveDesktopRuntime().instruction(
       'core.workEntry.update',
@@ -157,11 +181,19 @@ export function registerWorkEntryHandlers(): void {
   );
   registerIpcHandler<[CoworkWorkEntryListRequest], CoworkWorkEntryListResponse>(
     IPC_CHANNELS.workEntriesList,
-    async (_event, request) => {
+    async (event, request) => {
       const workspaceId = assertWorkEntryWorkspace(request.projectId);
+      // A local window's rows come from core-daemon when it answers (CAN-9912
+      // L6 W5); a paired remote window keeps the in-process read (CAN-8398).
+      const daemonRows = isRemoteBridgeSender(event.sender)
+        ? null
+        : await listWorkEntryRowsOnDaemon(workspaceId);
       // Live session lookup injected here (not statically imported by the
       // registry lib) so hasActiveChat reflects in-flight turns at list time.
-      const entries = await listWorkEntries(workspaceId, { getActiveChatIds });
+      const entries = await listWorkEntries(workspaceId, {
+        getActiveChatIds,
+        ...(daemonRows && { rows: daemonRows.entries }),
+      });
       return {
         entries:
           workspaceId === APP_ADVISOR_PROJECT_ID
@@ -189,15 +221,28 @@ export function registerWorkEntryHandlers(): void {
 
   registerIpcHandler<[CoworkWorkEntryUpdateRequest], void>(
     IPC_CHANNELS.workEntriesUpdate,
-    async (_event, request) => updateWorkEntryThroughRuntime(request),
+    async (event, request) =>
+      updateWorkEntryThroughRuntime(
+        request,
+        // A bridge torn down after the call was queued is still no local
+        // window: its pin keeps the in-process dispatcher.
+        !isRemoteBridgeSender(event.sender) &&
+          !listGoneRemoteBridgeIds().includes(event.sender.id),
+      ),
   );
 
   registerIpcHandler<[CoworkWorkEntryReorderRequest], void>(
     IPC_CHANNELS.workEntriesReorder,
-    async (_event, request) => {
+    async (event, request) => {
       const workspaceId = assertWorkEntryWorkspace(request.projectId);
       assertReorderableEntryIds(request.entryIds);
       request.entryIds.forEach((entryId) => validateId(entryId, 'entryId'));
+      // A local window's reorder is decided by core-daemon (CAN-9912 L6 W5);
+      // a paired remote window keeps the in-process path (CAN-8398).
+      if (!isRemoteBridgeSender(event.sender)) {
+        if (await reorderWorkEntriesOnDaemon(workspaceId, request.entryIds))
+          return;
+      }
       await preserveRuntimeCauseError(
         getActiveDesktopRuntime().instruction(
           'core.workEntry.reorder',

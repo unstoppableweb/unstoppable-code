@@ -240,6 +240,10 @@ export function createWorkerGitRepoShadowHandlers(
       ),
     'worker.git.checkout.repoShadow.reconcile': async (params, context) => {
       assertCaller(context);
+      // An ended call starts no refresh or reap. A reap already under way
+      // runs to its bound; each removal is whole and changes no referenced
+      // shadow.
+      if (context.signal.aborted) throw canopyCancelledError();
       if (params.reason === 'baselineRead') {
         managerOf(host).refreshSources();
         return { reapedShadowKeys: [] };

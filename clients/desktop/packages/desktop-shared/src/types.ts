@@ -13,7 +13,6 @@ import type {
 } from '@canopy/protocol/messaging-channels';
 import type { WorkflowProvenanceLog } from '@canopy/protocol/pipelines';
 import type { RoutedBotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
-import type { StoredBotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
 import type {
   LiveShareOwnerCommentRequest,
   LiveShareOwnerCommentResult,
@@ -223,7 +222,6 @@ import type {
   AgentModelConfig,
   AiGatewayModelEntry,
   AppAdvisorInlineWatcherSetup,
-  AppAdvisorPipelineTerminalStatus,
   AppAdvisorWatcherDestination,
   ChatTabPluginSelections,
   GatewayRouteEntry,
@@ -440,7 +438,6 @@ import type {
   AgentActionResponse,
   AgentJson,
   AgentWatcherSetupTool,
-  AgentWatcherTriggerType,
 } from '@canopy/agent-actions';
 import type {
   SidebarItemGroupCreationOptions,
@@ -670,10 +667,6 @@ import type {
   MemorySyncState,
 } from './types/memory-sync';
 import type {
-  LocalWatcherTarget,
-  LocalWatcherRuntimeState,
-} from './types/local-watchers';
-import type {
   CanopyOrgBillingState,
   CanopyOrgEnforcedSettings,
   CanopyServerAccountInfo as ProtocolCanopyServerAccountInfo,
@@ -814,30 +807,31 @@ import type {
   TurnDiffData,
   TurnDiffTreeRef,
 } from './types/activity-panel';
+import type { GitHubApi, PrStatusData, WorktreePrStatus } from './types/github';
 import type {
-  GitHubApi,
-  PrMergeQueueCursor,
-  PrMergeQueuePendingExit,
-  PrStatusData,
-  WorktreePrStatus,
-} from './types/github';
-import type {
-  GitHubPullRequestNotificationSelection,
-  GitHubPullRequestSnapshot,
-  GitHubPullRequestTarget,
-  GitHubPullRequestWatcherEvent,
-  GitHubWatchItem,
-  GitHubWorkflowDefinitionGraph,
   GitHubWorkflowJobConclusion,
-  GitHubWorkflowJobSnapshot,
   GitHubWorkflowRunConclusion,
   GitHubWorkflowRunIntermediateStatus,
-  GitHubWorkflowRunSnapshot,
-  GitHubWorkflowRunTransition,
-  GitHubWorkflowRunWatchProgress,
-  GitHubWorkflowWatcherEvent,
-  GitHubPullRequestWatchProgress,
 } from './types/github-watchers';
+import type {
+  AppAdvisorWatcherStatus,
+  AppAdvisorWatcherSummary,
+  AppAdvisorWatcherTarget,
+  AppAdvisorWatcherTriggerType,
+} from '@canopy/protocol/app-advisor-watchers/watchers';
+
+export type {
+  AppAdvisorAutomationRunRuntimeState,
+  AppAdvisorGitHubPullRequestWatcherRuntimeState,
+  AppAdvisorGitHubWatcherRuntimeState,
+  AppAdvisorWatcher,
+  AppAdvisorWatcherOwnerDelegate,
+  AppAdvisorWatcherRuntimeState,
+  AppAdvisorWatcherStatus,
+  AppAdvisorWatcherSummary,
+  AppAdvisorWatcherTarget,
+  AppAdvisorWatcherTriggerType,
+} from '@canopy/protocol/app-advisor-watchers/watchers';
 import type {
   AgentAuditLinkTarget,
   ObservabilityApi,
@@ -888,7 +882,6 @@ import type {
   HookAction,
   HookInputMap,
   HookOverrides,
-  HookScope,
   HookTriggerName,
 } from './hooks';
 import type {
@@ -5164,6 +5157,8 @@ export type CreateWorkspaceWorktreeResponse =
       trackedRepoBaseBranches?: Record<string, string>;
       needsRepair?: false;
       repairIssues?: undefined;
+      /** CAN-10290 S2b: see {@link CreateWorktreeResponse.botHold}. */
+      botHold?: true;
       /**
        * Set to `'git-pending'` when Phase A persisted the worktree and Phase B
        * (git operations) is running in the background. Renderer should mark
@@ -7491,6 +7486,11 @@ export interface CreateWorktreeResponse {
   displayName: string;
   branchName: string;
   /**
+   * CAN-10290 S2b: a Bot's relayed create that waits at its work limit with
+   * no first message yet. The window then sends no prompt: main holds it.
+   */
+  botHold?: true;
+  /**
    * Canonical WorktreeData.createdAt persisted during Phase A. Deferred Phase B
    * uses this as its freshness token, so renderer persistence must preserve
    * this exact value.
@@ -9039,7 +9039,9 @@ export interface GenerateHandoffSummaryRequest {
 export type HandoffSummaryKind =
   | 'continue-on-other-harness'
   | 'stale-session'
-  | 'archived-chat';
+  | 'archived-chat'
+  /** A chat whose next request is over a gateway's size limit (CAN-10317). */
+  | 'oversized-chat';
 
 /**
  * Why the handoff model can't run now. `local-unavailable`: a model on this
@@ -11177,6 +11179,17 @@ export interface ReplyRunCommentThreadRequest extends RunCommentSessionRef {
   body: string;
 }
 
+/**
+ * Optional second argument of `runsCommentsCreate` and `runsCommentsReply`
+ * (CAN-10347): one key per comment draft, so resubmitting it after an
+ * uncertain send replays the same write instead of posting it again. A host
+ * mints a key per call without it; an older host ignores it.
+ */
+export interface RunCommentSendOptions {
+  /** A UUID the composer keeps for the draft until it's posted. */
+  idempotencyKey: string;
+}
+
 /** Request for `IPC_CHANNELS.runsCommentsSetStatus`. */
 export interface SetRunCommentThreadStatusRequest extends RunCommentSessionRef {
   threadId: string;
@@ -11190,6 +11203,11 @@ export type RunCommentMutationResponse = PublicationCommentMutationResult;
 export interface MarkRunCommentsSeenRequest extends RunCommentSessionRef {
   /** Revision the user has now seen; clamped to the last polled value. */
   commentRevision: number;
+  /**
+   * The hosted run the user saw. A mark for a run the chat no longer
+   * watches (it was shared again) writes nothing.
+   */
+  externalId?: string;
 }
 
 /** Result of marking comments seen: the cleared unread state. */
@@ -11199,9 +11217,10 @@ export interface MarkRunCommentsSeenResponse {
 }
 
 /**
- * Payload of `IPC_CHANNELS.runsCommentsUpdated`, emitted by the main-process
- * poller when a shared run's `commentRevision` advances past the last-seen
- * value for that run.
+ * Payload of `IPC_CHANNELS.runsCommentsUpdated`, which main relays from
+ * core-daemon's comment poll (`core.publication.comment.events`, CAN-10301
+ * A2) when a shared run's `commentRevision` advances past the last-seen value
+ * for that run.
  */
 export interface RunCommentsUpdatedEvent extends RunCommentSessionRef {
   /** `SharedRun.externalId` of the run whose comments changed. */
@@ -11235,9 +11254,11 @@ export interface RunsApi {
   ): Promise<ListRunCommentsResponse>;
   createCommentThread(
     request: CreateRunCommentThreadRequest,
+    options?: RunCommentSendOptions,
   ): Promise<RunCommentMutationResponse>;
   replyToCommentThread(
     request: ReplyRunCommentThreadRequest,
+    options?: RunCommentSendOptions,
   ): Promise<RunCommentMutationResponse>;
   setCommentThreadStatus(
     request: SetRunCommentThreadStatusRequest,
@@ -18147,11 +18168,21 @@ export type AppAdvisorAction =
       /** Create a fresh branch from this local or remote base branch. */
       baseBranch?: string;
       select?: boolean;
+      /**
+       * The task's name, applied as the worktree's label after it is created
+       * (CAN-10391).
+       */
+      title?: string;
     }
   | {
       type: 'worktree.create_from_link';
       url: string;
       prompt?: string;
+      /**
+       * The task's name, applied as the worktree's label after it is created
+       * (CAN-10391).
+       */
+      title?: string;
     }
   | {
       type: 'worktree.create_from';
@@ -18164,6 +18195,11 @@ export type AppAdvisorAction =
        */
       baseBranch?: string;
       select?: boolean;
+      /**
+       * The task's name, applied as the worktree's label after it is created
+       * (CAN-10391).
+       */
+      title?: string;
     }
   | {
       type: 'worktree.set_base_branch';
@@ -20218,427 +20254,11 @@ export type AppAdvisorDockOnlyCloseOutcome =
   | 'already_hidden'
   | 'refused';
 
-/** The kind of event an App Advisor watcher waits for; see `AgentWatcherTriggerType`. */
-export type AppAdvisorWatcherTriggerType = AgentWatcherTriggerType;
-
-/**
- * Lifecycle status of an App Advisor watcher, as observed by the main-process
- * scheduler. Renderer surfaces only display `active` and `delivery_failed`
- * rows; `firing` is a transient internal state captured while the scheduler
- * is mid-flight, and `fired` watchers remain persisted for diagnostics but
- * never appear in renderer snapshots.
- */
-export type AppAdvisorWatcherStatus =
-  | 'active'
-  | 'firing'
-  | 'fired'
-  | 'delivery_failed';
-
 /** Inline watcher metadata for automation runs, without pipeline-only filters. */
 export type AppAdvisorInlineAutomationWatcherSetup = Omit<
   AppAdvisorInlineWatcherSetup,
   'terminalStatuses'
 >;
-
-/**
- * Closed union describing the resource an App Advisor watcher monitors. The
- * `kind` discriminator selects which other fields are required. Backend
- * code constructs watchers from {@link SetupAppAdvisorWatchersInput} payloads;
- * renderer code receives them embedded in {@link AppAdvisorWatcherSummary}.
- *
- * Notes on each variant:
- *  - `worktree_chat`: required `projectId`/`worktreeId`/`chatId` reference a
- *    worktree-scoped chat tab. Optional display fields are server-captured so
- *    renderer surfaces can avoid showing raw ids. Optional `turnUserMessageId`
- *    binds the watcher to the turn of that user message: a completion stamped
- *    with another turn's id does not fire it.
- *  - `standalone_chat`: required `projectId`/`chatId` reference a standalone
- *    chat under a standalone chat project. Optional display fields are
- *    server-captured so renderer surfaces can avoid showing raw ids. Optional
- *    `turnUserMessageId` binds it the same way.
- *  - `worktree_chat_scope`: required `projectId`/`worktreeId` reference a
- *    worktree whose future newly-started chats should be watched.
- *  - `standalone_chat_project`: required `projectId` references a standalone
- *    chat project whose future newly-started chats should be watched.
- *  - `worktree_pipeline`: pipeline-execution scope is optional — callers may
- *    pin a specific `executionId` (one-shot), narrow by `pipelineId`/`pipelineName`,
- *    or constrain the firing terminal status set via `terminalStatuses`.
- *    When `terminalStatuses` is omitted, backend matching defaults to firing
- *    on any terminal status. Pipeline pause notifications are also delivered
- *    and leave the watcher active. Optional display fields are server-captured
- *    so renderer surfaces can avoid showing raw ids.
- *  - `worktree_hook`: required `projectId`/`worktreeId` plus `triggerName`
- *    watch a worktree hook trigger. Optional `hookKey` or `scope`/`repoId`
- *    narrow matching to one configured hook entry. When omitted, any hook
- *    scope for that trigger in the worktree matches.
- *  - `automation`: required `automationId` references a scheduled activity.
- *    Automations are global to the user, so the target carries no
- *    project/worktree scope. `automationName` is server-captured for display.
- */
-export type AppAdvisorWatcherTarget =
-  | LocalWatcherTarget
-  | {
-      kind: 'worktree_chat';
-      projectId: string;
-      worktreeId: string;
-      chatId: string;
-      turnUserMessageId?: string;
-      workspaceName?: string;
-      worktreeBranchName?: string;
-      chatTitle?: string;
-      chatDescription?: string;
-      providerType?: AgentProviderType;
-      model?: ChatModel;
-    }
-  | {
-      kind: 'standalone_chat';
-      projectId: string;
-      chatId: string;
-      turnUserMessageId?: string;
-      projectName?: string;
-      chatTitle?: string;
-      chatDescription?: string;
-      providerType?: AgentProviderType;
-      model?: ChatModel;
-    }
-  | {
-      kind: 'worktree_chat_scope';
-      projectId: string;
-      worktreeId: string;
-      workspaceName?: string;
-      worktreeBranchName?: string;
-    }
-  | {
-      kind: 'standalone_chat_project';
-      projectId: string;
-      projectName?: string;
-    }
-  | {
-      kind: 'worktree_pipeline';
-      projectId: string;
-      worktreeId: string;
-      executionId?: string;
-      pipelineId?: string;
-      /**
-       * Cloud runs (CAN-6391): the cloud run `executionId` names, or the
-       * cloud runs of the project's owner that start after the watcher is
-       * armed. Omitted: runs on this computer, in this worktree.
-       */
-      runOn?: 'cloud';
-      workspaceName?: string;
-      worktreeBranchName?: string;
-      pipelineName?: string;
-      pipelineDescription?: string;
-      executionStatus?: string;
-      executionStartedAt?: string;
-      terminalStatuses?: AppAdvisorPipelineTerminalStatus[];
-    }
-  | {
-      kind: 'worktree_hook';
-      projectId: string;
-      worktreeId: string;
-      triggerName: HookTriggerName;
-      hookKey?: string;
-      scope?: HookScope;
-      repoId?: string;
-      repoName?: string;
-      workspaceName?: string;
-      worktreeBranchName?: string;
-      hookLabel?: string;
-    }
-  | {
-      kind: 'automation';
-      automationId: string;
-      automationName?: string;
-    }
-  | {
-      /**
-       * A grouped GitHub Actions workflow-run watcher. Created exclusively via
-       * the `WatchGitHubItems` tool (never `setup_watchers`). `notifyOn` is the
-       * normalized filter (the `"any"` alias has been expanded to the complete
-       * enum) and applies to every item.
-       *
-       * Contract constraints (enforced by the backend on write, relied on by
-       * the frontend on read): `display.sample` persists at most five entries;
-       * `display.repositories` is unique, sorted, and capped to the
-       * repositories represented by the 20-item limit.
-       */
-      kind: 'github_workflow_runs';
-      items: GitHubWatchItem[];
-      notifyOn: {
-        statuses: GitHubWorkflowRunIntermediateStatus[];
-        conclusions: GitHubWorkflowRunConclusion[];
-        jobConclusions: GitHubWorkflowJobConclusion[];
-      };
-      display: {
-        repositories: string[];
-        sample: Array<{
-          repository: string;
-          runId: string;
-          runAttempt: number;
-          workflowName?: string;
-          runNumber?: number;
-        }>;
-      };
-    }
-  | {
-      /**
-       * A grouped pull request watcher created via `WatchGitHubItems`. Every
-       * item notifies on merge, close without merging, and removal from the
-       * merge queue; `notifyOn` adds queue entry and phase changes and is
-       * written only when it differs from that default. Same `display`
-       * bounds as `github_workflow_runs`.
-       */
-      kind: 'github_pull_requests';
-      items: GitHubPullRequestTarget[];
-      notifyOn?: GitHubPullRequestNotificationSelection;
-      display: {
-        repositories: string[];
-        sample: Array<{
-          repository: string;
-          number: number;
-          title?: string;
-        }>;
-      };
-    };
-
-/**
- * The managed delegate that created a watcher and receives its notifications.
- * `description` and `depth` are absent for watchers created before they were
- * recorded.
- */
-export interface AppAdvisorWatcherOwnerDelegate {
-  delegationId: string;
-  description?: string;
-  /** Direct children of the chat are depth 1. */
-  depth?: number;
-}
-
-/**
- * Backend-only durable runtime state for an `automation_run` watcher. Records
- * the dispatched work of a successful automation run so the watcher can fire
- * on that work's completion. Persisting the correlation in the watchers file
- * lets it survive an app restart; on restart the service resolves stale
- * correlations by firing the watcher with an explicit notice instead of
- * silently stranding it.
- */
-export type AppAdvisorAutomationRunRuntimeState = {
-  kind: 'automation_run';
-  pendingCorrelation: {
-    runId: string;
-    activityName: string;
-    manual: boolean;
-    recordedAt: string;
-    /** Dispatched chat to correlate with a future chat terminal event. */
-    chat?: {
-      scope: 'worktree' | 'standalone';
-      projectId: string;
-      worktreeId?: string;
-      chatId: string;
-      /**
-       * When set, only a terminal event whose payload carries this
-       * `canopy_turn_user_message_id` matches — a run_now dispatch can queue
-       * behind an already-active turn whose completion must not consume the
-       * watcher. Events without the payload field fall back to chat-identity
-       * matching so providers that do not stamp turn ids cannot strand it.
-       */
-      turnUserMessageId?: string;
-    };
-    /** Dispatched pipeline execution to correlate with its terminal event. */
-    pipelineExecutionId?: string;
-  };
-};
-
-/**
- * Backend-only durable runtime state for a `github_workflow_runs` watcher.
- *
- * **Contract rule (must-not-cross-the-boundary):** this type is declared here
- * but only the main process reads/writes it. It must **not** appear in
- * {@link AppAdvisorWatcherSummary}, renderer IPC, {@link SearchAppAdvisorWatchersResult},
- * {@link SetupAppAdvisorWatchersInput}, or any `WatchGitHubItems` response. The
- * observation/scheduling/delivery behavior that populates it lives in the
- * backend plan. The only renderer-visible derivative is the bounded
- * {@link AppAdvisorWatcherSummary.githubProgress} projection (last run
- * snapshot plus job cursors per item), which the same way `localProgress`
- * does for local watchers — never the queued events, outbox, or retry state.
- */
-export type AppAdvisorGitHubWatcherRuntimeState = {
-  kind: 'github_workflow_runs';
-  items: Array<{
-    key: string;
-    runAttempt: number;
-    last: GitHubWorkflowRunSnapshot;
-    /**
-     * Bounded job cursors for the pinned attempt. Read for every watcher so
-     * the chat card can show per-job progress; absent only on rows persisted
-     * before job observation became unconditional.
-     */
-    jobs?: GitHubWorkflowJobSnapshot[];
-    /**
-     * The run's declared job graph, read once from the workflow files pinned
-     * by `last.definitionSource`. Best-effort: absent until a read succeeds.
-     */
-    definition?: GitHubWorkflowDefinitionGraph;
-    settledAt?: string;
-  }>;
-  queuedEvents?: GitHubWorkflowWatcherEvent[];
-  /** Retire after the final queued event batch is acknowledged. */
-  consumeAfterQueuedDeliveries?: boolean;
-  /**
-   * When the desktop GitHub broker said it will read this watcher's runs
-   * again after a rate limit or quota reserve held them back. Cleared by the
-   * next successful read.
-   */
-  rateLimitedUntil?: string;
-  pendingDelivery?: {
-    eventId: string;
-    observedAt: string;
-    consumeAfterDelivery: boolean;
-    attempts: number;
-    nextAttemptAt: string;
-  } & (
-    | {
-        events: GitHubWorkflowWatcherEvent[];
-        transitions?: never;
-      }
-    | {
-        /** Legacy pre-job-event outbox shape, normalized on read. */
-        transitions: GitHubWorkflowRunTransition[];
-        events?: never;
-      }
-  );
-};
-
-/**
- * Backend-only durable runtime state for a `github_pull_requests` watcher.
- * Same boundary rule as {@link AppAdvisorGitHubWatcherRuntimeState}. Items
- * settle independently; the watcher is consumed only after every item's
- * terminal event has been delivered.
- */
-export type AppAdvisorGitHubPullRequestWatcherRuntimeState = {
-  kind: 'github_pull_requests';
-  items: Array<{
-    /** `owner/repository#number`. */
-    key: string;
-    last: GitHubPullRequestSnapshot;
-    settledAt?: string;
-    settledAs?: 'merged' | 'closed';
-    /** Merge queue timeline position already interpreted. */
-    queueCursor?: PrMergeQueueCursor;
-    /** A queue exit held for one more sample before it is reported. */
-    queuePendingExit?: PrMergeQueuePendingExit;
-    /** Set once an unrecoverable history gap was reported; cleared on recovery. */
-    queueHistoryGapSince?: string;
-  }>;
-  queuedEvents?: GitHubPullRequestWatcherEvent[];
-  consumeAfterQueuedDeliveries?: boolean;
-  /** Same as {@link AppAdvisorGitHubWatcherRuntimeState.rateLimitedUntil}. */
-  rateLimitedUntil?: string;
-  /**
-   * Set when a pull request became inaccessible in the same cycle that
-   * siblings settled: their queued events are delivered first, then the
-   * watcher fails with this source error instead of firing.
-   */
-  sourceFailure?: string;
-  pendingDelivery?: {
-    eventId: string;
-    observedAt: string;
-    consumeAfterDelivery: boolean;
-    attempts: number;
-    nextAttemptAt: string;
-    events: GitHubPullRequestWatcherEvent[];
-  };
-};
-
-/**
- * Union of all backend-only watcher runtime states, discriminated by `kind`.
- * See the contract rule on {@link AppAdvisorGitHubWatcherRuntimeState}: no
- * variant may cross the renderer IPC or provider boundary.
- */
-export type AppAdvisorWatcherRuntimeState =
-  | LocalWatcherRuntimeState
-  | AppAdvisorGitHubWatcherRuntimeState
-  | AppAdvisorGitHubPullRequestWatcherRuntimeState
-  | AppAdvisorAutomationRunRuntimeState;
-
-/**
- * Canonical persisted record for a single App Advisor watcher. The
- * main-process scheduler is the owner; renderer consumers receive a slimmer
- * {@link AppAdvisorWatcherSummary} via the IPC bridge.
- *
- * `dedupeKey` is computed deterministically by the backend from the watcher's
- * trigger + target. The renderer must treat it as opaque — never derive it
- * client-side. `createdByToolUseId` is never sent to providers or the
- * renderer. Its presence records agent-created provenance for the scoped
- * `DeleteWatchers` provider tool; the opaque value itself is diagnostic and
- * is not used as an ownership identity.
- *
- * `runtimeState` and `failureKind` are backend-only: they are declared here so
- * the persistence layer is typed, but never cross the IPC boundary.
- * `failureKind` surfaces to the UI only as a status label (frontend plan).
- * The watcher file/record `version` stays `1`; these GitHub target/runtime
- * fields are an additive change that keeps existing records readable.
- */
-export interface AppAdvisorWatcher {
-  /** Inherited from the source, never current navigation. */
-  executionContext?: string;
-  version: 1;
-  id: string;
-  trigger: AppAdvisorWatcherTriggerType;
-  status: AppAdvisorWatcherStatus;
-  label: string;
-  target: AppAdvisorWatcherTarget;
-  destination: AppAdvisorWatcherDestination;
-  followUpInstruction?: string;
-  createdAt: string;
-  updatedAt: string;
-  firedAt?: string;
-  deliveryError?: string;
-  dedupeKey: string;
-  createdByToolUseId?: string;
-  /**
-   * Backend-only: the Bots that started the turn that armed this watcher in
-   * a Bot chat (CAN-10162 C3). Its command and deliveries act no higher than
-   * their lowest current mode. Validated when read: anything but a set is the
-   * Read-only floor; absent (armed before C3, or outside a Bot chat) is none.
-   */
-  botModeOrigins?: StoredBotModeOrigins;
-  /** Backend-only durable local delivery, retried with the same id after restart. */
-  pendingLocalDelivery?: {
-    deliveryId: string;
-    text: string;
-    hiddenContextText: string;
-    firedKind: string;
-    consume: boolean;
-    pipelineTransitionKey?: string;
-    pipelineExecutionId?: string;
-    /**
-     * The owner a cloud run was recorded with when the queued notice was
-     * observed (CAN-6391): its delivery is authorized as that owner's, not
-     * as whoever owns the project when it is retried.
-     */
-    cloudRunOwner?: string;
-    /**
-     * Set when the queued message is an App Advisor prompt automation run, so
-     * a retry stays gated by project-agent access even if the automation's
-     * action changes before delivery.
-     */
-    appAdvisorPrompt?: true;
-  };
-  /** Last acknowledged pause per execution. Prevents startup from repeating it. */
-  observedPipelinePauses?: Record<string, string>;
-  /** Backend-only scope whose path and environment were approved to execute. */
-  executionScope?: {
-    projectId: string;
-    worktreeId: string;
-    /** Immutable persisted identity; prevents delete/recreate reuse. */
-    createdAt: string;
-  };
-  /** Backend-only. Never serialized to the renderer or providers. */
-  runtimeState?: AppAdvisorWatcherRuntimeState;
-  /** Backend-only. Surfaces to the UI only as a status label. */
-  failureKind?: 'delivery' | 'source';
-}
 
 /** Public target kind of a canonical chat watcher (catalog and projections). */
 export type PublicChatWatcherTargetKind =
@@ -20646,74 +20266,6 @@ export type PublicChatWatcherTargetKind =
   | 'project_chat_scope'
   | 'bot_task_chat'
   | 'bot_chat_scope';
-
-export interface AppAdvisorWatcherSummary {
-  /** Computed access availability; never stored in the watcher record. */
-  availability?: ChatWatcherAvailability;
-  /**
-   * Canonical address of a chat watcher's target, for Advisor `watcher.list`
-   * and `watcher.get`. Present only when the target is currently authorized;
-   * omitted with any unavailable `availability`.
-   */
-  canonicalTarget?:
-    | { projectId: string; taskId?: string; chatId?: string }
-    | { botId: string; taskId?: string; chatId?: string };
-  localProgress?: {
-    attempts: number;
-    nextAttemptAt: string;
-    outcome?: 'success' | 'failure';
-    reason?: string;
-  };
-  id: string;
-  trigger: AppAdvisorWatcherTriggerType;
-  status: AppAdvisorWatcherStatus;
-  label: string;
-  target: AppAdvisorWatcherTarget;
-  destination: AppAdvisorWatcherDestination;
-  /**
-   * Set when a managed delegate created the watcher. `destination` still names
-   * the delegate's root chat, which lists the watcher.
-   */
-  ownerDelegate?: AppAdvisorWatcherOwnerDelegate;
-  followUpInstruction?: string;
-  createdAt: string;
-  /** Terminal transition time, present in completed-history projections. */
-  completedAt?: string;
-  firedAt?: string;
-  deliveryError?: string;
-  /**
-   * Distinguishes a delivery failure (the watcher fired but the subscribing
-   * chat could not be notified) from a source failure (the watched resource
-   * became inaccessible). Populated by the main process for
-   * `github_workflow_runs` watchers; surfaces to the UI only as a status
-   * label. Absent for every watcher without a classified failure.
-   */
-  failureKind?: 'delivery' | 'source';
-  /**
-   * Bounded per-run progress for `github_workflow_runs` watchers: the last
-   * observed run state and, when the watcher follows job completions, the job
-   * cursors. Derived from the backend-only runtime state on every summary so
-   * the chat Agent activity card mirrors the watcher's own polling without an
-   * extra GitHub request. Absent for every other watcher kind.
-   */
-  githubProgress?: {
-    runs: GitHubWorkflowRunWatchProgress[];
-  };
-  /**
-   * Each watched pull request's last snapshot, for `github_pull_requests`
-   * watchers: the background drawer lists them from this. Absent for every
-   * other watcher kind.
-   */
-  githubPullRequestProgress?: {
-    pullRequests: GitHubPullRequestWatchProgress[];
-  };
-  /**
-   * Set while a GitHub watcher's reads are held back by a GitHub rate limit
-   * or the desktop quota reserve: the ISO time polling resumes. The watcher
-   * stays active; the next successful read clears it.
-   */
-  githubRateLimitedUntil?: string;
-}
 
 /**
  * Input for the `app_advisor_search_watchers` provider tool.
@@ -22024,6 +21576,8 @@ export const IPC_CHANNELS = {
   accountProxyDisconnect: 'account-proxy:disconnect',
   accountProxySetAccountDisabled: 'account-proxy:set-account-disabled',
   accountProxySessionAccounts: 'account-proxy:session-accounts',
+  accountProxyChatPin: 'account-proxy:chat-pin',
+  accountProxySetChatPin: 'account-proxy:set-chat-pin',
   accountProxyRemoveAccount: 'account-proxy:remove-account',
   accountProxySetRoutingStrategy: 'account-proxy:set-routing-strategy',
   accountProxySetUpLocal: 'account-proxy:set-up-local',
@@ -22954,6 +22508,9 @@ export const IPC_CHANNELS = {
   botsArchive: REMOTE_IPC_CHANNELS.botsArchive,
   botsArchiveProgress: REMOTE_IPC_CHANNELS.botsArchiveProgress,
   botsUnarchive: REMOTE_IPC_CHANNELS.botsUnarchive,
+  // CAN-10466: a custom Bot's triggers, read only, for web Remote Control's
+  // Bot settings; the host serves it to browsers only.
+  botsTriggersRead: REMOTE_IPC_CHANNELS.botsTriggersRead,
   // CAN-9847: an agent's Slack interest terms, and the removal of one, for
   // its Slack tab; Remote Control browsers use them too.
   slackInterestListTerms: REMOTE_IPC_CHANNELS.slackInterestListTerms,

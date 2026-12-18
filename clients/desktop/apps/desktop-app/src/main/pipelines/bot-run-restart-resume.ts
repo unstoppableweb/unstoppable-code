@@ -295,23 +295,65 @@ export async function claimRestartResume(
   return claim.ids;
 }
 
+/** A record older than a week (the usage resume's expiry) is never claimed. */
+const RESTART_CHAT_EXPIRY_MS = 7 * 24 * 60 * 60_000;
+
+/** A recorded chat no pass has claimed yet, under a week old. */
+interface UnclaimedRestartChat {
+  readonly chat: RestartChat;
+  readonly key: string;
+  /** Its window's `to`, kept with its claim key. */
+  readonly to: number;
+}
+
+function unclaimedOf(ledger: RestartResumeLedger): UnclaimedRestartChat[] {
+  const claimed = new Set(ledger.k.map(([key]) => key));
+  return (ledger.c ?? []).flatMap(([key, to, provider]) => {
+    const chat = restartChatOf(key, provider);
+    if (
+      !chat ||
+      claimed.has(key) ||
+      Date.now() - chat.detectedAt >= RESTART_CHAT_EXPIRY_MS
+    )
+      return [];
+    claimed.add(key);
+    return [{ chat, key, to }];
+  });
+}
+
 /**
- * CAN-10059: claims each recorded Bot or Orchestrator chat a clean quit
- * interrupted (C2-C5) and hands it to `resume` for its one Continue.
- * - C2: a Bot project only (custom Bots and the Orchestrator).
+ * CAN-10390 R6: the recorded chats no pass has claimed yet, under a week old.
+ * Throws when the ledger is unreadable.
+ */
+export async function unclaimedRestartChats(
+  io: Pick<RestartResumeIo, 'dataDir'>,
+): Promise<RestartChat[]> {
+  const ledger = await readRestartResumeLedger(io);
+  if (!ledger) throw new Error('Restart resume ledger unreadable');
+  return unclaimedOf(ledger).map(({ chat }) => chat);
+}
+
+/**
+ * CAN-10059: claims each recorded chat a clean quit interrupted that is a
+ * Bot's (C2-C5) and hands it to `resume` for its one Continue.
+ * - C2 (CAN-10390 R1): `botOf` names the chat's Bot project: a Bot project's
+ *   own chat, or a chat in a task a Bot created. Null (a person's chat, or a
+ *   task that is gone) is decided: its key is written and nothing resumes. A
+ *   throw (unreadable) skips it, unclaimed.
  * - C3: its key is written to `k` before `resume`; a claimed key is never
  *   claimed again, so a lost reply or crash never gives a second Continue.
  * - C4: a `claude`/`codex` chat needs its provider clear, read again after
  *   the Bot read, and only the startup pass (`any`) or that provider's clear
  *   claims it; any other provider has no lock and only the startup pass.
  * - C5: its Bot still available; otherwise skipped, unclaimed.
- * - A record older than a week (the usage resume's expiry) is never claimed.
+ * - A record older than a week is never claimed.
  * Throws when the ledger is unreadable (nothing is claimed) or a claim could
  * not be written (that chat is not resumed). `resume` must not throw.
  */
 export async function resumeRestartChats(
   io: Omit<RestartResumeIo, 'botAvailable'> & {
     readonly botAvailable: (projectId: string) => Promise<boolean>;
+    readonly botOf: (chat: RestartChat) => Promise<string | null>;
   },
   trigger: Provider | 'any',
   isStopped: () => boolean,
@@ -319,26 +361,21 @@ export async function resumeRestartChats(
 ): Promise<void> {
   const ledger = await readRestartResumeLedger(io);
   if (!ledger) throw new Error('Restart resume ledger unreadable');
-  const claimed = new Set(ledger.k.map(([key]) => key));
-  for (const [key, to, provider] of ledger.c ?? []) {
-    const chat = restartChatOf(key, provider);
+  for (const { chat, key, to } of unclaimedOf(ledger)) {
+    const { provider } = chat;
     const waits = (): boolean =>
       provider === 'claude' || provider === 'codex'
         ? !io.isClear(provider) || (trigger !== 'any' && trigger !== provider)
         : trigger !== 'any';
+    if (waits()) continue;
+    const bot = await io.botOf(chat).catch(() => undefined);
     if (
-      !chat ||
-      Date.now() - chat.detectedAt >= 7 * 24 * 60 * 60_000 ||
-      !isBotProjectId(chat.projectId) ||
-      claimed.has(key) ||
-      waits() ||
-      !(await io.botAvailable(chat.projectId)) ||
-      waits()
+      bot === undefined ||
+      (bot !== null && (!(await io.botAvailable(bot)) || waits()))
     )
       continue;
     if (isStopped()) return;
-    claimed.add(key);
     await updateRestartResumeLedger(io, { key: [key, to] });
-    await resume(chat);
+    if (bot !== null) await resume(chat);
   }
 }

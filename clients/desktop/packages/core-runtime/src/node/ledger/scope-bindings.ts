@@ -1,5 +1,6 @@
 import {
   LedgerContainerSchema,
+  ledgerGlobalAccountKey,
   ledgerGlobalOwnerKey,
   type LedgerContainer,
   type LedgerGlobalOwner,
@@ -15,8 +16,6 @@ import {
   readWorkEntriesFile,
 } from './host-ports';
 import type { LedgerScopeRecord } from './store';
-// Not from the index: that would bundle the whole ledger store into main.
-import { ledgerGlobalAccountKey } from './store/registrations';
 import type { LedgerStoreClient } from './ledger-store-client';
 import { LedgerStorageHostError } from './storage-host';
 

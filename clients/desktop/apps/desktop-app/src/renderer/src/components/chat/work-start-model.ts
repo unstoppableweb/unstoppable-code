@@ -43,32 +43,48 @@ export interface WorkEntryState {
   readonly active: boolean;
   /** No turn runs and the Task has had one: the agent replied. */
   readonly replied: boolean;
+  /**
+   * No turn runs and the latest one was stopped, not finished (CAN-10389):
+   * the chat's recorded turn end says cancelled.
+   */
+  readonly stopped?: boolean;
   readonly unread: boolean;
 }
 
 /**
- * A Task's card status: Needs you, then Working, then Waiting (a background
- * job and no turn), then Replied. Null when nothing live is known, so the
- * card keeps the receipt's Started or Queued. Done and Failed never apply:
- * a Task has no terminal state, and a later turn makes it Working again.
+ * A Task's card status: Needs you, then Working, then held for a free slot
+ * (CAN-10389), then Waiting (a background job and no turn), then Stopped
+ * (the latest turn was stopped), then Replied. Null when nothing live is
+ * known, so the card keeps the receipt's Started or Queued. Done and Failed
+ * never apply: a Task has no terminal state, and a later turn makes it
+ * Working again.
  */
 export function taskCardStatus(
   signals: TaskSignals,
   entry: WorkEntryState | null,
   resultPosted = false,
+  held = false,
 ): WorkCardStatus | null {
   if (signals.needsYou) return 'needs-you';
+  // A live turn is the truth: a held read can be a moment behind it.
   if (entry?.active === true || signals.working) return 'working';
+  // A held task has never run: its first message waits for a free slot.
+  if (held) return 'held';
   if (signals.background) return 'waiting';
+  // The latest turn's own end beats an earlier turn's posted result.
+  if (entry?.stopped === true) return 'stopped';
   // A result posted into the card's chat (CAN-8875) means the Task replied,
   // also where no Work Entry is served (a code project's Task).
   if (entry?.replied === true || resultPosted) return 'replied';
   return null;
 }
 
-/** Working and Waiting poll fast; every other status polls slowly. */
+/**
+ * Working, Waiting and held poll fast (a held task starts by itself);
+ * every other status polls slowly.
+ */
 export function pollsFast(status: WorkCardStatus): boolean {
-  return status === 'working' || status === 'waiting';
+  return status === 'working' || status === 'waiting' || status === 'held';
 }
 
 /**

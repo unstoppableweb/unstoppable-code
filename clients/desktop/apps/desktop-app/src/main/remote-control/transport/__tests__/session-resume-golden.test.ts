@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import * as zlib from 'node:zlib';
 import {
   DEVICE_RELAY_CLOSE_CODES,
+  DEVICE_RELAY_MAX_DATA_PAYLOAD_BYTES,
   decodeDeviceRelayDataFrame,
   deviceRelayTokenFromSubprotocols,
   encodeDeviceRelayDataFrame,
@@ -37,6 +38,8 @@ import {
 import { RpcDiscardableReply, RpcPeer } from '../rpc-peer';
 import {
   RemoteSessionManager,
+  type RelayFrameSendFailure,
+  type RelayFrameSendOptions,
   type RelayTransport,
   type SecureSession,
   type SessionCloseReason,
@@ -70,6 +73,8 @@ class TestRelay {
   readonly endpoints = new Map<string, TestEndpoint>();
   private readonly links = new Map<string, number>();
   private queue: Promise<void> = Promise.resolve();
+  /** The largest payload a device handed the relay. */
+  largestPayload = 0;
 
   endpoint(deviceId: string): TestEndpoint {
     const endpoint = new TestEndpoint(deviceId, this);
@@ -120,6 +125,10 @@ class TestRelay {
 
   send(frame: InFlight): boolean {
     if (!this.isConnected(frame.from)) return false;
+    this.largestPayload = Math.max(
+      this.largestPayload,
+      frame.payload.byteLength,
+    );
     if (!this.isConnected(frame.to)) {
       this.later(() =>
         this.endpoints.get(frame.from)?.emitUndeliverable(frame.to),
@@ -171,6 +180,8 @@ class TestEndpoint implements RelayTransport {
   readonly sentTypes: string[] = [];
   /** Data frames to refuse while connected, as a full relay queue does. */
   refuseData = 0;
+  /** Why those frames are refused, when the session asks. */
+  refuseDataAs: RelayFrameSendFailure = 'queue-full';
   /** Runs after each frame is handed to the relay. */
   afterSend: ((type: string | undefined) => void) | null = null;
   /** Every resume1 sent, so a test can deliver one again later. */
@@ -187,12 +198,22 @@ class TestEndpoint implements RelayTransport {
     private readonly relay: TestRelay,
   ) {}
 
-  sendFrame(peer: string, payload: Uint8Array): boolean {
+  sendFrame(
+    peer: string,
+    payload: Uint8Array,
+    options: RelayFrameSendOptions,
+  ): boolean | RelayFrameSendFailure;
+  sendFrame(peer: string, payload: Uint8Array): boolean;
+  sendFrame(
+    peer: string,
+    payload: Uint8Array,
+    options?: RelayFrameSendOptions,
+  ): boolean | RelayFrameSendFailure {
     const bytes = Buffer.from(payload);
     const type = decodeEnvelope(bytes)?.type;
     if (type === 'data' && this.refuseData > 0) {
       this.refuseData -= 1;
-      return false;
+      return options?.includeFailureReason ? this.refuseDataAs : false;
     }
     if (type === 'data' && this.holdData) {
       this.heldData.push(bytes);
@@ -727,6 +748,19 @@ describe('session resume across relay drops', () => {
     expect(link.closes.controller).toEqual(['peer_closed']);
   });
 
+  it('closes a session whose frame the relay can never take, instead of resuming to send it again', async () => {
+    const env = pair();
+    const link = await connect(env);
+    // A full relay queue suspends the controller, which resumes and sends
+    // again; a frame over the relay's limit would only fail again.
+    env.controller.endpoint.refuseData = 1;
+    env.controller.endpoint.refuseDataAs = 'too-large';
+    link.controllerRpc.notify('seq', 1);
+    expect(link.closes.controller).toEqual(['transport_error']);
+    await env.relay.settle();
+    expect(env.controller.endpoint.count('resume1')).toBe(0);
+  });
+
   it('falls back to a new handshake when the host restarted', async () => {
     const env = pair();
     const link = await connect(env);
@@ -775,6 +809,8 @@ describe('session resume across relay drops', () => {
     }
     expect(link.controllerSession.isClosed).toBe(false);
     await expect(upload).resolves.toBe(bytes.byteLength);
+    // A sealed full fragment fills a relay data frame exactly (CAN-10429).
+    expect(env.relay.largestPayload).toBe(DEVICE_RELAY_MAX_DATA_PAYLOAD_BYTES);
     const pending: Array<() => boolean> = [];
     const sendFrame = env.host.endpoint.sendFrame.bind(env.host.endpoint);
     const held = jest
@@ -2507,6 +2543,10 @@ describe('socket-backed relay sessions', () => {
  */
 class RestartingRelay {
   up = true;
+  /** When set, the relay closes each socket this long after ready (1006). */
+  closeAfterReadyMs: number | null = null;
+  /** When each socket was ready. */
+  readonly readyAt: number[] = [];
   /** Tokens the relay refuses with its unauthorized close code. */
   readonly refused = new Set<string>();
   readonly offered: string[] = [];
@@ -2535,15 +2575,21 @@ class RestartingRelay {
         if (typeof data !== 'string') return;
         const message = parseDeviceRelayClientMessage(data);
         if (message?.type !== 'hello' || !this.open.has(handlers)) return;
-        setImmediate(() =>
+        setImmediate(() => {
+          this.readyAt.push(Date.now());
           handlers.onText(
             JSON.stringify({
               type: 'ready',
               deviceId: message.device.deviceId,
               peers: [],
             }),
-          ),
-        );
+          );
+          const after = this.closeAfterReadyMs;
+          if (after !== null)
+            setTimeout(() => {
+              if (this.open.delete(handlers)) handlers.onClose(1006, '', false);
+            }, after);
+        });
       },
       close: (): void => {
         this.open.delete(handlers);
@@ -2660,6 +2706,37 @@ describe('relay client reconnects across relay restarts (CAN-8048)', () => {
       expect(fetches).toBe(round + 1);
     }
     expect(relay.offered.at(-1)).toBe('token-4');
+  });
+
+  it('backs off a connection the relay keeps closing soon after ready, and starts over once one stays up (CAN-10429)', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    const relay = new RestartingRelay();
+    relay.closeAfterReadyMs = 1_000;
+    const { diagnostics } = startClient(relay, () =>
+      Promise.resolve(tokenResponse('token')),
+    );
+    const connected = (): number[] =>
+      diagnostics.flatMap((diagnostic) =>
+        diagnostic.type === 'connected' ? [diagnostic.attempt] : [],
+      );
+    await advanceUntil(() => connected().length >= 5, 'five connections');
+    // Each close soon after ready counts as a failed attempt, so the delay
+    // grows instead of starting over at every ready.
+    expect(connected().slice(0, 5)).toEqual([0, 1, 2, 3, 4]);
+    // A connection that stays up 30 s starts the backoff over: its close is
+    // the first failure, as before any of this.
+    relay.closeAfterReadyMs = 31_000;
+    const before = connected().length;
+    await advanceUntil(
+      () => connected().length > before,
+      'the connection that stays up',
+    );
+    await advanceBy(31_000);
+    await advanceUntil(
+      () => connected().length > before + 1,
+      'the connection after it',
+    );
+    expect(connected().at(-1)).toBe(1);
   });
 
   it('keeps reconnecting with the unexpired cached token while the token service fails', async () => {

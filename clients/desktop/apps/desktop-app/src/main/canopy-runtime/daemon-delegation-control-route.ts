@@ -86,35 +86,6 @@ function hostPlatform(): PlatformOperatingSystem | null {
 
 const owner = new AbortController();
 
-/**
- * Worktree scopes this process sent daemon-stored work for (message receipts,
- * lifetime baselines). Teardown closes them through core-daemon even when the
- * in-process delegation service never loaded, so the daemon drains that work.
- */
-const daemonDelegationScopes = new Set<string>();
-
-function daemonScopeKey(scope: {
-  readonly projectId: string;
-  readonly worktreeId: string;
-}): string {
-  return `${scope.projectId}\u0000${scope.worktreeId}`;
-}
-
-function noteDaemonDelegationScope(scope: {
-  readonly projectId: string;
-  readonly worktreeId: string;
-}): void {
-  daemonDelegationScopes.add(daemonScopeKey(scope));
-}
-
-/** Whether teardown of this worktree scope must reach core-daemon. */
-export function hasDaemonDelegationScope(scope: {
-  readonly projectId: string;
-  readonly worktreeId: string;
-}): boolean {
-  return daemonDelegationScopes.has(daemonScopeKey(scope));
-}
-
 async function onDelegationControlSession<T>(
   run: (client: ElectronDaemonClient) => Promise<T>,
   options: { readonly ensureOwner?: boolean } = {},
@@ -166,7 +137,6 @@ async function onDelegationControlSession<T>(
 export async function messageDelegationInDaemon(
   request: ManagedDelegationMessageRequest,
 ): Promise<ManagedDelegationMessageResult> {
-  noteDaemonDelegationScope(request);
   try {
     const result = await onDelegationControlSession((client) =>
       client.instruction('core.managedDelegation.message', {
@@ -296,7 +266,6 @@ export async function extendDelegationLifetimeLimitInDaemon(scope: {
   readonly projectId: string;
   readonly worktreeId: string;
 }): Promise<ManagedDelegationExtendLifetimeLimitResult> {
-  noteDaemonDelegationScope(scope);
   try {
     const result: ManagedDelegationLifetimeExtendResult =
       await onDelegationControlSession((client) =>
@@ -390,10 +359,6 @@ export async function closeDelegationScopeInDaemon(target: {
       _meta: { idempotencyKey: `scope-close:${randomUUID()}` },
     }),
   );
-  // A closed worktree (not one chat) has no daemon work left to drain. A
-  // later message or extension for it records the scope again.
-  if (target.chatId === undefined)
-    daemonDelegationScopes.delete(daemonScopeKey(target));
   return result;
 }
 

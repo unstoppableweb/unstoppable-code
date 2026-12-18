@@ -6,6 +6,7 @@ import {
   createUserEnvironmentResolver,
   userEnvironmentMcpProbe,
   writeUserEnvironmentDiagnostic,
+  type UserEnvironmentPort,
 } from '@canopy/core-platform/user-environment';
 import { withW5ProcessFileLocks } from '@canopy/core-platform/w5-process-file-lock';
 import {
@@ -13,6 +14,7 @@ import {
   type PlatformSecureFileServices,
   type RuntimeModule,
 } from '@canopy/core-runtime';
+import type { CoreMcpCuratedCatalogService } from '@canopy/core-runtime/node/catalog/mcp-curated-catalog';
 import { createMcpRemovalEvidenceDiskHost } from '@canopy/core-runtime/node/catalog/mcp-removal-evidence-disk';
 import {
   createCoreMcpServerHandlers,
@@ -69,15 +71,25 @@ export function createDaemonMcpServerRepository(
   options?: {
     /** Private-folder checks for the removal evidence; without it, removal refuses. */
     secureFiles?: PlatformSecureFileServices;
+    /**
+     * The curated catalog a legacy curated server's provider-auth
+     * requirement is read from, refreshed when stale, as main's writer read
+     * it (CAN-10242). Without it, only the cached copy is read.
+     */
+    curatedCatalog?: Pick<CoreMcpCuratedCatalogService, 'list'>;
   },
 ): McpServerDiskRepository {
   const secureFiles = options?.secureFiles;
+  const curatedCatalog = options?.curatedCatalog;
   const repository: McpServerDiskRepository = new McpServerDiskRepository(
     dataRoot,
     {
       withProcessFileLock: daemonProcessFileLock(dataRoot),
       rename: renameWithRetry,
       warn: daemonWarn,
+      ...(curatedCatalog && {
+        listCuratedCatalog: () => curatedCatalog.list(),
+      }),
       ...(secureFiles && {
         removalEvidence: createMcpRemovalEvidenceDiskHost({
           dataRoot,
@@ -120,9 +132,31 @@ export interface DaemonMcpServers {
   readonly clearHealthForServer: (serverId: string) => void;
 }
 
+/**
+ * The daemon's one user-environment resolver (resolver.ts: one per daemon
+ * process). It captures only the user's PATH and locale ([SEC] capture.ts),
+ * lazily on first use; MCP probes and repository Git reads share it
+ * (CAN-10348).
+ */
+export function createDaemonUserEnvironment(): UserEnvironmentPort {
+  return createUserEnvironmentResolver({
+    os: hostPlatformOperatingSystem(),
+    daemonEnv: Object.freeze({ ...process.env }),
+    io: createHostUserEnvironmentIo({
+      // Only a fallback is worth a stderr line: a resolved capture is the
+      // expected outcome of any daemon start, and a stop races it.
+      diagnostic: (record) => {
+        if (record.level !== 'info') writeUserEnvironmentDiagnostic(record);
+      },
+    }),
+  });
+}
+
 export function createDaemonMcpServers(options: {
   dataRoot: string;
   findAccountConnection?: FindMcpAccountConnection;
+  /** The daemon's shared resolver; absent, this module creates its own. */
+  userEnvironment?: UserEnvironmentPort;
   /**
    * Shared with the account copy's reader and forced removal, so all use one
    * server lease and one disk lock.
@@ -134,21 +168,15 @@ export function createDaemonMcpServers(options: {
     options.repository ?? createDaemonMcpServerRepository(options.dataRoot);
   const os = hostPlatformOperatingSystem();
   // CAN-9905 (CAN-5920 q-27): the daemon's own PATH is system-only, so
-  // probes miss Homebrew/nvm/asdf npx, node and uvx. This module owns the
-  // daemon's user-environment resolver: it captures the user's PATH lazily,
-  // on the first probe, and only probe spawns use it. The daemon's process
-  // env is read, never written, and is no longer spread into MCP servers.
+  // probes miss Homebrew/nvm/asdf npx, node and uvx. Probe spawns use the
+  // daemon's user-environment resolver, which captures the user's PATH
+  // lazily. The daemon's process env is read, never written, and is no
+  // longer spread into MCP servers.
   const daemonEnv = Object.freeze({ ...process.env });
   const userEnvironment = userEnvironmentMcpProbe({
     os,
     daemonEnv,
-    environment: createUserEnvironmentResolver({
-      os,
-      daemonEnv,
-      io: createHostUserEnvironmentIo({
-        diagnostic: writeUserEnvironmentDiagnostic,
-      }),
-    }),
+    environment: options.userEnvironment ?? createDaemonUserEnvironment(),
   });
   const probe = new McpServerProbeService(repository, {
     platform: os,
@@ -167,6 +195,8 @@ export function createDaemonMcpServers(options: {
       await repository.deleteServer(serverId, signal);
       probe.clearHealthForServer(serverId);
     },
+    setConfigEnabled: (serverId, configId, enabled, signal) =>
+      repository.setConfigEnabled(serverId, configId, enabled, signal),
     checkHealth: (serverId, configId, signal) =>
       probe.checkHealth(serverId, configId, signal),
     testConnection: (serverId, configId, signal) =>

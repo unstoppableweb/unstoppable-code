@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
-import { mkdir, open, readFile, rename, rm, stat } from 'node:fs/promises';
+import { mkdir, open, readFile, rm, stat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import type { ConfigStoredUsageDataChoice } from '@canopy/protocol/canopy-core/core';
 import { isRecord } from '../w5/commit-log/is-record';
@@ -11,6 +11,7 @@ import {
   type StorageOwnershipRow,
 } from '../../storage';
 import { pruneDamagedCopies } from '../damaged-copies';
+import { renameReplacing } from '../rename-replacing';
 import { assertRowWritable } from '../storage-records';
 import {
   CLIENT_LOCAL_PREFERENCE_KEYS,
@@ -105,6 +106,11 @@ export interface DaemonPreferencesOptions<K extends string> {
     'beforeSave'
   >;
   readonly log: PreferencesLog;
+  /**
+   * The host's operating system (`PlatformServices.os`); only `win32` retries
+   * a rename a scanner briefly refuses. Omitted, a rename never retries.
+   */
+  readonly platform?: string | null;
 }
 
 /** Each tracked usage-data flow's stored choice, by its `usageData` key. */
@@ -131,6 +137,7 @@ async function installDurably(
   path: string,
   text: string,
   syncDirectory: SyncDirectory,
+  platform: string | null,
 ): Promise<void> {
   const temporary = `${path}.${randomUUID()}.tmp`;
   const handle = await open(temporary, 'wx', 0o600);
@@ -144,7 +151,9 @@ async function installDurably(
   }
   await handle.close();
   try {
-    await rename(temporary, path);
+    // A scanner or indexer briefly holding the file refuses the rename on
+    // Windows; retry as Electron main's preferences save does (CAN-9905).
+    await renameReplacing(temporary, path, { platform });
   } catch (error) {
     await rm(temporary, { force: true });
     throw error;
@@ -220,6 +229,7 @@ export function createDaemonPreferences<K extends string>(
   options: DaemonPreferencesOptions<K>,
 ): DaemonPreferences {
   const { syncDirectory, usageDataKeys } = options;
+  const platform = options.platform ?? null;
   // Normalized, so the folder flush below meets the folder mkdir created.
   const dataRoot = resolve(options.dataRoot);
   const ownership = options.ownership ?? STORAGE_OWNERSHIP;
@@ -237,7 +247,7 @@ export function createDaemonPreferences<K extends string>(
   };
   const install = async (path: string, text: string): Promise<void> => {
     await admit();
-    await installDurably(path, text, syncDirectory);
+    await installDurably(path, text, syncDirectory, platform);
   };
   // r4 section 5.2: only where the rows make the daemon the row's writer.
   const restoresFlipBackups = isDaemonPreferencesWriter(ownership);
@@ -318,7 +328,7 @@ export function createDaemonPreferences<K extends string>(
   // The journal is written ahead of the save's own folder step.
   const journal = createConsentJournal(options, journalPath, async (text) => {
     await files.ensureFolder();
-    await installDurably(journalPath, text, syncDirectory);
+    await installDurably(journalPath, text, syncDirectory, platform);
   });
   const document = withUsageDataConsentJournal(files, journal, usageDataKeys);
   const codec = preserveStoredKeys(options.codec, CLIENT_LOCAL_PREFERENCE_KEYS);

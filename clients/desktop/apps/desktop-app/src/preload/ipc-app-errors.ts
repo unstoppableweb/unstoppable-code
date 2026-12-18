@@ -53,6 +53,12 @@ export function resolveIpcOperationFailure(message: unknown): unknown {
   return liveEntry(message)?.operationFailure;
 }
 
+/** Whether the miss above is a conflict: same-message failures carried
+ * advice that disagreed, so a retry gate must fail closed (CAN-8617). */
+export function hasIpcOperationFailureConflict(message: unknown): boolean {
+  return liveEntry(message)?.conflicted === true;
+}
+
 /** Presentation context from the validated carrier, scoped to the submitted
  * project. Electron's context bridge discards custom Error properties. */
 export function resolveIpcCoworkFolderMissing(

@@ -6,6 +6,7 @@ import {
   STORAGE_OWNERSHIP,
   StorageOutcomeUnknownError,
 } from '@canopy/core-runtime/storage';
+import { DAEMON_LEASE_REQUIRED_MESSAGE } from '@canopy/core-runtime/runtime/errors';
 import {
   environmentPluginCacheRoots,
   PluginCachePathOutsideRootsError,
@@ -159,6 +160,22 @@ export class CatalogPublicationUncertainError extends StorageOutcomeUnknownError
   ) {
     super('directory_flush', undefined, document);
     this.message = message;
+  }
+}
+
+/**
+ * A publication stopped before any write by a proven daemon outage (latched,
+ * unreachable host/session, another data folder, or lapsed lease). Keeps the
+ * plain Error message for existing callers while letting window IPC handlers
+ * classify the outage consistently.
+ */
+export class CatalogPublicationOutageError extends Error {
+  public readonly outage: string;
+
+  public constructor(message: string, outage: string) {
+    super(message);
+    this.name = 'CatalogPublicationOutageError';
+    this.outage = outage;
   }
 }
 interface PublicationScope {
@@ -832,6 +849,11 @@ async function publishThroughDaemon(
   }
   if (settlement.kind === 'not_sent') {
     record(first, 'not_installed');
+    if (settlement.outage !== undefined)
+      throw new CatalogPublicationOutageError(
+        settlement.message,
+        settlement.outage,
+      );
     throw new Error(settlement.message);
   }
   if (settlement.kind === 'outcome_unknown') {
@@ -862,6 +884,12 @@ async function publishThroughDaemon(
         (outcome) => outcome.state === 'installed_uncertain',
       )?.document ?? first,
     );
+  if (
+    settlement.outcomes.length === 0 &&
+    payload.kind === 'not_found' &&
+    payload.message === DAEMON_LEASE_REQUIRED_MESSAGE
+  )
+    throw new CatalogPublicationOutageError(payload.message, 'lease_lapsed');
   throw new Error(payload.message);
 }
 

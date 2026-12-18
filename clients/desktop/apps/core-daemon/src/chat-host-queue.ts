@@ -8,6 +8,7 @@ import {
 } from '@canopy/core-runtime';
 import { QUEUE_ENTRY_REVISION_CONFLICT_REASON } from '@canopy/core-runtime/node/chat/host/queue/receipt-reasons';
 import {
+  assertChatPairingAuthorized,
   CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE,
   ChatDispatchAuthorizationRegistry,
 } from '@canopy/core-runtime/node/chat/queue/chat-dispatch-authorization';
@@ -17,17 +18,21 @@ import {
 } from '@canopy/core-runtime/node/chat/host/workspace/chat-scope-paths';
 import {
   ChatQueueService,
+  ChatTurnBusyError,
   isAutomationRunInput,
+  sameDelivery,
   type ChatQueueEntryGuard,
   type ChatQueueMutationResult,
   type ChatQueueOwnershipPort,
   type ChatQueuePersistenceMutation,
   type ChatQueuePersistenceWrite,
+  type ChatQueueSubmitOptions,
 } from '@canopy/core-runtime/node/chat/queue/chat-queue-service';
 import { evaluateTurnAdmission } from '@canopy/core-runtime/node/chat/queue/chat-turn-phase';
 import { withTurnEnd } from '@canopy/core-runtime/node/chat/state/lib/chat-turn-ends';
 import {
   isInputLedger,
+  isSteerRestoreIntent,
   queueCopiesTakenByClaims,
 } from '@canopy/core-runtime/node/chat/state/services/chat-input-delivery-state';
 import {
@@ -40,6 +45,10 @@ import {
   isValidId,
   validateId,
 } from '@canopy/core-runtime/node/identifiers';
+import {
+  createEmptyPluginSelections,
+  normalizeChatTabPluginSelections,
+} from '@canopy/core-runtime/node/preferences/domain';
 import {
   evaluateStorageWrite,
   StorageWriteRefusedError,
@@ -88,15 +97,15 @@ import {
  * The daemon chat queue host and instruction module (CAN-9199 S29a):
  * composes a daemon-owned `ChatQueueService` over `ChatStateV2Repository` and
  * serves `core.chat.queue.entry.cancel` and `core.chat.queue.entry.update`
- * (`mutation.kind: 'edit' | 'move' | 'lock'`).
+ * (`mutation.kind: 'edit' | 'move' | 'lock'`; `'steer'` with live execution).
  *
  * - Ownership: every call checks `chat_storage_v2` and `chat_storage_manifests`
  *   against the compiled ownership rows before any I/O; while Electron main
  *   remains the writer, calls refuse `capability_unavailable` with
  *   `details.reason: 'ownership'`.
  * - Execution boundary: `ChatQueueService` runs with `holdDrainsForStartup()`
- *   until live provider execution composes (S29b/S31b). `mutation.kind === 'steer'`
- *   refuses `capability_unavailable` with `details.reason: 'execution_uncomposed'`.
+ *   until live provider execution composes (S29b/S31b); without it a steer
+ *   refuses `capability_unavailable` (`details.reason: 'execution_uncomposed'`).
  *   So does `core.chat.queue.entry.force` (CAN-9199 B2-A, Run now and Send
  *   now) for a row it finds: it answers a gone row `not_found` and a stale
  *   entry revision `conflict` as in process, and changes nothing before the
@@ -269,6 +278,8 @@ export interface DaemonChatQueueServiceOptions {
   readonly onError?: (error: unknown, context: string) => void;
   /** Absent in production until the daemon agent worker composes. */
   readonly execution?: DaemonChatQueueExecutionSeam;
+  /** CAN-9908 L2-A2a: the steer step, where turn attempts compose. */
+  readonly steer?: ChatQueueDependencies['steerQueued'];
   /**
    * CAN-9199 CQ-2c-0: releases a watcher's chat delivery authority when the
    * queue drops its send unsent (a deletion's discard, a cancel), as
@@ -282,6 +293,14 @@ export interface DaemonChatQueueServiceOptions {
    * park's wake check reads (OQ-4). Production passes none until D5a.
    */
   readonly ownership?: ChatQueueOwnershipPort;
+  /** CAN-9908 B3q: host-only deliveries the queue keeps but never dispatches. */
+  readonly holdsHostDelivery?: ChatQueueDependencies['holdsHostDelivery'];
+  /**
+   * CAN-9908 L2-B3a: whether a delegate's host-issued delivery is still
+   * admitted by its chat's delegation root. Without one this daemon queue
+   * fails closed and admits none.
+   */
+  readonly isDelegationDeliveryActive?: ChatQueueDependencies['isDelegationDeliveryActive'];
 }
 
 export interface DaemonChatCommandFingerprintClaim {
@@ -395,6 +414,9 @@ function commandFingerprintKeyAndHash(
   if (projectId === undefined || worktreeId === undefined) return null;
   const { _meta: _ignored, ...canonical } = params;
   void _ignored;
+  // CAN-9908: as the send's own binding, a send's launch intent is not part
+  // of it (a replay whose settings moved is the same send).
+  if (operation === 'core.chat.message.send') delete canonical['launchIntent'];
   const key = JSON.stringify([projectId, worktreeId, commandId]);
   const fingerprint = createHash('sha256')
     .update(stableStringify([operation, canonical]) ?? 'null')
@@ -784,9 +806,83 @@ function recordUnacceptedTurnEndMutation(
   };
 }
 
+const INPUT_UNAVAILABLE_TO_QUEUE = 'The input is no longer available to queue';
+
+/**
+ * Electron main's `restore-input` ledger write (chat-state-service.ts): the
+ * withdrawn row (`cancelled` or `editing`, `uncertain` when allowed) of the
+ * same epoch, still carrying the restore's intent, goes back to `queued`
+ * with the restored text, and its draft, intent and continuation clear. A
+ * miss throws, so the restore's queue copy never lands. Steer restore and
+ * ordinary continuation restore are deferred to L2-A2b (CAN-9908), so a
+ * restore carrying steer or continuation markers in either its arguments or
+ * the persisted ledger row is refused.
+ */
+function restoredInputMutation(
+  tab: ChatState['tabsFile']['tabs'][number] | undefined,
+  chatId: string,
+  mutation: Extract<ChatQueuePersistenceMutation, { type: 'restore-input' }>,
+): ChatMutation {
+  const ledger = tab?.kind === 'file' ? undefined : tab?.inputDelivery;
+  const row = isInputLedger(ledger)
+    ? ledger.rows.find(({ id }) => id === mutation.rowId)
+    : undefined;
+  if (
+    !isInputLedger(ledger) ||
+    !row ||
+    ledger.epoch !== mutation.epoch ||
+    mutation.steerAttemptId !== undefined ||
+    (mutation.intent !== undefined && isSteerRestoreIntent(mutation.intent)) ||
+    mutation.continuation !== undefined ||
+    row.currentAttemptId !== undefined ||
+    (row.queueIntent !== undefined &&
+      isSteerRestoreIntent(row.queueIntent.commandId)) ||
+    row.ordinaryContinuation !== undefined ||
+    (row.state !== 'cancelled' &&
+      row.state !== 'editing' &&
+      !(mutation.allowUncertain === true && row.state === 'uncertain')) ||
+    (mutation.intent !== undefined &&
+      row.queueIntent?.commandId !== mutation.intent)
+  ) {
+    throw new Error(INPUT_UNAVAILABLE_TO_QUEUE);
+  }
+  return {
+    type: 'tab.metadata_patched',
+    tabId: chatId,
+    patch: {
+      inputDelivery: {
+        ...ledger,
+        rows: ledger.rows.map((candidate) => {
+          if (candidate !== row) return candidate;
+          const {
+            draft: _draft,
+            queueIntent: _queueIntent,
+            ordinaryContinuation: _ordinaryContinuation,
+            ...kept
+          } = candidate;
+          void _draft;
+          void _queueIntent;
+          void _ordinaryContinuation;
+          return {
+            ...kept,
+            state: 'queued',
+            revision: candidate.revision + 1,
+            text: mutation.request.text,
+            payload: mutation.request,
+            ...(mutation.ordinaryOnly === true ? { ordinaryOnly: true } : {}),
+          };
+        }),
+      },
+    },
+  };
+}
+
 function reconcileDaemonHostQueue(
   repository: ChatStateV2Repository,
   now: () => number,
+  holdsHostDelivery?: ChatQueueDependencies['holdsHostDelivery'],
+  /** Held row ids the live queue hydrated or wrote (CAN-9908). */
+  loadedRowIds: Set<string> = new Set(),
 ): (
   target: ChatQueueTarget,
   queuedMessageIds: readonly string[],
@@ -807,6 +903,12 @@ function reconcileDaemonHostQueue(
     inFlight,
     write,
   ): Promise<void> => {
+    // CAN-9908: the held rows the queue knew when it took this snapshot (the
+    // call is synchronous with it), so a later hydration changes nothing.
+    const known = new Set(loadedRowIds);
+    for (const message of queuedMessages ?? [])
+      if (holdsHostDelivery?.(message.request) === true)
+        loadedRowIds.add(message.id);
     const scope: ScopeKey = {
       projectId: target.projectId,
       worktreeId: target.worktreeId,
@@ -821,10 +923,13 @@ function reconcileDaemonHostQueue(
           candidate.id === target.chatId && candidate.kind !== 'file',
       )
     ) {
+      if (mutation?.type === 'restore-input') {
+        throw new Error(INPUT_UNAVAILABLE_TO_QUEUE);
+      }
       write?.beforePublish?.();
       return;
     }
-    await repository.transactWith(
+    const commit = await repository.transactWith(
       scope,
       (current, _revision, transaction) => {
         const previous = current.runtimeByChatId[target.chatId] ?? {
@@ -850,7 +955,14 @@ function reconcileDaemonHostQueue(
             message.request.userMessageId ===
               previous.activeTurn?.userMessageId,
         );
-        const takenByClaims = queueCopiesTakenByClaims(tab?.inputDelivery);
+        // A restore queues its own row in this write, before its commit
+        // applies, so that row's copy is not taken (main, CAN-8967).
+        const takenByClaims = queueCopiesTakenByClaims(
+          tab?.inputDelivery,
+          mutation?.type === 'restore-input'
+            ? { rowId: mutation.rowId, steerAttemptId: mutation.steerAttemptId }
+            : undefined,
+        );
         const nextQueuedMessageIds = queuedMessageIds.filter(
           (id) => !takenByClaims.has(id),
         );
@@ -898,6 +1010,33 @@ function reconcileDaemonHostQueue(
           nextQueuedMessages.push(message);
           representedUserMessageIds.add(message.request.userMessageId);
         }
+        // CAN-9908: a held host delivery has no launch record and the queue
+        // never dispatches it, so a write whose snapshot never knew a saved
+        // one (taken before the queue hydrated it) keeps it, ahead of newer
+        // rows. A known row it leaves out (a failed save's rollback) goes, as
+        // does one a claim, its transcript row or a mutation naming it takes.
+        const held: PersistedHostQueuedMessage[] = [];
+        for (const message of previous.queuedMessages ?? []) {
+          const id = message.request.userMessageId;
+          if (
+            holdsHostDelivery?.(message.request) !== true ||
+            known.has(message.id) ||
+            !previous.queuedMessageIds.includes(message.id) ||
+            representedUserMessageIds.has(id) ||
+            takenByClaims.has(message.id) ||
+            (mutation !== undefined &&
+              ('requests' in mutation
+                ? mutation.requests.some((row) => row.userMessageId === id)
+                : 'request' in mutation &&
+                  mutation.request.userMessageId === id)) ||
+            tab?.messages.some((row) => row.id === id)
+          )
+            continue;
+          held.push(message);
+          representedUserMessageIds.add(id);
+        }
+        nextQueuedMessages.unshift(...held);
+        nextQueuedMessageIds.unshift(...held.map(({ id }) => id));
         // CAN-9909 D3: a row bound to a live launch attempt stays until its
         // drain or a cancel, whatever this process's queue holds in memory:
         // a parked or held (claimed, outcome unknown) row first in line, an
@@ -981,8 +1120,11 @@ function reconcileDaemonHostQueue(
             },
           },
         ];
+        if (mutation?.type === 'restore-input') {
+          mutations.push(restoredInputMutation(tab, target.chatId, mutation));
+        }
         const restoredAsyncQuestionId =
-          mutation?.type === 'edit'
+          mutation?.type === 'edit' || mutation?.type === 'restore-input'
             ? mutation.restoredAsyncQuestionId
             : mutation?.type === 'cancel'
               ? mutation.request.asyncQuestionId
@@ -1127,6 +1269,9 @@ function reconcileDaemonHostQueue(
         ...(write?.beforePublish ? { beforePublish: write.beforePublish } : {}),
       },
     );
+    if (mutation?.type === 'restore-input' && !commit.applied) {
+      throw new Error(INPUT_UNAVAILABLE_TO_QUEUE);
+    }
   };
 }
 
@@ -1165,6 +1310,9 @@ function hydratePersistedQueueForChat(
     );
   };
   const persistedMessages = runtime?.queuedMessages ?? [];
+  const loaded = loadedHostRowIds.get(queue);
+  for (const { id, request } of persistedMessages)
+    if (loaded?.holds(request) === true) loaded.ids.add(id);
   const orderIndex = new Map<string, number>();
   durableOrder.forEach((id, index) => orderIndex.set(id, index));
   const orderedMessages = [...persistedMessages].sort((left, right) => {
@@ -1907,6 +2055,7 @@ export function createDaemonChatQueueService(
   const now = options.now ?? Date.now;
   const timers = new Set<ReturnType<typeof setTimeout>>();
   const execution = options.execution ?? REFUSING_QUEUE_EXECUTION;
+  const loadedRowIds = new Set<string>();
   const service = new ChatQueueService({
     dispatch: (...args): ReturnType<DaemonChatQueueExecutionSeam['dispatch']> =>
       execution.dispatch(...args),
@@ -1920,17 +2069,34 @@ export function createDaemonChatQueueService(
     hasPendingProviderContinuation: (): boolean => false,
     // CAN-9910 row 35: whether a dispatched turn is an automation run's.
     isAutomationRunInput,
+    holdsHostDelivery: options.holdsHostDelivery,
     ...(options.releaseWatcherAuthority && {
       releaseWatcherAuthority: options.releaseWatcherAuthority,
     }),
     ...(options.ownership && { ownership: options.ownership }),
+    // Fails closed: no root check composed admits no delegation delivery.
+    isDelegationDeliveryActive:
+      options.isDelegationDeliveryActive ?? ((): boolean => false),
     // L2-1': a composed queue issues its dispatch capabilities over the
     // host's own turn ownership, never Electron main's process registry.
     ...(options.execution &&
       options.ownership && {
         authorization: new ChatDispatchAuthorizationRegistry(options.ownership),
       }),
-    persistRuntime: reconcileDaemonHostQueue(options.repository, now),
+    ...(options.steer && {
+      steerQueued: options.steer,
+      // A daemon run launches with no plugin selections: a row with any waits.
+      getActiveProviderPluginSelections: createEmptyPluginSelections,
+      normalizePluginSelections: normalizeChatTabPluginSelections,
+      pluginSelectionsEqual: (a, b): boolean =>
+        stableStringify(a) === stableStringify(b),
+    }),
+    persistRuntime: reconcileDaemonHostQueue(
+      options.repository,
+      now,
+      options.holdsHostDelivery,
+      loadedRowIds,
+    ),
     hasCommittedMessage: (target, userMessageId): Promise<boolean> =>
       options.repository.hasMessage(
         { projectId: target.projectId, worktreeId: target.worktreeId },
@@ -1956,6 +2122,11 @@ export function createDaemonChatQueueService(
     }),
   });
   service.holdDrainsForStartup();
+  if (options.holdsHostDelivery)
+    loadedHostRowIds.set(service, {
+      ids: loadedRowIds,
+      holds: options.holdsHostDelivery,
+    });
   return {
     service,
     dispose: () => {
@@ -1963,6 +2134,274 @@ export function createDaemonChatQueueService(
       timers.clear();
     },
   };
+}
+
+/** Per hold-enabled queue: the saved rows it hydrated (CAN-9908). */
+const loadedHostRowIds = new WeakMap<
+  ChatQueueService,
+  {
+    ids: Set<string>;
+    holds: NonNullable<ChatQueueDependencies['holdsHostDelivery']>;
+  }
+>();
+/** Per queue and chat: the tail of its host-delivery work (CAN-9908). */
+const hostDeliveryTails = new WeakMap<
+  ChatQueueService,
+  Map<string, Promise<void>>
+>();
+
+/**
+ * CAN-9908: runs `run` for one chat after its earlier host-delivery work,
+ * with the chat's saved queue hydrated into `service` first, in durable
+ * order, so a held delivery is never judged against a partial queue. Not
+ * reentrant: `run` must not await host-delivery work for the same chat.
+ * Callers pass a canonical worktree id (an alias gets its own queue entry).
+ */
+export function withHostDeliveryChat<T>(
+  service: ChatQueueService,
+  repository: ChatStateV2Repository,
+  target: ChatQueueTarget,
+  run: (state: ChatState) => Promise<T> | T,
+): Promise<T> {
+  let tails = hostDeliveryTails.get(service);
+  if (!tails)
+    hostDeliveryTails.set(service, (tails = new Map<string, Promise<void>>()));
+  const key = JSON.stringify([
+    target.projectId,
+    target.worktreeId,
+    target.chatId,
+  ]);
+  const scope = { projectId: target.projectId, worktreeId: target.worktreeId };
+  const work = async (): Promise<T> => {
+    const end = service.beginInputHydration(scope.projectId, scope.worktreeId);
+    try {
+      const state = await repository.getState(scope, {
+        chatIds: [target.chatId],
+      });
+      hydratePersistedQueueForChat(service, state, target.chatId);
+      await recoverAdmittingQueueRowsForChat(
+        repository,
+        service,
+        scope,
+        state,
+        target.chatId,
+        'write',
+      );
+      return await run(state);
+    } finally {
+      end();
+    }
+  };
+  const result = (tails.get(key) ?? Promise.resolve()).then(work);
+  const tail = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  tails.set(key, tail);
+  void tail.then(() => {
+    if (tails.get(key) === tail) tails.delete(key);
+  });
+  return result;
+}
+
+/** Where storage has a held delivery: its transcript, a taken row, its queue. */
+async function savedHostDelivery(
+  repository: ChatStateV2Repository,
+  request: ChatSendMessageRequest,
+): Promise<
+  'no-chat' | 'delivered' | 'taken' | 'queued' | 'changed' | 'absent'
+> {
+  const scope = {
+    projectId: request.projectId,
+    worktreeId: request.worktreeId,
+  };
+  const { chatId, userMessageId: id } = request;
+  const state = await repository.getState(scope, { chatIds: [chatId] });
+  const tab = state.tabsFile.tabs.find(
+    (candidate) => candidate.id === chatId && candidate.kind !== 'file',
+  );
+  if (!tab) return 'no-chat';
+  // A point lookup: a delivered message may be older than the loaded page.
+  if (await repository.hasMessage(scope, chatId, id)) return 'delivered';
+  const ledger = isInputLedger(tab.inputDelivery)
+    ? tab.inputDelivery
+    : undefined;
+  // Steered, claimed or withdrawn, or a cancel's durable turn end.
+  if (
+    tab.unacceptedTurnEnds?.[id] !== undefined ||
+    ledger?.rows.some((row) => row.id === id && row.state !== 'queued')
+  )
+    return 'taken';
+  const saved = state.runtimeByChatId[chatId]?.queuedMessages?.find(
+    (message) => message.request.userMessageId === id,
+  );
+  if (!saved) return 'absent';
+  return sameDelivery(saved.request, request) ? 'queued' : 'changed';
+}
+
+/**
+ * CAN-9908: submits a delegate's held host delivery once per delivery id.
+ * The chat's saved queue loads first; a delivery storage already took (sent,
+ * steered, claimed, cancelled) adds no row, and the queue dedupes the rest (a
+ * saved, saving, reserved or withdrawn row). It answers only for this exact
+ * delivery as storage holds it after the submit.
+ */
+export function submitHostDelivery(
+  service: ChatQueueService,
+  repository: ChatStateV2Repository,
+  request: ChatSendMessageRequest,
+  options: ChatQueueSubmitOptions = {},
+): Promise<'queued' | 'delivered'> {
+  const id = request.managedDelegationDeliveryId;
+  if (!id || id !== request.userMessageId)
+    return Promise.reject(new Error('Invalid delegation delivery'));
+  // It never starts now, and no answer skips the pairing check.
+  if (options.startNowOnly) return Promise.reject(new ChatTurnBusyError());
+  return withHostDeliveryChat(service, repository, request, async () => {
+    assertChatPairingAuthorized(options.canCommit);
+    const before = await savedHostDelivery(repository, request);
+    if (before === 'no-chat') throw new Error('Chat not found');
+    if (before === 'delivered') return 'delivered';
+    if (before === 'taken')
+      throw new Error('This host-only delivery was already taken');
+    await service.submit(request, 'desktop', undefined, options);
+    // A lost save, a failed cancel that put an unsaved row back, or another
+    // payload saved under this id: never acknowledged.
+    const after = await savedHostDelivery(repository, request);
+    if (after === 'delivered') return 'delivered';
+    if (after === 'queued' || after === 'taken') return 'queued';
+    throw new Error('This host-only delivery was not saved');
+  });
+}
+
+/** CAN-9908 L2-B3a: whether a request is a delegation root's host delivery. */
+export const isHostDelivery = (request: ChatSendMessageRequest): boolean =>
+  !!request.managedDelegationDeliveryId &&
+  request.managedDelegationDeliveryId === request.userMessageId;
+
+/**
+ * CAN-9908 L2-B3a: one delegate's upward message into its root chat, inside
+ * the chat's host-delivery work (hydrated, serialized with its cancels). With
+ * nothing live or saved ahead of it, a running daemon turn takes it through
+ * the A2a steer, its claim rechecking that the root still holds it; a steer
+ * the worker did not keep answers unknown. Otherwise, behind a foreground
+ * turn, it is held as a hidden row, its save fenced on the root still
+ * holding it. An idle parent's message is refused (R2).
+ */
+export async function enqueueHostMessage(
+  service: ChatQueueService,
+  repository: ChatStateV2Repository,
+  request: ChatSendMessageRequest,
+  options: {
+    readonly steer: boolean;
+    readonly live: () => boolean;
+    readonly steerQueued?: ChatQueueDependencies['steerQueued'];
+  },
+): Promise<'steered' | 'queued'> {
+  const deliveryId = request.managedDelegationDeliveryId;
+  if (!deliveryId || !isHostDelivery(request) || !options.live())
+    throw new Error('Invalid delegation delivery');
+  const { steerQueued } = options;
+  const steered =
+    options.steer &&
+    steerQueued !== undefined &&
+    (await withHostDeliveryChat(service, repository, request, async () => {
+      // Rechecked when the claim publishes; after it, only the root counts.
+      let claimed = false;
+      const first = (): boolean =>
+        options.live() &&
+        (claimed || service.hasNothingAhead(request, deliveryId));
+      if (!first()) return false;
+      // A refusal before the claim wrote nothing: the queue may still take it.
+      const taken = await steerQueued(
+        request,
+        () => [],
+        {
+          commandId: `delegation-upward:${deliveryId}`,
+          outcome: 'applied',
+          entityId: request.chatId,
+          queueRequestFingerprint: `delegation-upward:${deliveryId}`,
+        },
+        () => (claimed = true),
+        'desktop',
+        'restore',
+        { row: first },
+        deliveryId,
+        null,
+      ).catch(() => false);
+      if (
+        taken &&
+        !(await steeredDeliveryKept(repository, request, deliveryId))
+      )
+        throw new Error('The running turn did not keep the delivery');
+      return taken;
+    }));
+  if (steered) return 'steered';
+  // Queue-only, behind a turn that owns the chat (canonical ownership
+  // included). A host message never launches a turn by itself (R2).
+  if (!service.hasForegroundOwner(request))
+    throw new Error('The parent chat has no running turn to queue behind');
+  // Its save commits only while the root still holds the delivery and the
+  // turn still owns the chat, so a close or an idle parent leaves no row.
+  const outcome = await submitHostDelivery(service, repository, request, {
+    canCommit: () => options.live() && service.hasForegroundOwner(request),
+  });
+  // Already in the transcript: nothing is left to withdraw.
+  return outcome === 'delivered' ? 'steered' : 'queued';
+}
+
+/** Whether the A2a steer kept the delivery row it claimed (not cancelled). */
+export async function steeredDeliveryKept(
+  repository: ChatStateV2Repository,
+  target: ChatQueueTarget,
+  id: string,
+): Promise<boolean> {
+  const state = await repository.getState(target, { chatIds: [target.chatId] });
+  const ledger = state.tabsFile.tabs.find(
+    (tab) => tab.id === target.chatId,
+  )?.inputDelivery;
+  const row = isInputLedger(ledger)
+    ? ledger.rows.find((candidate) => candidate.id === id)
+    : undefined;
+  // Only a worker-accepted steer counts; an uncertain one answers unknown.
+  return row?.state === 'pending' || row?.state === 'picked-up';
+}
+
+/**
+ * CAN-9908 L2-B3a: withdraws a delegation root's unsent host rows after its
+ * chat's earlier host-delivery work; throws when one stays queued (a busy
+ * cancel), so the close reports it.
+ */
+export function cancelHostMessages(
+  service: ChatQueueService,
+  repository: ChatStateV2Repository,
+  target: ChatQueueTarget,
+  pending: readonly string[],
+): Promise<void> {
+  // After any delivery still being submitted, so it finds that row.
+  return withHostDeliveryChat(service, repository, target, () =>
+    withdrawHostRows(service, target, pending),
+  );
+}
+
+async function withdrawHostRows(
+  service: ChatQueueService,
+  target: ChatQueueTarget,
+  pending: readonly string[],
+): Promise<void> {
+  // A cancel during queue recovery answers busy: retry until it settles.
+  let ids = pending;
+  for (let attempt = 0; ids.length; attempt += 1) {
+    await service.cancelUserMessages(target, ids);
+    const running = service.runningTurnUserMessageId(target);
+    ids = ids.filter(
+      (id) => id !== running && service.holdsUserMessage(target, id),
+    );
+    if (ids.length && attempt === 5)
+      throw new Error('A delegation host message stayed queued');
+    if (ids.length)
+      await new Promise((resolve) => setTimeout(resolve, 20 << attempt));
+  }
 }
 
 interface CommandBinding {
@@ -2620,7 +3059,7 @@ export function createDaemonChatQueueModule(
           context,
         ): Promise<QueueResult> => {
           admit(params, context);
-          if (params.mutation.kind === 'steer') {
+          if (params.mutation.kind === 'steer' && !options.liveExecution) {
             throw unavailable(
               'execution_uncomposed',
               'Queued message steering requires live turn execution, which is not composed on this daemon.',
@@ -2656,7 +3095,8 @@ export function createDaemonChatQueueModule(
                 fingerprint,
                 {
                   durableReceiptExpected: !isLock,
-                  checkExpectedRevision: !isLock,
+                  // As main's requiresExpectedRevision: not a lock or steer.
+                  checkExpectedRevision: !isLock && mutation.kind !== 'steer',
                 },
                 async (repository, queue, scope, guard) => {
                   const durableCommandResult = {
@@ -2665,6 +3105,22 @@ export function createDaemonChatQueueModule(
                     entityId: params.chatId,
                     queueRequestFingerprint: fingerprint,
                   };
+                  if (mutation.kind === 'steer') {
+                    const outcome = await queue.steer(
+                      { ...scope, chatId: params.chatId },
+                      params.entryId,
+                      durableCommandResult,
+                      guard,
+                    );
+                    return mapQueueOutcome(
+                      repository,
+                      scope,
+                      params.commandId,
+                      params.chatId,
+                      outcome,
+                      false,
+                    );
+                  }
                   if (mutation.kind === 'edit') {
                     const attachments = mutation.attachments;
                     const outcome = await queue.edit(

@@ -1699,11 +1699,20 @@ export function createMarketplaceService(
           request,
           request.operation ?? { scope: 'daemon', operationId: randomUUID() },
         ),
-      addMarketplace: (request) =>
-        add(request.repo, {
+      addMarketplace: async (request) => {
+        // CAN-9911 A2: this host can't record a share, so main adds it.
+        if (request.fromShare !== undefined)
+          throw new CanopyOperationError({
+            kind: 'capability_unavailable',
+            code: CORE_CATALOG_PLUGIN_WRITE_CODES.hostDeclined,
+            message: 'This marketplace change is handled by the desktop app.',
+            retry: { kind: 'never' },
+          });
+        return await add(request.repo, {
           operationId: request.operation?.operationId ?? randomUUID(),
           scope: request.operation?.scope ?? SOURCE_UPSERT_SCOPE,
-        }),
+        });
+      },
       refreshMarketplaces: (request) =>
         refresh(
           {

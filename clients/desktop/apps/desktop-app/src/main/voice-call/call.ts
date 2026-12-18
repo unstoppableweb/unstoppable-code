@@ -13,6 +13,7 @@ import {
 } from '@canopy/desktop-shared/voice-call/local-call';
 import type {
   VoiceChatTarget,
+  VoiceDeliveryCue,
   VoiceSpeechSurface,
 } from '@canopy/protocol/canopy-core';
 import { speakable } from '@canopy/core-runtime/voice';
@@ -20,6 +21,7 @@ import type { CloudSpeechFallbackReason } from './cloud-speech-client';
 import type { AsrModelFiles, CloudTtsConfig, TtsModelFiles } from './config';
 import type { SpeechWorkerCommand } from './speech-protocol';
 import {
+  GREETING_CUE,
   VoiceConversation,
   type ConversationEvent,
   type VoiceAgentTurn,
@@ -104,7 +106,13 @@ export interface VoiceCallTimers {
 
 /** A call's paid cloud voice (`cloud-speech-host.ts`). */
 export interface CallCloudSpeech {
-  synthesize(event: { id: string; epoch: number; text: string }): void;
+  /** One phrase; `cue` is rendered as the model's markup on its request. */
+  synthesize(event: {
+    id: string;
+    epoch: number;
+    text: string;
+    cue?: VoiceDeliveryCue;
+  }): void;
   /** Opens its connection ahead of the first phrase. */
   warm(): void;
   /** An interruption: drops the requests in flight. */
@@ -534,7 +542,7 @@ export class VoiceCall {
     };
     media.send({ type: 'hold' });
     this.listen(false);
-    this.postSpeech(id, text);
+    this.postSpeech(id, text, GREETING_CUE);
     this.schedule(() => {
       if (this.greeting?.heldAt === null) this.end('speech_failed');
     }, GREETING_HOLD_TIMEOUT_MS);
@@ -546,8 +554,11 @@ export class VoiceCall {
     this.media?.send({ type: 'listen', on });
   }
 
-  /** Asks synthesis for one phrase in the call's current epoch. */
-  private postSpeech(id: string, text: string): void {
+  /**
+   * Asks synthesis for one phrase in the call's current epoch, opening with
+   * `cue` when the cloud voice speaks it.
+   */
+  private postSpeech(id: string, text: string, cue?: VoiceDeliveryCue): void {
     // The local voice reads symbols as words for a call's phrases, as it
     // always has; the cloud voice reads the text as written.
     this.speech?.tts.post({
@@ -556,6 +567,7 @@ export class VoiceCall {
       text,
       epoch: this.epoch,
       kokoroReadings: true,
+      ...(cue === undefined ? {} : { cue }),
     });
   }
 
@@ -711,11 +723,14 @@ export class VoiceCall {
           );
         },
       },
-      speak: (id, text): void => {
-        this.postSpeech(id, text);
+      speak: (id, text, cue): void => {
+        this.postSpeech(id, text, cue);
         this.spokeLine(id, text);
         this.timePhrase(id, text);
       },
+      // A cue is heard only from the cloud voice, until it falls back.
+      performsCues: (): boolean =>
+        this.cloud !== null && this.fallbackLine === null,
       stopSpeaking: (): void => {
         this.epoch += 1;
         speech.tts.post({ type: 'cancel', epoch: this.epoch });

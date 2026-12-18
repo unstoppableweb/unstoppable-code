@@ -68,7 +68,14 @@ export function createWorktreeCreationActions({
     createWorktree: async (projectId, options) => {
       const item = get().projects.find((p) => p.id === projectId);
       if (!item || item.type === 'cowork') return undefined;
-      const attempt = beginAttempt(JSON.stringify(['create', projectId]));
+      // CAN-10391: an agent's create reports to its caller. It takes no
+      // part in the person's attempt slot, so it never clears, replaces or
+      // outdates the person's error card.
+      const failureToCaller = options?.failureToCaller;
+      const attempt =
+        failureToCaller === undefined
+          ? beginAttempt(JSON.stringify(['create', projectId]))
+          : null;
 
       // Immediately uncollapse and show loading placeholder; an agent's
       // create (CAN-9531) leaves a collapsed project collapsed.
@@ -81,7 +88,6 @@ export function createWorktreeCreationActions({
       set({
         projects: expanding,
         creatingWorktreeForProject: nextCreating,
-        worktreeError: null,
       });
 
       try {
@@ -158,6 +164,7 @@ export function createWorktreeCreationActions({
                 ...(finalized.setupPhase
                   ? { setupPhase: finalized.setupPhase }
                   : {}),
+                ...(created.botHold ? { botHold: true as const } : {}),
               }
             : undefined;
         }
@@ -217,6 +224,7 @@ export function createWorktreeCreationActions({
               ...(finalized.setupPhase
                 ? { setupPhase: finalized.setupPhase }
                 : {}),
+              ...(created.botHold ? { botHold: true as const } : {}),
             }
           : undefined;
       } catch (error) {
@@ -225,15 +233,17 @@ export function createWorktreeCreationActions({
         const appError = toAppError(resolveClientAppError(error));
         set({
           creatingWorktreeForProject: doneCreating,
-          ...(isCurrentAttempt(attempt)
+          ...(attempt !== null && isCurrentAttempt(attempt)
             ? {
                 worktreeError: appError ? createFailure(appError) : null,
               }
             : {}),
         });
+        if (failureToCaller !== undefined && appError)
+          failureToCaller(createFailure(appError));
         return undefined;
       } finally {
-        finishAttempt(attempt);
+        if (attempt !== null) finishAttempt(attempt);
       }
     },
     repairPendingWorkspaceWorktree: async (restoreClaudeMd) => {

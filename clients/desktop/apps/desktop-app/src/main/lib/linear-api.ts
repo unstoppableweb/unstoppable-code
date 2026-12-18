@@ -40,10 +40,6 @@ const MAX_CURSOR_LENGTH = 512;
 // Each selection names only the fields main reads: Linear caps one query at
 // 10,000 complexity points and rate-limits by complexity as well as requests
 // (with `X-RateLimit-*` headers): https://linear.app/developers/rate-limiting
-const VIEWER_QUERY = `query viewer {
-  viewer { name displayName }
-}`;
-
 const SEARCH_ISSUES_QUERY = `query searchIssues($term: String!) {
   searchIssues(term: $term) {
     nodes { id identifier title description url priority priorityLabel branchName }
@@ -107,7 +103,6 @@ const JSON_CONTENT_TYPE_PATTERN =
 const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f-\u009f]/;
 
 export type LinearApiOperation =
-  | 'viewer'
   | 'searchIssues'
   | 'issue_attachments'
   | 'referencePreviewIssue'
@@ -159,11 +154,6 @@ export class LinearApiError extends Error {
 
 export function isLinearApiError(value: unknown): value is LinearApiError {
   return value instanceof LinearApiError;
-}
-
-export interface LinearViewer {
-  readonly name: string;
-  readonly displayName: string | null;
 }
 
 export interface LinearIssueSearchResult {
@@ -605,35 +595,6 @@ function readPreviewNode(value: unknown): LinearIssuePreviewNode | null {
     state,
     assignee,
     project,
-  };
-}
-
-export async function readLinearViewer(
-  apiKey: string,
-  options?: LinearRequestOptions,
-): Promise<LinearViewer> {
-  const operation: LinearApiOperation = 'viewer';
-  if (!isValidApiKey(apiKey)) throw invalidInput(operation);
-  const response = await request({
-    operation,
-    apiKey,
-    query: VIEWER_QUERY,
-    variables: {},
-    signal: options?.signal,
-  });
-  const viewer = isRecord(response.data) ? response.data.viewer : null;
-  if (
-    !isRecord(viewer) ||
-    typeof viewer.name !== 'string' ||
-    (viewer.displayName !== undefined &&
-      viewer.displayName !== null &&
-      typeof viewer.displayName !== 'string')
-  ) {
-    throw operationResultError(operation, response);
-  }
-  return {
-    name: viewer.name,
-    displayName: readNullableString(viewer.displayName),
   };
 }
 

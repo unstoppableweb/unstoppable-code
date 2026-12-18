@@ -541,6 +541,7 @@ function agentSentWireFields(
     agentSentChatId: sender.chatId,
     agentSentChatTitle: info.chatTitle,
     agentSentProjectLabel: info.projectLabel,
+    ...(info.botName !== undefined ? { agentSentBotName: info.botName } : {}),
   };
 }
 

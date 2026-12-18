@@ -105,6 +105,7 @@ function desktopFeedbackHost(): CoreFeedbackHost {
         method: init.method,
         ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
         timeoutMs: TURN_FEEDBACK_TIMEOUT_MS,
+        ...(init.signal === undefined ? {} : { signal: init.signal }),
         ...(init.workOwner === undefined
           ? {}
           : { headers: { [AI_CREDITS_WORK_OWNER_HEADER]: init.workOwner } }),

@@ -43,6 +43,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { QueuedEditComposerSlot } from '@canopy/ui-app/chat-panel';
 import { ChatInput } from './ChatInput';
 import { DesktopBotHeldTaskNotice } from '@/components/bots/DesktopBotHeldTaskNotice';
+import { BotHeldTaskQueuedMessage, useBotHeldTask } from '@canopy/ui-app/bots';
 import { DesktopBillingSetupGate } from '@/components/billing/DesktopBillingSetupGate';
 import { useDesktopBillingGate } from '@/hooks/useDesktopBillingReadiness';
 import { isWebCoreScope } from '@/lib/chat-authority';
@@ -318,6 +319,17 @@ export function ChatContent({
         ? { projectId: target.projectId, worktreeId: target.worktreeId }
         : null;
     }),
+  );
+
+  // CAN-10389: a held Bot task's chat shows its first message greyed as
+  // queued, in place of the empty state and its suggestions.
+  const heldTask = useBotHeldTask(
+    readOnly || recoveryScope === null
+      ? null
+      : {
+          projectId: recoveryScope.projectId,
+          taskId: recoveryScope.worktreeId,
+        },
   );
 
   // Messages live share viewers wrote in this chat (CAN-10119): merged for
@@ -667,6 +679,12 @@ export function ChatContent({
                     }}
                   />
                 </div>
+              ) : heldTask !== null ? (
+                <div className="mx-auto mt-auto w-full max-w-[var(--chat-reading-width)] py-4">
+                  {heldTask.firstMessage !== undefined && (
+                    <BotHeldTaskQueuedMessage text={heldTask.firstMessage} />
+                  )}
+                </div>
               ) : emptyStateCenter ? (
                 <div
                   className={`${emptyStateCenterPlacement === 'center' ? 'my-auto' : 'mt-auto'} w-full py-4`}
@@ -681,7 +699,7 @@ export function ChatContent({
             </div>
             {/* Suggestions anchor to the bottom of the empty transcript area,
               directly above the composer. */}
-            {!billingGated && (
+            {!billingGated && heldTask === null && (
               <div className="mx-auto w-full max-w-[var(--chat-reading-width)] chat-width-transition">
                 {emptyStateSuggestions}
               </div>

@@ -153,6 +153,11 @@ interface WindowsMigrationCompositionOptions {
   readonly host: () => MigrationHostFacts;
   /** Must revoke issued sessions and fence releases already in flight. */
   readonly retireSessions: () => void;
+  /**
+   * CAN-5865 Unit A custody evidence, qualification only: both ends must
+   * carry the hardened process DACL. Production composes no verifier.
+   */
+  readonly requireCustody?: boolean;
 }
 
 interface WindowsMigrationComposition {
@@ -191,7 +196,11 @@ function compose(
       ? preparations.get(options.prepared)
       : undefined;
   const verifier = trust
-    ? createWindowsMigrationVerifier({ trust, capture: options.capture })
+    ? createWindowsMigrationVerifier({
+        trust,
+        capture: options.capture,
+        requireCustody: options.requireCustody === true,
+      })
     : null;
   let closed = false;
   let judged = false;

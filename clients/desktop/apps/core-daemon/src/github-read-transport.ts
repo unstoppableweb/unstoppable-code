@@ -1,13 +1,21 @@
-import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
+import type { CloudAccountRequestPort } from '@canopy/core-runtime/node/cloud-account/request-port';
 import type { GitHubCredentialLeasePort } from '@canopy/core-runtime/node/git';
 import { GitHubBrokerError } from '@canopy/core-runtime/node/github/broker/errors';
 import {
   isGitHubWriteOperation,
+  isValidIfNoneMatch,
   type GitHubReadTransport,
   type GitHubReadOperation,
 } from '@canopy/core-runtime/node/github/daemon-github-broker';
 
 const LEASE_TTL_MS = 30_000;
+const SIGNED_OUT_CLOUD_REASONS: ReadonlySet<string> = new Set([
+  'inactive',
+  'no_cloud',
+  'signed_out',
+  'session_expired',
+]);
 
 const refused = (reason: string): GitHubBrokerError =>
   new GitHubBrokerError(
@@ -91,6 +99,59 @@ export async function resolveGitHubCliScope(
   }
 }
 
+/** Purpose-bound credential scope hash (never exposes token bytes). */
+export type GitHubDerivedScopePurpose = 'pr-tracking' | 'reference-preview';
+
+const deriveCredentialScope = (prefix: string, material: Uint8Array): string =>
+  createHash('sha256')
+    .update(prefix)
+    .update(material)
+    .digest('base64url')
+    .slice(0, 24);
+
+export async function resolveGitHubDerivedCredentialScope(options: {
+  readonly leases: GitHubCredentialLeasePort;
+  readonly operation: GitHubReadOperation;
+  readonly purpose: GitHubDerivedScopePurpose;
+  readonly githubCli: boolean;
+  readonly credentialEpoch: () => Promise<string | null>;
+  readonly cloudAccount?: Pick<CloudAccountRequestPort, 'current'>;
+}): Promise<string | null> {
+  let prefix = 'github-pr-tracking\0';
+  if (options.purpose === 'reference-preview') {
+    const cur = options.cloudAccount
+      ? await options.cloudAccount.current()
+      : null;
+    if (
+      cur &&
+      cur.kind !== 'ready' &&
+      !SIGNED_OUT_CLOUD_REASONS.has(cur.reason)
+    )
+      throw new Error('Cloud account state is unavailable.');
+    prefix = `github-reference-preview\0${cur?.kind === 'ready' ? (cur.accountId ?? '') : ''}\0`;
+  }
+  const eligible =
+    (await options.credentialEpoch()) === null && options.githubCli;
+  const minted = await options.leases.mint({
+    purpose: 'github-api',
+    audience: {
+      operation: options.operation,
+      key: randomUUID(),
+      ...(eligible && { githubCliFallback: true as const }),
+    },
+    expiresAt: performance.now() + LEASE_TTL_MS,
+  });
+  if (minted.kind !== 'minted') return null;
+  try {
+    const delivered = await minted.lease.deliver(minted.lease, (m) =>
+      deriveCredentialScope(prefix, m),
+    );
+    return delivered.kind === 'delivered' ? delivered.value : null;
+  } finally {
+    minted.lease.revoke();
+  }
+}
+
 /** The header GitHub expects: a JWT as bearer, any other token as `token`. */
 export function authorizationFor(material: Uint8Array): string {
   const bare = new TextDecoder()
@@ -115,7 +176,27 @@ export function createDaemonGitHubReadTransport(options: {
 }): GitHubReadTransport {
   const send = options.fetch ?? fetch;
   const apiUrl = options.apiUrl ?? 'https://api.github.com';
-  return async ({ audience, method, path, body, signal, githubCliScope }) => {
+  return async ({
+    audience,
+    method,
+    path,
+    body,
+    ifNoneMatch,
+    signal,
+    githubCliScope,
+    credentialScope,
+  }) => {
+    if (
+      (method === 'GET' && body !== undefined) ||
+      (ifNoneMatch !== undefined &&
+        (method !== 'GET' ||
+          path === undefined ||
+          !isValidIfNoneMatch(ifNoneMatch)))
+    )
+      throw new GitHubBrokerError(
+        'permission_denied',
+        'Invalid read-only request or conditional header.',
+      );
     const lease = {
       purpose: isGitHubWriteOperation(audience.operation)
         ? 'github-api-write'
@@ -132,10 +213,15 @@ export function createDaemonGitHubReadTransport(options: {
       const delivered = await minted.lease.deliver(lease, (material) => {
         // A queued request must never spend a different account's quota.
         if (
-          githubCliScope !== undefined &&
-          cliScope(material) !== githubCliScope
+          (githubCliScope !== undefined &&
+            cliScope(material) !== githubCliScope) ||
+          (credentialScope !== undefined &&
+            deriveCredentialScope('github-pr-tracking\0', material) !==
+              credentialScope)
         )
           return null;
+        const authorization = authorizationFor(material);
+        if (/[\r\n\0]/.test(authorization)) return null;
         return send(`${apiUrl}${path ?? '/graphql'}`, {
           method: method ?? 'POST',
           headers: {
@@ -143,8 +229,11 @@ export function createDaemonGitHubReadTransport(options: {
             ...(body === undefined
               ? {}
               : { 'content-type': 'application/json; charset=utf-8' }),
+            ...(ifNoneMatch === undefined
+              ? {}
+              : { 'if-none-match': ifNoneMatch }),
             'user-agent': 'core-daemon',
-            authorization: authorizationFor(material),
+            authorization,
           },
           ...(body === undefined ? {} : { body }),
           // A write's call answers a redirect as itself, followed nowhere, so

@@ -322,6 +322,8 @@ const WORKTREE_ROW_OVERRIDE_KEYS = [
   'onHookIconKeyDown',
   // The Bot that created the task, when one did (BOTS-21).
   'creatorSlot',
+  // A Bot's task waiting for a free slot: the hourglass (CAN-10389).
+  'held',
 ] as const;
 
 export type WorktreeRowOverrideKey =
@@ -2429,9 +2431,8 @@ export function WorkspacesSidebarSections({
     return (
       <>
         {emptyListMark}
-        {context?.kind === 'organization' && renderContextEmptyState
-          ? renderContextEmptyState()
-          : null}
+        {/* The host decides what an empty list says, per context. */}
+        {renderContextEmptyState?.()}
       </>
     );
   }
@@ -4565,6 +4566,10 @@ export function WorkspacesSidebarSections({
           )
         ),
       )}
+      {/* Above the pagination row: a project still being added sits with
+          the listed projects, where its own row lands, never below "More". */}
+      <PendingProjectRows projects={pendingProjects} />
+      <UnavailableProjectRows projects={unavailableProjects} />
       <ProjectListPagination
         remainingCount={projectPage.remainingCount}
         expanded={projectPage.expanded}
@@ -4572,8 +4577,6 @@ export function WorkspacesSidebarSections({
         onShowLess={projectPage.showLess}
         touchTargets={touchTargets}
       />
-      <PendingProjectRows projects={pendingProjects} />
-      <UnavailableProjectRows projects={unavailableProjects} />
       {additionalRows}
     </div>
   );

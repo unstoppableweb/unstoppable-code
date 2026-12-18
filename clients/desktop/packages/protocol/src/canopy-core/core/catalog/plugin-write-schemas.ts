@@ -178,6 +178,11 @@ function writeOutcomeSchema<T extends z.ZodType>(
 
 export const CatalogPluginMarketplaceAddParamsSchema = z.strictObject({
   repo: z.string().min(1).max(2048),
+  /**
+   * Revision 3 (CAN-9911 A2): the share ref naming this marketplace. The
+   * daemon checks it names `repo` and records it before any fetch.
+   */
+  fromShare: CanopyJsonValueSchema.optional(),
   revision: MarketplaceRowRevisionSchema,
   _meta: KeyedMetaSchema,
 });

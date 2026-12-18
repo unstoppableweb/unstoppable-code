@@ -208,6 +208,10 @@ export interface CodexResumeThreadRequest {
   capabilityLeaseKind?: CodexCapabilityLeaseFile['kind'];
   capabilityLeaseExpiresAt?: string;
   profile?: CodexSpawnProfileRequest;
+  /** Refuse (`assertThreadNotStopping`) on entry and again at the write. */
+  refuseWhileStopping?: boolean;
+  /** With `refuseWhileStopping`: once aborted, the write is refused too. */
+  stopSignal?: AbortSignal;
 }
 
 export interface CodexForkThreadRequest {
@@ -1988,6 +1992,10 @@ class DefaultCodexRuntimeService implements CodexRuntimeService {
     const profile = resolveCodexSpawnProfile(
       profileForThreadProvider(request.profile, request.params),
     );
+    if (request.refuseWhileStopping)
+      this.getProfileAnchor(profile).connection.assertThreadNotStopping(
+        request.params.threadId,
+      );
     const existingLease = await readResumeLease(
       this.capabilityStore,
       request.params.threadId,
@@ -2006,6 +2014,12 @@ class DefaultCodexRuntimeService implements CodexRuntimeService {
     }
     const { owner: provisionalOwner, connection } =
       this.getProfileAnchor(profile);
+    const armed = request.refuseWhileStopping
+      ? connection.guardResumeWhileStopping(
+          request.params.threadId,
+          request.stopSignal,
+        )
+      : undefined;
     const releaseOperation = provisionalOwner.retainOperation();
     let resumedThreadId: string | undefined;
     try {
@@ -2024,6 +2038,7 @@ class DefaultCodexRuntimeService implements CodexRuntimeService {
         },
         {
           owner: provisionalOwner,
+          resumeGuard: armed?.guard,
         },
       );
       const responseThreadId = response.thread.id;
@@ -2081,6 +2096,7 @@ class DefaultCodexRuntimeService implements CodexRuntimeService {
       }
       throw error;
     } finally {
+      armed?.release();
       releaseOperation();
     }
   }
@@ -2134,6 +2150,11 @@ class DefaultCodexRuntimeService implements CodexRuntimeService {
           owner: provisionalOwner,
         },
       );
+      // A fork answered with its source made nothing: refuse it before any
+      // lease, attach or cleanup can touch the parent.
+      if (response.thread.id === request.params.threadId) {
+        throw new Error('Codex answered a thread fork with its source thread');
+      }
       createdThreadId = response.thread.id;
       await this.persistThreadLease({
         pinId: pin?.pinId,

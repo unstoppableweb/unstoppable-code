@@ -107,6 +107,42 @@ export const DESKTOP_OPERATIONS = {
       'picked_folder',
     ],
   },
+  // The first-run "Make it yours" step (CAN-10443): its view, and the
+  // name and avatar save. Whether a name was given and what kind of avatar,
+  // never the name or the picture.
+  'canopy.onboarding_bot_identity_view': {
+    kind: 'product',
+    posthogEvent: 'onboarding:bot_identity_view',
+    contextKeys: [],
+  },
+  'canopy.onboarding_bot_identity_submit': {
+    kind: 'product',
+    posthogEvent: 'onboarding:bot_identity_submit',
+    contextKeys: ['is_name_custom', 'glyph_kind', 'is_glyph_generated'],
+  },
+  // The first-run first-job step (CAN-10444): its view, the person's pick
+  // or Skip, and whether the job reached the bot. Which job and set, never
+  // the project, topic or words the person gave it.
+  'canopy.onboarding_first_job_view': {
+    kind: 'product',
+    posthogEvent: 'onboarding:first_job_view',
+    contextKeys: ['job_set', 'is_github_authenticated', 'repository_count'],
+  },
+  'canopy.onboarding_first_job_submit': {
+    kind: 'product',
+    posthogEvent: 'onboarding:first_job_submit',
+    contextKeys: ['job_id', 'job_set', 'has_custom_text', 'is_skipped'],
+  },
+  'canopy.onboarding_first_job_send': {
+    kind: 'product',
+    posthogEvent: 'onboarding:first_job_send',
+    contextKeys: ['job_id', 'job_set', 'is_project_imported'],
+  },
+  'canopy.onboarding_first_job_fail': {
+    kind: 'product',
+    posthogEvent: 'onboarding:first_job_fail',
+    contextKeys: ['job_id', 'job_set', 'failure_reason'],
+  },
   'canopy.project_import': {
     kind: 'product',
     posthogEvent: 'projects:import_end',

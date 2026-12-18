@@ -1,10 +1,12 @@
+import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import { drainDirectoryEffects } from './directory-effect-admission';
 import type { BigIntStats } from 'node:fs';
 import { lstat, readdir, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
+  clearWorkEntryRegistryRetired,
   isWorkEntryRegistryLockEntry,
-  withWorkEntryRegistryLock,
+  isWorkEntryRegistryRetiredEntry,
 } from '@canopy/core-runtime/node/work-entries';
 import { removeArchiveTree } from '../archive/archive-file-operations';
 import { getWorkspaceDir } from './paths';
@@ -30,12 +32,17 @@ async function isReservedRecordEntry(
   directory: string,
   child: string,
 ): Promise<boolean> {
-  // CAN-9912: another process may hold the Work Entry registry lock. Keep it
-  // until the index removal commits; the folder stage drops it under the lock.
+  // CAN-9912: another process may hold the Work Entry registry lock, and the
+  // retired marker fences its writers. Keep both until the index removal
+  // commits; the folder stage drops them under the lock.
   if (
     child.toLowerCase() === INCARNATION_MARKER ||
     /^(?:workspace|worktrees)\.json$/iu.test(child) ||
-    isWorkEntryRegistryLockEntry(join(directory, WORK_ENTRIES_FILE_NAME), child)
+    isWorkEntryRegistryLockEntry(
+      join(directory, WORK_ENTRIES_FILE_NAME),
+      child,
+    ) ||
+    isWorkEntryRegistryRetiredEntry(child)
   )
     return true;
   const entry = await entryIdentity(join(directory, child));
@@ -121,17 +128,21 @@ export async function removeWorkspaceDirectoryAfterRecordRemoval(
 ): Promise<void> {
   assertOutsideCommit();
   await drainDirectoryEffects(getWorkspaceDir(workspaceId));
-  // Waits out a live holder and reclaims a dead one's lockfile; releasing
-  // unlinks it. A missing folder takes no lock. The index removal already
-  // committed, so a failure here only keeps the folder (logged below).
-  await withWorkEntryRegistryLock(
+  // Waits out a live holder and reclaims a dead one's lockfile, lifts the
+  // retired marker under it, and releasing unlinks the lock. A missing folder
+  // takes no lock. The index removal already committed, so a failure here only
+  // keeps the folder (logged below).
+  await clearWorkEntryRegistryRetired(
     join(getWorkspaceDir(workspaceId), WORK_ENTRIES_FILE_NAME),
-    () => Promise.resolve(),
+    { platform: hostPlatformOperatingSystem() },
   ).catch((error: unknown) =>
-    logMainProcessWarn('Work Entry registry lock kept after record removal', {
-      workspaceId,
-      error: error instanceof Error ? error.message : String(error),
-    }),
+    logMainProcessWarn(
+      'Work Entry registry lock or retired marker kept after record removal',
+      {
+        workspaceId,
+        error: error instanceof Error ? error.message : String(error),
+      },
+    ),
   );
   try {
     await removeDestructiveWorkspaceDirectory(workspaceId);

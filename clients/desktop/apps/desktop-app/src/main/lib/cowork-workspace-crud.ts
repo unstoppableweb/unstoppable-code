@@ -283,7 +283,7 @@ export function publishOrgCoworkWorkspace(input: {
       owner: input.owner,
       precheck: input.precheck,
     });
-    activateWorkEntryWorkspace(input.id);
+    await activateWorkEntryWorkspace(input.id);
     sendToAllWindows(IPC_CHANNELS.workspaceWorktreesUpdated, {
       workspaceId: input.id,
     });
@@ -420,7 +420,7 @@ async function createAdmittedCoworkWorkspace(
     owner,
   });
   const workspaceId = newItem.id;
-  activateWorkEntryWorkspace(workspaceId);
+  await activateWorkEntryWorkspace(workspaceId);
 
   return toChatProjectData(newItem);
 }
@@ -687,7 +687,7 @@ function coworkSettingsRunner(
 }
 
 /** A refused decision: nothing landed, so no refresh is owed. */
-export function isRefusedCoworkSettingsDecision(error: unknown): boolean {
+function isRefusedCoworkSettingsDecision(error: unknown): boolean {
   return (
     error instanceof CoworkWorkspaceRecordRefusedError ||
     error instanceof W5RevisionConflictError ||
@@ -745,13 +745,18 @@ export function admitCoworkSettingsDaemonSave(
 /**
  * Runs main's pre-decision host effects before a daemon-decided
  * `core.workspace.cowork.update` (CAN-9912): canonicalizes legacy account MCP
- * refs in incoming presets, stamps every Work Entry's recency when Auto Delete
- * turns on, and normalizes legacy chats when preset-derived plugin defaults
- * change. Caller holds {@link withCoworkSettingsHold}.
+ * refs in incoming presets, and normalizes legacy chats when preset-derived
+ * plugin defaults change. With a daemon older than revision 3
+ * (`stampsWorkEntryBaseline` false) it also stamps every Work Entry's recency
+ * when Auto Delete turns on (compatibility debt until CAN-8315). The config
+ * is read only for a save that may need either (CAN-10387). A resend reruns
+ * it for an older daemon than its first attempt's, so it must stay safe to
+ * repeat. Caller holds {@link withCoworkSettingsHold}.
  */
 export async function prepareCoworkSettingsDaemonSave(
   workspaceId: string,
   settings: CoworkSettingsPatch,
+  daemon: { readonly stampsWorkEntryBaseline: boolean },
 ): Promise<CoworkSettingsPatch> {
   const presets = settings.presets
     ? await Promise.all(
@@ -769,6 +774,15 @@ export async function prepareCoworkSettingsDaemonSave(
     ...settings,
     ...(presets !== undefined ? { presets } : {}),
   };
+  // Without these fields the stored and next values match, so neither the
+  // default preset nor Auto Delete can change.
+  const mayChangeDefaults =
+    prepared.presets !== undefined || prepared.defaultPresetId !== undefined;
+  const mayTurnOnAutoDelete =
+    !daemon.stampsWorkEntryBaseline &&
+    (prepared.archiveRetentionDays !== undefined ||
+      prepared.autoArchiveDays !== undefined);
+  if (!mayChangeDefaults && !mayTurnOnAutoDelete) return prepared;
   const { config, authority } = await readWorkspaceConfigDetailed(workspaceId);
   if (authority !== 'ok' || config.type !== 'cowork') return prepared;
 
@@ -800,6 +814,7 @@ export async function prepareCoworkSettingsDaemonSave(
   if (prepared.startPage === null) delete nextCowork.startPage;
 
   if (
+    mayTurnOnAutoDelete &&
     resolveAutoArchiveDays(
       'cowork',
       prevCowork.archiveRetentionDays,
@@ -846,13 +861,6 @@ export async function prepareCoworkSettingsDaemonSave(
   }
 
   return prepared;
-}
-
-/** Post-save cache reconciliation after a daemon-decided Cowork settings save. */
-export function reconcileCoworkSettingsAfterDaemonSave(
-  workspaceId: string,
-): Promise<void> {
-  return reconcileCoworkSettings(workspaceId, false);
 }
 
 async function reconcileCoworkSettings(
@@ -1057,6 +1065,11 @@ export async function deleteCoworkWorkspace(
      * commit and the project's watcher fence, cancellation and commit.
      */
     commitIndexRemoval: () => Promise<void>;
+    /**
+     * After `commitIndexRemoval` rejects: whether the W5 removal provably
+     * rolled back. A rejected or uncertain commit keeps the fences (CAN-9912).
+     */
+    indexRemovalRolledBack: () => boolean;
   },
 ): Promise<void> {
   validateId(workspaceId, 'projectId');
@@ -1106,6 +1119,7 @@ export async function deleteCoworkWorkspace(
   const browserRetirements =
     await prepareWorkspaceBrowserRetirement(workspaceId);
   let ownerCommitted = false;
+  let commitAttempted = false;
   try {
     // Stop each entry before deleting the parent; native profile cleanup waits for the index commit.
     const entryIds = await listWorkEntryIds(workspaceId);
@@ -1125,6 +1139,7 @@ export async function deleteCoworkWorkspace(
         stage: 'items',
       }),
     );
+    commitAttempted = true;
     await options.commitIndexRemoval();
     ownerCommitted = true;
     if (existing?.installedFromTemplateExternalId !== undefined)
@@ -1148,9 +1163,15 @@ export async function deleteCoworkWorkspace(
     );
   } catch (error) {
     if (!ownerCommitted) {
-      for (const entry of browserRetirements)
-        await abortTaskBrowserRetirement(entry.operationId);
-      activateWorkEntryWorkspace(workspaceId);
+      try {
+        for (const entry of browserRetirements)
+          await abortTaskBrowserRetirement(entry.operationId);
+      } finally {
+        // CAN-9912: an index removal that may have committed keeps both
+        // Work Entry fences; W5 recovery decides, not this rollback.
+        if (!commitAttempted || options.indexRemovalRolledBack())
+          await activateWorkEntryWorkspace(workspaceId);
+      }
     }
     throw error;
   } finally {

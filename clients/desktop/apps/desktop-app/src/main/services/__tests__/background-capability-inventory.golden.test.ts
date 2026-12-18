@@ -126,6 +126,7 @@ import {
 import { createDaemonCollectionStore } from '../../../../../core-daemon/src/catalog-collections';
 import { createDaemonCatalogCollectionEntries } from '../../../../../core-daemon/src/catalog-collection-entries';
 import type * as EntryRouteModule from '../../canopy-runtime/daemon-collection-entry-route';
+import { registerPluginIpcWriteOutageSuite } from '../../plugins/__tests__/plugin-ipc-write-outage-suite';
 
 const grant = (): Promise<ResourceContextDecision> =>
   Promise.resolve({ allow: true });
@@ -173,6 +174,9 @@ beforeEach(() => {
   loadSkillsMock.mockReset();
   loadSkillsMock.mockReturnValue({ success: true, data: [] });
 });
+
+// First: it loads main's real plugin handlers before any test here mocks.
+registerPluginIpcWriteOutageSuite();
 
 describe('a watcher authorization inventory that is not ready (CAN-6900)', () => {
   const subjectNameMatcher: unknown = expect.any(String);

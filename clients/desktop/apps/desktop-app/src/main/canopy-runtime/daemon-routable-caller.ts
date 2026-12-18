@@ -5,11 +5,11 @@ import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 
 /**
  * Which callers may take a daemon route (CAN-8983). `core.workspace.update`,
- * `core.workspace.reorder` and `core.workspace.retention.update` are the
- * exception: only the daemon decides them, for a Remote Control bridge and a
- * wire caller too, and any other caller is refused (CAN-9912 C1,
- * daemon-workspace-metadata-route.ts; CAN-4414,
- * daemon-worktree-settings-route.ts).
+ * `core.workspace.reorder`, `core.workspace.retention.update` and a Cowork
+ * save's explicit default plugins are the exception: only the daemon decides
+ * them, for a Remote Control bridge and a wire caller too, and any other
+ * caller is refused (CAN-9912 C1, daemon-workspace-metadata-route.ts;
+ * CAN-4414 and CAN-10263, daemon-worktree-settings-route.ts).
  * Otherwise only Electron main's own
  * windows do: the window IPC caller main derives for a tracked window
  * (desktop-ipc-caller.ts deriveDesktopIpcCaller) and the renderer relay's
@@ -19,9 +19,11 @@ import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
  * is refused.
  *
  * Routes over daemon-held records keep grant-only routing and do not use this
- * guard, because main's in-process path cannot see those records:
- * worker.pipeline.execution.get and .list for daemon-spawned runs (CAN-8769),
- * and worker.script.execution.stop of a daemon-owned run (CAN-7663).
+ * guard to choose the route, because main's in-process path cannot see those
+ * records: worker.pipeline.execution.get and .list for daemon-spawned runs
+ * (CAN-8769), and worker.script.execution.stop of a daemon-owned run
+ * (CAN-7663). The pipeline reads use it only to fail a window closed on a
+ * daemon outage (CAN-9913).
  */
 
 const LOCAL_WINDOW_CLIENT_INSTANCE_PREFIX = 'electron-web-contents:';

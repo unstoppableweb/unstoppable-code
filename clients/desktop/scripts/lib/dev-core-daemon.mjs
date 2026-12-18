@@ -18,6 +18,7 @@ import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import {
   existsSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   statSync,
@@ -30,18 +31,29 @@ import {
   join,
   relative,
   resolve,
+  sep,
 } from 'node:path';
 import { daemonName } from '../../packages/protocol/src/brand.ts';
 import { loadBrand } from '../brand/load-brand.mjs';
 import { acquireDirectoryLock } from './directory-lock.mjs';
 import { daemonBuildIdentity } from './check-migration-role-package.mjs';
-import { CODE_GRAPH_RUNTIME_MODULES } from '../../packages/core-platform/src/execution-host/daemon-payload.ts';
+import {
+  CODE_GRAPH_RUNTIME_MODULES,
+  DAEMON_BUNDLED_PIPELINES_DIRECTORY,
+} from '../../packages/core-platform/src/execution-host/daemon-payload.ts';
 import {
   checkSourcesRecord,
   filesUnder,
   recordedInputs,
+  sourcesRecordPath,
   writeSourcesRecord,
 } from './core-daemon-sources.mjs';
+import { walkOwnedReleaseTree } from './cli-release-paths.mjs';
+import { isSourceMapFile } from './code-graph-runtime-staging.mjs';
+import {
+  formatPinnedDiagnostic,
+  sanitizeDiagnosticText,
+} from './diagnostic-text.mjs';
 
 export const SKIP_ENV = 'CANOPY_DEV_SKIP_CORE_DAEMON';
 const LAUNCH_HOSTS = new Set(['darwin', 'win32', 'linux']);
@@ -97,8 +109,10 @@ export function coreDaemonFacts({
   node = process.version,
   platform = process.platform,
   arch = process.arch,
+  packageJson,
 }) {
   const cloud = readCloudBaseUrlForBundle(env);
+  const pin = packageJson?.['cli-node'];
   return {
     node,
     platform,
@@ -117,7 +131,78 @@ export function coreDaemonFacts({
     // CAN-9909: the bundle bakes the Ollama gate into provider platform
     // support, so turning it off must rebuild. Recorded only when off.
     ...(readDaemonOllamaEnabled(env) ? {} : { ollamaEnabled: false }),
+    ...(platform === 'win32' && arch === 'arm64' && packageJson
+      ? {
+          win32Arm64NodePin: {
+            version: pin?.version ?? null,
+            archiveSha256: pin?.artifacts?.['win32-arm64']?.sha256 ?? null,
+            executableSha256:
+              pin?.artifacts?.['win32-arm64']?.executableSha256 ?? null,
+          },
+        }
+      : {}),
   };
+}
+
+const PIPELINES_SRC = 'packages/desktop-shared/resources/pipelines';
+const PIPELINES_OUT = DAEMON_BUNDLED_PIPELINES_DIRECTORY.join('/');
+const ARM64_RUNTIME_TREES = Object.freeze([
+  PIPELINES_OUT,
+  'node-pty',
+  'execution-hosts',
+  'resources/code-graph',
+  ...CODE_GRAPH_RUNTIME_MODULES.map((mod) => `node_modules/${mod}`),
+]);
+
+function listPipelineFiles(anchorRoot, baseDir, label) {
+  return walkOwnedReleaseTree(baseDir, 'stage-dir', '', { anchorRoot, label })
+    .files.filter((e) => basename(e.fullPath) !== '.DS_Store')
+    .map((e) => e.fullPath)
+    .sort();
+}
+
+function collectCodeGraphModuleFiles(root, mod) {
+  const pkgDir = join(root, 'node_modules', ...mod.split('/'));
+  if (!existsSync(pkgDir)) return [];
+  const realRoot = realpathSync(pkgDir);
+  const files = [];
+  const walk = (cur) => {
+    for (const entry of readdirSync(cur, { withFileTypes: true })) {
+      const full = join(cur, entry.name);
+      if (isSourceMapFile(full)) continue;
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile())
+        files.push(join(pkgDir, relative(realRoot, full)));
+    }
+  };
+  walk(realRoot);
+  return files.sort();
+}
+
+function sanitizeHostMsg(root, message) {
+  let out = String(message);
+  let real = root;
+  try {
+    real = realpathSync(root);
+  } catch {
+    // Keep lexical root when realpath is unavailable.
+  }
+  const prefixes = [
+    ...new Set([root, real].flatMap((d) => [d, d.split(sep).join('/')])),
+  ]
+    .flatMap((d) => [`${d}${sep}`, `${d}/`, d])
+    .sort((a, b) => b.length - a.length);
+  for (const p of prefixes) {
+    const rep = p.endsWith(sep) || p.endsWith('/') ? '' : '.';
+    out =
+      process.platform === 'win32'
+        ? out.replace(
+            new RegExp(p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'),
+            rep,
+          )
+        : out.replaceAll(p, rep);
+  }
+  return sanitizeDiagnosticText(out);
 }
 
 /** The non-bundled inputs a host daemon build stages or reads. */
@@ -125,6 +210,7 @@ export function coreDaemonStaticInputs({
   root,
   brandId,
   platform = process.platform,
+  arch = process.arch,
 }) {
   const native = (name) =>
     filesUnder(join(root, 'packages', 'core-platform', 'native', name));
@@ -133,6 +219,13 @@ export function coreDaemonStaticInputs({
     ...filesUnder(
       join(root, 'packages', 'desktop-shared', 'resources', 'code-graph'),
     ),
+    ...(platform === 'win32' && arch === 'arm64'
+      ? listPipelineFiles(
+          root,
+          join(root, ...PIPELINES_SRC.split('/')),
+          'bundled pipeline sources',
+        )
+      : []),
     // The packages the build copies or builds from, as it resolves them.
     ...[...CODE_GRAPH_RUNTIME_MODULES, 'node-pty'].map((name) =>
       join(root, 'node_modules', name, 'package.json'),
@@ -142,6 +235,23 @@ export function coreDaemonStaticInputs({
     ...filesUnder(join(root, 'node_modules', 'node-pty', 'lib')).filter(
       (path) => path.endsWith('.js') && !path.endsWith('.test.js'),
     ),
+    // Native node-pty rebuilds from binding.gyp, src/, and deps/ on Windows,
+    // stages LICENSE, and copies CODE_GRAPH_RUNTIME_MODULES without .map files.
+    ...(platform === 'win32' && arch === 'arm64'
+      ? [
+          join(root, 'node_modules', 'node-pty', 'binding.gyp'),
+          ...(existsSync(join(root, 'node_modules', 'node-pty', 'LICENSE'))
+            ? [join(root, 'node_modules', 'node-pty', 'LICENSE')]
+            : []),
+          ...filesUnder(join(root, 'node_modules', 'node-pty', 'src')),
+          ...(existsSync(join(root, 'node_modules', 'node-pty', 'deps'))
+            ? filesUnder(join(root, 'node_modules', 'node-pty', 'deps'))
+            : []),
+          ...CODE_GRAPH_RUNTIME_MODULES.flatMap((mod) =>
+            collectCodeGraphModuleFiles(root, mod),
+          ),
+        ]
+      : []),
     // Windows host builds also stage the W5 worker's owned-child addon.
     ...(platform === 'win32'
       ? [
@@ -183,6 +293,103 @@ export function devCoreDaemonPaths({ root, brand, platform, arch }) {
   };
 }
 
+function checkWin32Arm64RuntimeFreshness(root, artifactPath, status) {
+  if (status.state !== 'fresh') return status;
+  const stale = (reason) => ({ ...status, state: 'stale', reason });
+  let record;
+  try {
+    record = JSON.parse(readFileSync(sourcesRecordPath(artifactPath), 'utf8'));
+  } catch {
+    return stale('has no readable source record');
+  }
+  const recSrc = Object.keys(record?.inputs ?? {})
+    .filter((k) => k.startsWith(`${PIPELINES_SRC}/`))
+    .sort();
+  if (!recSrc.length)
+    return stale(
+      `source record omits bundled pipeline sources (${PIPELINES_SRC})`,
+    );
+  const dir = dirname(artifactPath);
+  const rels = (base, dirPath, label) =>
+    listPipelineFiles(root, dirPath, label)
+      .map((p) => relative(base, p).split(sep).join('/'))
+      .sort();
+  let curSrc;
+  try {
+    curSrc = rels(
+      root,
+      join(root, ...PIPELINES_SRC.split('/')),
+      'bundled pipeline sources',
+    );
+  } catch (error) {
+    return stale(
+      sanitizeHostMsg(
+        root,
+        error instanceof Error ? error.message : String(error),
+      ),
+    );
+  }
+  if (curSrc.join('\0') !== recSrc.join('\0'))
+    return stale(
+      `bundled pipeline sources in ${PIPELINES_SRC} changed membership`,
+    );
+  const ptyLicenseKey = 'node_modules/node-pty/LICENSE';
+  if (
+    existsSync(join(root, ...ptyLicenseKey.split('/'))) &&
+    !Object.hasOwn(record?.inputs ?? {}, ptyLicenseKey)
+  )
+    return stale(`source record omits ${ptyLicenseKey}`);
+  for (const mod of CODE_GRAPH_RUNTIME_MODULES) {
+    const prefix = `node_modules/${mod}/`;
+    const recMod = Object.keys(record?.inputs ?? {})
+      .filter((k) => k.startsWith(prefix))
+      .sort();
+    let curMod;
+    try {
+      curMod = collectCodeGraphModuleFiles(root, mod)
+        .map((p) => relative(root, p).split(sep).join('/'))
+        .sort();
+    } catch (error) {
+      return stale(
+        sanitizeHostMsg(
+          root,
+          error instanceof Error ? error.message : String(error),
+        ),
+      );
+    }
+    if (curMod.join('\0') !== recMod.join('\0'))
+      return stale(
+        `code-graph runtime inputs in node_modules/${mod} changed membership`,
+      );
+  }
+  const companionKeys = Object.keys(record?.companions ?? {});
+  for (const tree of ARM64_RUNTIME_TREES) {
+    const recTree = companionKeys
+      .filter((k) => k.startsWith(`${tree}/`))
+      .sort();
+    if (!recTree.length)
+      return stale(`source record omits runtime outputs (${tree})`);
+    let curTree;
+    try {
+      curTree = rels(
+        dir,
+        join(dir, ...tree.split('/')),
+        `runtime outputs (${tree})`,
+      );
+    } catch (error) {
+      return stale(
+        sanitizeHostMsg(
+          root,
+          error instanceof Error ? error.message : String(error),
+        ),
+      );
+    }
+    if (curTree.join('\0') !== recTree.join('\0'))
+      return stale(`runtime outputs in ${tree} changed membership`);
+  }
+  return status;
+}
+
 /** Both artifacts' states; reads the checkout, never builds. */
 export function inspectDevCoreDaemon({
   root,
@@ -191,11 +398,30 @@ export function inspectDevCoreDaemon({
   arch = process.arch,
 }) {
   const brand = loadBrand(env.CANOPY_BRAND ?? 'canopy');
-  const { version } = JSON.parse(
-    readFileSync(join(root, 'package.json'), 'utf8'),
-  );
-  const identity = daemonBuildIdentity({ brand, version, env });
+  const isArm64 = platform === 'win32' && arch === 'arm64';
+  const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+  const identity = daemonBuildIdentity({ brand, version: pkg.version, env });
   const paths = devCoreDaemonPaths({ root, brand, platform, arch });
+  let daemon = {
+    label: 'core daemon',
+    path: paths.executable,
+    ...checkSourcesRecord({
+      root,
+      artifactPath: paths.executable,
+      facts: coreDaemonFacts({
+        identity,
+        env,
+        platform,
+        arch,
+        ...(isArm64 ? { packageJson: pkg } : {}),
+      }),
+    }),
+  };
+  if (isArm64) {
+    daemon = checkWin32Arm64RuntimeFreshness(root, paths.executable, daemon);
+    if (daemon.state === 'stale' && typeof daemon.reason === 'string')
+      daemon = { ...daemon, reason: sanitizeHostMsg(root, daemon.reason) };
+  }
   return {
     ownedChild: {
       label: 'owned-child addon',
@@ -206,15 +432,7 @@ export function inspectDevCoreDaemon({
         facts: ownedChildFacts({ platform, arch }),
       }),
     },
-    daemon: {
-      label: 'core daemon',
-      path: paths.executable,
-      ...checkSourcesRecord({
-        root,
-        artifactPath: paths.executable,
-        facts: coreDaemonFacts({ identity, env, platform, arch }),
-      }),
-    },
+    daemon,
   };
 }
 
@@ -502,7 +720,10 @@ export function ensureDevCoreDaemon({
         : `${SKIP_ENV}=1, so dev does not build it.`;
     for (const status of pending)
       warn(
-        `Warning: ${describe(root, status)}. ${status.state === 'missing' ? 'This run cannot launch the core daemon, so Files reads through it fail.' : 'A daemon launched in this run serves that older build.'} ${why}`,
+        formatPinnedDiagnostic(
+          `Warning: ${describe(root, status)}. ${status.state === 'missing' ? 'This run cannot launch the core daemon, so Files reads through it fail.' : 'A daemon launched in this run serves that older build.'} ${why}`,
+          platform === 'win32' && arch === 'arm64',
+        ),
       );
     reportOlderDaemons();
     return { built: [] };
@@ -584,6 +805,12 @@ function buildPending({
         );
     }
     built.push(status.label);
+    // CAN-10418: macOS ties each data root's vault key to the ad-hoc
+    // signature of the daemon that created it, so a rebuilt one is refused.
+    if (isDaemon && platform === 'darwin')
+      warn(
+        'Note: this daemon build has a new ad-hoc signature, so profiles whose vault an earlier build created cannot open it (Labs stays "unresolved", for example). See "Daemon rebuilds and the vault" in docs/development-workflow.md.',
+      );
   }
   const final = inspect();
   for (const status of [final.ownedChild, final.daemon]) {
@@ -593,7 +820,10 @@ function buildPending({
       );
     if (status.state === 'stale')
       warn(
-        `Warning: ${describe(root, status)} after its build; the next dev run rebuilds it.`,
+        formatPinnedDiagnostic(
+          `Warning: ${describe(root, status)} after its build; the next dev run rebuilds it.`,
+          platform === 'win32' && arch === 'arm64',
+        ),
       );
   }
   reportOlderDaemons();
@@ -645,8 +875,9 @@ export function watchDevCoreDaemon({
     try {
       statuses = inspect();
     } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
       warn(
-        `Warning: could not check the core daemon: ${error instanceof Error ? error.message : String(error)}`,
+        `Warning: could not check the core daemon: ${platform === 'win32' && arch === 'arm64' ? sanitizeHostMsg(root, msg) : msg}`,
       );
       return;
     }
@@ -671,7 +902,10 @@ export function watchDevCoreDaemon({
           (reported.get(status.label) ?? new Set()).add(description),
         );
         warn(
-          `Warning: ${description} while dev runs. The running daemon keeps serving its older build, and Electron restarts reattach to it; restart \`pnpm run dev\` to rebuild it.`,
+          formatPinnedDiagnostic(
+            `Warning: ${description} while dev runs. The running daemon keeps serving its older build, and Electron restarts reattach to it; restart \`pnpm run dev\` to rebuild it.`,
+            platform === 'win32' && arch === 'arm64',
+          ),
         );
       }
     }
@@ -704,6 +938,27 @@ export function watchDevCoreDaemon({
       watchers.push(watcher);
     } catch {
       // A directory gone since the build changes a recorded file elsewhere.
+    }
+  }
+  const resolvedRoot = resolve(root);
+  if (
+    platform === 'win32' &&
+    arch === 'arm64' &&
+    !directories.has(resolvedRoot)
+  ) {
+    try {
+      const w = watchDirectory(
+        resolvedRoot,
+        { persistent: false },
+        (_, name) => {
+          if (!name || String(name).toLowerCase() === 'package.json')
+            schedule();
+        },
+      );
+      w.on('error', () => {});
+      watchers.push(w);
+    } catch {
+      // Same non-fatal handling as recorded-input directories.
     }
   }
   return {

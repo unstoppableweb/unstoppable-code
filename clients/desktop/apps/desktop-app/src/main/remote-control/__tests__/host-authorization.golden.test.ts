@@ -8,7 +8,11 @@
  * and the Orchestrator's tool routing holds such a turn to its read-only
  * tools, never replays it, and leaves the owner's own next turn unrestricted.
  */
-import type { LiveShareHostShare } from '@canopy/protocol/canopy-core';
+import type {
+  LiveShareHostEndedShare,
+  LiveShareHostShare,
+} from '@canopy/protocol/canopy-core';
+import type { LiveShareHostList } from '../../live-share/owner-service';
 import * as liveShare from './live-share-harness';
 import {
   WorkflowWebhookAuthority,
@@ -32,10 +36,10 @@ import type {
   WorkflowWebhookStartRequest,
 } from '@canopy/protocol/workflow-webhooks';
 import { isMirrored } from '../host/main-window-pushes';
-import type { MessagingChannelId } from '@canopy/protocol/messaging-channels';
 import {
   MESSAGING_DESKTOP_SETUP_PATH,
   MESSAGING_DESKTOP_SETUP_PREPARE_PATH,
+  type MessagingDesktopSetupTarget,
 } from '@canopy/protocol/messaging-channels/desktop-setup';
 import { SLACK_DESKTOP_CONNECT_PATH } from '@canopy/protocol/slack-link';
 import { CanopyCloudClientError } from '../../canopy-cloud/client';
@@ -237,9 +241,12 @@ import {
 import { setVoiceCallServed } from '../../voice-call/gate';
 import type { MessagePortMain, WebContents } from 'electron';
 import type * as SuggestedBotsIpc from '../../ipc/organization-suggested-bots';
+import { createBotTriggersBrowserRead } from '../../ipc/bot-triggers-browser-read';
+import type { BotTriggerSettings } from '@canopy/protocol/bots/bot-triggers';
 import { ownerFor } from '../../ipc/voice-call';
 import { interceptWebContentsSends } from '../../lib/web-contents-send';
 import {
+  APP_ADVISOR_BOT_ID,
   APP_ADVISOR_PROJECT_ID,
   PLAN_EXPLORE_CHAT_PROJECT_ID,
   STANDALONE_CHAT_PROJECT_ID,
@@ -7430,6 +7437,122 @@ describe('browser controller channels', () => {
     await expect(fromBrowser({ organizationId: 'org-9' })).rejects.toThrow();
   });
 
+  it("serves a custom Bot's triggers to browsers only, by the Bot's id (CAN-10466)", async () => {
+    const read = IPC_CHANNELS.botsTriggersRead;
+    expect(BROWSER_CONTROLLER_CHANNELS).toContain(read);
+    expect(MOBILE_CONTROLLER_CHANNELS).not.toContain(read);
+    expect(HOSTED_CONTROLLER_CHANNELS).not.toContain(read);
+    expect(ONE_WINDOW_CONTROLLER_CHANNELS).not.toContain(read);
+    const hub = new Hub();
+    const browser = addController(hub, 'browser');
+    const phone = addController(hub, 'mobile');
+    const desktop = addController(hub, 'desktop');
+    const host = await createHost(hub, {
+      settings: {
+        pairedControllers: [
+          pinned(browser, 'browser'),
+          pinned(phone, 'mobile'),
+          pinned(desktop),
+        ],
+      },
+    });
+    const request = { botId: 'bot_01jbz3m4q5r6s7t8v9w0x1y2z3' };
+    const fromPhone = await control(host, phone);
+    const phoneHello = await hello(fromPhone.rpc, {
+      version: VERSION,
+      controller: { kind: 'mobile', minVersion: REMOTE_PROTOCOL_VERSION },
+    });
+    const fromDesktop = await control(host, desktop);
+    for (const [features, rpc] of [
+      [phoneHello.features, fromPhone.rpc],
+      [(await hello(fromDesktop.rpc)).features, fromDesktop.rpc],
+    ] as const) {
+      expect(features).not.toHaveProperty('botTriggers');
+      expect(await invokeCodeWith(rpc, read, [request])).toBe(
+        'remote_channel_unavailable',
+      );
+    }
+    const fromBrowser = await control(host, browser);
+    const browserHello = await hello(fromBrowser.rpc, {
+      version: VERSION,
+      controller: { kind: 'browser', minVersion: REMOTE_PROTOCOL_VERSION },
+    });
+    expect(browserHello.features).toMatchObject({ botTriggers: true });
+    // Exactly the Bot's id, or it never reaches the host.
+    for (const args of [
+      [],
+      [{ botId: 'not a bot id' }],
+      [{ ...request, webhookId: 'hook-1' }],
+      [request, request],
+    ])
+      expect(await invokeCodeWith(fromBrowser.rpc, read, args)).toBe(
+        'remote_arguments_refused',
+      );
+    expect(host.bridge.invokes).toEqual([]);
+    expect(await invokeCodeWith(fromBrowser.rpc, read, [request])).toBe('ok');
+    expect(host.bridge.invokes).toEqual([read]);
+  });
+
+  it("answers a Bot's triggers without its webhook's id or URL, and never an error (CAN-10466)", async () => {
+    const BOT = 'bot_01jbz3m4q5r6s7t8v9w0x1y2z3';
+    let bots = true;
+    let triggersOn = true;
+    let stored: () => Promise<BotTriggerSettings> = () =>
+      Promise.resolve({
+        linear: {
+          events: { assigned: true, mentioned: false, labelled: true },
+          label: 'Notes Bot',
+        },
+        github: null,
+        webhook: { events: { call: true }, webhookId: 'hook-secret-id' },
+      });
+    const asked: string[] = [];
+    const handler = createBotTriggersBrowserRead({
+      isBrowserBridge: (event) => event.sender.id === 7,
+      isBotsEnabled: () => bots,
+      isTriggersEnabled: () => triggersOn,
+      readTriggers: (botId) => {
+        asked.push(botId);
+        return stored();
+      },
+    });
+    const ask = (request: unknown, id = 7): Promise<unknown> =>
+      handler({ sender: { id } }, request);
+    const reply = await ask({ botId: BOT });
+    expect(reply).toEqual({
+      status: 'ok',
+      triggers: {
+        linear: {
+          events: { assigned: true, mentioned: false, labelled: true },
+          label: 'Notes Bot',
+        },
+        github: null,
+        webhook: { events: { call: true }, urlSet: true },
+      },
+    });
+    expect(JSON.stringify(reply)).not.toContain('hook-secret-id');
+    expect(asked).toEqual([BOT]);
+    // This computer's own windows, the Orchestrator and a bad request read
+    // nothing.
+    const unreadable = { status: 'unreadable' };
+    expect(await ask({ botId: BOT }, 1)).toEqual(unreadable);
+    expect(await ask({ botId: APP_ADVISOR_BOT_ID })).toEqual(unreadable);
+    expect(await ask({ botId: BOT, extra: true })).toEqual(unreadable);
+    expect(asked).toHaveLength(1);
+    // Off on this computer reads nothing either.
+    bots = false;
+    expect(await ask({ botId: BOT })).toEqual({ status: 'off' });
+    bots = true;
+    triggersOn = false;
+    expect(await ask({ botId: BOT })).toEqual({ status: 'off' });
+    triggersOn = true;
+    expect(asked).toHaveLength(1);
+    // A failed read (a deleted Bot) answers with no text.
+    stored = (): Promise<BotTriggerSettings> =>
+      Promise.reject(new Error('token abc refused at /internal'));
+    expect(await ask({ botId: BOT })).toEqual(unreadable);
+  });
+
   it('announces Linux phone calls and refuses signaling when the phone flag turns off (CAN-8627)', async () => {
     const flags = { phone: true };
     let enabled = (): boolean => false;
@@ -7749,10 +7872,13 @@ describe('browser controller channels', () => {
     });
     expect(media).toEqual(['hold', 'listen', 'answer']);
     expect(listening).toEqual([false]);
+    // Said warmly by a cloud voice that can: the cue travels beside the
+    // words, which stay as the phone wrote them.
     expect(speech).toEqual([
       expect.objectContaining({
         type: 'speak',
         text: 'Good morning, Aaron. What is on your mind?',
+        cue: 'warm',
       }),
     ]);
     const greetingId = (speech[0] as { id: string }).id;
@@ -7799,7 +7925,11 @@ describe('browser controller channels', () => {
     expect(media).toEqual(['answer']);
     emit({ type: 'connection', state: 'connected' });
     expect(speech).toEqual([
-      expect.objectContaining({ type: 'speak', text: "Hi, I'm listening." }),
+      expect.objectContaining({
+        type: 'speak',
+        text: "Hi, I'm listening.",
+        cue: 'warm',
+      }),
     ]);
 
     // A browser was never offered the greeting: one it sends anyway is
@@ -12454,7 +12584,7 @@ describe('this computer setup for every messaging channel (CAN-9002)', () => {
     host: Host,
     root: Controller,
     options: {
-      enabled?: readonly MessagingChannelId[];
+      enabled?: readonly MessagingDesktopSetupTarget[];
       signedIn?: boolean;
     } = {},
   ): {
@@ -12470,8 +12600,8 @@ describe('this computer setup for every messaging channel (CAN-9002)', () => {
       prepareRefusal: null,
       gate: null,
     };
-    const enabled = new Set(
-      options.enabled ?? ['slack', 'telegram', 'webhook'],
+    const enabled = new Set<MessagingDesktopSetupTarget>(
+      options.enabled ?? ['slack', 'telegram', 'webhook', 'bot-triggers'],
     );
     const deps: ThisComputerSetupDeps & SlackConnectDeps = {
       channelEnabled: (channel) => enabled.has(channel),
@@ -12701,6 +12831,39 @@ describe('this computer setup for every messaging channel (CAN-9002)', () => {
     ).toEqual({ ok: false, reason: 'signed_out' });
     expect([...off.log, ...signedOut.log]).toEqual([]);
     expect((await host.readSettings()).pairedControllers).toEqual([]);
+  });
+
+  it('sets this computer up for Bot triggers with no prompt and no channel listening, refused while Bot triggers is off (CAN-10271)', async () => {
+    const hub = new Hub();
+    const host = await createHost(hub, { settings: {} });
+    const root = addController(hub, 'hosted');
+
+    const off = setup(host, root, { enabled: ['slack', 'webhook'] });
+    expect(
+      await prepareThisComputerForChannel('bot-triggers', off.deps),
+    ).toEqual({ ok: false, reason: 'not_enabled' });
+    expect(off.log).toEqual([]);
+
+    const { log, deps } = setup(host, root);
+    expect(await prepareThisComputerForChannel('bot-triggers', deps)).toEqual({
+      ok: true,
+      remoteId: REMOTE_ID,
+    });
+    // Paired for agents and Allow incoming, never listening for a channel.
+    expect(log).toEqual([
+      'prepare:bot-triggers',
+      'arm',
+      'allow',
+      'wait',
+      'setup:bot-triggers:repair=true',
+      'clear',
+    ]);
+    // The same hosted pairing a webhook token for this computer creates.
+    expect(host.events.map((event) => event.type)).toEqual(['paired']);
+    expect(host.events[0]).toEqual(
+      expect.objectContaining({ method: 'expected', kind: 'hosted' }),
+    );
+    expect(host.service.hasHostedController()).toBe(true);
   });
 
   it('turns nothing on and arms nothing after its deadline passed', async () => {
@@ -13064,6 +13227,68 @@ describe('hosted delegation', () => {
     expect((await host.readSettings()).pairedControllers).toHaveLength(1);
     release();
     await sending;
+  });
+
+  it("holds a messaging channel's admitted send to its hosted root's pairing, not its pooled session, so a queued Slack message outlives the session that sent it", async () => {
+    const threadSend = {
+      schemaVersion: 1,
+      commandId: 'command-slack-queued',
+      projectId: 'app-advisor',
+      worktreeId: 'slack-conversations',
+      command: {
+        type: 'chat.send_message',
+        chatId: 'slack-thread-1-sender-a',
+        userMessageId: 'slack-message-queued',
+        text: 'One more thing',
+      },
+    };
+    // In flight, the session's own check still decides (CAN-7872): a send
+    // whose session ends before it is admitted never commits.
+    let release = (): void => undefined;
+    const inFlight = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const early = await delegatedSession(
+      { slackGate: true, hostedDispatchGate: inFlight },
+      'slack',
+    );
+    const sending = early
+      .request('chat:command', [threadSend])
+      .catch(() => 'ended');
+    await until(() => early.host.hostedChat.dispatched.length > 0);
+    const inFlightCheck =
+      early.host.hostedChat.dispatched[0]?.attribution.canCommit;
+    expect(inFlightCheck?.()).toBe(true);
+    early.session.close('closed');
+    await until(() => inFlightCheck?.() === false);
+    release();
+    // The controller never hears the send accepted.
+    expect(await sending).toBe('ended');
+
+    // Admitted, the send may wait in the chat's queue behind a running turn
+    // long after the web closed the pooled session that sent it. The row's
+    // check is then the hosted root's pairing: the session ending keeps it,
+    // Allow incoming off refuses it while it is off, and removing the
+    // pairing refuses it for good.
+    const queued = await delegatedSession({ slackGate: true }, 'slack');
+    expect(await queued.request('chat:command', [threadSend])).toMatchObject({
+      outcome: 'applied',
+    });
+    const rowCheck =
+      queued.host.hostedChat.dispatched[0]?.attribution.canCommit;
+    expect(rowCheck?.()).toBe(true);
+    queued.session.close('closed');
+    await settle(20);
+    expect(rowCheck?.()).toBe(true);
+    await queued.host.service.setAllowIncoming(false);
+    expect(rowCheck?.()).toBe(false);
+    await queued.host.service.setAllowIncoming(true);
+    expect(rowCheck?.()).toBe(true);
+    await queued.host.service.forgetDevice({
+      deviceId: queued.root.deviceId,
+      role: 'controller',
+    });
+    expect(rowCheck?.()).toBe(false);
   });
 
   it('carries the pairing check across queue actions and older send paths for desktop, browser and mobile controllers (CAN-7877)', async () => {
@@ -19956,6 +20181,16 @@ describe('official Codex plugins: only this computer’s own window adds one thr
     const acme = { marketplaceName: 'acme', pluginName: PLUGIN };
     const selected = { ...acme, marketplacePath: manifest };
     const today = refused(/built-in or curated marketplace/);
+    // core-daemon hands each write back (no plugin host), so main's own check
+    // answers; a window's outage refuses instead (CAN-9913).
+    const { daemonPluginWriteRoute: route } =
+      await import('../../lib/daemon-plugin-write-route');
+    jest
+      .spyOn(route, 'installBuiltIn')
+      .mockImplementation(async (_request, inProcess) => ({
+        routed: false,
+        result: await inProcess({ daemonDeclined: true }),
+      }));
     for (const change of [
       { providers: ['codex', 'claude'] },
       { marketplaceId: 'openai-curated' },
@@ -20722,6 +20957,141 @@ describe('live share host sessions (CAN-10120)', () => {
     webReachable = true;
     await owner.state(entry);
     expect([...onWeb.keys()]).toEqual([liveShare.GRANT_B]);
+  });
+
+  it("ends an archived entry's share on the host, then the web, retrying a failed web delete", async () => {
+    // CAN-10455: archiving or deleting an entry ends its share. Access ends
+    // here first; the web delete it owes outlives a failure and a restart.
+    const { LiveShareOwnerService } =
+      await import('../../live-share/owner-service');
+    const { createLiveShareHostGrantStore } =
+      await import('@canopy/core-runtime/node/live-share/host-grant-store');
+    const {
+      CORE_LIVE_SHARE_HOST_INSTRUCTION_DEFINITIONS: instructions,
+      CORE_LIVE_SHARE_HOST_QUERY_DEFINITIONS: queries,
+    } = await import('@canopy/protocol/canopy-core');
+    const harness = await liveShare.createHarness();
+    // The owner service reaches the real host module's operations, as it
+    // does core-daemon's.
+    const handlers = harness.hostModule.handlers as {
+      queries: Record<string, (p: unknown, c: unknown) => Promise<unknown>>;
+      instructions: Record<
+        string,
+        (p: unknown, c: unknown) => Promise<unknown>
+      >;
+    };
+    const viaModule = {
+      ...harness.store,
+      endShare: async (params: {
+        projectId: string;
+        entryId?: string;
+      }): Promise<LiveShareHostShare[]> =>
+        instructions['core.liveShareHost.share.end'].result.parse(
+          await handlers.instructions['core.liveShareHost.share.end'](
+            params,
+            harness.ownerContext(),
+          ),
+        ).ended,
+      endedShares: async (): Promise<LiveShareHostEndedShare[]> =>
+        queries['core.liveShareHost.endedShares.list'].result.parse(
+          await handlers.queries['core.liveShareHost.endedShares.list'](
+            {},
+            harness.ownerContext(),
+          ),
+        ).endedShares,
+      settleEndedShare: async (shareId: string): Promise<boolean> =>
+        instructions['core.liveShareHost.endedShares.settle'].result.parse(
+          await handlers.instructions['core.liveShareHost.endedShares.settle'](
+            { shareId },
+            harness.ownerContext(),
+          ),
+        ).settled,
+    };
+    const a = liveShare.createViewer(harness, liveShare.GRANT_A, 'user-a');
+    a.connection.open();
+    await liveShare.waitFor(() => a.statuses.at(-1) === 'connected');
+    let web: 'offline' | 'gone' = 'offline';
+    const deletes: string[] = [];
+    let refreshes = 0;
+    const owner = (
+      hostList: LiveShareHostList,
+    ): InstanceType<typeof LiveShareOwnerService> =>
+      new LiveShareOwnerService({
+        web: {
+          createShare: (): Promise<never> =>
+            Promise.reject(new Error('not used')),
+          deleteShare: (shareId: string): Promise<boolean> => {
+            deletes.push(shareId);
+            return web === 'offline'
+              ? Promise.reject(new Error('offline'))
+              : Promise.reject(
+                  new CanopyOperationError({
+                    kind: 'not_found',
+                    message: 'gone',
+                    retry: { kind: 'never' },
+                  }),
+                );
+          },
+          addViewer: (): Promise<never> =>
+            Promise.reject(new Error('not used')),
+          removeViewer: (): Promise<never> =>
+            Promise.reject(new Error('not used')),
+          listViewers: (): Promise<never> =>
+            Promise.reject(new Error('not used')),
+          sharedWithMe: (): Promise<never> =>
+            Promise.reject(new Error('not used')),
+        },
+        hosting: {
+          refresh: (): Promise<void> => {
+            refreshes += 1;
+            return Promise.resolve();
+          },
+          endGrant: (grantId: string): void =>
+            harness.transport.endGrant(grantId),
+          viewingNow: (shareId: string): string[] =>
+            harness.transport.viewingNow(shareId),
+        },
+        hostList,
+        ownerAccountId: (): string => liveShare.OWNER_ACCOUNT,
+        // Ending a share is never gated on the owner's flag.
+        flagEnabled: (): boolean => false,
+        hostDeviceId: (): Promise<string> => Promise.resolve('a'.repeat(22)),
+      });
+
+    // An entry that isn't shared costs nothing: no refresh, no web call.
+    await owner(viaModule).endEntry({
+      projectId: 'project',
+      entryId: liveShare.NEIGHBOR,
+    });
+    expect([deletes, refreshes]).toEqual([[], 0]);
+
+    // The web is unreachable: access still ends here at once.
+    await owner(viaModule).endEntry({
+      projectId: 'project',
+      entryId: liveShare.SHARED,
+    });
+    await liveShare.waitFor(() => a.statuses.at(-1) === 'removed');
+    expect(
+      (await harness.store.get('project', liveShare.SHARED)).share,
+    ).toBeNull();
+    await expect(
+      a.connection.call('core.liveShareHost.files.roots', {}),
+    ).rejects.toThrow();
+    expect(refreshes).toBe(1);
+    expect(deletes).toEqual([liveShare.SHARE_ID]);
+
+    // A restart keeps the delete owed, and a web that no longer has the
+    // share settles it.
+    const restarted = createLiveShareHostGrantStore({
+      dataRoot: harness.dataRoot,
+    });
+    expect((await restarted.endedShares()).map((e) => e.shareId)).toEqual([
+      liveShare.SHARE_ID,
+    ]);
+    web = 'gone';
+    await owner(restarted).retryEndedShares();
+    expect(deletes).toEqual([liveShare.SHARE_ID, liveShare.SHARE_ID]);
+    expect(await restarted.endedShares()).toEqual([]);
   });
 
   it('ends an open stream once its grant is gone, and refuses viewers while not hosting', async () => {

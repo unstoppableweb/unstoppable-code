@@ -17,10 +17,11 @@
  * entry loads it (CAN-5088).
  * Windows also stages the named-pipe security addon beside the executable as
  * windows-pipe-security.node; the daemon fails closed without it. The packaged
- * Windows smoke (C7b, CAN-3950) exercises that load. `--targets win32-x64`
- * (CAN-4965) stages <name>.exe, the addon and node-pty in .cache/bin/win32-x64,
- * beside the process helper `build:windows-process-identity` built there; MSVC
- * builds the addon and node-pty, so only a win32-x64 host stages it. Release
+ * Windows smoke (C7b, CAN-3950) exercises that load. `--targets win32-x64` or
+ * `win32-arm64` (CAN-4965) stages <name>.exe, the addon and node-pty in
+ * .cache/bin/<target>, beside the process helper `build:windows-process-identity`
+ * built there; MSVC builds the addon and node-pty, so only a host of that
+ * target stages it. Release
  * signing covers them with the existing identity; there is no new signer.
  * `--targets linux-x64` or `linux-arm64` (CAN-4966) stages <name>, its
  * node-pty and the W5 worker in .cache/bin/<target> on a host of that target
@@ -44,10 +45,10 @@
  * @typescript/old packages under node_modules/, which a SEA resolves beside its
  * executable, without source maps and, for Linux targets, without source-map
  * directive comments. Beside them, execution-hosts/ holds the bundled host
- * entries the daemon runs in its execution host entry mode (CAN-5085). macOS
- * and Linux packaging targets stage the same runtime and every host entry
- * beside their daemon, which serves terminals (CAN-5088) and the code graph
- * (CAN-5089); Windows stages neither.
+ * entries the daemon runs in its execution host entry mode (CAN-5085). Every
+ * packaging target, Windows included (CAN-8013), stages the same runtime and
+ * every host entry beside its daemon, which serves terminals (CAN-5088),
+ * workflows (CAN-5086) and the code graph (CAN-5089).
  * Every build, host or staged and of any flavor, carries the W5 commit log
  * host (W5b, CAN-5450; CAN-5529) and stages the w5-commit-log-worker.js bundle
  * beside the executable. The daemon composes it only for the W5 host flag,
@@ -58,7 +59,7 @@
  * (CAN-5092 S1b) but no definitions store: the daemon composes them only
  * where a trusted composition supplies the store and ownership rows naming
  * the daemon the writer, which no build does.
- * On Windows, host and win32-x64 staging builds also
+ * On Windows, host and win32-x64 / win32-arm64 staging builds also
  * stage the owned-child addon beside them as core-owned-child.node, which the
  * worker loads for confined capture reads (CAN-5530).
  * On macOS and Linux every build also stages core-owned-child.node beside the
@@ -75,21 +76,41 @@ import { build } from 'esbuild';
 import { execFileSync } from 'node:child_process';
 import {
   assertProcessHelper,
+  PROCESS_HELPER,
   stageProcessHelper,
 } from './lib/windows-process-helper.mjs';
+import {
+  ensureOwnedReleaseDirectory,
+  publishOwnedBytes,
+  removeOwnedReleasePath,
+  resolveOwnedReleasePath,
+  sha256Bytes,
+  walkOwnedReleaseTree,
+} from './lib/cli-release-paths.mjs';
 import {
   cpSync,
   chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WINDOWS_PIPE_SECURITY_FILE } from '../packages/core-platform/src/endpoints/windows-pipe.ts';
 import {
@@ -98,6 +119,7 @@ import {
 } from '../packages/protocol/src/brand.ts';
 import {
   CODE_GRAPH_RUNTIME_MODULES,
+  DAEMON_BUNDLED_PIPELINES_DIRECTORY,
   DAEMON_EXECUTION_HOST_ENTRIES,
   DAEMON_PIPELINE_HOST_ENTRY,
   DAEMON_SECRET_PROTECTION_FILE,
@@ -158,14 +180,23 @@ import {
   ensureLinuxNodeBinary,
   ensureOfficialNodeBinary,
   getLinuxNodeDistribution,
+  getPinnedNodeDistribution,
 } from './lib/cli-node-runtime.mjs';
 import {
   DAEMON_NODE_PTY_DIRECTORY,
+  inspectStagedDaemonNodePty,
   stageDaemonNodePty,
 } from './lib/daemon-node-pty.mjs';
 import { bundleDaemonW5Worker } from './lib/core-daemon-w5-host.mjs';
 import { stageCodeGraphRuntime } from './lib/code-graph-runtime-staging.mjs';
-import { stageDaemonBundledPipelines } from './lib/daemon-bundled-pipelines-staging.mjs';
+import {
+  assertWin32Arm64PublishPlanSafe,
+  buildWin32Arm64PublishPlan,
+  getWin32Arm64BuildPathInventory,
+  publishOwnedTreePerFile,
+  readValidatedWin32Arm64PipelinesSnapshot,
+  stageDaemonBundledPipelines,
+} from './lib/daemon-bundled-pipelines-staging.mjs';
 import { stageDaemonBundledSkills } from './lib/daemon-bundled-skills-staging.mjs';
 import {
   coreDaemonFacts,
@@ -187,12 +218,12 @@ const startedAtMs = Date.now();
 // version is the artifact's.
 assertClosedSeaNode(process.version);
 
-const WINDOWS_STAGING_TARGET = 'win32-x64';
+const WINDOWS_STAGING_TARGETS = new Set(['win32-x64', 'win32-arm64']);
 const LINUX_STAGING_TARGETS = new Set(['linux-x64', 'linux-arm64']);
 const STAGING_TARGETS = new Set([
   'darwin-arm64',
   'darwin-x64',
-  WINDOWS_STAGING_TARGET,
+  ...WINDOWS_STAGING_TARGETS,
   ...LINUX_STAGING_TARGETS,
 ]);
 const targetArgs = parseTargetArgs(process.argv.slice(2));
@@ -224,14 +255,17 @@ const outDir = join(
       ? ['.cache', 'e2e-core-daemon-build']
       : ['dist', 'core-daemon']),
 );
-const bundlePath = join(outDir, 'main.bundle.js');
-const blobPath = join(outDir, 'sea-prep.blob');
 const target = `${process.platform}-${process.arch}`;
-const stagesWindows = stagingTargets?.includes(WINDOWS_STAGING_TARGET) ?? false;
-if (stagesWindows && target !== WINDOWS_STAGING_TARGET)
-  throw new Error(
-    `The ${WINDOWS_STAGING_TARGET} core daemon stages only on a ${WINDOWS_STAGING_TARGET} host, which builds its pipe security addon with MSVC; this host is ${target}.`,
-  );
+const windowsStagingTargets = (stagingTargets ?? []).filter((stagingTarget) =>
+  WINDOWS_STAGING_TARGETS.has(stagingTarget),
+);
+for (const windowsTarget of windowsStagingTargets)
+  if (windowsTarget !== target)
+    throw new Error(
+      `The ${windowsTarget} core daemon stages only on a ${windowsTarget} host, which builds its pipe security addon with MSVC; this host is ${target}.`,
+    );
+const windowsStagingTarget = windowsStagingTargets[0] ?? null;
+const stagesWindows = windowsStagingTarget !== null;
 const linuxStagingTargets = (stagingTargets ?? []).filter((stagingTarget) =>
   LINUX_STAGING_TARGETS.has(stagingTarget),
 );
@@ -249,20 +283,147 @@ if (linuxDistribution && process.version !== linuxDistribution.version)
   throw new Error(
     `Staging the ${target} core daemon requires Node ${linuxDistribution.version}, its pinned cli-node runtime; current Node is ${process.version}.`,
   );
+
+const buildsWin32Arm64 =
+  target === 'win32-arm64' &&
+  (stagingTargets === null || stagingTargets.includes('win32-arm64'));
+const isWin32Arm64Staging = windowsStagingTarget === 'win32-arm64';
+const isWin32Arm64Host = buildsWin32Arm64 && !stagingTargets;
+const pipelinesSubtree = DAEMON_BUNDLED_PIPELINES_DIRECTORY.join('/');
+const realRoot = (() => {
+  try {
+    return realpathSync(root);
+  } catch {
+    return root;
+  }
+})();
+let arm64WorkDir = null;
+
+function cleanupArm64WorkDir() {
+  if (!arm64WorkDir) return;
+  const dir = arm64WorkDir;
+  arm64WorkDir = null;
+  try {
+    rmSync(dir, { recursive: true, force: true });
+  } catch (cleanupError) {
+    console.warn(
+      `Warning: could not remove win32-arm64 working directory: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`,
+    );
+  }
+}
+
+function assertCheckoutDirSafe(dirPath, label, walkExisting = false) {
+  const entry = resolveOwnedReleasePath(dirPath, 'stage-dir', '', {
+    anchorRoot: root,
+    allowMissingRoot: true,
+    mustExist: false,
+    expectedKind: 'dir',
+    label,
+  });
+  let checkPath = entry.fullPath;
+  while (checkPath !== root && !existsSync(checkPath)) {
+    checkPath = dirname(checkPath);
+  }
+  const actual = relative(realRoot, realpathSync(checkPath));
+  const expected = relative(root, checkPath);
+  const mismatch =
+    process.platform === 'win32'
+      ? actual.toLowerCase() !== expected.toLowerCase()
+      : actual !== expected;
+  if (actual.startsWith('..') || isAbsolute(actual) || mismatch)
+    throw new Error(`Refusing symlink or directory junction in ${label}`);
+  if (entry.stat === null) return;
+  if (walkExisting)
+    walkOwnedReleaseTree(entry.fullPath, 'stage-dir', '', {
+      anchorRoot: root,
+      label,
+    });
+}
+
+function publishPerFile(trustedRoot, role, relPath, sourcePath, options) {
+  const bytes = readFileSync(sourcePath);
+  return publishOwnedBytes(
+    trustedRoot,
+    role,
+    relPath,
+    bytes,
+    sha256Bytes(bytes),
+    options,
+  );
+}
+
+function removeOwnedFileOnly(trustedRoot, role, relPath, options) {
+  const resolved = resolveOwnedReleasePath(trustedRoot, role, relPath, {
+    ...options,
+    mustExist: false,
+    expectedKind: 'file',
+  });
+  if (resolved.stat === null) return false;
+  unlinkSync(resolved.fullPath);
+  return true;
+}
+
+function assertVerifiedArm64NodePty(nodePtyDir, platformTarget) {
+  const { problems } = inspectStagedDaemonNodePty(nodePtyDir, {
+    target: platformTarget,
+  });
+  if (problems.length > 0)
+    throw new Error(
+      `Staged daemon node-pty failed verification: ${problems.join('; ')}`,
+    );
+}
+
+const executableName = (name, platformTarget) =>
+  `${name}${platformTarget.startsWith('win32-') ? '.exe' : ''}`;
+const daemonNames = stagingTargets
+  ? listBrandIds().map((id) => daemonName(loadBrand(id)))
+  : [];
+
+let arm64PinnedDist = null;
+if (buildsWin32Arm64) {
+  arm64PinnedDist = getPinnedNodeDistribution(rootPackage, target);
+  const exeSha =
+    rootPackage?.['cli-node']?.artifacts?.['win32-arm64']?.executableSha256;
+  if (typeof exeSha !== 'string' || !/^[a-f0-9]{64}$/.test(exeSha))
+    throw new Error(
+      'package.json cli-node.artifacts.win32-arm64.executableSha256 must be 64 lowercase hexadecimal characters',
+    );
+  if (process.version !== arm64PinnedDist.version)
+    throw new Error(
+      `Building the ${target} core daemon requires Node ${arm64PinnedDist.version}, its pinned cli-node runtime; current Node is ${process.version}.`,
+    );
+  resolveOwnedReleasePath(root, 'stage-dir', '', {
+    mustExist: true,
+    expectedKind: 'dir',
+    label: 'checkout root',
+  });
+  const outDirRel = relative(root, outDir).split(sep).join('/');
+  for (const entry of getWin32Arm64BuildPathInventory({
+    staging: isWin32Arm64Staging,
+    outDirRel,
+    brandId: brand.id,
+  })) {
+    assertCheckoutDirSafe(
+      join(root, ...entry.path.split('/')),
+      `win32-arm64 ${entry.owner} (${entry.path})`,
+      true,
+    );
+  }
+}
+
 // The staged daemon runs beside it; fail before bundling when it is stale.
 if (stagesWindows) {
+  const windowsArch = windowsStagingTarget.slice('win32-'.length);
   try {
-    assertProcessHelper(root);
+    assertProcessHelper(root, windowsArch);
   } catch (error) {
     throw new Error(
-      'Staging the Windows core daemon needs a fresh process helper in .cache/bin/win32-x64; run `pnpm run build:windows-process-identity` first.',
+      `Staging the Windows core daemon needs a fresh process helper in .cache/bin/${windowsStagingTarget}; run \`pnpm run build:windows-process-identity\` first.`,
       { cause: error },
     );
   }
 }
 
-const executableName = (name, platformTarget) =>
-  `${name}${platformTarget.startsWith('win32-') ? '.exe' : ''}`;
 const exePath = join(outDir, executableName(daemonName(brand), target));
 /**
  * CAN-6986: whether this host's POSIX owned-child addon runs on `target`: the
@@ -288,66 +449,123 @@ const stagedPaths = (stagingTargets ?? []).map((stagingTarget) =>
     executableName(daemonName(brand), stagingTarget),
   ),
 );
-const stagedPipeSecurity = join(
-  stagingDirectory(WINDOWS_STAGING_TARGET),
-  WINDOWS_PIPE_SECURITY_FILE,
-);
-const stagedConfinementAddon = join(
-  stagingDirectory(WINDOWS_STAGING_TARGET),
-  DAEMON_W5_CONFINEMENT_ADDON_FILE,
-);
+const stagedPipeSecurity = windowsStagingTarget
+  ? join(stagingDirectory(windowsStagingTarget), WINDOWS_PIPE_SECURITY_FILE)
+  : null;
+const stagedConfinementAddon = windowsStagingTarget
+  ? join(
+      stagingDirectory(windowsStagingTarget),
+      DAEMON_W5_CONFINEMENT_ADDON_FILE,
+    )
+  : null;
 
 for (const payloadTarget of stagingTargets ?? [target])
   assertSecretProtectionTarget(payloadTarget);
 
-mkdirSync(outDir, { recursive: true });
-clearSecretProtection(outDir);
-clearSecretProtection(join(outDir, 'native'));
-// A failed build must not leave the previous build's identity behind, nor a
-// previously staged daemon or addon for verification to accept. Packaging
-// copies the whole staging directory, so every brand's daemon goes: one bundle
-// ships one.
-rmSync(daemonIdentityPath(exePath), { force: true });
-rmSync(sourcesRecordPath(exePath), { force: true });
-const daemonNames = stagingTargets
-  ? listBrandIds().map((id) => daemonName(loadBrand(id)))
-  : [];
-for (const stagingTarget of stagingTargets ?? []) {
-  clearSecretProtection(stagingDirectory(stagingTarget));
-  for (const name of daemonNames) {
-    const path = join(
-      stagingDirectory(stagingTarget),
-      executableName(name, stagingTarget),
+let arm64BaseNode = null;
+let arm64PayloadDir = null;
+let arm64RenderedPipelinesSnapshot = null;
+let arm64RenderedSkillsSnapshot = null;
+let arm64PublishPlan = null;
+if (buildsWin32Arm64) {
+  // Validate bundled pipelines + skills and verify the whole publish plan's
+  // destination kinds BEFORE any persistent write (including .cache/cli/node).
+  console.log('Staging the bundled pipeline definitions…');
+  const renderedTemp = mkdtempSync(join(tmpdir(), 'core-daemon-pipelines-'));
+  try {
+    renderBrandedPipelines(brand, join(renderedTemp, 'pipelines'));
+    arm64RenderedPipelinesSnapshot = readValidatedWin32Arm64PipelinesSnapshot(
+      join(renderedTemp, 'pipelines'),
     );
-    rmSync(path, { force: true });
-    rmSync(daemonIdentityPath(path), { force: true });
+    const renderedSkillsDir = join(renderedTemp, 'skills');
+    renderBrandedSkills(brand, renderedSkillsDir);
+    arm64RenderedSkillsSnapshot = existsSync(renderedSkillsDir)
+      ? walkOwnedReleaseTree(renderedSkillsDir, 'stage-dir', '', {
+          captureBytes: true,
+          label: 'daemon bundled skills source',
+        })
+      : { directories: [], files: [] };
+  } finally {
+    rmSync(renderedTemp, { recursive: true, force: true });
   }
-  rmSync(join(stagingDirectory(stagingTarget), DAEMON_NODE_PTY_DIRECTORY), {
+  arm64PublishPlan = buildWin32Arm64PublishPlan({
+    root,
+    target,
+    staging: isWin32Arm64Staging,
+    outDir,
+    daemonFile: executableName(daemonName(brand), target),
+    brandDaemonName: daemonName(brand),
+    daemonNames,
+    pinnedNodeVersion: arm64PinnedDist.version,
+    pipelinesSnapshot: arm64RenderedPipelinesSnapshot,
+    skillsSnapshot: arm64RenderedSkillsSnapshot,
+  });
+  assertWin32Arm64PublishPlanSafe(arm64PublishPlan);
+  arm64BaseNode = await ensureOfficialNodeBinary({
+    nodeCacheRoot: join(root, '.cache', 'cli', 'node'),
+    target,
+    label: 'core daemon',
+    packageJson: rootPackage,
+    checkoutRoot: root,
+  });
+  const workParent = isWin32Arm64Staging
+    ? outDir
+    : join(root, '.cache', 'core-daemon-staging');
+  ensureOwnedReleaseDirectory(workParent, 'stage-dir', '', {
+    anchorRoot: root,
+    allowMissingRoot: true,
+    label: 'win32-arm64 core daemon working directory',
+  });
+  arm64WorkDir = mkdtempSync(join(workParent, 'win32-arm64-'));
+  arm64PayloadDir = join(arm64WorkDir, 'payload');
+  mkdirSync(arm64PayloadDir);
+} else {
+  mkdirSync(outDir, { recursive: true });
+  clearSecretProtection(outDir);
+  clearSecretProtection(join(outDir, 'native'));
+  // A failed build must not leave the previous build's identity behind, nor a
+  // previously staged daemon or addon for verification to accept. Packaging
+  // copies the whole staging directory, so every brand's daemon goes: one bundle
+  // ships one.
+  rmSync(daemonIdentityPath(exePath), { force: true });
+  rmSync(sourcesRecordPath(exePath), { force: true });
+  for (const stagingTarget of stagingTargets ?? []) {
+    clearSecretProtection(stagingDirectory(stagingTarget));
+    for (const name of daemonNames) {
+      const path = join(
+        stagingDirectory(stagingTarget),
+        executableName(name, stagingTarget),
+      );
+      rmSync(path, { force: true });
+      rmSync(daemonIdentityPath(path), { force: true });
+    }
+    rmSync(join(stagingDirectory(stagingTarget), DAEMON_NODE_PTY_DIRECTORY), {
+      recursive: true,
+      force: true,
+    });
+    rmSync(join(stagingDirectory(stagingTarget), DAEMON_W5_WORKER_FILE), {
+      force: true,
+    });
+  }
+  if (stagesWindows) {
+    rmSync(stagedPipeSecurity, { force: true });
+    rmSync(stagedConfinementAddon, { force: true });
+  }
+  rmSync(join(outDir, DAEMON_NODE_PTY_DIRECTORY), {
     recursive: true,
     force: true,
   });
-  rmSync(join(stagingDirectory(stagingTarget), DAEMON_W5_WORKER_FILE), {
-    force: true,
-  });
+  rmSync(join(outDir, DAEMON_W5_WORKER_FILE), { force: true });
+  const stagesHostConfinementAddon =
+    process.platform === 'win32' && !stagingTargets;
+  if (!stagesHostConfinementAddon)
+    rmSync(join(outDir, DAEMON_W5_CONFINEMENT_ADDON_FILE), { force: true });
 }
-if (stagesWindows) {
-  rmSync(stagedPipeSecurity, { force: true });
-  rmSync(stagedConfinementAddon, { force: true });
-}
-rmSync(join(outDir, DAEMON_NODE_PTY_DIRECTORY), {
-  recursive: true,
-  force: true,
-});
-// A failed build must not leave a previous build's worker beside it.
-const workerPath = join(outDir, DAEMON_W5_WORKER_FILE);
-rmSync(workerPath, { force: true });
-// Nor its addon, on a build that stages none. A Windows host build replaces it
-// by rename instead: a loaded addon stays mapped, and that rename names the
-// holder.
-const stagesHostConfinementAddon =
-  process.platform === 'win32' && !stagingTargets;
-if (!stagesHostConfinementAddon)
-  rmSync(join(outDir, DAEMON_W5_CONFINEMENT_ADDON_FILE), { force: true });
+
+const buildDir = buildsWin32Arm64 ? arm64WorkDir : outDir;
+const bundlePath = join(buildDir, 'main.bundle.js');
+const blobPath = join(buildDir, 'sea-prep.blob');
+const workerPath = join(buildDir, DAEMON_W5_WORKER_FILE);
 
 // Bundled inputs, resolved from esbuild's working directory.
 const bundledInputs = [];
@@ -364,7 +582,7 @@ try {
   let secretProtectionUnavailable = null;
   try {
     secretProtection = buildSecretProtection({
-      out: join(outDir, 'native', DAEMON_SECRET_PROTECTION_FILE),
+      out: join(buildDir, 'native', DAEMON_SECRET_PROTECTION_FILE),
     });
     if (!secretProtection)
       throw new Error('Native vault addon is unavailable on this host');
@@ -523,32 +741,32 @@ try {
   console.log('Bundling the W5 commit log worker…');
   recordInputs(await bundleDaemonW5Worker({ root, outfile: workerPath }));
 
-  const linuxBaseNode = linuxDistribution
+  const hostBaseNode = linuxDistribution
     ? await ensureLinuxNodeBinary({
         nodeCacheRoot: join(root, '.cache', 'cli', 'node'),
         distribution: linuxDistribution,
       })
-    : null;
+    : arm64BaseNode;
 
   console.log('Generating SEA blob…');
   generateSeaBlob({
     main: bundlePath,
     blobPath,
-    configPath: join(outDir, 'sea-config.json'),
+    configPath: join(buildDir, 'sea-config.json'),
     useCodeCache: true,
     ...CLOSED_SEA_RUNTIME,
-    ...(linuxBaseNode && { nodeBinaryPath: linuxBaseNode }),
+    ...(hostBaseNode && { nodeBinaryPath: hostBaseNode }),
     cwd: root,
   });
   // V8 rejects a code cache from another architecture and warns on stderr at
   // every launch, so a cross-built daemon gets a blob without one.
-  const portableBlobPath = join(outDir, 'sea-prep.portable.blob');
+  const portableBlobPath = join(buildDir, 'sea-prep.portable.blob');
   if (stagingTargets?.some((stagingTarget) => stagingTarget !== target)) {
     console.log('Generating portable SEA blob for cross-built targets…');
     generateSeaBlob({
       main: bundlePath,
       blobPath: portableBlobPath,
-      configPath: join(outDir, 'sea-config.portable.json'),
+      configPath: join(buildDir, 'sea-config.portable.json'),
       useCodeCache: false,
       ...CLOSED_SEA_RUNTIME,
       cwd: root,
@@ -561,7 +779,7 @@ try {
    * on every build, never from a brand cache. They are platform-neutral, so
    * every target stages them.
    */
-  function stageDaemonPipelineDefinitions(targetDir) {
+  function stageDaemonPipelineDefinitions(targetDir, platformTarget = target) {
     console.log('Staging the bundled pipeline definitions…');
     const rendered = mkdtempSync(join(tmpdir(), 'core-daemon-pipelines-'));
     try {
@@ -569,6 +787,8 @@ try {
       stageDaemonBundledPipelines({
         sourceDir: join(rendered, 'pipelines'),
         targetDir,
+        target: platformTarget,
+        ...(platformTarget === 'win32-arm64' ? { anchorRoot: root } : {}),
       });
     } finally {
       rmSync(rendered, { recursive: true, force: true });
@@ -758,19 +978,25 @@ try {
     );
   }
 
+  const arm64CodeGraphSubtrees = [
+    'resources/code-graph',
+    ...CODE_GRAPH_RUNTIME_MODULES.map((mod) => `node_modules/${mod}`),
+  ];
+
   if (stagingTargets) {
     // Built before the daemon and staged after it, so a failed build of either
     // stages neither.
-    const workingAddon = join(
-      outDir,
-      WINDOWS_STAGING_TARGET,
-      WINDOWS_PIPE_SECURITY_FILE,
-    );
-    const workingConfinementAddon = join(
-      outDir,
-      WINDOWS_STAGING_TARGET,
-      DAEMON_W5_CONFINEMENT_ADDON_FILE,
-    );
+    const workingWinDir = windowsStagingTarget
+      ? isWin32Arm64Staging
+        ? arm64PayloadDir
+        : join(outDir, windowsStagingTarget)
+      : null;
+    const workingAddon = workingWinDir
+      ? join(workingWinDir, WINDOWS_PIPE_SECURITY_FILE)
+      : null;
+    const workingConfinementAddon = workingWinDir
+      ? join(workingWinDir, DAEMON_W5_CONFINEMENT_ADDON_FILE)
+      : null;
     if (stagesWindows) {
       console.log('Building the Windows pipe security addon…');
       buildWindowsPipeSecurity({ out: workingAddon });
@@ -801,25 +1027,32 @@ try {
         : null;
     for (const [index, stagingTarget] of stagingTargets.entries()) {
       const stagedPath = stagedPaths[index];
+      const isArm64Target = stagingTarget === 'win32-arm64';
       console.log(`Building staged core daemon for ${stagingTarget}…`);
       const baseNodePath =
         stagingTarget === target
-          ? (linuxBaseNode ?? process.execPath)
+          ? (hostBaseNode ?? process.execPath)
           : await ensureOfficialNodeBinary({
               nodeCacheRoot: join(root, '.cache', 'cli', 'node'),
               target: stagingTarget,
               label: 'core daemon',
+              packageJson: rootPackage,
+              checkoutRoot: root,
             });
-      // Built under its own name outside the packaged directory, then moved:
-      // an interrupted build must not leave a plain Node binary (or a partial
-      // file) where verification or packaging would pick it up.
-      const workingPath = join(
-        outDir,
-        stagingTarget,
-        executableName(daemonName(brand), stagingTarget),
-      );
-      mkdirSync(dirname(workingPath), { recursive: true });
-      mkdirSync(dirname(stagedPath), { recursive: true });
+      const daemonFile = executableName(daemonName(brand), stagingTarget);
+      const stageTargetDir = isArm64Target
+        ? arm64PayloadDir
+        : dirname(stagedPath);
+      const workingPath = isArm64Target
+        ? join(arm64PayloadDir, daemonFile)
+        : join(outDir, stagingTarget, daemonFile);
+      if (!isArm64Target) {
+        // Built under its own name outside the packaged directory, then moved:
+        // an interrupted build must not leave a plain Node binary (or a partial
+        // file) where verification or packaging would pick it up.
+        mkdirSync(dirname(workingPath), { recursive: true });
+        mkdirSync(dirname(stagedPath), { recursive: true });
+      }
       buildSeaBinary({
         baseNodePath,
         outputPath: workingPath,
@@ -832,29 +1065,115 @@ try {
       stageDaemonNodePty({
         root,
         target: stagingTarget,
-        destination: join(dirname(stagedPath), DAEMON_NODE_PTY_DIRECTORY),
+        destination: join(stageTargetDir, DAEMON_NODE_PTY_DIRECTORY),
       });
-      cpSync(workerPath, join(dirname(stagedPath), DAEMON_W5_WORKER_FILE));
-      stageDaemonPipelineDefinitions(dirname(stagedPath));
-      stageDaemonSkillsTree(dirname(stagedPath));
-      // Daemon terminals and the code graph run on macOS and Linux only
-      // (CAN-5088, CAN-5089; CAN-5091). The graph runtime is platform-neutral.
-      if (!stagingTarget.startsWith('win32')) {
-        stageDaemonCodeGraphRuntime(dirname(stagedPath), stagingTarget);
-        await stageExecutionHostEntries(dirname(stagedPath));
+      if (isArm64Target)
+        assertVerifiedArm64NodePty(
+          join(stageTargetDir, DAEMON_NODE_PTY_DIRECTORY),
+          stagingTarget,
+        );
+      else {
+        cpSync(workerPath, join(stageTargetDir, DAEMON_W5_WORKER_FILE));
+        stageDaemonPipelineDefinitions(stageTargetDir, stagingTarget);
+        stageDaemonSkillsTree(stageTargetDir);
       }
+      // Every OS serves terminals, workflows and the code graph from these
+      // hosts (CAN-5088, CAN-5086, CAN-5089; Windows CAN-5091, CAN-8013).
+      stageDaemonCodeGraphRuntime(stageTargetDir, stagingTarget);
+      await stageExecutionHostEntries(stageTargetDir);
       stageSecretProtection({
         source: secretProtection,
-        destination: dirname(stagedPath),
+        destination: stageTargetDir,
         target: stagingTarget,
       });
-      if (posixOwnedChild && ownedChildFits(stagingTarget))
-        stageOwnedChild(posixOwnedChild, dirname(stagedPath));
-      if (darwinPeerIdentity && stagingTarget.startsWith('darwin-'))
-        cpSync(
-          darwinPeerIdentity,
-          join(dirname(stagedPath), PEER_IDENTITY_FILE),
+      if (isArm64Target) {
+        writeIdentity(workingPath);
+        assertFinalNativeVaultBytes({
+          daemonPath: workingPath,
+          target: stagingTarget,
+        });
+        const { stageOpts, codeGraphOpts, stagingFileNames, otherBrandFiles } =
+          arm64PublishPlan;
+        assertWin32Arm64PublishPlanSafe(arm64PublishPlan);
+        for (const subtree of arm64CodeGraphSubtrees)
+          publishOwnedTreePerFile(
+            root,
+            'staged-bin-arm64',
+            subtree,
+            join(arm64PayloadDir, ...subtree.split('/')),
+            codeGraphOpts,
+          );
+        removeOwnedReleasePath(
+          root,
+          'staged-bin-arm64',
+          'node_modules/@typescript/native',
+          { ...codeGraphOpts, allowNativeTsRemoval: true },
         );
+        for (const subtree of [DAEMON_NODE_PTY_DIRECTORY, 'execution-hosts'])
+          publishOwnedTreePerFile(
+            root,
+            'staged-bin-arm64',
+            subtree,
+            join(arm64PayloadDir, ...subtree.split('/')),
+            subtree === DAEMON_NODE_PTY_DIRECTORY
+              ? { label: 'win32-arm64 core daemon node-pty' }
+              : stageOpts,
+          );
+        publishOwnedTreePerFile(
+          root,
+          'staged-bin-arm64',
+          'resources/skills',
+          null,
+          {
+            ...stageOpts,
+            snapshot: arm64RenderedSkillsSnapshot,
+          },
+        );
+        stageDaemonBundledPipelines({
+          sourceDir: null,
+          targetDir: stagingDirectory(stagingTarget),
+          target: stagingTarget,
+          anchorRoot: root,
+          snapshot: arm64RenderedPipelinesSnapshot,
+        });
+        const stageSources = new Map([
+          [DAEMON_W5_WORKER_FILE, workerPath],
+          ...DAEMON_SECRET_PROTECTION_MEMBERS.map((m) => [
+            m,
+            join(arm64PayloadDir, m),
+          ]),
+          [WINDOWS_PIPE_SECURITY_FILE, workingAddon],
+          [DAEMON_W5_CONFINEMENT_ADDON_FILE, workingConfinementAddon],
+          [daemonFile, workingPath],
+          [`${daemonFile}.identity.json`, daemonIdentityPath(workingPath)],
+        ]);
+        for (const rel of stagingFileNames)
+          publishPerFile(
+            root,
+            'staged-bin-arm64',
+            rel,
+            stageSources.get(rel),
+            stageOpts,
+          );
+        for (const rel of otherBrandFiles)
+          removeOwnedFileOnly(root, 'staged-bin-arm64', rel, stageOpts);
+        assertFinalNativeVaultBytes({
+          daemonPath: stagedPath,
+          target: stagingTarget,
+        });
+        console.log(`Staged core daemon ${stagingTarget} at ${stagedPath}`);
+        console.log(
+          `Staged ${WINDOWS_PIPE_SECURITY_FILE} at ${stagedPipeSecurity}`,
+        );
+        console.log(
+          `Staged ${DAEMON_W5_CONFINEMENT_ADDON_FILE} at ${stagedConfinementAddon}`,
+        );
+        continue;
+      }
+      if (posixOwnedChild && ownedChildFits(stagingTarget))
+        stageOwnedChild(posixOwnedChild, stageTargetDir);
+      if (darwinPeerIdentity && stagingTarget.startsWith('darwin-'))
+        cpSync(darwinPeerIdentity, join(stageTargetDir, PEER_IDENTITY_FILE));
       renameSync(workingPath, stagedPath);
       writeIdentity(stagedPath);
       assertFinalNativeVaultBytes({
@@ -863,7 +1182,7 @@ try {
       });
       console.log(`Staged core daemon ${stagingTarget} at ${stagedPath}`);
     }
-    if (stagesWindows) {
+    if (stagesWindows && !isWin32Arm64Staging) {
       renameSync(workingAddon, stagedPipeSecurity);
       console.log(
         `Staged ${WINDOWS_PIPE_SECURITY_FILE} at ${stagedPipeSecurity}`,
@@ -874,10 +1193,12 @@ try {
       );
     }
   } else {
+    const hostDir = isWin32Arm64Host ? arm64PayloadDir : outDir;
+    const hostExe = join(hostDir, executableName(daemonName(brand), target));
     console.log('Building standalone host daemon…');
     buildSeaBinary({
-      baseNodePath: process.execPath,
-      outputPath: exePath,
+      baseNodePath: hostBaseNode ?? process.execPath,
+      outputPath: hostExe,
       target,
       blobPath,
       cwd: root,
@@ -885,12 +1206,12 @@ try {
     if (secretProtection)
       stageSecretProtection({
         source: secretProtection,
-        destination: outDir,
+        destination: hostDir,
         target,
       });
-    writeIdentity(exePath);
+    writeIdentity(hostExe);
     if (secretProtection)
-      assertFinalNativeVaultBytes({ daemonPath: exePath, target });
+      assertFinalNativeVaultBytes({ daemonPath: hostExe, target });
     // A dev host without the addon's toolchain still gets a daemon; it then
     // composes no owner handover, so a reopened app fails closed (CAN-6986).
     if (process.platform !== 'win32') {
@@ -909,50 +1230,181 @@ try {
         );
       }
     }
-    stageDaemonCodeGraphRuntime(outDir, target);
-    stageDaemonPipelineDefinitions(outDir);
-    stageDaemonSkillsTree(outDir);
-    await stageExecutionHostEntries(outDir);
+    stageDaemonCodeGraphRuntime(hostDir, target);
+    if (!isWin32Arm64Host) {
+      stageDaemonPipelineDefinitions(hostDir, target);
+      stageDaemonSkillsTree(hostDir);
+    }
+    await stageExecutionHostEntries(hostDir);
     stageDaemonNodePty({
       root,
       target,
-      destination: join(outDir, DAEMON_NODE_PTY_DIRECTORY),
+      destination: join(hostDir, DAEMON_NODE_PTY_DIRECTORY),
     });
+    if (isWin32Arm64Host)
+      assertVerifiedArm64NodePty(
+        join(hostDir, DAEMON_NODE_PTY_DIRECTORY),
+        target,
+      );
   }
 
   if (process.platform === 'win32' && !stagingTargets) {
+    const hostDir = isWin32Arm64Host ? arm64PayloadDir : outDir;
     execFileSync(
       process.execPath,
       [join(root, 'scripts/build-windows-process-identity.mjs')],
-      { stdio: 'inherit' },
+      { stdio: 'inherit', windowsHide: true },
     );
-    stageProcessHelper(root, outDir, process.arch);
+    stageProcessHelper(root, hostDir, process.arch);
     console.log('Building and staging the Windows pipe security addon…');
     buildWindowsPipeSecurity({
-      out: join(outDir, WINDOWS_PIPE_SECURITY_FILE),
+      out: join(hostDir, WINDOWS_PIPE_SECURITY_FILE),
     });
     console.log('Building and staging the W5 confinement addon…');
-    buildOwnedChild({ out: join(outDir, DAEMON_W5_CONFINEMENT_ADDON_FILE) });
+    buildOwnedChild({ out: join(hostDir, DAEMON_W5_CONFINEMENT_ADDON_FILE) });
+  }
+
+  const arm64RuntimeSubtrees = [
+    pipelinesSubtree,
+    DAEMON_NODE_PTY_DIRECTORY,
+    'execution-hosts',
+    ...arm64CodeGraphSubtrees,
+  ];
+
+  if (isWin32Arm64Host) {
+    const hostFile = executableName(daemonName(brand), target);
+    const { hostOpts, codeGraphOpts, hostFileNames } = arm64PublishPlan;
+    assertWin32Arm64PublishPlanSafe(arm64PublishPlan);
+    for (const subtree of arm64CodeGraphSubtrees)
+      publishOwnedTreePerFile(
+        outDir,
+        'stage-dir',
+        subtree,
+        join(arm64PayloadDir, ...subtree.split('/')),
+        codeGraphOpts,
+      );
+    removeOwnedReleasePath(
+      outDir,
+      'stage-dir',
+      'node_modules/@typescript/native',
+      {
+        ...codeGraphOpts,
+        allowNativeTsRemoval: true,
+      },
+    );
+    stageDaemonBundledPipelines({
+      sourceDir: null,
+      targetDir: outDir,
+      target,
+      anchorRoot: root,
+      snapshot: arm64RenderedPipelinesSnapshot,
+    });
+    for (const subtree of ['execution-hosts', DAEMON_NODE_PTY_DIRECTORY])
+      publishOwnedTreePerFile(
+        outDir,
+        'stage-dir',
+        subtree,
+        join(arm64PayloadDir, ...subtree.split('/')),
+        hostOpts,
+      );
+    publishOwnedTreePerFile(outDir, 'stage-dir', 'resources/skills', null, {
+      ...hostOpts,
+      snapshot: arm64RenderedSkillsSnapshot,
+    });
+    const hostSources = new Map([
+      [DAEMON_W5_WORKER_FILE, workerPath],
+      [PROCESS_HELPER, join(arm64PayloadDir, PROCESS_HELPER)],
+      [
+        WINDOWS_PIPE_SECURITY_FILE,
+        join(arm64PayloadDir, WINDOWS_PIPE_SECURITY_FILE),
+      ],
+      [
+        DAEMON_W5_CONFINEMENT_ADDON_FILE,
+        join(arm64PayloadDir, DAEMON_W5_CONFINEMENT_ADDON_FILE),
+      ],
+      ...(secretProtection
+        ? DAEMON_SECRET_PROTECTION_MEMBERS.map((m) => [
+            m,
+            join(arm64PayloadDir, m),
+          ])
+        : []),
+      [hostFile, join(arm64PayloadDir, hostFile)],
+      [
+        `${hostFile}.identity.json`,
+        join(arm64PayloadDir, `${hostFile}.identity.json`),
+      ],
+    ]);
+    for (const rel of hostFileNames) {
+      if (!hostSources.has(rel)) continue;
+      publishPerFile(outDir, 'stage-dir', rel, hostSources.get(rel), hostOpts);
+    }
+    if (!secretProtection)
+      for (const m of DAEMON_SECRET_PROTECTION_MEMBERS)
+        removeOwnedFileOnly(outDir, 'stage-dir', m, hostOpts);
   }
 
   if (!stagingTargets) {
+    const hostFile = executableName(daemonName(brand), target);
+    const arm64RuntimeCompanions = isWin32Arm64Host
+      ? arm64RuntimeSubtrees.flatMap((subtree) =>
+          walkOwnedReleaseTree(
+            join(outDir, ...subtree.split('/')),
+            'stage-dir',
+            '',
+            { anchorRoot: root, label: `win32-arm64 ${subtree}` },
+          )
+            .files.filter((e) => basename(e.fullPath) !== '.DS_Store')
+            .map((e) => e.fullPath)
+            .sort(),
+        )
+      : [];
     const record = writeSourcesRecord({
       root,
       artifactPath: exePath,
-      facts: coreDaemonFacts({ identity }),
+      facts: coreDaemonFacts({
+        identity,
+        ...(isWin32Arm64Host ? { packageJson: rootPackage } : {}),
+      }),
       inputs: [
         ...secretProtectionInputs,
         ...bundledInputs,
         ...(await scriptInputs(root, fileURLToPath(import.meta.url))),
-        ...coreDaemonStaticInputs({ root, brandId: brand.id }),
+        ...coreDaemonStaticInputs({
+          root,
+          brandId: brand.id,
+          platform: process.platform,
+          arch: process.arch,
+        }),
         // CAN-9909: the provider runtime pins baked into the bundle.
         join(root, 'package.json'),
       ],
-      inputDirectories: [secretProtectionDirectory],
+      inputDirectories: [
+        secretProtectionDirectory,
+        ...(isWin32Arm64Host
+          ? [
+              join(root, 'node_modules', 'node-pty', 'src'),
+              ...(existsSync(join(root, 'node_modules', 'node-pty', 'deps'))
+                ? [join(root, 'node_modules', 'node-pty', 'deps')]
+                : []),
+            ]
+          : []),
+      ],
       secretProtectionUnavailable,
-      companions: secretProtection
-        ? DAEMON_SECRET_PROTECTION_MEMBERS.map((name) => join(outDir, name))
-        : [],
+      companions: [
+        ...(secretProtection
+          ? DAEMON_SECRET_PROTECTION_MEMBERS.map((name) => join(outDir, name))
+          : []),
+        ...(isWin32Arm64Host
+          ? [
+              PROCESS_HELPER,
+              WINDOWS_PIPE_SECURITY_FILE,
+              DAEMON_W5_CONFINEMENT_ADDON_FILE,
+              DAEMON_W5_WORKER_FILE,
+              `${hostFile}.identity.json`,
+            ].map((name) => join(outDir, name))
+          : []),
+        ...arm64RuntimeCompanions,
+      ],
       startedAtMs,
     });
     console.log(
@@ -971,6 +1423,7 @@ try {
     `Done! Brand: ${brand.id}. Flavor: ${identity.flavor}. Executable: ${stagingTargets ? stagedPaths.join(', ') : exePath}`,
   );
 } catch (error) {
+  if (buildsWin32Arm64) throw error;
   for (const directory of [
     outDir,
     join(outDir, 'native'),
@@ -984,4 +1437,6 @@ try {
     rmSync(sourcesRecordPath(path), { force: true });
   }
   throw error;
+} finally {
+  cleanupArm64WorkDir();
 }

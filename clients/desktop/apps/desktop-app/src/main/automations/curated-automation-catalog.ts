@@ -14,8 +14,10 @@ import type {
   ListCuratedAutomationsResult,
 } from '@canopy/desktop-shared/types/curated-automations';
 import {
+  CanopyCloudClientError,
   requestCanopyCloudJson,
   resolveCanopyCloudCredentialContext,
+  resolveCanopyCloudCredentialContextWithCapability,
   type CanopyCloudCredentialContext,
 } from '../canopy-cloud/client';
 import {
@@ -24,13 +26,40 @@ import {
   CuratedCatalogPageCache,
 } from '../canopy-cloud/curated-catalog-cache';
 import { getCuratedAutomationsCatalogFilePath } from '../lib/paths';
+import { CLOUD_ACCOUNT_AUTHORITY_COMPOSITION_SELECTED as daemonCloudAccount } from '@canopy/core-runtime/node/cloud-account/activation';
+import { cloudAccountCredentialDigest } from '../canopy-cloud/daemon-account-route';
+import type { CapturedCredential } from '../pipelines/daemon-shared-route';
+import { sharedAutomationDaemon } from './daemon-shared-route';
 
 const PREFIX = '/api/v1/curated-automations';
+const CATALOG_CAPABILITY = 'automation-catalog-v1';
 export const CURATED_AUTOMATION_CACHE_TTL_MS = 5 * 60_000;
 class InvalidCatalogResponseError extends Error {}
 
-function record(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+/**
+ * The credential a read was asked under: the daemon admits it only under
+ * that credential and account, and refuses it unsent after a switch.
+ */
+function capturedCredential(
+  context: CanopyCloudCredentialContext,
+): CapturedCredential {
+  return {
+    digest: cloudAccountCredentialDigest(context.apiKey),
+    ...(context.account && { accountId: context.account.id }),
+    // Main serves its cached page on an outage, so a refusal must stay one.
+    strict: true,
+  };
+}
+
+/** A network failure or a server-side (5xx) failure, nothing else. */
+function catalogOutage(error: unknown): boolean {
+  return (
+    error instanceof CanopyCloudClientError &&
+    (error.code === 'network-error' ||
+      (error.code === 'http-error' &&
+        error.status !== undefined &&
+        error.status >= 500))
+  );
 }
 
 function summary(row: CuratedAutomationSummary): CuratedAutomationSummary {
@@ -117,6 +146,19 @@ function queryString(input: ListCuratedAutomationsRequest): string {
   return query.toString();
 }
 
+/**
+ * The account a catalog read is asked under. CAN-9910: with the daemon's
+ * cloud account selected (every production build) the daemon checks the
+ * catalog capability on each read and re-probes the account there, so main
+ * neither discovers nor stores capabilities. Unselected E2E builds keep the
+ * hosted check, as they keep the hosted read.
+ */
+export function curatedCatalogContext(): Promise<CanopyCloudCredentialContext> {
+  return daemonCloudAccount
+    ? resolveCanopyCloudCredentialContext({ preserveAccountReadErrors: true })
+    : resolveCanopyCloudCredentialContextWithCapability(CATALOG_CAPABILITY);
+}
+
 /** Recommendations consume only the current account's cached default listing. */
 export async function readCachedCuratedAutomations(): Promise<CuratedAutomationListResponse | null> {
   const context = await resolveCanopyCloudCredentialContext();
@@ -130,25 +172,47 @@ export async function readCachedCuratedAutomations(): Promise<CuratedAutomationL
 
 export async function listCuratedAutomations(
   input: ListCuratedAutomationsRequest = {},
+  // CAN-9910: the account context the handler resolved (curatedCatalogContext),
+  // so the read and its fence are that one account.
+  captured?: CanopyCloudCredentialContext,
 ): Promise<ListCuratedAutomationsResult> {
   const query = queryString(input);
-  const context = await resolveCanopyCloudCredentialContext();
+  const context = captured ?? (await resolveCanopyCloudCredentialContext());
   const cacheKey = `${curatedCatalogCredentialIdentity(context)}:${query}`;
   const cached = (await catalogCache.read()).find(
     (page) => page.query === cacheKey,
   );
+  // With the daemon selected, a fresh page answers only while the stored
+  // account lists the catalog capability; otherwise the read goes to the
+  // daemon, which checks it. Unselected builds checked it in main already.
   if (
     !input.forceRefresh &&
     cached &&
+    (!daemonCloudAccount ||
+      context.capabilities?.includes(CATALOG_CAPABILITY)) &&
     Date.now() - cached.fetchedAt < CURATED_AUTOMATION_CACHE_TTL_MS
   ) {
     await assertCurrentCuratedCatalogCredentials(context);
     return { ...cached.response, stale: false };
   }
   try {
-    const raw: unknown = await requestCanopyCloudJson(`${PREFIX}?${query}`, {
-      credentialContext: context,
-    });
+    // CAN-9910: with the daemon's cloud account selected (every production
+    // build) the daemon reads the page and nothing is fetched here.
+    // Unselected E2E builds keep the hosted client, as the shared lists do.
+    const raw: unknown = daemonCloudAccount
+      ? await sharedAutomationDaemon.curatedList(
+          {
+            limit: input.limit ?? 25,
+            ...(input.q && { q: input.q }),
+            ...(input.category && { category: input.category }),
+            ...(input.cursor && { cursor: input.cursor }),
+            ...(input.actionType && { actionType: input.actionType }),
+          },
+          capturedCredential(context),
+        )
+      : await requestCanopyCloudJson(`${PREFIX}?${query}`, {
+          credentialContext: context,
+        });
     if (!isCuratedAutomationListResponse(raw)) {
       throw new InvalidCatalogResponseError(
         'Invalid curated workflow catalog response.',
@@ -166,16 +230,11 @@ export async function listCuratedAutomations(
     return { ...response, stale: false };
   } catch (error) {
     await assertCurrentCuratedCatalogCredentials(context);
-    if (
-      error instanceof InvalidCatalogResponseError ||
-      (record(error) &&
-        typeof error.status === 'number' &&
-        error.status >= 400 &&
-        error.status < 500)
-    ) {
-      throw error;
-    }
-    if (cached) return { ...cached.response, stale: true };
+    // Only an outage serves the cached page. A refusal (an older daemon
+    // without the operation, a grant or sign-in refusal, a 4xx) or an
+    // invalid page reaches the caller as it is.
+    if (cached && catalogOutage(error))
+      return { ...cached.response, stale: true };
     throw error;
   }
 }
@@ -191,10 +250,12 @@ async function fetchDetailUncached(
   context: CanopyCloudCredentialContext,
 ): Promise<CuratedAutomationDetail> {
   validateKey(key);
-  const raw: unknown = await requestCanopyCloudJson(
-    `${PREFIX}/${encodeURIComponent(key)}`,
-    { credentialContext: context },
-  );
+  // CAN-9910: the daemon reads the entry, as it reads the catalog page.
+  const raw: unknown = daemonCloudAccount
+    ? await sharedAutomationDaemon.curatedGet(key, capturedCredential(context))
+    : await requestCanopyCloudJson(`${PREFIX}/${encodeURIComponent(key)}`, {
+        credentialContext: context,
+      });
   await assertCurrentCuratedCatalogCredentials(context);
   if (!isCuratedAutomationDetail(raw) || raw.key !== key) {
     throw new Error('Invalid curated workflow content.');
@@ -219,9 +280,10 @@ const detailReads = new Map<string, Promise<CuratedAutomationDetail>>();
 
 export async function getCuratedAutomation(
   key: string,
+  captured?: CanopyCloudCredentialContext,
 ): Promise<CuratedAutomationDetail> {
   validateKey(key);
-  const context = await resolveCanopyCloudCredentialContext();
+  const context = captured ?? (await resolveCanopyCloudCredentialContext());
   const identity = `${curatedCatalogCredentialIdentity(context)}:${key}`;
   const pending = detailReads.get(identity);
   if (pending) return pending;

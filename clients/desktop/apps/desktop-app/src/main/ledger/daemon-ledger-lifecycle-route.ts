@@ -11,11 +11,13 @@ import type {
   LedgerPublishSummaryParams,
   LedgerSessionEndSchema,
   LedgerSyncControl,
+  LedgerSyncControlOrder,
   LEDGER_BOOKKEEPING_INSTRUCTION_DEFINITIONS,
   LEDGER_BOOKKEEPING_QUERY_DEFINITIONS,
   LEDGER_FEED_QUERY_DEFINITIONS,
   LEDGER_LIFECYCLE_QUERY_DEFINITIONS,
 } from '@canopy/protocol/canopy-core';
+import { LEDGER_SYNC_CONTROL_ORDER_SCHEMA_REVISION } from '@canopy/protocol/canopy-core';
 import type { z } from 'zod';
 import { onLedgerStore } from './daemon-ledger-route';
 
@@ -122,17 +124,29 @@ export async function endLedgerSessionOnDaemon(
   return outcome;
 }
 
+/**
+ * Sends one sync control. `order` (CAN-9905 A2b) goes out only with an On,
+ * Off or stop, and only when the daemon advertises revision 2 or later of the
+ * operation: an older daemon rejects unknown params, so it gets exactly the
+ * control. Facts, request and guest rebind always go out unordered, as before.
+ */
 export async function controlLedgerSyncOnDaemon(
   control: LedgerSyncControl,
+  order?: LedgerSyncControlOrder,
 ): Promise<void> {
   const _meta = keyed();
-  await onLedgerHost('core.ledger.sync.control', (session) =>
-    session.instruction(
+  await onLedgerHost('core.ledger.sync.control', (session) => {
+    const ordered =
+      order !== undefined &&
+      (control.action === 'enable' || control.action === 'stop') &&
+      (session.manifest.schemaRevisions?.get('core.ledger.sync.control') ??
+        1) >= LEDGER_SYNC_CONTROL_ORDER_SCHEMA_REVISION;
+    return session.instruction(
       'core.ledger.sync.control',
-      { control, _meta },
+      ordered ? { control, order, _meta } : { control, _meta },
       { metadata: _meta, signal: session.signal },
-    ),
-  );
+    );
+  });
 }
 
 /** A container's or a workflow owner's scope, minting it on first use. */

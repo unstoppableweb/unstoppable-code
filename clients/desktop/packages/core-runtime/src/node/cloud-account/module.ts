@@ -4,8 +4,10 @@ import {
   CORE_CLOUD_ACCOUNT_CUSTODY_INSTRUCTION_DEFINITIONS,
   CORE_CLOUD_ACCOUNT_CUSTODY_QUERY_DEFINITIONS,
   CORE_CLOUD_ACCOUNT_INSTRUCTION_DEFINITIONS,
+  CORE_CLOUD_ACCOUNT_QUERY_DEFINITIONS,
   type CloudAccountCustodyView,
   type CoreCloudAccountProvisionResult,
+  type CoreCloudAccountSignInMethodsGetResult,
 } from '@canopy/protocol/canopy-core';
 import {
   canopyAccountRefreshFields,
@@ -242,6 +244,12 @@ export function buildManualCloudAccountEntry(input: {
 
 export interface CloudAccountModuleOptions {
   readonly endpointAuthority: string | null;
+  /** The build's Cloud origin (`endpoint.get`); null when it has no Cloud. */
+  readonly baseUrl?: string | null;
+  /** That Cloud's sign-in methods, read without a credential; else `legacy`. */
+  readonly signInMethods?: (
+    signal: AbortSignal,
+  ) => Promise<CoreCloudAccountSignInMethodsGetResult>;
   readonly authority: CloudAccountAuthority;
   readonly refresher: CloudAccountRefresher;
   /** Probes a key the caller supplies (`connectWithKey`). */
@@ -316,13 +324,23 @@ export function createCloudAccountModule(
     plane: 'core',
     services: [],
     definitions: {
-      queries: CORE_CLOUD_ACCOUNT_CUSTODY_QUERY_DEFINITIONS,
+      queries: {
+        ...CORE_CLOUD_ACCOUNT_CUSTODY_QUERY_DEFINITIONS,
+        ...CORE_CLOUD_ACCOUNT_QUERY_DEFINITIONS,
+      },
       instructions: CLOUD_ACCOUNT_SERVED_INSTRUCTIONS,
       streams: {},
     },
     handlers: {
       queries: {
         'core.integration.cloudAccount.custody.get': custodyGet,
+        'core.integration.cloudAccount.endpoint.get': () => ({
+          baseUrl: options.baseUrl ?? null,
+        }),
+        'core.integration.cloudAccount.signInMethods.get': (_, { signal }) =>
+          options.signInMethods
+            ? options.signInMethods(signal)
+            : { kind: 'legacy' as const },
       },
       streams: {},
       instructions: {

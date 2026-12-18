@@ -127,12 +127,15 @@ export type LauncherChannel = ByteChannel;
 /**
  * A signed file's static cdhash, or why it can't be trusted (CAN-9055 B1).
  * `seal` only from the sealed read: the app's seal does not vouch for it.
+ * `status` is the failing Security call's OSStatus, when one failed
+ * (CAN-10397), for diagnostics only.
  */
 export type StaticCdhashRead =
   | { readonly ok: true; readonly cdhash: string }
   | {
       readonly ok: false;
       readonly reason: 'requirement' | 'seal' | 'unavailable';
+      readonly status?: number;
     };
 
 export type LauncherChannelClaim =
@@ -364,10 +367,12 @@ function staticRead(result: unknown): StaticCdhashRead {
   )
     return { ok: true, cdhash };
   const reason = field(result, 'reason');
+  const status = field(result, 'status');
   return {
     ok: false,
     reason:
       reason === 'requirement' || reason === 'seal' ? reason : 'unavailable',
+    ...(integer(status) && status !== 0 && { status }),
   };
 }
 

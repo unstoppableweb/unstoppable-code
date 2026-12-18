@@ -40,6 +40,8 @@ import {
 } from '@canopy/protocol/chat-targets';
 import { stableStringify } from '@canopy/protocol/plans';
 import { readAutoResumeMetadata } from '@canopy/protocol/remote-control/shell';
+import { CHAT_SEND_STEERED_REASON } from '@canopy/protocol/remote-control/shell/input-delivery';
+import { steerRow } from './chat-host-steer';
 import { chatAgentSent } from '@canopy/protocol/remote-control/shell/external-agent-sender';
 import {
   isChatScopeWriterLockError,
@@ -544,8 +546,13 @@ export function failedSendMutations(
   messageId: string,
   reason: string,
   timestamp: number,
+  /**
+   * Z-AQ6: another run owns the chat's foreground, so the end is recorded
+   * against this message only; the chat's status and active turn stay.
+   */
+  foregroundHeld = false,
 ): ChatMutation[] {
-  return [
+  const ended: ChatMutation[] = [
     {
       type: 'message.upserted',
       chatId: tab.id,
@@ -577,6 +584,10 @@ export function failedSendMutations(
         ),
       },
     },
+  ];
+  if (foregroundHeld) return ended;
+  return [
+    ...ended,
     {
       type: 'runtime.patched',
       chatId: tab.id,
@@ -608,7 +619,7 @@ export function failedSendMutations(
 export function createDaemonChatTurnEnd(
   now: () => number = Date.now,
 ): DaemonChatTurnAttemptsOptions['endTurn'] {
-  return (current, chatId, messageId, outcome) => {
+  return (current, chatId, messageId, outcome, foregroundHeld) => {
     const tab = current.tabsFile.tabs.find(({ id }) => id === chatId);
     if (!tab) return [];
     if (outcome === 'cancelled')
@@ -630,6 +641,7 @@ export function createDaemonChatTurnEnd(
       messageId,
       DAEMON_CHAT_TURN_LAUNCH_UNAVAILABLE_REASON,
       now(),
+      foregroundHeld,
     );
   };
 }
@@ -654,8 +666,12 @@ type StoredReceipt = NonNullable<
  * durable receipt this module writes carry it.
  */
 function sendRequestFingerprint(params: SendParams): string {
-  const { _meta: _ignored, ...canonical } = params;
+  // CAN-9908: the launch intent is the first press's, kept on its attempt; a
+  // replay whose settings moved since is still this send (the launch answers
+  // intent_changed), never another send under the same key.
+  const { _meta: _ignored, launchIntent: _intent, ...canonical } = params;
   void _ignored;
+  void _intent;
   return createHash('sha256')
     .update(stableStringify(['core.chat.message.send', canonical]) ?? 'null')
     .digest('hex');
@@ -881,6 +897,47 @@ export function createDaemonChatMessagingModule(
     } finally {
       if (held.inFlight === attempt) delete held.inFlight;
     }
+  };
+
+  /** CAN-9908: a replay of a message a steer claimed spends no launch. */
+  const withoutSteeredLaunch = async (
+    params: SendParams,
+    sent: SendResult,
+  ): Promise<SendResult> => {
+    const scope = {
+      projectId: params.scope.workspaceId,
+      worktreeId: params.scope.worktreeId,
+    };
+    if (
+      sent.outcome !== 'already_applied' ||
+      retiredChatScopeReason(scope.projectId, scope.worktreeId) !== null
+    )
+      return sent;
+    await confine(scope);
+    // Metadata only (no transcript), open or archived: an archive keeps it.
+    const { tabsFile, archivesFile } = await requireRepository()
+      .getState(scope, { chatIds: [] })
+      .catch((error: unknown) => {
+        throw translateMessagingStorageError(error) ?? error;
+      });
+    const row = steerRow(
+      [...tabsFile.tabs, ...archivesFile.archived.map(({ tab }) => tab)].find(
+        ({ id }) => id === params.chatId,
+      )?.inputDelivery,
+      params.messageId,
+    );
+    if (!row) return sent;
+    const { launchReceipt: _spent, ...steered } = sent;
+    void _spent;
+    // A refused steer delivered nothing; an unanswered one is unconfirmed.
+    if (row.state === 'cancelled') return steered;
+    if (row.state !== 'pending' && row.state !== 'picked-up')
+      throw new CanopyOperationError({
+        kind: 'unavailable',
+        message: 'A steer has not confirmed this message yet.',
+        retry: { kind: 'never' },
+      });
+    return { ...steered, reason: CHAT_SEND_STEERED_REASON };
   };
 
   /** Replays a durable receipt (a restart, or a send main already committed). */
@@ -1161,7 +1218,11 @@ export function createDaemonChatMessagingModule(
           precommit = 'rejected';
           return [];
         }
-        if (latest.messages.some(({ id }) => id === params.messageId)) {
+        if (
+          latest.messages.some(({ id }) => id === params.messageId) ||
+          // CAN-9908: a message a steer claimed mints no launch of its own.
+          steerRow(latest.inputDelivery, params.messageId)
+        ) {
           precommit = 'already_applied';
           return [];
         }
@@ -1415,8 +1476,11 @@ export function createDaemonChatMessagingModule(
           if (params.origin)
             readId(params.origin.turnTimerMessageId, 'turnTimerMessageId');
           const fingerprint = sendRequestFingerprint(params);
-          return once(params, fingerprint, () =>
-            execute(params, fingerprint, context),
+          return withoutSteeredLaunch(
+            params,
+            await once(params, fingerprint, () =>
+              execute(params, fingerprint, context),
+            ),
           );
         },
       },

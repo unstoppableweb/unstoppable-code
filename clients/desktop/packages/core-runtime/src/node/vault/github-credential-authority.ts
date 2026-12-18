@@ -214,6 +214,15 @@ export interface VaultFamilyAuthorityOptions extends Omit<
   readonly journal?: () => Promise<VaultFamilyJournal>;
 }
 
+/**
+ * A usable entry and the legacy generation it was checked against (null for
+ * owned custody, which no legacy file binds).
+ */
+interface Found {
+  readonly entry: VaultEntryMetadata;
+  readonly legacyGeneration: string | null;
+}
+
 /** The sidecar fence a row without a custody journal reads. */
 type FenceRead =
   | { readonly kind: 'fence'; readonly fence: GitHubCredentialFence | null }
@@ -471,7 +480,7 @@ export function createVaultFamilyAuthority<Purpose extends string = string>(
   }
   async function journaledLookup(
     repository: VaultRepository,
-  ): Promise<{ readonly entry: VaultEntryMetadata } | Failure> {
+  ): Promise<Found | Failure> {
     const state = await classify(repository);
     switch (state.kind) {
       case 'blocked':
@@ -497,7 +506,7 @@ export function createVaultFamilyAuthority<Purpose extends string = string>(
             : await options.legacyGeneration(identity);
         if (boundTo(state.record, generation))
           return state.kind === 'held'
-            ? { entry: state.entry }
+            ? { entry: state.entry, legacyGeneration: generation }
             : entryFailure(state.entry.state);
       }
     }
@@ -509,7 +518,7 @@ export function createVaultFamilyAuthority<Purpose extends string = string>(
   }
   async function sidecarLookup(
     repository: VaultRepository,
-  ): Promise<{ readonly entry: VaultEntryMetadata } | Failure> {
+  ): Promise<Found | Failure> {
     const rows = await entries(repository);
     if (!rows.length) return absent('absent');
     // Never pick a winner from a damaged family singleton.
@@ -538,12 +547,16 @@ export function createVaultFamilyAuthority<Purpose extends string = string>(
     }
     if (locallyUnconfirmed.has(entry.ref.entryId))
       return blocked('unconfirmed');
-    return { entry };
+    return { entry, legacyGeneration: generation };
   }
   const lookup = journalSlot === null ? sidecarLookup : journaledLookup;
+  /** Admitted with the generation the lookup bound this pin to. */
   async function admit(
     pin: VaultSecretPin,
-  ): Promise<GitHubCredentialAdmission> {
+  ): Promise<
+    | { readonly kind: 'admitted'; readonly legacyGeneration: string | null }
+    | Exclude<GitHubCredentialAdmission, { readonly kind: 'admitted' }>
+  > {
     const repository = await options.repository();
     const found = await lookup(repository);
     if (!('entry' in found))
@@ -556,7 +569,10 @@ export function createVaultFamilyAuthority<Purpose extends string = string>(
         : { kind: 'refused', reason: found.reason };
     if (!samePin(pin, { ref: found.entry.ref, revision: found.entry.revision }))
       return { kind: 'refused', reason: 'stale' };
-    return admission(repository.admit(pin));
+    const admitted = admission(repository.admit(pin));
+    return admitted.kind === 'admitted'
+      ? { kind: 'admitted', legacyGeneration: found.legacyGeneration }
+      : admitted;
   }
   async function putEntry(
     repository: VaultRepository,
@@ -748,9 +764,13 @@ export function createVaultFamilyAuthority<Purpose extends string = string>(
               ? absent(checked.reason)
               : blocked(checked.reason, checked.fenceReadFailure);
           delivered = true;
+          // The generation the admission checked this pin against, so a
+          // caller labeling the copy never relies on its own outer reads.
+          const { legacyGeneration } = checked;
           return {
             kind: 'available',
             material: read.material,
+            ...(legacyGeneration === null ? {} : { legacyGeneration }),
             admit: <T>(use: () => T): Promise<GitHubCredentialUse<T>> =>
               serial<GitHubCredentialUse<T>>(
                 async () => {

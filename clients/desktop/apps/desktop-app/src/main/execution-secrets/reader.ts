@@ -1,14 +1,12 @@
 import { readFile } from 'node:fs/promises';
-import type {
-  ExecutionSecretRead,
-  ExecutionSecretReader,
+import {
+  ENVIRONMENT_SECRET_RECORD,
+  environmentSecretSlot,
+  type ExecutionSecretRead,
+  type ExecutionSecretReader,
 } from '@canopy/core-runtime/node/execution-secrets';
 import type { ExecutionSecretSourceRef } from '@canopy/protocol/canopy-core';
 import { readEnvironmentConfig } from '../lib/user-environment-store';
-import {
-  environmentSecretSlot,
-  ENVIRONMENT_SECRET_RECORD,
-} from '../lib/environment-secret-view';
 import { readGitHubPatForExecution } from '../lib/github-pat-env';
 import { resolveLinearToken } from '../lib/linear-auth';
 import { storedSecretRef } from '../lib/stored-secrets';

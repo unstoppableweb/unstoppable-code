@@ -1,6 +1,5 @@
 import { readFile } from 'node:fs/promises';
 import { basename } from 'node:path';
-import { toScriptOverrides as coreToScriptOverrides } from '@canopy/core-runtime/node/worktree/worktree-effective';
 import { BRAND } from '@canopy/brand/current';
 import type {
   ScriptDefinition,
@@ -20,6 +19,7 @@ import {
   resolveProjectScriptMap,
   resolveWorkspaceRepoScriptMap,
   resolveWorkspaceRootScriptMap,
+  toScriptOverrides as coreToScriptOverrides,
   type ConductorScriptsReader,
   type ResolvedScriptField,
   type ResolvedScriptMap,

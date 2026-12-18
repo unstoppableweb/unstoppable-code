@@ -1,4 +1,5 @@
 import { FAILED_TURN_RETRY_PREFIX } from '@canopy/protocol/remote-control';
+import { isGatewayRequestTooLarge } from '@canopy/protocol';
 import {
   memo,
   useCallback,
@@ -7,6 +8,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type JSX,
 } from 'react';
 import { mintFenceTokenFor } from '@/stores/chat/paired-computer/dispatch-fence';
@@ -21,6 +23,7 @@ import {
   NoticeButton,
   useCanopyProxyErrorCopy,
 } from '@canopy/ui-shared/components';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import {
   CONTACT_ORG_ADMIN_COPY,
@@ -44,6 +47,12 @@ import {
   type ChatMessage,
 } from '@/stores/chatStore';
 import { resolveChat } from './resolve-chat-target';
+import {
+  canStartChatFromSummary,
+  readStartChatFromSummary,
+  startChatFromSummary,
+  subscribeStartChatFromSummary,
+} from '@/stores/chat/oversized-chat-recovery';
 import { chatBannerKey } from '@/stores/aiCreditsBannerStore';
 import {
   useTransientRetryBannerStore,
@@ -63,7 +72,8 @@ type NoticeAction =
   | 'retry'
   | 'copy-id'
   | 'unlock'
-  | 'organizations';
+  | 'organizations'
+  | 'new-chat';
 
 /**
  * The notice's recovery action for each refusal. What the notice says comes
@@ -76,14 +86,18 @@ type NoticeAction =
  * organization the user has left, CAN-3462), and `model_locked` (the model
  * needs a first AI Credit purchase, CAN-4028).
  */
-function noticeAction(code: CanopyProxyErrorCode): NoticeAction {
+function noticeAction(error: CanopyProxyError): NoticeAction {
+  const code: CanopyProxyErrorCode = error.code;
   switch (code) {
     case 'credentials_unavailable':
       return 'settings';
     case 'upstream_unavailable':
       return 'retry';
     case 'invalid_request':
-      return 'copy-id';
+      // CAN-10317: over a gateway's size limit, every retry resends the same
+      // history and fails the same way, so the recovery is a new chat from a
+      // summary. Any other invalid request leaves only the id to report.
+      return isGatewayRequestTooLarge(error) ? 'new-chat' : 'copy-id';
     case 'no_billing_source':
       // Not rendered here: the transcript shows the shared stop line and the
       // composer's No billing source banner owns the payment choice
@@ -199,7 +213,12 @@ export const CanopyProxyErrorNotice = memo(function CanopyProxyErrorNotice({
 }: CanopyProxyErrorNoticeProps): JSX.Element | null {
   const [copied, setCopied] = useState(false);
   const [retrying, setRetrying] = useState(false);
-  const action = noticeAction(error.code);
+  // Shared by every mounted notice for this chat, so a remount mid-request
+  // still follows the request to its end.
+  const { starting: startingChat, error: startChatError } =
+    useSyncExternalStore(subscribeStartChatFromSummary, () =>
+      readStartChatFromSummary(originChatTabId ?? ''),
+    );
   const correlationId = error.correlationId;
   // Resolve retry-ability so an unreachable target disables the button instead
   // of silently no-oping on click. Surfaces whose tabs are not registered in
@@ -215,6 +234,13 @@ export const CanopyProxyErrorNotice = memo(function CanopyProxyErrorNotice({
     [originChatTabId],
   );
   const canRetry = retryTarget !== null;
+  // A chat this computer can't summarize keeps only the copy.
+  const requestedAction = noticeAction(error);
+  const action: NoticeAction =
+    requestedAction === 'new-chat' &&
+    (retryTarget === null || !canStartChatFromSummary(retryTarget))
+      ? 'copy-id'
+      : requestedAction;
   const automaticRetry = useTransientRetryState(retryTarget);
 
   // Retry dispatches a BILLED, non-idempotent turn, so it must also be gated on
@@ -560,6 +586,24 @@ export const CanopyProxyErrorNotice = memo(function CanopyProxyErrorNotice({
     })();
   }, [originChatTabId, sourceText, correlationId]);
 
+  const handleStartChat = useCallback((): void => {
+    const resolved = resolveChat(originChatTabId);
+    // Once the chat moved on, its newer turns own recovery; a summary is a
+    // billed helper request, so a stale notice never starts another.
+    if (
+      !resolved ||
+      !isCurrentFailureNotice(resolved.messages, sourceText, correlationId)
+    )
+      return;
+    startChatFromSummary(useChatStore.getState, resolved.target).catch(
+      (cause: unknown) => {
+        reportClientAppError(cause, {
+          source: 'chat.oversized_chat_new_chat',
+        });
+      },
+    );
+  }, [originChatTabId, sourceText, correlationId]);
+
   // The unlock branch's outcome line, in the same supporting slot. A resolved
   // notice says so in its title instead, and drops every recovery line.
   const unlockOutcome =
@@ -579,7 +623,14 @@ export const CanopyProxyErrorNotice = memo(function CanopyProxyErrorNotice({
       </div>
     ) : null;
 
-  const detail = unlockStatus ?? undefined;
+  const startChatStatus =
+    action === 'new-chat' && startChatError !== null ? (
+      <div data-testid="chat-canopy-proxy-error-new-chat-failed">
+        {startChatError}
+      </div>
+    ) : null;
+
+  const detail = unlockStatus ?? startChatStatus ?? undefined;
 
   // One recommended action per state: Retry where it is offered, otherwise
   // the action the notice points at (Open settings, the unlock purchase, or
@@ -598,7 +649,8 @@ export const CanopyProxyErrorNotice = memo(function CanopyProxyErrorNotice({
     action === 'settings' ||
     action === 'organizations' ||
     (action === 'unlock' && !unlocked) ||
-    action === 'retry';
+    action === 'retry' ||
+    action === 'new-chat';
 
   const actions = hasActions ? (
     <>
@@ -637,6 +689,19 @@ export const CanopyProxyErrorNotice = memo(function CanopyProxyErrorNotice({
           {error.recovery === 'sign_in'
             ? MODEL_LIBRARY_UNLOCK_COPY.signInAction
             : MODEL_LIBRARY_UNLOCK_COPY.purchaseAction}
+        </NoticeButton>
+      ) : null}
+      {action === 'new-chat' ? (
+        <NoticeButton
+          variant="primary"
+          data-testid="chat-canopy-proxy-error-new-chat"
+          onClick={handleStartChat}
+          disabled={startingChat || isStreaming || !isLatestFailure}
+          {...(!isLatestFailure
+            ? { title: 'This chat has moved on since this failed.' }
+            : {})}
+        >
+          {startingChat ? 'Starting…' : 'Start new chat'}
         </NoticeButton>
       ) : null}
       {action === 'retry' ? (

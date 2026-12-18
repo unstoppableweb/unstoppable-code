@@ -604,7 +604,7 @@ interface NavigationState {
   /**
    * Counts page requests: every write that names a page, including the page
    * already open. A request is navigation even when the page stays, which
-   * the docked Orchestrator page leaves on (`lib/appAdvisorDockLeave.ts`).
+   * the docked Orchestrator page leaves on (`lib/mainContentCoverLeave.ts`).
    */
   pageRequestSeq: number;
   /** Curated catalog key consumed after the lazy Pipelines page mounts. */

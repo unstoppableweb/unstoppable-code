@@ -5,6 +5,8 @@ import {
   CLOUD_SPEECH_MAX_TEXT,
   findCloudSpeechModel,
   isCloudSpeechModelId,
+  renderCloudSpeechText,
+  type VoiceDeliveryCue,
   type VoiceSpeechSurface,
   type VoiceSpeechSynthesizeParams,
   type VoiceSpeechSynthesizeResult,
@@ -31,6 +33,10 @@ import { trimSilence } from './trim-silence';
  * 15 s, each phrase (its parts included) 18 s, and the worker's backstop
  * 20 s. Nothing retries.
  *
+ * A phrase's delivery cue becomes the model's markup here, on the request
+ * text only: the worker, captions and the local voice keep the clean words,
+ * so a phrase that falls back is spoken without it.
+ *
  * Text and audio are never logged; log lines carry reason codes only.
  */
 
@@ -42,6 +48,14 @@ export type CloudSpeechFallbackReason =
 
 const REQUEST_TIMEOUT_MS = 15_000;
 const PHRASE_TIMEOUT_MS = 18_000;
+/** One phrase the worker asks for. */
+interface CloudSpeechPhrase {
+  readonly id: string;
+  readonly epoch: number;
+  readonly text: string;
+  readonly cue?: VoiceDeliveryCue;
+}
+
 /** Phrase ids leave room for a `-<part>` suffix within the 80-character pattern. */
 const PHRASE_ID_MAX = 76;
 const PHRASE_ID_MIN = 8;
@@ -184,7 +198,7 @@ export class CloudSpeechSession {
   }
 
   /** The worker's `synthesize`: answers it with audio or `fallback`. */
-  synthesize(event: { id: string; epoch: number; text: string }): void {
+  synthesize(event: CloudSpeechPhrase): void {
     void this.answer(event);
   }
 
@@ -211,11 +225,7 @@ export class CloudSpeechSession {
     );
   }
 
-  private async answer(event: {
-    id: string;
-    epoch: number;
-    text: string;
-  }): Promise<void> {
+  private async answer(event: CloudSpeechPhrase): Promise<void> {
     const fallback = (): void =>
       this.deps.reply({
         type: 'synthesized',
@@ -293,11 +303,17 @@ export class CloudSpeechSession {
   }
 
   private async phrase(
-    event: { id: string; epoch: number; text: string },
+    event: CloudSpeechPhrase,
     signal: AbortSignal,
   ): Promise<{ samples: Float32Array; sampleRate: number }> {
     const { config } = this.deps;
-    const parts = splitCloudSpeechText(event.text);
+    const model = findCloudSpeechModel(config.modelId);
+    // The tag opens the first part; the limit applies to the text sent.
+    const parts = splitCloudSpeechText(
+      model === undefined
+        ? event.text
+        : renderCloudSpeechText(model, event.text, event.cue),
+    );
     if (parts.length === 0) throw new CloudSpeechFallback('unavailable');
     const connection = await raceAbort(this.open(), signal);
     if (connection === null) throw new CloudSpeechFallback('unavailable');

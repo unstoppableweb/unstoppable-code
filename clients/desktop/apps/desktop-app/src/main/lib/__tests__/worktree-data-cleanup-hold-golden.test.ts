@@ -150,8 +150,10 @@ import { registerWorkspaceTypes } from '../workspace-registry';
 import {
   resetWorkspaceTargetExclusionsForTests,
   setWorkspaceTargetHoldConfirmer,
+  withWorkspaceTargetArchiveDrain,
   type WorkspaceTargetHold,
 } from '../workspace-target-exclusion';
+import { readErrorClassification } from '@canopy/protocol/app-errors/classification';
 import {
   cleanupPersistedWorktreeData,
   rollbackWorkEntryWithCleanupHolds,
@@ -994,6 +996,186 @@ describe('the dataCleanup hold by publish revision', () => {
     } finally {
       warn.mockRestore();
     }
+  });
+});
+
+describe('an archive hold the daemon confirms late (CAN-10392)', () => {
+  /**
+   * A loaded daemon acknowledges a hold after the ack timeout. The confirm is
+   * sent again on the same counted hold, never released in between, up to
+   * three attempts; a timeout that outlasts them is refused as a transient
+   * "try again" failure, not a defect. Any other refusal is not sent again.
+   */
+  type Answer = 'ack' | 'late' | 'refuse';
+  const ACK_TIMEOUT_MS = 100;
+  // Past one ack timeout, within the next attempt's.
+  const LATE_MS = 150;
+  const target = {
+    workspaceId: 'project-1',
+    worktreeId: 'wt-1',
+    hold: 'archive',
+  };
+
+  function lateOwner(answers: Answer[]): {
+    session: FenceOwnerSession;
+    sent: CoreMutationFencePublishParams[];
+  } {
+    const sent: CoreMutationFencePublishParams[] = [];
+    const client: FenceOwnerClient = {
+      manifest: {
+        schemaRevisions: new Map([['core.mutationFence.publish', 3]]),
+      },
+      instruction: (_name, params) => {
+        sent.push(params);
+        // Snapshots and releases are answered at once; each change that
+        // fences the target takes the next scripted answer.
+        const answer =
+          params.kind === 'change' && params.fenced.length > 0
+            ? (answers.shift() ?? 'ack')
+            : 'ack';
+        const result: CoreMutationFencePublishResult = {
+          acknowledged: true,
+          epoch: params.epoch,
+        };
+        if (answer === 'refuse')
+          return Promise.reject(new Error('The daemon refused the publish.'));
+        if (answer === 'late')
+          return new Promise((resolve) =>
+            setTimeout(() => resolve(result), LATE_MS),
+          );
+        return Promise.resolve(result);
+      },
+      openStream: () => Promise.resolve({ close: () => undefined }),
+    };
+    return {
+      sent,
+      session: {
+        signal: new AbortController().signal,
+        client,
+        lease: {
+          register: (_key, issue) => {
+            void Promise.resolve(issue({}, client)).catch(() => undefined);
+            return () => undefined;
+          },
+        },
+      },
+    };
+  }
+
+  let disconnect: () => void = () => undefined;
+  beforeEach(() => {
+    resetWorkspaceTargetExclusionsForTests();
+  });
+  afterEach(() => {
+    disconnect();
+    disconnect = (): void => undefined;
+  });
+
+  function connect(session: FenceOwnerSession): void {
+    disconnect = connectSplitLockFences(
+      createSplitLockFencePublisher({
+        ownerPossible: () => true,
+        ownerSession: () => Promise.resolve(session),
+        isOwnerUnavailable: () => false,
+        locks: () => [],
+        ackTimeoutMs: ACK_TIMEOUT_MS,
+        onHoldFailed: () => undefined,
+        onReleaseFailed: () => undefined,
+      }),
+    );
+  }
+
+  /** Waits for the publishes still queued, late answers included. */
+  async function drain(): Promise<void> {
+    await new Promise((resolve) => setTimeout(resolve, LATE_MS * 4));
+  }
+
+  const changes = (
+    sent: CoreMutationFencePublishParams[],
+  ): { fenced: number; released: number }[] =>
+    sent.flatMap((body) =>
+      body.kind === 'change'
+        ? [{ fenced: body.fenced.length, released: body.released.length }]
+        : [],
+    );
+
+  it('sends a late-acknowledged hold again, never released in between, and the archive runs', async () => {
+    const owner = lateOwner(['late', 'ack']);
+    connect(owner.session);
+    let ran = false;
+    await withWorkspaceTargetArchiveDrain('project-1', 'wt-1', () => {
+      ran = true;
+      return Promise.resolve();
+    });
+    await drain();
+    expect(ran).toBe(true);
+    expect(changes(owner.sent)).toEqual([
+      { fenced: 1, released: 0 },
+      { fenced: 1, released: 0 },
+      { fenced: 0, released: 1 },
+    ]);
+    expect(owner.sent.at(-1)).toMatchObject({
+      kind: 'change',
+      fenced: [],
+      released: [target],
+    });
+  });
+
+  it('refuses the archive as a transient try-again failure once every attempt is late, then releases the hold last', async () => {
+    const owner = lateOwner(['late', 'late', 'late']);
+    connect(owner.session);
+    let ran = false;
+    const refusal: unknown = await withWorkspaceTargetArchiveDrain(
+      'project-1',
+      'wt-1',
+      () => {
+        ran = true;
+        return Promise.resolve();
+      },
+    ).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    await drain();
+    expect(ran).toBe(false);
+    expect(refusal).toBeInstanceOf(Error);
+    expect(refusal instanceof Error ? refusal.message : '').toBe(
+      "Couldn't archive this worktree because file changes couldn't be paused. Try again.",
+    );
+    expect(readErrorClassification(refusal)?.code).toBe(
+      'external.service_unavailable',
+    );
+    expect(changes(owner.sent)).toEqual([
+      { fenced: 1, released: 0 },
+      { fenced: 1, released: 0 },
+      { fenced: 1, released: 0 },
+      { fenced: 0, released: 1 },
+    ]);
+  });
+
+  it('does not send a refused hold again, and keeps the refusal unclassified', async () => {
+    const owner = lateOwner(['refuse']);
+    connect(owner.session);
+    const refusal: unknown = await withWorkspaceTargetArchiveDrain(
+      'project-1',
+      'wt-1',
+      () => Promise.resolve(),
+    ).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    await drain();
+    expect(refusal instanceof Error ? refusal.message : '').toMatch(
+      /^Couldn't archive this worktree/,
+    );
+    expect(readErrorClassification(refusal)).toBeUndefined();
+    expect(
+      owner.sent.filter(
+        (body) =>
+          body.kind === 'change' &&
+          body.fenced.some(({ hold }) => hold === 'archive'),
+      ),
+    ).toHaveLength(1);
   });
 });
 

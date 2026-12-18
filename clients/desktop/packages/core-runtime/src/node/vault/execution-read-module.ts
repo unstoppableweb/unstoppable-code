@@ -42,7 +42,10 @@ const EXECUTION = Object.freeze([
  * q-10 (a), r6 §7.4: the compiled family and purpose table. Each row is named
  * debt (CAN-10238-vault-execution-read.yaml), deleted when its consumer runs
  * in the daemon (Lane 3, CAN-9909; Lane 5). A source or purpose outside it is
- * `notGranted`. `mcp.server` has no family: the daemon's in-process reader
+ * `notGranted`. `stored-secret:environment` keeps `family: null` while the
+ * `user-environment-secrets` family is a mirror (CAN-10295); its consumers
+ * are Lane 4's pipelines and scripts (CAN-9910) and Lane 3's
+ * `harness.spawnEnv`. `mcp.server` has no family: the daemon's in-process reader
  * (`createDaemonExecutionSecretReader`) reads its plaintext server files and
  * never maps `definition/oauth/clientSecret` (MCP_OAUTH_CLIENT_SECRET_SLOT),
  * while its wire read stays `custodyLegacy`; `mcp-oauth-access`

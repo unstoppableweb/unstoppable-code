@@ -527,6 +527,7 @@ function normalizeShowData(show: ShowResponse): {
 
 async function loadShowMetadata(
   client: OllamaHttpClient,
+  signal: AbortSignal | undefined,
   models: ListResponse['models'],
   previousShowByModel?: ReadonlyMap<
     string,
@@ -547,7 +548,7 @@ async function loadShowMetadata(
   const entries = await Promise.all(
     models.map(async (model) => {
       try {
-        const show = await client.show({ model: model.model });
+        const show = await client.show({ model: model.model }, signal);
         return [model.model, normalizeShowData(show)] as const;
       } catch {
         const previousShow = previousShowByModel?.get(model.model);
@@ -889,7 +890,7 @@ export class OllamaServiceImpl implements OllamaService {
       return this.getState();
 
     const refreshedAt = new Date().toISOString();
-    const list = await client.list();
+    const list = await client.list(fence.signal);
     if (
       generation !== this.connectionConfigurationGeneration ||
       this.configurationMutationActive ||
@@ -918,6 +919,7 @@ export class OllamaServiceImpl implements OllamaService {
     );
     const showByModel = await loadShowMetadata(
       client,
+      fence.signal,
       list.models,
       previousShowByModel,
     );
@@ -1001,7 +1003,7 @@ export class OllamaServiceImpl implements OllamaService {
     await this.withConnectionAttempt(() =>
       this.ensureServerRunning('delete', fence),
     );
-    await this.client.delete({ model });
+    await this.client.delete({ model }, fence.signal);
     return this.refreshModels({ allowStart: false });
   }
 

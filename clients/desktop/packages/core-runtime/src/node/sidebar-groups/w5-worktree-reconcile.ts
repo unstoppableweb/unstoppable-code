@@ -56,6 +56,8 @@ export interface W5WorktreeSidebarGroupHost {
 export interface W5WorktreeSidebarGroupsOptions extends W5WorktreeSidebarGroupHost {
   /** The W5 root (`<data>/workspaces`); a sidecar sits beside its list. */
   root: string;
+  /** `<data>/app-workspaces`: a Bot project's sidecar (CAN-9912 L6 W5). */
+  appWorkspacesRoot?: string;
   /** The manifest's `itemSortMode`, as main's read: manual unless readable. */
   readItemSortMode: (workspaceId: string) => Promise<'manual' | 'last-updated'>;
   warn: (event: string) => void;
@@ -66,7 +68,14 @@ export function createW5WorktreeSidebarGroups(
 ): W5WorktreeSidebarGroups {
   // The daemon process's only sidecar store host.
   configureSidebarGroupSidecarStore({
-    sidecarPath: (id) => join(options.root, id, 'sidebar-item-groups.json'),
+    sidecarPath: (id) =>
+      join(
+        isBotProjectId(id) && options.appWorkspacesRoot !== undefined
+          ? options.appWorkspacesRoot
+          : options.root,
+        id,
+        'sidebar-item-groups.json',
+      ),
     writeFileAtomically: async (path, text, write) => {
       await write.beforeInstall?.();
       await writeBotFileAtomically(path, text, { durable: true });

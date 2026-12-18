@@ -1115,6 +1115,34 @@ describe('core.feedback.* on the desktop dispatcher (CAN-4171 B3a)', () => {
     expect(outbox()).toBeNull();
   });
 
+  it('ends the hosted list request of a cancelled list call (CAN-9910)', async () => {
+    let request: AbortSignal | undefined;
+    jest.mocked(globalThis.fetch).mockImplementationOnce(
+      (_input, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          request = init?.signal ?? undefined;
+          request?.addEventListener(
+            'abort',
+            () => {
+              reject(new DOMException('aborted', 'AbortError'));
+            },
+            { once: true },
+          );
+        }),
+    );
+    const cancel = new AbortController();
+    const listed = owner().query(
+      'core.feedback.turn.list',
+      { clientChatId: RATE.clientChatId },
+      { caller: FEEDBACK_CALLER, signal: cancel.signal },
+    );
+    await until(() => request !== undefined);
+    cancel.abort();
+    expect(await refusal(listed)).toBe('cancelled');
+    // Not left running until the client's own 10 s request timeout.
+    expect(request?.aborted).toBe(true);
+  });
+
   it('neither amends nor queues a detail update whose call was cancelled mid-request', async () => {
     await invoke(IPC_CHANNELS.turnFeedbackRate, RATE);
     let release = (): void => undefined;

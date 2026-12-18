@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import { rethrowGitReadOutage } from '../lib/git-error-classification';
 import { runWithGitRequestContext } from '@canopy/desktop-shared/node/git-request-context';
 import { withGitObservation } from '../lib/git-observation';
@@ -1223,17 +1224,27 @@ export function registerActivityPanelHandlers(
     async (event, request) => {
       // Refused inputs (including a subagent transcript symlinked out of the
       // temp directory) are expected rejections, not unexpected errors.
+      let checkedPath: string;
       try {
         assertLocalOutputCaller(event);
         validateId(request.projectId, 'projectId');
         validateId(request.worktreeId, 'worktreeId');
         validateId(request.chatId, 'chatId');
         validateTaskId(request.taskId, 'taskId');
-        await assertAllowedOutputPath(request.outputFile, isLocalCaller(event));
+        checkedPath = await assertAllowedOutputPath(
+          request.outputFile,
+          isLocalCaller(event),
+        );
       } catch (error) {
         throw classifyError(error, 'input.not_accepted');
       }
-      startOutputPolling(request, getWindow);
+      // Each poll opens the checked path confined below the same roots
+      // (CAN-10386).
+      const claudeRoot = isLocalCaller(event) ? claudeTmpdirOutputRoot() : null;
+      startOutputPolling(request, getWindow, {
+        path: checkedPath,
+        extraRoots: claudeRoot ? [claudeRoot] : [],
+      });
     },
   );
 
@@ -1287,8 +1298,13 @@ export function registerActivityPanelHandlers(
     }
 
     const readInProcess = async (): Promise<ActivityReadFullOutputResponse> => {
+      // Opened confined below the same roots (CAN-10386).
+      const claudeRoot = isLocalCaller(event) ? claudeTmpdirOutputRoot() : null;
       try {
-        return await readActivityOutputTail(validated.path);
+        return await readActivityOutputTail(validated.path, {
+          os: hostOperatingSystem(),
+          extraRoots: claudeRoot ? [claudeRoot] : [],
+        });
       } catch {
         return { lines: [], truncated: false };
       }

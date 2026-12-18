@@ -14,6 +14,19 @@ export function markCanopyAnswer<E extends object>(error: E): E {
   return error;
 }
 
+/**
+ * A reply the core did send whose result this client refused against the
+ * operation's result schema (CAN-9909): a defect, never a lost call, even
+ * when the connection closes before a caller looks at the error.
+ */
+const invalidResults = new WeakSet<object>();
+export const isCanopyInvalidResult = (error: unknown): boolean =>
+  typeof error === 'object' && error !== null && invalidResults.has(error);
+export function markCanopyInvalidResult<E extends object>(error: E): E {
+  invalidResults.add(error);
+  return error;
+}
+
 export const CANOPY_OUTCOME_UNKNOWN_MESSAGE = 'The outcome is unknown.';
 
 /**

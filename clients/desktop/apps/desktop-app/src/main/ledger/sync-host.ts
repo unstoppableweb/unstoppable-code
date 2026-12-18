@@ -1,8 +1,10 @@
+import { randomUUID } from 'node:crypto';
 import { isOrgTeamsLapsed } from '@canopy/desktop-shared/lib/org-billing-state-parsing';
 import type { LedgerWorkspaceOwner } from '@canopy/core-runtime/node/ledger/sync-policy';
 import type {
   LedgerContainer,
   LedgerSyncControl,
+  LedgerSyncControlOrder,
   LedgerSyncFacts,
 } from '@canopy/protocol/canopy-core';
 import { LEDGER_GLOBAL_CAPABILITY } from '@canopy/protocol/canopy-server';
@@ -21,7 +23,7 @@ import {
   readWorkspaceOwnership,
   type WorkspaceOwnershipRead,
 } from '../lib/workspace-persistence';
-import { getTelemetrySyncService } from '../services/telemetry-sync-service';
+import { getTelemetrySyncPort } from '../services/telemetry-sync-port';
 import { controlLedgerSyncOnDaemon } from './daemon-ledger-lifecycle-route';
 import { onLedgerHostChannelAttached } from './daemon-ledger-route';
 
@@ -100,7 +102,7 @@ async function readLedgerSyncFacts(): Promise<LedgerSyncFacts> {
     deviceId === null
       ? null
       : await readInstallationGeneration(deviceId).catch((): null => null);
-  const sharing = getTelemetrySyncService().getSummariesSharing();
+  const sharing = getTelemetrySyncPort().getSummariesSharing();
   const account = await readCanopyCloudAccountWithStatus().catch(() => null);
   const entry = account?.status === 'ok' ? account.entry : null;
   return {
@@ -115,8 +117,11 @@ async function readLedgerSyncFacts(): Promise<LedgerSyncFacts> {
   };
 }
 
-function send(control: LedgerSyncControl): Promise<void> {
-  return controlLedgerSyncOnDaemon(control).catch((): void => undefined);
+function send(
+  control: LedgerSyncControl,
+  order?: LedgerSyncControlOrder,
+): Promise<void> {
+  return controlLedgerSyncOnDaemon(control, order).catch((): void => undefined);
 }
 
 let reprobeEnforcedSettings: () => void = (): void => undefined;
@@ -138,9 +143,15 @@ let enabled = false;
 /**
  * Bumped when sync turns on or off and when it stops: a facts read that began
  * before sends nothing, so a late enable or facts never follows a newer
- * disable or stop to the daemon.
+ * disable or stop to the daemon. It is also the `seq` of each On, Off and
+ * stop in this run's `epoch`, so a daemon that serves ordering (CAN-9905 A2b)
+ * refuses one from an older generation that arrives late. Facts, request and
+ * guest rebind carry no order.
  */
 let generation = 0;
+/** This run of main: with `generation` it orders the daemon's on/off (A2b). */
+const epoch = randomUUID();
+const orderOf = (seq: number): LedgerSyncControlOrder => ({ epoch, seq });
 /**
  * The last enable or facts send this generation scheduled. Each send waits for
  * the one before it to settle, so the daemon gets them in the order main saw
@@ -195,10 +206,13 @@ function sendInOrder(): void {
     const { facts: latestFacts } = latest;
     const enable = enableOwed;
     enableOwed = false;
-    const accepted = await controlLedgerSyncOnDaemon(
+    const accepted = await (
       enable
-        ? { action: 'enable', enabled: true, facts: latestFacts }
-        : { action: 'facts', facts: latestFacts },
+        ? controlLedgerSyncOnDaemon(
+            { action: 'enable', enabled: true, facts: latestFacts },
+            orderOf(started),
+          )
+        : controlLedgerSyncOnDaemon({ action: 'facts', facts: latestFacts })
     ).then(
       (): boolean => true,
       (): boolean => false,
@@ -237,7 +251,7 @@ export function setLedgerSyncEnabled(next: boolean): void {
   dispatched = 0;
   enableOwed = next;
   if (!next) {
-    void send({ action: 'enable', enabled: false });
+    void send({ action: 'enable', enabled: false }, orderOf(generation));
     return;
   }
   // The enable takes the first place, ahead of any facts a change sends.
@@ -245,7 +259,7 @@ export function setLedgerSyncEnabled(next: boolean): void {
   if (unsubscribers.length === 0) {
     unsubscribers = [
       subscribeCanopyCloudAccountChanges(sendFacts),
-      getTelemetrySyncService().subscribeSummariesSharing(sendFacts),
+      getTelemetrySyncPort().subscribeSummariesSharing(sendFacts),
       onLedgerHostChannelAttached(resendEnable),
     ];
   }
@@ -266,7 +280,7 @@ export async function stopLedgerSync(): Promise<void> {
   enableOwed = false;
   for (const unsubscribe of unsubscribers) unsubscribe();
   unsubscribers = [];
-  await send({ action: 'stop' });
+  await send({ action: 'stop' }, orderOf(generation));
 }
 
 /**

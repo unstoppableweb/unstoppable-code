@@ -1,5 +1,6 @@
 import {
   InitiatedWorkHookOriginContextSchema,
+  isHookKeyPaused,
   type CanopyErrorPayload,
   type CanopyWorkspaceScope,
   type InitiatedWorkGate,
@@ -648,7 +649,8 @@ export class HookFiring {
         message: HOOK_PAUSE_UNKNOWN_MESSAGE,
         code: HOOK_PAUSE_UNKNOWN_CODE,
       };
-    return paused?.has(hookKey) === true
+    // A bare trigger name stored by an older writer pauses its hooks too.
+    return paused !== null && isHookKeyPaused(paused, hookKey)
       ? { decision: 'skipped', message: HOOK_PAUSED_MESSAGE }
       : { decision: 'passed' };
   }

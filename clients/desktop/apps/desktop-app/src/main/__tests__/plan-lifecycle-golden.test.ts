@@ -49,6 +49,7 @@ import type { ExecutionPlanPersistenceHooks } from '@canopy/execution-engine/nod
 import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 import type * as PlanPersistence from '../lib/plan-persistence';
 import type * as DetectedWriteRoute from '../lib/daemon-plan-detected-write-route';
+import type * as DaemonPlanReads from '@canopy/core-runtime/node/plans/daemon-plan-reads';
 import type * as CorePlans from '@canopy/core-runtime/node/plans/daemon-detected-plans';
 import type * as CoreRuntime from '@canopy/core-runtime';
 import type * as CoreClient from '@canopy/core-client';
@@ -81,15 +82,29 @@ import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 
 // No daemon process here: tracked-plans writes run the daemon's own writer in
 // process (CAN-9910). The record write is a mock so a case can have the
-// daemon refuse it.
+// daemon refuse it. A comment refresh reads the shared plan from
+// `mockPullComments`, as the daemon reads it from the Cloud.
+const mockPullComments = jest.fn<Promise<unknown>, [string]>();
+async function signIn(id: string): Promise<void> {
+  const { saveCanopyCloudAccount } =
+    await import('../lib/canopy-cloud-account-store');
+  await saveCanopyCloudAccount({
+    apiKey: 'fixture-' + id,
+    capabilities: [],
+    account: { id, name: id, email: id + '@example.test', role: 'DEVELOPER' },
+    createdAt: '2026-01-01',
+    updatedAt: '2026-01-01',
+  });
+}
 jest.mock('../lib/daemon-plan-write-route', () => {
   const route = jest
     .requireActual<
       typeof InProcessPlanWrites
     >('./helpers/in-process-plan-writes')
-    .inProcessPlanWriteRoute();
+    .inProcessPlanWriteRoute((remoteId) => mockPullComments(remoteId));
   return {
     ...route,
+    refreshCommentsOnDaemon: jest.fn(route.refreshCommentsOnDaemon),
     writePlanRecordOnDaemon: jest.fn(route.writePlanRecordOnDaemon),
   };
 });
@@ -215,6 +230,7 @@ jest.mock('../lib/daemon-plan-detected-write-route', () => {
   }
   return {
     ...route,
+    sendPlanWriteOnDaemon: jest.fn(route.sendPlanWriteOnDaemon),
     scanDetectedPlansOnDaemon: (
       params: unknown,
       caller: { principalId: string },
@@ -1364,6 +1380,473 @@ describe('tracked plan lifecycle (CAN-4165 golden)', () => {
     expect(
       stable({ first, updated, listed, cowork, detectedSends }),
     ).toMatchSnapshot();
+  });
+
+  // CAN-9910: the daemon merges comment threads, and pulls a shared plan's
+  // Cloud threads with its own account; main merges and fetches nothing.
+  // tracked-plans:save-comments and the agent reply send
+  // core.plan.comments.save; tracked-plans:refresh-comments sends
+  // core.plan.comments.refresh.
+  it('saves, replies to and refreshes comment threads through the daemon', async () => {
+    const account = await import('../lib/canopy-cloud-account-store');
+    await signIn('account-a');
+    const other = { projectId: WORKSPACE_ID, worktreeId: 'golden-wt-comments' };
+    const plan = await invoke<TrackedPlanData>(
+      IPC_CHANNELS.trackedPlansCreate,
+      { ...other, source: 'claude', content: '# Plan\n\nShip it.' },
+    );
+    const asked = {
+      id: 'c1',
+      author: 'user' as const,
+      body: 'Why?',
+      createdAt: '2026-01-01T00:00:00.000Z',
+    };
+    const thread = {
+      id: 't1',
+      status: 'open' as const,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      anchor: { quote: 'Ship it.' },
+      anchorState: 'matched' as const,
+      comments: [asked],
+    };
+    const draft = {
+      ...thread,
+      id: 't-draft',
+      comments: [{ ...asked, id: 'c-draft', staged: true }],
+    };
+    const save = (commentThreads: unknown[]): Promise<TrackedPlanData | null> =>
+      invoke(IPC_CHANNELS.trackedPlansSaveComments, {
+        ...other,
+        planId: plan.id,
+        commentThreads,
+      });
+    expect((await save([thread, draft]))?.commentThreads).toEqual([
+      thread,
+      draft,
+    ]);
+    await expect(
+      invoke(IPC_CHANNELS.trackedPlansSaveComments, {
+        ...other,
+        planId: plan.id,
+        commentThreads: [{ id: 't2' }],
+      }),
+    ).rejects.toThrow('Invalid plan comment threads payload.');
+
+    // The agent tool may not answer a thread the owner hasn't submitted.
+    await expect(
+      persistence.appendPlanCommentReply({
+        ...other,
+        planId: plan.id,
+        threadId: 't-draft',
+        body: 'Early.',
+        requireSubmittedThread: true,
+      }),
+    ).resolves.toEqual({
+      ok: false,
+      reason: 'not-submitted',
+      error: 'Comment thread has not been submitted.',
+    });
+    await expect(
+      persistence.appendPlanCommentReply({
+        ...other,
+        planId: plan.id,
+        threadId: 'missing',
+        body: 'Lost.',
+      }),
+    ).resolves.toEqual({ ok: false, error: 'Comment thread not found.' });
+    // A thread stored before threads were checked (a Cloud anchor with
+    // `lineStart: -1`) comes back in every save: a new draft is still saved,
+    // with only the refused field dropped.
+    const legacy = {
+      ...thread,
+      id: 't-legacy',
+      anchor: { quote: 'Old', lineStart: -1 },
+      comments: [{ ...asked, id: 'c-legacy', staged: true }],
+    };
+    expect((await save([thread, legacy, draft]))?.commentThreads).toEqual([
+      thread,
+      { ...legacy, anchor: { quote: 'Old' } },
+      draft,
+    ]);
+    // Drop the draft: the renderer's save removes a thread it no longer has.
+    expect((await save([thread]))?.commentThreads).toEqual([thread]);
+
+    const replied = await persistence.appendPlanCommentReply({
+      ...other,
+      planId: plan.id,
+      threadId: 't1',
+      body: 'Because.',
+      resolve: true,
+      requireSubmittedThread: true,
+    });
+    expect(replied.ok).toBe(true);
+    const reply = must(replied.plan?.commentThreads?.[0]?.comments[1]);
+    expect(replied.plan?.commentThreads).toEqual([
+      { ...thread, status: 'resolved', comments: [asked, reply] },
+    ]);
+    expect(reply).toMatchObject({ author: 'agent', body: 'Because.' });
+
+    const refresh = (): Promise<TrackedPlanData | null> =>
+      invoke(IPC_CHANNELS.trackedPlansRefreshComments, {
+        ...other,
+        planId: plan.id,
+      });
+    // A plan that isn't shared is answered as it is, with no Cloud read.
+    expect((await refresh())?.commentThreads).toEqual(
+      replied.plan?.commentThreads,
+    );
+    expect(mockPullComments).not.toHaveBeenCalled();
+
+    await persistence.setTrackedPlanShareState(
+      other.projectId,
+      other.worktreeId,
+      plan.id,
+      {
+        serverId: 'cloud',
+        remoteId: 'remote-1',
+        shareScope: 'private',
+        syncStatus: 'synced',
+      },
+    );
+    const teammate = {
+      id: 'c3',
+      author: 'remote',
+      remoteAuthor: { userId: 'u1', displayName: 'Ana' },
+      body: 'Agreed.',
+      createdAt: '2026-01-03T00:00:00.000Z',
+    };
+    mockPullComments.mockResolvedValueOnce({
+      commentThreads: [
+        { ...thread, status: 'open', comments: [asked, teammate] },
+      ],
+    });
+    windowSends.length = 0;
+    const refreshed = await refresh();
+    expect(mockPullComments).toHaveBeenCalledWith('remote-1');
+    // The Cloud owns the status; every local comment stays, in time order.
+    expect(refreshed?.commentThreads).toEqual([
+      { ...thread, status: 'open', comments: [asked, teammate, reply] },
+    ]);
+    expect(windowSends).toEqual([
+      {
+        channel: IPC_CHANNELS.trackedPlansUpdated,
+        payload: { ...other, plan: refreshed },
+      },
+    ]);
+    const stored = JSON.parse(
+      readFileSync(
+        join(
+          dataDir,
+          'workspaces',
+          WORKSPACE_ID,
+          'plans',
+          'golden-wt-comments.json',
+        ),
+        'utf8',
+      ),
+    ) as { plans: TrackedPlanData[] };
+    expect(stored.plans[0]?.commentThreads).toEqual(refreshed?.commentThreads);
+
+    // Nothing new: no write and no update.
+    mockPullComments.mockResolvedValueOnce({
+      commentThreads: [
+        { ...thread, status: 'open', comments: [asked, teammate] },
+      ],
+    });
+    windowSends.length = 0;
+    expect(await refresh()).toEqual(refreshed);
+    expect(windowSends).toEqual([]);
+
+    // A share push's answered threads merge with no Cloud read; an answer
+    // for another share, or one pushed as an account no longer signed in,
+    // is not merged.
+    mockPullComments.mockClear();
+    const resolved = [
+      { ...thread, status: 'resolved' as const, comments: [asked] },
+    ];
+    const push = (
+      remoteId: string,
+      accountId: string,
+    ): ReturnType<typeof persistence.refreshTrackedPlanComments> =>
+      persistence.refreshTrackedPlanComments(
+        other.projectId,
+        other.worktreeId,
+        plan.id,
+        { remoteId, commentThreads: resolved, accountId },
+      );
+    expect((await push('remote-old', 'account-a'))?.changed).toBe(false);
+    await signIn('account-b');
+    windowSends.length = 0;
+    const switched = await push('remote-1', 'account-a');
+    expect(switched?.changed).toBe(false);
+    expect(switched?.plan.commentThreads).toEqual(refreshed?.commentThreads);
+    await account.clearCanopyCloudAccount();
+    expect((await push('remote-1', 'account-a'))?.changed).toBe(false);
+    expect(windowSends).toEqual([]);
+    await signIn('account-a');
+    const pushed = await push('remote-1', 'account-a');
+    expect(mockPullComments).not.toHaveBeenCalled();
+    expect(pushed?.changed).toBe(true);
+    expect(pushed?.plan.commentThreads).toEqual([
+      { ...thread, status: 'resolved', comments: [asked, teammate, reply] },
+    ]);
+
+    // A burst of refreshes while a Cloud read is slow: one read runs, and
+    // every later signal joins the one read waiting behind it.
+    let answer: (value: unknown) => void = () => undefined;
+    mockPullComments.mockClear();
+    mockPullComments.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+    const body = { commentThreads: [] };
+    mockPullComments.mockResolvedValue(body);
+    const first = refresh();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(mockPullComments).toHaveBeenCalledTimes(1);
+    // The slow read holds no lock on the plans file: a save goes through.
+    let saved = false;
+    const saving = save(must(pushed?.plan.commentThreads)).then((result) => {
+      saved = true;
+      return result;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(saved).toBe(true);
+    await saving;
+    const burst = [first, ...Array.from({ length: 5 }, () => refresh())];
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(mockPullComments).toHaveBeenCalledTimes(1);
+    answer(body);
+    await Promise.all(burst);
+    expect(mockPullComments).toHaveBeenCalledTimes(2);
+
+    // An account switch while a pull is in flight: the pull began as A, so
+    // its read is dropped, not written, once B is signed in.
+    mockPullComments.mockReset();
+    mockPullComments.mockResolvedValueOnce({ commentThreads: [] });
+    const beforeSwitch = must(await refresh()).commentThreads;
+    mockPullComments.mockClear();
+    let answerA: (value: unknown) => void = () => undefined;
+    mockPullComments.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answerA = resolve;
+        }),
+    );
+    windowSends.length = 0;
+    const pulledAsA = refresh();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(mockPullComments).toHaveBeenCalledTimes(1);
+    // Pause a real credential read after it acquired A's bytes. Let B
+    // commit through the account queue before allowing the read to refill.
+    const { getCanopyCloudAccountFilePath } = await import('../lib/paths');
+    const { readFile } = await import('node:fs/promises');
+    const bytes = readFileSync(getCanopyCloudAccountFilePath());
+    const held = Promise.withResolvers<typeof bytes>();
+    account.invalidateCanopyCloudAccountCache();
+    jest.mocked(readFile).mockImplementationOnce(() => held.promise);
+    const stale = account.loadCanopyCloudAccount();
+    await signIn('account-b');
+    expect(account.peekCanopyCloudAccountId()).toBe('account-b');
+    held.resolve(bytes);
+    await stale;
+    const fromA = {
+      ...teammate,
+      id: 'c-from-a',
+      body: 'Only account A may see this.',
+    };
+    answerA({
+      commentThreads: [
+        { ...thread, status: 'open', comments: [asked, teammate, fromA] },
+      ],
+    });
+    const dropped = await pulledAsA;
+    expect(account.peekCanopyCloudAccountId()).toBe('account-b');
+    expect(dropped?.commentThreads).toEqual(beforeSwitch);
+    expect(windowSends).toEqual([]);
+    const storedAfterSwitch = JSON.parse(
+      readFileSync(
+        join(
+          dataDir,
+          'workspaces',
+          WORKSPACE_ID,
+          'plans',
+          'golden-wt-comments.json',
+        ),
+        'utf8',
+      ),
+    ) as { plans: TrackedPlanData[] };
+    expect(JSON.stringify(storedAfterSwitch)).not.toContain('c-from-a');
+    await signIn('account-a');
+    mockPullComments.mockReset();
+  });
+
+  it('revokes a late comment rename before queued sign-out commits', async () => {
+    const account = await import('../lib/canopy-cloud-account-store');
+    await signIn('account-a');
+    const target = {
+      projectId: WORKSPACE_ID,
+      worktreeId: 'golden-late-comments',
+    };
+    const plan = await invoke<TrackedPlanData>(
+      IPC_CHANNELS.trackedPlansCreate,
+      { ...target, source: 'claude', content: '# Plan' },
+    );
+    await persistence.setTrackedPlanShareState(
+      target.projectId,
+      target.worktreeId,
+      plan.id,
+      {
+        serverId: 'cloud',
+        remoteId: 'remote-1',
+        shareScope: 'private',
+        syncStatus: 'synced',
+      },
+    );
+    const file = (
+      await import('../lib/resolve-worktree')
+    ).resolveTrackedPlansFilePath(target.projectId, target.worktreeId);
+    const before = readFileSync(file, 'utf8');
+    // Separate daemon module graph, so its per-file lock is independent.
+    type Reads = typeof DaemonPlanReads;
+    let reads!: Reads;
+    jest.isolateModules(() => {
+      reads = jest.requireActual<Reads>(
+        '@canopy/core-runtime/node/plans/daemon-plan-reads',
+      );
+    });
+    const module = reads.createCorePlanReadModule({
+      dataRoot: dataDir,
+      writes: { admitKey: () => (): void => undefined },
+      sharedPlans: {
+        apiPrefix: '/api',
+        requests: {
+          current: () =>
+            Promise.resolve({
+              kind: 'ready',
+              accountId: 'account-a',
+              credentialGeneration: 1,
+            }),
+          request: jest.fn(),
+          onAccountChanged: () => (): void => undefined,
+        },
+      },
+    });
+    const handler = module.handlers.instructions['core.plan.comments.refresh'];
+    const reached = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const lost = Promise.withResolvers<never>();
+    const actual = jest.requireActual<typeof FsPromises>('node:fs/promises');
+    jest.mocked(rename).mockImplementation(async (from, to) => {
+      if (to !== file) return actual.rename(from, to);
+      reached.resolve();
+      await resume.promise;
+      return actual.rename(from, to);
+    });
+    const route = await import('../lib/daemon-plan-write-route');
+    jest
+      .mocked(route.refreshCommentsOnDaemon)
+      .mockImplementationOnce(
+        jest.requireActual<typeof route>('../lib/daemon-plan-write-route')
+          .refreshCommentsOnDaemon,
+      );
+    const transport = await import('../lib/daemon-plan-detected-write-route');
+    let daemon!: Promise<unknown>;
+    jest
+      .mocked(transport.sendPlanWriteOnDaemon)
+      .mockImplementationOnce(
+        async (_route, operation, caller, _key, _signal, _deadline, send) =>
+          send(
+            {
+              instruction: (
+                _op: string,
+                params: unknown,
+                options: {
+                  metadata: Parameters<typeof handler>[1]['metadata'];
+                },
+              ) => {
+                daemon = Promise.resolve(
+                  handler(params, {
+                    caller: {
+                      ...caller,
+                      interfaceKind: 'desktop',
+                      authorityId: 'golden-daemon',
+                      clientInstanceId: 'electron-main:plan-detected-writes',
+                      grants: ['core.plan.write'],
+                    },
+                    requestId: operation,
+                    metadata: options.metadata,
+                    signal: new AbortController().signal,
+                  }),
+                );
+                return Promise.race([daemon, lost.promise]);
+              },
+            } as never,
+            {
+              metadata: {
+                idempotencyKey: 'golden-late',
+                deadlineAt: '2999-01-01T00:00:00.000Z',
+              },
+              signal: new AbortController().signal,
+            },
+          ),
+      );
+    const pending = persistence.refreshTrackedPlanComments(
+      target.projectId,
+      target.worktreeId,
+      plan.id,
+      {
+        remoteId: 'remote-1',
+        accountId: 'account-a',
+        commentThreads: [
+          {
+            id: 'late',
+            status: 'open',
+            createdAt: '2026-01-01T00:00:00.000Z',
+            anchor: { quote: 'Plan' },
+            anchorState: 'matched',
+            comments: [
+              {
+                id: 'secret-a',
+                author: 'user',
+                body: 'A only',
+                createdAt: '2026-01-01T00:00:00.000Z',
+              },
+            ],
+          },
+        ],
+      },
+    );
+    await Promise.race([
+      reached.promise,
+      pending.then(() => {
+        throw new Error('did not reach rename');
+      }),
+    ]);
+    // A queued operation would enter on the next microtask without the
+    // real fence, even if the filesystem has not completed sign-out yet.
+    let entered = false;
+    const queued = account.withCanopyCloudAccountFence(() => {
+      entered = true;
+      return Promise.resolve();
+    });
+    const signOut = account.clearCanopyCloudAccount();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(entered).toBe(false);
+    expect(account.peekCanopyCloudAccountId()).toBe('account-a');
+    lost.reject(new Error('RPC deadline'));
+    await expect(pending).rejects.toThrow('RPC deadline');
+    await queued;
+    expect(entered).toBe(true);
+    await signOut;
+    expect(account.peekCanopyCloudAccountId()).toBeNull();
+    resume.resolve();
+    await expect(daemon).rejects.toMatchObject({ code: 'ENOENT' });
+    jest.mocked(rename).mockImplementation(actual.rename);
+
+    expect(readFileSync(file, 'utf8')).toBe(before);
   });
 
   it('deletes through IPC', async () => {

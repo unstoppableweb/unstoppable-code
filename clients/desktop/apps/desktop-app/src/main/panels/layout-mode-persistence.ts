@@ -1733,6 +1733,12 @@ function createPanelLayoutModePersistenceStore(): PanelLayoutModePersistenceStor
       pendingInitializations.clear();
       activeReplays.clear();
       inFlightWrites.clear();
+      // Cancel initialize() calls still waiting on the queue or hydration so
+      // they stop before contacting the daemon instead of running into the
+      // next test's session.
+      for (const attempts of activeInitializations.values()) {
+        for (const attempt of attempts) attempt.cancelled = true;
+      }
       activeInitializations.clear();
       writeQueues.clear();
       unresolvedWorkspaceQueues.clear();

@@ -75,6 +75,8 @@ export interface GitHubBrokerCredentialLeases {
 export interface GitHubBrokerAttemptView {
   readonly lease: GitHubBrokerCredentialLease;
   readonly signal: AbortSignal;
+  readonly conditional: boolean;
+  readonly conditionalEtag?: string;
   /** False once the credentials have been reset since the attempt started. */
   isCurrent(): boolean;
 }
@@ -197,6 +199,8 @@ interface GitHubRequestAttempt {
   caller?: string;
   priority: GitHubRequestPriority;
   resource: GitHubRateLimitResource;
+  conditional: boolean;
+  conditionalEtag?: string;
   observedResponses: number;
 }
 
@@ -698,9 +702,9 @@ export function createGitHubBroker<TClient extends GitHubBrokerClient>({
         cacheKey
           ? this.conditionalCache.get(cacheKey, options.isCachedData)
           : undefined;
-      let conditionalHeaders: Record<string, string> = cacheEntry
-        ? { 'if-none-match': cacheEntry.etag }
-        : {};
+      let sentEtag: string | undefined = cacheEntry?.etag;
+      let conditionalHeaders: Record<string, string> =
+        sentEtag !== undefined ? { 'if-none-match': sentEtag } : {};
       let retriedMissing304Cache = false;
       let safeRetryIndex = 0;
       let secondaryRetryIndex = 0;
@@ -726,6 +730,8 @@ export function createGitHubBroker<TClient extends GitHubBrokerClient>({
                 ...(options.caller ? { caller: options.caller } : {}),
                 priority: options.priority,
                 resource,
+                conditional: options.conditional === true,
+                ...(sentEtag !== undefined ? { conditionalEtag: sentEtag } : {}),
                 observedResponses: 0,
               };
               attempt = current;
@@ -775,10 +781,10 @@ export function createGitHubBroker<TClient extends GitHubBrokerClient>({
           const pollIntervalMs = parsePollIntervalMs(response.headers);
           if (response.status === 304) {
             const current =
-              cacheKey && options.isCachedData
+              sentEtag !== undefined && cacheKey && options.isCachedData
                 ? this.conditionalCache.get(cacheKey, options.isCachedData)
                 : undefined;
-            if (!current) {
+            if (!current || current.etag !== sentEtag) {
               if (retriedMissing304Cache) {
                 throw new GitHubBrokerError(
                   'invalid_response',
@@ -787,6 +793,7 @@ export function createGitHubBroker<TClient extends GitHubBrokerClient>({
                 );
               }
               retriedMissing304Cache = true;
+              sentEtag = undefined;
               conditionalHeaders = {};
               continue;
             }
@@ -819,7 +826,7 @@ export function createGitHubBroker<TClient extends GitHubBrokerClient>({
               () => true,
               () => false,
             );
-            if (etag && leaseHolds)
+            if (etag && leaseHolds && generation === this.credentialGeneration)
               this.conditionalCache.set(cacheKey, etag, response.data);
             else this.conditionalCache.delete(cacheKey);
           }
@@ -852,10 +859,10 @@ export function createGitHubBroker<TClient extends GitHubBrokerClient>({
           if (status === 304 && options.operation === 'read') {
             const headers = githubErrorHeaders(error);
             const current =
-              cacheKey && options.isCachedData
+              sentEtag !== undefined && cacheKey && options.isCachedData
                 ? this.conditionalCache.get(cacheKey, options.isCachedData)
                 : undefined;
-            if (!current) {
+            if (!current || current.etag !== sentEtag) {
               if (retriedMissing304Cache) {
                 throw new GitHubBrokerError(
                   'invalid_response',
@@ -864,6 +871,7 @@ export function createGitHubBroker<TClient extends GitHubBrokerClient>({
                 );
               }
               retriedMissing304Cache = true;
+              sentEtag = undefined;
               conditionalHeaders = {};
               continue;
             }
@@ -1030,6 +1038,10 @@ export function createGitHubBroker<TClient extends GitHubBrokerClient>({
           return {
             lease: attempt.lease,
             signal: attempt.signal,
+            conditional: attempt.conditional,
+            ...(attempt.conditionalEtag !== undefined
+              ? { conditionalEtag: attempt.conditionalEtag }
+              : {}),
             isCurrent: () => attempt.generation === this.credentialGeneration,
           };
         },

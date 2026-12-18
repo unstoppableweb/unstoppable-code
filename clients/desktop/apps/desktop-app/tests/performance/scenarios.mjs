@@ -3,6 +3,13 @@ import {
   runSidebarReorder,
 } from './sidebar-reorder-scenario.mjs';
 import {
+  prepareDelegationHeavyHistory,
+  runDelegationHeavyHistory,
+  startDelegationHistoryRepairCapture,
+  verifyDelegationHistoryChildStream,
+} from './delegation-heavy-history-scenario.mjs';
+import { createLaunchWallClock } from './scenario-wall-time.mjs';
+import {
   cleanupCloudCoworkFirstOpen,
   cloudCoworkFirstOpenLaunchEnv,
   prepareCloudCoworkFirstOpen,
@@ -159,6 +166,7 @@ import {
 } from '../electron/delegationStorageWorkload.mjs';
 import {
   closeCanopy,
+  registerElectronTerminalObservation,
   launchCanopy,
   getMainWindow,
   RENDERER_CODE_CACHE_SCHEME_ENV,
@@ -199,11 +207,18 @@ import {
   normalizeAppMetrics,
   ROUTE_EVIDENCE_SOURCE,
   W5_EVIDENCE_SOURCE,
+  performanceRendererInitScript,
+  readRendererRegistration,
   startPerformanceMonitor,
   markRendererTask,
   createReactRenderReader,
 } from './monitor.mjs';
-import { WORK_RATCHET_PROFILE } from './profiles.mjs';
+import {
+  WORK_RATCHET_PROFILE,
+  assertDelegationEligibility,
+  DELEGATION_HEAVY_HISTORY_WORKLOAD_VERSION,
+  performanceDataRootParent,
+} from './profiles.mjs';
 import { toolActiveTurnTaskKind } from './scaling-ratios.mjs';
 import {
   checkoutWritesTailLast,
@@ -244,6 +259,11 @@ import {
   seedLedgerFixture,
 } from './ledger-fixture.mjs';
 import { seedCostIndexAudit } from './cost-index-fixture.mjs';
+import {
+  createDelegationHistoryTemplateCache,
+  createDelegationHistorySampleDirectories,
+  watchDelegationHistoryExit,
+} from './delegation-history-template-cache.mjs';
 import {
   STREAM_TYPING_COMPLETION_TEXT,
   STREAM_TYPING_MARKER,
@@ -577,18 +597,13 @@ export async function recordTask(tasks, kind, operation, metadata = {}) {
   }
 }
 
-export async function recordResponsiveTask(
-  tasks,
-  kind,
-  operation,
-  metadata,
-  responsivenessBudgetMs,
-) {
-  const value = await recordTask(tasks, kind, operation, {
-    ...metadata,
-    responsivenessBudgetMs,
-  });
-  const task = tasks.at(-1);
+/**
+ * Copies a typing operation's `performanceTaskMetrics` onto its recorded
+ * task and derives the per-character key-to-paint fields from them. Shared
+ * by `recordResponsiveTask` and the scenarios that record a typing burst
+ * with `recordTask` (no responsiveness budget).
+ */
+function applyTypingBurstMetrics(task, value) {
   if (
     value &&
     typeof value === 'object' &&
@@ -607,6 +622,21 @@ export async function recordResponsiveTask(
     task.typingBurstMsPerCharacter = typingBurstMs / characters;
     task.typingBurstCharactersPerSecond = (characters * 1_000) / typingBurstMs;
   }
+}
+
+export async function recordResponsiveTask(
+  tasks,
+  kind,
+  operation,
+  metadata,
+  responsivenessBudgetMs,
+) {
+  const value = await recordTask(tasks, kind, operation, {
+    ...metadata,
+    responsivenessBudgetMs,
+  });
+  const task = tasks.at(-1);
+  applyTypingBurstMetrics(task, value);
   if (task.durationMs > responsivenessBudgetMs) {
     task.status = 'unresponsive';
     task.error = `${kind} exceeded the ${responsivenessBudgetMs}ms responsiveness liveness budget`;
@@ -16487,32 +16517,60 @@ function preparePipelineHistory(userDataDir, config) {
   return seedPipelineHistoryState(userDataDir, config);
 }
 
-async function startPipelineHistoryList(page) {
-  await page.evaluate(() => {
-    const state = {
-      done: false,
-      success: false,
-      count: 0,
-      durationMs: 0,
-      error: null,
-    };
-    window.__CANOPY_PIPELINE_HISTORY_PERF__ = state;
-    const startedAt = performance.now();
-    void window.pipelines
-      .listExecutions()
-      .then((result) => {
-        state.success = result.success;
-        state.count = result.success && result.data ? result.data.length : 0;
-        state.error = result.success ? null : (result.error ?? 'unknown error');
-      })
-      .catch((error) => {
-        state.error = error instanceof Error ? error.message : String(error);
-      })
-      .finally(() => {
-        state.durationMs = performance.now() - startedAt;
-        state.done = true;
-      });
-  });
+/** A window's worker.pipeline.execution.list page size (CAN-9913 leg). */
+const WINDOW_WORKER_LIST_LIMIT = 100;
+
+/**
+ * Starts one full-history list: the legacy IPC, or with `worker` a window's
+ * `worker.pipeline.execution.list` page over the renderer relay, the read
+ * CAN-9913 serializes behind the daemon's page.
+ */
+async function startPipelineHistoryList(page, worker = false) {
+  await page.evaluate(
+    ({ worker, limit }) => {
+      const state = {
+        done: false,
+        success: false,
+        count: 0,
+        durationMs: 0,
+        error: null,
+      };
+      window.__CANOPY_PIPELINE_HISTORY_PERF__ = state;
+      const startedAt = performance.now();
+      const list = worker
+        ? window.canopyCore
+            .invoke({
+              kind: 'request',
+              method: 'worker.pipeline.execution.list',
+              params: { limit },
+            })
+            .then((reply) =>
+              reply.ok
+                ? { success: true, data: reply.value.executions }
+                : {
+                    success: false,
+                    error: `${reply.error.kind} ${reply.error.code ?? ''}`,
+                  },
+            )
+        : window.pipelines.listExecutions();
+      void list
+        .then((result) => {
+          state.success = result.success;
+          state.count = result.success && result.data ? result.data.length : 0;
+          state.error = result.success
+            ? null
+            : (result.error ?? 'unknown error');
+        })
+        .catch((error) => {
+          state.error = error instanceof Error ? error.message : String(error);
+        })
+        .finally(() => {
+          state.durationMs = performance.now() - startedAt;
+          state.done = true;
+        });
+    },
+    { worker, limit: WINDOW_WORKER_LIST_LIMIT },
+  );
 }
 
 async function pipelineHistoryListSnapshot(page) {
@@ -16568,23 +16626,30 @@ async function runPipelineHistory({ page, app, config, tasks, fixture }) {
   await app.selectWorktree(WORKTREE_BRANCH);
   await expect(visibleChatPanel(page)).toBeVisible({ timeout: 30_000 });
   const durations = [];
+  const workerDurations = [];
   let interactionsOverlappingList = 0;
+  let interactionsOverlappingWorkerList = 0;
 
   for (
     let index = 0;
-    index < config.pipelineHistoryListIterations;
+    index < 2 * config.pipelineHistoryListIterations;
     index += 1
   ) {
-    await recordTask(tasks, 'dispatch_pipeline_history_list', () =>
-      startPipelineHistoryList(page),
+    // The window's worker list legs follow the legacy IPC legs (CAN-9913).
+    const worker = index >= config.pipelineHistoryListIterations;
+    const leg = worker ? 'window_worker_' : '';
+    await recordTask(tasks, `dispatch_${leg}pipeline_history_list`, () =>
+      startPipelineHistoryList(page, worker),
     );
     await delay(10);
+    // Still pending 10 ms after dispatch, before the typing starts.
     if (!(await pipelineHistoryListSnapshot(page)).done) {
-      interactionsOverlappingList += 1;
+      if (worker) interactionsOverlappingWorkerList += 1;
+      else interactionsOverlappingList += 1;
     }
     await recordResponsiveTask(
       tasks,
-      'type_during_pipeline_history_list',
+      `type_during_${leg}pipeline_history_list`,
       () =>
         typeDraftAndWaitForPaint(page, {
           scenario: 'pipeline-history-list',
@@ -16596,7 +16661,7 @@ async function runPipelineHistory({ page, app, config, tasks, fixture }) {
     );
     const snapshot = await recordTask(
       tasks,
-      'pipeline_history_list_complete',
+      `${leg}pipeline_history_list_complete`,
       () =>
         waitUntil(
           async () => {
@@ -16616,15 +16681,18 @@ async function runPipelineHistory({ page, app, config, tasks, fixture }) {
         `Pipeline history list failed: ${snapshot.error ?? 'incomplete response'}`,
       );
     }
-    if (snapshot.count !== config.pipelineHistoryExecutions) {
+    const expected = worker
+      ? Math.min(WINDOW_WORKER_LIST_LIMIT, config.pipelineHistoryExecutions)
+      : config.pipelineHistoryExecutions;
+    if (snapshot.count !== expected) {
       throw new Error(
-        `Pipeline history listed ${snapshot.count}/${config.pipelineHistoryExecutions} executions`,
+        `Pipeline history${worker ? ' worker list' : ''} listed ${snapshot.count}/${expected} executions`,
       );
     }
-    durations.push(snapshot.durationMs);
+    (worker ? workerDurations : durations).push(snapshot.durationMs);
     await recordResponsiveTask(
       tasks,
-      'navigate_after_pipeline_history_list',
+      `navigate_after_${leg}pipeline_history_list`,
       async () => {
         await openPipelinesPage(page);
         await app.selectWorktree(WORKTREE_BRANCH);
@@ -16633,6 +16701,43 @@ async function runPipelineHistory({ page, app, config, tasks, fixture }) {
       { iteration: index + 1 },
       config.responsivenessBudgetMs,
     );
+  }
+
+  // A window's worker list end to end, nothing overlapping: the read time.
+  for (
+    let index = 0;
+    index < config.pipelineHistoryListIterations;
+    index += 1
+  ) {
+    const snapshot = await recordTask(
+      tasks,
+      'window_worker_pipeline_history_list',
+      async () => {
+        await startPipelineHistoryList(page, true);
+        return waitUntil(
+          async () => {
+            const snapshot = await pipelineHistoryListSnapshot(page);
+            return snapshot.done ? snapshot : false;
+          },
+          {
+            timeoutMs: 60_000,
+            label: 'window worker pipeline list to complete',
+            intervalMs: 5,
+          },
+        );
+      },
+      { iteration: index + 1 },
+    );
+    if (!snapshot.success || snapshot.error)
+      throw new Error(`Window worker pipeline list failed: ${snapshot.error}`);
+    const expected = Math.min(
+      WINDOW_WORKER_LIST_LIMIT,
+      config.pipelineHistoryExecutions,
+    );
+    if (snapshot.count !== expected)
+      throw new Error(
+        `Window worker pipeline list returned ${snapshot.count}/${expected} executions`,
+      );
   }
 
   const concurrentListRequests = 2;
@@ -16695,7 +16800,11 @@ async function runPipelineHistory({ page, app, config, tasks, fixture }) {
     listDurationP50Ms: percentile(durations, 0.5),
     listDurationP95Ms: percentile(durations, 0.95),
     listDurationMaxMs: Math.max(...durations),
+    workerListLimit: WINDOW_WORKER_LIST_LIMIT,
+    workerListDurationP50Ms: percentile(workerDurations, 0.5),
+    workerListDurationMaxMs: Math.max(...workerDurations),
     interactionsOverlappingList,
+    interactionsOverlappingWorkerList,
     concurrentListRequests,
     concurrentListDurationMs: concurrentSnapshot.durationMs,
     concurrentListOverlappedInteraction,
@@ -24406,6 +24515,36 @@ const SCENARIOS = {
     run: runProjectsReloadRetention,
     afterCapture: checkProjectsReloadRetention,
   },
+  'delegation-heavy-history': {
+    prepare: (userDataDir, _config, options) => {
+      return prepareDelegationHeavyHistory(
+        userDataDir,
+        {
+          seedWorkspace,
+          seedPreexistingWorktrees,
+          seedWorktreeChat,
+          workspaceId: WORKSPACE_ID,
+          defaultWorktreeId: WORKTREE_ID,
+        },
+        options,
+      );
+    },
+    run: (context) =>
+      runDelegationHeavyHistory(context, {
+        recordTask,
+        applyTypingBurstMetrics,
+        typeDraftAndWaitForPaint,
+        openPanelAddMenu,
+        nextPaint,
+      }),
+    startLaunchCapture: startDelegationHistoryRepairCapture,
+    verifyAfterMeasurement: verifyDelegationHistoryChildStream,
+    excludePrepareFromWallMs: true,
+    workloadVersion: DELEGATION_HEAVY_HISTORY_WORKLOAD_VERSION,
+    monitorFromDomContentLoaded: true,
+    deferRecurringProbes: true,
+    headlessOnly: true,
+  },
   'scope-residency': {
     prepare: prepareScopeResidency,
     run: runScopeResidency,
@@ -24747,27 +24886,7 @@ export function measuredBuildRootOption(options) {
   );
 }
 
-/**
- * Where scenario data roots are created. macOS caps the local daemon's socket
- * path at 103 bytes, and its per-user temp directory leaves too little room
- * for a data root: the daemon host can't be set up, Files reads fall back and
- * the background service notice covers the UI (CAN-5734). So macOS defaults to
- * `/tmp`. `CANOPY_PERFORMANCE_DATA_ROOT_PARENT` (an absolute directory)
- * overrides the default.
- */
-export function performanceDataRootParent(
-  env = process.env,
-  platform = process.platform,
-) {
-  const parent = env.CANOPY_PERFORMANCE_DATA_ROOT_PARENT;
-  if (parent === undefined || parent === '')
-    return platform === 'darwin' ? '/tmp' : os.tmpdir();
-  if (!path.isAbsolute(parent))
-    throw new Error(
-      'CANOPY_PERFORMANCE_DATA_ROOT_PARENT must be an absolute directory',
-    );
-  return parent;
-}
+export { performanceDataRootParent };
 
 /** Whether a scenario times the app's quit after its measured window. */
 export function scenarioMeasuresQuit(name) {
@@ -24805,6 +24924,15 @@ async function runPerformanceScenarioAttempt(
     options.releaseLikeRoot,
   );
   assertE2eRootSupported(options.releaseLike === true, options.e2eRoot);
+  const delegationHistory = name === 'delegation-heavy-history';
+  if (delegationHistory)
+    assertDelegationEligibility({
+      ...options,
+      scenarios: [
+        name,
+        ...(options.scenarios ?? []).filter((scenario) => scenario !== name),
+      ],
+    });
   const livenessThresholds = scenarioResponsivenessThresholds(
     name,
     config.responsivenessThresholds,
@@ -24813,11 +24941,37 @@ async function runPerformanceScenarioAttempt(
   const scenarioShowWindow = definition.headlessOnly
     ? false
     : options.showWindow;
-  const userDataDir = mkdtempSync(
-    path.join(performanceDataRootParent(), `canopy-perf-${name}-`),
-  );
+  const dataRoot = performanceDataRootParent();
+  let electronApp;
+  let supervisor;
+  const sample = delegationHistory
+    ? createDelegationHistorySampleDirectories(dataRoot)
+    : null;
+  const userDataDir =
+    sample?.paths[0] ??
+    mkdtempSync(path.join(dataRoot, `canopy-perf-${name}-`));
+  let templateCache;
+  let sampleRemoved = false;
+  const unwatchExit = delegationHistory
+    ? watchDelegationHistoryExit(
+        () => [
+          ...(options.keepData || sampleRemoved ? [] : sample.identities),
+          templateCache?.entry,
+        ],
+        (signal) => {
+          try {
+            supervisor?.kill(signal);
+          } finally {
+            process.exit(128 + os.constants.signals[signal]);
+          }
+        },
+      )
+    : undefined;
   const scenarioStartedAt = performance.now();
   let measuredStartedAt = scenarioStartedAt;
+  const launchWallClock = definition.excludePrepareFromWallMs
+    ? createLaunchWallClock()
+    : undefined;
   const tasks = [];
   // Side channels a scenario fills while it runs: the streamed-reply windows
   // of the frame-budget report, journey and phase timings, and work counts it
@@ -24828,7 +24982,6 @@ async function runPerformanceScenarioAttempt(
   Object.defineProperty(tasks, 'extraWork', { value: {} });
   const collection = scenarioWorkCollection(name, options);
   const launchObserver = createPerformanceLaunchObserver();
-  let electronApp;
   let rendererCrashes;
   let monitoring;
   let diagnosticCapture;
@@ -24839,15 +24992,29 @@ async function runPerformanceScenarioAttempt(
   let monitor;
   let diskIo = null;
   let fixture;
+  let launchCapture;
   // `--remote-control` (CAN-7852), either role: set up between the shell and
   // the measured window, verified after it, torn down before the app closes.
   let remoteControl = null;
   let remoteControlEvidence;
 
   try {
-    fixture = await definition.prepare(userDataDir, config, {
-      releaseLike: options.releaseLike === true,
-    });
+    const prepareFixture = () => {
+      if (delegationHistory) {
+        templateCache = createDelegationHistoryTemplateCache(dataRoot);
+        console.error(`[perf] Delegation template: ${templateCache.directory}`);
+      }
+      return definition.prepare(userDataDir, config, {
+        releaseLike: options.releaseLike === true,
+        ...(delegationHistory && {
+          templateCacheDirectory: templateCache.directory,
+          showWindow: options.showWindow,
+        }),
+      });
+    };
+    fixture = await (launchWallClock
+      ? launchWallClock.prepare(prepareFixture)
+      : prepareFixture());
     if (options.releaseLike === true) {
       seedReleaseLikeAiCreditsRoutingMode(userDataDir);
     }
@@ -24966,6 +25133,7 @@ async function runPerformanceScenarioAttempt(
     });
     const launchStartedAt = performance.now();
     const launchEpochMs = performance.timeOrigin + launchStartedAt;
+    launchWallClock?.start(launchStartedAt);
     const launched = await launchCanopy({
       userDataDir,
       boundaryRecord: launchObserver.record,
@@ -24979,6 +25147,25 @@ async function runPerformanceScenarioAttempt(
         electronArgs,
       ),
       env: Object.keys(launchEnv).length > 0 ? launchEnv : undefined,
+      ...(delegationHistory && {
+        requirePosixTeardown: true,
+        rendererInitScript: performanceRendererInitScript(
+          config.sampleIntervalMs,
+          collection.frameBudgets,
+        ),
+      }),
+      ...(definition.startLaunchCapture
+        ? {
+            onSupervisedPidPublished: (pid) => {
+              launchCapture = definition.startLaunchCapture(pid, fixture);
+            },
+            onSupervisedProcessStarted: ({ electronApp }) => {
+              supervisor = electronApp.process();
+              registerElectronTerminalObservation(electronApp);
+              launchCapture.attachElectronApp(electronApp);
+            },
+          }
+        : {}),
     });
     electronApp = launched.electronApp;
     rendererCrashes = await observeRendererCrashes(electronApp);
@@ -25030,6 +25217,9 @@ async function runPerformanceScenarioAttempt(
         }
       : undefined;
     const startCapture = async () => {
+      const rendererRegistration = delegationHistory
+        ? await readRendererRegistration(page)
+        : undefined;
       if (windowEvidence) {
         if (
           options.studyWindowMode !== HEADLESS_STUDY_MODE ||
@@ -25091,7 +25281,15 @@ async function runPerformanceScenarioAttempt(
         page,
         electronApp,
         sampleIntervalMs: config.sampleIntervalMs,
-        resourceBoundarySamples: name === 'w5-store-reload',
+        deferRecurringProbes: definition.deferRecurringProbes === true,
+        rendererRegistration,
+        installRendererCollectorFirst: Boolean(
+          definition.monitorFromDomContentLoaded &&
+          definition.deferRecurringProbes,
+        ),
+        resourceBoundarySamples:
+          name === 'w5-store-reload' || name === 'delegation-heavy-history',
+        stopRendererBeforeClosingResourceSample: delegationHistory,
         workCounters: collection.appCounters,
         estimateIpcBytes: collection.ipcBytes,
         frameBudgets: collection.frameBudgets,
@@ -25108,7 +25306,10 @@ async function runPerformanceScenarioAttempt(
 
     try {
       if (definition.monitorFromDomContentLoaded) {
-        await page.waitForLoadState('domcontentloaded');
+        await page.waitForLoadState(
+          'domcontentloaded',
+          delegationHistory ? { timeout: 15_000 } : undefined,
+        );
         domContentLoadedMs = performance.now() - launchStartedAt;
         await startCapture();
       }
@@ -25128,6 +25329,8 @@ async function runPerformanceScenarioAttempt(
             tasks,
             fixture,
             launchStartedAt,
+            ...(launchCapture ? { launchCapture } : {}),
+            startRecurringProbes: () => monitor?.startRecurringProbes?.(),
             releaseLike: options.releaseLike,
           }),
           waitForShell(),
@@ -25200,6 +25403,7 @@ async function runPerformanceScenarioAttempt(
           })
         : null;
       const diskClosing = diskIo?.stop();
+      const launchWallTime = launchWallClock?.finish();
       monitoring = await monitor.stop();
       const disk = await diskClosing;
       await remoteControlClosing;
@@ -25239,7 +25443,12 @@ async function runPerformanceScenarioAttempt(
       );
       // The scenario's own wall time; the startup journey below runs after
       // the measured window and reports its own duration.
-      const durationMs = performance.now() - measuredStartedAt;
+      const durationMs =
+        launchWallTime?.durationMs ?? performance.now() - measuredStartedAt;
+      if (launchWallTime)
+        counters.fixturePrepareMs = launchWallTime.fixturePrepareMs;
+      if (definition.verifyAfterMeasurement)
+        await definition.verifyAfterMeasurement({ page, counters, fixture });
       const labCapture = await runOptInAfterMeasurementHook(
         definition.afterMeasurement,
         {
@@ -25481,21 +25690,49 @@ async function runPerformanceScenarioAttempt(
   } finally {
     // Before the app closes, whatever failed: release any holds and stop
     // every scripted peer, so none outlives the sample.
+    await launchCapture?.stop().catch((error) => {
+      console.error(`[perf] Failed to stop launch capture for ${name}:`, error);
+    });
     if (remoteControl) await teardownRemoteControl(remoteControl);
     if (definition.cleanup) {
       await definition.cleanup(fixture).catch((error) => {
         console.error(`[perf] Failed to clean up ${name}:`, error);
       });
     }
+    // A launch failure after entering Playwright may leave a stopping tree.
+    let retain =
+      delegationHistory &&
+      (Boolean(electronApp) ||
+        launchObserver.evidence.events.some(
+          ({ stage, outcome }) =>
+            stage === 'electron-launch' && outcome === 'entered',
+        ));
     if (electronApp) {
-      await closeScenario(() =>
-        closeCanopy(electronApp, userDataDir, {
-          keepUserData: options.keepData,
-        }),
-      );
-    } else if (!options.keepData) {
+      await closeScenario(async () => {
+        await closeCanopy(electronApp, userDataDir, {
+          keepUserData: delegationHistory || options.keepData,
+        });
+        retain = false;
+      });
+    } else if (!sample && !options.keepData) {
       rmSync(userDataDir, { recursive: true, force: true });
       rmSync(`${userDataDir}-secure`, { recursive: true, force: true });
     }
+    if (sample && !retain && !options.keepData) {
+      retain = true;
+      await closeScenario(async () => {
+        sample.dispose();
+        sampleRemoved = true;
+        retain = false;
+      });
+    }
+    if (!retain && templateCache)
+      await closeScenario(() => {
+        retain = true;
+        templateCache.dispose();
+        retain = false;
+      });
+    if (delegationHistory) options.onDelegationCleanup?.(!retain);
+    unwatchExit?.(retain);
   }
 }

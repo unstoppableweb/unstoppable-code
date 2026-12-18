@@ -1,6 +1,7 @@
 import type { PersistedChatMessage, FileReference } from '../types';
 import { parseChatAgentSentInfo } from '@canopy/protocol/remote-control/shell';
-import { PROJECT_READ_MESSAGE_MAX_CHARS } from './project-reads';
+import { sanitizePersistedChatMessages } from '@canopy/agent-transcript/lib/message-sanitization';
+import { PROJECT_READ_MESSAGE_MAX_CHARS } from '@canopy/agent-actions/families/projects/actions';
 import type { VisibleMessage } from './project-reads';
 
 export type LegacyChatHistoryMessage = {
@@ -172,5 +173,29 @@ export function serializeVisibleReadMessage(
     text: projected.text,
     truncated: projected.truncated,
     ...(agentSent !== undefined ? { agentSent } : {}),
+  };
+}
+
+/**
+ * `core.archive.chat.get`'s page of an archived chat (CAN-6007): its visible
+ * messages, the newest `limit` of them. Electron main and core-daemon both
+ * answer with it (CAN-9908), so the two payloads cannot drift.
+ */
+export function archivedChatPage(
+  tab: {
+    readonly title?: string | null;
+    readonly messages: PersistedChatMessage[];
+  },
+  limit: number,
+): {
+  title: string | null;
+  totalMessages: number;
+  messages: LegacyChatHistoryMessage[];
+} {
+  const messages = sanitizePersistedChatMessages(tab.messages);
+  return {
+    title: tab.title ?? null,
+    totalMessages: messages.length,
+    messages: messages.slice(-limit).map(serializeLegacyChatHistoryMessage),
   };
 }

@@ -64,18 +64,6 @@ const ELIGIBLE_ALL_PLATFORMS: Readonly<
   win32: ELIGIBLE,
   linux: ELIGIBLE,
 };
-const WINDOWS_PENDING: ReadRouteDisposition = {
-  kind: 'blocked',
-  until: 'CAN-4732',
-  reason: 'Windows daemon Git reads are not verified.',
-};
-const ELIGIBLE_EXCEPT_WINDOWS: Readonly<
-  Record<ReadRoutePlatform, ReadRouteDisposition>
-> = {
-  darwin: ELIGIBLE,
-  win32: WINDOWS_PENDING,
-  linux: ELIGIBLE,
-};
 const CHANGED_FILES_PENDING: ReadRouteDisposition = {
   kind: 'blocked',
   until: 'CAN-4103',
@@ -136,17 +124,18 @@ export const READ_ROUTE_TABLE: Readonly<
   'git.remote.get': ELIGIBLE_ALL_PLATFORMS,
   'git.worktree.health.get': ELIGIBLE_ALL_PLATFORMS,
   'git.executable.get': ELIGIBLE_ALL_PLATFORMS,
+  // Reserved and unassessed on every host, Windows included.
   'git.status.get': {
     darwin: CHANGED_FILES_QUALIFICATION_PENDING,
-    win32: WINDOWS_PENDING,
+    win32: CHANGED_FILES_QUALIFICATION_PENDING,
     linux: CHANGED_FILES_QUALIFICATION_PENDING,
   },
   'git.diff.get': ELIGIBLE_ALL_PLATFORMS,
   'git.mergeBase.get': ELIGIBLE_ALL_PLATFORMS,
   'git.branch.publication.get': ELIGIBLE_ALL_PLATFORMS,
-  // CAN-8939: the review read's lazy fetch and Git reads are qualified on
-  // macOS and Linux only.
-  'core.review.get': ELIGIBLE_EXCEPT_WINDOWS,
+  // CAN-8939 qualified the review read on macOS and Linux; CAN-10349 on
+  // Windows, after its Git reads joined the native-job manifest.
+  'core.review.get': ELIGIBLE_ALL_PLATFORMS,
 };
 
 /** Non-platform blockers survive any platform qualification change. */

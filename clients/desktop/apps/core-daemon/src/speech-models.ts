@@ -47,7 +47,8 @@ import {
 /*
  * CAN-9909: core-daemon is the single writer of `<dataRoot>/dictation/models`
  * and its `.staging/` directory, serving all 4 `core.dictation.model.*` ops
- * and all 4 `core.voice.model.*` ops over the launching desktop's proven peer.
+ * and all 4 `core.voice.model.*` ops over the launching desktop's proven peer,
+ * plus `core.voice.speech.availability.get` on the daemon's Cloud account.
  * Electron main keeps only read-only verification (`isVerifiedSpeechModelInstalled`)
  * when handing verified model directories to native speech/synthesis workers.
  */
@@ -70,6 +71,8 @@ export const DAEMON_SPEECH_MODEL_OPERATIONS: readonly string[] = [
   'core.voice.model.install',
   'core.voice.model.install.cancel',
   'core.voice.model.remove',
+  // CAN-9909: the paid cloud voice's availability, on the daemon's Cloud account.
+  'core.voice.speech.availability.get',
 ];
 
 const LOCAL_ONLY_SETTINGS_FILE = 'local-only.json';
@@ -82,6 +85,8 @@ const MAX_REDIRECTS = 5;
 const VOICE_MODEL_QUERY_DEFINITIONS = {
   'core.voice.model.status.get':
     VOICE_QUERY_DEFINITIONS['core.voice.model.status.get'],
+  'core.voice.speech.availability.get':
+    VOICE_QUERY_DEFINITIONS['core.voice.speech.availability.get'],
 };
 
 const SHUTDOWN_CALLER: CanopyCallerDescriptor = {
@@ -674,6 +679,8 @@ export interface DaemonSpeechModelsOptions {
   readonly isPackaged?: boolean;
   readonly egressPolicy?: DaemonEgressPolicy;
   readonly testing?: DaemonSpeechModelsTestOptions;
+  /** The daemon's Cloud account speech check; absent: always unavailable. */
+  readonly cloudSpeechAvailable?: () => Promise<boolean>;
 }
 
 export interface DaemonSpeechModels {
@@ -742,10 +749,12 @@ export function createDaemonSpeechModels(
       ? { model: options.testing.recognitionModel }
       : {},
   );
-  const voice = createCoreVoiceHandlers(
-    voiceHost,
-    options.testing?.voiceModel ? { model: options.testing.voiceModel } : {},
-  );
+  const voice = createCoreVoiceHandlers(voiceHost, {
+    ...(options.testing?.voiceModel && { model: options.testing.voiceModel }),
+    cloudSpeechAvailable:
+      options.cloudSpeechAvailable ??
+      ((): Promise<boolean> => Promise.resolve(false)),
+  });
 
   const shutdown = async (): Promise<void> => {
     const context = {
@@ -793,6 +802,8 @@ export function createDaemonSpeechModels(
           dictation.queries['core.dictation.model.status.get'],
         'core.voice.model.status.get':
           voice.queries['core.voice.model.status.get'],
+        'core.voice.speech.availability.get':
+          voice.queries['core.voice.speech.availability.get'],
       },
       instructions: {
         'core.dictation.model.install':

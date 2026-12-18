@@ -115,13 +115,6 @@ export async function publishCanopyDaemon(
 ): Promise<CanopyDaemonPublication> {
   const { platform, claims, dataRoot, heldClaim } = options;
   options.signal?.throwIfAborted();
-  // A held claim on a pipe must be the caller's own acquisition: the core
-  // daemon refuses a launcher's there before adopting it (CAN-5530).
-  if (
-    platform.endpoints.semantics === 'first-instance-pipe' &&
-    options.claimHandle !== undefined
-  )
-    throw new Error('Windows launcher claim unsupported.');
   if (options.claimHandle !== undefined && heldClaim !== undefined)
     throw new Error('Startup claim handle and held claim are exclusive.');
   if (heldClaim?.released === true)

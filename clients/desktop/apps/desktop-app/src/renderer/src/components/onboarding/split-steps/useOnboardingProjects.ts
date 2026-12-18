@@ -65,9 +65,30 @@ export interface OnboardingProjects {
   /** Absent when Select all would pick nothing. */
   readonly toggleAll: (() => void) | undefined;
   readonly retry: () => void;
-  readonly chooseFolder: () => void;
-  /** What the last step hands to the app once the dialog closes. */
-  readonly finish: () => OnboardingFinish;
+  /**
+   * Opens the folder chooser and searches the folder chosen. Resolves to
+   * the listed project it became, picked, or `null` when nothing was chosen
+   * or it can't be picked as a whole.
+   */
+  readonly chooseFolder: () => Promise<string | null>;
+  /**
+   * The projects that can be added as they are, most recent first: what
+   * the first-job step's project question offers (CAN-10444).
+   */
+  readonly importable: readonly ExternalProjectCandidate[];
+  /** Repositories the search found, added or not: a developer signal. */
+  readonly repositoryCount: number;
+  /**
+   * The search has answered, or failed: what it found is known, so the
+   * first-job step can choose its jobs.
+   */
+  readonly searched: boolean;
+  /**
+   * What the last step hands to the app once the dialog closes: the picked
+   * projects, or only the project `only` names (the first-job step's tour;
+   * `null` adds none).
+   */
+  readonly finish: (only?: string | null) => OnboardingFinish;
 }
 
 /** The avatar's pixel width: 2x the list's 36px project tile. */
@@ -422,10 +443,12 @@ export function useOnboardingProjects(
       ? { kind: 'failed' }
       : UNKNOWN_IMPORT_SCAN;
 
-  const chooseFolder = (): void => {
-    if (adding !== null || choosing || folderLimitReached) return;
+  const chooseFolder = (): Promise<string | null> => {
+    if (adding !== null || choosing || folderLimitReached)
+      return Promise.resolve(null);
     setChoosing(true);
-    void window.api.externalProjects
+    let chosenProject: string | null = null;
+    return window.api.externalProjects
       .pickFolder()
       .then(async (folder) => {
         if (!folder) return;
@@ -477,6 +500,8 @@ export function useOnboardingProjects(
             ...earlier,
             ...(chosenId === undefined ? [] : [chosenId]),
           ]);
+          if (chosenId !== undefined && chosenIds.includes(chosenId))
+            chosenProject = chosenId;
           const direct = response.candidates
             .filter(
               (candidate) =>
@@ -528,7 +553,8 @@ export function useOnboardingProjects(
       .catch((error: unknown) => {
         reportClientAppError(error);
       })
-      .finally(() => setChoosing(false));
+      .finally(() => setChoosing(false))
+      .then(() => chosenProject);
   };
 
   const toggle = (id: string): void =>
@@ -559,9 +585,27 @@ export function useOnboardingProjects(
             return next;
           });
 
+  const importable = useMemo(
+    () =>
+      offered
+        .filter(isBulkSelectable)
+        .sort(
+          (a, b) =>
+            activityMs(b.lastActivityAt) - activityMs(a.lastActivityAt) ||
+            a.displayName.localeCompare(b.displayName),
+        ),
+    [offered],
+  );
+  const repositoryCount =
+    scan?.candidates.filter((candidate) => candidate.kind === 'git').length ??
+    0;
+
   return {
     scan: state,
     projects,
+    importable,
+    repositoryCount,
+    searched: scan !== null || failed,
     picked,
     adding,
     choosing: choosing || retrying,
@@ -575,13 +619,15 @@ export function useOnboardingProjects(
       if (adding === null) setAttempt((value) => value + 1);
     },
     chooseFolder,
-    finish: (): OnboardingFinish => {
+    finish: (only): OnboardingFinish => {
       // The agents step, always passed on the way to Done, shows the
       // account row and its AI Credits offer (as the first-run page does).
       visit.markCreditsOffered();
       return {
         scan,
-        picked: offered.filter((candidate) => picked.has(candidate.id)),
+        picked: offered.filter((candidate) =>
+          only === undefined ? picked.has(candidate.id) : candidate.id === only,
+        ),
         colors: colors.current,
         scanState,
         connections,

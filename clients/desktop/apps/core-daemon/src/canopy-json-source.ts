@@ -1,16 +1,23 @@
-import { readFile } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
+import { basename } from 'node:path';
 import type { CanopyJsonSourcePort } from '@canopy/core-runtime/node/script/canopy-json-port';
 import type { W5CanopyJsonWritePort } from '@canopy/core-runtime/node/w5/workspace-metadata/type-convert';
+import {
+  readRegularFileIfPresent,
+  writeRegularFile,
+} from '@canopy/core-runtime/node/workspace/regular-file-io';
 import {
   createWorkspaceConfigNormalizer,
   type WorkspaceConfigNormalizer,
 } from '@canopy/core-runtime/node/workspace/workspace-config-normalizer';
 import {
   findExistingProjectConfigFile,
+  getCanopyJsonPath,
   getProjectConfigFileCandidates,
   isChatTabPluginSelections,
   normalizeHookInputMap,
   normalizePluginSelections,
+  parseCanopyJson,
   readCanopyJson,
   validateCanopyJson,
   writeCanopyJson,
@@ -22,6 +29,15 @@ function isMissingFile(error: unknown): boolean {
     error !== null &&
     'code' in error &&
     error.code === 'ENOENT'
+  );
+}
+
+function isLinkLoop(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    error.code === 'ELOOP'
   );
 }
 
@@ -101,5 +117,51 @@ export const desktopSharedCanopyJsonWriter: W5CanopyJsonWritePort = {
   },
   async write(repoPath, file) {
     await writeCanopyJson(repoPath, validateCanopyJson(file, repoPath));
+  },
+};
+
+/** The brand's project config file name at `root` (CAN-9604), for repair's messages (CAN-10303). */
+export function desktopSharedConfigFileName(root: string): string {
+  return basename(getCanopyJsonPath(root));
+}
+
+/** The file the shared writer writes at `root`: its existing candidate, else the primary name (CAN-10303). */
+async function desktopSharedConfigWritePath(root: string): Promise<string> {
+  return (await findExistingProjectConfigFile(root)) ?? getCanopyJsonPath(root);
+}
+
+/**
+ * CAN-10303: the project config as the daemon's worktree repair reads and
+ * writes it in a worktree root or reference repository. Parsing, validation,
+ * the candidate's name and the link refusal are desktop-shared's, as
+ * `desktopSharedCanopyJsonWriter` has them. The file is opened once, without
+ * blocking, through regular-file-io: a FIFO, socket or device there, even
+ * one swapped in after the name was found, fails at once, and a read is
+ * bounded.
+ */
+export const daemonRepairProjectConfig: W5CanopyJsonWritePort = {
+  async read(root) {
+    const filePath = await findExistingProjectConfigFile(root);
+    if (filePath === null) return null;
+    const raw = await readRegularFileIfPresent(filePath);
+    return raw === null ? null : { ...parseCanopyJson(raw, filePath) };
+  },
+  async write(root, file) {
+    const filePath = await desktopSharedConfigWritePath(root);
+    const validated = validateCanopyJson(file, filePath);
+    await mkdir(root, { recursive: true });
+    try {
+      await writeRegularFile(
+        filePath,
+        `${JSON.stringify(validated, null, 2)}\n`,
+        { noFollow: true },
+      );
+    } catch (error) {
+      if (isLinkLoop(error))
+        throw new Error(
+          `Refusing to write project config through symbolic link: ${filePath}`,
+        );
+      throw error;
+    }
   },
 };

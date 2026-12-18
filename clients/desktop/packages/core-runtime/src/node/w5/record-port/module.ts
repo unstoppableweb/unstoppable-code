@@ -10,18 +10,15 @@ import {
   createW5RecordAuthority,
   type W5RecordAuthorityOptions,
 } from './authority';
+import { W5_RECORD_PORT_GRANTS } from './contract';
+
+export { W5_RECORD_PORT_GRANTS };
 
 /** The names a host binds to its interface lease (`leaseBoundOperations`). */
 export const W5_RECORD_PORT_OPERATIONS: readonly string[] = [
   ...Object.keys(CORE_WORKSPACE_RECORDS_QUERY_DEFINITIONS),
   ...Object.keys(CORE_WORKSPACE_RECORDS_INSTRUCTION_DEFINITIONS),
 ];
-
-/** The grants a W5 qualification host gives its trusted peers. */
-export const W5_RECORD_PORT_GRANTS = [
-  'core.workspaceRecords.read',
-  'core.workspaceRecords.write',
-] as const;
 
 /**
  * `core.workspaceRecords.*` over the daemon's W5 host (W6g, CAN-5498;

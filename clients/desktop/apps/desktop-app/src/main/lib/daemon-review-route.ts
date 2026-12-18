@@ -40,10 +40,10 @@ import { getWorkspaceType, isMultiRepoWorkspace } from './workspace-registry';
 import { listWorkspaceWorktreeRepoEntries } from './worktree-repo-entries';
 
 /**
- * A window's code review read on the daemon (CAN-8939). On macOS and Linux
- * main asks the daemon for `core.review.get` on the window's own session,
- * with the Git environment main's own reads run with, when every check
- * passes before any daemon contact:
+ * A window's code review read on the daemon (CAN-8939; Windows since
+ * CAN-10349). On every host main asks the daemon for `core.review.get` on
+ * the window's own session, with the Git environment main's own reads run
+ * with, when every check passes before any daemon contact:
  *
  * - the shared read-route guard finds this exact window's trusted caller and
  *   a registered single-repo or multi-repo worktree (the caller identity is
@@ -71,8 +71,8 @@ export const DAEMON_REVIEW_READ_PLATFORMS: Readonly<
   darwin: true,
   linux: true,
   // CAN-9905: Windows main is the proven peer of the daemon it spawned
-  // (CAN-5771 D19, #13001). Still in process there: READ_ROUTE_TABLE keeps
-  // core.review.get blocked on Windows until its CAN-4732 read qualification.
+  // (CAN-5771 D19, #13001). CAN-10349 qualified core.review.get on Windows in
+  // READ_ROUTE_TABLE, so Windows window reads go to the daemon too.
   win32: true,
 };
 

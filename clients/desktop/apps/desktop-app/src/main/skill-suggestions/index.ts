@@ -6,10 +6,10 @@ import {
   hasActiveChatTurns,
   subscribeChatSessionActivity,
 } from '@canopy/core-runtime/node/agent/session';
-import { skillShareNudgeState } from '../agents/skill-share-nudge-state';
 import { recordSkillSuggestionTelemetry } from '../lib/desktop-telemetry';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { getWorkspacesRootDir } from '../lib/paths';
+import { isChatStateConstructionAdmitted } from '../services/chat-state-construction-gate';
 import { readPreferencesFile } from '../lib/preferences-store';
 import {
   hasSuggestionsPreferences,
@@ -37,23 +37,23 @@ import {
   getFingerprintStore,
   turnMatchId,
 } from './fingerprint-store';
-import { memberOrganizationsNow, readMemberOrganizations } from './owners';
+import { readMemberOrganizations } from './owners';
 import { resolveTurnPartition } from './partition';
 import {
   buildTurnFingerprint,
   ChatChainCache,
   extendChatChain,
 } from './recording';
-import {
-  getSkillSuggestionsRegistry,
-  isOpenSuggestion,
-  purgeWorkspaceFromState,
-  resetForPreferenceOff,
-} from './registry';
+import type {
+  PendingSkillSuggestion,
+  ResolveSkillSuggestionRequest,
+  SkillSuggestion,
+  SkillSuggestionChangedEvent,
+} from '@canopy/desktop-shared/lib/skill-suggestions';
+import { skillSuggestionClient } from './daemon-client';
 import { runScanPass } from './scan';
 import { SkillSuggestionScheduler } from './scheduler';
-import { SkillSuggestionSurfacingState } from './surfacing-state';
-import { TimeSlicer } from './time-slicer';
+import { TimeSlicer } from '@canopy/core-runtime/node/catalog/skill-suggestions/time-slicer';
 import {
   skillSuggestionTurnRecorder,
   type RecordedTurn,
@@ -66,23 +66,36 @@ import {
  * consolidation scheduler.
  */
 const store = getFingerprintStore();
-const registry = getSkillSuggestionsRegistry();
 const chainCache = new ChatChainCache(store);
 
-export const skillSuggestionSurfacing = new SkillSuggestionSurfacingState({
-  registry,
-  isEnabled: isSkillSuggestionsEnabled,
-  now: Date.now,
-  isShareNudgePending: (origin): boolean =>
-    skillShareNudgeState.hasPending(origin),
-  memberOrganizations: memberOrganizationsNow,
-  onAction: (action, occurrenceCount): void =>
-    recordSkillSuggestionTelemetry({ action, occurrenceCount }),
-});
+/** Main's windows reach the daemon-held suggestions through this. */
+export const skillSuggestionSurfacing = {
+  subscribe: (
+    listener: (event: SkillSuggestionChangedEvent) => void,
+  ): (() => void) => skillSuggestionClient.subscribe(listener),
+  getPending: (
+    origin: SkillSuggestionOrigin,
+    windowId: number,
+  ): Promise<PendingSkillSuggestion | null> =>
+    skillSuggestionClient.getPending(origin, windowId),
+  list: (): Promise<SkillSuggestion[]> => skillSuggestionClient.list(),
+  async resolve(
+    request: ResolveSkillSuggestionRequest,
+    windowId: number,
+  ): Promise<boolean> {
+    const { resolved, action } = await skillSuggestionClient.resolve(
+      request,
+      windowId,
+    );
+    if (action) recordSkillSuggestionTelemetry(action);
+    return resolved;
+  },
+};
 
 /** Records a completed eligible turn, then checks it against open suggestions. */
 export async function handleRecordedTurn(turn: RecordedTurn): Promise<void> {
   const revision = suggestionsGateRevision('skill-suggestion');
+  const epoch = skillSuggestionClient.epoch();
   if (!isSkillSuggestionsEnabled()) return;
   const partition = await resolveTurnPartition(turn);
   if (
@@ -132,7 +145,7 @@ export async function handleRecordedTurn(turn: RecordedTurn): Promise<void> {
     revision !== suggestionsGateRevision('skill-suggestion')
   )
     return;
-  await skillSuggestionSurfacing.matchTurn({
+  await skillSuggestionClient.matchTurn(epoch, {
     origin: {
       projectId: turn.projectId,
       worktreeId: turn.worktreeId,
@@ -197,12 +210,17 @@ const scheduler = new SkillSuggestionScheduler({
   hasBusySession: hasActiveChatTurns,
   subscribeActivity: subscribeChatSessionActivity,
   runPass: async ({ slicer }): Promise<void> => {
-    const before = await registry.read();
+    // CAN-9909 Z-STRT: backfill and scans read chats through main's chat
+    // state, which it never builds once the daemon hosts chats.
+    if (!isChatStateConstructionAdmitted()) return;
+    // A deletion whose purge never reached the daemon is caught up too.
+    await skillSuggestionClient.purgeMissingWorkspaces();
+    const before = await skillSuggestionClient.readScanState();
     const waiveMinimum = !before.backfill.done;
     if (!before.backfill.done) {
       const result = await runBackfill({
         store,
-        registry,
+        state: skillSuggestionClient,
         slicer,
         now: Date.now,
         isAllowed: isSkillSuggestionScanEnabled,
@@ -214,7 +232,7 @@ const scheduler = new SkillSuggestionScheduler({
     await runScanPass(
       {
         store,
-        registry,
+        state: skillSuggestionClient,
         slicer,
         now: Date.now,
         isAllowed: isSkillSuggestionScanEnabled,
@@ -230,7 +248,6 @@ const scheduler = new SkillSuggestionScheduler({
             outcome,
             candidateCount,
           }),
-        notifyChanged: () => skillSuggestionSurfacing.notifyChanged(),
       },
       { waiveMinimum },
     );
@@ -262,7 +279,7 @@ function installE2eBackfillProbe(): void {
         try {
           const backfill = await runBackfill({
             store,
-            registry,
+            state: skillSuggestionClient,
             slicer,
             now: Date.now,
             isAllowed: isSkillSuggestionsEnabled,
@@ -277,7 +294,7 @@ function installE2eBackfillProbe(): void {
               ? await runScanPass(
                   {
                     store,
-                    registry,
+                    state: skillSuggestionClient,
                     slicer,
                     now: Date.now,
                     isAllowed: isSkillSuggestionsEnabled,
@@ -298,8 +315,6 @@ function installE2eBackfillProbe(): void {
                       scannedPartitions += 1;
                       candidateCount += count;
                     },
-                    notifyChanged: () =>
-                      skillSuggestionSurfacing.notifyChanged(),
                   },
                   { waiveMinimum: true },
                 )
@@ -329,12 +344,12 @@ function installE2eBackfillProbe(): void {
 
 async function purgeForPreferenceOff(): Promise<void> {
   // A failed fingerprint delete never keeps open suggestions on disk.
+  // The daemon resets its state and tells open lists.
   const [cleared, reset] = await Promise.allSettled([
     store.clear(),
-    registry.update((draft) => resetForPreferenceOff(draft)),
+    skillSuggestionClient.resetForPreferenceOff(),
   ]);
   chainCache.reset();
-  skillSuggestionSurfacing.notifyChanged();
   if (cleared.status === 'rejected') throw cleared.reason;
   if (reset.status === 'rejected') throw reset.reason;
 }
@@ -349,40 +364,19 @@ export interface SkillSuggestionWorkspacePurge {
 export async function purgeSkillSuggestionsForWorkspace(
   workspaceId: string,
 ): Promise<SkillSuggestionWorkspacePurge> {
-  let suggestionsRemoved = 0;
-  let matchesRemoved = 0;
-  let closedIds: string[] = [];
-  // A failed fingerprint purge never keeps the workspace's suggestions.
+  // A failed fingerprint purge never keeps the workspace's suggestions; the
+  // daemon drops their banners and tells open lists.
   const [rows, purged] = await Promise.allSettled([
     store.purgeWorkspace(workspaceId),
-    registry.update((draft) => {
-      const openIds = (): string[] =>
-        draft.suggestions
-          .filter((entry) => isOpenSuggestion(entry))
-          .map((entry) => entry.id);
-      const before = openIds();
-      const result = purgeWorkspaceFromState(draft, workspaceId, Date.now());
-      const after = new Set(openIds());
-      // Removed or expired suggestions lose their banners and snapshots.
-      closedIds = before.filter((id) => !after.has(id));
-      suggestionsRemoved = result.suggestionsRemoved;
-      matchesRemoved = result.matchesRemoved;
-      return result.suggestionsRemoved + result.matchesRemoved > 0
-        ? true
-        : false;
-    }),
+    skillSuggestionClient.purgeWorkspace(workspaceId),
   ]);
   chainCache.reset();
-  if (purged.status === 'fulfilled' && purged.value !== false) {
-    skillSuggestionSurfacing.dropPendingForSuggestions(closedIds);
-    skillSuggestionSurfacing.notifyChanged();
-  }
   if (rows.status === 'rejected') throw rows.reason;
   if (purged.status === 'rejected') throw purged.reason;
   return {
     fingerprintRowsRemoved: rows.value,
-    suggestionsRemoved,
-    matchesRemoved,
+    suggestionsRemoved: purged.value.suggestionsRemoved,
+    matchesRemoved: purged.value.matchesRemoved,
   };
 }
 
@@ -391,13 +385,13 @@ const originKey = (origin: SkillSuggestionOrigin): string =>
 
 /** A disposed chat session drops its pending banner, as the share nudge does. */
 function clearDisposedSessions(): void {
-  const pending = skillSuggestionSurfacing.pendingOrigins();
+  const pending = skillSuggestionClient.pendingOrigins();
   if (pending.length === 0) return;
   const live = new Set(
     getAllActiveSessionInfos().map((info) => originKey(info)),
   );
   for (const origin of pending) {
-    if (!live.has(originKey(origin))) skillSuggestionSurfacing.clear(origin);
+    if (!live.has(originKey(origin))) skillSuggestionClient.clear(origin);
   }
 }
 
@@ -415,8 +409,8 @@ export function startSkillSuggestions(): void {
     onSkillSuggestionsGateChanged((change) => {
       if (!change.enabled) {
         skillSuggestionTurnRecorder.dropOpenTurns();
+        // The daemon client moved the gate epoch: pending banners drop.
         scheduler.cancelInFlight();
-        skillSuggestionSurfacing.clearAll();
       }
       if (
         change.cause === 'preference' &&
@@ -433,6 +427,19 @@ export function startSkillSuggestions(): void {
     }),
   );
   stopFns.push(subscribeChatSessionActivity(clearDisposedSessions));
+  // A banner the daemon surfaced (or kept across a reconnect) after its
+  // chat's session ended reaches main as an event: it is cleared then.
+  stopFns.push(skillSuggestionClient.subscribe(clearDisposedSessions));
+  // Deletions whose purge never reached the daemon (an outage, then a
+  // quit) are caught up at start, whatever the gate, before any other call.
+  void skillSuggestionClient
+    .purgeMissingWorkspaces()
+    .catch((error: unknown) =>
+      logMainProcessWarn(
+        '[skill-suggestions] workspace catch-up failed',
+        error,
+      ),
+    );
   scheduler.start();
   stopFns.push(() => scheduler.stop());
   installE2eBackfillProbe();

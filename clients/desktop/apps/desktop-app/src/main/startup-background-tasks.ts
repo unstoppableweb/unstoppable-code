@@ -31,6 +31,7 @@ import {
 import { reconcileSummaryPublications } from './ledger/summary-reconciliation';
 import { WORKSPACE_TEMPLATE_SHARE_LABEL } from '@canopy/protocol';
 import type * as StartupStreamRepairModule from './agents/delegation/startup-stream-repair';
+import { isChatStateConstructionAdmitted } from './services/chat-state-construction-gate';
 
 const STARTUP_BACKGROUND_TASK_DELAY_MS = 5000;
 const STARTUP_BACKGROUND_INTERACTION_IDLE_MS = 5000;
@@ -265,6 +266,8 @@ async function runStartupBackgroundTasks(
 export interface DeferredStartupLocalTasks {
   /** Host-supplied, since it needs Electron's Crashpad paths. */
   readonly runCrashDumpSweep?: () => Promise<void>;
+  /** CAN-10397: the role-off migration probe, once per app version. */
+  readonly runMigrationProbe?: () => Promise<void>;
 }
 
 export function scheduleDeferredStartupBackgroundTasks(
@@ -341,7 +344,10 @@ export function scheduleDeferredStartupBackgroundTasks(
         'startup:skill-plugin-refresh:gate-fired',
         { elapsedMs: elapsed, idleForMs: idleFor },
       );
-      if (runStreamRepair) runStartupStreamRepair();
+      // CAN-9909 Z-STRT: main's repair writes main's chat state, which it
+      // never builds once the daemon hosts chats.
+      if (runStreamRepair && isChatStateConstructionAdmitted())
+        runStartupStreamRepair();
       if (!runOrdinaryTasks) return;
       void enqueueStartupLocalMemoryImportBatch().catch(() => undefined);
       void sweepCodexMarketplaceStaging();
@@ -353,6 +359,7 @@ export function scheduleDeferredStartupBackgroundTasks(
       void reconcileLedgerScopes();
       reconcileManagedMarketplaceReceipts();
       void localTasks.runCrashDumpSweep?.().catch(() => undefined);
+      void localTasks.runMigrationProbe?.().catch(() => undefined);
       // On Windows, provider CLIs launched by the refreshes can spawn their
       // own visible shell grandchildren. Keep only those provider refreshes
       // user-initiated; the local memory import does not launch provider CLIs.

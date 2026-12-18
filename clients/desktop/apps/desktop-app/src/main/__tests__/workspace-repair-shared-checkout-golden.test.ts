@@ -924,6 +924,42 @@ describe('repair through workspace:repair-worktree, pinned before the move (CAN-
     }
   });
 
+  it("writes the project config from the settings' manifest members when the source has none", async () => {
+    const ws = 'repair-manifest';
+    seed(ws, ['a'], true);
+    const path = join(data, 'workspaces', ws, 'workspace.json');
+    const config = JSON.parse(readFileSync(path, 'utf8')) as {
+      repos: Record<string, unknown>[];
+    };
+    json(path, {
+      ...config,
+      repos: config.repos.map((member) =>
+        member.id === 'b'
+          ? {
+              ...member,
+              source: 'manifest',
+              manifestUrl: 'https://example.com/b.git',
+            }
+          : member,
+      ),
+    });
+    rmSync(join(root, `${ws}-source`, 'canopy.json'));
+    rmSync(join(rootOf(ws), 'canopy.json'));
+    rmSync(join(rootOf(ws), '.gitignore'));
+    writeFileSync(join(rootOf(ws), '.gitignore'), 'node_modules/\r\n');
+    await repairWith(ws, {});
+    expect(
+      JSON.parse(readFileSync(join(rootOf(ws), 'canopy.json'), 'utf8')),
+    ).toEqual({
+      version: 1,
+      repos: [{ id: 'b', name: 'b', url: 'https://example.com/b.git' }],
+    });
+    expect(readFileSync(join(rootOf(ws), '.gitignore'), 'utf8')).toBe(
+      'node_modules/\r\nrepos/\r\n',
+    );
+    expect(savedRow(ws)).toEqual(READY);
+  });
+
   it('refuses a project with no source repository and adds no member checkout', async () => {
     seed('no-source', ['a'], true);
     const path = join(data, 'workspaces', 'no-source', 'workspace.json');

@@ -8,12 +8,14 @@ import {
 } from '@canopy/core-runtime/node/agent/sign-in';
 import {
   createWorkerAgentProviderHandlers,
-  createWorkerAgentUsageLimitsHandlers,
   type WorkerAgentProviderHandlers,
   type WorkerAgentProviderHost,
+} from '@canopy/core-runtime/node/agent/providers/worker-agent-providers';
+import {
+  createWorkerAgentUsageLimitsHandlers,
   type WorkerAgentUsageLimitsHandlers,
   type WorkerAgentUsageLimitsHost,
-} from '@canopy/core-runtime/node/agent/providers';
+} from '@canopy/core-runtime/node/agent/providers/worker-agent-usage-limits';
 import {
   type SubagentExecutionWorker,
   type TurnControlWorker,

@@ -424,6 +424,7 @@ export function createCoreBotsAdapter(
               botModeIntroSeenAt: stored.botModeIntroSeenAt,
               resumeAfterUsageLimits: stored.resumeAfterUsageLimits,
               triggers: stored.triggers,
+              answersTelegram: stored.answersTelegram,
             };
           };
           return routeLocalWrite(context, inProcess, (r) =>
@@ -496,6 +497,9 @@ export function createCoreBotsAdapter(
               projectId: task.projectId,
               taskId: task.taskId,
               workAtOnce: normalizeBotWorkAtOnce(task.workAtOnce),
+              ...(task.firstMessage === undefined
+                ? {}
+                : { firstMessage: task.firstMessage }),
             })),
           };
         }),
@@ -777,6 +781,19 @@ export function createCoreBotsAdapter(
                   return {
                     kind: 'resumeAfterUsageLimits',
                     resumeAfterUsageLimits: saved.resumeAfterUsageLimits,
+                  };
+                });
+              // CAN-10495: Answer Telegram messages; no settings_changed.
+              case 'answersTelegram':
+                return handleSettingsWriteRefusal(async () => {
+                  const saved = await getBotSettingsStore().update(
+                    botId,
+                    { answersTelegram: params.answersTelegram },
+                    { durable: true },
+                  );
+                  return {
+                    kind: 'answersTelegram',
+                    answersTelegram: saved.answersTelegram,
                   };
                 });
               // CAN-10216: one change to the Bot's triggers; no

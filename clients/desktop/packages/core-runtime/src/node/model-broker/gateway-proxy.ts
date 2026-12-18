@@ -34,8 +34,11 @@ import {
   AI_CREDITS_CORRELATION_HEADER,
   AI_CREDITS_GATEWAY_DELIVERY,
   AI_CREDITS_PROXY_ERROR_MARKER,
+  GATEWAY_REQUEST_TOO_LARGE_MESSAGE,
+  GATEWAY_REQUEST_TOO_LARGE_REASON,
   parseCanopyProxyError,
   type CanopyProxyError,
+  type CanopyProxyErrorReason,
 } from '@canopy/protocol';
 import {
   AI_CREDITS_ATTRIBUTION_WORKSPACE_HEADER,
@@ -56,6 +59,14 @@ export const CODEX_PROXY_ROUTE_UNAVAILABLE_MESSAGE =
   'AI Credits proxy route is no longer available.';
 
 const MAX_REQUEST_BYTES = 8 * 1024 * 1024;
+/**
+ * The status of the size refusal (CAN-10317). Not 413: the bundled Codex
+ * (0.177.1) retries a 413 or 422 five times, resending the same oversized
+ * history each time, and renders only the body's `message`, which drops the
+ * marker the notice needs. It sends a 400 once and keeps the whole marked
+ * body. Claude and OpenCode retry neither status.
+ */
+const REQUEST_TOO_LARGE_STATUS = 400;
 /**
  * Status the hosted proxy returns when no spendable ledger backs the request
  * (`noBillingSourceResponse`).
@@ -376,6 +387,7 @@ interface CodexGatewayRouteFields {
   inferenceAdapter?: GatewayInferenceAdapter;
   submittedBodies?: Set<string>;
   inferenceFailure?: OpenCodeGatewayInferenceFailure;
+  prepareRequest?: GatewayRequestPreparer;
   unlimitedRequestBody: boolean;
   onCredentialRejected?: (
     status: 401 | 403,
@@ -485,6 +497,30 @@ interface CodexGatewayRouteOptionsBase {
   }) => void;
 }
 
+/** What {@link CodexGatewayBaseRouteOptions.prepareRequest} decides for one request. */
+export type GatewayPreparedRequest =
+  | {
+      readonly kind: 'forward';
+      readonly body: Buffer;
+      /**
+       * This request's wait after an upstream 429, in place of the route's
+       * own; the request is prepared again once it ends.
+       */
+      readonly waitForQuotaRecovery?: (signal: AbortSignal) => Promise<void>;
+    }
+  | {
+      /** Answered here with this status and JSON body; nothing is sent. */
+      readonly kind: 'respond';
+      readonly status: number;
+      readonly body: string;
+    };
+
+export type GatewayRequestPreparer = (request: {
+  /** The allowed API path, such as `/v1/messages`. */
+  readonly path: string;
+  readonly body: Buffer;
+}) => Promise<GatewayPreparedRequest>;
+
 /**
  * A gateway that answers neither client protocol: each request is translated
  * to its API and its answer back, and the key goes in its own header.
@@ -501,6 +537,12 @@ interface CodexGatewayBaseRouteOptions extends CodexGatewayRouteOptionsBase {
   /** Organization and Personal gateways only; never a daemon route. */
   inferenceAdapter?: GatewayInferenceAdapter;
   waitForQuotaRecovery?: (signal: AbortSignal) => Promise<void>;
+  /**
+   * Called with each request's body once it is read, and again after a
+   * quota wait: rewrites the body or answers the request here instead of
+   * sending it upstream. A user-run upstream only, such as an account proxy.
+   */
+  prepareRequest?: GatewayRequestPreparer;
   inferencePolicy?: OpenCodeGatewayInferencePolicy;
   onCredentialRejected?: (
     status: 401 | 403,
@@ -519,6 +561,7 @@ interface CodexGatewayDaemonRouteOptions extends CodexGatewayRouteOptionsBase {
   inferencePolicy?: never;
   inferenceAdapter?: never;
   onCredentialRejected?: never;
+  prepareRequest?: never;
 }
 
 /** One daemon attempt's last check; `ready` means its lease is applied. */
@@ -730,6 +773,7 @@ function writeProxyError(
     attempts?: number;
     elapsedMs?: number;
     correlationId?: string;
+    reason?: CanopyProxyErrorReason;
   } = {},
 ): void {
   const correlationId = details.correlationId ?? randomUUID();
@@ -740,8 +784,8 @@ function writeProxyError(
   response.end(
     // Field order is load-bearing. Codex embeds this body inside
     // `unexpected status <code>: <body>` and truncates it, so the fields the UI
-    // cannot do without go first: the marker and `code` select the notice, and
-    // `correlation_id` is the only actionable detail the user is asked to
+    // cannot do without go first: the marker, `code` and any `reason` select
+    // the notice, and `correlation_id` is the only actionable detail the user is asked to
     // report — for `invalid_request` and `proxy_internal_error` it is the sole
     // action, and the notice hides both the id and the Copy button when it is
     // absent. `message`/`attempts`/`elapsed_ms` are diagnostic padding and are
@@ -750,6 +794,7 @@ function writeProxyError(
       error: {
         canopy_proxy: CANOPY_PROXY_MARKER,
         code,
+        ...(details.reason !== undefined ? { reason: details.reason } : {}),
         correlation_id: correlationId,
         message,
         ...(details.attempts !== undefined
@@ -852,7 +897,7 @@ function readBody(
         // pausing it) mid-upload can leave the client blocked on its own write
         // before it ever reads the response. The remaining bytes are bounded by
         // what the client already intended to send, and they are discarded.
-        reject(new RangeError('AI Credits request exceeded the size limit'));
+        reject(new RangeError('Gateway request exceeded the size limit'));
         return;
       }
       chunks.push(chunk);
@@ -1874,14 +1919,27 @@ export class CodexGatewayProxyService {
           kind: 'codex_gateway_proxy_failed',
           codexGatewayAttemptCount: 0,
           codexGatewayFailureCode: 'invalid_request',
+          codexGatewayRetryReason: GATEWAY_REQUEST_TOO_LARGE_REASON,
           codexGatewayCorrelationId: correlationId,
         });
+        // OpenCode's host rebuilds the turn's error from this evidence, so it
+        // carries the reason the relayed body does.
+        if (route.inferencePolicy)
+          route.inferenceFailure ??= {
+            status: REQUEST_TOO_LARGE_STATUS,
+            proxyFailure: {
+              code: 'invalid_request',
+              reason: GATEWAY_REQUEST_TOO_LARGE_REASON,
+              message: GATEWAY_REQUEST_TOO_LARGE_MESSAGE,
+              correlationId,
+            },
+          };
         writeProxyError(
           response,
-          413,
+          REQUEST_TOO_LARGE_STATUS,
           'invalid_request',
-          'AI Credits request exceeded the size limit.',
-          { correlationId },
+          GATEWAY_REQUEST_TOO_LARGE_MESSAGE,
+          { correlationId, reason: GATEWAY_REQUEST_TOO_LARGE_REASON },
         );
         return;
       }
@@ -1969,6 +2027,37 @@ export class CodexGatewayProxyService {
       } catch {
         // Invalid JSON is relayed unchanged and rejected by the upstream.
       }
+    }
+    // Kept as read, so a request prepared again after a quota wait starts
+    // from what the harness sent.
+    const preparableBody = body;
+    let requestQuotaWait: ((signal: AbortSignal) => Promise<void>) | undefined;
+    const respondPrepared = (
+      prepared: Extract<GatewayPreparedRequest, { kind: 'respond' }>,
+    ): void => {
+      if (tracking)
+        tracking.outcome = {
+          stage: 'before-dispatch',
+          status: prepared.status,
+        };
+      response.writeHead(prepared.status, {
+        'content-type': 'application/json',
+      });
+      response.end(prepared.body);
+    };
+    if (route.prepareRequest) {
+      const prepared = await route.prepareRequest({
+        path: apiPath,
+        body: preparableBody,
+      });
+      // The client may have left while the route was checked.
+      if (response.destroyed) return;
+      if (prepared.kind === 'respond') {
+        respondPrepared(prepared);
+        return;
+      }
+      body = Buffer.from(prepared.body);
+      requestQuotaWait = prepared.waitForQuotaRecovery;
     }
     if (route.submittedBodies) {
       // Native retries can follow an HTTP 200 containing a stream error. Keep
@@ -2179,7 +2268,7 @@ export class CodexGatewayProxyService {
         if (
           candidate.kind !== 'response' ||
           candidate.response.status !== 429 ||
-          !route.waitForQuotaRecovery ||
+          !(requestQuotaWait ?? route.waitForQuotaRecovery) ||
           isConcurrencyGuard(candidate.response) ||
           hasAmbiguousDelivery(candidate.response)
         ) {
@@ -2197,10 +2286,27 @@ export class CodexGatewayProxyService {
               route.quotaWaitController.signal,
             ])
           : abortController.signal;
-        await route.waitForQuotaRecovery(waitSignal);
+        const quotaWait = requestQuotaWait ?? route.waitForQuotaRecovery;
+        if (quotaWait) await quotaWait(waitSignal);
         waitSignal.throwIfAborted();
         if (this.routes.get(routeId) !== route)
           throw new Error('Proxy route was released.');
+        if (route.prepareRequest) {
+          // The route may have changed while it waited, such as a pinned
+          // account the user moved; the retry follows the current one.
+          const prepared = await route.prepareRequest({
+            path: apiPath,
+            body: preparableBody,
+          });
+          waitSignal.throwIfAborted();
+          if (prepared.kind === 'respond') {
+            completed = true;
+            respondPrepared(prepared);
+            return;
+          }
+          body = Buffer.from(prepared.body);
+          requestQuotaWait = prepared.waitForQuotaRecovery;
+        }
         const refreshed = resolveLegacyToken
           ? await resolveCloudAccountGatewayAuthorization(resolveLegacyToken)
           : null;

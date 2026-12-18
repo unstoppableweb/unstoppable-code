@@ -9,6 +9,7 @@ import {
   type RuntimeModule,
 } from '../../../kernel/runtime-profile-graph';
 import { CanopyOperationError } from '../../../runtime/errors';
+import { untilCallAborted } from '../../../runtime/until-call-aborted';
 
 type Phase = 'downloading' | 'verifying';
 interface Host {
@@ -87,7 +88,7 @@ export function createAntigravityRuntimeModule(host: Host): RuntimeModule {
     return download;
   }
 
-  async function cancel(id: string): Promise<boolean> {
+  async function cancel(id: string, signal?: AbortSignal): Promise<boolean> {
     const waiting = queued.get(id);
     if (waiting) {
       waiting.abort();
@@ -98,7 +99,9 @@ export function createAntigravityRuntimeModule(host: Host): RuntimeModule {
     if (!download || !detach) return false;
     if (id === download.origin) {
       download.controller.abort();
-      await download.done;
+      // The download is already aborted; an abandoned call stops waiting
+      // for it to wind down.
+      await (signal ? untilCallAborted(download.done, signal) : download.done);
     } else {
       download.waiters.delete(id);
       detach({ ...base, phase: download.phase, detached: true });
@@ -181,9 +184,10 @@ export function createAntigravityRuntimeModule(host: Host): RuntimeModule {
           { operationId },
           { signal },
         ) => install(operationId, signal),
-        'worker.agent.provider.antigravityRuntime.cancel': async ({
-          operationId,
-        }) => ({ cancelled: await cancel(operationId) }),
+        'worker.agent.provider.antigravityRuntime.cancel': async (
+          { operationId },
+          { signal },
+        ) => ({ cancelled: await cancel(operationId, signal) }),
       },
       streams: {
         'worker.agent.provider.antigravityRuntime.progress': (

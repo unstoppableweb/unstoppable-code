@@ -1,4 +1,5 @@
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
   BOT_PRIMARY_SCOPE_ID,
   isBotProjectId,
@@ -67,6 +68,7 @@ import { setStandaloneChatArchiveOverlayOpen } from './standaloneChatVisibility'
 import { getSidebarScopingContext } from '@/components/sidebar/useSidebarScopingContext';
 import { markStartPageSuppressed } from '@/lib/panels/start-page-suppression';
 import type { WorkspaceTemplateShareSummary } from '@canopy/protocol';
+import type { ProjectsLoadResult } from '@canopy/desktop-shared/workspace-read-revisions';
 import { isWebCoreScope } from '@/lib/chat-authority';
 import { webCoreCoworkProject } from '@/lib/cowork-directory';
 import { notifyWorktreeRemoved } from '@/lib/worktree-removal-listeners';
@@ -1771,8 +1773,45 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       }
 
       await window.api.chatProject.update(req);
+      let defaultPluginSelections = req.defaultPluginSelections;
       if (get().scopedWorkspaceId === null) {
-        await useProjectsStore.getState().loadProjects({ silent: true });
+        if (defaultPluginSelections === undefined) {
+          await useProjectsStore.getState().loadProjects({ silent: true });
+        } else {
+          // The daemon decides the stored selections (CAN-10263); show those,
+          // or the request when they can't be reread. `req.projectId` is a
+          // listed workspace id (`previousProject`), never a legacy one.
+          try {
+            // Use the answer that settled this load, not the store: a later
+            // stale reload can replace the row before this resumes.
+            const settled: { by?: ProjectsLoadResult } = {};
+            await useProjectsStore.getState().loadProjects({
+              silent: true,
+              requireSuccess: true,
+              onSettled: (result) => {
+                settled.by = result;
+              },
+            });
+            const settledBy = settled.by;
+            const decided = settledBy?.items.find(
+              (project) => project.id === req.projectId,
+            );
+            // A stale load or a load warning leaves the pre-save row.
+            if (
+              settledBy !== undefined &&
+              settledBy.stale !== true &&
+              !(settledBy.warnings ?? []).some(
+                (warning) => warning.workspaceId === req.projectId,
+              ) &&
+              decided?.type === 'cowork' &&
+              decided.defaultPluginSelections !== undefined
+            )
+              defaultPluginSelections = decided.defaultPluginSelections;
+          } catch (error) {
+            // The save itself landed; only its read-back failed.
+            reportClientAppError(error);
+          }
+        }
       }
 
       const nextProjects = sortChatProjects(
@@ -1781,8 +1820,8 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
             ? {
                 ...withStartPagePatch(project, req.startPage),
                 ...(req.name !== undefined ? { name: req.name.trim() } : {}),
-                ...(req.defaultPluginSelections !== undefined
-                  ? { defaultPluginSelections: req.defaultPluginSelections }
+                ...(defaultPluginSelections !== undefined
+                  ? { defaultPluginSelections }
                   : {}),
                 ...(req.color !== undefined ? { color: req.color } : {}),
                 ...(req.description !== undefined

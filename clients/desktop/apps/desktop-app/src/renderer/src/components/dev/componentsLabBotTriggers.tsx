@@ -1,4 +1,11 @@
-import { useMemo, useRef, useState, type JSX, type ReactNode } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type JSX,
+  type ReactNode,
+} from 'react';
 import type { SlackInterestListedTerm } from '@canopy/protocol/remote-control/slack-interest-terms';
 import { SlackInterestTermsPanel } from '@canopy/ui-app/orchestrator/SlackInterestTermsPanel';
 import type {
@@ -18,6 +25,7 @@ import {
 import {
   BotTriggersPanel,
   useLinearTriggerConnection,
+  type BotThisComputerSetupHost,
   type BotWebhookHost,
   type LinearConnectionPort,
   type LinearConnectionState,
@@ -105,6 +113,20 @@ const LINEAR_STATES: readonly {
     setUp: false,
   },
   {
+    id: 'not-finished',
+    label: 'didn’t finish in the browser',
+    state: { kind: 'not_connected' },
+    refusal: 'not_finished',
+    setUp: false,
+  },
+  {
+    id: 'set-up-disconnect-failed',
+    label: 'set up, disconnect failed',
+    state: { kind: 'ready', workspaceName: 'Acme', linkId: 'lab-link' },
+    refusal: 'disconnect_failed',
+    setUp: true,
+  },
+  {
     id: 'elsewhere',
     label: 'on another computer',
     state: { kind: 'elsewhere', computerName: 'Studio Mac' },
@@ -125,7 +147,7 @@ const LINEAR_STATES: readonly {
   {
     id: 'ready',
     label: 'ready',
-    state: { kind: 'ready', workspaceName: 'Acme' },
+    state: { kind: 'ready', workspaceName: 'Acme', linkId: 'lab-link' },
     setUp: false,
   },
   {
@@ -137,7 +159,7 @@ const LINEAR_STATES: readonly {
   {
     id: 'set-up-ready',
     label: 'set up and ready',
-    state: { kind: 'ready', workspaceName: 'Acme' },
+    state: { kind: 'ready', workspaceName: 'Acme', linkId: 'lab-link' },
     setUp: true,
   },
 ];
@@ -165,7 +187,10 @@ function useLabLinearConnection(
       starting: false,
       refusal,
       connect: (): void => setState({ kind: 'connecting' }),
+      cancel: (): void => setState({ kind: 'not_connected' }),
       retry: (): void => setState({ kind: 'not_connected' }),
+      disconnect: (): void => setState({ kind: 'not_connected' }),
+      disconnecting: false,
       labels: state.kind === 'ready' ? ['design', 'needs-design-review'] : [],
       ensureLabel: (label): void =>
         setEnsured((current) =>
@@ -234,6 +259,7 @@ function TriggersSample({
   refusal = null,
   botName = BOT_NAME,
   slack = null,
+  computerSetup,
 }: {
   readonly botId: string;
   readonly initial: BotTriggerSettings | null;
@@ -244,8 +270,30 @@ function TriggersSample({
   readonly refusal?: LinearConnectRefusal | null;
   readonly botName?: string;
   readonly slack?: ReactNode;
+  /** This computer isn't set up yet, and setting it up succeeds or fails. */
+  readonly computerSetup?: 'succeeds' | 'fails';
 }): JSX.Element {
   const [triggers, setTriggers] = useState(initial);
+  const [paired, setPaired] = useState(computerSetup === undefined);
+  // Lab only: a made-up setup that takes a moment; nothing leaves the lab.
+  const thisComputer = useMemo((): BotThisComputerSetupHost | undefined => {
+    if (computerSetup === undefined) return undefined;
+    return {
+      appName: 'Unstoppable Code',
+      allowsUpdates: true,
+      run: () =>
+        new Promise((resolve) => {
+          window.setTimeout(() => {
+            if (computerSetup === 'fails') {
+              resolve({ ok: false, reason: 'hosted_pairing_busy' });
+              return;
+            }
+            setPaired(true);
+            resolve({ ok: true });
+          }, 800);
+        }),
+    };
+  }, [computerSetup]);
   const { linear, ensured } = useLabLinearConnection(linearState, refusal);
   const [urls, setUrls] = useState(0);
   const change = (next: BotTriggerChange): void =>
@@ -265,6 +313,7 @@ function TriggersSample({
       change({ op: 'setWebhookId', webhookId: `lab-${urls + 1}` });
     },
     remove: (): void => change({ op: 'remove', source: 'webhook' }),
+    needsComputerSetup: !paired,
   };
   return (
     <div className="w-full max-w-xl">
@@ -286,11 +335,11 @@ function TriggersSample({
         onChange={change}
         hasPinnedProjects
         repositories={['canopy', 'canopy-docs']}
-        linearAppUser="Unstoppable"
         {...(linear === undefined
           ? { linearLabels: ['design', 'needs-design-review'] }
           : { linear })}
         webhook={webhook}
+        {...(thisComputer === undefined ? {} : { thisComputer })}
         slack={slack}
         testIdPrefix={`lab-${botId}`}
       />
@@ -339,16 +388,37 @@ function LiveLinearSample(): JSX.Element {
     unavailableReason: null,
     links: [],
     computers: LAB_COMPUTERS,
+    connectPending: false,
   });
+  // A cloud slower than the tab's 3-second poll, as staging was (CAN-10457).
+  const [slow, setSlow] = useState(false);
+  const slowRef = useRef(slow);
+  useEffect(() => {
+    slowRef.current = slow;
+  }, [slow]);
   const port = useMemo<LinearConnectionPort>(
     () => ({
-      readLinks: (): Promise<AccountLinearLinks> =>
-        Promise.resolve(cloud.current),
-      startLink: (): Promise<AccountLinearLinkStartResult> =>
-        Promise.resolve({
+      readLinks: (): Promise<AccountLinearLinks> => {
+        // The answer is what the cloud held when the read was sent.
+        const answer = cloud.current;
+        return new Promise((resolve) =>
+          window.setTimeout(() => resolve(answer), slowRef.current ? 5000 : 0),
+        );
+      },
+      startLink: (): Promise<AccountLinearLinkStartResult> => {
+        cloud.current = { ...cloud.current, connectPending: true };
+        return Promise.resolve({
           ok: true,
           authorizeUrl: 'https://linear.app/oauth/authorize',
-        }),
+        });
+      },
+      removeLink: (linkId: string): Promise<unknown> => {
+        cloud.current = {
+          ...cloud.current,
+          links: cloud.current.links.filter((link) => link.linkId !== linkId),
+        };
+        return Promise.resolve({ ok: true });
+      },
       readLabels: (): Promise<AccountLinearLabels> =>
         Promise.resolve({ labels: ['design'] }),
       ensureLabel: (): Promise<unknown> => Promise.resolve({ ok: true }),
@@ -363,9 +433,10 @@ function LiveLinearSample(): JSX.Element {
   const [triggers, setTriggers] = useState<BotTriggerSettings | null>(
     EMPTY_BOT_TRIGGER_SETTINGS,
   );
+  // Each answer ends the browser step, as the callback does; the tab
+  // finds it by its own reads (no focus event), as after a real approval.
   const answer = (links: AccountLinearLinks['links']): void => {
-    cloud.current = { ...cloud.current, links };
-    window.dispatchEvent(new Event('focus'));
+    cloud.current = { ...cloud.current, links, connectPending: false };
   };
   return (
     <div className="w-full max-w-xl">
@@ -394,9 +465,17 @@ function LiveLinearSample(): JSX.Element {
           size="compact"
           variant="ghost"
           onClick={(): void => answer([])}
-          data-testid="lab-linear-live-disconnected"
+          data-testid="lab-linear-live-cancelled"
         >
-          Disconnected
+          Cancelled in the browser
+        </Button>
+        <Button
+          size="compact"
+          variant="ghost"
+          onClick={(): void => setSlow((now) => !now)}
+          data-testid="lab-linear-live-slow"
+        >
+          {slow ? 'Fast cloud' : 'Slow cloud (5 s reads)'}
         </Button>
       </div>
       <BotTriggersPanel
@@ -413,7 +492,6 @@ function LiveLinearSample(): JSX.Element {
         }
         hasPinnedProjects
         repositories={['canopy']}
-        linearAppUser="Unstoppable"
         linear={linear}
         testIdPrefix="lab-lab-linear-live"
       />
@@ -484,6 +562,30 @@ export function BotTriggersSpecimen(): JSX.Element {
           />
         </SpecimenCell>
       ))}
+      <SpecimenCell label="This computer not set up: setup succeeds (CAN-10271)">
+        <TriggersSample
+          botId="lab-computer-setup-ok"
+          initial={EMPTY_BOT_TRIGGER_SETTINGS}
+          linearState={{ kind: 'not_paired' }}
+          computerSetup="succeeds"
+        />
+      </SpecimenCell>
+      <SpecimenCell label="This computer not set up: setup fails">
+        <TriggersSample
+          botId="lab-computer-setup-fails"
+          initial={EMPTY_BOT_TRIGGER_SETTINGS}
+          linearState={{ kind: 'not_paired' }}
+          computerSetup="fails"
+        />
+      </SpecimenCell>
+      <SpecimenCell label="Linear set up, this computer not set up">
+        <TriggersSample
+          botId="lab-computer-setup-linear-on"
+          initial={LINEAR_SET_UP}
+          linearState={{ kind: 'not_paired' }}
+          computerSetup="succeeds"
+        />
+      </SpecimenCell>
       <SpecimenCell label="Linear: live connection over an in-memory cloud">
         <LiveLinearSample />
       </SpecimenCell>
@@ -491,7 +593,11 @@ export function BotTriggersSpecimen(): JSX.Element {
         <TriggersSample
           botId="lab-linear-shared-handle"
           initial={LINEAR_SET_UP}
-          linearState={{ kind: 'ready', workspaceName: 'Acme' }}
+          linearState={{
+            kind: 'ready',
+            workspaceName: 'Acme',
+            linkId: 'lab-link',
+          }}
           botName="🎨 ✨"
         />
       </SpecimenCell>

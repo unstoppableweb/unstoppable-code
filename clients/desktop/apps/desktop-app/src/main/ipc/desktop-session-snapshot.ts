@@ -5,7 +5,7 @@ import { subscribeChatSessionActivity } from '@canopy/core-runtime/node/agent/se
 import { subscribePipelineLifecycleTransitions } from '../pipelines/pipeline-execution-event-broadcaster';
 import { subscribeToActiveCountChange } from '../pipelines/pipeline-execution-registry';
 import { buildDesktopSessionSnapshot } from '../services/desktop-session-snapshot-service';
-import { getChatStateService } from '../services/chat-state-service';
+import { getAdmittedChatStateService } from '../services/chat-state-service';
 import {
   requestDesktopSessionSnapshotInvalidation,
   staleSnapshotOnRunningTurnChange,
@@ -66,10 +66,13 @@ export function registerDesktopSessionSnapshotHandlers(
   });
   // A Cowork chat's summary names its running turn (CAN-10289); the turn
   // state can name it after the session activity above was published.
+  // Main's turn state only: a full agent host flip builds no service here
+  // (CAN-9909 G3), and its session activity above still stales the snapshot.
   unsubscribeRunningTurn?.();
-  unsubscribeRunningTurn = staleSnapshotOnRunningTurnChange(
-    getChatStateService(),
-  );
+  const chatState = getAdmittedChatStateService();
+  unsubscribeRunningTurn = chatState
+    ? staleSnapshotOnRunningTurnChange(chatState)
+    : null;
   // Mark the snapshot stale when workflows start, pause, resume, or finish so
   // paired computers refresh each task's live pipelineStatus badge.
   unsubscribePipelineLifecycle?.();

@@ -118,6 +118,7 @@ export const DEFAULT_DOMAIN_PREFERENCES: DomainPreferencesData = {
   branchNamingInstructions: '',
   globalInstructions: createEmptyGlobalInstructionsConfig(),
   pipelineAdvisorEnabled: true,
+  pipelineAdvisorAutomaticRuns: 'all',
   slackOrchestratorRequestsEnabled: false,
   messagingChannelRequestsEnabled: {},
   orgMemoryInjectionEnabled: true,

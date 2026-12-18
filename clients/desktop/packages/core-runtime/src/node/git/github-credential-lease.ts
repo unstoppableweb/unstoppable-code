@@ -35,6 +35,11 @@ export type GitHubCredentialResolution =
       readonly kind: 'available';
       /** Owned by the recipient, which must zero it. */
       readonly material: Uint8Array;
+      /**
+       * The legacy generation the vault authority checked this copy against;
+       * absent where none binds it (owned custody, or another source).
+       */
+      readonly legacyGeneration?: string;
       /** Runs synchronously inside the authority's serialized admission. */
       admit<T>(use: () => T): Promise<GitHubCredentialUse<T>>;
     }
@@ -63,6 +68,7 @@ export interface GitHubCredentialAudience {
     | 'core.pullRequest.list'
     | 'core.pullRequest.mergeQueue.get'
     | 'core.pullRequest.referencePreview.read'
+    | 'core.pullRequest.poller.poll'
     | 'core.pullRequest.create'
     | 'core.pullRequest.update'
     | 'core.pullRequest.merge'
@@ -134,8 +140,12 @@ function validPurpose(request: GitHubCredentialLeaseRequest): boolean {
         operation === 'worker.git.fetch' || operation === 'worker.git.pull'
       );
     case 'github-api':
-    case 'github-api-write':
       return !operation.startsWith('worker.git.');
+    case 'github-api-write':
+      return (
+        !operation.startsWith('worker.git.') &&
+        operation !== 'core.pullRequest.poller.poll'
+      );
     default:
       return false;
   }

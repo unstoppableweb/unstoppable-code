@@ -70,6 +70,7 @@ import {
   type ManagedDelegationLifetimeLimitResult,
   type ManagedDelegationLifetimeOwner,
 } from '@canopy/core-runtime/node/agent/delegation-actor/actor-policy';
+import { GuardedDelegationStorage } from '@canopy/core-runtime/node/agent/delegation-actor/run-storage';
 import type { DelegationLifetimePolicy } from '@canopy/desktop-shared/node/delegation/broker';
 import { stat } from 'node:fs/promises';
 import {
@@ -941,7 +942,7 @@ export async function repairStartupStreamScope(
     const broker = new AgentDelegationBroker({
       repairOnly: true,
       // Repair never replaces a record that changed since its scan read.
-      storage: new FileDelegationStorage(runsDirectory, {
+      storage: new GuardedDelegationStorage(runsDirectory, 'electron_main', {
         create: false,
         guardReplace: true,
         // The repair reads the runs directory discovery identified; a
@@ -1106,7 +1107,10 @@ async function actorFor(
         broker.extendCapabilityGrant(request),
     });
     const childMessages = new ManagedChildMessageInbox(() => broker);
-    const fileStorage = new FileDelegationStorage(path.join(directory, 'runs'));
+    const fileStorage = new GuardedDelegationStorage(
+      path.join(directory, 'runs'),
+      'electron_main',
+    );
     // The broker remains the only writer. Readers observe a new record only
     // after its durable commit, never by reparsing the whole runs directory
     // for each completion (a worktree can retain hundreds of large records).
@@ -1768,14 +1772,16 @@ async function actorFor(
     const [
       { migrateDelegateWatchersToNotices },
       { getAppAdvisorWatcherService },
-      { resolveBotEffectTarget, runSystemMaintenanceEffect },
+      botEffects,
     ] = await Promise.all([
       import('./notice-migration'),
       loadAppAdvisorWatchers(),
       loadBotEffectAdmission(),
     ]);
     const watcherService = getAppAdvisorWatcherService();
-    const maintenance = resolveBotEffectTarget({ kind: 'system_maintenance' });
+    const maintenance = botEffects.resolveBotEffectTarget({
+      kind: 'system_maintenance',
+    });
     const records = await Promise.all(
       Array.from(noticeRecords.values()).map(async (record) => {
         const base = {
@@ -1804,7 +1810,7 @@ async function actorFor(
             worktreeId: options.worktreeId,
           }),
         remove: (ids) =>
-          runSystemMaintenanceEffect(maintenance.target, () =>
+          botEffects.runSystemMaintenanceEffect(maintenance.target, () =>
             watcherService.removeLegacyDelegateWatchers(ids, {
               maintenance: maintenance.target,
             }),

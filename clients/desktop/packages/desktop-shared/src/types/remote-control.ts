@@ -1,6 +1,8 @@
 import type { DeviceKind, DevicePlatform } from '@canopy/protocol/device-relay';
-import type { MessagingChannelId } from '@canopy/protocol/messaging-channels';
-import type { MessagingThisComputerSetupFailure as ProtocolMessagingThisComputerSetupFailure } from '@canopy/protocol/messaging-channels/desktop-setup';
+import type {
+  MessagingDesktopSetupTarget,
+  MessagingThisComputerSetupFailure as ProtocolMessagingThisComputerSetupFailure,
+} from '@canopy/protocol/messaging-channels/desktop-setup';
 import type { CloudProjectBinding } from '@canopy/protocol/memory-sync';
 import type { RemoteHostUpdateStatus } from '@canopy/protocol/remote-control';
 
@@ -392,10 +394,12 @@ export interface RemoteControlApi {
    * incoming, pairs this computer for agents with no prompt when it isn't
    * yet (or repairs it), and resolves its agent remote id. Runs one at a
    * time with Connect Slack; a second call for the same channel joins it.
-   * Never throws for a refusal; resolves to its reason.
+   * Never throws for a refusal; resolves to its reason. `bot-triggers`
+   * (CAN-10271) pairs and turns on Allow incoming without listening for any
+   * channel.
    */
   prepareThisComputerForMessaging(
-    channel: MessagingChannelId,
+    channel: MessagingDesktopSetupTarget,
   ): Promise<MessagingThisComputerSetupResult>;
 }
 

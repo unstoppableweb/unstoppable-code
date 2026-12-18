@@ -144,7 +144,10 @@ async function signedInAccountId(): Promise<string | null> {
 
 let availability: CloudSpeechAvailability | null = null;
 
-/** The one availability check main and the Voice tab share. */
+/**
+ * Main's session-start check. The Voice tab asks core-daemon instead
+ * (CAN-9909), whose available answer warms this one.
+ */
 export function cloudSpeechAvailability(): CloudSpeechAvailability {
   availability ??= new CloudSpeechAvailability({
     accountId: signedInAccountId,
@@ -164,6 +167,30 @@ export function cloudSpeechAvailability(): CloudSpeechAvailability {
   return availability;
 }
 
+/** Core-daemon's last available answer, until an account change. */
+let warmed: { readonly accountId: string; readonly at: number } | null = null;
+let unwarmOnChange: (() => void) | null = null;
+
+/**
+ * Warms the session-start check with core-daemon's available answer for
+ * `identity`, so Read Aloud and Preview start paid after the Voice tab's
+ * check. Only for the account main holds in memory; reads no credential.
+ */
+export function warmCloudSpeechAvailability(
+  identity: string,
+  available: boolean,
+): void {
+  if (peekCanopyCloudAccountId() !== identity) return;
+  if (!available) {
+    warmed = null;
+    return;
+  }
+  unwarmOnChange ??= subscribeCanopyCloudAccountChanges(() => {
+    warmed = null;
+  });
+  warmed = { accountId: identity, at: Date.now() };
+}
+
 /**
  * The cloud voice config a session starts with, or null for the local
  * voice: the preference chooses a cloud model and it is available. A cold
@@ -175,9 +202,13 @@ export async function effectiveCloudTts(
 ): Promise<CloudTtsConfig | null> {
   const wanted = preferences.voiceSpeechModel;
   if (wanted === undefined || wanted === 'local') return null;
-  const available = await cloudSpeechAvailability().availableWithin(
-    CLOUD_SPEECH_START_WAIT_MS,
-  );
+  const available =
+    (warmed !== null &&
+      warmed.accountId === peekCanopyCloudAccountId() &&
+      Date.now() - warmed.at < 60_000) ||
+    (await cloudSpeechAvailability().availableWithin(
+      CLOUD_SPEECH_START_WAIT_MS,
+    ));
   return cloudTtsConfig(preferences, available, local);
 }
 

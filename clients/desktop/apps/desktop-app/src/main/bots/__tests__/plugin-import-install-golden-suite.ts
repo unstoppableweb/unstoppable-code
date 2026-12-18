@@ -768,5 +768,406 @@ export function registerPluginImportInstallSuite(): void {
         rmSync(dir, { recursive: true, force: true });
       }
     });
+
+    it("only main's own windows refuse core.catalog.plugin.install on a pre-send outage", async () => {
+      const { CORE_CATALOG_SOURCE_INSTRUCTION_DEFINITIONS } =
+        await import('@canopy/protocol/canopy-core');
+      const { withDaemonCatalogPluginInstall } =
+        await import('../../canopy-runtime/daemon-catalog-plugin-install-route');
+      type Install = ReturnType<typeof withDaemonCatalogPluginInstall>;
+      type Context = Parameters<Install>[1];
+      const shape = (
+        principalId: string,
+        clientInstanceId: string,
+      ): {
+        principalId: string;
+        clientInstanceId: string;
+        authorityId: string;
+        interfaceKind: string;
+        grants: never[];
+      } => ({
+        principalId,
+        clientInstanceId,
+        authorityId: 'local-desktop',
+        interfaceKind: 'desktop',
+        grants: [],
+      });
+      const callers = {
+        window: shape('local-desktop-user', 'electron-web-contents:1'),
+        relay: shape('local-desktop-renderer:main', 'renderer-relay:main'),
+        remoteControl: shape('remote-device:controller', 'remote-bridge:7'),
+        agent: {
+          ...shape('local-desktop-user', 'agent-chat-send'),
+          interfaceKind: 'mcp',
+        },
+      };
+      type Caller = keyof typeof callers;
+      const contextOf = (name: Caller, key: string): Context =>
+        ({
+          requestId: key,
+          caller: callers[name],
+          metadata: {},
+          signal: new AbortController().signal,
+        }) as unknown as Context;
+
+      // The adapter's predicate (core-catalog-adapter.ts failClosed).
+      const { isDaemonRoutableCaller } =
+        await import('../../canopy-runtime/daemon-routable-caller');
+      const failClosed = (context: Context): boolean =>
+        isDaemonRoutableCaller(context.caller);
+      expect(
+        (Object.keys(callers) as Caller[]).map((name) =>
+          failClosed(contextOf(name, name)),
+        ),
+      ).toEqual([true, true, false, false]);
+
+      // The adapter's alias end to end, over main's real handler and a real
+      // ledger, with a host whose first lookup misses and whose next lookups
+      // find an installable entry. A window's miss answers the typed not found
+      // with that one lookup and no install, even though main's handler would
+      // have found it on its own lookup; a key main already recorded replays.
+      const { mkdtempSync, rmSync } = await import('node:fs');
+      const { tmpdir } = await import('node:os');
+      const path = await import('node:path');
+      const { OperationService } =
+        await import('@canopy/core-runtime/node/operations');
+      const { OperationLedger } =
+        await import('@canopy/core-runtime/node/operations/ledger');
+      const { CatalogMutationRuns, createCoreCatalogHandlers } =
+        await import('@canopy/core-runtime/node/catalog');
+      const { catalogPluginInstallAlias } =
+        await import('../../canopy-runtime/daemon-catalog-plugin-install-route');
+      const dir = mkdtempSync(path.join(tmpdir(), 'can9913-plugin-install-'));
+      const operations = new OperationService({
+        openLedger: (): ReturnType<typeof OperationLedger.open> =>
+          OperationLedger.open(path.join(dir, 'operations.sqlite')),
+      });
+      try {
+        const calls = { find: 0, install: 0, send: 0 };
+        let missNext = 0;
+        const host = {
+          findPlugin: (entryId: string): Promise<object | null> => {
+            calls.find += 1;
+            if (missNext > 0) {
+              missNext -= 1;
+              return Promise.resolve(null);
+            }
+            return Promise.resolve({
+              entryId,
+              marketplaceId: 'market',
+              pluginName: 'demo',
+              install: 'managed' as const,
+            });
+          },
+          installPlugin: (): Promise<object> => {
+            calls.install += 1;
+            return Promise.resolve({ installed: ['claude'] });
+          },
+        } as never;
+        const runs = new CatalogMutationRuns({ operations });
+        const normal = createCoreCatalogHandlers({ host, runs, failClosed })
+          .instructions['core.catalog.plugin.install'];
+        const alias = catalogPluginInstallAlias(normal, {
+          host,
+          runs,
+          failClosed,
+          // A latched daemon: every send hands back with the outage tag.
+          route: {
+            catalogInstall: (async (
+              _input: unknown,
+              inProcess: (
+                fallback?: Writes.InProcessFallback,
+              ) => Promise<unknown>,
+            ) => {
+              calls.send += 1;
+              return {
+                routed: false,
+                result: await inProcess({
+                  daemonDeclined: false,
+                  outage: 'latched',
+                }),
+              };
+            }) as unknown as Writes.DaemonPluginWriteRoute['catalogInstall'],
+          },
+        });
+        const request = (key: string): never =>
+          ({
+            entryId: 'plugin:market/demo',
+            providers: ['claude'],
+            _meta: { idempotencyKey: key },
+          }) as never;
+        const run = (name: Caller, key: string): Promise<unknown> =>
+          Promise.resolve(alias(request(key), contextOf(name, key)));
+
+        missNext = 1;
+        await expect(run('window', 'window:miss')).rejects.toMatchObject({
+          payload: { code: 'core.catalog.pluginNotFound' },
+        });
+        expect(calls).toEqual({ find: 1, install: 0, send: 0 });
+
+        // A found entry under a latched daemon: the window is refused with
+        // nothing installed, a Remote Control bridge installs in main.
+        await expect(run('window', 'window:found')).rejects.toMatchObject({
+          payload: { kind: 'unavailable', details: { reason: 'latched' } },
+        });
+        expect(calls).toEqual({ find: 2, install: 0, send: 1 });
+        await expect(
+          run('remoteControl', 'remoteControl:found'),
+        ).resolves.toMatchObject({ installedProviders: ['claude'] });
+        expect(calls).toEqual({ find: 4, install: 1, send: 2 });
+
+        // A key main's handler already recorded replays through the miss.
+        const recorded = await Promise.resolve(
+          normal(request('window:recorded'), contextOf('window', 'recorded')),
+        );
+        expect(calls).toEqual({ find: 5, install: 2, send: 2 });
+        missNext = 1;
+        await expect(run('window', 'window:recorded')).resolves.toEqual(
+          recorded,
+        );
+        expect(calls).toEqual({ find: 6, install: 2, send: 2 });
+      } finally {
+        // Windows can't remove the folder while the SQLite ledger is open.
+        operations.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+
+      const ran: string[] = [];
+      const missed: string[] = [];
+      let sends = 0;
+      const install = (
+        fallback: Writes.InProcessFallback,
+        hold?: Promise<void>,
+        find: Parameters<
+          typeof withDaemonCatalogPluginInstall
+        >[1]['find'] = () =>
+          Promise.resolve({
+            marketplaceId: 'market',
+            pluginName: 'demo',
+          } as never),
+      ): Install =>
+        withDaemonCatalogPluginInstall(
+          ((params: { _meta: { idempotencyKey: string } }) => {
+            ran.push(params._meta.idempotencyKey);
+            return Promise.resolve({ installed: true });
+          }) as unknown as Parameters<typeof withDaemonCatalogPluginInstall>[0],
+          {
+            find,
+            failClosed,
+            missed: (params: { _meta: { idempotencyKey: string } }) => {
+              missed.push(params._meta.idempotencyKey);
+              return Promise.reject(new Error('not found'));
+            },
+            route: {
+              catalogInstall: (async (
+                _input: unknown,
+                inProcess: (
+                  fallback?: Writes.InProcessFallback,
+                ) => Promise<unknown>,
+              ) => {
+                sends += 1;
+                await hold;
+                return { routed: false, result: await inProcess(fallback) };
+              }) as unknown as Writes.DaemonPluginWriteRoute['catalogInstall'],
+            },
+          },
+        );
+      const call = (
+        handler: Install,
+        name: Caller,
+        key: string,
+      ): Promise<unknown> =>
+        Promise.resolve(
+          handler(
+            {
+              entryId: 'plugin:market/demo',
+              providers: ['claude'],
+              _meta: { idempotencyKey: key },
+            } as never,
+            contextOf(name, key),
+          ),
+        );
+      const errorSchema =
+        CORE_CATALOG_SOURCE_INSTRUCTION_DEFINITIONS[
+          'core.catalog.plugin.install'
+        ].error;
+      const refusal = async (
+        promise: Promise<unknown>,
+        outage: string,
+        retry: string,
+      ): Promise<void> => {
+        const error: unknown = await promise.then(
+          () => undefined,
+          (thrown: unknown) => thrown,
+        );
+        const payload = (error as { payload?: unknown } | undefined)?.payload;
+        expect(payload).toMatchObject({
+          kind: 'unavailable',
+          details: { reason: outage },
+          retry: { kind: retry },
+        });
+        // The dispatcher keeps it only if the operation's schema accepts it.
+        expect(errorSchema.safeParse(payload).success).toBe(true);
+      };
+
+      for (const outage of ['latched', 'host_unavailable', 'lease_lapsed']) {
+        const handler = install({ daemonDeclined: false, outage });
+        for (const name of ['window', 'relay'] as const) {
+          await refusal(
+            call(handler, name, `${name}:${outage}`),
+            outage,
+            'after_refresh',
+          );
+        }
+        for (const name of ['remoteControl', 'agent'] as const) {
+          await expect(
+            call(handler, name, `${name}:${outage}`),
+          ).resolves.toEqual({ installed: true });
+        }
+      }
+      // Another data folder doesn't clear on its own: never retry.
+      for (const name of ['window', 'relay'] as const) {
+        await refusal(
+          call(
+            install({ daemonDeclined: false, outage: 'data_root_mismatch' }),
+            name,
+            `${name}:root`,
+          ),
+          'data_root_mismatch',
+          'never',
+        );
+      }
+      // A daemon hand-back still installs in main, for a window too.
+      for (const fallback of [
+        { daemonDeclined: true },
+        { daemonDeclined: false },
+      ]) {
+        await expect(
+          call(
+            install(fallback),
+            'window',
+            `window:${fallback.daemonDeclined}`,
+          ),
+        ).resolves.toEqual({ installed: true });
+      }
+      // An entry main's catalog doesn't list, or can't read: a window runs
+      // the miss handler (no second lookup can install it in main), with no
+      // send; other callers keep main's handler as before.
+      for (const find of [
+        (): Promise<null> => Promise.resolve(null),
+        (): Promise<never> => Promise.reject(new Error('cache unreadable')),
+      ]) {
+        sends = 0;
+        for (const name of ['window', 'relay'] as const) {
+          await expect(
+            call(
+              install({ daemonDeclined: true }, undefined, find),
+              name,
+              `${name}:miss`,
+            ),
+          ).rejects.toThrow('not found');
+        }
+        await expect(
+          call(
+            install({ daemonDeclined: true }, undefined, find),
+            'remoteControl',
+            'remoteControl:miss',
+          ),
+        ).resolves.toEqual({ installed: true });
+        expect(sends).toBe(0);
+      }
+      expect(missed).toEqual([
+        'window:miss',
+        'relay:miss',
+        'window:miss',
+        'relay:miss',
+      ]);
+      expect(ran).toEqual([
+        'remoteControl:latched',
+        'agent:latched',
+        'remoteControl:host_unavailable',
+        'agent:host_unavailable',
+        'remoteControl:lease_lapsed',
+        'agent:lease_lapsed',
+        'window:true',
+        'window:false',
+        'remoteControl:miss',
+        'remoteControl:miss',
+      ]);
+
+      // Over the real plugin write route: a latched daemon refuses a window
+      // with the full retry, and a hostUnattached hand-back installs in main.
+      const realRoute = async (
+        state: Parameters<typeof routeIn>[0],
+      ): Promise<Install> =>
+        withDaemonCatalogPluginInstall(
+          ((params: { _meta: { idempotencyKey: string } }) => {
+            ran.push(params._meta.idempotencyKey);
+            return Promise.resolve({ installed: true });
+          }) as unknown as Parameters<typeof withDaemonCatalogPluginInstall>[0],
+          {
+            find: () =>
+              Promise.resolve({
+                marketplaceId: 'market',
+                pluginName: 'demo',
+              } as never),
+            failClosed,
+            route: await routeIn(state),
+          },
+        );
+      ran.length = 0;
+      await expect(
+        call(await realRoute('latched'), 'window', 'window:real-latched'),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          details: { reason: 'latched' },
+          retry: { kind: 'after_refresh', resource: 'core.catalog.source' },
+        },
+      });
+      await expect(
+        call(
+          await realRoute('hostUnattached'),
+          'window',
+          'window:real-unattached',
+        ),
+      ).resolves.toEqual({ installed: true });
+      expect(ran).toEqual(['window:real-unattached']);
+
+      // Overlapping identical installs, in both start orders: a window and a
+      // Remote Control bridge never share a run, so each gets its own answer;
+      // two windows still share one send.
+      for (const order of [
+        ['window', 'remoteControl'],
+        ['remoteControl', 'window'],
+      ] as const) {
+        ran.length = 0;
+        sends = 0;
+        let release = (): void => undefined;
+        const hold = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const handler = install(
+          { daemonDeclined: false, outage: 'latched' },
+          hold,
+        );
+        const pending = Object.fromEntries(
+          order.map((name) => [name, call(handler, name, `${name}:overlap`)]),
+        ) as Record<(typeof order)[number], Promise<unknown>>;
+        const secondWindow = call(handler, 'window', 'window:overlap-2');
+        // Every answer is awaited together, so no rejection goes unhandled.
+        const answers = Promise.all([
+          refusal(pending.window, 'latched', 'after_refresh'),
+          refusal(secondWindow, 'latched', 'after_refresh'),
+          expect(pending.remoteControl).resolves.toEqual({ installed: true }),
+        ]);
+        // Let every call reach its in-flight lookup before releasing.
+        await new Promise((resolve) => setImmediate(resolve));
+        release();
+        await answers;
+        expect(ran).toEqual(['remoteControl:overlap']);
+        expect(sends).toBe(2);
+      }
+    });
   });
 }

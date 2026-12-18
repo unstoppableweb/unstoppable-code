@@ -31,6 +31,14 @@ import type {
 } from '@canopy/execution-engine/types/mcp-servers';
 export type { AccountMcpConnection } from '@canopy/execution-engine/types/mcp-servers';
 import { openExternalUrl } from '../mcp/oauth-client';
+import type {
+  AccountMcpConnectionPoll,
+  AccountMcpPollRoute,
+} from './mcp-account-poll-route';
+import {
+  peekCanopyCloudAccountId,
+  subscribeCanopyCloudAccountChanges,
+} from '../lib/canopy-cloud-account-store';
 import {
   matchAccountMcpConnection,
   type AccountMcpConnectionMatchTarget,
@@ -184,6 +192,7 @@ async function connectionRequest(
   boundCredentials?: CanopyCloudCredentialContext,
   editing = false,
   validateCurrent?: () => Promise<void>,
+  afterRequest?: () => Promise<void>,
 ): Promise<unknown> {
   const credentials =
     boundCredentials ?? (await resolveCanopyCloudCredentialContext());
@@ -211,6 +220,10 @@ async function connectionRequest(
       beforeRequest: validateCurrent,
     },
   );
+  if (afterRequest) {
+    await afterRequest();
+    return payload;
+  }
   const current = await resolveCanopyCloudCredentialContext();
   if (
     current.apiKey !== credentials.apiKey ||
@@ -456,6 +469,19 @@ function pendingSignInError(payload: unknown): string | null {
     : null;
 }
 
+/** Three seconds between polls, cut short by `signal`. */
+function pause(signal: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve): void => {
+    const done = (): void => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, 3_000);
+    signal.addEventListener('abort', done, { once: true });
+  });
+}
+
 export async function disconnectAccountMcpConnection(
   id: string,
 ): Promise<void> {
@@ -657,34 +683,176 @@ export async function listAccountMcpUpstreamTools(
     .filter((tool): tool is AccountMcpUpstreamTool => tool !== null);
 }
 
+/**
+ * Waits for a sign-in to leave PENDING. Every poll goes through `route`, the
+ * daemon's `core.catalog.mcpAccount.get` (CAN-9913); the caller hands it in,
+ * so this module never loads the route's Electron graph.
+ */
 export async function awaitAccountMcpConnection(
   id: string,
   { timeoutMs = 10 * 60_000 }: { timeoutMs?: number } = {},
+  route: AccountMcpPollRoute,
 ): Promise<AccountMcpConnection> {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0)
     throw new Error('Invalid connection timeout.');
   const controller = new AbortController();
+  const deadlineAt = Date.now() + timeoutMs;
   const timeout = setTimeout((): void => controller.abort(), timeoutMs);
+  let unsubscribe = (): void => undefined;
   try {
-    const owner = await resolveCanopyCloudCredentialContext();
+    // Every owner read ends with the wait, so a stalled store never holds
+    // the caller past its deadline.
+    const bounded = <T>(work: Promise<T>): Promise<T> =>
+      new Promise<T>((resolve, reject): void => {
+        const stop = (): void => {
+          const reason: unknown = controller.signal.reason;
+          reject(reason instanceof Error ? reason : new Error('Wait ended.'));
+        };
+        if (controller.signal.aborted) stop();
+        else controller.signal.addEventListener('abort', stop, { once: true });
+        void work
+          .then(resolve, reject)
+          .finally((): void =>
+            controller.signal.removeEventListener('abort', stop),
+          );
+      });
+    // Any committed change of key or account fences the wait, so a read
+    // that finished across a sign-in never passes for the owner. Installed
+    // first: a change while the owner is read fails closed.
+    // A change aborts the wait as account-changed at once, cutting short a
+    // poll or a pause; a change seen before the owner is known is compared
+    // with it once read.
+    type Entry = Parameters<
+      Parameters<typeof subscribeCanopyCloudAccountChanges>[0]
+    >[0];
+    let fenceOwner: CanopyCloudCredentialContext | null = null;
+    // The account signed in when the wait starts, read before any await.
+    const started = peekCanopyCloudAccountId();
+    // Latched by any change the start cannot vouch for, even one reverted
+    // before the owner read returns (A, then B, then A again).
+    // The latest change is also compared with the owner once read, so a
+    // key replaced for the same account while the read ran ends the wait.
+    const seen: { unvouched: boolean; last?: { entry: Entry } } = {
+      unvouched: false,
+    };
+    const fence = (entry: Entry): void => {
+      if (
+        fenceOwner !== null &&
+        (entry === null ||
+          entry.apiKey !== fenceOwner.apiKey ||
+          entry.account?.id !== fenceOwner.account?.id)
+      )
+        controller.abort(new AccountMcpConnectionError('account-changed'));
+    };
+    unsubscribe = subscribeCanopyCloudAccountChanges((entry): void => {
+      if (fenceOwner !== null) {
+        fence(entry);
+        return;
+      }
+      seen.last = { entry };
+      if (!started || entry?.account?.id !== started) seen.unvouched = true;
+    });
+    // A store that can't be read throws its own error, never a sign-out.
+    const strict = { preserveAccountReadErrors: true };
+    const owner = await bounded(resolveCanopyCloudCredentialContext(strict));
+    fenceOwner = owner;
+    // A read that returns another account, or an unvouched change while it
+    // ran, ends the wait.
+    if (
+      seen.unvouched ||
+      (typeof started === 'string' && owner.account?.id !== started)
+    )
+      controller.abort(new AccountMcpConnectionError('account-changed'));
+    if (seen.last) fence(seen.last.entry);
+    const fenced = (): void => {
+      const reason: unknown = controller.signal.reason;
+      if (reason instanceof AccountMcpConnectionError) throw reason;
+    };
+    fenced();
+    // Before and after every poll: an answer read across a switch or a
+    // sign-out is never the new account's (CAN-9913).
+    const assertOwner = async (): Promise<void> => {
+      fenced();
+      const current = await bounded(
+        resolveCanopyCloudCredentialContext(strict),
+      ).catch((error: unknown) => {
+        const signedOut =
+          error instanceof CanopyCloudClientError &&
+          error.code === 'missing-api-key';
+        if (signedOut) return null;
+        throw error;
+      });
+      if (
+        current === null ||
+        current.apiKey !== owner.apiKey ||
+        current.baseUrl !== owner.baseUrl ||
+        current.account?.id !== owner.account?.id
+      )
+        throw new AccountMcpConnectionError('account-changed');
+    };
+    // The compatibility poll's guard before each attempt: never past the end.
+    const beforeAttempt = async (): Promise<void> => {
+      await assertOwner();
+      controller.signal.throwIfAborted();
+      if (Date.now() >= deadlineAt)
+        throw new AccountMcpConnectionError('connection-timeout');
+    };
+    // Every poll is bound to the owner's account on the daemon; with no
+    // account to bind, the wait ends instead of polling on main's key.
+    const accountId = owner.account?.id;
+    if (!accountId) throw new AccountMcpConnectionError('account-changed');
+    let transientFailures = 0;
     for (;;) {
       controller.signal.throwIfAborted();
-      const current = await resolveCanopyCloudCredentialContext();
-      if (current.apiKey !== owner.apiKey || current.baseUrl !== owner.baseUrl)
-        throw new AccountMcpConnectionError('account-changed');
-      // The request itself is bound to the owner captured above, so a switch
-      // between the check and the send surfaces as account-changed rather
-      // than a poll issued under the new account.
-      const payload = await connectionRequest(
-        `/${encodeURIComponent(id)}`,
-        { signal: controller.signal },
-        owner,
-      );
-      const connection = readConnection(payload);
+      await assertOwner();
+      // Bound to the owner captured above, re-checked before each attempt.
+      const inProcess = async (): Promise<AccountMcpConnectionPoll> => {
+        controller.signal.throwIfAborted();
+        if (Date.now() >= deadlineAt) throw new Error('Wait ended.');
+        const payload = await connectionRequest(
+          `/${encodeURIComponent(id)}`,
+          { signal: controller.signal },
+          owner,
+          false,
+          beforeAttempt,
+          assertOwner,
+        );
+        const signInError = pendingSignInError(payload);
+        return { connection: readConnection(payload), signInError };
+      };
+      // An outage ends the wait; only a definite decline polls in process.
+      let poll: AccountMcpConnectionPoll | null = null;
+      try {
+        controller.signal.throwIfAborted();
+        poll = await route.poll(
+          id,
+          { accountId, deadlineAt },
+          controller.signal,
+          inProcess,
+        );
+        transientFailures = 0;
+      } catch (error) {
+        fenced();
+        if (controller.signal.aborted || Date.now() >= deadlineAt) throw error;
+        await assertOwner();
+        // Two failed reads in a row poll again, as main's own GET retried.
+        transientFailures += 1;
+        if (!route.isTransient(error) || transientFailures > 2) throw error;
+      }
+      await assertOwner();
+      if (poll === null) {
+        await pause(controller.signal);
+        continue;
+      }
+      const { connection, signInError } = poll;
       controller.signal.throwIfAborted();
+      // Synchronously before the answer leaves: no change committed since,
+      // and the wait has not ended even if its timer is late.
+      fenced();
+      if (Date.now() >= deadlineAt)
+        throw new AccountMcpConnectionError('connection-timeout');
       // A refused sign-in stays PENDING; its code ends the wait at once, so
       // the caller words it instead of waiting out the timeout (CAN-4451).
-      const signInError = pendingSignInError(payload);
       if (signInError !== null)
         throw new AccountMcpConnectionError('connect-refused', undefined, {
           serverCode: signInError,
@@ -693,22 +861,17 @@ export async function awaitAccountMcpConnection(
         accountMcpConnectionsChanged();
         return connection;
       }
-      await new Promise<void>((resolve): void => {
-        const done = (): void => {
-          clearTimeout(timer);
-          controller.signal.removeEventListener('abort', done);
-          resolve();
-        };
-        const timer = setTimeout(done, 3_000);
-        controller.signal.addEventListener('abort', done, { once: true });
-      });
+      await pause(controller.signal);
     }
   } catch (error) {
-    if (controller.signal.aborted)
+    // A typed answer keeps its code; anything else past the end timed out.
+    if (error instanceof AccountMcpConnectionError) throw error;
+    if (controller.signal.aborted || Date.now() >= deadlineAt)
       throw new AccountMcpConnectionError('connection-timeout');
     throw error;
   } finally {
     clearTimeout(timeout);
+    unsubscribe();
   }
 }
 

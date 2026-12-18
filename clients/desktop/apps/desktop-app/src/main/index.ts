@@ -1,3 +1,5 @@
+// Must stay first: files created before it get the wrong owner (CAN-10357).
+import './lifecycle/user-default-owner';
 import './lifecycle/build-storage-startup';
 // Must stay before every import that can open a connection (local-only
 // builds only; docs/local-only-build.md).
@@ -68,15 +70,16 @@ import { isBotsExperimentEnabled } from './bots/gate';
 import { isBotModesEnabled } from './bots/bot-modes-rollout';
 import { isBotTriggersEnabled } from './bots/bot-triggers-rollout';
 import { startBotTriggerDelivery } from './bots/bot-trigger-delivery';
-import { startBotHeldStarts } from './bots/bot-work-limit';
+import {
+  setRestartPendingTasks,
+  startBotHeldStarts,
+} from './bots/bot-work-limit';
 import { startBotTriggerReplies } from './bots/bot-trigger-reply';
 import { registerBotDecisionOverrideHandler } from './ipc/bot-decision-override';
 import { registerBotApprovalHandlers } from './ipc/bot-approvals';
 import {
-  answerBotApprovalInDaemon,
   disposeDaemonBotsRoute,
   getLegacyTaskMigrationInDaemon,
-  listBotApprovalsInDaemon,
   listLegacyTaskMigrationsInDaemon,
   notifyBotDeliveriesStartupUnlocked,
   readBotAlwaysAllow,
@@ -92,6 +95,10 @@ import {
 } from './ipc/bot-create';
 import { registerLegacyTaskMigrationHandler } from './ipc/bot-legacy-task-migration';
 import { registerBotSettingsHandlers } from './ipc/bot-settings';
+import {
+  readBotTriggersThrough,
+  registerBotTriggersBrowserReadHandler,
+} from './ipc/bot-triggers-browser-read';
 import { createMainBotModeChangeRecorder } from './bots/bot-mode-change-row';
 import { registerBotAvatarGenerationHandlers } from './ipc/bot-avatar-generation';
 import { registerBotShareFixHandler } from './ipc/bot-share-fix';
@@ -240,7 +247,10 @@ import {
   onRemoteControlStateChanged,
   onRemoteInventorySyncSettingChanged,
 } from './remote-control/electron-remote-control';
-import { resolveRemoteBridgeSender } from './remote-control/host/bridge-window';
+import {
+  remoteBridgeControllerKind,
+  resolveRemoteBridgeSender,
+} from './remote-control/host/bridge-window';
 import {
   createElectronOriginStorageBridge,
   registerElectronRendererSchemeHandler,
@@ -289,7 +299,7 @@ import {
   macWindowButtonPosition,
 } from '@canopy/desktop-shared/lib/titlebar-geometry';
 import { chatStorageCommitTotal } from '@canopy/desktop-shared/node/chat-storage-activity';
-import { getCodeGraphWorktreeService } from '@canopy/desktop-shared/node/code-graph/service';
+import { getCodeGraphWorktreeLifecycle } from '@canopy/desktop-shared/node/code-graph/lifecycle';
 import { installDesktopCodeGraphResources } from '@canopy/desktop-shared/node/code-graph/resources';
 import { installWorkCountersQuery } from '@canopy/desktop-shared/node/work-counters';
 import {
@@ -357,6 +367,7 @@ import { startNativeAccountChangeTracking } from './agents/native-account-change
 import { startProviderUsageLock } from './agents/provider-usage-lock';
 import {
   recordBotRunCleanQuit,
+  restartPendingTasks,
   startAppBotRunUsageResume,
 } from './pipelines/bot-run-usage-resume';
 import { getRoutedSessionPressureSnapshot } from '@canopy/core-runtime/node/agent/session';
@@ -664,7 +675,6 @@ import {
   initializeSharedPlanStartup,
   stopAllPlanRealtimeSubscriptions,
 } from './lib/shared-plan-sync';
-import { setSharedRunCommentsCorruptionReporter } from './lib/shared-run-comments-registry';
 import {
   beginSplitTemporaryWorkspaceShutdown,
   drainSplitTemporaryWorkspaceBackgroundPhases,
@@ -681,7 +691,10 @@ import {
 import { validateId } from './lib/validation';
 import { runRequestedW5Recovery } from './lib/w5-recovery-startup';
 import { admitDesktopW5Host } from './lib/w5-host-admission';
-import { disposeDaemonStartDiagnostics } from './canopy-runtime/electron-daemon-host';
+import {
+  disposeDaemonStartDiagnostics,
+  runRoleOffMigrationProbe,
+} from './canopy-runtime/electron-daemon-host';
 import {
   cancelPendingW5FlipHandoff,
   disposeW5FlipHandoff,
@@ -858,7 +871,7 @@ import {
   initializeProductActivityReporter,
 } from './services/product-activity-reporter';
 import { getSharedRunAutoUpdater } from './services/shared-run-auto-updater';
-import { getSharedRunCommentPoller } from './services/shared-run-comment-poller';
+import { getSharedRunCommentRelay } from './services/shared-run-comment-relay';
 import {
   applyInventorySyncGate,
   applyInventorySyncSettingChange,
@@ -2281,6 +2294,7 @@ function unlockStartupWork(): void {
     getMainWindow,
     {
       runCrashDumpSweep: runStartupCrashDumpSweep,
+      runMigrationProbe: runRoleOffMigrationProbe,
     },
   );
   disposeOnboardingProfileSync ??= startOnboardingProfileSync();
@@ -2320,6 +2334,8 @@ function unlockStartupWork(): void {
   // clears (CAN-9815). Attached right after the lock starts, before any
   // release can happen.
   disposeBotRunUsageResume ??= startAppBotRunUsageResume(getMainWindow);
+  // CAN-10390 R6: a restarting Bot task keeps its slot in the held pump.
+  setRestartPendingTasks(restartPendingTasks);
   // Bot trigger events waiting on a usage limit or a restart are sent once
   // it clears and once the lock has started (CAN-10217).
   disposeBotTriggerDelivery ??= startBotTriggerDelivery();
@@ -2727,7 +2743,7 @@ async function cleanupRuntimeResources(
     // still writing to a worktree's graph.db after the app exits. Kills are
     // issued synchronously here; the returned promise (killed workers have
     // exited, with a bounded per-worker fallthrough — it never rejects) is
-    // awaited just before `getCodeGraphWorktreeService().closeAll()` below so
+    // awaited just before `getCodeGraphWorktreeLifecycle().closeAll()` below so
     // no worker is left racing that close.
     const codeGraphBaseTeardown = stages
       .run('code-graph-base', shutdownCodeGraphBaseMaintenance)
@@ -2889,7 +2905,9 @@ async function cleanupRuntimeResources(
     await codeGraphReadTeardown;
     await codeGraphFingerprintTeardown;
     await stages
-      .run('code-graph-stores', () => getCodeGraphWorktreeService().closeAll())
+      .run('code-graph-stores', () =>
+        getCodeGraphWorktreeLifecycle().closeAll(),
+      )
       .catch(() => undefined);
     await stages
       .run('chat-search', closeChatSearchService)
@@ -2946,9 +2964,8 @@ async function cleanupRuntimeResources(
     // Stop auto-reshares before observability disposes (it unsubscribes from
     // the observability event stream and clears pending debounce timers).
     getSharedRunAutoUpdater().shutdown();
-    // Stop the shared-run comment poll for the same reason (it records session
-    // diagnostics through observability).
-    getSharedRunCommentPoller().shutdown();
+    // Stop relaying shared-run comment updates and focus polls (CAN-10301 A2).
+    getSharedRunCommentRelay().shutdown();
     // A resolved blocker queues a clear and flushes immediately. Let that
     // operation finish before telemetry closes ingress for its final drain.
     const attentionTracker = getAttentionTracker();
@@ -5574,22 +5591,10 @@ void app.whenReady().then(async (): Promise<void> => {
   // re-share. Subscribes to observability turn completions — independent of the
   // telemetry-sharing opt-in, since sharing carries its own consent.
   getSharedRunAutoUpdater().start();
-  // A corrupt comment registry degrades to empty, which silently disables
-  // every unread badge and the whole poll. Surface it as a triageable app
-  // diagnostic instead (no worktree id — this is a whole-file failure).
-  setSharedRunCommentsCorruptionReporter(({ error }) => {
-    getObservabilityService().recordAppDiagnostic({
-      version: 1,
-      timestamp: new Date().toISOString(),
-      kind: 'shared_run_comments_registry_unreadable',
-      error,
-    });
-  });
-  // Learn about comments teammates leave on already-shared runs (CAN-397).
-  // Deliberately a bounded poll (slow interval + window focus), not an SSE
-  // client in Electron main; it self-gates on the cloud capability and never
-  // throws.
-  getSharedRunCommentPoller().start();
+  // Learn about comments teammates leave on already-shared runs (CAN-397):
+  // core-daemon polls them (CAN-10301 A2); main relays its updates to the
+  // windows and asks for an early poll on window focus.
+  getSharedRunCommentRelay().start();
   // Resolve the user's login-shell PATH in the background now so the first
   // terminal/agent spawn never blocks on (or falls back around) the
   // multi-second interactive shell init. Lookups launch through the
@@ -6199,9 +6204,6 @@ void app.whenReady().then(async (): Promise<void> => {
   registerBotApprovalHandlers({
     isTrustedSender: isOwnAppWindowSender,
     isEnabled: () => isBotsExperimentEnabled() && isBotModesEnabled(),
-    list: (chat) => listBotApprovalsInDaemon({ chat }),
-    listAll: () => listBotApprovalsInDaemon({}),
-    answer: (params, chat) => answerBotApprovalInDaemon(params, chat),
   });
   registerDaemonBotOwnerHandler();
   // CAN-9912 D3-2: the daemon's live-state fence, drain, release and commit.
@@ -6274,6 +6276,24 @@ void app.whenReady().then(async (): Promise<void> => {
     // CAN-10204: a mode save leaves its row in the Bot's Primary chat.
     isBotModesEnabled,
     recordBotModeChange: createMainBotModeChangeRecorder(),
+    // CAN-10427: the Orchestrator's own mode, in preferences.
+    orchestratorBotMode: {
+      read: async () =>
+        (await import('./bots/bot-mode')).readOrchestratorBotMode(),
+      save: async (mode) =>
+        (await import('./bots/orchestrator-bot-mode')).saveOrchestratorBotMode(
+          mode,
+        ),
+    },
+  });
+  // CAN-10466: a custom Bot's triggers for web Remote Control's read-only
+  // Bot settings.
+  registerBotTriggersBrowserReadHandler({
+    isBrowserBridge: (event) =>
+      remoteBridgeControllerKind(event.sender) === 'browser',
+    isBotsEnabled: isBotsExperimentEnabled,
+    isTriggersEnabled: isBotTriggersEnabled,
+    readTriggers: readBotTriggersThrough(getDesktopCanopyRuntime),
   });
   registerBotAvatarGenerationHandlers({
     isTrustedSender: isOwnAppWindowSender,

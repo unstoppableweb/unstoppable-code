@@ -29,7 +29,6 @@ import {
   IPC_CHANNELS,
   PIPELINE_EDITOR_PROJECT_ID,
   getModelSource,
-  getExecutionHarnessForModel,
   isWorkflowAssistantScopeId,
   requireProviderForModel,
   resolveProviderModelConfig,
@@ -72,6 +71,7 @@ import {
   workflowAttachmentNotice,
 } from './workflow-turn-attachments';
 import { readPreferencesFile } from '../lib/preferences-store';
+import { resolveFreshPinHarness } from '../models/fresh-pin-harness';
 import { assertTurnModelGatewayRoute } from '../lib/model-gateway-turn';
 import { resolveAiCreditsScopeOwner } from '../agents/work-owner';
 import {
@@ -359,7 +359,7 @@ export async function dispatchPipelineEditorChatMessage(
       // model that will actually run is the substituted one, so the harness
       // follows it rather than the lane this chat used to be on.
       (laneSubstitutedProviderType
-        ? getExecutionHarnessForModel(selectedModel)
+        ? resolveFreshPinHarness(selectedModel, { intent: 'turn-routing' })
         : undefined) ??
       getSessionExecutionHarness(
         request.projectId,
@@ -368,9 +368,11 @@ export async function dispatchPipelineEditorChatMessage(
       ) ??
       persistedDispatchMetadata.executionHarness ??
       (persistedDispatchMetadata.model
-        ? getExecutionHarnessForModel(persistedDispatchMetadata.model)
+        ? resolveFreshPinHarness(persistedDispatchMetadata.model, {
+            intent: 'turn-routing',
+          })
         : undefined) ??
-      getExecutionHarnessForModel(selectedModel);
+      resolveFreshPinHarness(selectedModel, { intent: 'turn-routing' });
     if (!executionHarness)
       throw new WorkflowChatSendRefusedError(
         'The selected model has no execution harness.',

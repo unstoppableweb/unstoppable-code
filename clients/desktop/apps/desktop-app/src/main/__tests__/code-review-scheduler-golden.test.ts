@@ -2674,7 +2674,7 @@ describe('code-review:get fails closed on a daemon outage for a local window (CA
     dispatcherCalls.calls().filter(([name]) => name === 'core.review.get')
       .length;
 
-  it.each(['linux', 'darwin'])(
+  it.each(['linux', 'darwin', 'win32'])(
     'refuses as unavailable while the daemon is latched on %s, reading nothing in process',
     async (os) => {
       host = os;
@@ -2687,7 +2687,7 @@ describe('code-review:get fails closed on a daemon outage for a local window (CA
     },
   );
 
-  it.each<[string, () => void, string]>([
+  const outages: [string, () => void, string][] = [
     [
       'a daemon host that cannot be set up',
       (): unknown => filesContext.mockRejectedValue(new Error('no host')),
@@ -2714,9 +2714,24 @@ describe('code-review:get fails closed on a daemon outage for a local window (CA
       },
       'connection_lost',
     ],
-  ])(
-    'refuses as unavailable after %s, reading nothing in process',
-    async (_label, set, reason) => {
+  ];
+  // Past the route table no step reads the platform; win32 proves the
+  // CAN-10349 flip reaches each refusal.
+  it.each(
+    ['linux', 'win32'].flatMap((os) =>
+      outages.map(
+        ([label, set, reason]): [string, string, () => void, string] => [
+          label,
+          os,
+          set,
+          reason,
+        ],
+      ),
+    ),
+  )(
+    'refuses as unavailable after %s on %s, reading nothing in process',
+    async (_label, os, set, reason) => {
+      host = os;
       set();
       await expect(get()).rejects.toMatchObject(UNAVAILABLE);
       expect(noteFallback).toHaveBeenCalledWith('review_reads', reason);
@@ -2724,13 +2739,17 @@ describe('code-review:get fails closed on a daemon outage for a local window (CA
     },
   );
 
-  it('refuses a read the daemon took after the lease lapsed as unavailable', async () => {
-    connect.mockResolvedValue({
-      client: session(refused({ kind: 'not_found' })).client,
-    });
-    await expect(get()).rejects.toMatchObject(UNAVAILABLE);
-    expect(inProcessReads()).toBe(0);
-  });
+  it.each(['linux', 'win32'])(
+    'refuses a read the daemon took after the lease lapsed on %s as unavailable',
+    async (os) => {
+      host = os;
+      connect.mockResolvedValue({
+        client: session(refused({ kind: 'not_found' })).client,
+      });
+      await expect(get()).rejects.toMatchObject(UNAVAILABLE);
+      expect(inProcessReads()).toBe(0);
+    },
+  );
 
   it.each([
     [0, false],
@@ -2932,15 +2951,19 @@ describe('code-review:get fails closed on a daemon outage for a local window (CA
       },
     ],
     [
-      'Windows, where the read guard keeps it in process, even while latched',
+      'a Remote Control bridge sender while the daemon is latched',
       (): void => {
-        host = 'win32';
         latched = true;
+        ipcCaller = remoteBridgeCaller(
+          { controllerDeviceId: 'phone-1', bridgeId: 1 },
+          [],
+        );
       },
     ],
     [
-      'a Remote Control bridge sender while the daemon is latched',
+      'a Remote Control bridge sender on Windows while the daemon is latched',
       (): void => {
+        host = 'win32';
         latched = true;
         ipcCaller = remoteBridgeCaller(
           { controllerDeviceId: 'phone-1', bridgeId: 1 },

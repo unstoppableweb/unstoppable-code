@@ -27,7 +27,11 @@ export interface BotModeBindingContext {
 export function bindBotModeToolRefusal(
   ctx: BotModeBindingContext,
   deps?: BotModeGateDeps,
-): (tool: string, input: unknown) => Promise<string | null> | null {
+): (
+  tool: string,
+  input: unknown,
+  toolUseId?: string,
+) => Promise<string | null> | null {
   // The chat's ids let the gate read the Bots that started its turn
   // (CAN-10162 C3), as the Claude session's check does.
   const chat = {
@@ -43,11 +47,17 @@ export function bindBotModeToolRefusal(
     deps
       ? deps.isEnabled() && deps.isShellEnabled()
       : isBotModesEnabled() && isBotModesShellEnabled();
-  return (tool, input) => {
+  return (tool, input, toolUseId) => {
     // A worktree chat too: the Bots that started its turn cap it (C4).
     if (!enforced()) return null;
+    // With the harness's tool-use id a held call becomes an approval
+    // request (CAN-10415); Codex passes one per request (CAN-10459).
+    const call =
+      toolUseId === undefined || toolUseId === ''
+        ? chat
+        : { ...chat, toolUseId };
     return import('../app-advisor/bot-mode-gate').then(
-      (gate) => gate.botModeToolRefusal(chat, tool, input, deps) ?? null,
+      (gate) => gate.botModeToolRefusal(call, tool, input, deps) ?? null,
     );
   };
 }

@@ -122,8 +122,8 @@ export function createDaemonChatLocalWorker(options: {
   // A worker without controls refuses them as unavailable.
   const controls = createWorkerAgentTurnControlHandlers({
     controls: {
-      control: (params, signal) =>
-        turns.control?.(params, signal) ??
+      control: (params, signal, markDispatched) =>
+        turns.control?.(params, signal, markDispatched) ??
         Promise.reject(canopyCapabilityUnavailableError()),
       ...(turns.steer && { steer: turns.steer.bind(turns) }),
     },

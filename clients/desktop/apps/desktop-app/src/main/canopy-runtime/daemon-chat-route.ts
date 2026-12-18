@@ -220,9 +220,12 @@ export async function readChatOnDaemon<Name extends RoutedChatQueryName>(
   }
 }
 
-/** Each read's injected daemon side; an unset one uses main's own session. */
+/**
+ * Each read's daemon side: the injected one, else `onDaemonSession` named by
+ * its literal, so the census proves each send (CAN-7837).
+ */
 type DaemonChatReadTable<Name extends RoutedChatQueryName> = {
-  readonly [N in Name]: DaemonChatRead<N> | undefined;
+  readonly [N in Name]: DaemonChatRead<N>;
 };
 
 /**
@@ -244,7 +247,7 @@ function routeChatReads<Name extends RoutedChatQueryName>(
   const routed = <Op extends Name>(
     operation: Op,
   ): CanopyQueryHandler<Op, CanopyHandlerContext> => {
-    const read = daemon[operation] ?? onDaemonSession(operation);
+    const read = daemon[operation];
     return async (params, context) => {
       if (route() !== 'daemon') return inProcess[operation](params, context);
       // Refused before anything reaches the daemon.
@@ -320,11 +323,16 @@ export function routeChatContentQueries(
     guard,
     resolveChatStateReadRoute(options),
     {
-      'core.chat.content.read': daemon?.contentRead,
-      'core.chat.toolOutput.read': daemon?.toolOutputRead,
-      'core.chat.visual.read': daemon?.visualRead,
-      'core.chat.directory.list': daemon?.directoryList,
-      'core.chat.send.receipt': daemon?.sendReceipt,
+      'core.chat.content.read':
+        daemon?.contentRead ?? onDaemonSession('core.chat.content.read'),
+      'core.chat.toolOutput.read':
+        daemon?.toolOutputRead ?? onDaemonSession('core.chat.toolOutput.read'),
+      'core.chat.visual.read':
+        daemon?.visualRead ?? onDaemonSession('core.chat.visual.read'),
+      'core.chat.directory.list':
+        daemon?.directoryList ?? onDaemonSession('core.chat.directory.list'),
+      'core.chat.send.receipt':
+        daemon?.sendReceipt ?? onDaemonSession('core.chat.send.receipt'),
     },
     // The legacy IPC wrapper projects a daemon answer from this capture.
     { 'core.chat.toolOutput.read': capture?.toolOutput },
@@ -350,11 +358,17 @@ export function routeChatStateQueries(
     guard,
     resolveChatStateReadRoute(options),
     {
-      'core.chat.snapshot.get': daemon?.snapshot,
-      'core.chat.list': daemon?.list,
-      'core.chat.transcript.search': daemon?.transcriptSearch,
-      'core.chat.transcript.page': daemon?.transcriptPage,
-      'core.chat.transcript.blocks.page': daemon?.transcriptBlocksPage,
+      'core.chat.snapshot.get':
+        daemon?.snapshot ?? onDaemonSession('core.chat.snapshot.get'),
+      'core.chat.list': daemon?.list ?? onDaemonSession('core.chat.list'),
+      'core.chat.transcript.search':
+        daemon?.transcriptSearch ??
+        onDaemonSession('core.chat.transcript.search'),
+      'core.chat.transcript.page':
+        daemon?.transcriptPage ?? onDaemonSession('core.chat.transcript.page'),
+      'core.chat.transcript.blocks.page':
+        daemon?.transcriptBlocksPage ??
+        onDaemonSession('core.chat.transcript.blocks.page'),
     },
     undefined,
     {

@@ -356,6 +356,8 @@ interface PendingResponse {
   retainedTimer: ReturnType<typeof setTimeout> | null;
   /** `thread/resume` only: the thread it will subscribe this connection to. */
   resumeThreadId?: string;
+  /** `thread/fork` only: the source thread, never registered or reaped as its fork. */
+  forkSourceThreadId?: string;
 }
 
 export type CodexAppServerLateResponse =
@@ -456,6 +458,31 @@ export class CodexSharedRestartPeerError extends Error {
     super(SHARED_INTERRUPT_RETRY_ERROR);
     this.name = 'CodexSharedRestartPeerError';
   }
+}
+
+/** `assertThreadNotStopping` refused: a turn on the thread may still run. */
+export class CodexThreadStoppingError extends Error {
+  constructor(readonly threadId: string) {
+    super('Codex is still stopping this thread. Please retry this message.');
+    this.name = 'CodexThreadStoppingError';
+  }
+}
+
+/**
+ * A `turn/start` refused before its write: a shared restart is retiring the
+ * app-server it would reach. Nothing was sent, so the turn can be retried;
+ * once the old process is gone the retry reaches a fresh app-server.
+ */
+export class CodexAppServerRetiringError extends Error {
+  constructor() {
+    super('Codex app-server is restarting. Please retry this message.');
+    this.name = 'CodexAppServerRetiringError';
+  }
+}
+
+/** A `thread/resume` armed by `guardResumeWhileStopping`. */
+export interface CodexResumeGuard {
+  stopSignal?: AbortSignal;
 }
 
 export function isCodexSharedRestartPeerError(
@@ -987,11 +1014,25 @@ function sharedRestartTrigger(
   }
 }
 
+const FORK_SOURCE_ECHO_ERROR =
+  'Codex answered a thread fork with its source thread';
+
 function isThreadMutationMethod(method: string): boolean {
   return (
     method === 'thread/start' ||
     method === 'thread/resume' ||
     method === 'thread/fork'
+  );
+}
+
+function isForkSourceEcho(
+  request: { method: string; forkSourceThreadId?: string },
+  threadId: string | undefined,
+): boolean {
+  return (
+    request.method === 'thread/fork' &&
+    request.forkSourceThreadId !== undefined &&
+    threadId === request.forkSourceThreadId
   );
 }
 
@@ -1066,7 +1107,10 @@ export class CodexAppServerConnection {
   private readonly loadedThreadProviderRoutes = new Map<string, string>();
   private readonly closedProviderRouteThreads = new Set<string>();
   /** Thread request ids that timed out on the current worker, by method. */
-  private readonly abandonedThreadRequests = new Map<JsonRpcId, string>();
+  private readonly abandonedThreadRequests = new Map<
+    JsonRpcId,
+    { method: string; forkSourceThreadId?: string }
+  >();
   private unroutedWarningWindowStartedAt = 0;
   private suppressedUnroutedWarningCount = 0;
   private readonly pendingServerRequestsByOwner = new Map<
@@ -1097,6 +1141,19 @@ export class CodexAppServerConnection {
   private readonly processTerminations = new Map<
     ChildProcessWithoutNullStreams,
     Promise<void>
+  >();
+  /**
+   * Each process a shared restart retires, with the threads routed or
+   * stopping on it from when the restart began, until the process emits
+   * `exit`: the restart settles its owners at a grace timer, but their turns
+   * can run until the process is gone (on win32 the kill is an asynchronous
+   * taskkill).
+   */
+  /** Threads whose `thread/resume` refuses at the write while stopping. */
+  private readonly guardedResumes = new Map<string, Set<CodexResumeGuard>>();
+  private readonly retiringProcesses = new Map<
+    ChildProcessWithoutNullStreams,
+    Set<string>
   >();
   private externalAuthTransition: PendingExternalAuthTransition | null = null;
 
@@ -1248,6 +1305,8 @@ export class CodexAppServerConnection {
       this.initializePromise === null &&
       this.pendingResponses.size === 0 &&
       !this.pendingSharedRestartOwner &&
+      // Evicting would forget a retiring process's threads before it exits.
+      this.retiringProcesses.size === 0 &&
       !this.hasPendingServerRequests()
     );
   }
@@ -1280,6 +1339,7 @@ export class CodexAppServerConnection {
     this.idleRetainedThreads.delete(threadId);
     this.rootThreadOwners.set(threadId, owner);
     this.threadOwners.set(threadId, owner);
+    this.noteRetiringThread(threadId);
     this.flushPendingMcpStartupNotifications(threadId, owner);
   }
 
@@ -1289,7 +1349,13 @@ export class CodexAppServerConnection {
   ): void {
     this.disposedThreadTombstones.delete(threadId);
     this.threadOwners.set(threadId, owner);
+    this.noteRetiringThread(threadId);
     this.flushPendingMcpStartupNotifications(threadId, owner);
+  }
+
+  /** A thread routed on a retiring process (a late resume reply) is held too. */
+  private noteRetiringThread(threadId: string): void {
+    if (this.process) this.retiringProcesses.get(this.process)?.add(threadId);
   }
 
   unregisterOwner(owner: CodexAppServerConnectionOwner): void {
@@ -1417,6 +1483,65 @@ export class CodexAppServerConnection {
       ...Array.from(this.quarantinedOwners.values()),
       ...Array.from(this.pendingDisposedTurnInterrupts.values()),
     ].some((stopping) => stopping.threadId === threadId);
+  }
+
+  /**
+   * Throws `CodexThreadStoppingError` while a turn on `threadId` may still
+   * run: its owner's turn is active (a Stop waits for its terminal) or
+   * cancelling, or a shared restart is pending, or the thread was routed on
+   * a process a shared restart retired that has not yet exited. Synchronous, so a caller can run it at the write (`beforeSend`).
+   */
+  assertThreadNotStopping(threadId: string): void {
+    if (
+      this.threadOwners.get(threadId)?.hasActiveTurn() === true ||
+      this.isThreadCancelling(threadId) ||
+      this.pendingSharedRestartOwner !== null ||
+      Array.from(this.retiringProcesses.values()).some((threads) =>
+        threads.has(threadId),
+      )
+    )
+      throw new CodexThreadStoppingError(threadId);
+  }
+
+  /**
+   * Refuses now (`assertThreadNotStopping`, or `stopSignal` aborted), and
+   * again at the write of every `thread/resume` of `threadId` until
+   * `release` runs, so a stopped run writes nothing. The resume that passes
+   * the returned `guard` as `resumeGuard` answers only to its own Stop; any
+   * other resume of the thread answers to every armed one.
+   */
+  guardResumeWhileStopping(
+    threadId: string,
+    stopSignal?: AbortSignal,
+  ): { guard: CodexResumeGuard; release: () => void } {
+    stopSignal?.throwIfAborted();
+    this.assertThreadNotStopping(threadId);
+    const guard: CodexResumeGuard = { stopSignal };
+    const guards = this.guardedResumes.get(threadId) ?? new Set();
+    this.guardedResumes.set(threadId, guards.add(guard));
+    return {
+      guard,
+      release: () => {
+        guards.delete(guard);
+        if (guards.size === 0 && this.guardedResumes.get(threadId) === guards)
+          this.guardedResumes.delete(threadId);
+      },
+    };
+  }
+
+  /**
+   * Throws `CodexAppServerRetiringError` while the current process is going
+   * away: a shared restart is pending or has not seen it exit, or its stdout
+   * closed and it was sent SIGTERM (it stays current until it exits).
+   */
+  private assertProcessNotRetiring(): void {
+    if (
+      this.pendingSharedRestartOwner !== null ||
+      (this.process !== null &&
+        (this.pendingProcessFailureError !== null ||
+          this.retiringProcesses.has(this.process)))
+    )
+      throw new CodexAppServerRetiringError();
   }
 
   unsubscribeThreadBestEffort(
@@ -1646,6 +1771,7 @@ export class CodexAppServerConnection {
       cancelInFlight?: boolean;
       softTimeout?: SoftRequestTimeout;
       beforeSend?: (processNumber: number) => void;
+      resumeGuard?: CodexResumeGuard;
     },
   ): Promise<AppServerRequestResponse<TMethod>>;
   async request<TMethod extends AppServerRequestMethod>(
@@ -1664,6 +1790,8 @@ export class CodexAppServerConnection {
        * the process this number names gets the request and can answer it.
        */
       beforeSend?: (processNumber: number) => void;
+      /** This `thread/resume`'s own `guardResumeWhileStopping` guard. */
+      resumeGuard?: CodexResumeGuard;
     } = {},
   ): Promise<unknown> {
     if (method !== 'thread/resume') {
@@ -1865,11 +1993,16 @@ export class CodexAppServerConnection {
       signal?: AbortSignal;
       cancelInFlight?: boolean;
       beforeSend?: (processNumber: number) => void;
+      resumeGuard?: CodexResumeGuard;
     },
   ): Promise<unknown> {
     if (opts.signal?.aborted) {
       throw abortSignalError(opts.signal);
     }
+    // A turn/start never reaches a retiring app-server: refused here and
+    // again at the write (after `beforeSend`), so every attempt (a retry or a
+    // recovery replay too) is checked. After the reset it reaches a fresh one.
+    if (method === 'turn/start') this.assertProcessNotRetiring();
     const isCleanup =
       method === 'turn/interrupt' || method === 'thread/unsubscribe';
     const canDrain = (): boolean =>
@@ -1898,6 +2031,19 @@ export class CodexAppServerConnection {
     }
     if (opts.signal?.aborted) {
       throw abortSignalError(opts.signal);
+    }
+    const resumed =
+      method === 'thread/resume' && isRecord(params)
+        ? readString(params, 'threadId')
+        : undefined;
+    const guards =
+      resumed === undefined ? undefined : this.guardedResumes.get(resumed);
+    if (resumed !== undefined && guards) {
+      for (const { stopSignal } of opts.resumeGuard
+        ? [opts.resumeGuard]
+        : guards)
+        stopSignal?.throwIfAborted();
+      this.assertThreadNotStopping(resumed);
     }
     opts.beforeSend?.(this.processNumber);
     return this.sendRequest(method, params, opts);
@@ -1943,7 +2089,7 @@ export class CodexAppServerConnection {
           return;
         }
         if (method === 'thread/start') {
-          this.rememberAbandonedThreadRequest(id, method);
+          this.rememberAbandonedThreadRequest(id, pending);
         }
         this.pendingResponses.delete(id);
         pending.reject(abortSignalError(inFlightSignal));
@@ -1972,6 +2118,10 @@ export class CodexAppServerConnection {
         const resumeThreadId = readString(params, 'threadId');
         if (resumeThreadId) pending.resumeThreadId = resumeThreadId;
       }
+      if (method === 'thread/fork' && isRecord(params)) {
+        const forkSourceThreadId = readString(params, 'threadId');
+        if (forkSourceThreadId) pending.forkSourceThreadId = forkSourceThreadId;
+      }
       if (inFlightSignal?.aborted) {
         pending.reject(abortSignalError(inFlightSignal));
         return;
@@ -1983,7 +2133,11 @@ export class CodexAppServerConnection {
           method === 'thread/inject_items' && params && 'items' in params
             ? { ...params, items: normalizeCodexHistoryCallIds(params.items) }
             : params;
-        this.send({ id, method, params: outgoingParams });
+        // Serialized first (a toJSON or getter may run anything), then the
+        // retiring check after `beforeSend`, then the write of that frame.
+        const frame = JSON.stringify({ id, method, params: outgoingParams });
+        if (method === 'turn/start') this.assertProcessNotRetiring();
+        this.writeFrame(frame);
         if (method === 'turn/start') {
           this.dispatchedTurnCount += 1;
         }
@@ -1999,7 +2153,7 @@ export class CodexAppServerConnection {
               return;
             }
             if (isThreadMutationMethod(method)) {
-              this.rememberAbandonedThreadRequest(id, method);
+              this.rememberAbandonedThreadRequest(id, pending);
             }
             this.retainTimedOutResponse(
               id,
@@ -2091,8 +2245,11 @@ export class CodexAppServerConnection {
     }
   }
 
-  private rememberAbandonedThreadRequest(id: JsonRpcId, method: string): void {
-    this.abandonedThreadRequests.set(id, method);
+  private rememberAbandonedThreadRequest(
+    id: JsonRpcId,
+    { method, forkSourceThreadId }: PendingResponse,
+  ): void {
+    this.abandonedThreadRequests.set(id, { method, forkSourceThreadId });
     if (this.abandonedThreadRequests.size > MAX_ABANDONED_THREAD_REQUESTS) {
       const oldest = this.abandonedThreadRequests.keys().next().value;
       if (oldest !== undefined) this.abandonedThreadRequests.delete(oldest);
@@ -2132,16 +2289,23 @@ export class CodexAppServerConnection {
     responseId: JsonRpcId,
     response: Record<string, unknown>,
   ): void {
-    const method = this.abandonedThreadRequests.get(responseId);
-    if (method === undefined) return;
+    const abandoned = this.abandonedThreadRequests.get(responseId);
+    if (abandoned === undefined) return;
+    const { method } = abandoned;
     this.abandonedThreadRequests.delete(responseId);
     if (readRecord(response, 'error')) return;
     const result = readRecord(response, 'result');
     const thread = result ? readRecord(result, 'thread') : null;
     const threadId = thread ? readString(thread, 'id') : undefined;
     // A newer resume of the same thread will claim this subscription;
-    // unsubscribing now would drop that resume's notifications.
-    if (!threadId || this.isThreadClaimed(threadId)) return;
+    // unsubscribing now would drop that resume's notifications. A fork
+    // answered with its source never touches the source.
+    if (
+      !threadId ||
+      this.isThreadClaimed(threadId) ||
+      isForkSourceEcho(abandoned, threadId)
+    )
+      return;
 
     // Its notifications must not fall through to the sole-owner fallback.
     this.disposedThreadTombstones.add(threadId);
@@ -2343,10 +2507,14 @@ export class CodexAppServerConnection {
   }
 
   send(payload: Record<string, unknown>): void {
+    this.writeFrame(JSON.stringify(payload));
+  }
+
+  private writeFrame(frame: string): void {
     if (!this.process) {
       throw new Error('Codex app-server is not running');
     }
-    this.process.stdin.write(`${JSON.stringify(payload)}\n`);
+    this.process.stdin.write(`${frame}\n`);
   }
 
   completePendingServerRequest(
@@ -2427,8 +2595,12 @@ export class CodexAppServerConnection {
   ): void {
     for (const [id, pending] of Array.from(this.pendingResponses.entries())) {
       if (pending.owner === owner && pending.rejectOnOwnerFailure) {
-        if (pending.method === 'thread/start' && !pending.responseReceived) {
-          this.rememberAbandonedThreadRequest(id, pending.method);
+        if (
+          (pending.method === 'thread/start' ||
+            pending.method === 'thread/fork') &&
+          !pending.responseReceived
+        ) {
+          this.rememberAbandonedThreadRequest(id, pending);
         }
         pending.reject(error);
         this.pendingResponses.delete(id);
@@ -2944,7 +3116,16 @@ export class CodexAppServerConnection {
       return;
     }
 
+    const routed = new Set([
+      ...this.threadOwners.keys(),
+      ...Array.from(this.quarantinedOwners.values(), (q) => q.threadId),
+      ...Array.from(
+        this.pendingDisposedTurnInterrupts.values(),
+        (d) => d.threadId,
+      ),
+    ]);
     if (recoveryTarget) {
+      routed.add(recoveryTarget.threadId);
       this.clearOwnerRouting(owner);
     }
 
@@ -2954,6 +3135,10 @@ export class CodexAppServerConnection {
     if (!proc) {
       this.failAllForSharedRestart(owner, ownerError);
       return;
+    }
+    if (this.isProcessAlive(proc) && !this.retiringProcesses.has(proc)) {
+      this.retiringProcesses.set(proc, routed);
+      proc.once('exit', () => this.retiringProcesses.delete(proc));
     }
 
     this.terminateProcess(proc, 'SIGTERM');
@@ -3066,8 +3251,14 @@ export class CodexAppServerConnection {
         // A failed interrupt must not leave a dangerFullAccess turn running
         // indefinitely. Once the deadline expires, process-level recovery
         // takes precedence over preserving a busy peer on the shared
-        // app-server.
-        this.triggerSharedRestart(owner, quarantine.error, undefined, true);
+        // app-server. The target keeps its thread refused until exit.
+        const { threadId, turnId } = quarantine;
+        this.triggerSharedRestart(
+          owner,
+          quarantine.error,
+          { threadId, turnId },
+          true,
+        );
       },
     );
   }
@@ -3611,11 +3802,18 @@ export class CodexAppServerConnection {
       }
       const error = readRecord(response, 'error');
       const owner = retained.owner;
-      if (owner && !error && isThreadMutationMethod(retained.method)) {
-        const result = readRecord(response, 'result');
-        const thread = result ? readRecord(result, 'thread') : undefined;
-        const threadId = thread ? readString(thread, 'id') : undefined;
-        if (threadId) this.registerRootThread(threadId, owner);
+      const result = !error ? readRecord(response, 'result') : undefined;
+      const thread = result ? readRecord(result, 'thread') : undefined;
+      const threadId = thread ? readString(thread, 'id') : undefined;
+      const sourceEcho = !error && isForkSourceEcho(retained, threadId);
+      if (
+        owner &&
+        !error &&
+        !sourceEcho &&
+        threadId &&
+        isThreadMutationMethod(retained.method)
+      ) {
+        this.registerRootThread(threadId, owner);
       }
       retained.responseReceived = true;
       this.settleRetainedResponse(
@@ -3628,7 +3826,9 @@ export class CodexAppServerConnection {
                 readString(error, 'message') ?? 'JSON-RPC error',
               ),
             }
-          : { kind: 'success', value: response.result },
+          : sourceEcho
+            ? { kind: 'error', error: new Error(FORK_SOURCE_ECHO_ERROR) }
+            : { kind: 'success', value: response.result },
       );
       this.clearOrphanedMcpStartupNotifications();
       return;
@@ -3639,31 +3839,32 @@ export class CodexAppServerConnection {
     pending.responseReceived = true;
     pending.deadline?.cancel();
 
+    const error = readRecord(response, 'error');
+    const result = !error ? readRecord(response, 'result') : undefined;
+    const thread = result ? readRecord(result, 'thread') : undefined;
+    const threadId = thread ? readString(thread, 'id') : undefined;
     if (
-      !readRecord(response, 'error') &&
+      !error &&
+      threadId &&
       (pending.method === 'thread/start' || pending.method === 'thread/resume')
     ) {
-      const result = readRecord(response, 'result');
-      const thread = result ? readRecord(result, 'thread') : undefined;
-      const threadId = thread ? readString(thread, 'id') : undefined;
-      if (threadId) this.closedProviderRouteThreads.delete(threadId);
+      this.closedProviderRouteThreads.delete(threadId);
+    }
+    if (!error && isForkSourceEcho(pending, threadId)) {
+      if (this.pendingResponses.get(responseId) === pending) {
+        this.pendingResponses.delete(responseId);
+        pending.reject(new Error(FORK_SOURCE_ECHO_ERROR));
+      }
+      this.clearOrphanedMcpStartupNotifications();
+      return;
     }
     const owner = pending.owner;
-    if (
-      owner &&
-      !readRecord(response, 'error') &&
-      isThreadMutationMethod(pending.method)
-    ) {
-      const result = readRecord(response, 'result');
-      const thread = result ? readRecord(result, 'thread') : undefined;
-      const threadId = thread ? readString(thread, 'id') : undefined;
-      if (threadId) {
-        // Thread-scoped notifications can be emitted in the same stdout batch
-        // as the mutating response. Route them as soon as the response is
-        // read, before resolving the promise; the durable thread handle replaces this
-        // provisional owner.
-        this.registerRootThread(threadId, owner);
-      }
+    if (owner && !error && threadId && isThreadMutationMethod(pending.method)) {
+      // Thread-scoped notifications can be emitted in the same stdout batch
+      // as the mutating response. Route them as soon as the response is
+      // read, before resolving the promise; the durable thread handle replaces this
+      // provisional owner.
+      this.registerRootThread(threadId, owner);
     }
     this.deliverResponse(responseId, pending, response);
     this.clearOrphanedMcpStartupNotifications();

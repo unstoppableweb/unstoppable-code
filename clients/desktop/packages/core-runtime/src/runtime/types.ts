@@ -334,6 +334,12 @@ export interface CreateCanopyDispatcherOptions<
   handlers: CanopyRuntimeHandlerMaps<Q, I, S> | CanopyDispatcherHandlerMap<Q>;
   shutdownTimeoutMs?: number;
   /**
+   * Called once when shutdown ends, at its deadline or once it drains, with
+   * the operations whose handlers ignored their abort and are still running
+   * (CAN-9910).
+   */
+  onShutdownAbandoned?: (operations: readonly string[]) => void;
+  /**
    * Queries whose cancel or deadline rejects only once the handler itself
    * has settled (CAN-9912), so the caller's answer proves nothing it started
    * is still running. Every other operation still answers at the abort.
@@ -350,6 +356,12 @@ export interface CreateCanopyDispatcherKindOptions<
   handlers: CanopyRuntimeHandlerMaps<Q, I, S>;
   shutdownTimeoutMs?: number;
   /**
+   * Called once when shutdown ends, at its deadline or once it drains, with
+   * the operations whose handlers ignored their abort and are still running
+   * (CAN-9910).
+   */
+  onShutdownAbandoned?: (operations: readonly string[]) => void;
+  /**
    * Queries whose cancel or deadline rejects only once the handler itself
    * has settled (CAN-9912), so the caller's answer proves nothing it started
    * is still running. Every other operation still answers at the abort.
@@ -363,4 +375,10 @@ export interface CreateCanopyDispatcherLegacyOptions<
   definitions: Q;
   handlers: CanopyDispatcherHandlerMap<Q>;
   shutdownTimeoutMs?: number;
+  /**
+   * Called once when shutdown ends, at its deadline or once it drains, with
+   * the operations whose handlers ignored their abort and are still running
+   * (CAN-9910).
+   */
+  onShutdownAbandoned?: (operations: readonly string[]) => void;
 }

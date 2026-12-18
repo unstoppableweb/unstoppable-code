@@ -15,15 +15,28 @@ import {
   projectMcpServerFileView,
 } from '@canopy/core-runtime/node/catalog/mcp-servers';
 import {
+  environmentSecretSlot,
   ExecutionSecretGrants,
+  type ExecutionSecretRead,
   type ExecutionSecretReader,
 } from '@canopy/core-runtime/node/execution-secrets';
-import { createDaemonExecutionSecretReader } from '@canopy/core-runtime/node/vault';
+import {
+  createDaemonExecutionSecretReader,
+  createUserEnvironmentVault,
+  encodeUserEnvironmentDocument,
+  type VaultFamilyAuthority,
+} from '@canopy/core-runtime/node/vault';
+import type {
+  GitHubCredentialResolution,
+  GitHubCredentialUse,
+} from '@canopy/core-runtime/node/git/github-credential-lease';
+import { defaultEnvironmentNames } from '@canopy/core-runtime/user-environment';
 import { resetResolvedCanopyDataDirForTests } from '@canopy/desktop-shared/canopy-paths';
 import { normalizeMcpServerFile } from '@canopy/execution-engine/types/mcp-servers';
 import type { ExecutionSecretBinding } from '@canopy/protocol/canopy-core';
 import {
   createDefaultEnvironmentConfig,
+  normalizeEnvironmentConfig,
   resolveEnvironmentForRuntime,
   resolveEnvironmentSecretSlots,
 } from '@canopy/desktop-shared/lib/user-environment';
@@ -43,7 +56,6 @@ import * as safeStorageModule from '../../lib/safe-storage';
 import { SafeStorageWriteError } from '../../lib/safe-storage';
 import { getEnvironmentValueWritePolicy } from '../../lib/secure-storage-policy';
 import { storedSecretRef } from '../../lib/stored-secrets';
-import { environmentSecretSlot } from '../../lib/environment-secret-view';
 import { getMcpServerFilePath } from '../../lib/paths';
 import {
   mcpServerStoredSecretSlots,
@@ -483,5 +495,122 @@ describe('mcp.server execution reads in main and the daemon (CAN-10294)', () => 
         payload: { code: 'worker.executionSecret.unavailable' },
       });
     }
+  });
+});
+
+describe('environment execution reads in main and the daemon (CAN-10295)', () => {
+  let present: boolean;
+  const daemonReader = (): ExecutionSecretReader => {
+    const refused = { kind: 'blocked', reason: 'denied' } as const;
+    // The vault copy holds the document main seeds from the same config;
+    // without a file the authority binds no copy.
+    const authority: VaultFamilyAuthority = {
+      resolve: () =>
+        Promise.resolve<GitHubCredentialResolution>(
+          present
+            ? {
+                kind: 'available',
+                material: Buffer.from(encodeUserEnvironmentDocument(config)),
+                admit: <T>(use: () => T): Promise<GitHubCredentialUse<T>> =>
+                  Promise.resolve({ kind: 'admitted', value: use() }),
+              }
+            : { kind: 'absent', reason: 'absent' },
+        ),
+      set: () => Promise.resolve(refused),
+      clear: () => Promise.resolve(refused),
+      importIfAbsent: () => Promise.resolve(refused),
+    };
+    const { executionSource } = createUserEnvironmentVault({
+      authority,
+      identity: { brandId: 'canopy', build: 'development' },
+      legacyGeneration: () => Promise.resolve(present ? 'a'.repeat(64) : null),
+      names: defaultEnvironmentNames('Canopy'),
+    });
+    return createDaemonExecutionSecretReader({ environment: executionSource });
+  };
+  const binding = (
+    environmentId: string,
+    key: string,
+    record = 'config',
+  ): ExecutionSecretBinding => ({
+    name: key,
+    source: {
+      kind: 'stored-secret',
+      family: 'environment',
+      record,
+      ref: storedSecretRef(
+        'environment',
+        'config',
+        environmentSecretSlot(environmentId, key),
+      ),
+    },
+  });
+  const bindings = [
+    binding('leaf', 'SECRET'),
+    binding('parent', 'SECRET'),
+    binding('leaf', 'EMPTY'),
+    binding('leaf', 'HIDDEN'),
+    binding('parent', 'HIDDEN'),
+    binding('leaf', 'PATH'),
+    binding('leaf', 'SECRET', 'not-config'),
+  ];
+  const readBoth = (): Promise<(readonly ExecutionSecretRead[])[]> =>
+    Promise.all(
+      [desktopExecutionSecretReader, daemonReader()].map((reader) =>
+        reader.read(bindings, new AbortController().signal),
+      ),
+    );
+  beforeEach(() => {
+    present = true;
+    // Main reads its normalized config, as the store returns it.
+    config = normalizeEnvironmentConfig(config, '2026-11-05T00:00:00.000Z');
+  });
+
+  it('maps one config to identical references and values', async () => {
+    const [main, daemon] = await readBoth();
+    expect(daemon).toEqual(main);
+    expect(main).toEqual([
+      { status: 'ok', value: 'child' },
+      { status: 'ok', value: 'parent' },
+      { status: 'ok', value: '' },
+      { status: 'missing' },
+      { status: 'ok', value: 'secret' },
+      { status: 'missing' },
+      { status: 'missing' },
+    ]);
+  });
+
+  it('reads a renamed environment, a renamed key, a deleted environment and no file alike', async () => {
+    const leaf = config.environments.find(
+      (environment) => environment.id === 'leaf',
+    );
+    if (!leaf) throw new Error('Missing fixture');
+    leaf.name = 'Renamed';
+    let [main, daemon] = await readBoth();
+    expect(daemon).toEqual(main);
+    expect(main?.[0]).toEqual({ status: 'ok', value: 'child' });
+    leaf.variables = leaf.variables.map((entry) => ({
+      ...entry,
+      key: entry.key === 'SECRET' ? 'RENAMED' : entry.key,
+    }));
+    [main, daemon] = await readBoth();
+    expect(daemon).toEqual(main);
+    expect(main?.[0]).toEqual({ status: 'missing' });
+    config.environments = config.environments.filter(
+      (environment) => environment.id !== 'leaf',
+    );
+    [main, daemon] = await readBoth();
+    expect(daemon).toEqual(main);
+    expect(main?.slice(0, 3)).toEqual([
+      { status: 'missing' },
+      { status: 'ok', value: 'parent' },
+      { status: 'missing' },
+    ]);
+    // No file: main serves its default config, the daemon an empty map.
+    present = false;
+    config = createDefaultEnvironmentConfig('2026-11-05T00:00:00.000Z');
+    [main, daemon] = await readBoth();
+    expect(daemon).toEqual(main);
+    expect(main).toEqual(bindings.map(() => ({ status: 'missing' })));
   });
 });

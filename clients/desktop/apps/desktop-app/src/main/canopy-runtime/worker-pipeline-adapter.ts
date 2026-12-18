@@ -13,6 +13,7 @@ import {
   DAEMON_DOMAIN_IDS,
   getDaemonDomainRoute,
 } from './electron-daemon-runtime-client';
+import { isDaemonRoutableCaller } from './daemon-routable-caller';
 
 /*
  * Registers `worker.pipeline.execution.*` on the desktop dispatcher
@@ -50,7 +51,8 @@ export function createWorkerPipelineAdapter(
     }));
   return {
     queries: {
-      // Main reads a run on the daemon, else in process (CAN-7874).
+      // Main reads a run on the daemon, else in process (CAN-7874); a window
+      // fails closed on an outage (CAN-9913).
       'worker.pipeline.execution.get': async (params, context) => {
         const reads =
           getDaemonDomainRoute<PipelineReadDaemonRoute>(
@@ -58,15 +60,19 @@ export function createWorkerPipelineAdapter(
           ) ?? (await import('../lib/daemon-pipeline-read-route'));
         return reads.readPipelineExecutionInDaemon(
           'get',
-          (session) =>
-            session.query('worker.pipeline.execution.get', params, {
-              signal: context.signal,
-            }),
+          (session, options) =>
+            session.query(
+              'worker.pipeline.execution.get',
+              params,
+              options ?? { signal: context.signal },
+            ),
           async () =>
             (await handlers()).queries['worker.pipeline.execution.get'](
               params,
               context,
             ),
+          isDaemonRoutableCaller(context.caller) ? context.signal : undefined,
+          context.metadata.deadlineAt,
         );
       },
       // Main lists both hosts' runs on the daemon, else in process.
@@ -77,15 +83,19 @@ export function createWorkerPipelineAdapter(
           ) ?? (await import('../lib/daemon-pipeline-read-route'));
         return reads.listPipelineExecutionsInDaemon(
           params.limit ?? WORKER_PIPELINE_LIST_LIMIT_DEFAULT,
-          (session) =>
-            session.query('worker.pipeline.execution.list', params, {
-              signal: context.signal,
-            }),
+          (session, options) =>
+            session.query(
+              'worker.pipeline.execution.list',
+              params,
+              options ?? { signal: context.signal },
+            ),
           async () =>
             (await handlers()).queries['worker.pipeline.execution.list'](
               params,
               context,
             ),
+          isDaemonRoutableCaller(context.caller) ? context.signal : undefined,
+          context.metadata.deadlineAt,
         );
       },
     },

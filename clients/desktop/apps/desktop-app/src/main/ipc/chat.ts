@@ -336,6 +336,7 @@ import type {
 
 import { approvePlanExit, denyPlanExit } from '../mcp/plan-pending-requests';
 import { readPreferencesFile } from './preferences';
+import { resolveFreshPinHarness } from '../models/fresh-pin-harness';
 import { setApprovalModeSetter } from './approvals';
 import {
   beginApprovalModeTransition,
@@ -397,6 +398,7 @@ import {
   onCommittedArchiveUnblocks,
 } from '../services/chat-auto-archive';
 import { installSlackThreadUpdatesNotifier } from '../app-advisor/slack-thread-updates';
+import { installBotTriggerReplyTurnWake } from '../bots/bot-trigger-reply';
 import { chatCloseBlockReason } from '@canopy/core-runtime/node/agent/session';
 import { dispatchAppAdvisorChatMessage } from '../app-advisor/chat-service';
 
@@ -661,6 +663,7 @@ const HANDOFF_SUMMARY_KIND_VALUES: Record<
   'continue-on-other-harness': 'continue-on-other-harness',
   'stale-session': 'stale-session',
   'archived-chat': 'archived-chat',
+  'oversized-chat': 'oversized-chat',
 };
 
 /**
@@ -681,6 +684,7 @@ const HANDOFF_SUMMARY_KIND_SUFFIXES: Record<HandoffSummaryKind, string> = {
   'continue-on-other-harness': ' (Continue)',
   'stale-session': ' (Stale Session)',
   'archived-chat': ' (Archive)',
+  'oversized-chat': ' (Oversized Chat)',
 };
 
 function readHandoffSummaryKind(
@@ -2135,7 +2139,7 @@ async function pinSendModelLocked(
       ...req,
       model,
       providerType: getProviderForModel(model) ?? req.providerType,
-      executionHarness: getExecutionHarnessForModel(model),
+      executionHarness: resolveFreshPinHarness(model, { intent: 'send' }),
     };
   }
   if (tab.model !== model) {
@@ -2179,7 +2183,8 @@ async function pinSendModelLocked(
     providerType:
       pinned?.providerType ?? getProviderForModel(model) ?? req.providerType,
     executionHarness:
-      pinned?.executionHarness ?? getExecutionHarnessForModel(model),
+      pinned?.executionHarness ??
+      resolveFreshPinHarness(model, { intent: 'send' }),
   };
 }
 
@@ -2922,6 +2927,10 @@ function installDesktopChatAutoArchiver(
   installSlackThreadUpdatesNotifier((listener) =>
     chatState.onTurnStateCommitted(listener),
   );
+  // A Linear answer posts when its Bot's turn ends (CAN-10410).
+  installBotTriggerReplyTurnWake((listener) =>
+    chatState.onTurnStateCommitted(listener),
+  );
   installChatAutoArchiver({
     onTurnStateCommitted: (listener) =>
       chatState.onTurnStateCommitted(listener),
@@ -3095,7 +3104,15 @@ export function registerChatHandlers(
                     getChatHarnessOptions(resolution.modelId).includes(
                       resolution.harness,
                     )
-                      ? { executionHarness: resolution.harness }
+                      ? {
+                          executionHarness: resolveFreshPinHarness(
+                            resolution.modelId,
+                            {
+                              intent: 'auto-route',
+                              resolved: resolution.harness,
+                            },
+                          ),
+                        }
                       : {}),
                   },
                   getWindow,
@@ -3391,9 +3408,13 @@ export function registerChatHandlers(
       activeCoworkSession?.executionHarness ??
       persistedCoworkDispatch.executionHarness ??
       (persistedCoworkDispatch.model
-        ? getExecutionHarnessForModel(persistedCoworkDispatch.model)
+        ? resolveFreshPinHarness(persistedCoworkDispatch.model, {
+            intent: 'turn-routing',
+          })
         : undefined) ??
-      (model ? getExecutionHarnessForModel(model) : undefined) ??
+      (model
+        ? resolveFreshPinHarness(model, { intent: 'turn-routing' })
+        : undefined) ??
       // Cursor is both the provider and the harness, so a tab persisted with
       // the Cursor provider and no model still routes to Cursor (and its
       // runtime preflight) rather than silently falling back to Claude.
@@ -5917,8 +5938,13 @@ export function registerChatHandlers(
     const cwd = resolveWorktreeCwd(req.projectId, req.worktreeId);
     const kind = readHandoffSummaryKind(req.kind);
     let conversationText = req.conversationText;
+    // An oversized chat's summary is also built here, from the bounded text
+    // of its transcript: no image, file body or tool output is sent, so the
+    // summary request can't pass the size limit the chat did (CAN-10317).
     const hostBuiltChatId =
-      kind === 'continue-on-other-harness' ? req.chatId : undefined;
+      kind === 'continue-on-other-harness' || kind === 'oversized-chat'
+        ? req.chatId
+        : undefined;
     // One handle for this computer's transcript and its summary memo.
     const chatState = hostBuiltChatId ? getChatStateService() : undefined;
     let summaryGeneration = 0;
@@ -5929,7 +5955,8 @@ export function registerChatHandlers(
         false,
         buildHandoffSummaryInputFromTranscript,
       );
-      summaryGeneration = chatState.beginContinuationSummary();
+      if (kind === 'continue-on-other-harness')
+        summaryGeneration = chatState.beginContinuationSummary();
     }
     const taskKey = `helper:handoff-summary:${req.projectId}/${req.worktreeId}/${req.chatId ?? 'unspecified'}:${Date.now()}`;
     startObservedHelperTask({
@@ -5964,7 +5991,12 @@ export function registerChatHandlers(
         result.usage,
       );
       // Another computer's continuation forks with this summary (CAN-9101).
-      if (hostBuiltChatId && chatState && stillPaired?.() !== false)
+      if (
+        kind === 'continue-on-other-harness' &&
+        hostBuiltChatId &&
+        chatState &&
+        stillPaired?.() !== false
+      )
         chatState.rememberContinuationSummary(
           { projectId: req.projectId, worktreeId: req.worktreeId },
           hostBuiltChatId,

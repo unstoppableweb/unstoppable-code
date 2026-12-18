@@ -1338,13 +1338,20 @@ const defaultDeps: DesktopEnvironmentPortDeps = {
       await import('../approvals/effective-approval-policy');
     return effectiveApprovalPolicy(source);
   },
-  newChatApprovalMode: async (worktree): Promise<ApprovalMode> => {
+  newChatApprovalMode: async (worktree, call): Promise<ApprovalMode> => {
     const { resolvePersistedApprovalMode } =
       await import('../lib/approval-mode-resolution');
-    return resolvePersistedApprovalMode(
+    const mode = await resolvePersistedApprovalMode(
       worktree.workspaceId,
       worktree.worktreeId,
     );
+    // A chat a Bot-limited turn starts never begins on Full access, which
+    // would lift that Bot's limit there without the person choosing it
+    // (CAN-10431). The person can still switch it to Full access.
+    if (mode !== 'full-access') return mode;
+    const { botModeStartedChatMode } =
+      await import('../app-advisor/bot-mode-gate');
+    return botModeStartedChatMode(mode, call.host.botModeChat);
   },
   liveApprovalMode: (chat, mode, use): ApprovalMode =>
     (use === 'bound' ? callerBoundingApprovalMode : reachableApprovalMode)(

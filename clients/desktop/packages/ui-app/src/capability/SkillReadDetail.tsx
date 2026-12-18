@@ -337,7 +337,10 @@ function headingKey(text: string): string {
  * shows it.
  */
 function withoutRepeatedTitle(body: string, names: readonly string[]): string {
-  const match = /^\s*#[ \t]+(.+?)[ \t]*#*[ \t]*(?:\r?\n|$)/.exec(body);
+  const match =
+    /^(?:[ \t]*\r?\n)*[ \t]{0,3}#[ \t]+(.+?)[ \t]*#*[ \t]*(?:\r?\n|$)/.exec(
+      body,
+    );
   if (!match) return body;
   const keys = new Set(names.map(headingKey));
   return keys.has(headingKey(match[1])) ? body.slice(match[0].length) : body;
@@ -353,12 +356,17 @@ function withoutRepeatedDescription(
   description: string | undefined,
 ): string {
   if (!description) return body;
+  // Only a whole paragraph: no line of it may be indented code or start
+  // another block (a fence, heading, quote, list item, rule or HTML), and a
+  // blank line or the end of the text must close it, so removing it never
+  // changes how the rest parses (an opening fence or half a code span).
   const match =
-    /^\s*([^\n#>*\-`|][^\n]*(?:\r?\n(?!\s*\r?\n)[^\n]+)*)(?:\r?\n|$)/.exec(
+    /^(?:[ \t]*\r?\n)*[ \t]{0,3}((?![ \t`~#>*+\-=_<|]|\d+[.)])[^\n]+(?:\r?\n(?!\s*\r?\n)(?![ \t]*(?:[`~#>*+\-=_<|]|\d+[.)]))[^\n]+)*)(?:\r?\n(?=[ \t]*(?:\r?\n|$))|$)/.exec(
       body,
     );
   if (!match) return body;
-  return headingKey(match[1]) === headingKey(description)
+  const key = headingKey(match[1]);
+  return key !== '' && key === headingKey(description)
     ? body.slice(match[0].length)
     : body;
 }
@@ -378,6 +386,12 @@ export function skillContentUnderHeader<
   header: { title: string; description?: string },
   names: readonly string[] = [],
 ): T {
+  // Strip on the line breaks markdown reads: a lone `\r` ends a line too.
+  const lines = content.body.replace(/\r\n?/g, '\n');
+  const body = withoutRepeatedDescription(
+    withoutRepeatedTitle(lines, [header.title, ...names]),
+    header.description,
+  );
   return {
     ...content,
     frontmatter: Object.fromEntries(
@@ -385,10 +399,7 @@ export function skillContentUnderHeader<
         ([key]) => !HEADER_FRONTMATTER_KEYS.has(key),
       ),
     ),
-    body: withoutRepeatedDescription(
-      withoutRepeatedTitle(content.body, [header.title, ...names]),
-      header.description,
-    ),
+    body: body === lines ? content.body : body,
   };
 }
 

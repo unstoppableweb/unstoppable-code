@@ -65,6 +65,9 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   'electron-main:catalog-blueprints': shared(),
   'electron-main:catalog-cache': shared(),
   'electron-main:share-resolve': shared(READS),
+  'electron-main:cloud-endpoint': shared(READS),
+  // CAN-9905: candidate Cloud key probes; the daemon stores nothing.
+  'electron-main:cloud-key-validate': shared(),
   'electron-main:catalog-claude-mods': shared(),
   'electron-main:catalog-plugin-writes': shared(),
   'electron-main:catalog-source-list': shared(READS),
@@ -73,6 +76,8 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   'electron-main:chat-live-turns': shared(),
   'electron-main:chat-messaging': shared(),
   'electron-main:chat-queue': shared(),
+  // CAN-9199 L2 T1: the chat transfer list, Cloud only.
+  'electron-main:chat-transfer': shared(),
   'electron-main:chat-reads': shared(READS),
   'electron-main:chat-reset': shared(),
   'electron-main:chat-sessions': shared(),
@@ -96,6 +101,7 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   // CAN-9905 LG-3a: forwarded Ledger calls and the host channel; nothing
   // keyed by the id or its lease.
   'electron-main:ledger': shared(),
+  'electron-main:linear-token-validate': shared(),
   // CAN-9905 LG-2a: the Agent Ledger store calls and journals; nothing
   // keyed by the id or its lease.
   'electron-main:ledger-store': shared(),
@@ -145,6 +151,7 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   // Held PRs (Ruling 21:34-B and follow-ups), reviewed on their heads.
   'electron-main:catalog-selection': shared(), // #13305
   'electron-main:process-pids': shared(), // #13641
+  'electron-main:codex-seeds': shared(), // CAN-9909 P4a
   'electron-main:automation-runs': shared(), // #12847, #13618
   'electron-main:pipeline-packages': shared(), // #12847
   'electron-main:automation-store': shared(), // #13618
@@ -167,14 +174,24 @@ export const ELECTRON_MAIN_CLIENT_IDS: Readonly<
   'electron-main:ollama': events(),
   // CAN-9912 L6 A1: catalog calls plus its events stream, reopened on reconnect.
   'electron-main:org-project-catalog': events(),
+  // CAN-9911: skill share nudge calls plus its events stream, reopened on reconnect.
+  'electron-main:skill-share-nudge': events(),
+  // CAN-9911: skill suggestion calls plus its events stream, reopened on reconnect.
+  'electron-main:skill-suggestions': events(),
   // CAN-10302: org project links reads and decisions.
   'electron-main:org-project-links': shared(
     'unary list and decide calls; lease-bound, like the other shared reads',
+  ),
+  // CAN-9910: the Slack interest block list's read and add.
+  'electron-main:slack-interest-block-list': shared(
+    'unary read and add calls; lease-bound, like the other shared reads',
   ),
   // CAN-9912 L6: the external project import's provider presence query.
   'electron-main:external-provider-presence': shared(READS),
   // CAN-9912 L6: github:list-user-repos and the resource.list GitHub port.
   'electron-main:github-repositories': shared(READS),
+  // CAN-9912 L6: settings:github-cli-status, the daemon's `gh` status read.
+  'electron-main:github-cli-status': shared(READS),
   'electron-main:operation-reads': events(),
   // CAN-9905 S2: the space notification policy and campaign config mirrors
   // (streams) plus the spaces publish, refresh and set it relays (unary).

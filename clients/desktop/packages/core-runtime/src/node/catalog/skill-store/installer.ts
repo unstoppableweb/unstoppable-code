@@ -92,7 +92,17 @@ export async function installSkill(
   treeEntries: TreeEntry[],
   sourceDir: string,
   token: string | null,
-  { keepExisting = false }: { readonly keepExisting?: boolean } = {},
+  {
+    keepExisting = false,
+    signal,
+    beforeCommit,
+  }: {
+    readonly keepExisting?: boolean;
+    /** Checked before each download and before the swap (CAN-9910 D2e). */
+    readonly signal?: AbortSignal;
+    /** Called once the swap is certain to start, never after an abort. */
+    readonly beforeCommit?: () => void;
+  } = {},
 ): Promise<'installed' | 'kept'> {
   const sanitized = sanitizeName(skill.name);
   const skillDir = path.join(sourceDir, sanitized);
@@ -150,10 +160,13 @@ export async function installSkill(
       fs.mkdirSync(parentDir, { recursive: true });
 
       // Download and write file
+      signal?.throwIfAborted();
       const rawUrl = `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${fileEntry.path}`;
       const content = await httpsGetBuffer(rawUrl, { headers });
       fs.writeFileSync(targetPath, content);
     }
+    // An abort after the last download leaves the old copy untouched.
+    signal?.throwIfAborted();
     // Rule K1 (CAN-9774): in keep-existing mode the check and the rename
     // below run in one synchronous block, with no await between them, so no
     // in-app writer on this thread can publish in between. Anything already
@@ -161,6 +174,7 @@ export async function installSkill(
     const hadExisting =
       fs.lstatSync(skillDir, { throwIfNoEntry: false }) !== undefined;
     if (keepExisting && hadExisting) return 'kept';
+    beforeCommit?.();
     if (hadExisting) fs.renameSync(skillDir, backupDir);
     try {
       fs.renameSync(stagedSkillDir, skillDir);

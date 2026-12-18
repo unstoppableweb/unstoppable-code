@@ -1,28 +1,45 @@
 import { useId, useRef, useState, type JSX, type ReactNode } from 'react';
+import { BOT_NAME_MAX_LENGTH } from '@canopy/protocol/canopy-core/core';
+import { ORCHESTRATOR_LABEL } from '@canopy/protocol/ui-labels';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import type { PreferencesSavePatch } from '@canopy/desktop-shared/types';
 import type { ProfileRoleId } from '@canopy/protocol/plugin-catalog';
 import {
   FieldError,
+  OnboardingBotIdentity,
   OnboardingDataChoices,
   OnboardingProjectList,
   OnboardingWelcomeScene,
   RoleBubbles,
+  Select,
   TextInput,
+  type BubbleTuning,
   type OnboardingDirection,
   type OnboardingStepView,
 } from '@canopy/ui-shared/components';
 import {
+  AgentIcon,
   BarChart4BarsIcon,
+  BulletListIcon,
   CodeIcon,
+  GitPullRequestIcon,
   KanbanIcon,
+  MapIcon,
   MoreHorizontalIcon,
   PencilIcon,
   RocketLaunchIcon,
+  ScheduleIcon,
+  SearchIcon,
   TargetIcon,
   WrenchIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
+import { BotGlyph } from '@canopy/ui-shared/components/bots';
 import { brand } from '@/lib/brand';
+import { generateDesktopBotAvatar } from '@/lib/bots/desktop-bots-client';
+import {
+  FIRST_JOB_REST_LINE,
+  type FirstJobId,
+} from '@/lib/onboarding/firstJobs';
 import {
   useConsentDataChoices,
   type ConsentDataChoicesSeed,
@@ -30,10 +47,25 @@ import {
 import { OnboardingAgents } from './OnboardingAgents';
 import { useOnboardingGatewayDraftStore } from './onboardingGatewayDraft';
 import { OnboardingTerms, OnboardingWelcomePoints } from './OnboardingTerms';
+import {
+  BOT_NAME_SUGGESTIONS,
+  type OnboardingBotIdentity as BotIdentity,
+} from './useOnboardingBotIdentity';
+import {
+  OTHER_PROJECT,
+  type OnboardingFirstJob,
+} from './useOnboardingFirstJob';
 import type { OnboardingProjects } from './useOnboardingProjects';
 
 /** Every step the flow has, in order. */
-const ALL_ONBOARDING_STEPS = ['welcome', 'role', 'agents', 'projects'] as const;
+const ALL_ONBOARDING_STEPS = [
+  'welcome',
+  'role',
+  'agents',
+  'bot',
+  'job',
+  'projects',
+] as const;
 export type OnboardingStepId = (typeof ALL_ONBOARDING_STEPS)[number];
 
 /**
@@ -43,9 +75,53 @@ export type OnboardingStepId = (typeof ALL_ONBOARDING_STEPS)[number];
  */
 const SHOW_ROLE_STEP: boolean = false;
 
-/** The steps the flow shows, in order. */
+/**
+ * Every step the flow can show, in order. The bot steps ("Make it yours",
+ * CAN-10443, and the first job, CAN-10444) show only when the account step
+ * decides they do (`onboardingSteps`).
+ */
 export const ONBOARDING_STEPS: readonly OnboardingStepId[] =
   ALL_ONBOARDING_STEPS.filter((id) => SHOW_ROLE_STEP || id !== 'role');
+
+/**
+ * The steps this run shows: today's three, ending with the projects, or the
+ * bot steps, where the first job takes the projects' place.
+ */
+export function onboardingSteps(
+  botSteps: boolean,
+): readonly OnboardingStepId[] {
+  return ONBOARDING_STEPS.filter((id) =>
+    botSteps ? id !== 'projects' : id !== 'bot' && id !== 'job',
+  );
+}
+
+/**
+ * The first-job step's bubbles: livelier than the picker's own idle (the
+ * bubbles wander about 10 to 20 px/s and the group turns slowly), and they
+ * bloom out of the middle one after another over about three seconds. The
+ * numbers are the storyboard sketch's
+ * (`docs/planning/2026-12-17-bot-first-onboarding/storyboard.html`).
+ */
+const FIRST_JOB_BUBBLES: Partial<BubbleTuning> = {
+  drift: 26,
+  swirl: 0.16,
+  entranceGrow: 2.4,
+  entranceStagger: 0.28,
+};
+
+const FIRST_JOB_ICONS: Readonly<
+  Record<FirstJobId, (props: { size?: number }) => JSX.Element>
+> = {
+  tour_project: MapIcon,
+  pull_requests: GitPullRequestIcon,
+  developer_brief: ScheduleIcon,
+  new_bot: AgentIcon,
+  make_plan: BulletListIcon,
+  research: SearchIcon,
+  general_brief: ScheduleIcon,
+  small_tool: WrenchIcon,
+  something_else: MoreHorizontalIcon,
+};
 
 /**
  * Whether the stored data choices are known yet: `loading` while they are
@@ -96,11 +172,32 @@ const STEP_COPY: Readonly<
     description:
       'Agents read your code, make changes and run commands for you. Use a Claude or Codex subscription you already pay for at no extra cost, or pay as you go with AI Credits.',
   },
+  bot: {
+    title: ORCHESTRATOR_LABEL,
+    // The bot's own words: it says what it is for and asks for a name.
+    description: 'Hi. I run things for you here. What should I go by?',
+  },
+  job: {
+    title: ORCHESTRATOR_LABEL,
+    description: FIRST_JOB_REST_LINE,
+  },
   projects: {
     title: 'Import your projects',
     description: 'Folders stay where they are, and nothing runs until you ask.',
   },
 };
+
+/**
+ * The account step's copy when the bot step follows it (CAN-10443): "agent"
+ * beside the bot on the next screen would read as two names for one thing,
+ * and the step is about how the bot and chats are paid for. Without the bot
+ * step it keeps today's copy (`STEP_COPY.agents`).
+ */
+const ACCOUNT_STEP_COPY = {
+  title: 'Connect an account',
+  description:
+    'Your bot and your chats run on an AI account. Use a Claude or Codex subscription you already pay for at no extra cost, or pay as you go with AI Credits.',
+} as const;
 
 /** Save the chosen role as Settings does (`ProfileRoleSection`). */
 async function saveRole(role: ProfileRoleId, detail: string): Promise<void> {
@@ -118,6 +215,10 @@ async function saveRole(role: ProfileRoleId, detail: string): Promise<void> {
  */
 export function useOnboardingSteps({
   step,
+  steps,
+  chooseSteps,
+  bot,
+  firstJob,
   go,
   finish,
   projects,
@@ -128,8 +229,22 @@ export function useOnboardingSteps({
   mark,
 }: {
   readonly step: OnboardingStepId;
+  /** The steps this run shows (`onboardingSteps`). */
+  readonly steps: readonly OnboardingStepId[];
+  /**
+   * Decides, as the account step's Next is pressed, whether the bot step
+   * follows, and returns the steps from there on.
+   */
+  readonly chooseSteps: () => readonly OnboardingStepId[];
+  /** The bot step's name and avatar (`useOnboardingBotIdentity`). */
+  readonly bot: BotIdentity;
+  /** The first-job step's jobs and answer (`useOnboardingFirstJob`). */
+  readonly firstJob: OnboardingFirstJob;
   readonly go: (next: OnboardingStepId, way: OnboardingDirection) => void;
-  /** Close the flow; the picked projects are added after it closes. */
+  /**
+   * Close the flow; the picked projects are added, or the first job handed
+   * to the bot, after it closes.
+   */
   readonly finish: () => void;
   readonly projects: OnboardingProjects;
   /**
@@ -170,7 +285,7 @@ export function useOnboardingSteps({
   const [roleSave, setRoleSave] = useState<'idle' | 'saving' | 'failed'>(
     'idle',
   );
-  const index = ONBOARDING_STEPS.indexOf(step);
+  const index = steps.indexOf(step);
   // The step on screen now, for work that finishes later (the role save):
   // it moves on only if the person is still where it started.
   const current = useRef(step);
@@ -179,12 +294,12 @@ export function useOnboardingSteps({
   // the step for the person to press Next again.
   const draft = useRef({ role, roleDetail });
   draft.current = { role, roleDetail };
-  const forward = (): void => {
-    const next = ONBOARDING_STEPS[index + 1];
+  const forward = (list: readonly OnboardingStepId[] = steps): void => {
+    const next = list[list.indexOf(step) + 1];
     if (next) go(next, 'forward');
   };
   const back = (): void => {
-    const previous = ONBOARDING_STEPS[index - 1];
+    const previous = steps[index - 1];
     if (previous) go(previous, 'back');
   };
   const base = {
@@ -192,9 +307,11 @@ export function useOnboardingSteps({
     // The dots count the steps after the welcome, which shows none: the
     // first one after it is the first dot.
     index: Math.max(index - 1, 0),
-    count: ONBOARDING_STEPS.length - 1,
+    count: steps.length - 1,
     mark,
-    ...STEP_COPY[step],
+    ...(step === 'agents' && steps.includes('bot')
+      ? ACCOUNT_STEP_COPY
+      : STEP_COPY[step]),
     back: index > 0 ? { label: 'Back', run: back } : undefined,
   };
   if (step === 'welcome')
@@ -354,17 +471,20 @@ export function useOnboardingSteps({
           // A gateway connected with models chosen is saved first, as its
           // own Save would; a failed save keeps the step, with the setup's
           // error, for Next to try again.
+          // The bot step is decided here, once (`chooseSteps`), after a
+          // gateway's save, so a gateway connected on this step counts.
           run: (): void => {
             const save = useOnboardingGatewayDraftStore.getState().save;
             if (save === null) {
-              forward();
+              forward(chooseSteps());
               return;
             }
             setGatewaySaving(true);
             void save().then(
               (saved): void => {
                 setGatewaySaving(false);
-                if (saved && current.current === 'agents') forward();
+                if (saved && current.current === 'agents')
+                  forward(chooseSteps());
               },
               (error: unknown): void => {
                 reportClientAppError(error);
@@ -376,6 +496,130 @@ export function useOnboardingSteps({
         content: <OnboardingAgents />,
       },
     };
+  if (step === 'bot')
+    return {
+      ...base,
+      // The bot's avatar is the mark, its name the title, and its line the
+      // description. The name is typed by the person: replay masks it.
+      mark: <BotGlyph value={bot.glyph} size="lg" />,
+      title: bot.shownName,
+      privateTitle: true,
+      subtitle: `Your ${ORCHESTRATOR_LABEL}`,
+      parts: {
+        // A failed save keeps the step, with its error under the field, for
+        // Next to try again.
+        primary: {
+          label: 'Next',
+          disabled: bot.busy,
+          run: (): void => {
+            if (bot.busy) return;
+            void bot.submit().then(
+              (saved): void => {
+                if (saved && current.current === 'bot') forward();
+              },
+              (error: unknown): void => {
+                reportClientAppError(error);
+              },
+            );
+          },
+        },
+        content: (
+          <OnboardingBotIdentity
+            rootRef={bot.rootRef}
+            theme={bot.theme}
+            name={bot.field}
+            onNameChange={bot.setName}
+            nameMaxLength={BOT_NAME_MAX_LENGTH}
+            error={bot.error}
+            suggestions={BOT_NAME_SUGGESTIONS}
+            onKeep={bot.keep}
+            tileSeeds={bot.tileSeeds}
+            selectedTile={bot.selectedTile}
+            onSelectTile={bot.selectTile}
+            onShuffle={bot.shuffle}
+            generateAvatar={generateDesktopBotAvatar}
+            onUseGenerated={bot.applyGenerated}
+            disabled={bot.saving}
+          />
+        ),
+      },
+    };
+  if (step === 'job') {
+    const { choice, picked } = firstJob;
+    const question = picked?.question ?? { kind: 'none' };
+    return {
+      ...base,
+      // The card is the bot's, as on the step before: its line says where
+      // the picked job will land.
+      mark: <BotGlyph value={bot.glyph} size="lg" />,
+      title: bot.shownName,
+      privateTitle: true,
+      subtitle: `Your ${ORCHESTRATOR_LABEL}`,
+      description: picked?.line ?? FIRST_JOB_REST_LINE,
+      parts: {
+        bleed: true,
+        // Skip finishes with nothing sent; Start waits for the answer.
+        primary: {
+          label: picked === null ? 'Skip' : 'Start',
+          quiet: picked === null,
+          disabled: picked !== null && !firstJob.ready,
+          run: finish,
+        },
+        // The job's one question, beside the action.
+        field:
+          question.kind === 'project' ? (
+            <Select
+              aria-label="Project"
+              data-testid="onboarding-first-job-project"
+              options={[
+                ...projects.importable.map((candidate) => ({
+                  value: candidate.id,
+                  label: candidate.displayName,
+                  maskInReplay: true,
+                })),
+                // Not once as many folders are chosen as a search checks.
+                ...(projects.folderLimitReached
+                  ? []
+                  : [{ value: OTHER_PROJECT, label: 'Other…' }]),
+              ]}
+              value={firstJob.projectId}
+              onValueChange={firstJob.chooseProject}
+              disabled={projects.choosing}
+            />
+          ) : question.kind === 'text' ? (
+            <TextInput
+              autoFocus
+              aria-label={question.label}
+              data-testid="onboarding-first-job-answer"
+              value={firstJob.answer}
+              onChange={(event): void => firstJob.setAnswer(event.target.value)}
+              placeholder={question.label}
+            />
+          ) : undefined,
+        content: (
+          <div
+            data-testid="onboarding-first-job"
+            data-job-set={choice?.set}
+            className="flex min-h-0 flex-1 flex-col"
+          >
+            {choice !== null && (
+              <RoleBubbles
+                aria-label="First job"
+                items={choice.jobs.map((job) => ({
+                  id: job.id,
+                  label: job.label,
+                  icon: FIRST_JOB_ICONS[job.id],
+                }))}
+                selectedId={picked?.id ?? null}
+                onChoose={firstJob.pick}
+                tuning={FIRST_JOB_BUBBLES}
+              />
+            )}
+          </div>
+        ),
+      },
+    };
+  }
   const chosen = projects.picked.size > 0;
   return {
     ...base,
@@ -400,7 +644,7 @@ export function useOnboardingSteps({
           allPicked={projects.allPicked}
           onToggleAll={projects.toggleAll}
           onRetry={projects.retry}
-          onChooseFolder={projects.chooseFolder}
+          onChooseFolder={(): void => void projects.chooseFolder()}
           folderLimitReached={projects.folderLimitReached}
         />
       ),

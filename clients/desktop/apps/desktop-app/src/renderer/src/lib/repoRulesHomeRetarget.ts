@@ -112,6 +112,10 @@ export function retargetHomeAfterRepoRulesApplied(
     composer.advanceWorkspaceSelectionGeneration();
     return false;
   }
-  composer.selectWorkspace(result.workspaceId, { explicit: false });
+  // Not the person's pick: a Home that starts on the bot stays there.
+  composer.selectWorkspace(result.workspaceId, {
+    explicit: false,
+    keepBotTarget: true,
+  });
   return true;
 }

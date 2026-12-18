@@ -118,7 +118,7 @@ import {
 import { setVisibleContext } from '@/lib/osNotifications';
 import { activeChatSelection } from '@/stores/chat/active-chat-selection';
 import { subscribeStandaloneChatArchiveOverlay } from './standaloneChatVisibility';
-import { subscribeAppAdvisorDockCover } from './appAdvisorDockCover';
+import { subscribeMainContentCover } from './mainContentCover';
 
 const chatStore = createStore<ChatState>()((...a) => ({
   ...createRevisionedSlice(...a),
@@ -543,9 +543,9 @@ export function initializeVisibleContextSync(): () => void {
       }
     });
 
-  // The docked Orchestrator page covers the open page, and leaving it shows
-  // that page again, so both change what is actually visible.
-  const unsubscribeAppAdvisorDockCover = subscribeAppAdvisorDockCover(() => {
+  // The docked Orchestrator page or an open live share covers the open page,
+  // and leaving it shows that page again, so both change what is visible.
+  const unsubscribeMainContentCover = subscribeMainContentCover(() => {
     const next = computeVisibleContext(useChatStore.getState());
     if (
       next.worktreeKey !== lastVisibleWorktreeKey ||
@@ -585,7 +585,7 @@ export function initializeVisibleContextSync(): () => void {
     unsubscribeSurfaceCover();
     unsubscribeShownPairedPanel();
     unsubscribeChatStore();
-    unsubscribeAppAdvisorDockCover();
+    unsubscribeMainContentCover();
     unsubscribeNavigationStore();
     unsubscribeStandaloneChatArchiveOverlay();
     disposeVisibleContextSync = null;

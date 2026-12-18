@@ -74,6 +74,11 @@ function run(
   request: UserEnvironmentRunRequest,
 ): Promise<UserEnvironmentRunResult> {
   return new Promise((resolve) => {
+    const { signal } = request;
+    if (signal?.aborted) {
+      resolve({ kind: 'timeout' });
+      return;
+    }
     let child: ChildProcess;
     try {
       child = spawn(request.file, [...request.args], {
@@ -95,8 +100,15 @@ function run(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
       resolve(result);
     };
+    // CAN-10348: the resolver's dispose ends a capture the daemon outlives.
+    const onAbort = (): void => {
+      killChild(child, request.processGroup);
+      finish({ kind: 'timeout' });
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
     const timer = setTimeout(() => {
       killChild(child, request.processGroup);
       finish({ kind: 'timeout' });

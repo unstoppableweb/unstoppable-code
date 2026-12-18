@@ -1,4 +1,4 @@
-import { getCodeGraphWorktreeService } from '@canopy/desktop-shared/node/code-graph/service';
+import { getCodeGraphWorktreeLifecycle } from '@canopy/desktop-shared/node/code-graph/lifecycle';
 import {
   getWorktreeCodeGraphDbPath,
   getWorktreeCodeGraphDir,
@@ -84,7 +84,7 @@ const service = createCodeGraphWorktreeBuildService({
   clearFingerprintCache: (dbPath) =>
     clearCodeGraphWorktreeFingerprintCache(dbPath),
   withWorktreeClosed: (workspaceId, worktreeId, operation) =>
-    getCodeGraphWorktreeService().withWorktreeClosed(
+    getCodeGraphWorktreeLifecycle().withWorktreeClosed(
       workspaceId,
       worktreeId,
       operation,

@@ -6,6 +6,7 @@ import {
   LedgerOpaqueIdSchema,
   countCodePoints,
   isLedgerGlobalContainer,
+  ledgerGlobalAccountKey,
   ledgerGlobalOwnerKey,
   type LedgerActorKind,
   type LedgerContainer,
@@ -149,15 +150,7 @@ export function parseLedgerScopeBinding(
   };
 }
 
-const LEDGER_SIGNED_OUT_ACCOUNT_KEY = 'signed_out';
-const LEDGER_ACCOUNT_KEY_PREFIX = 'account:';
-
-/** `signed_out`, or `account:<accountId>` for a signed-in account. */
-export function ledgerGlobalAccountKey(accountId: string | null): string {
-  return accountId === null
-    ? LEDGER_SIGNED_OUT_ACCOUNT_KEY
-    : `${LEDGER_ACCOUNT_KEY_PREFIX}${accountId}`;
-}
+export { ledgerGlobalAccountKey };
 
 export function parseLedgerGlobalScopeKey(
   input: LedgerFindGlobalScopeInput,

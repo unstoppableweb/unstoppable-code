@@ -5,7 +5,10 @@ import {
   type CatalogProviderConnectorListResult,
   type ProviderConnectorCatalogEntry,
 } from '@canopy/protocol/canopy-core';
-import { CanopyOperationError } from '../../runtime/errors';
+import {
+  CanopyOperationError,
+  canopyCancelledError,
+} from '../../runtime/errors';
 import type {
   CanopyDispatcherHandlerMap,
   CanopyDispatcherInstructionHandlerMap,
@@ -123,6 +126,26 @@ function requireStaging(
   });
 }
 
+/**
+ * A claimed lease is released only by its writer, so a cancelled read stops
+ * waiting for it instead of holding the call until the write ends.
+ */
+function untilSettledOrCancelled(
+  settled: Promise<void>,
+  signal: AbortSignal,
+): Promise<void> {
+  if (signal.aborted) return Promise.reject(canopyCancelledError());
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(canopyCancelledError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    settled.then(resolve, reject).finally(() => {
+      signal.removeEventListener('abort', onAbort);
+    });
+  });
+}
+
 export function createCoreMcpHarnessInstallHandlers(
   host: CoreMcpHarnessInstallHost,
 ): {
@@ -138,9 +161,15 @@ export function createCoreMcpHarnessInstallHandlers(
     host.listProviderConnectors ?? listAdvertisedCodexProviderConnectors;
   return {
     queries: {
-      'core.catalog.mcpServer.harnessInstall.list': async ({ afterLease }) => {
+      'core.catalog.mcpServer.harnessInstall.list': async (
+        { afterLease },
+        { signal },
+      ) => {
         if (afterLease !== undefined)
-          await requireStaging(host).leases.whenSettled(afterLease);
+          await untilSettledOrCancelled(
+            requireStaging(host).leases.whenSettled(afterLease),
+            signal,
+          );
         const raw = await records.store.read();
         const sanitized: typeof raw = {};
         for (const [id, record] of Object.entries(raw)) {

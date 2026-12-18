@@ -35,6 +35,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
   CoreWorkspaceCreateParamsSchema,
+  CoreWorkspaceDeleteParamsSchema,
   CoreWorkspaceImportParamsSchema,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
@@ -99,14 +100,27 @@ import {
   __setDesktopW5FileStoreForTests,
   createW5CommitLogFileStore,
   getW5IdentityStore,
+  readW5Revisions,
 } from '../lib/w5-commit-log-file-store';
 import { nodeW5FileStore } from '../lib/w5-file-store';
 import { isRecord } from '../lib/type-guards';
 import { settleDetachedWork } from '@canopy/desktop-shared/node/lib/detached-work';
-import { listWorkEntryIds } from '../lib/cowork-work-entries';
+import * as coworkWorkEntries from '../lib/cowork-work-entries';
+import { createWorkEntry, listWorkEntryIds } from '../lib/cowork-work-entries';
+import * as destructiveRecovery from '../lib/w5-destructive-recovery';
+import { getWorkspaceWorkEntriesFilePath } from '../lib/paths';
 import { discoverExternalProjects } from '../external-projects/discovery';
 import { importExternalProjects } from '../external-projects/import';
-import { readCodexReconstructionSeed } from '@canopy/core-runtime/node/agent/providers/codex';
+import {
+  codexProviderRuntime,
+  readCodexReconstructionSeed,
+} from '@canopy/core-runtime/node/agent/providers/codex';
+import { publishCodexReconstructionSeed as publishSeedFile } from '@canopy/core-runtime/node/agent/providers/codex/reconstruction-seed-writer';
+import { createElectronDaemonConnectionService } from '../canopy-runtime/electron-daemon-connection';
+import {
+  codexSeedSender,
+  createDaemonCodexSeedRoute,
+} from '../canopy-runtime/daemon-codex-seed-route';
 import { BRAND } from '@canopy/brand/current';
 import { getBrandOwnedDataDirRoots } from '@canopy/execution-engine/canopy-paths';
 import { brandOwnedDataRoots } from '@canopy/core-runtime/node/external-projects/excluded-roots';
@@ -1958,6 +1972,187 @@ test('an imported Codex chat whose tool call holds a token stores its reconstruc
   }
 });
 
+// CAN-9909 P4a: a reopened desktop's shared daemon socket predates its owner
+// takeover, so the seed publish must replace it, and another route's call in
+// flight on it refuses that retryably. The publish waits for it to go idle:
+// the chat is never saved read-only, so the ledger never skips a demoted one.
+test('a Codex import over a busy pre-takeover shared socket still saves a continuable chat', async () => {
+  const fixture = realpathSync(
+    mkdtempSync(join(homedir(), '.canopy-create-capture-')),
+  );
+  const savedCodexHome = process.env.CODEX_HOME;
+  const authorityId = 'authority-seeds';
+  let adopted = false;
+  let attaches = 0;
+  let answerRead = (): void => undefined;
+  const readGate = new Promise<void>((resolve) => {
+    answerRead = resolve;
+  });
+  // A daemon socket offers and serves the publish only if it initialized
+  // after the takeover; the real seed writer stands in for core-daemon's.
+  const attach = (
+    signal: AbortSignal,
+    connected?: (c: object) => void,
+  ): Promise<object> => {
+    signal.throwIfAborted();
+    attaches += 1;
+    const proven = adopted;
+    const socket = new AbortController();
+    const transportClosed = new Promise<void>((resolve) =>
+      socket.signal.addEventListener('abort', (): void => resolve()),
+    );
+    const client = {
+      identity: { authorityId, profile: 'core' as const },
+      signal: socket.signal,
+      manifest: {
+        has: (_kind: string, name: string): boolean =>
+          proven && name === 'core.agent.codexReconstructionSeed.publish',
+      },
+      instruction: (
+        name: string,
+        params: Record<string, unknown>,
+      ): Promise<unknown> => {
+        if (name === 'core.client.lease.acquire')
+          return Promise.resolve({
+            ...params,
+            leaseId: `lease-${attaches}`,
+            expiresAt: new Date(Date.now() + 60_000).toISOString(),
+            renewAfterMs: 15_000,
+            revision: 0,
+          });
+        if (name !== 'core.agent.codexReconstructionSeed.publish')
+          return Promise.resolve({});
+        if (!proven) return Promise.reject(new Error('missing grant'));
+        return publishSeedFile(
+          dataDir,
+          params.items as Parameters<typeof publishSeedFile>[1],
+        ).then((seedId) => ({ seedId }));
+      },
+      query: (): Promise<unknown> => readGate.then(() => ({ ok: true })),
+      openStream: (): Promise<{ close(): void }> =>
+        Promise.resolve({ close: (): void => undefined }),
+      connection: { transportClosed, signal: socket.signal },
+      close: (): Promise<void> => {
+        socket.abort();
+        return Promise.resolve();
+      },
+    };
+    connected?.(client);
+    return Promise.resolve(client);
+  };
+  const connections = createElectronDaemonConnectionService<never>({
+    enabled: true,
+    authorityId,
+    attach: attach as never,
+    cleanupTimeoutMs: 1_000,
+  });
+  const publish = createDaemonCodexSeedRoute({
+    platform: 'darwin',
+    reachable: () => true,
+    daemonDataRoot: () => Promise.resolve(dataDir),
+    sameDataRoot: () => Promise.resolve(true),
+    send: codexSeedSender({
+      selected: () => true,
+      connections: () => connections,
+      filesContext: () =>
+        Promise.resolve({ authorityId, canonicalDataRoot: dataDir }),
+      sameDataRoot: () => Promise.resolve(true),
+      health: {
+        isLatched: () => false,
+        enableConsumer: () => undefined,
+        noteFallback: () => undefined,
+      },
+      onLeaseActive: (): (() => void) => (): void => undefined,
+      adoptOwner: (): Promise<unknown> => {
+        adopted = true;
+        return Promise.resolve({});
+      },
+      isAnotherBuild: () => false,
+    }),
+  });
+  const runtime = codexProviderRuntime();
+  const seedSpy = jest
+    .spyOn(runtime, 'publishCodexReconstructionSeed')
+    .mockImplementation((items) => {
+      // The sibling's read is still in flight when the publish starts.
+      setTimeout(answerRead, 100);
+      return publish(items);
+    });
+  try {
+    const folder = join(fixture, 'busy-socket-notes');
+    mkdirSync(folder);
+    const codexHome = join(fixture, 'codex');
+    process.env.CODEX_HOME = codexHome;
+    const file = writeRollout(
+      codexHome,
+      '01a16b49-4d4b-7460-aee8-869cae209909',
+      folder,
+    );
+    const payload = {
+      type: 'message',
+      role: 'user',
+      content: [{ type: 'input_text', text: 'Plan the release' }],
+    };
+    writeFileSync(
+      file,
+      `${readFileSync(file, 'utf8')}${JSON.stringify({ timestamp: '2026-11-03T10:00:01.000Z', type: 'response_item', payload })}\n`,
+    );
+    // Another route reads on the shared socket opened before the takeover.
+    const sibling = await connections.get(
+      {
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'electron-main:config-reads',
+        authorityId,
+        interfaceKind: 'desktop',
+        grants: [],
+      },
+      new AbortController().signal,
+    );
+    const read = (
+      sibling.client as unknown as { query(n: string): Promise<unknown> }
+    ).query('slow');
+
+    const scan = await discoverExternalProjects({ providers: ['codex'] });
+    const candidate = scan.candidates.find((c) => c.rootPath === folder);
+    const selections = [
+      { candidateId: candidate?.id ?? folder, importChats: true },
+    ];
+    const first = await importExternalProjects({
+      scanId: scan.scanId,
+      selections,
+    });
+    expect(first.results).toMatchObject([
+      { status: 'imported', chatsImported: 1, chatsReadOnly: 0 },
+    ]);
+    expect(JSON.stringify(first.results)).not.toContain('read-only');
+    await expect(read).resolves.toEqual({ ok: true });
+    // One fresh handshake replaced the pre-takeover one once it was idle.
+    expect(attaches).toBe(2);
+    expect(seedSpy).toHaveBeenCalledTimes(1);
+    await expect(seedSpy.mock.results[0]?.value).resolves.toMatch(
+      /^[0-9a-f]{64}$/,
+    );
+
+    // The ledger records the continuable chat, so a re-import skips it.
+    const rescan = await discoverExternalProjects({ providers: ['codex'] });
+    const again = rescan.candidates.find((c) => c.rootPath === folder);
+    const second = await importExternalProjects({
+      scanId: rescan.scanId,
+      selections: [{ candidateId: again?.id ?? folder, importChats: true }],
+    });
+    expect(second.results).toMatchObject([
+      { chatsImported: 0, chatsReadOnly: 0 },
+    ]);
+    expect(seedSpy).toHaveBeenCalledTimes(1);
+  } finally {
+    seedSpy.mockRestore();
+    await connections.dispose();
+    if (savedCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = savedCodexHome;
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
 test("CAN-7777: App Advisor's tracked-plan reads refuse a paired task's ids as plans it can't read here, and read nothing", async () => {
   const real = mainAdvisorWorkspaceActionHost({ chatId: 'bot-chat' });
   const reads = jest.fn(() => Promise.reject(new Error('read a paired plan')));
@@ -2241,4 +2436,138 @@ test('CAN-9912 start page: a refused refresh read does not drop or report a page
   } finally {
     Reflect.deleteProperty(globalThis, 'window');
   }
+});
+
+// CAN-9912: core.workspace.delete on a Cowork project writes the Work Entry
+// retired marker, which fences other processes' registry writers, before its
+// first journaled step. A failed marker write runs no destructive step and
+// deletes nothing, so a plain or same-key retry deletes the project.
+describe('core.workspace.delete on a Cowork project fences Work Entry registry writers first (CAN-9912)', () => {
+  const retiredMarker = (workspaceId: string): string =>
+    join(
+      dirname(getWorkspaceWorkEntriesFilePath(workspaceId)),
+      '.work-entries.retired',
+    );
+
+  async function attachCowork(name: string): Promise<string> {
+    const folder = join(dir, name);
+    mkdirSync(folder);
+    const project = await ipc(IPC_CHANNELS.workspaceAddFromFolder, {
+      repoPath: folder,
+    });
+    if (!isRecord(project) || typeof project.id !== 'string')
+      throw new Error('expected a Cowork project');
+    expect(project).toMatchObject({ type: 'cowork' });
+    // An entry gives the project a registry for the marker to fence.
+    await createWorkEntry(project.id, { id: 'entry' });
+    return project.id;
+  }
+
+  function deleteProject(workspaceId: string): Promise<unknown> {
+    return ipc(IPC_CHANNELS.workspaceDelete, { workspaceId });
+  }
+
+  function trace(): { calls: string[]; restore: () => void } {
+    const calls: string[] = [];
+    const retire = coworkWorkEntries.retireWorkEntryWorkspaceDurably;
+    const step = destructiveRecovery.destructiveStep;
+    const retireSpy = jest
+      .spyOn(coworkWorkEntries, 'retireWorkEntryWorkspaceDurably')
+      .mockImplementation(async (workspaceId) => {
+        await retire(workspaceId);
+        calls.push(`marker:${String(existsSync(retiredMarker(workspaceId)))}`);
+      });
+    const stepSpy = jest
+      .spyOn(destructiveRecovery, 'destructiveStep')
+      .mockImplementation((phase, work, options) => {
+        calls.push(`step:${phase}`);
+        return step(phase, work, options);
+      });
+    return {
+      calls,
+      restore: () => {
+        retireSpy.mockRestore();
+        stepSpy.mockRestore();
+      },
+    };
+  }
+
+  test('writes the retired marker before the first journaled step, and the purge removes it with the folder', async () => {
+    const workspaceId = await attachCowork('fenced-notes');
+    await expect(listWorkEntryIds(workspaceId)).resolves.toContain('entry');
+    const { calls, restore } = trace();
+    try {
+      await deleteProject(workspaceId);
+    } finally {
+      restore();
+    }
+    expect(calls[0]).toBe('marker:true');
+    expect(calls.slice(1, 2)).toEqual(['step:session-teardown']);
+    expect(calls).toContain('step:cowork-deletion');
+    expect(indexIds()).not.toContain(workspaceId);
+    expect(existsSync(retiredMarker(workspaceId))).toBe(false);
+  });
+
+  test('a failed marker write runs no destructive step, deletes nothing, leaves no marker, and a plain retry deletes the project', async () => {
+    const workspaceId = await attachCowork('unfenced-notes');
+    const entries = await listWorkEntryIds(workspaceId);
+    expect(entries).toContain('entry');
+    const { calls, restore } = trace();
+    const failing = jest
+      .spyOn(coworkWorkEntries, 'retireWorkEntryWorkspaceDurably')
+      .mockRejectedValueOnce(new Error('marker write failed'));
+    try {
+      await expect(deleteProject(workspaceId)).rejects.toThrow(
+        'marker write failed',
+      );
+    } finally {
+      failing.mockRestore();
+      restore();
+    }
+    expect(calls).toEqual([]);
+    expect(indexIds()).toContain(workspaceId);
+    await expect(listWorkEntryIds(workspaceId)).resolves.toEqual(entries);
+    expect(existsSync(retiredMarker(workspaceId))).toBe(false);
+    // No destructive step journaled: the retry is not recovery-required.
+    await deleteProject(workspaceId);
+    expect(indexIds()).not.toContain(workspaceId);
+    expect(existsSync(retiredMarker(workspaceId))).toBe(false);
+  });
+
+  test('a keyed core.workspace.delete whose marker write fails releases its key, so a retry with the same key deletes the project', async () => {
+    const workspaceId = await attachCowork('keyed-notes');
+    const [current] = await readW5Revisions([
+      { kind: 'workspace', workspaceId },
+    ]);
+    const idempotencyKey = `delete-${workspaceId}`;
+    const remove = (): Promise<unknown> =>
+      runtime.instruction(
+        'core.workspace.delete',
+        CoreWorkspaceDeleteParamsSchema.parse({
+          workspaceId,
+          expectedRevision: current?.revision,
+          _meta: { idempotencyKey },
+        }),
+        {
+          caller: { ...caller, grants: ['core.workspace.write'] },
+          metadata: { idempotencyKey },
+        },
+      );
+    const failing = jest
+      .spyOn(coworkWorkEntries, 'retireWorkEntryWorkspaceDurably')
+      .mockRejectedValueOnce(new Error('marker write failed'));
+    try {
+      // The wire answers an internal failure without its message.
+      await expect(remove()).rejects.toThrow('The operation failed.');
+      expect(failing).toHaveBeenCalledTimes(1);
+    } finally {
+      failing.mockRestore();
+    }
+    expect(indexIds()).toContain(workspaceId);
+    await expect(listWorkEntryIds(workspaceId)).resolves.toContain('entry');
+    // Not recovery-required: the same key runs again and deletes.
+    await remove();
+    expect(indexIds()).not.toContain(workspaceId);
+    expect(existsSync(retiredMarker(workspaceId))).toBe(false);
+  });
 });

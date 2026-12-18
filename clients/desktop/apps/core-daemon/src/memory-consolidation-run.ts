@@ -1,13 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import type { SyncModel } from '@canopy/memory-store/consolidation/index';
 import { stat } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import type { CanopyHandlerContext, RuntimeModule } from '@canopy/core-runtime';
 import {
   CORE_MEMORY_CONSOLIDATION_RUN_CALLER_GRANTS,
   CORE_MEMORY_CONSOLIDATION_RUN_OPERATIONS,
   createCoreMemoryConsolidationRunModule,
-  createConsolidationRunTracker,
   runManualConsolidation,
   type ConsolidationModelResolution,
   type ConsolidationRebuildExecutionOutcome,
@@ -28,6 +27,12 @@ import {
   registeredCanopyDataRootResolver,
 } from '@canopy/execution-engine/node/lib/canopy-data-root-registration';
 import { runWithMemoryDataDir } from '@canopy/memory-store/bot-memory-paths';
+import {
+  beginLocalMemoryConsolidationRun,
+  endLocalMemoryConsolidationRun,
+  isLocalMemoryConsolidationRunning,
+  isLocalMemoryRebuildRunning,
+} from '@canopy/memory-store/sync/consolidation-run-tracker';
 import {
   HelperNoBillingSourceSignalError,
   HelperRefusedSignalError,
@@ -188,11 +193,41 @@ export interface DaemonMemoryConsolidationShared {
   readonly scheduler?: Pick<ConsolidationScheduler, 'start' | 'stop'>;
 }
 
+/**
+ * The daemon's one run registry: memory-store's per-scope map, the one its
+ * sync engine reserves for a first enable and the snapshot restore takes, so
+ * a scope never runs a consolidate, rebuild, restore or first enable twice
+ * at once (CAN-9910 MS(b)). `end` and `reset` release only what this view
+ * took.
+ */
+export function localMemoryRunTracker(): ConsolidationRunTracker {
+  const taken = new Set<string>();
+  return {
+    isRunning: isLocalMemoryConsolidationRunning,
+    isRebuilding: isLocalMemoryRebuildRunning,
+    begin(scopeDir, kind = 'consolidation') {
+      if (!beginLocalMemoryConsolidationRun(scopeDir, kind)) return false;
+      taken.add(resolve(scopeDir));
+      return true;
+    },
+    // Only a scope this view still holds is released, never one a reset
+    // already gave up and another run took since.
+    end(scopeDir) {
+      if (taken.delete(resolve(scopeDir)))
+        endLocalMemoryConsolidationRun(scopeDir);
+    },
+    reset() {
+      for (const scopeDir of taken) endLocalMemoryConsolidationRun(scopeDir);
+      taken.clear();
+    },
+  };
+}
+
 export const daemonMemoryConsolidationShared = (
   replicas: DaemonReplicaConsolidation,
 ): DaemonMemoryConsolidationShared => ({
   replicas,
-  runTracker: createConsolidationRunTracker(),
+  runTracker: localMemoryRunTracker(),
 });
 
 /** A replica run commits through its lease, never by document writes. */
@@ -1131,7 +1166,7 @@ export function createDaemonMemoryConsolidationRunModule(
       options.helperDeadlineMs ?? OWNER_HELPER_DEADLINE_MS,
     );
   const store = createMemoryStorePort(options.dataRoot);
-  const runTracker = options.runTracker ?? createConsolidationRunTracker();
+  const runTracker = options.runTracker ?? localMemoryRunTracker();
   const admission = createDaemonBotMemoryAdmission(
     options.isBotsEnabled !== undefined
       ? { isBotsEnabled: options.isBotsEnabled }
@@ -1227,7 +1262,7 @@ export function daemonBackgroundConsolidationRun(
       ),
   );
   const store = createMemoryStorePort(options.dataRoot);
-  const runTracker = options.runTracker ?? createConsolidationRunTracker();
+  const runTracker = options.runTracker ?? localMemoryRunTracker();
   const { replicas } = options;
   return async (target, scopeDir, shouldContinue, signal) => {
     if (runTracker.isRunning(scopeDir)) return null;

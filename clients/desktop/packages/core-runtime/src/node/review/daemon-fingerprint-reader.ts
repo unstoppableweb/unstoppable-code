@@ -82,8 +82,10 @@ export function daemonReviewFingerprintReader(
         ? parseRemoteDefaultBranch(local, 'origin-head')
         : null;
       if (localBranch) return localBranch;
+      // Silent, unlike main's lookup: a background read never runs an
+      // askpass helper on any host (CAN-10349).
       const remoteHead = (
-        await quietly({ kind: 'remote-head' }, repoPath)
+        await quietly({ kind: 'remote-head', silent: true }, repoPath)
       )?.match(/^ref: refs\/heads\/([^\t\r\n]+)\tHEAD\r?$/m)?.[1];
       const remoteBranch = remoteHead
         ? parseRemoteDefaultBranch(remoteHead, 'remote-head')

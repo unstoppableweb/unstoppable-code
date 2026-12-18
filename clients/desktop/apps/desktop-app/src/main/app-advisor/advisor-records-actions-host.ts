@@ -11,6 +11,7 @@ import type {
 import { getActiveDesktopRuntime } from '../canopy-runtime/desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import { isAskUserDismissal } from '../lib/ask-user-outcomes';
+import { readArchivedChatForMain } from '../lib/daemon-archive-list-route';
 import type {
   AdvisorRecordsActionHost,
   PersonConfirmation,
@@ -177,11 +178,15 @@ export function mainAdvisorRecordsActionHost(options: {
         { workspaceId },
         { caller: caller(ARCHIVE_GRANTS.read) },
       ),
+    // CAN-9908: main's own read, so it takes the daemon route a window's
+    // read takes; the in-process read keeps the caller's grant checks.
     readArchivedChat: (workspaceId, archiveId, chatId, limit) =>
-      getActiveDesktopRuntime().query(
-        'core.archive.chat.get',
-        { workspaceId, archiveId, chatId, limit },
-        { caller: caller(ARCHIVE_GRANTS.read) },
+      readArchivedChatForMain({ workspaceId, archiveId, chatId, limit }, () =>
+        getActiveDesktopRuntime().query(
+          'core.archive.chat.get',
+          { workspaceId, archiveId, chatId, limit },
+          { caller: caller(ARCHIVE_GRANTS.read) },
+        ),
       ),
     setArchiveLocked: async (workspaceId, archiveId, locked) => {
       const idempotencyKey = `app-advisor-action:${callKey}:archive-lock`;

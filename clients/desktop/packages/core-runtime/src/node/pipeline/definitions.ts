@@ -408,7 +408,11 @@ export interface PipelineDefinitionWritePort {
 export class PipelineDefinitionResumableWrite extends Error {
   constructor(
     message: string,
-    readonly resume: (signal: AbortSignal) => Promise<PipelineDefinition>,
+    /** `onWrite` runs just before the enabled state is written (CAN-9910). */
+    readonly resume: (
+      signal: AbortSignal,
+      onWrite?: () => void,
+    ) => Promise<PipelineDefinition>,
     /**
      * The committed write, and the enabled state it still has to record
      * when its request set one.
@@ -951,12 +955,15 @@ export interface PipelineDefinitionService {
    * Records the enabled state an upsert committed without, unless a later
    * write has raised the definition's revision since. `replay` carries the
    * resent write's owner key, which the owner's effect is sent under.
+   * `onWrite` runs just before the enabled state is written, never when it
+   * already matches or a later write moved the definition (CAN-9910).
    */
   resumeEnablement(
     pending: PipelineDefinitionPendingEnablement,
     replay?: PipelineDefinitionOwnerReplay,
     signal?: AbortSignal,
     scope?: CanopyWorkspaceScope,
+    onWrite?: () => void,
   ): Promise<void>;
   /**
    * Asks the owner for one reconcile pass (CAN-7522); does nothing without
@@ -1538,6 +1545,7 @@ export function createPipelineDefinitionService(
     ownerKey: string | undefined,
     signal?: AbortSignal,
     scope: CanopyWorkspaceScope = {},
+    onWrite?: () => void,
   ): Promise<'applied' | 'drifted'> => {
     const setEnabled = enablementWriter(ownerKey, signal);
     if (!setEnabled) return 'applied';
@@ -1572,8 +1580,10 @@ export function createPipelineDefinitionService(
       // whether the state already matches, so it always records it.
       options.disabledDefinitionIds === undefined ||
       (await disabledIds()).has(pending.definitionId) === pending.enabled
-    )
+    ) {
+      onWrite?.();
       await setEnabled(pending.definitionId, pending.enabled);
+    }
     return 'applied';
   };
 
@@ -1780,6 +1790,7 @@ export function createPipelineDefinitionService(
           written.checksum ?? pipelineDefinitionChecksum(written.text);
         const finish = async (
           attemptSignal: AbortSignal,
+          onWrite?: () => void,
         ): Promise<PipelineDefinition> => {
           if (enabled !== undefined) {
             const outcome = await recordCommittedEnablement(
@@ -1793,6 +1804,7 @@ export function createPipelineDefinitionService(
               replay?.ownerKey,
               attemptSignal,
               params.scope,
+              onWrite,
             );
             if (outcome === 'drifted') {
               const message = `Workflow changed since this write: ${written.definitionId}`;
@@ -1820,6 +1832,7 @@ export function createPipelineDefinitionService(
         // under this lock, superseded it.
         const attempt = async (
           attemptSignal: AbortSignal,
+          onWrite?: () => void,
         ): Promise<PipelineDefinition> => {
           if (
             enabled !== undefined &&
@@ -1838,7 +1851,7 @@ export function createPipelineDefinitionService(
             );
           }
           try {
-            return await finish(attemptSignal);
+            return await finish(attemptSignal, onWrite);
           } catch (error) {
             if (
               error instanceof CanopyOperationError &&
@@ -1852,9 +1865,9 @@ export function createPipelineDefinitionService(
               message,
               new PipelineDefinitionResumableWrite(
                 message,
-                (retrySignal) =>
+                (retrySignal, onWrite) =>
                   withDefinitionLock(written.definitionId, () =>
-                    attempt(retrySignal),
+                    attempt(retrySignal, onWrite),
                   ),
                 {
                   definitionId: written.definitionId,
@@ -2476,7 +2489,13 @@ export function createPipelineDefinitionService(
       }
     },
 
-    async resumeEnablement(pending, replay, signal, scope): Promise<void> {
+    async resumeEnablement(
+      pending,
+      replay,
+      signal,
+      scope,
+      onWrite,
+    ): Promise<void> {
       const writer = writerFor(pending.definitionId);
       // Taken before waiting for the lock: an enabled state recorded while
       // this waits supersedes it.
@@ -2493,6 +2512,7 @@ export function createPipelineDefinitionService(
           replay?.ownerKey,
           signal,
           scope,
+          onWrite,
         );
       });
     },

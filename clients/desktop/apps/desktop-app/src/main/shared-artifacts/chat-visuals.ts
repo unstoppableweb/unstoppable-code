@@ -2,7 +2,7 @@ import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
 import type { PersistedVisualReference } from '@canopy/agent-transcript/types';
 import { getDesktopCanopyRuntime } from '../canopy-runtime/desktop-runtime-access';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
-import { getChatStateService } from '../services/chat-state-service';
+import { getAdmittedChatStateService } from '../services/chat-state-service';
 
 /**
  * Chat visual access for shared artifacts (CAN-8018), behind the core chat
@@ -44,9 +44,17 @@ export async function findSharedArtifactVisual(
     | { readonly messageId: string; readonly toolUseId: string }
     | { readonly visualId: string },
 ): Promise<FoundSharedArtifactVisual | undefined> {
-  return getChatStateService()
-    .findVisualReference(scope, chatId, match)
-    .catch(() => undefined);
+  // CAN-9909 Z-P0: once the daemon hosts chats main has no chat state
+  // service and no core operation locates a visual yet, so it is not found.
+  try {
+    return await getAdmittedChatStateService()?.findVisualReference(
+      scope,
+      chatId,
+      match,
+    );
+  } catch {
+    return undefined;
+  }
 }
 
 /** Raw bytes `[offset, offset + limit)` of a stored visual. */

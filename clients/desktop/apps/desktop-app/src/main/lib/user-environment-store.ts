@@ -25,9 +25,7 @@ import {
   normalizeUserEnvironmentEntries,
   validateEnvironmentConfigUpdate,
 } from '@canopy/desktop-shared/lib/user-environment';
-import type { SecureStorageFailure } from '@canopy/execution-engine/types/secure-storage';
 import {
-  getSecretStoragePolicy,
   getEnvironmentValueWritePolicy,
   getSecureStorageFailure,
   type EnvironmentValueWritePolicy,
@@ -35,9 +33,14 @@ import {
 import { writeFileAtomically } from './atomic-file';
 import { migrateSecureStorageFile } from './secure-storage-migration';
 import {
+  EnvironmentStorageUnavailableError,
+  isPersistedEnvironmentConfigFile,
+  normalizePersistedFile,
   projectEnvironmentConfig,
   resolveEnvironmentConfigInput,
-} from './environment-secret-view';
+  tryDecryptEntries,
+} from './user-environment-persisted';
+import { daemonCredentialRoute } from '../canopy-runtime/daemon-credential-route';
 
 const USER_ENVIRONMENT_FILE_VERSION = 1;
 const USER_ENVIRONMENT_DIR_MODE = 0o700;
@@ -56,18 +59,6 @@ export class EnvironmentConfigValidationError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'EnvironmentConfigValidationError';
-  }
-}
-
-class EnvironmentStorageUnavailableError extends Error {
-  readonly secureStorageFailure: SecureStorageFailure | undefined;
-
-  constructor(error: unknown) {
-    super(
-      'OS encryption unavailable; cannot safely read encrypted environment variables.',
-    );
-    this.name = 'EnvironmentStorageUnavailableError';
-    this.secureStorageFailure = getSecureStorageFailure(error) ?? undefined;
   }
 }
 
@@ -98,36 +89,6 @@ function isUiMode(value: unknown): value is UserEnvironmentUiMode {
 
 function getEncryptionAvailable(): boolean {
   return getEnvironmentValueWritePolicy().encryptionAvailable;
-}
-
-function tryDecryptEntries(encryptedBase64: string): {
-  entries: UserEnvironmentEntry[];
-  ok: boolean;
-} {
-  let json: string;
-  try {
-    json = getSecretStoragePolicy().decrypt(
-      Buffer.from(encryptedBase64, 'base64'),
-    );
-  } catch (error) {
-    throw new EnvironmentStorageUnavailableError(error);
-  }
-  try {
-    const parsed: unknown = JSON.parse(json);
-    if (!Array.isArray(parsed)) return { entries: [], ok: false };
-    return {
-      entries: normalizeUserEnvironmentEntries(
-        parsed.filter(isRecord).map((entry) => ({
-          key: entry.key,
-          value: entry.value,
-          secret: entry.secret,
-        })),
-      ),
-      ok: true,
-    };
-  } catch {
-    return { entries: [], ok: false };
-  }
 }
 
 function extractLegacyEntries(data: {
@@ -273,59 +234,6 @@ function configFromLegacy(
         : environment,
     ),
   };
-}
-
-function isPersistedEnvironmentConfigFile(
-  value: unknown,
-): value is PersistedEnvironmentConfigFile {
-  return (
-    isRecord(value) &&
-    value.version === 2 &&
-    isRecord(value.data) &&
-    Array.isArray(value.data.environments)
-  );
-}
-
-function normalizePersistedEnvironment(
-  environment: PersistedEnvironmentDefinition,
-): Record<string, unknown> {
-  let variables: UserEnvironmentEntry[] = [];
-  if (
-    typeof environment.encryptedVariables === 'string' &&
-    environment.encryptedVariables.length > 0
-  ) {
-    const decrypted = tryDecryptEntries(environment.encryptedVariables);
-    if (!decrypted.ok) {
-      throw new EnvironmentStorageUnavailableError(undefined);
-    }
-    variables = decrypted.entries;
-  } else if (Array.isArray(environment.plaintextVariables)) {
-    variables = normalizeUserEnvironmentEntries(
-      environment.plaintextVariables.filter(isRecord).map((entry) => ({
-        key: entry.key,
-        value: entry.value,
-        secret: entry.secret,
-      })),
-    );
-  }
-
-  return {
-    ...environment,
-    variables,
-  };
-}
-
-function normalizePersistedFile(
-  file: PersistedEnvironmentConfigFile,
-  now: string,
-): EnvironmentConfigData {
-  return normalizeEnvironmentConfig(
-    {
-      ...file.data,
-      environments: file.data.environments.map(normalizePersistedEnvironment),
-    },
-    now,
-  );
 }
 
 function serializeEnvironment(
@@ -506,6 +414,9 @@ async function persistEnvironmentConfigUnlocked(
     mode: USER_ENVIRONMENT_FILE_MODE,
   });
   await chmodIfSupported(filePath, USER_ENVIRONMENT_FILE_MODE);
+  // The file's only writer: saves and both legacy migrations. Without this
+  // the daemon's copy stays stale until the next attach re-seeds it.
+  void daemonCredentialRoute.seedFamily('user-environment-secrets');
 
   return { data: normalized, encryptionAvailable };
 }

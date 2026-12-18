@@ -28,6 +28,7 @@ import {
   DaemonPreferencesSendInDoubtError,
   type PreferencesDocumentRoute,
 } from '../../canopy-runtime/preferences-daemon-client';
+import type * as FsPromises from 'node:fs/promises';
 import type * as DomainPortModule from '../../lib/preferences-domain-port';
 import type { DomainPreferencesPort } from '../../lib/preferences-domain-port';
 import type * as CompiledOwnership from '@canopy/core-runtime/storage/storage-ownership.generated';
@@ -5141,6 +5142,7 @@ describe('core.config.update outage matrix for window and agent callers (CAN-991
       if (outage === 'unreachable') return Promise.reject(unreachable);
       return Promise.resolve({
         instruction,
+        query: () => Promise.reject(new Error('not a query')),
         manifest: { has: (): boolean => true },
         signal: new AbortController().signal,
       });
@@ -5426,5 +5428,55 @@ describe('opencodeEnabled has one writer, the core daemon (CAN-9909)', () => {
       expect(stored?.opencodeEnabled).toBe(false);
       expect(stored?.keepSystemAwakeWhileAgentsActive).toBe(false);
     });
+  });
+});
+
+// Migration equivalence (CAN-9905): main's preferences save retries a Windows
+// sharing violation (core-platform rename-with-retry); the daemon-owned
+// document that replaced it must complete the same save, not fail it.
+describe("the daemon's preferences save on Windows (CAN-9905)", () => {
+  it('retries a rename a scanner briefly blocks, as main does, instead of failing the save', async () => {
+    const fsPromises =
+      jest.requireActual<typeof FsPromises>('node:fs/promises');
+    const compiled = jest.requireActual<typeof CompiledOwnership>(
+      '@canopy/core-runtime/storage/storage-ownership.generated',
+    );
+    const preferences = createDaemonPreferences({
+      dataRoot: dir,
+      codec: DOMAIN_PREFERENCES_RECORD_CODEC,
+      usageDataKeys: USAGE_DATA_KEYS,
+      syncDirectory: () => Promise.resolve('flushed'),
+      ownership: compiled.STORAGE_OWNERSHIP,
+      writeVersion: 2,
+      log: { error: () => undefined, warn: () => undefined },
+      platform: 'win32',
+    });
+    const target = path.join(dir, 'preferences.json');
+    const realRename = fsPromises.rename;
+    let blocked = 0;
+    // As Defender holds the file just written: the first install of the
+    // primary is refused with a sharing violation, the next one goes through.
+    jest.spyOn(fsPromises, 'rename').mockImplementation(async (from, to) => {
+      if (String(to) === target && blocked === 0) {
+        blocked += 1;
+        throw Object.assign(new Error('EPERM: operation not permitted'), {
+          code: 'EPERM',
+        });
+      }
+      return realRename(from, to);
+    });
+    await expect(
+      preferences.repository.update(() => ({
+        keepSystemAwakeWhileAgentsActive: false,
+      })),
+    ).resolves.toBeDefined();
+    // The last-good refresh runs after the save; wait for it too.
+    await preferences.repository.flush();
+    expect(blocked).toBe(1);
+    const stored = await readPreferencesRecord('preferences.json');
+    expect(stored?.keepSystemAwakeWhileAgentsActive).toBe(false);
+    expect(
+      (await readdir(dir)).filter((name) => name.endsWith('.tmp')),
+    ).toEqual([]);
   });
 });

@@ -54,6 +54,26 @@ const REMOVAL_IN_PROGRESS_MESSAGES: ReadonlySet<string> = new Set([
   'This workspace target is being automatically deleted. Retry after deletion finishes.',
 ]);
 
+/**
+ * The summary and telemetry refresh after an update gets past the checks,
+ * written or not, wherever it ran (adapted from work-entry-mutations.ts).
+ */
+export async function afterWorkEntryUpdate(
+  workspaceId: string,
+  entryId: string,
+): Promise<void> {
+  if (!isBotProjectId(workspaceId)) {
+    const { emitStandaloneWorkEntrySummary } =
+      await import('../services/standalone-chat-service');
+    emitStandaloneWorkEntrySummary();
+  }
+  const { getTelemetrySyncPort } =
+    await import('../services/telemetry-sync-port');
+  void getTelemetrySyncPort()
+    .refreshWorktreeMetadata(workspaceId, entryId)
+    .catch(() => undefined);
+}
+
 export const DESKTOP_WORK_ENTRY_HOST: WorkEntryLifecycleHost = {
   async resolveWorkspace(workspaceId) {
     const { assertWorkEntryWorkspace, CoworkWorkspaceNotRegisteredError } =
@@ -112,9 +132,7 @@ export const DESKTOP_WORK_ENTRY_HOST: WorkEntryLifecycleHost = {
       throw error;
     }
   },
-  // The existing update path; the summary and telemetry refresh are adapted
-  // from work-entry-mutations.ts and fire after every call that gets past the
-  // checks, written or not.
+  // The existing update path, then `afterWorkEntryUpdate`.
   async update(workspaceId, entryId, patch) {
     const { updateWorkEntry } = await import('../lib/cowork-work-entries');
     let updated: boolean;
@@ -128,16 +146,7 @@ export const DESKTOP_WORK_ENTRY_HOST: WorkEntryLifecycleHost = {
         throw new WorkEntryUpdateRefusedError('removalInProgress', error);
       throw error;
     }
-    if (!isBotProjectId(workspaceId)) {
-      const { emitStandaloneWorkEntrySummary } =
-        await import('../services/standalone-chat-service');
-      emitStandaloneWorkEntrySummary();
-    }
-    const { getTelemetrySyncService } =
-      await import('../services/telemetry-sync-service');
-    void getTelemetrySyncService()
-      .refreshWorktreeMetadata(workspaceId, entryId)
-      .catch(() => undefined);
+    await afterWorkEntryUpdate(workspaceId, entryId);
     return updated;
   },
   async isRetired(workspaceId) {

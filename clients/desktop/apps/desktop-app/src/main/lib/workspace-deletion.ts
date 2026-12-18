@@ -104,8 +104,13 @@ import {
   notifyLedgerWorkspaceDeleted,
   type LedgerWorkspaceCapture,
 } from '../ledger/lifecycle';
-import { listWorkEntryIds } from './cowork-work-entries';
+import {
+  activateWorkEntryWorkspace,
+  listWorkEntryIds,
+  retireWorkEntryWorkspaceDurably,
+} from './cowork-work-entries';
 import { deleteCoworkWorkspace } from './cowork-workspace-crud';
+import { endLiveShareOfRemovedEntry } from '../live-share/entry-removal';
 import { recordWorkspaceCrudTelemetry } from './desktop-telemetry';
 import {
   w5RecordReadPaths,
@@ -717,7 +722,7 @@ async function deleteWorkspaceSerialized(
       });
     }
     const outcome = await withArchivedWorkspaceOperationLock(workspaceId, () =>
-      deleteWorkspaceWithLease(request, options),
+      deleteWorkspaceWithLease(request, options, attempt),
     );
     workspaceRemoved = true;
     await getAppAdvisorWatcherService().commitLocalWorkspaceCancellation(
@@ -1066,6 +1071,7 @@ export async function settleWorkspaceArchiveRecoveryCleanup(
 async function deleteWorkspaceWithLease(
   request: WorkspaceDeletionRequest,
   options: W5CommitOptions,
+  attempt?: W5KeyedAttempt,
 ): Promise<WorkspaceDeletionOutcome> {
   const directory = beginDirectoryDeletion(
     getWorkspaceDir(request.workspaceId),
@@ -1083,6 +1089,7 @@ async function deleteWorkspaceWithLease(
       (state) => {
         removal.state = state;
       },
+      attempt,
     );
   } finally {
     // Before staging, a failure proves no commit. Afterwards only activation
@@ -1109,8 +1116,14 @@ async function deleteWorkspaceWithTerminalRetirement(
   options: W5CommitOptions,
   terminalRetirement: WorkerTerminalRecordRetireParams,
   onRemoval: (state: CanonicalRemovalState) => void,
+  attempt?: W5KeyedAttempt,
 ): Promise<WorkspaceDeletionOutcome> {
   const { workspaceId, source: telemetrySource } = request;
+  let removalState: CanonicalRemovalState = 'none';
+  const recordRemoval = (state: CanonicalRemovalState): void => {
+    removalState = state;
+    onRemoval(state);
+  };
   const { kind, managedRepoPath } = await readDeletionTarget(request);
   if (managedRepoPath) await protectDestructivePath(managedRepoPath);
   // One record commit for both branches; the Cowork branch commits it through
@@ -1162,14 +1175,14 @@ async function deleteWorkspaceWithTerminalRetirement(
             async () => {
               await afterW5Apply(async () => {
                 recordsApplied = true;
-                onRemoval('applied');
+                recordRemoval('applied');
                 await terminalPersistenceStore.retirePreparedTerminalRecord(
                   terminalRetirement,
                 );
               });
               await removeDeletedWorkspaceIndexEntry();
               recordsStaged = true;
-              onRemoval('staged');
+              recordRemoval('staged');
             },
           );
         },
@@ -1185,7 +1198,7 @@ async function deleteWorkspaceWithTerminalRetirement(
         });
       else if (recordsStaged) {
         reconcileWorkspaceRemovalPluginDefaults(workspaceId);
-        if (isDefiniteW5Refusal(error)) onRemoval('refused');
+        if (isDefiniteW5Refusal(error)) recordRemoval('refused');
       }
       throw error;
     }
@@ -1255,23 +1268,46 @@ async function deleteWorkspaceWithTerminalRetirement(
   // Unregistered once the directory removal takes their checkouts (CAN-5011).
   let worktreeRegistrations: ProjectWorktreeRegistrations | undefined;
   if (kind === 'cowork') {
-    // Live agent sessions key (workspaceId, workEntryId, chatId) — tear down
-    // every entry's sessions plus the legacy pre-entry 'home' slot.
-    for (const worktreeId of [
-      ...(await listWorkEntryIds(workspaceId)),
-      COWORK_HOME_WORKTREE_ID,
-    ]) {
+    // CAN-9912: fence other processes' Work Entry registry writers before the
+    // first destructive step. A failed marker write journals no step and
+    // deletes nothing, so it releases a keyed request and any retry runs again.
+    await retireWorkEntryWorkspaceDurably(workspaceId).catch(
+      (error: unknown) => {
+        throw attempt && error instanceof Error
+          ? attempt.validationError(error)
+          : error;
+      },
+    );
+    // Before staging a failure proves no commit; a definite W5 refusal rolled
+    // the staged removal back. Otherwise W5 recovery decides the fences.
+    const indexRemovalRolledBack = (): boolean =>
+      removalState === 'none' || removalState === 'refused';
+    try {
+      // Live agent sessions key (workspaceId, workEntryId, chatId) — tear
+      // down every entry's sessions plus the legacy pre-entry 'home' slot.
+      for (const worktreeId of [
+        ...(await listWorkEntryIds(workspaceId)),
+        COWORK_HOME_WORKTREE_ID,
+      ]) {
+        await destructiveStep('session-teardown', () =>
+          destroyWorktreeSessions(workspaceId, worktreeId),
+        );
+      }
+      // Then the compatibility standalone-chat sentinel keying (W6c2 B1(a)).
       await destructiveStep('session-teardown', () =>
-        destroyWorktreeSessions(workspaceId, worktreeId),
+        destroyWorktreeSessions(STANDALONE_CHAT_PROJECT_ID, workspaceId),
       );
+      await destructiveStep('cowork-deletion', () =>
+        deleteCoworkWorkspace(workspaceId, {
+          commitIndexRemoval,
+          indexRemovalRolledBack,
+        }),
+      );
+    } catch (error) {
+      if (indexRemovalRolledBack())
+        await activateWorkEntryWorkspace(workspaceId);
+      throw error;
     }
-    // Then the compatibility standalone-chat sentinel keying (W6c2 B1(a)).
-    await destructiveStep('session-teardown', () =>
-      destroyWorktreeSessions(STANDALONE_CHAT_PROJECT_ID, workspaceId),
-    );
-    await destructiveStep('cowork-deletion', () =>
-      deleteCoworkWorkspace(workspaceId, { commitIndexRemoval }),
-    );
   } else {
     worktreeRegistrations = await readProjectWorktreeRegistrations(workspaceId);
     // Defer browser lifecycle/session initialization until the non-cowork
@@ -1340,6 +1376,9 @@ async function deleteWorkspaceWithTerminalRetirement(
   // The deletion has committed: the index entry and the workspace directory,
   // with its Work Entries and archives, are gone.
   notifyLedgerOfWorkspaceDeletion(ledgerContents);
+  // Every live share of the project ends with it (CAN-10455): a Cowork
+  // project's entries go without an archive of their own.
+  endLiveShareOfRemovedEntry({ projectId: workspaceId });
   try {
     await completeSupersededChildArchives(workspaceId, 'workspace-delete');
   } catch (error) {

@@ -1,4 +1,5 @@
 import { MAX_ARCHIVE_RETENTION_DAYS } from '@canopy/protocol/archive-retention';
+import { MUTATION_FENCE_RESERVED_WORKSPACE_IDS } from '@canopy/protocol/canopy-core';
 import {
   w5ExpectedRevision,
   type W5BoundaryOptions,
@@ -48,6 +49,8 @@ export type W5WorktreeSettingsRow = W5WorktreeListReadRow &
     setupPhase?: unknown;
     /** The Auto Delete watermark a retention change may stamp. */
     lastTouchedAt?: string;
+    /** Pipeline execution ids this worktree has marked seen. */
+    seenPipelineExecutionIds?: string[];
   };
 
 /*
@@ -66,12 +69,14 @@ export const W5_WORKTREE_SETTINGS_ROW_FIELDS: ReadonlySet<string> = new Set([
   'trackedBaseBranch',
   'trackedRepoBaseBranches',
   'lastTouchedAt',
+  'seenPipelineExecutionIds',
 ]);
 
 /** Why one of these commands refused, as the guarded wire maps it. */
 export type W5WorktreeSettingsRefusal =
   | 'read-only-scope'
   | 'invalid-patch'
+  | 'invalid-request'
   | 'not-found'
   | 'worktrees-unavailable'
   | 'configuration-unavailable'
@@ -195,11 +200,26 @@ export interface W5RetentionUpdateOutcome {
   activityBaselineRecorded: boolean;
 }
 
+export interface W5WorktreePipelineResultsMarkSeenRequest extends W5BoundaryOptions {
+  workspaceId: string;
+  worktreeId: string;
+  expectedCreatedAt: string;
+  seen: readonly string[];
+  unseen: readonly string[];
+}
+
+export interface W5WorktreePipelineResultsMarkSeenOutcome {
+  newlySeen: string[];
+}
+
 export interface W5WorktreeSettingsCommands {
   updateWorktree(
     request: W5WorktreeUpdateRequest,
   ): Promise<W5WorktreeUpdateResult>;
   moveWorktree(request: W5WorktreeMoveRequest): Promise<void>;
+  markPipelineResultsSeen(
+    request: W5WorktreePipelineResultsMarkSeenRequest,
+  ): Promise<W5WorktreePipelineResultsMarkSeenOutcome>;
   updateRetention(
     request: W5RetentionUpdateRequest,
   ): Promise<W5RetentionUpdateOutcome>;
@@ -314,6 +334,55 @@ function decodeRetentionOutcome(value: unknown): W5RetentionUpdateOutcome {
     workspaceId: value.workspaceId,
     activityBaselineRecorded: value.activityBaselineRecorded,
   };
+}
+
+function pipelineExecutionIds(ids: readonly unknown[] | undefined): string[] {
+  return (ids ?? []).filter(
+    (id): id is string => typeof id === 'string' && id.length > 0,
+  );
+}
+
+/** Pure apply for `core.worktree.pipelineResults.markSeen` (CAN-9912). */
+export function markWorktreePipelineResultsSeen(
+  worktree: W5WorktreeSettingsRow,
+  change: { seen: readonly string[]; unseen: readonly string[] },
+): { worktree: W5WorktreeSettingsRow; newlySeen: string[] } {
+  const current = pipelineExecutionIds(worktree.seenPipelineExecutionIds);
+  const unseen = new Set(change.unseen);
+  const kept = current.filter((id) => !unseen.has(id));
+  const keptSet = new Set(kept);
+  const newlySeen: string[] = [];
+  for (const id of pipelineExecutionIds(change.seen)) {
+    if (keptSet.has(id)) continue;
+    keptSet.add(id);
+    newlySeen.push(id);
+  }
+  const next = [...kept, ...newlySeen];
+  const unchanged =
+    next.length === current.length &&
+    next.every((id, index) => id === current[index]) &&
+    (next.length > 0 || worktree.seenPipelineExecutionIds === undefined);
+  if (unchanged) return { worktree, newlySeen };
+  const updated: W5WorktreeSettingsRow = { ...worktree };
+  if (next.length > 0) updated.seenPipelineExecutionIds = next;
+  else delete updated.seenPipelineExecutionIds;
+  return { worktree: updated, newlySeen };
+}
+
+function decodePipelineResultsMarkSeenOutcome(
+  value: unknown,
+): W5WorktreePipelineResultsMarkSeenOutcome {
+  if (
+    typeof value !== 'object' ||
+    value === null ||
+    !('newlySeen' in value) ||
+    !Array.isArray(value.newlySeen) ||
+    !value.newlySeen.every(
+      (id): id is string => typeof id === 'string' && id.length > 0,
+    )
+  )
+    throw new Error('The saved pipeline results seen outcome is malformed.');
+  return { newlySeen: [...value.newlySeen] };
 }
 
 function isRefusal(error: unknown): boolean {
@@ -653,5 +722,78 @@ export function createW5WorktreeSettingsCommands(
     );
   }
 
-  return { updateWorktree, moveWorktree, updateRetention };
+  async function markPipelineResultsSeen(
+    request: W5WorktreePipelineResultsMarkSeenRequest,
+  ): Promise<W5WorktreePipelineResultsMarkSeenOutcome> {
+    const { workspaceId, worktreeId, expectedCreatedAt } = request;
+    admitScope(workspaceId);
+    if (MUTATION_FENCE_RESERVED_WORKSPACE_IDS.has(workspaceId))
+      refuse('read-only-scope', host.readOnlyScopeMessage);
+    host.validateId(worktreeId, 'worktreeId');
+    if (!expectedCreatedAt)
+      refuse('invalid-request', 'Invalid sidebar pipeline results change');
+    const seen = pipelineExecutionIds(request.seen);
+    const unseen = pipelineExecutionIds(request.unseen);
+    return run(
+      {
+        operation: 'core.worktree.pipelineResults.markSeen',
+        source: 'worktree-metadata',
+        idempotencyKey: request.idempotencyKey,
+        parameters: () => ({
+          workspaceId,
+          worktreeId,
+          expectedCreatedAt,
+          seen,
+          unseen,
+        }),
+        storage: [host.storage.list],
+      },
+      () => Promise.resolve(),
+      decodePipelineResultsMarkSeenOutcome,
+      (_admitted, options, save) =>
+        host.withCommit(
+          {
+            ...options,
+            locks: locks({ lists: [workspaceId] }),
+          },
+          async () => {
+            let outcome: W5WorktreePipelineResultsMarkSeenOutcome = {
+              newlySeen: [],
+            };
+            await host.worktrees.edit(workspaceId, (rows, read) => {
+              if (read.authority !== 'ok')
+                refuse(
+                  'worktrees-unavailable',
+                  read.message ?? WORKTREES_UNAVAILABLE_MESSAGE,
+                );
+              const index = rows.findIndex((row) => row.uuid === worktreeId);
+              const target = rows[index];
+              if (!target || target.createdAt !== expectedCreatedAt)
+                refuse(
+                  'not-found',
+                  `Worktree ${worktreeId} not found in project ${workspaceId}`,
+                );
+              const applied = markWorktreePipelineResultsSeen(target, {
+                seen,
+                unseen,
+              });
+              outcome = { newlySeen: applied.newlySeen };
+              return applied.worktree === target
+                ? rows
+                : rows.map((row, position) =>
+                    position === index ? applied.worktree : row,
+                  );
+            });
+            return save(outcome);
+          },
+        ),
+    );
+  }
+
+  return {
+    updateWorktree,
+    moveWorktree,
+    markPipelineResultsSeen,
+    updateRetention,
+  };
 }

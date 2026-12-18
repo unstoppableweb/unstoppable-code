@@ -59,6 +59,20 @@ function mockPartially(
   });
 }
 
+// CAN-10390 R2: what the quit hands main for its clean-quit record.
+const mockNotedAtQuit: { chatId: string; projectId: string }[] = [];
+jest.mock('../pipelines/bot-run-usage-resume', () =>
+  mockPartially('../pipelines/bot-run-usage-resume', {
+    noteInterruptedBotChats: (
+      entries: readonly { chatId: string; projectId: string }[],
+    ): void => {
+      mockNotedAtQuit.push(
+        ...entries.map(({ chatId, projectId }) => ({ chatId, projectId })),
+      );
+    },
+  }),
+);
+
 jest.mock('../services/attention-tracker', () => ({
   getAttentionTracker: (): { mark: () => void; clear: () => void } => ({
     mark: (): void => undefined,
@@ -289,6 +303,16 @@ it('CAN-7225 a clean quit records the interrupted turn, and a repeat Resume afte
     expect(mockChat.sent).toHaveLength(1);
     expect(await registry.readUsageLimitedChats(true)).toEqual([]);
   });
+});
+
+it('CAN-10390 a clean quit notes every chat whose turn was running, not only a Bot project’s, for the restart Continue', async () => {
+  mockNotedAtQuit.length = 0;
+  // A task chat in a person's project (a Bot-created task lives there): the
+  // next launch decides whose it is; the quit never drops it.
+  await quitWithRunningTurn();
+  expect(mockNotedAtQuit).toEqual([
+    { chatId: 'chat-1', projectId: scope.projectId },
+  ]);
 });
 
 it('CAN-7225 a resumed turn interrupted by a later quit replaces the stored entry it resumed, so Resume continues it once', async () => {

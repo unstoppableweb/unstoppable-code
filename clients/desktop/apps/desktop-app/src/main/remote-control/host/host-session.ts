@@ -1932,7 +1932,12 @@ export class RemoteHostSession {
       hello.features.slackInterestTerms = true;
       // The organization's suggested Bots, for the web Bots list only
       // (CAN-9877).
-      if (this.options.kind === 'browser') hello.features.suggestedBots = true;
+      if (this.options.kind === 'browser') {
+        hello.features.suggestedBots = true;
+        // A custom Bot's triggers, read only, for the web's Bot settings
+        // (CAN-10466).
+        hello.features.botTriggers = true;
+      }
     }
     // A desktop window may start MCP sign-ins here, which open in its own
     // browser (CAN-7788); a one-window session has no window for them.

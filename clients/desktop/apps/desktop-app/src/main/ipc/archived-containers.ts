@@ -1,10 +1,12 @@
 import { isAbsolute } from 'node:path';
+import type { IpcMainInvokeEvent } from 'electron';
 import {
   ARCHIVED_CONTAINER_CHANGES_DEFAULT_PAGE_SIZE,
   ARCHIVED_CONTAINER_CHANGES_MAX_PAGE_SIZE,
   IPC_CHANNELS,
   SINGLE_REPO_USAGE_REPO_ID,
   WORKSPACE_ROOT_REPO_ID,
+  getProviderForModel,
   type ArchivedChatSummary,
   type ArchivedContainerDeleteRequest,
   type ArchivedContainerDeleteResponse,
@@ -48,6 +50,8 @@ import {
   setArchivedContainerLocked,
   withArchivedWorkspaceOperationLock,
 } from '../lib/archived-containers';
+import { refreshArchivedPullRequestsInDaemon } from '../lib/daemon-archive-list-route';
+import { isRemoteBridgeSender } from '../remote-control/host/bridge-window';
 import { restoreArchivedContainer } from '../lib/archived-container-restore';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
 import {
@@ -56,7 +60,10 @@ import {
 } from '../canopy-runtime/workspace-lifecycle-dispatch';
 import type { DesktopIpcCallerResolver } from './file-tree';
 import { listAttachmentsInDir } from '../lib/agent-attachments';
-import { toArchivedChatSummary } from '../lib/chat-archives';
+import { RESTORE_WINDOW_MS, toArchivedChatSummary } from '../lib/chat-archives';
+import { readArchivedContainerChatInDaemon } from '../lib/daemon-archive-list-route';
+import { archivedTabForDisplay } from '../canopy-runtime/daemon-chat-archive-route';
+import { isDaemonRoutableCaller } from '../canopy-runtime/daemon-routable-caller';
 import { getArchivedContainerAttachmentsDir } from '../lib/paths';
 import {
   listArchivedExecutionsOnDaemon,
@@ -346,10 +353,10 @@ function turnCountForTab(tab: {
 }
 
 /**
- * In-flight pull-request refreshes keyed `${projectId}:${containerId}`. The
- * renderer owns the TTL; this only collapses concurrent callers (multiple
- * windows, a popout, or a re-select landing mid-flight) onto one GitHub
- * round-trip instead of fanning out duplicate requests.
+ * In-flight refreshes keyed `${route}:${projectId}:${containerId}` (route is a
+ * window or a Remote Control bridge). The renderer owns the TTL; this only
+ * collapses one route's concurrent callers (windows, a popout, a re-select
+ * landing mid-flight) onto one read instead of duplicate requests.
  */
 const inFlightPullRequestRefreshes = new Map<
   string,
@@ -407,6 +414,15 @@ export function registerArchivedContainerHandlers(
   },
   changesService: ArchivedContainerChangesService = getArchivedContainerChangesService(),
 ): void {
+  // CAN-9912: only a verified local window reads an archive's chats on the
+  // daemon; a Remote Control bridge or any other sender reads in process.
+  const routesChatsToDaemon = (event: IpcMainInvokeEvent): boolean => {
+    try {
+      return isDaemonRoutableCaller(runtime.resolveCaller(event));
+    } catch {
+      return false;
+    }
+  };
   registerIpcHandler<
     [ArchivedContainersListRequest],
     ArchivedContainersListResponse
@@ -455,16 +471,24 @@ export function registerArchivedContainerHandlers(
     ArchivedContainerRefreshPullRequestsResponse
   >(
     IPC_CHANNELS.archivedContainersRefreshPullRequests,
-    async (_event, request) => {
+    async (event, request) => {
       validateIdentity(request);
-      const key = `${request.projectId}:${request.containerId}`;
+      // CAN-9912: Remote Control's tunnelled senders keep main's read.
+      const bridge = isRemoteBridgeSender(event.sender);
+      const { projectId, containerId } = request;
+      const key = `${bridge ? 'bridge' : 'window'}:${projectId}:${containerId}`;
       const existing = inFlightPullRequestRefreshes.get(key);
       if (existing !== undefined) {
         return existing;
       }
-      const pending = refreshArchivedPullRequests(
-        request.projectId,
-        request.containerId,
+      const pending = (
+        bridge
+          ? refreshArchivedPullRequests(projectId, containerId)
+          : refreshArchivedPullRequestsInDaemon(
+              projectId,
+              containerId,
+              refreshArchivedPullRequests,
+            )
       ).finally(() => {
         inFlightPullRequestRefreshes.delete(key);
       });
@@ -476,9 +500,40 @@ export function registerArchivedContainerHandlers(
   registerIpcHandler<
     [ArchivedContainerIdentityRequest],
     ArchivedContainerListChatsResponse
-  >(IPC_CHANNELS.archivedContainersListChats, async (_event, request) => {
+  >(IPC_CHANNELS.archivedContainersListChats, async (event, request) => {
     validateIdentity(request);
     await delayArchivedChatListForE2e(request.containerId);
+    // CAN-9912: a window's list of a native v2 archive is the daemon's.
+    const routed = !routesChatsToDaemon(event)
+      ? null
+      : await readArchivedContainerChatInDaemon(
+          request.projectId,
+          request.containerId,
+          'core.archive.chat.summaries.list',
+          (client) =>
+            client.query('core.archive.chat.summaries.list', {
+              workspaceId: request.projectId,
+              archiveId: request.containerId,
+            }),
+        );
+    if (routed) {
+      const at = Date.now();
+      return {
+        chats: routed.chats.map(
+          ({ lastActivityAt, ...entry }): ArchivedChatSummary => {
+            const providerType =
+              entry.providerType ??
+              (entry.model ? getProviderForModel(entry.model) : undefined);
+            return {
+              ...entry,
+              ...(providerType ? { providerType } : {}),
+              restorable:
+                lastActivityAt > 0 && at - lastActivityAt <= RESTORE_WINDOW_MS,
+            };
+          },
+        ),
+      };
+    }
     const [manifest, chats, archives] = await Promise.all([
       readArchivedContainerManifest(request.projectId, request.containerId),
       readArchivedContainerChats(request.projectId, request.containerId),
@@ -516,9 +571,27 @@ export function registerArchivedContainerHandlers(
   registerIpcHandler<
     [ArchivedContainerReadChatRequest],
     ArchivedContainerReadChatResponse
-  >(IPC_CHANNELS.archivedContainersReadChat, async (_event, request) => {
+  >(IPC_CHANNELS.archivedContainersReadChat, async (event, request) => {
     validateIdentity(request);
     validateId(request.chatId, 'chatId');
+    // CAN-9912: a window's read of a native v2 archive is the daemon's, with
+    // image and file mention paths left on its host (empty stand-ins, as
+    // chat:read-archive shows them).
+    const routed = !routesChatsToDaemon(event)
+      ? null
+      : await readArchivedContainerChatInDaemon(
+          request.projectId,
+          request.containerId,
+          'core.archive.chat.tab.get',
+          (client) =>
+            client.query('core.archive.chat.tab.get', {
+              workspaceId: request.projectId,
+              archiveId: request.containerId,
+              chatId: request.chatId,
+            }),
+        );
+    const displayed = routed && archivedTabForDisplay(routed.tab);
+    if (displayed) return { tab: displayed };
     const [chats, archives] = await Promise.all([
       readArchivedContainerChats(request.projectId, request.containerId, {
         chatIds: [request.chatId],

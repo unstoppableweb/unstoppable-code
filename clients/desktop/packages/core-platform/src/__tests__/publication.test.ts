@@ -12,7 +12,7 @@ import {
   unlink,
   writeFile,
 } from 'node:fs/promises';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createConnection } from 'node:net';
 import { Duplex } from 'node:stream';
 import { createCanopyFramedConnection } from '@canopy/core-transport';
@@ -1166,14 +1166,46 @@ posix(
   },
 );
 
-test('Windows rejects a launcher claim before acquiring or binding', async () => {
+// CAN-10274: a Windows launcher hands its claim over stdin, as POSIX does.
+test('Windows adopts a launcher claim on a pipe and releases it after publication', async () => {
+  await mkdir(join(dataRoot, 'runtime'), { mode: 0o700 });
   const options = windowsHost();
+  const launcher = createCanopyStartupClaimPort({
+    dataRoot,
+    owner: { pid: process.pid, startIdentity: 'launcher' },
+    inspectProcess: () =>
+      Promise.resolve({ kind: 'alive', startIdentity: 'launcher' }),
+  });
+  const acquired = await launcher.tryAcquire();
+  if (acquired.kind !== 'acquired') throw new Error(acquired.kind);
   const tryAcquire = jest.spyOn(options.claims, 'tryAcquire');
+  const bound = await publishCanopyDaemon({
+    ...options,
+    claimHandle: acquired.handle,
+  });
+  expect(bound.descriptor.endpoint.kind).toBe('pipe');
+  expect(tryAcquire).not.toHaveBeenCalled();
+  expect(await launcher.identity(acquired.handle)).toBeNull();
+  expect(await launcher.release(acquired.handle)).toBe('not_owner');
+  expect(await contend()).toBe('acquired');
+  await bound.close();
+  expect(await readdir(join(dataRoot, 'runtime'))).toEqual([]);
+});
+
+test('Windows refuses a launcher claim it cannot adopt before binding', async () => {
+  const options = windowsHost();
   const bind = jest.spyOn(options.platform.endpoints, 'bind');
   await expect(
-    publishCanopyDaemon({ ...options, claimHandle: {} }),
-  ).rejects.toThrow('Windows launcher claim unsupported');
-  expect(tryAcquire).not.toHaveBeenCalled();
+    publishCanopyDaemon({
+      ...options,
+      claimHandle: {
+        version: 1,
+        dataRoot,
+        claimId: randomUUID(),
+        launcher: { pid: process.pid, startIdentity: 'launcher' },
+      },
+    }),
+  ).rejects.toThrow('Startup claim unavailable');
   expect(bind).not.toHaveBeenCalled();
 });
 

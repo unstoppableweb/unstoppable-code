@@ -245,6 +245,8 @@ export function createDesktopBotSettingsDraftClient(
 }
 
 const UNAVAILABLE: BotsSnapshot = { status: 'unavailable' };
+/** Bots are on but the registry read failed; see `BotsSnapshot`. */
+const FAILED: BotsSnapshot = { status: 'failed' };
 
 /**
  * The generic registry writes (create, update, pins, delete) need
@@ -435,17 +437,17 @@ export function createDesktopBotsClient(): BotsClient {
         });
         if (!reply.ok) {
           reportClientAppError(reply.error);
-          return UNAVAILABLE;
+          return FAILED;
         }
         const parsed = BotListResultSchema.safeParse(reply.value);
         if (!parsed.success) {
           reportClientAppError(parsed.error);
-          return UNAVAILABLE;
+          return FAILED;
         }
         return { status: 'ready', bots: parsed.data.bots, writable: true };
       } catch (error) {
         reportClientAppError(error);
-        return UNAVAILABLE;
+        return FAILED;
       }
     },
     create: () => Promise.resolve(WRITE_UNAVAILABLE),

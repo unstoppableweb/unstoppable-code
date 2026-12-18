@@ -39,6 +39,7 @@ import { HeadingsSpecimen } from './componentsLabHeadings';
 import { LoadingSpecimen } from './componentsLabLoading';
 import { KeyCapsSpecimen } from './componentsLabKeyCaps';
 import { ActivityCardSpecimen } from './componentsLabActivityCard';
+import { ProxyPinSpecimen } from './componentsLabProxyPin';
 import { FOUNDATION_LAB_ENTRIES } from './componentsLabFoundations';
 import { FORMS_LAB_ENTRIES } from './componentsLabForms';
 import { REGROUPED_LAB_ENTRIES } from './componentsLabRegrouped';
@@ -57,10 +58,17 @@ import { CreditsNoticesSpecimen } from './componentsLabCredits';
 import { BotProposalCardSpecimen } from './componentsLabBotProposalCard';
 import { WorkCardSpecimen } from './componentsLabWorkCard';
 import { BotCreatorMarkSpecimen } from './componentsLabBotCreatorMark';
+import { BotTargetSpecimen } from './componentsLabBotTarget';
+import { BotTileAvatarsSpecimen } from './componentsLabBotTileAvatars';
+import { OnboardingBotIdentitySpecimen } from './componentsLabOnboardingBotIdentity';
+import { WorktreeRowTrailingSpecimen } from './componentsLabWorktreeRowTrailing';
 import { BotHeldTaskSpecimen } from './componentsLabBotHeldTask';
 import { BotDecisionLineSpecimen } from './componentsLabBotDecisionLine';
 import { BotApprovalLineSpecimen } from './componentsLabBotApprovalLine';
-import { BotModeNudgeSpecimen } from './componentsLabBotModeNudge';
+import {
+  BotModeIntroSpecimen,
+  BotModeNudgeSpecimen,
+} from './componentsLabBotModeNudge';
 import { BotTriggersSpecimen } from './componentsLabBotTriggers';
 import {
   AccountSignInSpecimen,
@@ -181,6 +189,22 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     prs: [7076],
     Stage: ListRowStage,
     View: ListRowSpecimen,
+  },
+  {
+    id: 'proxy-account-pin',
+    name: 'Proxy account pin',
+    group: 'Unified',
+    note: "The usage popover pins one proxy account to a chat (CAN-10365): Automatic above the account cards, an icon-only ghost pin toggle with a tooltip on each card (the glyph fills while pinned; with the reason under it when the account can't be pinned), a notice on the pinned card when its account can't serve, and a line under the cards. A Claude chat can also choose its Claude login (CAN-10320), with the reason and fix when it can't, the proxy's label over its cards, an After this reply line, and which connectors the route allows.",
+    source: 'packages/ui-shared/src/components/UsageAccountRouting.tsx',
+    components: [
+      'UsageAccountRoutingChoice',
+      'UsageAccountNativeSignInChoice',
+      'UsageAccountProxyGroupLabel',
+      'UsageAccountConnectorNote',
+      'UsageAccountRoutingStatus',
+    ],
+    prs: [],
+    View: ProxyPinSpecimen,
   },
   {
     id: 'activity-card-items',
@@ -520,6 +544,15 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     View: BotModeNudgeSpecimen,
   },
   {
+    id: 'bot-mode-intro',
+    name: 'Bot modes tip',
+    group: 'Unified',
+    note: 'The one-time Bot modes tip among a chat\'s messages: Settings, Not now and Switch to the friendly typed AUTOPILOT confirmation, and a × that ends it; saving and the "Mode changed to Autopilot by you." line after it.',
+    source: 'packages/ui-app/src/bots/bot-mode/BotModeIntroCard.tsx',
+    prs: [],
+    View: BotModeIntroSpecimen,
+  },
+  {
     id: 'bot-triggers',
     name: 'Bot triggers',
     group: 'Unified',
@@ -547,6 +580,24 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     View: AccountSignInSpecimen,
   },
   {
+    id: 'bot-tile-avatars',
+    name: 'Bot tile avatars',
+    group: 'Unified',
+    note: 'Tile avatars drawn from a seed: a two-by-two mosaic of quarter circles, dots and blocks in one theme color on a tinted square, saved as an ordinary image avatar.',
+    source: 'packages/ui-shared/src/components/bots/bot-tile-avatar.ts',
+    prs: [],
+    View: BotTileAvatarsSpecimen,
+  },
+  {
+    id: 'bot-target',
+    name: 'Bot target',
+    group: 'Unified',
+    note: 'The Orchestrator as a Home target: its row ahead of Chat without a project (default, active, selected), renamed with each avatar kind and a long name, and the trigger label while chosen.',
+    source: 'packages/ui-shared/src/components/bots/BotTargetOption.tsx',
+    prs: [],
+    View: BotTargetSpecimen,
+  },
+  {
     id: 'bot-creator-mark',
     name: 'Bot creator mark',
     group: 'Unified',
@@ -556,10 +607,19 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     View: BotCreatorMarkSpecimen,
   },
   {
+    id: 'worktree-row-trailing',
+    name: 'Worktree row trailing cluster',
+    group: 'Unified',
+    note: 'The compact worktree row’s right end in every combination of title length, Bot badge, live status, merged state, archive badge, age and line changes, at narrow and wide sidebar widths.',
+    source: 'packages/ui-shared/src/components/WorktreeRow.tsx',
+    prs: [14533],
+    View: WorktreeRowTrailingSpecimen,
+  },
+  {
     id: 'bot-held-task',
     name: 'Held Bot task',
     group: 'Unified',
-    note: 'A Bot task waiting for a free slot: the line in its chat for 1, 2 and 3 tasks at once, its Change to Work at once, and the quiet Waiting row status.',
+    note: 'A Bot task waiting for a free slot: the line in its chat for 1, 2 and 3 tasks at once, its Change to Work at once, the row hourglass in the spinner box (hidden on hover), and its first message greyed as queued.',
     source: 'packages/ui-app/src/bots/BotHeldTaskNotice.tsx',
     prs: [],
     View: BotHeldTaskSpecimen,
@@ -938,7 +998,7 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     group: 'Unified',
     note: 'Disclosure, and the parts for a body that lives apart from its toggle: sidebar section headers and list rows, tree toggles, the Usage rows and the settings list button, each in every state.',
     source:
-      'packages/ui-shared/src/primitives/Disclosure.tsx, packages/ui-shared/src/components/{SidebarSectionToggle,SidebarMoreRow}.tsx',
+      'packages/ui-shared/src/primitives/Disclosure.tsx, packages/ui-shared/src/components/SidebarMoreRow.tsx',
     prs: [],
     View: DisclosuresSpecimen,
   },
@@ -997,6 +1057,17 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     ],
     prs: [],
     View: OnboardingSpecimen,
+  },
+  {
+    id: 'onboarding-bot-identity',
+    name: 'First-run Make it yours',
+    group: 'Unified',
+    note: 'The Orchestrator’s name and avatar in first run: the name field with suggestions and Keep Orchestrator, tile avatars in a circle with Shuffle, and Describe one when a generator is passed. Empty, picked, taken name, failed save, saving, a long name and no generator.',
+    source:
+      'packages/ui-shared/src/components/onboarding/OnboardingBotIdentity.tsx',
+    components: ['OnboardingBotIdentity'],
+    prs: [],
+    View: OnboardingBotIdentitySpecimen,
   },
   {
     id: 'not-unified',

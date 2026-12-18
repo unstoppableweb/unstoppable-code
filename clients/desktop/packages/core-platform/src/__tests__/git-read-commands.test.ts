@@ -107,6 +107,13 @@ const CHANGE_SET_PREFIX = ['--no-optional-locks', '-c', 'core.fsmonitor='];
 const ACTIVITY_OBJECT_PREFIX = [...CHANGE_SET_PREFIX, '-c', 'core.askPass=', '-c', 'protocol.allow=never', '-c', 'fetch.recurseSubmodules=canopy-activity-read-no-fetch']; // prettier-ignore
 /** Change-set reads never fetch a partial clone's missing objects. */
 const CHANGE_SET_ENV = { ...NON_INTERACTIVE, GIT_NO_LAZY_FETCH: '1' };
+/**
+ * A read that strips askpass variables and may start a transport keeps one:
+ * SSH's opt-out, so OpenSSH never falls back to its built-in helper.
+ */
+const askpassEntries = (env: object): [string, unknown][] =>
+  Object.entries(env).filter(([key]) => /askpass/i.test(key));
+const SSH_ASKPASS_OFF = [['SSH_ASKPASS_REQUIRE', 'never']];
 const OID = 'a'.repeat(40);
 const OID256 = 'b'.repeat(64);
 /**
@@ -479,10 +486,21 @@ describe('repository reads', () => {
       expect(readsWorkingTree(kind)).toBe(false);
     }
     expect(readsWorkingTree('git-symbolic-head')).toBe(false);
-    expect(isRepositoryCommand('git-review-read')).toBe(false);
+    // CAN-10349: the review reads joined the manifest, with the change-set
+    // reads' closure: the patch reads the working tree and may lazy fetch.
+    expect(isRepositoryCommand('git-review-read')).toBe(true);
+    expect(REPOSITORY_CLOSURE['git-review-read']).toEqual({
+      workingTree: true,
+      helpers: 'filters-or-lazy-fetch',
+    });
+    expect(readsWorkingTree('git-review-read')).toBe(true);
     expect(
-      thrown(() => gitRepositoryCommandFor('win32', { kind: 'review-head' })),
-    ).toMatchObject({ code: 'unsupported_command' });
+      gitRepositoryCommandFor('win32', { kind: 'review-head' })('git.exe'),
+    ).toEqual({
+      kind: 'git-review-read',
+      executable: 'git.exe',
+      read: { kind: 'review-head' },
+    });
 
     // CAN-9912: blob-size and blob-content are admitted in the Windows manifest,
     // never touch the working tree, disable fsmonitor & lazy fetch, and strip ASKPASS.
@@ -1098,8 +1116,8 @@ describe('review fingerprint reads (CAN-8939)', () => {
       'diff', '--no-ext-diff', '--no-textconv', '--end-of-options', OID,
     ]); // prettier-ignore
     // An inherited GIT_ALLOW_PROTOCOL is replaced, so no config admits ext.
-    expect(plan.env).toEqual({ ...ENV, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GIT_ALLOW_PROTOCOL: 'file:git:http:https:ssh' }); // prettier-ignore
-    expect(Object.keys(plan.env).filter((key) => /askpass/i.test(key))).toEqual([]); // prettier-ignore
+    expect(plan.env).toEqual({ ...ENV, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', SSH_ASKPASS_REQUIRE: 'never', GIT_ALLOW_PROTOCOL: 'file:git:http:https:ssh' }); // prettier-ignore
+    expect(askpassEntries(plan.env)).toEqual(SSH_ASKPASS_OFF);
     expect(Object.isFrozen(plan.env)).toBe(true);
     expect(plan).toMatchObject({ maxBuffer: 8 * MiB, killMode: 'force' });
   });
@@ -1118,6 +1136,70 @@ describe('review fingerprint reads (CAN-8939)', () => {
         env: lazyFetchOff,
         killMode: 'graceful',
       });
+  });
+
+  describe('on Windows (CAN-10349)', () => {
+    const WIN_ASKPASS_ENV = Object.freeze({
+      ...WIN_ENV,
+      GIT_ASKPASS: 'C:\\x\\askpass.exe',
+      Ssh_Askpass: 'C:\\x\\ssh-askpass.exe',
+      gcm_interactive: 'always',
+      Git_Terminal_Prompt: '1',
+      git_allow_protocol: 'ext',
+      git_no_lazy_fetch: '0',
+    });
+    const READS: readonly GitReviewFingerprintRead[] = [
+      { kind: 'review-head' },
+      { kind: 'review-ref-exists', ref: 'refs/remotes/origin/main' },
+      { kind: 'review-merge-base', ref: 'refs/heads/main' },
+      { kind: 'review-patch', base: 'HEAD' },
+      { kind: 'review-untracked' },
+    ];
+    const windowsPlan = (read: GitReviewFingerprintRead): GitReadPlan =>
+      planGitReadCommand('win32', gitRepositoryCommandFor('win32', read)('git.exe'), WIN_ASKPASS_ENV); // prettier-ignore
+    // One spelling per key, as the Windows child receives it.
+    const spellings = (env: object, key: string): string[] =>
+      Object.keys(env).filter((name) => name.toUpperCase() === key);
+
+    it('runs the POSIX argv and limits, with the CAN-5943 uncontained fallback', () => {
+      for (const read of READS) {
+        const command = gitRepositoryCommandFor('win32', read)('git.exe');
+        expect(requiresWindowsContainment(command)).toBe(false);
+        expect(windowsPlan(read)).toMatchObject({
+          file: 'git.exe',
+          args: review(read).args,
+          maxBuffer: review(read).maxBuffer,
+          killMode: review(read).killMode,
+          timeoutMs: undefined,
+        });
+      }
+    });
+
+    it('never lets Git prompt, whatever spelling the environment used', () => {
+      for (const read of READS) {
+        const { env } = windowsPlan(read);
+        expect(spellings(env, 'GCM_INTERACTIVE')).toEqual(['GCM_INTERACTIVE']);
+        expect(spellings(env, 'GIT_TERMINAL_PROMPT')).toEqual(['GIT_TERMINAL_PROMPT']); // prettier-ignore
+        expect(env).toMatchObject({ GCM_INTERACTIVE: 'never', GIT_TERMINAL_PROMPT: '0', PATH: WIN_ENV.PATH, SystemRoot: WIN_ENV.SystemRoot }); // prettier-ignore
+      }
+    });
+
+    it('fetches a patch over the allowed transports only, without askpass', () => {
+      const { env } = windowsPlan({ kind: 'review-patch', base: 'HEAD' });
+      expect(askpassEntries(env)).toEqual(SSH_ASKPASS_OFF);
+      expect(spellings(env, 'GIT_ALLOW_PROTOCOL')).toEqual(['GIT_ALLOW_PROTOCOL']); // prettier-ignore
+      expect(env.GIT_ALLOW_PROTOCOL).toBe('file:git:http:https:ssh');
+      // As main's patch read: lazy fetch is not turned off.
+      expect(env.GIT_NO_LAZY_FETCH).toBeUndefined();
+    });
+
+    it('keeps lazy fetch off for every other review read', () => {
+      for (const read of READS.filter(({ kind }) => kind !== 'review-patch')) {
+        const { env } = windowsPlan(read);
+        expect(spellings(env, 'GIT_NO_LAZY_FETCH')).toEqual(['GIT_NO_LAZY_FETCH']); // prettier-ignore
+        expect(env.GIT_NO_LAZY_FETCH).toBe('1');
+      }
+    });
   });
 });
 
@@ -1140,7 +1222,47 @@ describe('CAN-9912 silent Windows remote-head environment sanitization', () => {
     });
   });
 
-  it('CAN-9912 disables configured askpass only for silent Windows branch lookups', () => {
+  // CAN-10349: silent on every host, so the review fingerprint's lookup never
+  // runs askpass; the branch list asks for it on Windows only.
+  it.each(['win32', 'darwin', 'linux'] as const)(
+    'disables configured askpass and askpass variables for silent branch lookups on %s',
+    (os) => {
+      const env =
+        os === 'win32'
+          ? { ...WIN_ENV, GIT_ASKPASS: 'C:\\a.exe', SSH_ASKPASS: 'C:\\s.exe' }
+          : { PATH: '/usr/bin', GIT_ASKPASS: '/a', SSH_ASKPASS: '/s' };
+      const plan = planGitReadCommand(
+        os,
+        gitRepositoryCommandFor(os, { kind: 'remote-head', silent: true })(
+          os === 'win32' ? 'git.exe' : 'git',
+        ),
+        env,
+      );
+      expect(plan.args).toEqual([
+        '-c',
+        'core.askPass=',
+        'ls-remote',
+        '--symref',
+        'origin',
+        'HEAD',
+      ]);
+      expect(plan.killMode).toBe('force');
+      expect(plan.env.GIT_TERMINAL_PROMPT).toBe('0');
+      expect(askpassEntries(plan.env)).toEqual(SSH_ASKPASS_OFF);
+      // Without the flag, the lookup keeps its askpass variables.
+      const plain = planGitReadCommand(
+        os,
+        gitRepositoryCommandFor(os, { kind: 'remote-head' })(
+          os === 'win32' ? 'git.exe' : 'git',
+        ),
+        env,
+      );
+      expect(plain.args).toEqual(['ls-remote', '--symref', 'origin', 'HEAD']);
+      expect(plain.env.GIT_ASKPASS).toBe(env.GIT_ASKPASS);
+    },
+  );
+
+  it('CAN-9912 disables configured askpass for silent Windows branch lookups', () => {
     const command = gitRepositoryCommandFor('win32', {
       kind: 'remote-head',
       silent: true,
@@ -1195,7 +1317,7 @@ describe('CAN-9912 silent Windows remote-head environment sanitization', () => {
     expect(
       keys.filter((k) => k.toUpperCase() === 'GIT_TERMINAL_PROMPT'),
     ).toEqual(['GIT_TERMINAL_PROMPT']);
-    expect(keys.filter((k) => /askpass/i.test(k))).toEqual([]);
+    expect(askpassEntries(plan.env)).toEqual(SSH_ASKPASS_OFF);
     expect(plan.env.PATH).toBe(WIN_ENV.PATH);
     expect(plan.env.SystemRoot).toBe(WIN_ENV.SystemRoot);
   });
@@ -1288,9 +1410,7 @@ describe('CAN-9912 isolated activity ref reads', () => {
         'HEAD',
       ]);
       expect(plan.killMode).toBe('force');
-      expect(Object.keys(plan.env).filter((k) => /askpass/i.test(k))).toEqual(
-        [],
-      );
+      expect(askpassEntries(plan.env)).toEqual(SSH_ASKPASS_OFF);
       // A plain POSIX remote-head keeps develop's argv and askpass.
       if (os !== 'win32') {
         const plain = planGitReadCommand(

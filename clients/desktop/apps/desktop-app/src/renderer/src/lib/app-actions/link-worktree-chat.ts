@@ -27,6 +27,14 @@ export interface LinkWorktreeChatPorts {
     scope: ChatScope & { chatId: string },
     message: string,
   ) => Promise<void>;
+  /**
+   * CAN-10290 S2b: waits for main's commit of a new chat. The revision it
+   * committed at; false when it was not committed; undefined when this
+   * window commits it only with its first message.
+   */
+  committed: (
+    scope: ChatScope & { chatId: string },
+  ) => Promise<number | false | undefined>;
 }
 
 /**
@@ -46,6 +54,11 @@ export async function openLinkWorktreeChat(
     foreground: boolean;
     /** False once the request was cancelled or its invocation scope changed. */
     stillAdmitted: () => boolean;
+    /**
+     * CAN-10290 S2b: the Bot's task waits for a slot, so main holds the
+     * first message: the answer carries it as `heldPrompt` instead of a send.
+     */
+    hold?: true;
   },
   ports: LinkWorktreeChatPorts,
 ): Promise<Answer> {
@@ -99,6 +112,29 @@ export async function openLinkWorktreeChat(
       code: 'not_found',
       message: `No new chat tab was created for worktree ${scope.projectId}/${scope.worktreeId}.`,
     });
+  if (message && input.hold) {
+    const revision = await ports
+      .committed({ ...scope, chatId })
+      .catch((error: unknown) => {
+        reportClientAppError(error);
+        return false as const;
+      });
+    // A request cancelled meanwhile holds nothing: no prompt starts.
+    const refusedAfterCommit = cancelled();
+    if (refusedAfterCommit) return refusedAfterCommit;
+    if (revision === false)
+      return fail({
+        code: 'execution_failed',
+        message:
+          'Created the worktree, but couldn’t deliver the prompt. Open its chat to retry.',
+        retryable: false,
+      });
+    if (revision !== undefined)
+      return {
+        ok: true,
+        result: { ...receipt, chatId, heldPrompt: { text: message, revision } },
+      };
+  }
   if (message) {
     try {
       await ports.send({ ...scope, chatId }, message);

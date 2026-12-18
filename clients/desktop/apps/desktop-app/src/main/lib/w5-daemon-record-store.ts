@@ -5,10 +5,8 @@ import {
 } from '@canopy/core-runtime/node/w5/commit-log-file-store';
 import type { W5CommittedProjection } from '@canopy/core-runtime/node/w5/committed-projection';
 import type { W5CommitRefusedError } from '@canopy/core-runtime/node/w5/commit-log/errors';
-import {
-  createW5RecordHostPort,
-  type W5RecordPortTransport,
-} from '@canopy/core-runtime/node/w5/record-port';
+import { createW5RecordHostPort } from '@canopy/core-runtime/node/w5/record-port/host-port';
+import type { W5RecordPortTransport } from '@canopy/core-runtime/node/w5/record-port/contract';
 import type {
   CoreWorkspaceRecordsCommitParams,
   CORE_WORKSPACE_RECORDS_INSTRUCTION_DEFINITIONS,

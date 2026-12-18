@@ -7,37 +7,25 @@ import {
   type ChatTabPluginSelections,
   type HostRemoteControlEditorFileMentionOption,
   type InvocableInventoryEnableRef,
-  type InvocableInventoryEntry,
-  type InvocableInventoryProvider,
-  type ListInvocableInventoryResponse,
   type ModelHarness,
   type PersistedChatTab,
-  type PluginSelectionTombstones,
-  type RemoteControlEditorInvocableOption,
+  type ResolveInvocableSelectionRequest,
   type RemoteControlEditorListFileMentionsPayload,
-  type RemoteControlEditorListInvocablesResult,
   type RemoteControlEditorListSlashCommandsPayload,
   type RemoteControlEditorSlashCommandOption,
-  type SlashCommandData,
   type WorktreeData,
   type WorktreeDiscovery,
 } from '@canopy/desktop-shared/types';
 import type { RemoteControlEditorSkippedMod } from '@canopy/protocol/remote-control/shell';
-import type { CoreWorktreeSlashCommandsListResult } from '@canopy/protocol/canopy-core';
+import type {
+  CatalogInvocableInventoryResolveParams,
+  CoreWorktreeSlashCommandsListResult,
+} from '@canopy/protocol/canopy-core';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import {
-  chatInheritsProjectDefaults,
-  chatSurfaceUsesGlobalPluginDefaults,
-} from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import {
   appendEnableRef,
-  buildSlashInventoryCommands,
-  flattenCollectionRefs,
-  inventoryRowNeedsResolution,
   resolveDiscoveryProviderType,
-  selectDiscoverySlashCommands,
-  type CollectionEnabledRefs,
 } from '@canopy/desktop-shared/lib/slash-invocable-inventory';
 import { getDesktopCanopyRuntime } from '../canopy-runtime/desktop-runtime-access';
 import { listWorktreeSlashCommandsInDaemon } from '../canopy-runtime/daemon-worktree-slash-commands-route';
@@ -45,18 +33,7 @@ import { resolveWorktreeCwd } from '../lib/resolve-worktree';
 import { mergePluginSelections } from '../lib/plugin-selection-utils';
 import { validateId } from '../lib/validation';
 import { getAgentModel } from '../agents/agent-model-store';
-import { readCollectionConfig } from '../collections/collection-store';
-import { resolveEffectiveChatPluginContext } from '../plugins/global-plugin-overlay';
-import {
-  listInvocableInventory,
-  resolveInvocableSelection,
-} from '../plugins/invocable-inventory-service';
-import { prepareCodexCompatibilityPlugin } from '../plugins/plugin-service';
-import {
-  fitListResult,
-  resultByteLength,
-} from '../remote-projection/result-budget';
-import { REMOTE_CONTROL_CATALOG_RESULT_MAX_BYTES } from '@canopy/protocol/remote-control/shell';
+import { invocableResolveParams } from '../plugins/invocable-inventory-service';
 import { getFeatureFlagService } from '../feature-flags';
 import { readLatestChatDiscovery } from '../ipc/worktree-discovery';
 import { createRemoteControlCaller } from '../remote-projection/remote-control-caller';
@@ -270,13 +247,6 @@ export interface InvocableChatScope {
   standalone: boolean;
 }
 
-interface ChatInvocableContext {
-  provider: ModelHarness;
-  /** What the chat runs: inherited defaults and Agent selections included. */
-  effective: ChatTabPluginSelections;
-  chatTombstones?: PluginSelectionTombstones;
-}
-
 /** The harness the desktop composer lists inventory for (`useThinkingHarness`). */
 function inventoryProviderForTab(tab: PersistedChatTab): ModelHarness {
   const started =
@@ -293,202 +263,52 @@ function inventoryProviderForTab(tab: PersistedChatTab): ModelHarness {
   );
 }
 
-/** The chat's inventory provider; a client-named provider must match it. */
-function chatInventoryProvider(
-  tab: PersistedChatTab,
-  requestedProvider: InvocableInventoryProvider | undefined,
-): ModelHarness {
-  const provider = inventoryProviderForTab(tab);
-  if (requestedProvider !== undefined && requestedProvider !== provider) {
-    throw new RemoteControlServiceError(
-      'invalid_payload',
-      'providerType does not match the chat.',
-    );
-  }
-  return provider;
-}
-
 /**
- * The selections a turn of this chat runs, in the turn's order: the Agent
- * runtime merges its Agent's selections into the chat's own picks
- * (`resolveAgentModelRuntime`), then the session adds the inherited defaults
- * the chat has not turned off. `localSelections` replaces the tab's own picks.
- * The canonical tab supplies tombstones and the layering stamp, so the
- * overlay never rereads the chat file.
+ * One chat's composer facts for core-daemon's `chatList` (CAN-9911), which
+ * only main reads while it owns chats: the selections a turn runs (an Agent's
+ * merged in after its context check), the inventory and discovery providers
+ * derived from the chat's model, and the Mod forecast from its latest
+ * discovery. Read-only; nothing here is a secret.
  */
-async function resolveChatInvocableContext(
-  scope: InvocableChatScope,
+export async function readInvocableChatFacts(
+  scope: { workspaceId: string; worktreeId: string },
   tab: PersistedChatTab,
-  requestedProvider: InvocableInventoryProvider | undefined,
-  localSelections: ChatTabPluginSelections | undefined = tab.pluginSelections,
-): Promise<ChatInvocableContext> {
-  const provider = chatInventoryProvider(tab, requestedProvider);
+  enableRef?: InvocableInventoryEnableRef,
+): Promise<{
+  localSelections: ChatTabPluginSelections | undefined;
+  enabledLocalSelections: ChatTabPluginSelections | undefined;
+  provider: ModelHarness;
+  discoveryProviderType: string | undefined;
+  skippedMods: RemoteControlEditorSkippedMod[] | undefined;
+}> {
   const agent = isAgentModel(tab.model)
-    ? await getAgentModel(getAgentModelSelectionId(tab.model), scope.projectId)
+    ? await getAgentModel(
+        getAgentModelSelectionId(tab.model),
+        scope.workspaceId,
+      )
     : null;
-  const overlay = await resolveEffectiveChatPluginContext(
-    agent
-      ? mergePluginSelections(localSelections, agent.pluginSelections)
-      : localSelections,
-    {
-      projectId: scope.projectId,
-      worktreeId: scope.worktreeId,
-      chatId: tab.id,
-    },
-    chatSurfaceUsesGlobalPluginDefaults(scope.projectId)
-      ? {
-          chatTombstones: tab.disabledGlobalPluginSelections ?? {},
-          inheritsProjectDefaults: chatInheritsProjectDefaults(tab),
-        }
-      : false,
-  );
+  const turn = (
+    own: ChatTabPluginSelections | undefined,
+  ): ChatTabPluginSelections | undefined =>
+    agent ? mergePluginSelections(own, agent.pluginSelections) : own;
   return {
-    provider,
-    effective: overlay.selections,
-    ...(tab.disabledGlobalPluginSelections
-      ? { chatTombstones: tab.disabledGlobalPluginSelections }
-      : {}),
-  };
-}
-
-async function listProviderInventory(
-  provider: ModelHarness,
-): Promise<ListInvocableInventoryResponse> {
-  const listed = await listInvocableInventory({ providerType: provider });
-  if (!listed.success || !listed.data) {
-    throw new RemoteControlServiceError(
-      'execution_failed',
-      listed.error ?? 'The invocable inventory is unavailable.',
-    );
-  }
-  return listed.data;
-}
-
-async function collectionRefsFor(
-  collectionIds: readonly string[],
-): Promise<CollectionEnabledRefs> {
-  const configs = await Promise.all(
-    collectionIds.map((id) =>
-      readCollectionConfig(id).then(
-        (file) => file?.collection ?? null,
-        () => null,
+    localSelections: turn(tab.pluginSelections),
+    enabledLocalSelections:
+      enableRef &&
+      turn(
+        appendEnableRef(
+          normalizePluginSelections(tab.pluginSelections),
+          enableRef,
+        ),
       ),
+    provider: inventoryProviderForTab(tab),
+    discoveryProviderType: resolveDiscoveryProviderType(tab),
+    skippedMods: chatSkippedModsForecast(
+      tab,
+      readLatestChatDiscovery(scope.workspaceId, scope.worktreeId, tab.id) ??
+        tab.discovery,
     ),
-  );
-  return flattenCollectionRefs(configs);
-}
-
-/** A local skill source names a host folder; it never crosses the wire. */
-function portableCategory(label: string | undefined): string | undefined {
-  return label && !/^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(label)
-    ? label
-    : undefined;
-}
-
-function toInvocableOption(
-  command: SlashCommandData & { category?: string },
-): RemoteControlEditorInvocableOption {
-  const entry = command.inventoryEntry;
-  const category = portableCategory(command.category);
-  const pluginName =
-    entry?.enableRef.kind === 'plugin'
-      ? entry.enableRef.pluginName.trim()
-      : undefined;
-  const memberName = pluginName
-    ? entry?.sourceName?.trim() ||
-      command.name.slice(command.name.indexOf(':') + 1).trim()
-    : undefined;
-  return {
-    name: command.name,
-    ...(pluginName ? { pluginName } : {}),
-    ...(memberName ? { memberName } : {}),
-    ...(command.displayName !== undefined
-      ? { displayName: command.displayName }
-      : {}),
-    ...(command.description !== undefined
-      ? { description: command.description }
-      : {}),
-    ...(command.insertText !== undefined
-      ? { insertText: command.insertText }
-      : {}),
-    ...(category ? { category } : {}),
-    section: command.section === 'available' ? 'available' : 'discovered',
-    ...(entry ? { entryId: entry.id } : {}),
-    ...(inventoryRowNeedsResolution(command)
-      ? { requiresResolution: true }
-      : {}),
   };
-}
-
-/**
- * The rows the desktop composer's `/` menu shows for this chat, in menu
- * order: agent discovery, then enabled inventory rows it did not report, then
- * "Available to enable" rows. Served from the cached inventory; a missing or
- * stale cache is reported, never rebuilt on the request path.
- */
-export async function listChatInvocables(input: {
-  scope: InvocableChatScope;
-  tab: PersistedChatTab;
-  providerType?: InvocableInventoryProvider;
-  /** Who the worktree read is attributed to. */
-  session: EditorReadAttribution;
-}): Promise<RemoteControlEditorListInvocablesResult> {
-  const { scope, tab } = input;
-  const context = await resolveChatInvocableContext(
-    scope,
-    tab,
-    input.providerType,
-  );
-  const [inventory, collectionRefs, worktree] = await Promise.all([
-    listProviderInventory(context.provider),
-    collectionRefsFor(context.effective.collectionIds),
-    scope.standalone
-      ? Promise.resolve(null)
-      : readWorktree(scope.projectId, scope.worktreeId, input.session),
-  ]);
-  const discovered = [
-    ...selectDiscoverySlashCommands({
-      providerType: resolveDiscoveryProviderType(tab),
-      tabDiscovery: tab.discovery,
-      worktreeDiscovery: worktree?.discovery,
-    }),
-  ].sort((a, b) => a.name.localeCompare(b.name));
-  const lists = buildSlashInventoryCommands({
-    entries: inventory.entries,
-    discoveredCommands: discovered,
-    selections: context.effective,
-    collectionRefs,
-    isDiscovering: false,
-  });
-  const commands = [
-    ...lists.discoveredCommands,
-    ...lists.promotedInventoryCommands,
-    ...lists.availableInventoryCommands,
-  ].map(toInvocableOption);
-  const forecast = chatSkippedModsForecast(
-    tab,
-    readLatestChatDiscovery(scope.projectId, scope.worktreeId, tab.id) ??
-      tab.discovery,
-  );
-  const resultWith =
-    (skippedMods: RemoteControlEditorSkippedMod[] | undefined) =>
-    (
-      rows: RemoteControlEditorInvocableOption[],
-      truncated: boolean,
-    ): RemoteControlEditorListInvocablesResult => ({
-      commands: rows,
-      stale: inventory.stale,
-      rebuilding: inventory.rebuilding,
-      ...(inventory.builtAt ? { builtAt: inventory.builtAt } : {}),
-      ...(truncated ? { truncated: true as const } : {}),
-      ...(skippedMods ? { skippedMods } : {}),
-    });
-  // The forecast is a notice: when the reply is over budget it goes first,
-  // so it never pushes a menu row out.
-  const complete = resultWith(forecast)(commands, false);
-  if (resultByteLength(complete) <= REMOTE_CONTROL_CATALOG_RESULT_MAX_BYTES)
-    return complete;
-  return fitListResult(commands, resultWith(undefined));
 }
 
 /**
@@ -517,108 +337,30 @@ export function chatSkippedModsForecast(
   }));
 }
 
-/**
- * Look up and prepare one inventory row for this chat, as the desktop
- * composer does before inserting it. The row is looked up on the host by id;
- * no client-supplied ref or text is trusted.
- */
-export async function prepareChatInvocable(input: {
-  tab: PersistedChatTab;
-  entryId: string;
-  providerType?: InvocableInventoryProvider;
-}): Promise<InvocableInventoryEntry> {
-  const inventory = await listProviderInventory(
-    chatInventoryProvider(input.tab, input.providerType),
-  );
-  const entry = inventory.entries.find(
-    (candidate) => candidate.id === input.entryId,
-  );
-  if (!entry) {
-    throw new RemoteControlServiceError(
-      'not_found',
-      'The selected item is no longer available.',
-    );
-  }
-  if (entry.requiresCodexCompatPrepare && entry.enableRef.kind === 'plugin') {
-    const prepared = await prepareCodexCompatibilityPlugin(
-      entry.enableRef.marketplaceId,
-      entry.enableRef.pluginName,
-    ).catch(() => null);
-    if (!prepared?.success) {
-      throw new RemoteControlServiceError(
-        'execution_failed',
-        'Could not enable the selected item.',
-      );
-    }
-  }
-  return entry;
-}
-
-/**
- * Resolve a prepared row's insert text against the selections this tab's
- * turns run once the row is enabled. Some providers name an item by its place
- * in the selection order, so the text is valid only for these selections.
- * Returns the row's enable ref when the chat does not run its item yet; the
- * caller appends it to the tab's own selections, as resolved here.
- */
-export async function resolveChatInvocable(input: {
-  scope: InvocableChatScope;
-  tab: PersistedChatTab;
-  entry: InvocableInventoryEntry;
-}): Promise<{
-  insertText: string;
-  invocationKey: string;
-  enableRef?: InvocableInventoryEnableRef;
-}> {
-  const { scope, tab, entry } = input;
-  const context = await resolveChatInvocableContext(scope, tab, entry.provider);
-  // Nothing is written when the chat already runs the item, so inherited
-  // defaults stay live instead of being pinned.
-  const withRow = appendEnableRef(context.effective, entry.enableRef);
-  const enables =
-    withRow.skillRefs.length !== context.effective.skillRefs.length ||
-    withRow.pluginRefs.length !== context.effective.pluginRefs.length;
-  const effective = enables
-    ? (
-        await resolveChatInvocableContext(
-          scope,
-          tab,
-          entry.provider,
-          appendEnableRef(
-            normalizePluginSelections(tab.pluginSelections),
-            entry.enableRef,
-          ),
-        )
-      ).effective
-    : context.effective;
+/** Main's daemon resolve request for one row of a chat (CAN-9911 chatResolve); throws when refused. */
+export async function readInvocableResolveFacts(
+  scope: { workspaceId: string; worktreeId: string },
+  tab: PersistedChatTab,
+  request: Omit<
+    ResolveInvocableSelectionRequest,
+    'projectPath' | 'chatTombstones'
+  >,
+): Promise<CatalogInvocableInventoryResolveParams> {
   let projectPath: string | undefined;
   try {
     projectPath = resolveWorktreeCwd(
-      scope.projectId,
+      scope.workspaceId,
       scope.worktreeId,
       tab.selectedRepoId,
     );
   } catch {
     projectPath = undefined;
   }
-  const resolved = await resolveInvocableSelection({
-    providerType: context.provider,
-    entry,
-    selections: effective,
-    ...(context.chatTombstones
-      ? { chatTombstones: context.chatTombstones }
-      : {}),
-    ...(projectPath ? { projectPath } : {}),
+  return invocableResolveParams({
+    ...request,
+    ...(tab.disabledGlobalPluginSelections && {
+      chatTombstones: tab.disabledGlobalPluginSelections,
+    }),
+    ...(projectPath && { projectPath }),
   });
-  if (!resolved.success || !resolved.data) {
-    throw new RemoteControlServiceError(
-      'not_found',
-      resolved.error ?? 'The selected item is no longer available.',
-    );
-  }
-  return {
-    insertText: resolved.data.insertText,
-    invocationKey: resolved.data.invocationKey,
-    ...(enables ? { enableRef: entry.enableRef } : {}),
-  };
 }

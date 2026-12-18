@@ -68,6 +68,7 @@ import {
   ClaudeTerminalSyncWarningNotice,
   TranscriptEventRow,
   TRANSCRIPT_PROSE_CLASS,
+  useTranscriptBlockWindow,
   useSmoothStreaming,
   withSoftLineBreaks,
 } from '@canopy/ui-shared/components';
@@ -1246,6 +1247,7 @@ export function ChatVisualResult({
 }
 
 interface TranscriptProseProps {
+  block: DisplayBlock;
   text: string;
   invocableMentionIndex: InvocableMentionIndex | null | undefined;
   filePathMentionIndex: FilePathMentionIndex | null | undefined;
@@ -1260,6 +1262,7 @@ interface TranscriptProseProps {
 }
 
 function TranscriptProse({
+  block,
   text,
   invocableMentionIndex,
   filePathMentionIndex,
@@ -1303,8 +1306,14 @@ function TranscriptProse({
       github,
     ],
   );
+  const blockWindow = useTranscriptBlockWindow(
+    isAssistantMessage && !streaming && !progressiveMarkdown && !smoothStreamed
+      ? block
+      : undefined,
+    text,
+  );
   return (
-    <div className={TRANSCRIPT_PROSE_CLASS}>
+    <div ref={blockWindow} className={TRANSCRIPT_PROSE_CLASS}>
       {!smoothStreamed && canRenderAsPlainParagraph(text) ? (
         <p>
           {decorateMentionChildren(
@@ -1717,6 +1726,7 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
         return <ChatAppNote text={text} />;
       }
       const proseProps: TranscriptProseProps = {
+        block,
         text,
         invocableMentionIndex,
         filePathMentionIndex,

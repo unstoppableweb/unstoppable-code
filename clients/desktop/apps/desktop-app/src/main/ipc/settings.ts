@@ -27,6 +27,10 @@ import {
 } from '../lib/provider-connection-events';
 import { BrowserWindow } from 'electron';
 import { loadCloudReleaseNotes } from '../canopy-cloud/release-notes';
+import {
+  getCanopyCloudBaseUrlInDaemon,
+  getCanopyCloudSignInMethodsInDaemon,
+} from '../canopy-cloud/daemon-cloud-endpoint-route';
 import { OAuthLoginEndedError } from '../canopy-cloud/oauth-login-errors';
 import { mkdir, rm } from 'node:fs/promises';
 import { dirname } from 'node:path';
@@ -82,11 +86,7 @@ import { AI_CREDITS_WORK_OWNER_HEADER } from '@canopy/protocol/llm-gateway';
 import { serializeWorkspaceContext } from '@canopy/protocol/workspace-context';
 import { scopeAiCreditsBalanceToWorkOwner } from '@canopy/desktop-shared/lib/ai-credits-funding';
 import { resolveAiCreditsScopeOwner } from '../agents/work-owner';
-import { summarizeProviderCarryover } from '../plugins/provider-carryover';
-import {
-  isProviderCarryoverProvider,
-  type ProviderCarryoverSummary,
-} from '@canopy/desktop-shared/types/provider-carryover';
+import type { ProviderCarryoverSummary } from '@canopy/desktop-shared/types/provider-carryover';
 import { validateId } from '../lib/validation';
 import { modelGatewayAccountFields } from '@canopy/desktop-shared/lib/org-enforced-parsing';
 import {
@@ -2876,20 +2876,24 @@ export function registerSettingsHandlers(runtime: {
   );
 
   // What a connected provider carries over from the user's own setup, for
-  // the confirmation under its sign-in (CAN-3701). A read, never a write.
+  // the confirmation under its sign-in (CAN-3701). Counted by the daemon
+  // only (CAN-9909): an outage is a typed refusal, never a read in process.
+  // The route loads with its daemon modules on the first read.
   registerIpcHandler(
     IPC_CHANNELS.settingsProviderCarryover,
-    async (_event, provider: unknown): Promise<ProviderCarryoverSummary> => {
-      if (!isProviderCarryoverProvider(provider))
-        throw new Error('Unknown provider for carry-over summary.');
-      return summarizeProviderCarryover(provider);
-    },
+    async (_event, provider: unknown): Promise<ProviderCarryoverSummary> =>
+      (
+        await import('../canopy-runtime/daemon-provider-carryover-route')
+      ).readProviderCarryoverFromDaemon(provider),
   );
 
   registerIpcHandler(
     IPC_CHANNELS.settingsGitHubCliStatus,
-    async (event): Promise<GitHubCliStatus> =>
-      getGitHubCliStatus(runtime.dispatcher, runtime.resolveCaller(event)),
+    async (event): Promise<GitHubCliStatus> => {
+      // Admits only tracked app windows and authorized bridge senders.
+      runtime.resolveCaller(event);
+      return getGitHubCliStatus();
+    },
   );
 
   registerIpcHandler(
@@ -3143,15 +3147,15 @@ export function registerSettingsHandlers(runtime: {
 
   registerIpcHandler(
     IPC_CHANNELS.settingsGetCanopyCloudBaseUrl,
-    (): string | null => {
-      try {
-        return getCanopyCloudBaseUrl();
-      } catch {
-        // Base URL not configured (e.g. an unconfigured local build). Callers
-        // fall back to plain text rather than rendering a broken legal link.
-        return null;
-      }
-    },
+    // Main's build Cloud, verified on core-daemon (CAN-9905); null: none.
+    (): string | null =>
+      getCanopyCloudBaseUrlInDaemon(() => {
+        try {
+          return getCanopyCloudBaseUrl();
+        } catch {
+          return null;
+        }
+      }),
   );
 
   registerIpcHandler(
@@ -3394,8 +3398,15 @@ export function registerSettingsHandlers(runtime: {
     startCanopyCloudOAuthLoginForWindow(),
   );
 
+  // Core-daemon's answer (CAN-9905) when its Cloud is main's own.
   registerIpcHandler(IPC_CHANNELS.settingsCanopyCloudSignInMethods, () =>
-    getCanopyCloudSignInMethodsForWindow(),
+    getCanopyCloudSignInMethodsInDaemon(() => {
+      try {
+        return getCanopyCloudBaseUrl();
+      } catch {
+        return null;
+      }
+    }, getCanopyCloudSignInMethodsForWindow),
   );
 
   registerIpcHandler(

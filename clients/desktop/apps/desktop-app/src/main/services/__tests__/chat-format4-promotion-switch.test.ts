@@ -35,6 +35,30 @@ import type { WindowAccessors } from '../../ipc';
 import { installSlackThreadUpdatesNotifier } from '../../app-advisor/slack-thread-updates';
 import { installChatAutoArchiver } from '../chat-auto-archive';
 import { registerWindowChatState } from '../../ipc/register-window-chat-state';
+import { registerChatPersistenceHandlers } from '../../ipc/chat-persistence';
+import { registerDesktopSessionSnapshotHandlers } from '../../ipc/desktop-session-snapshot';
+import { registerIpcHandler } from '../../ipc/register';
+import {
+  archivedTabForDisplay,
+  listChatArchivesOnDaemon,
+  readChatArchiveOnDaemon,
+  routesChatArchiveReadToDaemon,
+} from '../../canopy-runtime/daemon-chat-archive-route';
+import {
+  CHAT_COMMAND_ROUTES,
+  dispatchTrustedChatCommand,
+} from '../../canopy-runtime/core-chat-command-adapter';
+import { createChatScopeRoute } from '../../canopy-runtime/daemon-chat-scope-route';
+import {
+  IPC_CHANNELS,
+  type ChatStateCommandPort,
+  type ChatStateSnapshot,
+  type PersistedChatTab,
+} from '@canopy/desktop-shared/types';
+import type * as ArchiveRouteModule from '../../canopy-runtime/daemon-chat-archive-route';
+import type * as CommandAdapterModule from '../../canopy-runtime/core-chat-command-adapter';
+import type * as ScopeRouteModule from '../../canopy-runtime/daemon-chat-scope-route';
+import type * as RegisterModule from '../../ipc/register';
 import type * as RepositoryModule from '../chat-state-v2-repository';
 import type * as StorageModule from '@canopy/core-runtime/storage';
 import type * as SlackThreadUpdatesModule from '../../app-advisor/slack-thread-updates';
@@ -42,6 +66,24 @@ import type * as ChatAutoArchiveModule from '../chat-auto-archive';
 import type { ChatStateV2RepositoryOptions } from '../chat-state-v2-repository';
 import { isE2eBuild } from '../../lib/e2e-gate';
 import { isChatFormat4PromotionEnabled } from '../chat-format4-promotion-flag';
+import {
+  replaceClaudeModAdmissionSessionRecords,
+  spawnWithClaudeModsSkippedEvent,
+} from '@canopy/desktop-shared/node/lib/claude-mod-admission-session';
+import {
+  flushChatScopeIfAdmitted,
+  ingestTerminalChatEventIfAdmitted,
+} from '../../lib/admitted-chat-state-guards';
+import { findSharedArtifactVisual } from '../../shared-artifacts/chat-visuals';
+import * as migrations from '../../lib/migrations';
+import {
+  COWORK_WORK_ENTRIES_MIGRATION_KEY,
+  migrateCoworkChatsToWorkEntries,
+} from '../../lib/cowork-work-entry-migration';
+import {
+  APP_ADVISOR_WORK_ENTRIES_MIGRATION_KEY,
+  migrateAppAdvisorChatsToWorkEntries,
+} from '../../lib/app-advisor-work-entry-migration';
 
 const mockOptions: ChatStateV2RepositoryOptions[] = [];
 // Unset: this build's compiled rows. Set: the rows a flip would compile.
@@ -80,6 +122,45 @@ jest.mock('../chat-auto-archive', () => ({
   ...jest.requireActual<typeof ChatAutoArchiveModule>('../chat-auto-archive'),
   installChatAutoArchiver: jest.fn(),
 }));
+// CAN-9909 G3: the chat-persistence handlers are read off registration,
+// and their daemon routes are stubbed at the module seams they call.
+// The real registration still runs, so G2's IPC registration test is unchanged.
+jest.mock('../../ipc/register', () => {
+  const actual =
+    jest.requireActual<typeof RegisterModule>('../../ipc/register');
+  return {
+    ...actual,
+    registerIpcHandler: jest.fn(actual.registerIpcHandler),
+  };
+});
+jest.mock('../../canopy-runtime/daemon-chat-archive-route', () => {
+  const actual = jest.requireActual<typeof ArchiveRouteModule>(
+    '../../canopy-runtime/daemon-chat-archive-route',
+  );
+  return {
+    ...actual,
+    archivedTabForDisplay: jest.fn(),
+    listChatArchivesOnDaemon: jest.fn(),
+    readChatArchiveOnDaemon: jest.fn(),
+    routesChatArchiveReadToDaemon: jest.fn(),
+  };
+});
+jest.mock('../../canopy-runtime/core-chat-command-adapter', () => ({
+  ...jest.requireActual<typeof CommandAdapterModule>(
+    '../../canopy-runtime/core-chat-command-adapter',
+  ),
+  dispatchTrustedChatCommand: jest.fn(),
+}));
+jest.mock('../../canopy-runtime/daemon-chat-scope-route', () => {
+  const actual = jest.requireActual<typeof ScopeRouteModule>(
+    '../../canopy-runtime/daemon-chat-scope-route',
+  );
+  // Main's service builds the real route; chat-persistence's is stubbed.
+  return {
+    ...actual,
+    createChatScopeRoute: jest.fn(actual.createChatScopeRoute),
+  };
+});
 jest.mock('../../lib/e2e-gate', () => ({ isE2eBuild: jest.fn() }));
 jest.mock('../chat-format4-promotion-flag', () => ({
   isChatFormat4PromotionEnabled: jest.fn(),
@@ -162,7 +243,8 @@ describe('the production chat repository format 4 construction seam', () => {
  * CAN-9909 Slice G: Electron main builds its chat state service only while
  * the agent host route stays in process. Partial, offline and absent chat
  * rows stay in process; only a full flip keeps main from constructing it,
- * and then the daemon's chat port still serves the windows.
+ * and then the daemon's chat port still serves the windows. CAN-6995: a
+ * split flip (exactly one chat writer row on the daemon) is refused too.
  */
 describe('the chat state construction gate', () => {
   const agentHost: ReadonlySet<string> = new Set(AGENT_HOST_NAMESPACES);
@@ -218,10 +300,8 @@ describe('the chat state construction gate', () => {
     ],
     ['offline: every agent host row is offline', rowsWith(() => 'offline')],
     [
-      'offline: one row is offline and the rest are daemon',
-      rowsWith((id) =>
-        id === 'chat_storage_manifests' ? 'offline' : 'daemon',
-      ),
+      'offline: one non-writer row is offline and the rest are daemon',
+      rowsWith((id) => (id === 'chat_plugins' ? 'offline' : 'daemon')),
     ],
   ] as const)(
     'stays in process and admits construction (%s)',
@@ -231,6 +311,100 @@ describe('the chat state construction gate', () => {
       expect(() => assertChatStateConstructionAllowed(rows)).not.toThrow();
     },
   );
+
+  // CAN-6995: the two chat writer rows flip atomically. Exactly one of them
+  // on the daemon would split chat writes between the daemon and main.
+  it.each([
+    ['chat_storage_v2', 'legacy'],
+    ['chat_storage_manifests', 'legacy'],
+    ['chat_storage_v2', undefined],
+    ['chat_storage_manifests', undefined],
+    ['chat_storage_v2', 'offline'],
+    ['chat_storage_manifests', 'offline'],
+  ] as const)(
+    'refuses a split flip: only %s is daemon, the other chat writer row %s',
+    (flipped, otherOwner) => {
+      const other =
+        flipped === 'chat_storage_v2'
+          ? 'chat_storage_manifests'
+          : 'chat_storage_v2';
+      for (const rest of ['legacy', 'daemon'] as const) {
+        const rows = rowsWith((id) =>
+          id === flipped ? 'daemon' : id === other ? otherOwner : rest,
+        );
+        expect(selectAgentHostRoute(rows)).toBe('in_process');
+        expect(isChatStateConstructionAdmitted(rows)).toBe(false);
+        expectSplitRefusal(rows, flipped);
+      }
+    },
+  );
+
+  function expectSplitRefusal(
+    rows: readonly StorageOwnershipRow[],
+    namespaceId: string,
+  ): void {
+    let refusal: unknown;
+    try {
+      assertChatStateConstructionAllowed(rows);
+    } catch (error) {
+      refusal = error;
+    }
+    expect(refusal).toBeInstanceOf(StorageWriteRefusedError);
+    expect(refusal).toMatchObject({
+      namespaceId,
+      writer: 'electron_main',
+      reason: 'daemon_owned',
+    });
+  }
+
+  it('admits construction while neither chat writer row is daemon, even when they differ', () => {
+    const rows = rowsWith((id) =>
+      id === 'chat_storage_v2'
+        ? 'offline'
+        : id === 'chat_storage_manifests'
+          ? 'legacy'
+          : 'daemon',
+    );
+    expect(isChatStateConstructionAdmitted(rows)).toBe(true);
+    expect(() => assertChatStateConstructionAllowed(rows)).not.toThrow();
+  });
+
+  it('refuses a chat writer row that splits on one platform only, on every host', () => {
+    const scoped = (rows: StorageOwnershipRow[]): StorageOwnershipRow[] =>
+      rows.map((row) =>
+        row.id === 'chat_storage_manifests'
+          ? { ...row, legacyPlatforms: ['win32'] }
+          : row,
+      );
+    // Manifests daemon off win32 only, v2 legacy: a split off win32.
+    const offWin32 = scoped(
+      rowsWith((id) => (id === 'chat_storage_manifests' ? 'daemon' : 'legacy')),
+    );
+    expect(isChatStateConstructionAdmitted(offWin32)).toBe(false);
+    expectSplitRefusal(offWin32, 'chat_storage_manifests');
+    // Both daemon, but manifests stays legacy on win32: a split on win32.
+    const onWin32 = scoped(
+      rowsWith((id) =>
+        id === 'chat_storage_v2' || id === 'chat_storage_manifests'
+          ? 'daemon'
+          : 'legacy',
+      ),
+    );
+    expect(isChatStateConstructionAdmitted(onWin32)).toBe(false);
+    expectSplitRefusal(onWin32, 'chat_storage_v2');
+  });
+
+  it('never builds the service, nor opens a repository, on a split flip', () => {
+    mockOwnership.rows = rowsWith((id) =>
+      id === 'chat_storage_manifests' ? 'daemon' : 'legacy',
+    );
+    expect(isChatStateConstructionAdmitted()).toBe(false);
+    expect(getAdmittedChatStateService()).toBeNull();
+    expect(() => getChatStateService()).toThrow(
+      'Storage write to chat_storage_manifests by electron_main refused: daemon_owned',
+    );
+    expect(mockOptions).toEqual([]);
+  });
 
   it('refuses construction with the typed writer refusal on a full flip', () => {
     expect(selectAgentHostRoute(fullFlip)).toBe('daemon');
@@ -393,5 +567,570 @@ describe('the chat state construction gate', () => {
     expect(body).not.toMatch(
       /ChatStateService\(\)\??\.drain\(|drainChatStateBeforeRuntimeShutdown/,
     );
+  });
+});
+
+/*
+ * CAN-9909 G3: the lazy callers left after G2. On a full flip the
+ * chat-persistence handlers read and command through the dispatcher's
+ * daemon chat port, never building main's service; a scope the daemon does
+ * not serve gets main's typed writer refusal before any command.
+ */
+describe('the lazy chat-persistence callers on a full flip', () => {
+  const agentHost: ReadonlySet<string> = new Set(AGENT_HOST_NAMESPACES);
+  const fullFlip: StorageOwnershipRow[] = [
+    ...STORAGE_OWNERSHIP.filter((row) => !agentHost.has(row.id)),
+    ...AGENT_HOST_NAMESPACES.map(
+      (id): StorageOwnershipRow => ({
+        id,
+        transitionOwner: 'daemon',
+        currentWriters: ['daemon'],
+        schemaVersion: 1,
+        backupPolicy: 'required_before_flip',
+      }),
+    ),
+  ];
+  const req = { projectId: 'project', worktreeId: 'scope' };
+  const tab = {
+    id: 'chat-1',
+    title: 'Restored',
+    createdAt: 1,
+    messages: [],
+  } as unknown as PersistedChatTab;
+  const snapshot = {
+    schemaVersion: 1,
+    ...req,
+    revision: 5,
+    tabsFile: { version: 1, tabs: [tab], activeTabId: 'chat-1' },
+    archives: [],
+    runtimeByChatId: {},
+    queue: [],
+  } as ChatStateSnapshot;
+  // Main's window for sender 1 (daemon-routable-caller.ts).
+  const event = { sender: { id: 1 } };
+  const caller = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-web-contents:1',
+    authorityId: 'local-desktop',
+    interfaceKind: 'desktop' as const,
+    grants: ['core.chat.read'],
+  };
+  const scopeRoute = {
+    isDaemon: jest.fn(() => true),
+    flush: jest.fn(() => Promise.resolve()),
+    withFence: jest.fn(),
+    wipe: jest.fn(),
+  };
+  let daemonPort: { getState: jest.Mock; command: jest.Mock };
+  let legacyStateQuery: jest.Mock;
+
+  const register = (): void => {
+    jest.mocked(registerIpcHandler).mockClear();
+    daemonPort = {
+      getState: jest.fn(() => Promise.resolve(snapshot)),
+      command: jest.fn(),
+    };
+    legacyStateQuery = jest.fn(() =>
+      Promise.resolve({ legacyResult: snapshot }),
+    );
+    registerChatPersistenceHandlers(undefined, {
+      dispatcher: {
+        daemonChatStatePort: daemonPort as unknown as ChatStateCommandPort,
+        queryChatStateForLegacyIpc: legacyStateQuery,
+      },
+      resolveCaller: () => caller,
+    } as unknown as Parameters<typeof registerChatPersistenceHandlers>[1]);
+  };
+  const invoke = (channel: string, request: object): Promise<unknown> => {
+    const call = jest
+      .mocked(registerIpcHandler)
+      .mock.calls.find(([name]) => name === channel);
+    if (!call) throw new Error(`${channel} was not registered`);
+    const handler = call[1] as (e: unknown, r: object) => Promise<unknown>;
+    return handler(event, request);
+  };
+
+  beforeAll(() => {
+    // The flush handler builds its route once and keeps it: this stub.
+    jest.mocked(createChatScopeRoute).mockReturnValueOnce(scopeRoute);
+  });
+
+  beforeEach(() => {
+    jest.mocked(isE2eBuild).mockReturnValue(false);
+    scopeRoute.isDaemon.mockReturnValue(true);
+    jest.mocked(dispatchTrustedChatCommand).mockResolvedValue({
+      outcome: 'applied',
+      revision: 5,
+    } as Awaited<ReturnType<typeof dispatchTrustedChatCommand>>);
+    jest.mocked(readChatArchiveOnDaemon).mockResolvedValue({} as never);
+    // The archive viewer's projection, never the restore reply.
+    jest.mocked(archivedTabForDisplay).mockReturnValue({
+      ...tab,
+      title: 'Archive projection',
+    });
+    jest.mocked(listChatArchivesOnDaemon).mockResolvedValue({
+      archives: [],
+    });
+  });
+
+  afterEach(() => {
+    mockOwnership.rows = undefined;
+    mockOptions.length = 0;
+    resetChatStateServiceForTests();
+    jest.restoreAllMocks();
+    jest.mocked(dispatchTrustedChatCommand).mockReset();
+    jest.mocked(routesChatArchiveReadToDaemon).mockReset();
+    scopeRoute.flush.mockClear();
+  });
+
+  it('serves tabs, flush, restore and mark-read through the daemon', async () => {
+    mockOwnership.rows = fullFlip;
+    jest.mocked(routesChatArchiveReadToDaemon).mockResolvedValue(true);
+    register();
+
+    // chat:load-tabs reads core.chat.snapshot.get.
+    await expect(invoke(IPC_CHANNELS.chatLoadTabs, req)).resolves.toEqual(
+      snapshot.tabsFile,
+    );
+    // As this sender, so the daemon route admits it as chat:get-state.
+    expect(legacyStateQuery).toHaveBeenCalledWith(
+      { scope: { workspaceId: 'project', worktreeId: 'scope' } },
+      { caller },
+    );
+    expect(daemonPort.getState).not.toHaveBeenCalled();
+
+    // chat:flush-scope runs core.chat.scope.flush through the scope route.
+    await invoke(IPC_CHANNELS.chatFlushScope, req);
+    expect(scopeRoute.flush).toHaveBeenCalledWith(req);
+
+    // chat:restore-archive commands core.chat.archive; chat:mark-archive-read
+    // and chat:mark-all-archives-read command core.chat.update.
+    await expect(
+      invoke(IPC_CHANNELS.chatRestoreArchive, { ...req, chatId: 'chat-1' }),
+    ).resolves.toEqual({ tab });
+    await expect(
+      invoke(IPC_CHANNELS.chatMarkArchiveRead, { ...req, chatId: 'chat-1' }),
+    ).resolves.toEqual([]);
+    await expect(
+      invoke(IPC_CHANNELS.chatMarkAllArchivesRead, req),
+    ).resolves.toEqual([]);
+    const dispatched = jest.mocked(dispatchTrustedChatCommand).mock.calls;
+    expect(dispatched.map(([request]) => request.command.type)).toEqual([
+      'chat.restore_archive',
+      'chat.mark_archive_read',
+      'chat.mark_all_archives_read',
+    ]);
+    expect(
+      dispatched.map(
+        ([request]) => CHAT_COMMAND_ROUTES[request.command.type]?.instruction,
+      ),
+    ).toEqual(['core.chat.archive', 'core.chat.update', 'core.chat.update']);
+    for (const [, options] of dispatched) {
+      expect(options.port).toBe(daemonPort);
+      expect(options.daemonOnly).toBe(true);
+      expect(options.archiveHost).toBe('daemon');
+    }
+    // No workflow restore start without main's service; the restore reply
+    // is the daemon snapshot read after the commit.
+    expect(dispatched[0]?.[1].executionOptions).toBeUndefined();
+    expect(daemonPort.getState).toHaveBeenCalledTimes(1);
+    expect(
+      Math.max(...daemonPort.getState.mock.invocationCallOrder),
+    ).toBeGreaterThan(
+      jest.mocked(dispatchTrustedChatCommand).mock.invocationCallOrder[0] ?? 0,
+    );
+    // A later commit moved the restored tab: it fails as the in-process
+    // read does rather than install the archive projection as a live tab.
+    daemonPort.getState.mockResolvedValueOnce({
+      ...snapshot,
+      tabsFile: { ...snapshot.tabsFile, tabs: [] },
+    });
+    await expect(
+      invoke(IPC_CHANNELS.chatRestoreArchive, { ...req, chatId: 'chat-1' }),
+    ).rejects.toThrow('Archived chat could not be restored');
+    // Main never built its service or opened a chat repository.
+    expect(mockOptions).toEqual([]);
+  });
+
+  it('refuses a scope the daemon does not serve before any command', async () => {
+    mockOwnership.rows = fullFlip;
+    jest.mocked(routesChatArchiveReadToDaemon).mockResolvedValue(false);
+    scopeRoute.isDaemon.mockReturnValue(false);
+    register();
+    const refusal = new StorageWriteRefusedError(
+      'chat_storage_v2',
+      'electron_main',
+      'daemon_owned',
+    );
+
+    await expect(invoke(IPC_CHANNELS.chatFlushScope, req)).rejects.toThrow(
+      refusal,
+    );
+    // A sender the daemon read route refuses never reaches main's own port.
+    legacyStateQuery.mockRejectedValueOnce(new Error('not served'));
+    await expect(invoke(IPC_CHANNELS.chatLoadTabs, req)).rejects.toThrow(
+      'not served',
+    );
+    expect(daemonPort.getState).not.toHaveBeenCalled();
+    await expect(
+      invoke(IPC_CHANNELS.chatRestoreArchive, { ...req, chatId: 'chat-1' }),
+    ).rejects.toThrow(refusal);
+    await expect(
+      invoke(IPC_CHANNELS.chatMarkArchiveRead, { ...req, chatId: 'chat-1' }),
+    ).rejects.toThrow(refusal);
+    expect(scopeRoute.flush).not.toHaveBeenCalled();
+    expect(dispatchTrustedChatCommand).not.toHaveBeenCalled();
+    expect(daemonPort.command).not.toHaveBeenCalled();
+    expect(mockOptions).toEqual([]);
+  });
+
+  it('registers the session snapshot handlers at startup without main', () => {
+    mockOwnership.rows = fullFlip;
+    jest.mocked(registerIpcHandler).mockClear();
+    // registerAllIpcHandlers runs this at startup; a throw would stop every
+    // handler registered after it.
+    expect(() =>
+      registerDesktopSessionSnapshotHandlers(() => null),
+    ).not.toThrow();
+    expect(
+      jest.mocked(registerIpcHandler).mock.calls.map(([channel]) => channel),
+    ).toEqual(
+      expect.arrayContaining([
+        IPC_CHANNELS.desktopSessionSnapshot,
+        IPC_CHANNELS.desktopSessionSnapshotInvalidate,
+      ]),
+    );
+    expect(mockOptions).toEqual([]);
+    mockOwnership.rows = undefined;
+    // Built first: the service subscribes its own turn ownership listener.
+    getChatStateService();
+    const subscribe = jest.spyOn(
+      ChatStateService.prototype,
+      'onTurnStateChange',
+    );
+    registerDesktopSessionSnapshotHandlers(() => null);
+    expect(subscribe).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps main's own service while chats stay in process", async () => {
+    const getState = jest
+      .spyOn(ChatStateService.prototype, 'getState')
+      .mockResolvedValue(snapshot);
+    const flushScope = jest
+      .spyOn(ChatStateService.prototype, 'flushScope')
+      .mockResolvedValue(undefined);
+    register();
+
+    await expect(invoke(IPC_CHANNELS.chatLoadTabs, req)).resolves.toEqual(
+      snapshot.tabsFile,
+    );
+    await invoke(IPC_CHANNELS.chatFlushScope, req);
+    expect(getState).toHaveBeenCalledWith(req);
+    expect(flushScope).toHaveBeenCalledWith('project', 'scope');
+    // The daemon routes the dispatcher carries are never used here.
+    expect(daemonPort.getState).not.toHaveBeenCalled();
+    expect(legacyStateQuery).not.toHaveBeenCalled();
+    expect(scopeRoute.flush).not.toHaveBeenCalled();
+  });
+});
+
+/*
+ * CAN-9909 Z-P0: the main-process chat state calls that run outside an
+ * awaited IPC handler neither throw nor reject on a full flip, and behave as
+ * before while chats stay in process.
+ */
+describe('main chat state guards on a full flip (Z-P0)', () => {
+  const agentHost: ReadonlySet<string> = new Set(AGENT_HOST_NAMESPACES);
+  const fullFlip: StorageOwnershipRow[] = [
+    ...STORAGE_OWNERSHIP.filter((row) => !agentHost.has(row.id)),
+    ...AGENT_HOST_NAMESPACES.map(
+      (id): StorageOwnershipRow => ({
+        id,
+        transitionOwner: 'daemon',
+        currentWriters: ['daemon'],
+        schemaVersion: 1,
+        backupPolicy: 'required_before_flip',
+      }),
+    ),
+  ];
+  const chat = { ...scope, chatId: 'chat' };
+  const event = (
+    mutationId: string,
+  ): Parameters<typeof ingestTerminalChatEventIfAdmitted>[0] => ({
+    ...chat,
+    mutationId,
+    data: { type: 'notice' },
+    source: 'terminal' as const,
+  });
+  const settle = (): Promise<void> =>
+    new Promise((resolve) => setImmediate(resolve));
+
+  beforeEach(() => {
+    jest.mocked(isE2eBuild).mockReturnValue(false);
+  });
+
+  afterEach(() => {
+    mockOwnership.rows = undefined;
+    mockOptions.length = 0;
+    resetChatStateServiceForTests();
+    jest.restoreAllMocks();
+  });
+
+  it("keeps a terminal's skipped-Mods notice from escaping its synchronous callback", async () => {
+    mockOwnership.rows = fullFlip;
+    // The unguarded callback: the typed refusal is thrown synchronously.
+    expect(() => getChatStateService()).toThrow(StorageWriteRefusedError);
+    const onApplied = jest.fn();
+    expect(() =>
+      ingestTerminalChatEventIfAdmitted(event('direct'), onApplied),
+    ).not.toThrow();
+    // Through the launch's real spawn helper, the terminal still starts.
+    replaceClaudeModAdmissionSessionRecords('session', [
+      {
+        pluginId: 'plugin@inline',
+        source: 'selected',
+        contentDigest: null,
+        reason: 'not-admitted',
+      },
+    ]);
+    const emitted: unknown[] = [];
+    const terminal = spawnWithClaudeModsSkippedEvent(
+      'session',
+      () => ({ id: 'terminal' }),
+      (data) => {
+        emitted.push(data);
+        ingestTerminalChatEventIfAdmitted(
+          { ...chat, mutationId: data.sourceEventId, data, source: 'terminal' },
+          onApplied,
+        );
+      },
+    );
+    await settle();
+    expect(terminal).toEqual({ id: 'terminal' });
+    expect(emitted).toHaveLength(1);
+    expect(onApplied).not.toHaveBeenCalled();
+    expect(mockOptions).toEqual([]);
+  });
+
+  it("routes the launch's skipped-Mods callback through that guard", () => {
+    const source = readFileSync(
+      join(__dirname, '../../integration/claude-terminal-session-service.ts'),
+      'utf8',
+    );
+    const start = source.indexOf('spawnWithClaudeModsSkippedEvent(\n');
+    // The call ends where terminalId is taken from it.
+    const call = source.slice(start, source.indexOf('terminalId =', start));
+    expect(call).toContain('ingestTerminalChatEventIfAdmitted(');
+    expect(call).not.toContain('getChatStateService()');
+  });
+
+  it('still ingests a terminal event in process, delivering only applied ones', async () => {
+    const ingest = jest
+      .spyOn(getChatStateService(), 'ingestProviderEvent')
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce(false)
+      .mockRejectedValueOnce(new Error('ingest failed'));
+    const ids = ['applied', 'ignored', 'failed'] as const;
+    const delivered = ids.map(() =>
+      jest.fn(() => {
+        throw new Error('window gone');
+      }),
+    );
+    ids.forEach((id, index) =>
+      expect(() =>
+        ingestTerminalChatEventIfAdmitted(event(id), delivered[index]),
+      ).not.toThrow(),
+    );
+    await settle();
+    expect(ingest.mock.calls.map(([input]) => input)).toEqual(
+      ids.map((id) => event(id)),
+    );
+    expect(delivered.map((deliver) => deliver.mock.calls.length)).toEqual([
+      1, 0, 0,
+    ]);
+  });
+
+  it('answers a shared artifact visual lookup with not found, never the refusal', async () => {
+    mockOwnership.rows = fullFlip;
+    await expect(
+      findSharedArtifactVisual(scope, 'chat', { visualId: 'vis_1' }),
+    ).resolves.toBeUndefined();
+    expect(mockOptions).toEqual([]);
+    mockOwnership.rows = undefined;
+    const found = {
+      messageId: 'message',
+      toolUseId: 'tool',
+      reference: { visualId: 'vis_1' },
+    };
+    const locate = jest
+      .spyOn(getChatStateService(), 'findVisualReference')
+      .mockResolvedValueOnce(
+        found as unknown as Awaited<
+          ReturnType<ChatStateService['findVisualReference']>
+        >,
+      )
+      .mockRejectedValueOnce(new Error('unreadable'));
+    await expect(
+      findSharedArtifactVisual(scope, 'chat', { visualId: 'vis_1' }),
+    ).resolves.toBe(found);
+    await expect(
+      findSharedArtifactVisual(scope, 'chat', { visualId: 'vis_1' }),
+    ).resolves.toBeUndefined();
+    expect(locate).toHaveBeenCalledWith(scope, 'chat', { visualId: 'vis_1' });
+  });
+
+  it('never rejects the scope flush that ends an external project import', async () => {
+    mockOwnership.rows = fullFlip;
+    await expect(
+      flushChatScopeIfAdmitted('project', 'scope'),
+    ).resolves.toBeUndefined();
+    expect(mockOptions).toEqual([]);
+    mockOwnership.rows = undefined;
+    const flush = jest
+      .spyOn(getChatStateService(), 'flushScope')
+      .mockRejectedValueOnce(new Error('disk full'))
+      .mockResolvedValueOnce(undefined);
+    await expect(
+      flushChatScopeIfAdmitted('project', 'scope'),
+    ).resolves.toBeUndefined();
+    await expect(
+      flushChatScopeIfAdmitted('project', 'scope'),
+    ).resolves.toBeUndefined();
+    expect(flush.mock.calls).toEqual([
+      ['project', 'scope'],
+      ['project', 'scope'],
+    ]);
+    // importChats ends with this flush, after its tabs land and before it
+    // returns the outcome, never through the unguarded getter.
+    const importer = readFileSync(
+      join(__dirname, '../../external-projects/import.ts'),
+      'utf8',
+    );
+    const start = importer.indexOf('async function importChats(');
+    const body = importer.slice(start, importer.indexOf('\n}\n', start));
+    const flushAt = body.indexOf(
+      'await flushChatScopeIfAdmitted(workspace.id, destination.worktreeId);',
+    );
+    expect(flushAt).toBeGreaterThan(
+      body.indexOf('await upsertPersistedChatTabs('),
+    );
+    expect(body.indexOf('return outcome;', flushAt)).toBeGreaterThan(flushAt);
+    expect(importer).not.toContain('getChatStateService');
+  });
+});
+
+describe('main startup and always-on chat state work on a full flip (Z-STRT)', () => {
+  const agentHost: ReadonlySet<string> = new Set(AGENT_HOST_NAMESPACES);
+  const fullFlip: StorageOwnershipRow[] = [
+    ...STORAGE_OWNERSHIP.filter((row) => !agentHost.has(row.id)),
+    ...AGENT_HOST_NAMESPACES.map(
+      (id): StorageOwnershipRow => ({
+        id,
+        transitionOwner: 'daemon',
+        currentWriters: ['daemon'],
+        schemaVersion: 1,
+        backupPolicy: 'required_before_flip',
+      }),
+    ),
+  ];
+  // The body of the function or method that opens at `start`.
+  const body = (file: string, start: string): string => {
+    const source = readFileSync(join(__dirname, '../..', file), 'utf8');
+    const at = source.indexOf(start);
+    expect(at).toBeGreaterThanOrEqual(0);
+    return source.slice(at, source.indexOf('\n  }\n', at) + 1 || undefined);
+  };
+  const guardedBefore = (code: string, guard: string, read: string): void => {
+    const guardAt = code.indexOf(guard);
+    expect(guardAt).toBeGreaterThanOrEqual(0);
+    expect(code.indexOf(read)).toBeGreaterThan(guardAt);
+  };
+
+  afterEach(() => {
+    mockOwnership.rows = undefined;
+    mockOptions.length = 0;
+    resetChatStateServiceForTests();
+    jest.restoreAllMocks();
+  });
+
+  it.each([
+    [
+      'Cowork',
+      migrateCoworkChatsToWorkEntries,
+      COWORK_WORK_ENTRIES_MIGRATION_KEY,
+    ],
+    [
+      'App Advisor',
+      migrateAppAdvisorChatsToWorkEntries,
+      APP_ADVISOR_WORK_ENTRIES_MIGRATION_KEY,
+    ],
+  ] as const)(
+    'skips the %s chat split without marking it once the daemon hosts chats',
+    async (_name, migrate, key) => {
+      const ran = jest
+        .spyOn(migrations, 'hasMigrationRun')
+        .mockResolvedValue(true);
+      const marked = jest
+        .spyOn(migrations, 'markMigrationRun')
+        .mockResolvedValue(undefined);
+      mockOwnership.rows = fullFlip;
+      await expect(migrate()).resolves.toBeUndefined();
+      expect(ran).not.toHaveBeenCalled();
+      expect(marked).not.toHaveBeenCalled();
+      expect(mockOptions).toEqual([]);
+      // In process the migration still consults its marker first.
+      mockOwnership.rows = undefined;
+      await expect(migrate()).resolves.toBeUndefined();
+      expect(ran.mock.calls).toEqual([[key]]);
+      expect(marked).not.toHaveBeenCalled();
+    },
+  );
+
+  it('gates every startup and always-on chat state read before main builds the service', () => {
+    // Foreign activity: a saved chat operation is not re-read at startup.
+    guardedBefore(
+      body(
+        'services/foreign-activity-carryover-service.ts',
+        'private async hydrate(',
+      ),
+      'const chatState = getAdmittedChatStateService();\n        if (!chatState) continue;',
+      'await chatState.getState(',
+    );
+    // Linear trigger replies wait instead of discarding a pending reply.
+    const turn = body(
+      'bots/bot-trigger-reply.ts',
+      'async function desktopTurn(',
+    );
+    guardedBefore(
+      turn,
+      "if (!chatState) return { kind: 'wait' };",
+      'await chatState.settledTurn(',
+    );
+    expect(turn).not.toContain('getChatStateService');
+    // The skill suggestion pass runs neither the backfill nor a scan; its
+    // state is core-daemon's since CAN-9911.
+    guardedBefore(
+      body('skill-suggestions/index.ts', 'runPass: async ({ slicer })'),
+      'if (!isChatStateConstructionAdmitted()) return;',
+      'await skillSuggestionClient.readScanState()',
+    );
+    // App Advisor's canonical watcher reconcile keeps the watcher armed.
+    guardedBefore(
+      body(
+        'app-advisor/watchers.ts',
+        'private async reconcileCanonicalChatWatcher(',
+      ),
+      'if (!isChatStateConstructionAdmitted()) return;',
+      'await readChatRecoveryState(recoveryTarget)',
+    );
+    // The deferred startup delegation stream repair never starts.
+    const startup = readFileSync(
+      join(__dirname, '../../startup-background-tasks.ts'),
+      'utf8',
+    );
+    expect(startup).toContain(
+      'if (runStreamRepair && isChatStateConstructionAdmitted())\n        runStartupStreamRepair();',
+    );
+    expect(startup.match(/runStartupStreamRepair\(\);/g)).toHaveLength(1);
   });
 });

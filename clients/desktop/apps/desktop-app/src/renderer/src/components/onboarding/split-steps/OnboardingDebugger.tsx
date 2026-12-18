@@ -11,6 +11,8 @@ const STEP_LABELS: Readonly<Record<OnboardingStepId, string>> = {
   welcome: 'Welcome',
   role: 'Role',
   agents: 'Agents',
+  bot: 'Bot',
+  job: 'First job',
   projects: 'Projects',
 };
 

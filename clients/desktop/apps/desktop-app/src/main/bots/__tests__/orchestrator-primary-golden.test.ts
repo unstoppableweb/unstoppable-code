@@ -47,7 +47,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative, sep } from 'node:path';
+import { basename, dirname, join, relative, sep } from 'node:path';
 import { BRAND } from '@canopy/brand/current';
 
 const gate = { enabled: false };
@@ -269,6 +269,7 @@ function released<T>(): T {
   return undefined as unknown as T;
 }
 
+import type { BotGlyph } from '@canopy/protocol/bot-glyph';
 import type { BotRecord } from '@canopy/protocol/canopy-core';
 import {
   APP_ADVISOR_BOT_ID,
@@ -325,11 +326,13 @@ import type { HostedChatAttribution } from '../../remote-control/host/hosted-cha
 import type { HostedOrchestratorChatReads } from '../../remote-control/host/hosted-orchestrator-desktop';
 import type { HostedSlackTurnStatus } from '@canopy/protocol/remote-control/channels';
 import type * as OrchestratorDesktopModule from '../../remote-control/host/hosted-orchestrator-desktop';
+import type * as HostedChatDesktopModule from '../../remote-control/host/hosted-chat-desktop';
 import type * as RoutingDesktopModule from '../../remote-control/host/slack-agent-routing-desktop';
 import type * as BotAvatarCloudModule from '../bot-avatar-cloud';
 import type * as BotTriggerDeliveryModule from '../bot-trigger-delivery';
 import type * as BotTriggerInboxModule from '../bot-trigger-inbox';
 import type * as BotTriggerReplyModule from '../bot-trigger-reply';
+import type { ChatTurnStateCommit } from '../../services/chat-turn-state-handoff';
 import type * as BotTriggerGitHubModule from '../bot-trigger-github';
 import type * as PrHookStateModule from '../../lib/github-pr-hook-state';
 import type { PersistedPrSnapshotFileV1 } from '@canopy/protocol/github-pr-state';
@@ -350,10 +353,15 @@ import {
   type LegacyTaskMigrationResponse,
 } from '@canopy/desktop-shared/lib/bot-proposals';
 import {
+  BotSettingsUnreadableError,
   botSettingsForWrite,
   normalizeBotSettings,
   renderBotDefaultInstructions,
 } from '@canopy/core-runtime/node/bots/bot-home';
+import {
+  BOT_INSTRUCTION_DEFINITIONS,
+  BOT_QUERY_DEFINITIONS,
+} from '@canopy/protocol/canopy-core';
 import { createBotSettingsHandlers } from '../../ipc/bot-settings';
 import { JSDOM } from 'jsdom';
 import type * as ReactModule from 'react';
@@ -390,6 +398,7 @@ import { LABS_EXPERIMENTS } from '@canopy/desktop-shared/lib/labs-experiments';
 import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import {
   orgBotModePolicyFromConfig,
+  type BotMode,
   type OrgBotModePolicy,
 } from '@canopy/protocol/bots/bot-mode';
 import { Node as SlateNode, type Descendant } from 'slate';
@@ -454,6 +463,14 @@ import type * as ClaudeTuiChatsModule from '../../lib/claude-tui-chats';
 import type * as WatcherChatDeliveryModule from '../../services/watcher-chat-delivery';
 import type * as InterestTermsModule from '../../slack-interest/interest-terms';
 import type * as BlockListModule from '../../slack-interest/block-list';
+import type * as DesktopSyncModule from '../../slack-interest/desktop-sync';
+import type * as PreferencesStoreModule from '../../lib/preferences-store';
+import type * as CoreClientModule from '@canopy/core-client';
+import type * as BlockListStoreModule from '@canopy/core-runtime/node/slack-interest/block-list';
+import {
+  CORE_SLACK_INTEREST_BLOCK_LIST_INSTRUCTION_DEFINITIONS,
+  CORE_SLACK_INTEREST_BLOCK_LIST_QUERY_DEFINITIONS,
+} from '@canopy/protocol/canopy-core';
 import type * as ProfileSyncModule from '../../slack-interest/profile-sync';
 import type * as DesktopSourcesModule from '../../slack-interest/desktop-sources';
 import type * as TermsTabModule from '../../slack-interest/terms-tab';
@@ -557,34 +574,165 @@ async function homeTabs(
 }
 
 /**
- * Every file under the data directory with a content hash, except chat
- * state's own diagnostics snapshot, which it flushes in the background.
+ * A store's write in flight, never durable state, by its name. A registry
+ * transaction's lock beside the file it guards, or that lock's reclaim
+ * marker (`.work-entries.json.lock`, `.bots.json.lock.reclaim`), is a
+ * `registry-lock`. Every other kind is a `write`: an atomic write's temporary
+ * (`*.tmp`), a cross-process replace claim
+ * (`<identity hash>.<pid>.<time origin>.<uuid>.lock`), or a chat journal
+ * checkpoint's staged file (`*.checkpoint`), marker (`delta-checkpoint.json`)
+ * or work directory (`delta-checkpoint-work`). Each is gone once its write
+ * settles.
  */
-async function snapshotFiles(): Promise<Map<string, string>> {
+function writeInFlight(name: string): 'registry-lock' | 'write' | undefined {
+  if (
+    name.endsWith('.tmp') ||
+    name.endsWith('.checkpoint') ||
+    name === 'delta-checkpoint.json' ||
+    name === 'delta-checkpoint-work' ||
+    /^[0-9a-f]{40}\.\d+\.\d+\.[0-9a-f-]{36}\.lock$/.test(name)
+  )
+    return 'write';
+  return /^\..+\.lock(?:\.reclaim)?$/.test(name) ? 'registry-lock' : undefined;
+}
+
+function isMissing(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    error.code === 'ENOENT'
+  );
+}
+
+interface Walk {
+  readonly files: Map<string, string>;
+  /** Writes in flight the walk met, sorted. */
+  readonly inFlight: string[];
+  /** Whether each of them is a registry transaction's lock. */
+  readonly onlyRegistryLocks: boolean;
+  /** Paths removed between readdir listing them and their read. */
+  readonly vanished: string[];
+}
+
+/**
+ * Every durable file under the data directory with a content hash, except
+ * chat state's own diagnostics snapshot, which it flushes in the background.
+ * A chat storage writer's lock (`chat-storage-writer-locks/<scope>.lock`)
+ * outlives its writer and counts by its path alone: opening it to hash it
+ * could release its holder's lock.
+ */
+async function walkFiles(): Promise<Walk> {
   const files = new Map<string, string>();
+  const inFlight: string[] = [];
+  let onlyRegistryLocks = true;
+  const vanished: string[] = [];
   const walk = async (dir: string): Promise<void> => {
     let names: string[];
     try {
       names = await readdir(dir);
-    } catch {
+    } catch (error) {
+      if (!isMissing(error)) throw error;
+      if (dir !== dataDir) vanished.push(relative(dataDir, dir));
       return;
     }
     for (const name of names) {
       const path = join(dir, name);
-      if (relative(dataDir, path) === 'agent-observability') continue;
-      const info = await stat(path);
-      if (info.isDirectory()) await walk(path);
-      else
-        files.set(
-          relative(dataDir, path),
-          createHash('sha256')
-            .update(await readFile(path))
-            .digest('hex'),
-        );
+      const key = relative(dataDir, path);
+      if (key === 'agent-observability') continue;
+      const kind = writeInFlight(name);
+      if (kind !== undefined) {
+        inFlight.push(key);
+        if (kind !== 'registry-lock') onlyRegistryLocks = false;
+        continue;
+      }
+      if (
+        name.endsWith('.lock') &&
+        basename(dir) === 'chat-storage-writer-locks'
+      ) {
+        files.set(key, 'lock');
+        continue;
+      }
+      try {
+        const info = await stat(path);
+        if (info.isDirectory()) await walk(path);
+        else
+          files.set(
+            key,
+            createHash('sha256')
+              .update(await readFile(path))
+              .digest('hex'),
+          );
+      } catch (error) {
+        if (!isMissing(error)) throw error;
+        vanished.push(key);
+      }
     }
   };
   await walk(dataDir);
-  return files;
+  return { files, inFlight: inFlight.sort(), onlyRegistryLocks, vanished };
+}
+
+function sameWalk(a: Walk, b: Walk): boolean {
+  return (
+    changedPaths(a.files, b.files).length === 0 &&
+    a.inFlight.join('\n') === b.inFlight.join('\n')
+  );
+}
+
+/**
+ * The durable files once the stores' background writes settle. A store can
+ * write while a walk runs: take a lock or a temporary, remove one between
+ * readdir and the read, or replace or append to a file the walk has already
+ * hashed. So the walk repeats until two walks in a row agree, nothing
+ * vanished during either and no write is in flight. On Windows alone, a
+ * registry transaction's lock that has stayed for a second with nothing
+ * else changing counts as settled: Windows can refuse its release and leave
+ * it behind after the transaction ends. Every Work Entry and chat file is
+ * therefore hashed whole and outside any write. A durable file that
+ * disappears and is still gone once the writes settle stays in the snapshot,
+ * marked vanished, so a diff names it rather than losing it.
+ */
+async function snapshotFiles(): Promise<Map<string, string>> {
+  const deadline = performance.now() + 10_000;
+  const vanished = new Set<string>();
+  let previous: Walk | undefined;
+  let since = 0;
+  for (;;) {
+    const current = await walkFiles();
+    const now = performance.now();
+    for (const path of current.vanished) vanished.add(path);
+    const unchanged =
+      previous !== undefined &&
+      previous.vanished.length === 0 &&
+      current.vanished.length === 0 &&
+      sameWalk(previous, current);
+    if (
+      unchanged &&
+      (current.inFlight.length === 0 ||
+        (process.platform === 'win32' &&
+          current.onlyRegistryLocks &&
+          now - since >= 1_000))
+    ) {
+      const keys = [...current.files.keys()];
+      for (const path of vanished)
+        if (!keys.some((key) => key === path || key.startsWith(path + sep)))
+          current.files.set(path, 'vanished during the snapshot');
+      return current.files;
+    }
+    if (!unchanged) since = now;
+    if (now > deadline)
+      throw new Error(
+        `Writes never settled. In flight: ${current.inFlight.join(', ')}; ` +
+          `vanished: ${current.vanished.join(', ')}; changed: ${
+            previous
+              ? changedPaths(previous.files, current.files).join(', ')
+              : ''
+          }`,
+      );
+    previous = current;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
 }
 
 /** Paths that changed, appeared or disappeared between two snapshots. */
@@ -732,7 +880,12 @@ describe("Bot trigger events reach the Bot's Events tab (CAN-10217)", () => {
   const cloud: {
     accountId: string | null;
     outcomes: string[];
-    posts: { dedupeKey: string; text: string }[];
+    posts: {
+      dedupeKey: string;
+      text: string;
+      botNames: string[];
+      botIcon?: { name: string; color: string };
+    }[];
   } = { accountId: null, outcomes: [], posts: [] };
   const MOCKED = [
     '../../canopy-cloud/client',
@@ -776,10 +929,17 @@ describe("Bot trigger events reach the Bot's Events tab (CAN-10217)", () => {
         const body = JSON.parse(init.body) as {
           dedupeKey: string;
           text: string;
+          botNames: string[];
+          botIcon?: { name: string; color: string };
         };
         if (path !== '/api/v1/linear/replies')
           return Promise.reject(new Error('Unexpected cloud call.'));
-        cloud.posts.push({ dedupeKey: body.dedupeKey, text: body.text });
+        cloud.posts.push({
+          dedupeKey: body.dedupeKey,
+          text: body.text,
+          botNames: body.botNames,
+          ...(body.botIcon === undefined ? {} : { botIcon: body.botIcon }),
+        });
         const outcome = cloud.outcomes.shift() ?? 'posted';
         return outcome === 'throw'
           ? Promise.reject(new Error('The cloud could not be reached.'))
@@ -927,13 +1087,14 @@ describe("Bot trigger events reach the Bot's Events tab (CAN-10217)", () => {
     host: Host,
     name = 'Design Review',
     settings = LINEAR_AND_GITHUB,
+    glyph: BotGlyph = { kind: 'default' },
   ): Promise<BotId> {
     const store = host.registry.getBotRegistryStore();
     await store.load();
     const { botId } = await store.create({
       name,
       description: null,
-      glyph: { kind: 'default' },
+      glyph,
       pins: [],
       showInSidebar: true,
       pinnedToTop: false,
@@ -1690,9 +1851,12 @@ describe("Bot trigger events reach the Bot's Events tab (CAN-10217)", () => {
       ReturnType<ChatStateModule.ChatStateService['settledTurn']>
     >;
     const answers = new Map<string, string>();
+    /** Turns whose answer reaches the transcript only after the first read. */
+    const lagging = new Set<string>();
 
     beforeEach(() => {
       answers.clear();
+      lagging.clear();
       jest.doMock('../../project-discovery/reads/turn-reply', () => ({
         ...jest.requireActual<object>(
           '../../project-discovery/reads/turn-reply',
@@ -1701,6 +1865,8 @@ describe("Bot trigger events reach the Bot's Events tab (CAN-10217)", () => {
           _context: unknown,
           turnId: string,
         ): Promise<unknown> => {
+          if (lagging.delete(turnId))
+            return Promise.resolve({ kind: 'not_settled' });
           const text = answers.get(turnId);
           if (text === 'THROW')
             return Promise.reject(new Error('The transcript changed.'));
@@ -1770,8 +1936,18 @@ describe("Bot trigger events reach the Bot's Events tab (CAN-10217)", () => {
       if (answer !== null) answers.set(userMessageId, answer);
     }
 
+    /** Each post as `<key> [<Bot names>] <text>`, `{<icon>}` before the text. */
     const posted = (): string[] =>
-      cloud.posts.map((post) => `${post.dedupeKey} ${post.text}`).sort();
+      cloud.posts
+        .map(
+          (post) =>
+            `${post.dedupeKey} [${post.botNames.join(', ')}] ${
+              post.botIcon === undefined
+                ? ''
+                : `{${post.botIcon.name}/${post.botIcon.color}} `
+            }${post.text}`,
+        )
+        .sort();
 
     /**
      * S2 sent `count` messages and recorded each send. A message reaches
@@ -1789,8 +1965,18 @@ describe("Bot trigger events reach the Bot's Events tab (CAN-10217)", () => {
 
     it("posts each delivered event's answer once, from the turn that carried its message on (CAN-10221)", async () => {
       const { host, inbox, reply, turns } = await bootReplies();
-      const design = await createBot(host);
-      const copy = await createBot(host, 'Copy Editor', LINEAR_DEFAULT_LABEL);
+      // A lone Bot's icon goes along as its avatar, one on a custom colour
+      // on the neutral one; several Bots send none (CAN-10458).
+      const design = await createBot(host, 'Design Review', LINEAR_AND_GITHUB, {
+        kind: 'icon',
+        name: 'eye',
+        color: { kind: 'custom', hex: '#2a6f97' },
+      });
+      const copy = await createBot(host, 'Copy Editor', LINEAR_DEFAULT_LABEL, {
+        kind: 'icon',
+        name: 'bug',
+        color: { kind: 'theme', key: 'categorical-4' },
+      });
       cloud.accountId = 'account-1';
       const batch = {
         schemaVersion: 1,
@@ -1841,16 +2027,145 @@ describe("Bot trigger events reach the Bot's Events tab (CAN-10217)", () => {
       answers.set('resume-after-restart', 'Finished after the restart.');
       await reply.scheduleBotTriggerReplies();
       expect(posted()).toEqual([
-        'linear:assigned:issue-3:2026-12-15T12:00:00.000Z **Copy Editor** replied:\n\n> Done.',
-        'linear:comment:c2 **Design Review** replied:\n\n> Spacing is fine.\n\n**Copy Editor** replied:\n\n> Say "Fix" once.\n> Keep it short.',
-        'linear:labelled:issue-1:2026-12-15T12:00:00.000Z **Design Review** replied:\n\n> The header needs more contrast.',
-        'linear:labelled:issue-6:2026-12-15T12:00:00.000Z **Design Review** replied:\n\n> Finished after the restart.',
+        'linear:assigned:issue-3:2026-12-15T12:00:00.000Z [Copy Editor] {bug/categorical-4} Done.',
+        // Several Bots: a section each, under its name, and no icon.
+        'linear:comment:c2 [Design Review, Copy Editor] **Design Review** replied:\n\n> Spacing is fine.\n\n**Copy Editor** replied:\n\n> Say "Fix" once.\n> Keep it short.',
+        'linear:labelled:issue-1:2026-12-15T12:00:00.000Z [Design Review] {eye/neutral} The header needs more contrast.',
+        'linear:labelled:issue-6:2026-12-15T12:00:00.000Z [Design Review] {eye/neutral} Finished after the restart.',
       ]);
       // A resend after a lost delivery reply, and later passes: no second post.
       await inbox.serveBotTriggerDeliverCall(batch);
       await reply.scheduleBotTriggerReplies();
       await reply.scheduleBotTriggerReplies();
       expect(cloud.posts).toHaveLength(4);
+    });
+
+    it("tells a Linear-triggered Bot that its final answer is the issue's reply, and posts that answer as its turn ends, with the Bot's own tools unavailable (CAN-10410)", async () => {
+      const { host, inbox, reply, turns } = await bootReplies();
+      const design = await createBot(host);
+      cloud.accountId = 'account-1';
+      // Main's chat state commits, as the chat IPC hands them to the wake.
+      const listeners = new Set<(commit: ChatTurnStateCommit) => void>();
+      stops.push(
+        reply.installBotTriggerReplyTurnWake((listener) => {
+          listeners.add(listener);
+          return (): void => {
+            listeners.delete(listener);
+          };
+        }),
+      );
+      const commit = (
+        projectId: string,
+        turnEnded: boolean,
+      ): ChatTurnStateCommit => ({
+        scope: { projectId, worktreeId: BOT_PRIMARY_SCOPE_ID, chatId: 'any' },
+        state: {
+          phase: turnEnded ? 'idle' : 'foreground',
+          decisionPending: false,
+          catchingUp: false,
+          lastEnded: {
+            id: 'turn-1',
+            origin: 'user',
+            startedAtMs: 1,
+            pauses: [],
+            endedAtMs: 2,
+            outcome: 'completed',
+          },
+          endedTurnIds: ['turn-1'],
+          background: { native: [], managed: { live: 0, queued: 0 } },
+        },
+        effects: turnEnded ? [{ type: 'chat.idle' }] : [],
+        generation: 1,
+      });
+      const commitAll = (one: ChatTurnStateCommit): void => {
+        for (const listener of [...listeners]) listener(one);
+      };
+      await inbox.serveBotTriggerDeliverCall({
+        schemaVersion: 1,
+        events: [
+          cloudEvent('mentioned', 'c7', {
+            body: '@design-review what is this issue about?',
+          }),
+          cloudEvent('labelled', '8', { labels: ['bot:design'] }),
+        ],
+      });
+      const delivery = jest.requireActual<typeof BotTriggerDeliveryModule>(
+        '../bot-trigger-delivery',
+      );
+      // A GitHub event gets no reply, so its turn is told nothing of one.
+      expect(
+        await delivery.deliverBotTriggerEvent({
+          ...linearEvent(design, 'gh'),
+          source: 'github',
+          kind: 'ci_failed',
+          itemKey: 'pr-9',
+        }),
+      ).toEqual({ kind: 'accepted' });
+      await sent(3, design);
+      const message = (start: string): Taken => {
+        const one = taken.find((candidate) => candidate.text.startsWith(start));
+        if (one === undefined) throw new Error(`${start} was never sent.`);
+        return one;
+      };
+      const mention = message('ENG-c7 ');
+      const labelled = message('ENG-8 ');
+      const contract = [
+        "posts your final answer to this turn on the Linear issue as a comment credited to you by name (beside any other Bot's answer to the same event), so it is your reply to the people on the issue.",
+        "Don't post a comment on the issue or read it with your own Linear tools:",
+        "It doesn't hold the issue's description or its other comments.",
+        "Write the final answer for the issue's readers. Never mention your own tools, plugins, connectors, MCP servers, sign-ins or this session in it, including a tool you couldn't use.",
+      ];
+      for (const line of contract) {
+        expect(mention.hiddenContextText).toContain(line);
+        expect(labelled.hiddenContextText).toContain(line);
+      }
+      // What the mention's event holds: the title, the link and the comment.
+      expect(mention.hiddenContextText).toContain(
+        'and the comment that mentioned you as its body (it may be cut short)',
+      );
+      for (const field of [
+        '"title": "ENG-c7 Fix the header"',
+        '"url": "https://linear.app/acme/issue/ENG-c7/fix-the-header"',
+        '"body": "@design-review what is this issue about?"',
+      ])
+        expect(mention.hiddenContextText).toContain(field);
+      expect(labelled.hiddenContextText).toContain(
+        'its body only says why the trigger fired',
+      );
+      expect(message('CAN-gh ').hiddenContextText).not.toContain(
+        'posts your final answer',
+      );
+
+      // No pass is under way; the next timed one is a minute out.
+      await reply.scheduleBotTriggerReplies();
+      expect(cloud.posts).toEqual([]);
+      // The Bot's Linear tools are unavailable. Told its answer is the
+      // reply, it answers from the event, with no word of its tools; the
+      // comment carries that answer exactly. (What a model writes is not
+      // this golden's: it pins what the Bot is told and what is posted.)
+      // The mention's answer reaches the transcript only just after the
+      // commit that ends its turn.
+      ended(
+        turns,
+        mention.userMessageId,
+        "It's a test issue for checking Bot triggers, going by its title, so it can be ignored. Add a description if you want more than that.",
+      );
+      lagging.add(mention.userMessageId);
+      ended(turns, labelled.userMessageId, 'Taking a look at the header.');
+      // A commit that ends no turn, or outside a custom Bot's chats, wakes
+      // nothing.
+      commitAll(commit(projectIdForBotId(design), false));
+      commitAll(commit(projectIdForBotId(APP_ADVISOR_BOT_ID), true));
+      commitAll(commit('project-1', true));
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(cloud.posts).toEqual([]);
+      // The Bot's turn ends: its answers post now, not at the minute's pass.
+      commitAll(commit(projectIdForBotId(design), true));
+      await settled(() => cloud.posts.length === 2);
+      expect(posted()).toEqual([
+        "linear:comment:c7 [Design Review] It's a test issue for checking Bot triggers, going by its title, so it can be ignored. Add a description if you want more than that.",
+        'linear:labelled:issue-8:2026-12-15T12:00:00.000Z [Design Review] Taking a look at the header.',
+      ]);
     });
 
     it("sends again a post the cloud couldn't take, and answers only for the account it was delivered to (CAN-10221)", async () => {
@@ -1884,7 +2199,7 @@ describe("Bot trigger events reach the Bot's Events tab (CAN-10217)", () => {
         Array.from(
           { length: 3 },
           () =>
-            'linear:labelled:issue-1:2026-12-15T12:00:00.000Z **Design Review** replied:\n\n> Answer one.',
+            'linear:labelled:issue-1:2026-12-15T12:00:00.000Z [Design Review] Answer one.',
         ),
       );
       later.mockRestore();
@@ -2002,12 +2317,12 @@ describe("Bot trigger events reach the Bot's Events tab (CAN-10217)", () => {
       cloud.posts = [];
       await pass(301);
       expect(posted()).toEqual([
-        'linear:labelled:issue-5:2026-12-15T12:00:00.000Z **Copy Editor** replied:\n\n> Five.',
+        'linear:labelled:issue-5:2026-12-15T12:00:00.000Z [Copy Editor] Five.',
       ]);
       await pass(24 * 60 + 400);
       expect(posted()).toEqual([
-        'linear:comment:c4 **Design Review** replied:\n\n> Design says yes.',
-        'linear:labelled:issue-5:2026-12-15T12:00:00.000Z **Copy Editor** replied:\n\n> Five.',
+        'linear:comment:c4 [Design Review] Design says yes.',
+        'linear:labelled:issue-5:2026-12-15T12:00:00.000Z [Copy Editor] Five.',
       ]);
       // After a week every record goes.
       await pass(8 * 24 * 60);
@@ -10230,11 +10545,588 @@ describe('Slack messages a custom Bot answers (CAN-9804)', () => {
   });
 });
 
+describe('Telegram chats a custom Bot answers, read on this computer (CAN-10497)', () => {
+  type OrchestratorDesktop = typeof OrchestratorDesktopModule;
+
+  /**
+   * Chat state in memory, as a channel session reads it: each recorded
+   * prompt has its tab in its scope and is answered at once.
+   */
+  function answeredChats(): {
+    port: HostedOrchestratorChatReads;
+    answered: (
+      projectId: string,
+      entryId: string,
+      chatId: string,
+      userMessageId: string,
+    ) => void;
+  } {
+    const tabs = new Map<string, string[]>();
+    const messages = new Map<string, PersistedChatMessage[]>();
+    const scopeKey = (projectId: string, worktreeId: string): string =>
+      `${projectId}/${worktreeId}`;
+    return {
+      answered: (projectId, entryId, chatId, userMessageId) => {
+        const scope = scopeKey(projectId, entryId);
+        const open = tabs.get(scope) ?? [];
+        if (!open.includes(chatId)) tabs.set(scope, [...open, chatId]);
+        const key = `${scope}/${chatId}`;
+        const at = Date.now();
+        messages.set(key, [
+          ...(messages.get(key) ?? []),
+          {
+            id: userMessageId,
+            role: 'user',
+            timestamp: at,
+            blocks: [{ type: 'text', text: 'Design, mock the dark variant' }],
+          },
+          {
+            id: `${userMessageId}-reply`,
+            role: 'assistant',
+            timestamp: at + 1,
+            blocks: [{ type: 'text', text: 'Done.' }],
+          },
+        ]);
+      },
+      port: {
+        getState: ({ projectId, worktreeId }): Promise<ChatStateSnapshot> =>
+          Promise.resolve({
+            schemaVersion: 1,
+            projectId,
+            worktreeId,
+            revision: 1,
+            tabsFile: {
+              version: 1,
+              tabs: (tabs.get(scopeKey(projectId, worktreeId)) ?? []).map(
+                (id) =>
+                  createPersistedChatTab({
+                    id,
+                    createdAt: '2026-12-18T00:00:00.000Z',
+                  }),
+              ),
+              activeTabId: '',
+            },
+            archives: [],
+            runtimeByChatId: {},
+            queue: [],
+          }),
+        transcriptPage: ({ projectId, worktreeId, chatId }) => {
+          const page =
+            messages.get(`${scopeKey(projectId, worktreeId)}/${chatId}`) ?? [];
+          return Promise.resolve({
+            messages: page,
+            totalMessages: page.length,
+            transcriptRevision: page.length,
+          });
+        },
+      },
+    };
+  }
+
+  /** The later channels' record, as a writer leaves it on disk. */
+  async function writeLaterRecord(value: unknown): Promise<string> {
+    const paths = jest.requireActual<typeof PathsModule>('../../lib/paths');
+    const path = paths.getAppAdvisorMessagingConversationsFilePath();
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, JSON.stringify(value, null, 2));
+    return path;
+  }
+
+  it("keeps the Orchestrator's Telegram reads as they were: its own project, no agent named whatever its name, and a record written without Bot parts", async () => {
+    const host = restart();
+    gate.enabled = true;
+    const store = host.registry.getBotRegistryStore();
+    await store.load();
+    // A name of its own names the Orchestrator on Slack (CAN-10062), never
+    // on Telegram, whose replies stay byte for byte as they were.
+    const orchestrator = store
+      .snapshot()
+      .find((bot) => bot.botId === APP_ADVISOR_BOT_ID);
+    if (orchestrator === undefined) throw new Error('Orchestrator missing');
+    await store.update(APP_ADVISOR_BOT_ID, orchestrator.revision, {
+      name: 'Atlas',
+    });
+    const desktop = jest.requireActual<OrchestratorDesktop>(
+      '../../remote-control/host/hosted-orchestrator-desktop',
+    );
+    const entryId = await desktop.resolveConversationsEntry('telegram');
+    const chats = answeredChats();
+    const path = await writeLaterRecord({
+      version: 1,
+      channels: {
+        telegram: {
+          entryId,
+          entryIds: [entryId],
+          chats: [{ chatId: 'tg-dm', entryId }],
+        },
+      },
+    });
+    chats.answered(APP_ADVISOR_PROJECT_ID, entryId, 'tg-dm', 'tg-message-1');
+
+    expect(
+      await desktop.channelChatReadProject('telegram', entryId, 'tg-dm'),
+    ).toBe(APP_ADVISOR_PROJECT_ID);
+    expect(
+      await desktop.channelChatReadProject('telegram', entryId, 'tg-other'),
+    ).toBeNull();
+    expect(
+      await desktop.channelChatReadProject('discord', entryId, 'tg-dm'),
+    ).toBeNull();
+    expect(
+      await desktop.readConversationTurnStatus('telegram', chats.port, {
+        chatId: 'tg-dm',
+        userMessageId: 'tg-message-1',
+      }),
+    ).toEqual({ state: 'completed', worktreeId: entryId });
+    expect(
+      await desktop.readConversationTurnStatus('telegram', chats.port, {
+        chatId: 'tg-dm',
+        userMessageId: 'tg-message-unknown',
+      }),
+    ).toEqual({ state: 'not_found', worktreeId: entryId });
+    expect(
+      await desktop.readConversationTurnStatus('telegram', chats.port, {
+        chatId: 'tg-other',
+        userMessageId: 'tg-message-1',
+      }),
+    ).toEqual({ state: 'not_found' });
+
+    // Another channel's first send rewrites the record: nothing is added
+    // for the Bots.
+    const discordEntryId = await desktop.resolveConversationsEntry('discord');
+    expect(JSON.parse(await readFile(path, 'utf8'))).toEqual({
+      version: 1,
+      channels: {
+        telegram: {
+          entryId,
+          entryIds: [entryId],
+          chats: [{ chatId: 'tg-dm', entryId }],
+        },
+        discord: {
+          entryId: discordEntryId,
+          entryIds: [discordEntryId],
+          chats: [],
+        },
+      },
+    });
+    // Bot parts with nothing readable in them are dropped on the next write,
+    // never written back as they came.
+    const record: unknown = JSON.parse(await readFile(path, 'utf8'));
+    await writeLaterRecord({
+      ...Object(record),
+      channelAgents: {
+        telegram: { bots: [{ botId: 'not-a-bot' }], threads: [{}] },
+        discord: 'unreadable',
+      },
+    });
+    await desktop.resolveConversationsEntry('webhook');
+    expect(JSON.parse(await readFile(path, 'utf8'))).not.toHaveProperty(
+      'channelAgents',
+    );
+  });
+
+  it("reads a Telegram chat recorded in a Bot's own entry from that Bot's home, names the Bot on its status, finds a moved tab's earlier turn, and refuses every other chat", async () => {
+    const host = restart();
+    gate.enabled = true;
+    const store = host.registry.getBotRegistryStore();
+    await store.load();
+    const { botId } = await store.create({
+      name: 'Design bot',
+      description: 'Mockups, UI polish and visual design reviews.',
+      glyph: { kind: 'default' },
+      pins: [],
+      showInSidebar: true,
+      pinnedToTop: false,
+    });
+    const { botId: otherBotId } = await store.create({
+      name: 'Research',
+      description: 'Reads papers and summarizes them.',
+      glyph: { kind: 'default' },
+      pins: [],
+      showInSidebar: true,
+      pinnedToTop: false,
+    });
+    const projectId = projectIdForBotId(botId);
+    const desktop = jest.requireActual<OrchestratorDesktop>(
+      '../../remote-control/host/hosted-orchestrator-desktop',
+    );
+    const orchestratorEntryId =
+      await desktop.resolveConversationsEntry('telegram');
+    const botEntryId = (
+      await host.workEntries.createWorkEntry(projectId, {
+        id: randomUUID(),
+        title: 'Telegram conversations',
+      })
+    ).entry.id;
+    const otherEntryId = (
+      await host.workEntries.createWorkEntry(projectIdForBotId(otherBotId), {
+        id: randomUUID(),
+        title: 'Slack conversations',
+      })
+    ).entry.id;
+    const chats = answeredChats();
+    const botPart = {
+      botId,
+      entryId: botEntryId,
+      entryIds: [botEntryId],
+      chats: [
+        { chatId: 'tg-dm', entryId: botEntryId },
+        { chatId: 'tg-group', entryId: botEntryId },
+      ],
+    };
+    const path = await writeLaterRecord({
+      version: 1,
+      channels: {
+        telegram: {
+          entryId: orchestratorEntryId,
+          entryIds: [orchestratorEntryId],
+          chats: [{ chatId: 'tg-dm', entryId: orchestratorEntryId }],
+        },
+      },
+      // The other Bot's Slack thread: never a Telegram session's.
+      slackAgents: {
+        bots: [
+          {
+            botId: otherBotId,
+            entryId: otherEntryId,
+            entryIds: [otherEntryId],
+            chats: [{ chatId: 'slack-thread', entryId: otherEntryId }],
+          },
+        ],
+        threads: [{ chatId: 'slack-thread', botId: otherBotId }],
+        unrouted: [],
+      },
+      channelAgents: {
+        telegram: {
+          bots: [
+            { ...botPart, extra: 'dropped' },
+            // Rows that don't read as a custom Bot's part are dropped.
+            {
+              botId: APP_ADVISOR_BOT_ID,
+              entryId: orchestratorEntryId,
+              entryIds: [orchestratorEntryId],
+              chats: [{ chatId: 'tg-forged', entryId: orchestratorEntryId }],
+            },
+            { botId: 'not-a-bot', entryId: botEntryId, chats: [] },
+            // A row naming an entry outside the Bot's own project.
+            {
+              botId: otherBotId,
+              entryId: orchestratorEntryId,
+              entryIds: [orchestratorEntryId],
+              chats: [{ chatId: 'tg-forged', entryId: orchestratorEntryId }],
+            },
+          ],
+          threads: [{ chatId: 'tg-dm', botId }, { chatId: 7 }],
+          unrouted: ['dropped'],
+        },
+        // Another channel's Bot part: never Telegram's.
+        discord: {
+          bots: [
+            {
+              botId: otherBotId,
+              entryId: otherEntryId,
+              entryIds: [otherEntryId],
+              chats: [{ chatId: 'dc-1', entryId: otherEntryId }],
+            },
+          ],
+          threads: [],
+        },
+        future: { kept: true },
+      },
+    });
+    // The DM's first turn went to the Orchestrator; then it moved to the Bot.
+    chats.answered(
+      APP_ADVISOR_PROJECT_ID,
+      orchestratorEntryId,
+      'tg-dm',
+      'tg-message-1',
+    );
+    chats.answered(projectId, botEntryId, 'tg-dm', 'tg-message-2');
+    chats.answered(projectId, botEntryId, 'tg-group', 'tg-message-3');
+
+    // A Telegram session names the Orchestrator's project for every chat;
+    // this computer serves the Bot's chats from its home.
+    const readProject = (
+      channel: 'telegram' | 'discord',
+      entryId: string,
+      chatId: string,
+    ): Promise<string | null> =>
+      desktop.channelChatReadProject(channel, entryId, chatId);
+    expect(await readProject('telegram', botEntryId, 'tg-dm')).toBe(projectId);
+    expect(await readProject('telegram', botEntryId, 'tg-group')).toBe(
+      projectId,
+    );
+    expect(await readProject('telegram', orchestratorEntryId, 'tg-dm')).toBe(
+      APP_ADVISOR_PROJECT_ID,
+    );
+    // Not a chat Telegram recorded there, nor in that entry.
+    expect(await readProject('telegram', botEntryId, 'tg-unknown')).toBeNull();
+    expect(
+      await readProject('telegram', orchestratorEntryId, 'tg-group'),
+    ).toBeNull();
+    // Not a forged row's, another channel's, nor Slack's.
+    expect(
+      await readProject('telegram', orchestratorEntryId, 'tg-forged'),
+    ).toBeNull();
+    expect(await readProject('telegram', otherEntryId, 'dc-1')).toBeNull();
+    expect(
+      await readProject('telegram', otherEntryId, 'slack-thread'),
+    ).toBeNull();
+    expect(await readProject('discord', botEntryId, 'tg-dm')).toBeNull();
+    expect(await readProject('discord', otherEntryId, 'dc-1')).toBe(
+      projectIdForBotId(otherBotId),
+    );
+    // The Telegram session's reads on this computer serve the same: the
+    // host session moves only the project of a read they admit.
+    const sessionReads = jest
+      .requireActual<
+        typeof HostedChatDesktopModule
+      >('../../remote-control/host/hosted-chat-desktop')
+      .hostedMessagingOrchestratorReads('telegram');
+    expect(await sessionReads.readProject(botEntryId, 'tg-dm')).toBe(projectId);
+    expect(await sessionReads.readsChat(botEntryId, 'tg-dm')).toBe(true);
+    expect(await sessionReads.readsChat(botEntryId, 'tg-unknown')).toBe(false);
+
+    const status = (
+      chatId: string,
+      userMessageId: string,
+    ): Promise<HostedSlackTurnStatus> =>
+      desktop.readConversationTurnStatus('telegram', chats.port, {
+        chatId,
+        userMessageId,
+      });
+    // The Bot's turn names it for the reply's line; with an image avatar and
+    // a signed-in person, nothing is uploaded and no picture is carried.
+    mockAvatarCloud.uploads = [];
+    mockAvatarCloud.person = {
+      context: { baseUrl: 'https://cloud.test', apiKey: 'person-key' },
+      account: 'https://cloud.test\u0000account:u-1',
+    };
+    const designed = store.snapshot().find((bot) => bot.botId === botId);
+    if (designed === undefined) throw new Error('Design bot missing');
+    await store.update(botId, designed.revision, {
+      glyph: { kind: 'image', mediaType: 'image/png', data: IMAGE_AVATAR },
+    });
+    expect(await status('tg-dm', 'tg-message-2')).toEqual({
+      state: 'completed',
+      worktreeId: botEntryId,
+      agent: { kind: 'bot', name: 'Design bot' },
+    });
+    expect(await status('tg-group', 'tg-message-3')).toEqual({
+      state: 'completed',
+      worktreeId: botEntryId,
+      agent: { kind: 'bot', name: 'Design bot' },
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(mockAvatarCloud.uploads).toEqual([]);
+    mockAvatarCloud.person = null;
+    mockAvatarCloud.instance = null;
+    // The DM's earlier turn is found in the home it left, with no agent.
+    expect(await status('tg-dm', 'tg-message-1')).toEqual({
+      state: 'completed',
+      worktreeId: orchestratorEntryId,
+    });
+    // A renamed Bot's next status carries its new name.
+    const renamed = store.snapshot().find((bot) => bot.botId === botId);
+    if (renamed === undefined) throw new Error('Design bot missing');
+    await store.update(botId, renamed.revision, { name: 'Designer' });
+    expect(await status('tg-dm', 'tg-message-2')).toMatchObject({
+      agent: { kind: 'bot', name: 'Designer' },
+    });
+
+    // An Orchestrator write and a Slack Bot routing write keep the Bot
+    // parts, normalized: unreadable rows and fields are dropped, an unknown
+    // key is kept as read.
+    await desktop.resolveConversationsEntry('webhook');
+    await desktop.recordSlackThreadAgent('slack-thread-2', otherBotId);
+    expect(
+      Reflect.get(JSON.parse(await readFile(path, 'utf8')), 'channelAgents'),
+    ).toEqual({
+      future: { kept: true },
+      telegram: {
+        bots: [
+          botPart,
+          {
+            botId: otherBotId,
+            entryId: orchestratorEntryId,
+            entryIds: [orchestratorEntryId],
+            chats: [{ chatId: 'tg-forged', entryId: orchestratorEntryId }],
+          },
+        ],
+        threads: [{ chatId: 'tg-dm', botId }],
+      },
+      discord: {
+        bots: [
+          {
+            botId: otherBotId,
+            entryId: otherEntryId,
+            entryIds: [otherEntryId],
+            chats: [{ chatId: 'dc-1', entryId: otherEntryId }],
+          },
+        ],
+        threads: [],
+      },
+    });
+    expect(await readProject('telegram', botEntryId, 'tg-dm')).toBe(projectId);
+
+    // Once the person deletes the Bot's entry, its chats read as unknown and
+    // the status no longer names the Bot.
+    await host.workEntries.removeWorkEntryRow(projectId, botEntryId);
+    expect(await readProject('telegram', botEntryId, 'tg-dm')).toBeNull();
+    expect(await status('tg-group', 'tg-message-3')).toEqual({
+      state: 'not_found',
+    });
+    expect(await status('tg-dm', 'tg-message-2')).toEqual({
+      state: 'not_found',
+      worktreeId: orchestratorEntryId,
+    });
+
+    // A record from a newer desktop serves no Bot chat.
+    await writeLaterRecord({ version: 2, channelAgents: {} });
+    expect(await readProject('discord', otherEntryId, 'dc-1')).toBeNull();
+  });
+});
+
 describe('The Slack interest profile (CAN-9803)', () => {
   type InterestTerms = typeof InterestTermsModule;
   type BlockList = typeof BlockListModule;
   type ProfileSync = typeof ProfileSyncModule;
   type DesktopSources = typeof DesktopSourcesModule;
+
+  // CAN-9910: the core daemon is the block list's one writer. Main's client
+  // sends on its route session, faked here at createElectronDaemonRouteSessions
+  // over the real core-runtime store and the protocol's definitions, with the
+  // grants main's route asks for; a latched daemon answers unavailable. The
+  // daemon's own peer-only authorization is pinned in core-daemon's golden.
+  const daemon = {
+    latched: false,
+    readAttempts: 0,
+    /** The daemon runs the call, then its answer is lost. */
+    loseAnswer: false,
+    /** Main's call deadline has already passed when the daemon runs it. */
+    expired: false,
+    sent: [] as string[],
+    recovered: new Set<() => void>(),
+    /** The daemon's lease going active again, on any route. */
+    leaseActive: new Set<() => void>(),
+  };
+  const BLOCK_LIST_OPERATIONS = {
+    ...CORE_SLACK_INTEREST_BLOCK_LIST_QUERY_DEFINITIONS,
+    ...CORE_SLACK_INTEREST_BLOCK_LIST_INSTRUCTION_DEFINITIONS,
+  };
+  type BlockListOperation = keyof typeof BLOCK_LIST_OPERATIONS;
+  const isBlockListOperation = (name: string): name is BlockListOperation =>
+    Object.hasOwn(BLOCK_LIST_OPERATIONS, name);
+  beforeEach(() => {
+    daemon.latched = false;
+    daemon.readAttempts = 0;
+    daemon.loseAnswer = false;
+    daemon.expired = false;
+    daemon.sent = [];
+    daemon.recovered.clear();
+    daemon.leaseActive.clear();
+    jest.doMock('../../canopy-runtime/electron-daemon-access', (): object => ({
+      ...jest.requireActual<object>(
+        '../../canopy-runtime/electron-daemon-access',
+      ),
+      onElectronDaemonLeaseActive: (listener: () => void): (() => void) => {
+        daemon.leaseActive.add(listener);
+        return () => daemon.leaseActive.delete(listener);
+      },
+    }));
+    jest.doMock('../../canopy-runtime/electron-daemon-connection', () => {
+      const actual = jest.requireActual<{ [name: string]: unknown }>(
+        '../../canopy-runtime/electron-daemon-connection',
+      );
+      const store = jest
+        .requireActual<
+          typeof BlockListStoreModule
+        >('@canopy/core-runtime/node/slack-interest/block-list')
+        .createSlackInterestBlockList({
+          file: join(dataDir, 'slack-interest-block-list.json'),
+          platform: null,
+          warn: () => undefined,
+        });
+      const call = async (
+        grants: readonly string[],
+        name: string,
+        params: unknown,
+        end: { signal: AbortSignal; metadata: { deadlineAt: string } },
+      ): Promise<unknown> => {
+        if (!isBlockListOperation(name)) throw new Error(`not served: ${name}`);
+        const definition = BLOCK_LIST_OPERATIONS[name];
+        for (const grant of definition.requiredGrants)
+          if (!grants.includes(grant)) throw new Error('permission_denied');
+        daemon.sent.push(name);
+        const result =
+          name === 'core.slack.interestBlockList.read'
+            ? await store.read()
+            : await store.add(
+                CORE_SLACK_INTEREST_BLOCK_LIST_INSTRUCTION_DEFINITIONS[
+                  'core.slack.interestBlockList.add'
+                ].params.parse(params),
+                { signal: end.signal, deadlineAt: end.metadata.deadlineAt },
+              );
+        return definition.result.parse(result);
+      };
+      return {
+        ...actual,
+        createElectronDaemonRouteSessions: (options: {
+          readonly grants: readonly string[];
+          readonly unavailable: () => Error;
+        }): object => {
+          const session = {
+            query: (
+              name: string,
+              params: unknown,
+              end: { signal: AbortSignal; metadata: { deadlineAt: string } },
+            ): Promise<unknown> => call(options.grants, name, params, end),
+            instruction: (
+              name: string,
+              params: unknown,
+              end: { signal: AbortSignal; metadata: { deadlineAt: string } },
+            ): Promise<unknown> => call(options.grants, name, params, end),
+          };
+          return {
+            run: (
+              operation: string,
+              send: (
+                client: typeof session,
+                callOptions: {
+                  metadata: { deadlineAt: string };
+                  signal: AbortSignal;
+                },
+              ) => Promise<unknown>,
+            ): Promise<unknown> => {
+              if (operation === 'core.slack.interestBlockList.read')
+                daemon.readAttempts += 1;
+              return daemon.latched
+                ? Promise.reject(options.unavailable())
+                : send(session, {
+                    metadata: {
+                      deadlineAt: new Date(
+                        Date.now() + (daemon.expired ? -1 : 10_000),
+                      ).toISOString(),
+                    },
+                    signal: new AbortController().signal,
+                  }).then((answer) => {
+                    if (daemon.loseAnswer) throw options.unavailable();
+                    return answer;
+                  });
+            },
+            onOwnerAdopted: (listener: () => void): (() => void) => {
+              daemon.recovered.add(listener);
+              return () => daemon.recovered.delete(listener);
+            },
+          };
+        },
+      };
+    });
+  });
+  afterEach(() => {
+    forgetDoMock('../../canopy-runtime/electron-daemon-connection');
+    forgetDoMock('../../canopy-runtime/electron-daemon-access');
+  });
 
   /** Everything but the Bots, which come from the real registry. */
   const sources = (
@@ -10608,6 +11500,655 @@ describe('The Slack interest profile (CAN-9803)', () => {
     expect(rebuilt).not.toContain('CAN-9803');
     expect(rebuilt).not.toContain('canopy');
   });
+
+  it('reads and writes the block list only through the core daemon, its one writer, and fails closed while the daemon is unreachable (CAN-9910)', async () => {
+    // The Slack tab's slack-interest:list-terms and slack-interest:remove-term
+    // reach the block list only through these two operations.
+    const { blockList } = await setup();
+    const file = join(dataDir, 'slack-interest-block-list.json');
+    let changes = 0;
+    const stop = blockList.onSlackInterestBlockListChanged(() => {
+      changes += 1;
+    });
+    await blockList.blockSlackInterestTerm({ kind: 'orchestrator' }, 'canopy');
+    // Already blocked: the daemon writes nothing and main tells no one.
+    await blockList.blockSlackInterestTerm({ kind: 'orchestrator' }, 'Canopy');
+    expect(changes).toBe(1);
+    expect(daemon.sent).toEqual([
+      'core.slack.interestBlockList.add',
+      'core.slack.interestBlockList.add',
+    ]);
+    expect([...((await blockList.readSlackInterestBlockList()) ?? [])]).toEqual(
+      ['orchestrator\u0000canopy'],
+    );
+    const before = await readFile(file, 'utf8');
+    daemon.latched = true;
+    daemon.sent = [];
+    // No in-process fallback: nothing is shared, listed or written.
+    expect(await blockList.readSlackInterestBlockList()).toBeNull();
+    await expect(
+      blockList.blockSlackInterestTerm({ kind: 'orchestrator' }, 'Platform'),
+    ).rejects.toThrow();
+    expect(daemon.sent).toEqual([]);
+    expect(await readFile(file, 'utf8')).toBe(before);
+    // An unanswered add may have committed: the sync is told anyway, which
+    // only rebuilds the profile from the daemon's list.
+    expect(changes).toBe(2);
+    stop();
+  });
+
+  it('keeps telling the profile sync about an add whose answer was lost until a profile built after it is shared, whatever the Slack tab reads (CAN-9910)', async () => {
+    const { blockList } = await setup();
+    let changes = 0;
+    const stop = blockList.onSlackInterestBlockListChanged(() => {
+      changes += 1;
+    });
+    // A sync's read from before the loss can't settle it.
+    const before = await blockList.readSlackInterestBlockListForSync();
+    if (before === null) throw new Error('block list unreadable');
+    // The daemon commits the removal, then its answer is lost.
+    daemon.loseAnswer = true;
+    await expect(
+      blockList.blockSlackInterestTerm({ kind: 'orchestrator' }, 'canopy'),
+    ).rejects.toThrow();
+    daemon.loseAnswer = false;
+    expect(changes).toBe(1);
+    // The immediate sync can't read the list: still pending, and told again
+    // when the route recovers.
+    daemon.latched = true;
+    expect(await blockList.readSlackInterestBlockListForSync()).toBeNull();
+    for (const recovered of [...daemon.recovered]) recovered();
+    expect(changes).toBe(2);
+    daemon.latched = false;
+    // The Slack tab opens and reads the list: that shares nothing, so the
+    // resync stays pending.
+    expect([...((await blockList.readSlackInterestBlockList()) ?? [])]).toEqual(
+      ['orchestrator\u0000canopy'],
+    );
+    blockList.settleSlackInterestResync(before.generation, 'account-1');
+    expect(daemon.recovered.size).toBe(1);
+    // The sync reads after the loss and shares its profile: settled.
+    const after = await blockList.readSlackInterestBlockListForSync();
+    if (after === null) throw new Error('block list unreadable');
+    expect([...after.keys]).toEqual(['orchestrator\u0000canopy']);
+    blockList.settleSlackInterestResync(after.generation, 'account-1');
+    expect(daemon.recovered.size).toBe(0);
+    stop();
+  });
+
+  it("settles a removal's resync, through the sync's production hooks, only once the web copy matches a profile built after it (CAN-9910)", async () => {
+    const { blockList, sync, terms } = await setup();
+    let signedIn = 'account-1';
+    const hooks = blockList.createSlackInterestResyncHooks(
+      (keys) =>
+        terms.buildSlackInterestTerms(
+          sources(() => Promise.resolve([])),
+          keys,
+        ),
+      (): Promise<string> => Promise.resolve(signedIn),
+    );
+    let listening: 'on' | 'off' = 'on';
+    const outcomes: ('stored' | 'failed')[] = [];
+    const pushed: (readonly { text: string }[])[] = [];
+    let held: Promise<void> | null = null;
+    let pushStarted: () => void = () => undefined;
+    const started = sync.createSlackInterestSync({
+      account: (): Promise<string> => Promise.resolve(signedIn),
+      listening: (): Promise<'on' | 'off'> => Promise.resolve(listening),
+      build: hooks.build,
+      push: async (sent) => {
+        pushed.push(sent);
+        pushStarted();
+        if (held !== null) await held;
+        return outcomes.shift() ?? 'stored';
+      },
+      reflected: hooks.reflected,
+      now: () => Date.now(),
+      setTimeout: () => ({ cancel: (): void => undefined }),
+      log: () => undefined,
+    });
+    // A pending resync holds its route-recovery listener.
+    const pending = (): boolean => daemon.recovered.size > 0;
+    await started.syncNow();
+    expect(pending()).toBe(false);
+
+    // A confirmed removal whose first sync fails stays pending.
+    await blockList.blockSlackInterestTerm(
+      { kind: 'orchestrator' },
+      'Platform',
+    );
+    expect(pending()).toBe(true);
+    outcomes.push('failed');
+    await started.syncNow();
+    expect(pushed).toHaveLength(2);
+    expect(pushed[1]?.map((term) => term.text)).not.toContain('Platform');
+    expect(pending()).toBe(true);
+
+    // An answer lost while an older build's push is in flight: that push,
+    // though stored, can't settle it.
+    let release: () => void = () => undefined;
+    held = new Promise((resolve) => {
+      release = resolve;
+    });
+    const inFlight = new Promise<void>((resolve) => {
+      pushStarted = resolve;
+    });
+    const running = started.syncNow();
+    await inFlight;
+    daemon.loseAnswer = true;
+    await expect(
+      blockList.blockSlackInterestTerm({ kind: 'orchestrator' }, 'not a term'),
+    ).rejects.toThrow();
+    daemon.loseAnswer = false;
+    held = null;
+    release();
+    await running;
+    expect(pushed).toHaveLength(3);
+    expect(pending()).toBe(true);
+
+    // The next build covers it; its profile is already shared unchanged, so
+    // nothing is pushed and the resync settles, its listener removed.
+    await started.syncNow();
+    expect(pushed).toHaveLength(3);
+    expect(pending()).toBe(false);
+
+    // A stored push of a profile built after a confirmed removal settles it.
+    await blockList.blockSlackInterestTerm(
+      { kind: 'orchestrator' },
+      'CAN-9803',
+    );
+    expect(pending()).toBe(true);
+    await started.syncNow();
+    expect(pushed).toHaveLength(4);
+    expect(pushed[3]?.map((term) => term.text)).not.toContain('CAN-9803');
+    expect(pending()).toBe(false);
+
+    // Listening off deletes the web copy, which holds no term: settled.
+    await blockList.blockSlackInterestTerm({ kind: 'orchestrator' }, 'canopy');
+    expect(pending()).toBe(true);
+    listening = 'off';
+    await started.syncNow();
+    expect(pushed[4]).toEqual([]);
+    expect(pending()).toBe(false);
+
+    // A removal is owed to the account signed in as it is made: another
+    // account's shared profile doesn't settle it; that account's does.
+    listening = 'on';
+    await blockList.blockSlackInterestTerm({ kind: 'orchestrator' }, '#12544');
+    expect(pending()).toBe(true);
+    signedIn = 'account-2';
+    const beforeSwitch = pushed.length;
+    await started.syncNow();
+    expect(pushed).toHaveLength(beforeSwitch + 1);
+    expect(pending()).toBe(true);
+    signedIn = 'account-1';
+    await started.syncNow();
+    expect(pushed).toHaveLength(beforeSwitch + 2);
+    expect(pushed.at(-1)?.map((term) => term.text)).not.toContain('#12544');
+    expect(pending()).toBe(false);
+
+    // A push stored while the account switched is not trusted for either:
+    // the next sync sends again.
+    await blockList.blockSlackInterestTerm(
+      { kind: 'orchestrator' },
+      'Route Slack messages to the best-suited Bot',
+    );
+    expect(pending()).toBe(true);
+    pushStarted = (): void => {
+      signedIn = 'account-2';
+    };
+    await started.syncNow();
+    pushStarted = (): void => undefined;
+    signedIn = 'account-1';
+    expect(pending()).toBe(true);
+    const afterSwitched = pushed.length;
+    await started.syncNow();
+    expect(pushed).toHaveLength(afterSwitched + 1);
+    expect(pending()).toBe(false);
+    started.dispose();
+  });
+
+  it("retries a pending removal once each time the daemon's lease is active again after a failed call, even with its own session closed (CAN-9910)", async () => {
+    const { blockList } = await setup();
+    let changes = 0;
+    const stop = blockList.onSlackInterestBlockListChanged(() => {
+      changes += 1;
+    });
+    const others = new Set(daemon.leaseActive);
+    const leaseActive = (): void => {
+      for (const listener of [...daemon.leaseActive])
+        if (!others.has(listener)) listener();
+    };
+    // An add whose answer was lost: pending, and the call failed.
+    daemon.loseAnswer = true;
+    await expect(
+      blockList.blockSlackInterestTerm({ kind: 'orchestrator' }, 'canopy'),
+    ).rejects.toThrow();
+    daemon.loseAnswer = false;
+    expect(changes).toBe(1);
+    // Another route reopens the shared lane: one retry.
+    leaseActive();
+    expect(changes).toBe(2);
+    // Lease activity with no failed call since: none.
+    leaseActive();
+    expect(changes).toBe(2);
+    // The retry's read fails; the next activation retries once more.
+    daemon.latched = true;
+    expect(await blockList.readSlackInterestBlockListForSync()).toBeNull();
+    daemon.latched = false;
+    leaseActive();
+    leaseActive();
+    expect(changes).toBe(3);
+    // Shared at last: settled, and both recovery listeners removed.
+    const read = await blockList.readSlackInterestBlockListForSync();
+    if (read === null) throw new Error('block list unreadable');
+    blockList.settleSlackInterestResync(read.generation, 'account-1');
+    expect(daemon.recovered.size).toBe(0);
+    expect([...daemon.leaseActive].filter((l) => !others.has(l))).toEqual([]);
+    stop();
+  });
+
+  it('writes nothing for a removal whose call ended before the daemon saved it (CAN-9910)', async () => {
+    const { blockList } = await setup();
+    const file = join(dataDir, 'slack-interest-block-list.json');
+    await blockList.blockSlackInterestTerm({ kind: 'orchestrator' }, 'canopy');
+    const before = await readFile(file, 'utf8');
+    daemon.expired = true;
+    await expect(
+      blockList.blockSlackInterestTerm({ kind: 'orchestrator' }, 'Platform'),
+    ).rejects.toMatchObject({ payload: { kind: 'deadline_exceeded' } });
+    expect(await readFile(file, 'utf8')).toBe(before);
+  });
+
+  it.each([
+    'lost reply',
+    'account switch',
+    'unknown account',
+    'stale build',
+    'read recovery',
+    'read limit',
+    'read cancellation',
+  ])(
+    'CAN-9910 desktop sync rejects stale profiles and retries removals (%s)',
+    exerciseDesktopSync,
+  );
+
+  async function exerciseDesktopSync(scenario: string): Promise<void> {
+    const { blockList } = await setup();
+    // Only the sync's outer edges are stand-ins: the profile's sources, the
+    // signed-in account, Slack listening, and the web core, which stores
+    // each push before its answer may be lost. The sync, its resync hooks,
+    // the block list's client and its timers are production code.
+    let projects = ['canopy'];
+    let signedIn = 'account-1';
+    let unreadable = false;
+    let principal: string | undefined;
+    let connecting: Promise<object> | undefined;
+    let opens = 0;
+    let closes = 0;
+    const web = {
+      mode: 'answer' as 'answer' | 'lose_answer' | 'down',
+      pushes: 0,
+      stored: null as readonly { text: string }[] | null,
+    };
+    const storedTexts = (): string[] | undefined =>
+      web.stored?.map((term) => term.text);
+    // The push names the app's version; this file's Electron stand-in has
+    // none, so this graph's copy gets one.
+    jest.requireMock<{ app: { getVersion?: () => string } }>(
+      'electron',
+    ).app.getVersion = (): string => '0.0.0-test';
+    const noneRead = (): Promise<[]> => Promise.resolve([]);
+    jest.doMock(
+      '../../slack-interest/desktop-sources',
+      (): Pick<DesktopSources, 'DESKTOP_SLACK_INTEREST_SOURCES'> => ({
+        DESKTOP_SLACK_INTEREST_SOURCES: {
+          projects: (): Promise<{ name: string; repos: string[] }[]> =>
+            Promise.resolve(projects.map((name) => ({ name, repos: [] }))),
+          openPullRequests: noneRead,
+          assignedIssues: noneRead,
+          bots: noneRead,
+        },
+      }),
+    );
+    jest.doMock('../../ipc/cloud-chats', (): object => ({
+      ...jest.requireActual<object>('../../ipc/cloud-chats'),
+      desktopWebCoreBindingOptions: (): object => ({
+        readCredentials: (): Promise<{ accountId: string }> =>
+          unreadable
+            ? Promise.reject(new Error('locked'))
+            : Promise.resolve({ accountId: signedIn }),
+      }),
+    }));
+    let accountChanged: () => void = () => undefined;
+    jest.doMock('../../lib/canopy-cloud-account-store', (): object => ({
+      readCanopyCloudAccountWithStatus: (): Promise<object> =>
+        Promise.resolve(
+          unreadable
+            ? { status: 'unavailable' }
+            : { status: 'ok', entry: { account: { id: signedIn } } },
+        ),
+      subscribeCanopyCloudAccountChanges: (
+        listener: () => void,
+      ): (() => void) => {
+        accountChanged = listener;
+        return () => undefined;
+      },
+    }));
+    jest.doMock('../../canopy-cloud/web-core-connection', (): object => ({
+      connectWebCore: (): Promise<object> => {
+        opens += 1;
+        return connecting ?? Promise.resolve({});
+      },
+    }));
+    jest.doMock(
+      '../../remote-control/messaging-channel-enabled',
+      (): object => ({
+        messagingChannelEnabled: (): boolean => true,
+      }),
+    );
+    jest.doMock('../../lib/preferences-store', (): object => {
+      const actual = jest.requireActual<typeof PreferencesStoreModule>(
+        '../../lib/preferences-store',
+      );
+      return {
+        ...actual,
+        readPreferencesFile: (): Promise<object> =>
+          Promise.resolve({
+            ...actual.DEFAULT_PREFERENCES,
+            slackOrchestratorRequestsEnabled: true,
+            messagingChannelRequestsEnabled: { slack: true },
+          }),
+      };
+    });
+    jest.doMock('../../lib/daemon-bots-route', (): object => ({
+      ...jest.requireActual<object>('../../lib/daemon-bots-route'),
+      subscribeDaemonBotEvents: (): (() => void) => (): void => undefined,
+    }));
+    jest.doMock('@canopy/core-client', (): object => {
+      const actual = jest.requireActual<typeof CoreClientModule>(
+        '@canopy/core-client',
+      );
+      return {
+        ...actual,
+        createCanopyClient: (
+          options: Parameters<typeof actual.createCanopyClient>[0],
+        ): unknown =>
+          options.clientName !== 'canopy-desktop-slack-interest'
+            ? actual.createCanopyClient(options)
+            : Promise.resolve({
+                principal: { userId: principal ?? signedIn },
+                manifest: { has: (): boolean => true },
+                instruction: (
+                  _name: string,
+                  params: { terms: readonly { text: string }[] },
+                ): Promise<unknown> => {
+                  web.pushes += 1;
+                  if (web.mode === 'down')
+                    return Promise.reject(new Error('web core down'));
+                  web.stored = params.terms;
+                  if (web.mode === 'lose_answer')
+                    return Promise.reject(new Error('answer lost'));
+                  return Promise.resolve({
+                    stored: params.terms.length,
+                    expiresAt: Date.now() + 3 * 24 * 60 * 60_000,
+                  });
+                },
+                close: (): Promise<void> => {
+                  closes += 1;
+                  return Promise.resolve();
+                },
+              }),
+      };
+    });
+    const mocked = [
+      '../../slack-interest/desktop-sources',
+      '../../ipc/cloud-chats',
+      '../../canopy-cloud/web-core-connection',
+      '../../lib/canopy-cloud-account-store',
+      '../../remote-control/messaging-channel-enabled',
+      '../../lib/preferences-store',
+      '../../lib/daemon-bots-route',
+      '@canopy/core-client',
+    ];
+    /**
+     * Waits, in real time (hrtime is left real below), for `done` while
+     * the sync's file reads and pushes run; `settle` waits a short while for
+     * work that must not happen.
+     */
+    const until = async (done: () => boolean, ms = 10_000): Promise<void> => {
+      const end = process.hrtime.bigint() + BigInt(ms) * 1_000_000n;
+      while (!done() && process.hrtime.bigint() < end)
+        await new Promise<void>((resolve) => setImmediate(resolve));
+    };
+    const settle = (): Promise<void> => until(() => false, 50);
+    const pending = (): boolean => daemon.recovered.size > 0;
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'hrtime'] });
+    let stop: () => void = () => undefined;
+    let stopCounting: () => void = () => undefined;
+    let told = 0;
+    try {
+      const desktopSync = jest.requireActual<typeof DesktopSyncModule>(
+        '../../slack-interest/desktop-sync',
+      );
+      stop = desktopSync.startSlackInterestProfileSync();
+      stopCounting = blockList.onSlackInterestBlockListChanged(() => {
+        told += 1;
+      });
+      await settle();
+      if (scenario.startsWith('read ')) {
+        // Cold start with no removal timer. A failed daemon read must never
+        // open a web connection or require a separate source change to retry.
+        daemon.latched = true;
+        await jest.advanceTimersByTimeAsync(60_000);
+        expect(daemon.readAttempts).toBe(1);
+        expect(opens).toBe(0);
+        if (scenario === 'read recovery') {
+          daemon.latched = false;
+          await jest.advanceTimersByTimeAsync(4_999);
+          expect(daemon.readAttempts).toBe(1);
+          await jest.advanceTimersByTimeAsync(1);
+          expect(daemon.readAttempts).toBe(2);
+          await until(() => closes === 1);
+          expect(storedTexts()).toEqual(['canopy']);
+          await jest.advanceTimersByTimeAsync(10 * 60_000);
+          expect(daemon.readAttempts).toBe(2);
+          expect(web.pushes).toBe(1);
+          return;
+        }
+        if (scenario === 'read cancellation') {
+          signedIn = 'account-2';
+          accountChanged();
+          await jest.advanceTimersByTimeAsync(29_999);
+          expect(daemon.readAttempts).toBe(1);
+          await jest.advanceTimersByTimeAsync(1);
+          expect(daemon.readAttempts).toBe(2);
+          stop();
+          await jest.advanceTimersByTimeAsync(10 * 60_000);
+          expect(daemon.readAttempts).toBe(2);
+          expect(opens).toBe(0);
+          return;
+        }
+        let attempts = 1;
+        for (const delay of [5_000, 30_000, 120_000]) {
+          await jest.advanceTimersByTimeAsync(delay - 1);
+          expect(daemon.readAttempts).toBe(attempts);
+          await jest.advanceTimersByTimeAsync(1);
+          attempts += 1;
+          expect(daemon.readAttempts).toBe(attempts);
+        }
+        await jest.advanceTimersByTimeAsync(23 * 60 * 60_000);
+        expect(daemon.readAttempts).toBe(4);
+        expect(opens).toBe(0);
+        return;
+      }
+      // The first sync, a minute after start, shares the profile.
+      await jest.advanceTimersByTimeAsync(60_000);
+      await until(() => web.pushes >= 1);
+      await settle();
+      expect(web.pushes).toBe(1);
+      expect(storedTexts()).toEqual(['canopy']);
+
+      if (scenario === 'account switch') {
+        // A both before and after the call, but B authenticated the connection.
+        principal = 'account-2';
+        await blockList.blockSlackInterestTerm(
+          { kind: 'orchestrator' },
+          'canopy',
+        );
+        await until(() => closes === 2);
+        expect(closes).toBe(2);
+        expect({ pushes: web.pushes, pending: pending() }).toEqual({
+          pushes: 1,
+          pending: true,
+        });
+        principal = undefined;
+        await jest.advanceTimersByTimeAsync(60_000);
+        await until(() => !pending());
+        expect(pending()).toBe(false);
+        expect(storedTexts()).toEqual([]);
+        return;
+      }
+      if (scenario === 'unknown account') {
+        unreadable = true;
+        await blockList.blockSlackInterestTerm(
+          { kind: 'orchestrator' },
+          'canopy',
+        );
+        await settle();
+        unreadable = false;
+        signedIn = 'account-2';
+        accountChanged();
+        await jest.advanceTimersByTimeAsync(30_000);
+        await until(() => web.pushes === 2);
+        await settle();
+        expect(web.pushes).toBe(2);
+        expect(pending()).toBe(true);
+        return;
+      }
+      if (scenario === 'stale build') {
+        projects = ['canopy', 'Platform'];
+        const gate = Promise.withResolvers<object>();
+        connecting = gate.promise;
+        accountChanged();
+        await jest.advanceTimersByTimeAsync(30_000);
+        await until(() => opens === 2);
+        expect(opens).toBe(2);
+        // The add commits while the web connection opens. Its answer is lost.
+        daemon.loseAnswer = true;
+        await expect(
+          blockList.blockSlackInterestTerm(
+            { kind: 'orchestrator' },
+            'Platform',
+          ),
+        ).rejects.toThrow();
+        daemon.loseAnswer = false;
+        daemon.latched = true;
+        gate.resolve({});
+        await until(() => closes === 2);
+        expect(closes).toBe(2);
+        expect(web.pushes).toBe(1);
+        expect(pending()).toBe(true);
+        daemon.latched = false;
+        await jest.advanceTimersByTimeAsync(60_000);
+        await until(() => !pending());
+        expect(pending()).toBe(false);
+        expect(storedTexts()).toEqual(['canopy']);
+        return;
+      }
+
+      // A new project, synced by an unrelated removal: the web stores the
+      // profile with it, but the answer is lost.
+      projects = ['canopy', 'Platform'];
+      web.mode = 'lose_answer';
+      await blockList.blockSlackInterestTerm(
+        { kind: 'orchestrator' },
+        'not a term',
+      );
+      await until(() => web.pushes >= 2);
+      await settle();
+      expect(web.pushes).toBe(2);
+      expect(storedTexts()).toEqual(['canopy', 'Platform']);
+
+      // Removing the project's term builds the first profile again. The
+      // web may hold it or not, so it is sent, not trusted unchanged.
+      web.mode = 'answer';
+      await blockList.blockSlackInterestTerm(
+        { kind: 'orchestrator' },
+        'Platform',
+      );
+      await until(() => web.pushes >= 3);
+      await settle();
+      expect(web.pushes).toBe(3);
+      expect(storedTexts()).toEqual(['canopy']);
+      expect(pending()).toBe(false);
+
+      // A removal while the web core is down stays pending, and is synced
+      // again each minute for half an hour, then left to recovery.
+      web.mode = 'down';
+      told = 0;
+      await blockList.blockSlackInterestTerm(
+        { kind: 'orchestrator' },
+        'canopy',
+      );
+      await settle();
+      expect(told).toBe(1);
+      for (let minute = 0; minute < 30; minute += 1) {
+        await jest.advanceTimersByTimeAsync(60_000);
+        await settle();
+      }
+      expect(told).toBe(31);
+      expect(storedTexts()).toEqual(['canopy']);
+      expect(pending()).toBe(true);
+      for (let minute = 0; minute < 15; minute += 1) {
+        await jest.advanceTimersByTimeAsync(60_000);
+        await settle();
+      }
+      expect(told).toBe(31);
+      // The daemon's route recovering asks for another sync.
+      for (const recovered of [...daemon.recovered]) recovered();
+      await settle();
+      expect(told).toBe(32);
+
+      // A newer removal rearms the minute budget.
+      await blockList.blockSlackInterestTerm(
+        { kind: 'orchestrator' },
+        'CAN-9803',
+      );
+      await settle();
+      expect(told).toBe(33);
+      await jest.advanceTimersByTimeAsync(60_000);
+      await settle();
+      expect(told).toBe(34);
+
+      // Once the web answers, the next minute's sync shares the profile
+      // without the removed term, and the resync ends.
+      web.mode = 'answer';
+      await jest.advanceTimersByTimeAsync(60_000);
+      await until(() => !pending());
+      expect(storedTexts()).toEqual([]);
+      expect(pending()).toBe(false);
+      const settledAt = told;
+      for (let minute = 0; minute < 5; minute += 1) {
+        await jest.advanceTimersByTimeAsync(60_000);
+        await settle();
+      }
+      expect(told).toBe(settledAt);
+
+      // Another account signing in syncs its own profile after the debounce.
+      const pushesBefore = web.pushes;
+      signedIn = 'account-2';
+      accountChanged();
+      await jest.advanceTimersByTimeAsync(30_000);
+      await until(() => web.pushes > pushesBefore);
+      expect(web.pushes).toBe(pushesBefore + 1);
+    } finally {
+      stop();
+      jest.useRealTimers();
+      stopCounting();
+      for (const name of mocked) forgetDoMock(name);
+    }
+  }
 
   describe("An agent's Slack tab (CAN-9847)", () => {
     // The tab needs a DOM, but this file's other rows run in node; install
@@ -15915,6 +17456,11 @@ describe("A Bot's mode is stored and resolved in one place (CAN-10151)", () => {
 
   it("saves a custom Bot's own mode over IPC, refuses anything else and clears it with use default", async () => {
     const files = new Map<string, string>();
+    // CAN-10427: the Orchestrator's own mode, kept in preferences.
+    const orchestrator: { stored: BotMode | undefined; saves: BotMode[] } = {
+      stored: undefined,
+      saves: [],
+    };
     const route = createBotSettingsHandlers({
       isTrustedSender: () => true,
       isEnabled: () => true,
@@ -15935,6 +17481,14 @@ describe("A Bot's mode is stored and resolved in one place (CAN-10151)", () => {
       },
       readAlwaysAllow: () => Promise.resolve(false),
       setAlwaysAllow: () => Promise.resolve(),
+      orchestratorBotMode: {
+        read: () => Promise.resolve(orchestrator.stored),
+        save: (mode) => {
+          orchestrator.saves.push(mode);
+          orchestrator.stored = mode;
+          return Promise.resolve(mode);
+        },
+      },
     });
     const event = {} as IpcMainInvokeEvent;
     const save = (botId: string, botMode: unknown): Promise<unknown> =>
@@ -15964,10 +17518,31 @@ describe("A Bot's mode is stored and resolved in one place (CAN-10151)", () => {
       );
     }
     expect(files.get(BOT)).toBe(before);
-    // The Orchestrator has no settings file and so no mode of its own.
-    await expect(save(APP_ADVISOR_BOT_ID, 'autopilot')).rejects.toThrow(
-      'Invalid Bot settings request.',
-    );
+    // CAN-10427: the Orchestrator has its own mode too, kept outside any
+    // Bot settings file; saving it changes no other Bot.
+    await expect(save(APP_ADVISOR_BOT_ID, 'autopilot')).resolves.toEqual({
+      kind: 'botMode',
+      botMode: 'autopilot',
+    });
+    expect(orchestrator.stored).toBe('autopilot');
+    expect(files.get(BOT)).toBe(before);
+    expect(files.has(APP_ADVISOR_BOT_ID)).toBe(false);
+    // A mode only: its picker never sends "use default", and its stored
+    // mode is never cleared. Nothing is written for a refusal.
+    for (const value of [null, 'AUTOPILOT', 3, undefined]) {
+      await expect(save(APP_ADVISOR_BOT_ID, value)).rejects.toThrow(
+        /^Invalid Bot settings request\.$/,
+      );
+    }
+    expect(orchestrator.saves).toEqual(['autopilot']);
+    // Its other settings stay refused here, as before.
+    await expect(
+      route.save(event, {
+        botId: APP_ADVISOR_BOT_ID,
+        kind: 'workAtOnce',
+        workAtOnce: 2,
+      }),
+    ).rejects.toThrow(/^Invalid Bot settings request\.$/);
     // "Use default" removes it from the file.
     await expect(save(BOT, null)).resolves.toEqual({
       kind: 'botMode',
@@ -15999,7 +17574,10 @@ describe("A Bot's mode is stored and resolved in one place (CAN-10151)", () => {
 
   it("reads the stored values through main's own readers, at every call", async () => {
     const settings = new Map<string, string>();
-    const preferences: { value: unknown } = { value: undefined };
+    const preferences: { value: unknown; orchestrator: unknown } = {
+      value: undefined,
+      orchestrator: undefined,
+    };
     const readSettings = jest.fn((botId: BotId): Promise<unknown> => {
       const raw = settings.get(botId);
       if (raw === 'unreadable')
@@ -16045,7 +17623,10 @@ describe("A Bot's mode is stored and resolved in one place (CAN-10151)", () => {
         readPreferencesFile: (): Promise<unknown> =>
           preferences.value instanceof Error
             ? Promise.reject(preferences.value)
-            : Promise.resolve({ defaultBotMode: preferences.value }),
+            : Promise.resolve({
+                defaultBotMode: preferences.value,
+                appAdvisorBotMode: preferences.orchestrator,
+              }),
       }));
       jest.doMock('../../lib/canopy-cloud-account-store', () => ({
         getCanopyCloudCredentials: (): Promise<unknown> =>
@@ -16091,6 +17672,20 @@ describe("A Bot's mode is stored and resolved in one place (CAN-10151)", () => {
       await expect(read(APP_ADVISOR_BOT_ID, PERSONAL)).resolves.toMatchObject({
         source: 'personal-default',
       });
+      // CAN-10427: its own mode is in preferences, read at every call, and
+      // a garbled one reads as not set.
+      preferences.orchestrator = 'read-only';
+      await expect(read(APP_ADVISOR_BOT_ID, PERSONAL)).resolves.toEqual({
+        mode: 'read-only',
+        source: 'bot',
+        cappedByOrg: false,
+        orgMaxMode: null,
+      });
+      preferences.orchestrator = 'AUTOPILOT';
+      await expect(read(APP_ADVISOR_BOT_ID, PERSONAL)).resolves.toMatchObject({
+        mode: 'autopilot',
+        source: 'personal-default',
+      });
       expect(readSettings).not.toHaveBeenCalled();
       // Preferences that cannot be read leave the built-in default.
       preferences.value = new Error('Preferences could not be read.');
@@ -16110,6 +17705,15 @@ describe("A Bot's mode is stored and resolved in one place (CAN-10151)", () => {
         cappedByOrg: true,
         orgMaxMode: 'asks-first',
       });
+      // The organization's maximum caps the Orchestrator's own mode too.
+      preferences.orchestrator = 'autopilot';
+      await expect(read(APP_ADVISOR_BOT_ID, IN_ORG)).resolves.toEqual({
+        mode: 'asks-first',
+        source: 'bot',
+        cappedByOrg: true,
+        orgMaxMode: 'asks-first',
+      });
+      preferences.orchestrator = undefined;
       // A failed read, or no signed-in account, is an unknown policy: capped
       // at the built-in mode, never autopilot.
       org.config = new Error('offline');
@@ -16165,6 +17769,28 @@ describe("A Bot's mode is stored and resolved in one place (CAN-10151)", () => {
     expect(
       mergePreferenceUpdate(existing, { archiveOnMerge: true }, context),
     ).toMatchObject({ defaultBotMode: 'read-only' });
+    // CAN-10427: the Orchestrator's own mode is read the same way, and only
+    // main's internal write stores it: every caller-supplied save drops it,
+    // so a window, a paired computer or core.config.update never sets it.
+    expect(
+      normalizeDomainPreferences({ appAdvisorBotMode: 'asks-first' }),
+    ).toMatchObject({ appAdvisorBotMode: 'asks-first' });
+    for (const garbled of ['AUTOPILOT', 2, null, { mode: 'autopilot' }]) {
+      expect(
+        normalizeDomainPreferences({ appAdvisorBotMode: garbled }),
+      ).not.toHaveProperty('appAdvisorBotMode');
+    }
+    const { applyPreferenceSaveRules } =
+      await import('@canopy/protocol/canopy-core/core');
+    expect(
+      applyPreferenceSaveRules({
+        appAdvisorBotMode: 'autopilot',
+        archiveOnMerge: true,
+      }),
+    ).toEqual({
+      patch: { archiveOnMerge: true },
+      dropped: ['appAdvisorBotMode'],
+    });
   });
 });
 
@@ -16642,6 +18268,7 @@ describe('Bot modes: the streak card waits only while the intro card shows (CAN-
   let reactDom: typeof ReactDomClient;
   let introHost: typeof DesktopBotModeIntroHostModule;
   let introMarks: typeof BotModeIntroPendingModule;
+  let uiBots: typeof UiAppBots;
   let botMode: typeof DesktopBotModeModule;
   let botsClient: typeof DesktopBotsClientModule;
   let flagsStore: typeof FeatureFlagsStoreModule;
@@ -16673,6 +18300,7 @@ describe('Bot modes: the streak card waits only while the intro card shows (CAN-
       await import('../../../renderer/src/components/bots/DesktopBotModeIntroHost');
     introMarks =
       await import('../../../renderer/src/lib/bots/bot-mode-intro-pending');
+    uiBots = await import('@canopy/ui-app/bots');
     botMode = await import('../../../renderer/src/lib/bots/desktop-bot-mode');
     botsClient =
       await import('../../../renderer/src/lib/bots/desktop-bots-client');
@@ -16706,6 +18334,7 @@ describe('Bot modes: the streak card waits only while the intro card shows (CAN-
     reactDom = released();
     introHost = released();
     introMarks = released();
+    uiBots = released();
     botMode = released();
     botsClient = released();
     flagsStore = released();
@@ -16795,10 +18424,15 @@ describe('Bot modes: the streak card waits only while the intro card shows (CAN-
     });
     return { node, root };
   };
-  const introHostFor = (botId: string): ReactModule.ReactElement =>
+  /** The card's host in one chat's transcript (CAN-10414: per chat). */
+  const introHostFor = (
+    botId: string,
+    chatId = 'chat_primary',
+  ): ReactModule.ReactElement =>
     react.createElement(introHost.DesktopBotModeIntroHost, {
       botId,
       botName: 'Release',
+      chatId,
     });
   /**
    * The streak card's own gate: `DesktopBotModeNudge` offers nothing while
@@ -16893,6 +18527,151 @@ describe('Bot modes: the streak card waits only while the intro card shows (CAN-
     expect(gate.node.textContent).toBe('decides');
   });
 
+  it("lists a default-following Bot's mode preselected with no default row, writes nothing on Done, and turns Autopilot on with one button (CAN-10414)", async () => {
+    const changes: (string | null)[] = [];
+    let closed = 0;
+    const fallback = {
+      mode: 'decides-small-things',
+      source: 'personal-default',
+      cappedByOrg: false,
+      orgMaxMode: null,
+    } as const;
+    const dialog = await mount(
+      react.createElement(uiBots.BotModeDialog, {
+        botName: 'Release',
+        view: {
+          effective: fallback,
+          override: null,
+          max: null,
+          org: null,
+        },
+        loadFailed: false,
+        saving: false,
+        saveFailed: false,
+        onRetry: () => undefined,
+        onChange: (mode) => changes.push(mode),
+        onClose: () => {
+          closed += 1;
+        },
+      }),
+    );
+    const byId = <T extends Element>(id: string): T | null =>
+      document.body.querySelector<T>(`[data-testid="${id}"]`);
+    /** A mode's radio: the field's test id is on its input. */
+    const radio = (mode: string): HTMLInputElement | null => {
+      const field = byId<HTMLElement>(`bot-mode-${mode}`);
+      if (field === null) return null;
+      return field instanceof HTMLInputElement
+        ? field
+        : field.querySelector<HTMLInputElement>('input');
+    };
+    expect(byId('bot-mode-use-default')).toBeNull();
+    expect(radio('decides-small-things')?.checked).toBe(true);
+    expect(radio('asks-first')?.checked).toBe(false);
+
+    // Done without a change: closed, nothing written.
+    await react.act(async () => {
+      byId<HTMLButtonElement>('bot-mode-dialog-done')?.click();
+      await settle();
+    });
+    expect(closed).toBe(1);
+    expect(changes).toEqual([]);
+
+    // Autopilot asks first, with one button and Cancel; Cancel goes back.
+    await react.act(async () => {
+      radio('autopilot')?.click();
+      await settle();
+    });
+    expect(byId('bot-mode-autopilot-details')?.textContent).toContain(
+      'With Autopilot, this Bot handles these on its own:',
+    );
+    expect(byId('bot-mode-autopilot-confirm-input')).toBeNull();
+    expect(changes).toEqual([]);
+    await react.act(async () => {
+      byId<HTMLButtonElement>('bot-mode-autopilot-cancel')?.click();
+      await settle();
+    });
+    expect(byId('bot-mode-autopilot-details')).toBeNull();
+    expect(radio('decides-small-things')?.checked).toBe(true);
+    expect(changes).toEqual([]);
+
+    // Backing out by clicking the preselected row closes the step and
+    // writes nothing: the Bot keeps following the default.
+    await react.act(async () => {
+      radio('autopilot')?.click();
+      await settle();
+    });
+    expect(byId('bot-mode-autopilot-details')).not.toBeNull();
+    await react.act(async () => {
+      radio('decides-small-things')?.click();
+      await settle();
+    });
+    expect(byId('bot-mode-autopilot-details')).toBeNull();
+    expect(radio('decides-small-things')?.checked).toBe(true);
+    expect(changes).toEqual([]);
+
+    await react.act(async () => {
+      radio('autopilot')?.click();
+      await settle();
+    });
+    await react.act(async () => {
+      byId<HTMLButtonElement>('bot-mode-autopilot-confirm')?.click();
+      await settle();
+    });
+    expect(changes).toEqual(['autopilot']);
+
+    // Another mode is the Bot's own choice, so it is written.
+    await react.act(async () => {
+      radio('asks-first')?.click();
+      await settle();
+    });
+    expect(changes).toEqual(['autopilot', 'asks-first']);
+    react.act(() => dialog.root.unmount());
+  });
+
+  it('shows the tip only in the chat that recorded it, and its × ends it in every chat of the Bot (CAN-10414)', async () => {
+    const BOT = 'bot_01jabcdefghjkmnpqrstvwx014';
+    const first = await mount(introHostFor(BOT, 'chat_a'));
+    const gate = await mount(streakGate(BOT));
+    expect(introShown(first.node)).toBe(true);
+    expect(introMarks.botModeIntroOwedChat(BOT)).toBe('chat_a');
+    expect(gate.node.textContent).toBe('waits');
+
+    // Another chat of the Bot, open beside it: the tip is chat A's, so this
+    // one neither shows nor records it.
+    const other = await mount(introHostFor(BOT, 'chat_b'));
+    expect(introShown(other.node)).toBe(false);
+    expect(introMarks.botModeIntroOwedChat(BOT)).toBe('chat_a');
+
+    // Chat A's transcript remounts (a layout change): the owed tip is back
+    // there, and still not in chat B.
+    react.act(() => first.root.unmount());
+    expect(gate.node.textContent).toBe('decides');
+    const again = await mount(introHostFor(BOT, 'chat_a'));
+    expect(introShown(again.node)).toBe(true);
+    expect(gate.node.textContent).toBe('waits');
+
+    // The × ends it like Not now: gone here, owed nowhere, and no remount
+    // of either chat brings it back.
+    const close = again.node.querySelector<HTMLButtonElement>(
+      '[data-testid="bot-mode-intro-dismiss"]',
+    );
+    expect(close).not.toBeNull();
+    await react.act(async () => {
+      close?.click();
+      await settle();
+    });
+    expect(introShown(again.node)).toBe(false);
+    expect(introMarks.botModeIntroOwedChat(BOT)).toBeNull();
+    expect(gate.node.textContent).toBe('decides');
+    react.act(() => again.root.unmount());
+    react.act(() => other.root.unmount());
+    const laterA = await mount(introHostFor(BOT, 'chat_a'));
+    const laterB = await mount(introHostFor(BOT, 'chat_b'));
+    expect(introShown(laterA.node)).toBe(false);
+    expect(introShown(laterB.node)).toBe(false);
+  });
+
   it('keeps an unacted card through an organization read that fails once, so it shows again on the next good read', async () => {
     const BOT = 'bot_01jabcdefghjkmnpqrstvwx013';
     const ORG = 'org_bot_modes_r7';
@@ -16942,7 +18721,7 @@ describe('Bot modes: the streak card waits only while the intro card shows (CAN-
       });
       expect(introShown(intro.node)).toBe(true);
       expect(gate.node.textContent).toBe('waits');
-      expect(introMarks.isBotModeIntroOwed(BOT)).toBe(true);
+      expect(introMarks.botModeIntroOwedChat(BOT)).toBe('chat_primary');
     } finally {
       await react.act(async () => {
         contextStore.useWorkspaceContextStore.setState({ state: before.state });
@@ -17136,5 +18915,245 @@ describe("A Bot's trigger settings (CAN-10216)", () => {
     expect(await on.load(event, { botId: BOT })).toMatchObject({
       triggers: { webhook: null, github: null },
     });
+  });
+});
+
+describe("A Bot's Answer Telegram messages setting (CAN-10495)", () => {
+  // Bot settings' load and save route in main over the Bot's settings file
+  // as raw text, read and written by the production normalizer and writer.
+  const BOT = 'bot_01jabcdefghjkmnpqrstvwxyt2' as const;
+  const files = new Map<BotId, string>();
+  const read = (botId: BotId): ReturnType<typeof normalizeBotSettings> =>
+    normalizeBotSettings(
+      files.has(botId) ? JSON.parse(files.get(botId) ?? '') : undefined,
+    );
+  const write = (
+    botId: BotId,
+    patch: Parameters<typeof botSettingsForWrite>[1],
+  ): ReturnType<typeof normalizeBotSettings> => {
+    const next = botSettingsForWrite(files.get(botId) ?? null, patch);
+    files.set(botId, next.text);
+    return next.settings;
+  };
+  const route = (): ReturnType<typeof createBotSettingsHandlers> =>
+    createBotSettingsHandlers({
+      isTrustedSender: () => true,
+      isEnabled: () => true,
+      runtime: () => {
+        throw new Error('not used');
+      },
+      readInstructions: () => Promise.resolve({ content: '', revision: 'r0' }),
+      readSettings: (botId) => Promise.resolve(read(botId)),
+      updateSettings: (botId, patch) => Promise.resolve(write(botId, patch)),
+      // Triggers take their own path through the writer (CAN-10216).
+      isTriggersEnabled: () => true,
+      readAlwaysAllow: () => Promise.resolve(false),
+      setAlwaysAllow: () => Promise.resolve(),
+    });
+  // Production registers the route without readSettings or updateSettings,
+  // so its loads and saves go through the runtime. This one answers the
+  // version 7 operations as the core module does: params and results through
+  // their real wire schemas, the file through the real writer.
+  const getDefinition = BOT_QUERY_DEFINITIONS['core.bots.settings.get'];
+  const saveDefinition = BOT_INSTRUCTION_DEFINITIONS['core.bots.settings.save'];
+  const getResult = (raw: unknown): unknown => {
+    const settings = read(getDefinition.params.parse(raw).botId);
+    return getDefinition.result.parse({
+      instructions: { content: '', revision: 'r0' },
+      archiveRetentionDays: settings.archiveRetentionDays,
+      autoArchiveDays: settings.autoArchiveDays,
+      pluginSelections: settings.definition.pluginSelections,
+      workAtOnce: settings.workAtOnce,
+      botMode: settings.botMode,
+      botModeIntroSeenAt: settings.botModeIntroSeenAt,
+      resumeAfterUsageLimits: settings.resumeAfterUsageLimits,
+      triggers: settings.triggers,
+      answersTelegram: settings.answersTelegram,
+    });
+  };
+  const saveResult = (raw: unknown): unknown => {
+    const params = saveDefinition.params.parse(raw);
+    if (params.kind !== 'answersTelegram') throw new Error('not used');
+    try {
+      const saved = write(params.botId, {
+        answersTelegram: params.answersTelegram,
+      });
+      return saveDefinition.result.parse({
+        kind: 'answersTelegram',
+        answersTelegram: saved.answersTelegram,
+      });
+    } catch (error) {
+      if (!(error instanceof BotSettingsUnreadableError)) throw error;
+      return saveDefinition.result.parse({
+        kind: 'refused',
+        reason: 'settings_unreadable',
+      });
+    }
+  };
+  const productionRoute = (): ReturnType<typeof createBotSettingsHandlers> =>
+    createBotSettingsHandlers({
+      isTrustedSender: () => true,
+      isEnabled: () => true,
+      runtime: () =>
+        ({
+          query: (_name: string, raw: unknown) =>
+            Promise.resolve(getResult(raw)),
+          instruction: (_name: string, raw: unknown) =>
+            Promise.resolve(saveResult(raw)),
+        }) as unknown as ReturnType<
+          Parameters<typeof createBotSettingsHandlers>[0]['runtime']
+        >,
+      readAlwaysAllow: () => Promise.resolve(false),
+      setAlwaysAllow: () => Promise.resolve(),
+    });
+  const event = {} as IpcMainInvokeEvent;
+  const stored = (): unknown => JSON.parse(files.get(BOT) ?? '{}');
+  const answers = async (
+    on: ReturnType<typeof createBotSettingsHandlers>,
+  ): Promise<unknown> =>
+    ((await on.load(event, { botId: BOT })) as { answersTelegram?: unknown })
+      .answersTelegram;
+  const save = (
+    on: ReturnType<typeof createBotSettingsHandlers>,
+    value: unknown,
+  ): Promise<unknown> =>
+    on.save(event, {
+      botId: BOT,
+      kind: 'answersTelegram',
+      answersTelegram: value,
+    });
+
+  beforeEach(() => files.clear());
+
+  it('is off by default, stores only true, keeps it across a restart, and a repeat changes nothing', async () => {
+    const window1 = route();
+    expect(await answers(window1)).toBe(false);
+    await expect(save(window1, true)).resolves.toEqual({
+      kind: 'answersTelegram',
+      answersTelegram: true,
+    });
+    expect(stored()).toMatchObject({ answersTelegram: true });
+    const once = files.get(BOT);
+    await save(route(), true);
+    expect(files.get(BOT)).toBe(once);
+    expect(await answers(route())).toBe(true);
+    await expect(save(window1, false)).resolves.toEqual({
+      kind: 'answersTelegram',
+      answersTelegram: false,
+    });
+    expect(stored()).not.toHaveProperty('answersTelegram');
+    expect(await answers(route())).toBe(false);
+  });
+
+  it("keeps the setting through the other sections' saves, and turning it off keeps theirs", async () => {
+    const window1 = route();
+    const window2 = route();
+    await save(window1, true);
+    await window2.save(event, {
+      botId: BOT,
+      kind: 'workAtOnce',
+      workAtOnce: 2,
+    });
+    await window2.save(event, {
+      botId: BOT,
+      kind: 'resumeAfterUsageLimits',
+      resumeAfterUsageLimits: false,
+    });
+    await window2.save(event, {
+      botId: BOT,
+      kind: 'botMode',
+      botMode: 'asks-first',
+    });
+    await window2.save(event, {
+      botId: BOT,
+      kind: 'triggers',
+      change: { op: 'setUp', source: 'github' },
+    });
+    expect(stored()).toMatchObject({
+      workAtOnce: 2,
+      resumeAfterUsageLimits: false,
+      botMode: 'asks-first',
+      triggers: { version: 1 },
+      answersTelegram: true,
+    });
+    await save(window1, false);
+    expect(stored()).toMatchObject({
+      workAtOnce: 2,
+      resumeAfterUsageLimits: false,
+      botMode: 'asks-first',
+      triggers: { version: 1 },
+    });
+    expect(stored()).not.toHaveProperty('answersTelegram');
+  });
+
+  it('reads anything but true as off, so a file from an older desktop or a garbled value never answers', async () => {
+    const on = route();
+    // A settings file written before this setting existed, or rewritten by
+    // an older desktop that drops keys it does not know: off.
+    files.set(BOT, JSON.stringify({ version: 1, workAtOnce: 3 }));
+    expect(await answers(on)).toBe(false);
+    await on.save(event, { botId: BOT, kind: 'workAtOnce', workAtOnce: 2 });
+    expect(stored()).not.toHaveProperty('answersTelegram');
+    for (const garbled of ['true', 1, 'yes', {}, null, false]) {
+      files.set(BOT, JSON.stringify({ version: 1, answersTelegram: garbled }));
+      expect(await answers(on)).toBe(false);
+      // Another save writes the off value as absent, never as false.
+      await on.save(event, { botId: BOT, kind: 'workAtOnce', workAtOnce: 2 });
+      expect(stored()).not.toHaveProperty('answersTelegram');
+    }
+  });
+
+  it('refuses anything but a boolean, and the Orchestrator, writing nothing', async () => {
+    const on = route();
+    for (const bad of ['true', 1, null, undefined]) {
+      await expect(save(on, bad)).rejects.toThrow(
+        'Invalid Bot settings request.',
+      );
+    }
+    await expect(
+      on.save(event, {
+        botId: APP_ADVISOR_BOT_ID,
+        kind: 'answersTelegram',
+        answersTelegram: true,
+      }),
+    ).rejects.toThrow('Invalid Bot settings request.');
+    expect(files.size).toBe(0);
+  });
+
+  it('refuses a save over an unreadable settings file, leaving it as it was', async () => {
+    files.set(BOT, '{not valid json');
+    await expect(save(route(), true)).resolves.toEqual({
+      kind: 'refused',
+      reason: 'settings_unreadable',
+    });
+    expect(files.get(BOT)).toBe('{not valid json');
+  });
+
+  it('loads and saves it through the runtime as production does, on the version 7 contract', async () => {
+    const production = productionRoute();
+    expect(await answers(production)).toBe(false);
+    await expect(save(production, true)).resolves.toEqual({
+      kind: 'answersTelegram',
+      answersTelegram: true,
+    });
+    expect(stored()).toMatchObject({ answersTelegram: true });
+    expect(await answers(productionRoute())).toBe(true);
+    await expect(save(production, false)).resolves.toEqual({
+      kind: 'answersTelegram',
+      answersTelegram: false,
+    });
+    expect(stored()).not.toHaveProperty('answersTelegram');
+    // A version 6 get result, without the field, is off the contract.
+    const version6: Record<string, unknown> = {
+      ...getDefinition.result.parse(getResult({ botId: BOT })),
+    };
+    delete version6.answersTelegram;
+    expect(getDefinition.result.safeParse(version6).success).toBe(false);
+    files.set(BOT, '{not valid json');
+    await expect(save(production, true)).resolves.toEqual({
+      kind: 'refused',
+      reason: 'settings_unreadable',
+    });
+    expect(files.get(BOT)).toBe('{not valid json');
   });
 });

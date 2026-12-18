@@ -1095,6 +1095,8 @@ function pairedScopeCapabilities(
 function desktopVoiceClients(
   voiceCall: VoiceCallApi,
 ): Pick<CanopyClient, 'voiceFeatures' | 'voiceMode'> {
+  /** Availability reads started; a newer one stops an older one's retries. */
+  let availabilityReads = 0;
   const voiceFeatures = createDesktopVoiceFeatures({
     api: window.api.voice,
     // The paid cloud voice: its availability from main, and an owner-less
@@ -1102,17 +1104,46 @@ function desktopVoiceClients(
     cloudSpeech: {
       api: {
         status: async () => {
-          const reply = await window.canopyCore.invoke({
-            kind: 'request',
-            method: 'core.voice.speech.availability.get',
-            params: {},
-          });
-          if (!reply.ok) throw new Error(reply.error.message);
-          return VoiceSpeechAvailabilitySchema.parse(reply.value);
+          // The daemon asks for the same request again while its sign-in is
+          // still settling (CAN-9909): ask again every 5 s for a minute
+          // rather than leave the tab unavailable until an account change.
+          const read = (availabilityReads += 1);
+          for (let attempt = 1; ; attempt += 1) {
+            const reply = await window.canopyCore.invoke({
+              kind: 'request',
+              method: 'core.voice.speech.availability.get',
+              params: {},
+            });
+            if (reply.ok)
+              return VoiceSpeechAvailabilitySchema.parse(reply.value);
+            if (
+              reply.error.retry.kind !== 'same_request' ||
+              attempt >= 12 ||
+              read !== availabilityReads
+            )
+              throw new Error(reply.error.message);
+            await new Promise((resolve) => setTimeout(resolve, 5_000));
+          }
         },
       },
       loadCredits: () => window.api.loadNativeAiCreditsAvailability(),
-      subscribe: subscribeAiCreditsAvailabilityInvalidation,
+      // Sign-in changes made in main (an Orchestrator sign-out, for one)
+      // arrive on their own event, beside the window's.
+      subscribe: (listener) => {
+        const stopCredits =
+          subscribeAiCreditsAvailabilityInvalidation(listener);
+        window.addEventListener(
+          CANOPY_CLOUD_MAIN_PROCESS_ACCOUNT_CHANGED_EVENT,
+          listener,
+        );
+        return (): void => {
+          stopCredits();
+          window.removeEventListener(
+            CANOPY_CLOUD_MAIN_PROCESS_ACCOUNT_CHANGED_EVENT,
+            listener,
+          );
+        };
+      },
     },
     voiceCall,
     loadPreferences: () => window.api.loadPreferences(),

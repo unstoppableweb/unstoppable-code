@@ -1,5 +1,6 @@
 import {
   CORE_MODEL_HARNESS_ASSIGNMENTS_INSTRUCTION_DEFINITIONS,
+  CORE_MODEL_HARNESS_ASSIGNMENTS_QUERY_DEFINITIONS,
   CORE_MODEL_HARNESS_ASSIGNMENTS_STREAM_DEFINITIONS,
   type CanopyErrorKind,
   type CoreModelHarness,
@@ -33,6 +34,9 @@ import {
 // execution-engine). A change runs the policy and the overrides
 // compare-and-swap together under this module's queue; when another writer
 // (the desktop CLI) changed the file in between, it reads again, three times.
+// `core.model.harnessAssignments.overrides.get` answers the saved overrides
+// alone, for a caller that runs the policy over its own catalog (the desktop
+// CLI, CAN-4706); it never needs a published catalog.
 // ---------------------------------------------------------------------------
 
 /** The policy's refusal codes (execution-engine `ModelHarnessPolicyError`). */
@@ -242,12 +246,24 @@ export function createCoreModelHarnessAssignmentsModule(options: {
     name: 'core.model.harnessAssignments',
     plane: 'core',
     definitions: {
-      queries: {},
+      queries: CORE_MODEL_HARNESS_ASSIGNMENTS_QUERY_DEFINITIONS,
       instructions: CORE_MODEL_HARNESS_ASSIGNMENTS_INSTRUCTION_DEFINITIONS,
       streams: CORE_MODEL_HARNESS_ASSIGNMENTS_STREAM_DEFINITIONS,
     },
     handlers: {
-      queries: {},
+      queries: {
+        // A newer-version file reads as none, as the ready state reads it.
+        'core.model.harnessAssignments.overrides.get': async () => {
+          try {
+            const saved = await store.get();
+            return {
+              overrides: saved.state === 'ok' ? { ...saved.overrides } : {},
+            };
+          } catch (error) {
+            throw refusal(error);
+          }
+        },
+      },
       instructions: {
         'core.model.harnessAssignments.set': ({ modelId, harness }) =>
           change({ modelId, harness, reset: false }),

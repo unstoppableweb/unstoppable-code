@@ -31,6 +31,7 @@ import { claudeTerminalTurnStates } from '../lib/terminal-driven-chat';
 import { isInputLedger } from '@canopy/desktop-shared/chat-input-delivery';
 import {
   matchesUsageResumeBinding,
+  restartRegistryCurrent,
   restartResumeCurrent,
   type RestartResumeInterruption,
   USAGE_RESUME_INELIGIBLE,
@@ -1249,7 +1250,16 @@ export async function handleResumeUsageLimitedChats(
       // reports busy. An unbound account-change, sign-in or Remote Control
       // resume is refused before any read, and the notice keeps asking for
       // a message.
-      const botResume = isBotProjectId(dispatchTarget.projectId);
+      // CAN-10390 R1/R5: a restart's Continue also goes to a chat in a task
+      // a Bot created, read now; it then sends as a Bot chat's does.
+      const restartTaskBot =
+        restart && !isBotProjectId(dispatchTarget.projectId)
+          ? await (
+              await import('../bots/bot-work-limit')
+            ).restartChatBotProjectId(dispatchTarget)
+          : null;
+      const botResume =
+        isBotProjectId(dispatchTarget.projectId) || restartTaskBot !== null;
       // A restart's Continue starts now or is dropped, as a usage check's.
       const scheduledBotResume =
         botResume && (scheduled?.gate !== undefined || restart !== undefined);
@@ -1258,6 +1268,11 @@ export async function handleResumeUsageLimitedChats(
       let admittedAtClick: ReadonlySet<string> | undefined;
       // CAN-10059 C2: a restart's Continue is only ever a Bot chat's.
       if (restart && !botResume) throw new Error(USAGE_RESUME_INELIGIBLE);
+      // R5: the task's Bot is still available.
+      if (restartTaskBot !== null)
+        await (
+          await import('../bots/bot-home')
+        ).assertBotTurnHomeAvailable(restartTaskBot);
       if (botResume) {
         if (
           (requestedInterruption === undefined && !scheduledBotResume) ||
@@ -1461,7 +1476,14 @@ export async function handleResumeUsageLimitedChats(
             dispatchTarget,
             (registry, current) =>
               restart
-                ? restartResumeCurrent(restart, current)
+                ? restartResumeCurrent(restart, current) &&
+                  // CAN-10390 R4: a task chat's restart acts only on the
+                  // Home offer of this same interruption.
+                  (restartTaskBot === null ||
+                    restartRegistryCurrent(
+                      restart,
+                      findUsageResumeEntry(registry, target),
+                    ))
                 : matchesUsageResumeBinding(
                     gatedResume?.interruption,
                     usageResumeBinding(findUsageResumeEntry(registry, target)),
@@ -1596,8 +1618,9 @@ export async function handleResumeUsageLimitedChats(
       }
     },
     clearRegistryAndBanner: async (target, resumeStartedAt) => {
-      // A restart leaves a usage record or banner on the chat alone.
-      if (restart) return;
+      // A Bot chat's restart leaves a usage record or banner alone; a Bot
+      // task's clears the Home offer it acted on (CAN-10390 R4).
+      if (restart && isBotProjectId(target.projectId)) return;
       // A successful `Continue` dispatch must always count as resumed, even
       // if this best-effort cleanup fails (e.g. a readChatTabsFile/
       // writeChatTabsFile I/O error). Letting a cleanup failure propagate
@@ -2199,6 +2222,10 @@ function configureUsageLimitResumeQueue(
     readInterrupted: (): Promise<UsageLimitedChatEntry[]> =>
       readUsageLimitedChats(true),
     readStatus: getAccountProxyStatus,
+    pinnedAuthIndex: async (entry): Promise<string | null> => {
+      const { chatPins } = await import('../account-proxy/chat-pins-lazy');
+      return chatPins().accountProxyChatPinnedAuthIndex(entry);
+    },
     readPipelines: (): Promise<AccountProxyPipelineInterruption[]> => {
       const lookupWorkspace = createResumeWorkspaceLookup();
       return readAccountProxyPipelineInterruptions(

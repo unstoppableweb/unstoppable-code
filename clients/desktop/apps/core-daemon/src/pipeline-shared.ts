@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { saveCreatedPipelineLink } from '@canopy/core-runtime/node/pipeline/daemon';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
@@ -21,6 +21,9 @@ import {
   PipelineCuratedSummarySchema,
   PipelineSharedDetailSchema,
   PipelineSharedGetParamsSchema,
+  type PipelineSharedDetail,
+  type PipelineSharedInstallPinResolveResult,
+  type PipelineSharedInstallPinVerifyResult,
   isUnknownKeyedWriteOutcome,
   PIPELINE_GRANTS,
   PIPELINE_PROJECT_GRANTS,
@@ -30,8 +33,11 @@ import {
   type CanopyErrorKind,
 } from '@canopy/protocol/canopy-core';
 import {
+  canonicalizePipelinePackageManifest,
   PIPELINE_PACKAGE_CLIENT_VERSION,
   PIPELINE_PACKAGE_VERSION_HEADER,
+  validatePipelinePackageManifest,
+  type PipelinePackageManifestV1,
 } from '@canopy/protocol/pipelines';
 import { readCuratedPipelineListResponse } from '@canopy/protocol/pipeline-catalog';
 
@@ -55,6 +61,13 @@ export interface DaemonCloudShareFamily {
   resource: 'pipelines' | 'automations';
   code: 'core.pipeline.shared' | 'core.automation.shared';
   service: 'workflow' | 'automation';
+  /** An unbranded catalog under `/api/v1/`, read in place of the resource. */
+  catalog?: 'curated-automations';
+  /**
+   * CAN-9910: the resource's package API, unbranded under `/api/v1/`
+   * (`/api/v1/pipelines/{id}/package`), with the resource's own semantics.
+   */
+  packageApi?: true;
 }
 const PIPELINES: DaemonCloudShareFamily = {
   resource: 'pipelines',
@@ -86,6 +99,22 @@ function unavailable(
     ...(networkFailure && { details: { networkFailure: true } }),
     retry: { kind: 'never' },
   });
+}
+
+/** A failure main would answer from a cached page: no answer, or a 5xx. */
+function outage(error: unknown): boolean {
+  if (!(error instanceof CanopyOperationError)) return false;
+  const { kind, details } = error.payload;
+  // A hosted status decides first, as main's classifier reads it (a 429 is
+  // `unavailable` here but never an outage there).
+  if (
+    details !== null &&
+    typeof details === 'object' &&
+    !Array.isArray(details) &&
+    typeof details.httpStatus === 'number'
+  )
+    return details.httpStatus >= 500;
+  return kind === 'unavailable';
 }
 
 async function readJson(response: Response): Promise<unknown> {
@@ -281,12 +310,83 @@ export function createDaemonCloudShareTransport(
 ): DaemonCloudShareTransport {
   const auth = createCloudAccountAuthorizationPort(authority);
   const base =
-    cloud.baseUrl + '/api/v1/' + cloud.apiNamespace + '/' + family.resource;
+    cloud.baseUrl +
+    '/api/v1/' +
+    (family.catalog ??
+      (family.packageApi ? '' : cloud.apiNamespace + '/') + family.resource);
   // The daemon keeps no pages. Electron main keeps each lane's page and ETag
   // keyed by account and context, and sends the ETag back as `ifNoneMatch`;
   // a 304 is only trusted after the server authorized this generation.
 
   async function send(
+    ctx: CanopyHandlerContext,
+    generation: number,
+    path: string,
+    opts: RequestOptions = {},
+  ): Promise<SendResult> {
+    if (!family.catalog) return retrying(ctx, generation, path, opts);
+    // CAN-9910: main answers a catalog outage from its cached page, so a
+    // catalog result, and every failure main would treat as an outage,
+    // first passes one snapshot of the credential it was read under.
+    let result: SendResult;
+    try {
+      result = await retrying(ctx, generation, path, opts);
+    } catch (error) {
+      if (outage(error)) await fence(ctx, generation, 'failure');
+      throw error;
+    }
+    await fence(ctx, generation, 'result');
+    return result;
+  }
+
+  /**
+   * One authority snapshot (its pending refusal included, as bot sharing
+   * reads it): a refused, expired, moved or rotated credential is the typed
+   * refusal. Unreadable custody fails a result as an outage and
+   * leaves a failure as it was.
+   */
+  async function fence(
+    ctx: CanopyHandlerContext,
+    generation: number,
+    stage: 'before' | 'result' | 'failure',
+  ): Promise<void> {
+    // The authorization port's epoch-checked snapshot first.
+    const current = await auth.current().catch((error: unknown) => {
+      if (
+        error instanceof CloudAccountAuthorizationError &&
+        (error.reason === 'signed-out' ||
+          error.reason === 'session-expired' ||
+          error.reason === 'stale-lease')
+      )
+        throw mismatch(family, error.reason);
+      if (stage !== 'failure') throw unavailable(family);
+      return null;
+    });
+    if (current === null) return;
+    if (current.kind !== 'ok') {
+      if (stage !== 'failure') throw unavailable(family);
+      return;
+    }
+    if (current.sessionExpired) throw mismatch(family, 'session-expired');
+    if (
+      current.credentialGeneration !== generation ||
+      current.accountId !== ctx.metadata.expectedCloudAccountId
+    )
+      throw mismatch(family);
+    // Then the refusal the authority holds but has not made durable yet,
+    // which must describe the same credential: a snapshot that moved in
+    // between is refused too.
+    const held = await authority.read();
+    if (
+      held.kind !== 'ok' ||
+      held.credentialRefused === true ||
+      held.credentialGeneration !== current.credentialGeneration ||
+      held.record?.accountId !== current.accountId
+    )
+      throw mismatch(family);
+  }
+
+  async function retrying(
     ctx: CanopyHandlerContext,
     generation: number,
     path: string,
@@ -360,6 +460,10 @@ export function createDaemonCloudShareTransport(
     const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(15000)]);
     try {
       if (lease.accountId !== expected) throw mismatch(family);
+      // CAN-9910: a catalog read sends nothing while the authority holds a
+      // refusal of this credential, one not yet durable included (as bot
+      // sharing reads it), or has moved off it.
+      if (family.catalog) await fence(ctx, generation, 'before');
       try {
         lease.apply(headers);
       } catch (error) {
@@ -403,6 +507,18 @@ export function createDaemonCloudShareTransport(
       // keeps the refusal's kind and status only: no server text or details
       // are tied to an account the checks below could not fence.
       const superseded = (error: unknown): null => {
+        // CAN-9910: a catalog success whose credential was refused while
+        // this check ran is that refusal, never an outage main's cached
+        // page would answer.
+        if (
+          response.ok &&
+          family.catalog &&
+          error instanceof CloudAccountAuthorizationError &&
+          (error.reason === 'signed-out' ||
+            error.reason === 'session-expired' ||
+            error.reason === 'stale-lease')
+        )
+          throw mismatch(family, error.reason);
         if (
           response.ok ||
           !(error instanceof CloudAccountAuthorizationError) ||
@@ -418,18 +534,46 @@ export function createDaemonCloudShareTransport(
         // A 401 is still recorded below; the authority fences its generation.
         if (response.status === 304) throw unavailable(family);
       } else {
+        // Unreadable custody is an outage. A catalog read's received 4xx
+        // keeps its kind and status only, since the account could not be
+        // fenced, and a 401 is still recorded for its generation.
+        if (current.kind !== 'ok') {
+          if (
+            family.catalog &&
+            !response.ok &&
+            response.status < 500 &&
+            response.status !== 304
+          ) {
+            if (response.status === 401)
+              await authority
+                .recordCredentialRejected(generation, 'rejected', probe)
+                .catch(() => undefined);
+            throw failure(family, response, body, true);
+          }
+          throw unavailable(family);
+        }
         if (
-          current.kind !== 'ok' ||
           current.credentialGeneration !== generation ||
           current.accountId !== expected
         )
-          throw unavailable(family);
+          // A catalog read's credential moved under it: refused, not an
+          // outage (CAN-9910).
+          throw family.catalog ? mismatch(family) : unavailable(family);
         // CAN-9910: a refusal received for this same account and credential
         // stays a refusal even if another request just marked the session
         // expired; only a success needs the session still live.
         if (current.sessionExpired) {
-          if (!response.ok && response.status !== 304)
+          // A catalog read's known expiry wins over a server failure, which
+          // main would answer from its cached page.
+          if (
+            !response.ok &&
+            response.status !== 304 &&
+            !(family.catalog && response.status >= 500)
+          )
             throw failure(family, response, body);
+          // A catalog read is never answered from main's cached page once
+          // its session expired: main sees the expiry, not an outage.
+          if (family.catalog) throw mismatch(family, 'session-expired');
           throw unavailable(family);
         }
       }
@@ -525,13 +669,23 @@ export function createDaemonPipelineSharedModule(
     cloud,
     PIPELINES,
   );
-  async function readDetail(
+  const packages = createDaemonCloudShareTransport(services, cloud, {
+    ...PIPELINES,
+    packageApi: true,
+  });
+  function readDetail(
     ctx: CanopyHandlerContext,
     credentialGeneration: number,
     remoteId: string,
   ): Promise<unknown> {
-    const read = (version: number): Promise<unknown> =>
-      fresh(ctx, credentialGeneration, '/' + remoteId, { version });
+    return readVersioned((version) =>
+      fresh(ctx, credentialGeneration, '/' + remoteId, { version }),
+    );
+  }
+  /** One read under the package client version, or the older one it names. */
+  async function readVersioned(
+    read: (version: number) => Promise<unknown>,
+  ): Promise<unknown> {
     let body: unknown;
     try {
       body = await read(PIPELINE_PACKAGE_CLIENT_VERSION);
@@ -558,6 +712,79 @@ export function createDaemonPipelineSharedModule(
       body = await read(required);
     }
     return body;
+  }
+  /*
+   * CAN-9910: a schedule's pin of a shared workflow. The detail decides the
+   * pin; a package pin is checked against the manifest the cloud serves for
+   * it (its digest recomputed, its workflow hash compared). The blobs are not
+   * read here: the run that uses the package downloads and checks them.
+   */
+  async function readPinTarget(
+    ctx: CanopyHandlerContext,
+    credentialGeneration: number,
+    remoteId: string,
+  ): Promise<{
+    detail: PipelineSharedDetail;
+    target: { name: string; owner?: PipelineSharedDetail['owner'] };
+    pipelineContentHash: string;
+    distributionMode: 'package' | 'definition_only';
+  }> {
+    const detail = parse(
+      PipelineSharedDetailSchema,
+      await readDetail(ctx, credentialGeneration, remoteId),
+    );
+    // A pin names this workflow only: another workflow's detail is invalid.
+    // Cloud answers a UUID in its canonical lowercase form.
+    if (detail.id.toLowerCase() !== remoteId.toLowerCase())
+      throw new CanopyOperationError({
+        kind: 'internal',
+        code: 'core.pipeline.shared.failed',
+        message: 'The workflow service returned an invalid response.',
+        retry: { kind: 'never' },
+        details: { invalidCloudResult: true },
+      });
+    return {
+      detail,
+      target: {
+        name: detail.name,
+        ...(detail.owner !== undefined && { owner: detail.owner }),
+      },
+      pipelineContentHash: createHash('sha256')
+        .update(detail.rawPipeline)
+        .digest('hex'),
+      distributionMode: detail.distributionMode ?? 'definition_only',
+    };
+  }
+  async function packageServesPin(
+    ctx: CanopyHandlerContext,
+    credentialGeneration: number,
+    remoteId: string,
+    packageDigest: string,
+    pipelineContentHash: string,
+  ): Promise<boolean> {
+    const query = new URLSearchParams({ expectedPackageDigest: packageDigest });
+    const body = await readVersioned((version) =>
+      packages.fresh(
+        ctx,
+        credentialGeneration,
+        '/' + remoteId + '/package?' + query.toString(),
+        { version },
+      ),
+    );
+    if (typeof body !== 'object' || body === null) return false;
+    const { digest, manifest } = body as Record<string, unknown>;
+    if (digest !== packageDigest) return false;
+    if (!validatePipelinePackageManifest(manifest).ok) return false;
+    const valid = manifest as PipelinePackageManifestV1;
+    const computed =
+      'pp:v1:' +
+      createHash('sha256')
+        .update(canonicalizePipelinePackageManifest(valid))
+        .digest('base64url');
+    return (
+      computed === packageDigest &&
+      valid.pipelineContentHash === pipelineContentHash
+    );
   }
   return defineRuntimeModule({
     name: 'core.pipeline.shared',
@@ -641,6 +868,60 @@ export function createDaemonPipelineSharedModule(
         ) => {
           const body = await readDetail(ctx, credentialGeneration, remoteId);
           return parse(PipelineSharedDetailSchema, body);
+        },
+        'core.pipeline.installPin.resolve': async (
+          { remoteId, credentialGeneration },
+          ctx,
+        ): Promise<PipelineSharedInstallPinResolveResult> => {
+          const { detail, target, pipelineContentHash, distributionMode } =
+            await readPinTarget(ctx, credentialGeneration, remoteId);
+          if (distributionMode !== 'package')
+            return {
+              status: 'pinned',
+              ...target,
+              installPin: { pipelineContentHash, distributionMode },
+              rawPipeline: detail.rawPipeline,
+            };
+          const packageDigest = detail.package?.digest;
+          if (!packageDigest) return { status: 'unpinnable', ...target };
+          return {
+            status: 'pinned',
+            ...target,
+            installPin: {
+              pipelineContentHash,
+              distributionMode,
+              packageDigest,
+            },
+            rawPipeline: detail.rawPipeline,
+          };
+        },
+        'core.pipeline.installPin.verify': async (
+          { remoteId, installPin, credentialGeneration },
+          ctx,
+        ): Promise<PipelineSharedInstallPinVerifyResult> => {
+          const { detail, target, pipelineContentHash, distributionMode } =
+            await readPinTarget(ctx, credentialGeneration, remoteId);
+          if (
+            pipelineContentHash !== installPin.pipelineContentHash ||
+            distributionMode !== installPin.distributionMode ||
+            detail.package?.digest !== installPin.packageDigest
+          )
+            return { status: 'mismatch', ...target };
+          if (installPin.distributionMode === 'package') {
+            if (!installPin.packageDigest)
+              return { status: 'unverifiable', ...target };
+            if (
+              !(await packageServesPin(
+                ctx,
+                credentialGeneration,
+                remoteId,
+                installPin.packageDigest,
+                pipelineContentHash,
+              ))
+            )
+              return { status: 'packageMismatch', ...target };
+          }
+          return { status: 'verified', ...target, installPin };
         },
       },
       instructions: {

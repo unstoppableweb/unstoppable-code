@@ -4,13 +4,9 @@
  * installer (CAN-9774) and Bot settings behind `import-shared-bot.ts`.
  * Loaded on first use, off the startup path.
  */
-import { readFile } from 'node:fs/promises';
+import { createFilePendingImportStore } from '@canopy/core-runtime/node/bots';
 import { checkSharedBotDocumentInstallable } from '@canopy/pipeline-interop/shared-bot-installable';
-import {
-  APP_ADVISOR_BOT_ID,
-  isBotId,
-  type BotId,
-} from '@canopy/protocol/chat-targets';
+import { APP_ADVISOR_BOT_ID, type BotId } from '@canopy/protocol/chat-targets';
 import type { SharedBotSource } from '@canopy/protocol/bots/share-desktop';
 import { CanopyCloudClientError } from '../../canopy-cloud/client';
 import { readPersonCredential } from '../../canopy-cloud/person-credential';
@@ -19,7 +15,6 @@ import { reportShareHandoffEvent } from '../../canopy-cloud/share-handoff-events
 import { withCanopyCloudAccountFence } from '../../lib/canopy-cloud-account-store';
 import { writeStoreFileDurably } from '../../lib/durable-store-write';
 import { getBotImportsPendingFilePath } from '../../lib/paths';
-import { isErrnoException, isRecord } from '../../lib/type-guards';
 import { readBotSettingsForArchive, updateBotSettings } from '../bot-settings';
 import { isBotsExperimentEnabled } from '../gate';
 import type {
@@ -37,8 +32,6 @@ import { botShareClient } from './bot-share-client';
 import {
   createSharedBotImporter,
   type FetchedSharedBot,
-  type ImportReceipt,
-  type PendingImport,
   type PendingImportStore,
   type SharedBotImportDependencies,
   type SharedBotImporter,
@@ -231,183 +224,11 @@ export async function fetchSharedBot(
   };
 }
 
-/**
- * A record this version can't read is dropped: the next Add starts over.
- * Rule W′: a record from before the content baseline (it carries only the
- * per-process `instructionsRevision`) resumes with no baseline, so the next
- * Add reads one now and writes the shared instructions; it never skips them.
- */
-function readPendingImport(value: unknown): PendingImport | null {
-  if (!isRecord(value)) return null;
-  const {
-    importKey,
-    attempt,
-    contentHash,
-    accountDigest,
-    botId,
-    provenanceChecked,
-    instructionsBaseline = null,
-    instructionsSaved,
-  } = value;
-  if (
-    typeof importKey !== 'string' ||
-    typeof attempt !== 'number' ||
-    !Number.isInteger(attempt) ||
-    attempt < 1 ||
-    typeof contentHash !== 'string' ||
-    typeof accountDigest !== 'string' ||
-    typeof provenanceChecked !== 'boolean' ||
-    (instructionsBaseline !== null &&
-      typeof instructionsBaseline !== 'string') ||
-    typeof instructionsSaved !== 'boolean' ||
-    (botId !== null && (typeof botId !== 'string' || !isBotId(botId)))
-  )
-    return null;
-  return {
-    importKey,
-    attempt,
-    contentHash,
-    accountDigest,
-    botId,
-    provenanceChecked,
-    instructionsBaseline,
-    instructionsSaved,
-  };
-}
-
-/**
- * CAN-9652 Rule R: receipts are kept seven days, at most the newest 256, the
- * same bounds as the Bot registry's own create receipts. A lost reply is
- * replayed by its caller within seconds or minutes; a week of Adds is far
- * fewer than 256.
- */
-const RECEIPT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
-const MAX_RECEIPTS = 256;
-
-interface StoredReceipt extends ImportReceipt {
-  readonly finishedAt: string;
-}
-
-interface PendingFile {
-  readonly imports: Record<string, PendingImport>;
-  /** By request key; a Map, so no key reaches an object prototype. */
-  readonly receipts: Map<string, StoredReceipt>;
-}
-
-function readReceipt(value: unknown): StoredReceipt | null {
-  if (!isRecord(value)) return null;
-  const { botId, accountDigest, shareKey, finishedAt } = value;
-  if (
-    typeof botId !== 'string' ||
-    !isBotId(botId) ||
-    typeof accountDigest !== 'string' ||
-    typeof shareKey !== 'string' ||
-    typeof finishedAt !== 'string' ||
-    Number.isNaN(Date.parse(finishedAt))
-  )
-    return null;
-  return { botId, accountDigest, shareKey, finishedAt };
-}
-
-/** Rule R: drops receipts past their age, then all but the newest 256. */
-function liveReceipts(
-  receipts: ReadonlyMap<string, StoredReceipt>,
-  now: number,
-): Map<string, StoredReceipt> {
-  return new Map(
-    [...receipts]
-      .filter(
-        ([, receipt]) =>
-          now - Date.parse(receipt.finishedAt) < RECEIPT_MAX_AGE_MS,
-      )
-      .sort(
-        ([, a], [, b]) => Date.parse(b.finishedAt) - Date.parse(a.finishedAt),
-      )
-      .slice(0, MAX_RECEIPTS),
-  );
-}
-
-async function readPendingFile(): Promise<PendingFile> {
-  let raw: unknown;
-  try {
-    raw = JSON.parse(await readFile(getBotImportsPendingFilePath(), 'utf8'));
-  } catch (error) {
-    if (isErrnoException(error) && error.code === 'ENOENT')
-      return { imports: {}, receipts: new Map() };
-    // An unreadable file must not block every later Add. The file is
-    // written atomically, so only outside damage makes it unparsable.
-    if (error instanceof SyntaxError)
-      return { imports: {}, receipts: new Map() };
-    throw error;
-  }
-  const imports: Record<string, PendingImport> = {};
-  const receipts = new Map<string, StoredReceipt>();
-  if (isRecord(raw) && isRecord(raw.imports))
-    for (const [shareKey, value] of Object.entries(raw.imports)) {
-      const pending = readPendingImport(value);
-      if (pending !== null) imports[shareKey] = pending;
-    }
-  if (isRecord(raw) && isRecord(raw.receipts))
-    for (const [requestKey, value] of Object.entries(raw.receipts)) {
-      const receipt = readReceipt(value);
-      if (receipt !== null) receipts.set(requestKey, receipt);
-    }
-  return { imports, receipts: liveReceipts(receipts, Date.now()) };
-}
-
-/** One writer: each change reads, edits and installs the file in turn. */
-let pendingWrites: Promise<unknown> = Promise.resolve();
-function changePendingImports(
-  edit: (file: PendingFile) => void,
-): Promise<void> {
-  const run = async (): Promise<void> => {
-    const file = await readPendingFile();
-    edit(file);
-    await writeStoreFileDurably(
-      getBotImportsPendingFilePath(),
-      `${JSON.stringify(
-        {
-          version: 1,
-          imports: file.imports,
-          receipts: Object.fromEntries(liveReceipts(file.receipts, Date.now())),
-        },
-        null,
-        2,
-      )}\n`,
-      // Owner-only, as storage-ownership.yaml declares for this store.
-      { mode: 0o600 },
-    );
-  };
-  const next = pendingWrites.then(run, run);
-  pendingWrites = next.catch(() => undefined);
-  return next;
-}
-
-const pendingImports: PendingImportStore = {
-  get: async (shareKey) => (await readPendingFile()).imports[shareKey] ?? null,
-  put: (shareKey, pending) =>
-    changePendingImports(({ imports }) => {
-      imports[shareKey] = pending;
-    }),
-  remove: (shareKey) =>
-    changePendingImports(({ imports }) => {
-      delete imports[shareKey];
-    }),
-  receipt: async (requestKey) => {
-    const receipt = (await readPendingFile()).receipts.get(requestKey);
-    if (receipt === undefined) return null;
-    const { botId, accountDigest, shareKey } = receipt;
-    return { botId, accountDigest, shareKey };
-  },
-  finish: (shareKey, requestKey, receipt) =>
-    changePendingImports(({ imports, receipts }) => {
-      delete imports[shareKey];
-      receipts.set(requestKey, {
-        ...receipt,
-        finishedAt: new Date().toISOString(),
-      });
-    }),
-};
+/** Rule P/R: `bot-imports-pending.json`, owner-only, one writer. */
+const pendingImports = createFilePendingImportStore({
+  filePath: getBotImportsPendingFilePath,
+  writeAtomically: writeStoreFileDurably,
+}) satisfies PendingImportStore;
 
 /**
  * Rule P: an archived Bot is not resumed. Its writes would throw, so the

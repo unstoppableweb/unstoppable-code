@@ -2,7 +2,6 @@ import { resolveTabDefaults } from '../defaults';
 import { type ChatTab, type WorktreeChatState } from '../types';
 import { fromPersistedTab, relabelFileTabs } from '../persisted-tabs';
 import { buildHandoffConversationText } from '../messages';
-import { type Descendant } from 'slate';
 import {
   PIPELINE_EDITOR_PROJECT_ID,
   type PersistedChatTab,
@@ -10,6 +9,7 @@ import {
 import type { StateCreator } from 'zustand';
 import type { ChatState, ChatArchiveSlice } from '../state';
 import { chatBackendFor } from '../backend';
+import { sessionHandoffDraft } from '../handoff-draft';
 import { CHAT_AUTO_ARCHIVE_FAILED_TITLE } from '../revisioned-copy';
 import { HandoffModelUnavailableError } from '@/lib/handoff-model-repair';
 import {
@@ -175,19 +175,9 @@ export const createArchiveSlice: StateCreator<
       return;
     }
 
-    const handoffDraft = `[SESSION HANDOFF]
-
-This is a continuation of a previous chat session. Below is a summary of what was discussed. Use this context to continue seamlessly.
-
----
-${trimmedSummary}
----`;
-    // Prefill the composer draft (a Slate `Descendant[]`) for the user to
-    // review/edit before sending, rather than auto-sending.
-    const draft: Descendant[] = [
-      { type: 'paragraph', children: [{ text: handoffDraft }] },
-    ];
-    get().saveTabDraft(newTabId, draft);
+    // Prefill the composer draft for the user to review/edit before sending,
+    // rather than auto-sending.
+    get().saveTabDraft(newTabId, sessionHandoffDraft(trimmedSummary));
   },
 
   setAutoArchiveForActiveTurn: (target, enabled): void => {

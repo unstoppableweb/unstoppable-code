@@ -4079,7 +4079,13 @@ describe('chat content reads on the agent host route', () => {
           attempt.markReached();
           observedSignal = signal;
           startedResolve?.();
-          return new Promise(() => undefined);
+          // Stops on its abort, as the daemon read does, so the runtime's
+          // shutdown, which waits for live handlers (CAN-9910), drains it.
+          return new Promise((_resolve, reject) => {
+            signal?.addEventListener('abort', () => {
+              reject(new Error('Read cancelled.'));
+            });
+          });
         },
       );
       const controller = new AbortController();

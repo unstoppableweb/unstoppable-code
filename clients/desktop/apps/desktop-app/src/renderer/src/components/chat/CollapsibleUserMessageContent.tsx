@@ -229,7 +229,14 @@ export const CollapsibleUserMessageContent = memo(
               EXTRA_REVEAL_PX,
           };
         }
-        setClamp(geometry);
+        // A remount starts with the last geometry. Leave that render
+        // intact when the observer confirms the same line breaks.
+        setClamp((previous) =>
+          previous.fadeStartPx === geometry.fadeStartPx &&
+          previous.maxPx === geometry.maxPx
+            ? previous
+            : geometry,
+        );
 
         // Overflow is decided by height, not by the row count. Rows only
         // measure TEXT: a short caption above a tall image renders few line
@@ -249,7 +256,15 @@ export const CollapsibleUserMessageContent = memo(
             collapsible: nextCollapsible,
           });
         }
-        setLayoutRevision((revision) => revision + 1);
+        // A link may have moved across an unchanged cut line. Only those
+        // prompts need to rerun focus suppression on a resize.
+        if (
+          nextCollapsible &&
+          (suppressedFocusableRef.current.size > 0 ||
+            el.querySelector(FOCUSABLE_DESCENDANT_SELECTOR))
+        ) {
+          setLayoutRevision((revision) => revision + 1);
+        }
       };
       // The observer delivers an initial notification after browser layout.
       // Measuring during mount also forced layout for every prompt in a newly
@@ -284,19 +299,23 @@ export const CollapsibleUserMessageContent = memo(
       const content = contentRef.current;
       if (!collapsed || !content) return undefined;
 
+      // Plain text prompts have nothing to suppress. Reading the boundary
+      // on mount would force layout of the newly inserted transcript.
+      const focusable = content.querySelectorAll<HTMLElement>(
+        FOCUSABLE_DESCENDANT_SELECTOR,
+      );
+      if (!focusable.length) return undefined;
       const hiddenBoundary =
         content.getBoundingClientRect().top + collapsedMaxPx;
-      content
-        .querySelectorAll<HTMLElement>(FOCUSABLE_DESCENDANT_SELECTOR)
-        .forEach((element) => {
-          if (element.getBoundingClientRect().top < hiddenBoundary) return;
-          suppressed.set(element, {
-            tabIndex: element.getAttribute('tabindex'),
-            ariaHidden: element.getAttribute('aria-hidden'),
-          });
-          element.setAttribute('tabindex', '-1');
-          element.setAttribute('aria-hidden', 'true');
+      focusable.forEach((element) => {
+        if (element.getBoundingClientRect().top < hiddenBoundary) return;
+        suppressed.set(element, {
+          tabIndex: element.getAttribute('tabindex'),
+          ariaHidden: element.getAttribute('aria-hidden'),
         });
+        element.setAttribute('tabindex', '-1');
+        element.setAttribute('aria-hidden', 'true');
+      });
 
       return restoreSuppressed;
     }, [children, collapsed, collapsedMaxPx, layoutRevision]);

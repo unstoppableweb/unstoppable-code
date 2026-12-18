@@ -2,7 +2,8 @@ import { expect, test } from '@playwright/test';
 import { closeCanopy, launchCanopy } from './launchCanopy.mjs';
 
 /**
- * The Orchestrator opens from its sidebar row as a page in the main window, in the normal chat layout:
+ * The Orchestrator opens from its row in the sidebar's Bots section as a page
+ * in the main window, in the normal chat layout:
  * the main window reports its content area over
  * `app-advisor:window-set-dock` (IPC_CHANNELS.appAdvisorWindowSetDock), and
  * the Orchestrator's own page is placed there, docked. Go back closes the
@@ -11,6 +12,68 @@ import { closeCanopy, launchCanopy } from './launchCanopy.mjs';
  * honors only while the page is docked. Choosing another sidebar destination
  * also leaves the page.
  */
+/** Where main placed the Orchestrator's own page in the main window. */
+function dockedViewPlacement(electronApp) {
+  return electronApp.evaluate(({ BrowserWindow, webContents }) => {
+    const contents = webContents
+      .getAllWebContents()
+      .find((candidate) => candidate.getURL().includes('app-advisor'));
+    // The main window: the one whose own page is the app, not the
+    // Orchestrator's (blank) shell window.
+    const main = BrowserWindow.getAllWindows().find((window) =>
+      window.webContents.getURL().includes('index.html'),
+    );
+    if (!contents || !main) return null;
+    const view = main.contentView.children.find(
+      (child) => child.webContents?.id === contents.id,
+    );
+    if (!view) return null;
+    const zoom = main.webContents.getZoomFactor();
+    const bounds = view.getBounds();
+    return {
+      x: Math.round(bounds.x / zoom),
+      y: Math.round(bounds.y / zoom),
+      width: Math.round(bounds.width / zoom),
+      visible: view.getVisible(),
+    };
+  });
+}
+
+const LIVE_SHARE_GRANT_ID = '6a1f3c52-8a0e-4d1c-9f43-2b7f0c1d9e11';
+
+/**
+ * Shows one share in "Shared with you", with main's viewer service answered
+ * here so the share stays connecting: no relay, no owner.
+ */
+async function offerLiveShare(electronApp) {
+  await electronApp.evaluate(({ BrowserWindow, ipcMain }, grantId) => {
+    ipcMain.removeHandler('live-share:viewer');
+    ipcMain.handle('live-share:viewer', (_event, request) =>
+      request?.type === 'list'
+        ? { ok: true, value: [] }
+        : { ok: true, value: null },
+    );
+    const main = BrowserWindow.getAllWindows().find((window) =>
+      window.webContents.getURL().includes('index.html'),
+    );
+    main?.webContents.send('live-share:event', {
+      type: 'sharedWithMe',
+      shares: [
+        {
+          grantId,
+          shareId: 'share-1',
+          kind: 'worktree',
+          title: 'Shared task',
+          ownerName: 'Sam Rivera',
+          ownerImage: null,
+          sharedAt: new Date().toISOString(),
+          ownerOnline: true,
+        },
+      ],
+    });
+  }, LIVE_SHARE_GRANT_ID);
+}
+
 test('the Orchestrator opens as a page docked in the main window', async () => {
   const { electronApp, userDataDir } = await launchCanopy();
   try {
@@ -18,7 +81,7 @@ test('the Orchestrator opens as a page docked in the main window', async () => {
     await page.waitForLoadState('domcontentloaded');
     await expect(page.getByTestId('app-sidebar')).toBeVisible();
 
-    await page.getByTestId('sidebar-nav-app-advisor').click();
+    await page.getByTestId('sidebar-bot-app_advisor').click();
     const slot = page.getByTestId('app-advisor-dock-slot');
     await expect(slot).toBeVisible({ timeout: 30_000 });
 
@@ -43,33 +106,7 @@ test('the Orchestrator opens as a page docked in the main window', async () => {
     // The Orchestrator's page sits over the slot, in the main window.
     const box = await slot.boundingBox();
     await expect
-      .poll(
-        () =>
-          electronApp.evaluate(({ BrowserWindow, webContents }) => {
-            const contents = webContents
-              .getAllWebContents()
-              .find((candidate) => candidate.getURL().includes('app-advisor'));
-            // The main window: the one whose own page is the app, not the
-            // Orchestrator's (blank) shell window.
-            const main = BrowserWindow.getAllWindows().find((window) =>
-              window.webContents.getURL().includes('index.html'),
-            );
-            if (!contents || !main) return null;
-            const view = main.contentView.children.find(
-              (child) => child.webContents?.id === contents.id,
-            );
-            if (!view) return null;
-            const zoom = main.webContents.getZoomFactor();
-            const bounds = view.getBounds();
-            return {
-              x: Math.round(bounds.x / zoom),
-              y: Math.round(bounds.y / zoom),
-              width: Math.round(bounds.width / zoom),
-              visible: view.getVisible(),
-            };
-          }),
-        { timeout: 15_000 },
-      )
+      .poll(() => dockedViewPlacement(electronApp), { timeout: 15_000 })
       .toEqual({
         x: Math.round(box.x),
         y: Math.round(box.y),
@@ -87,7 +124,7 @@ test('the Orchestrator opens as a page docked in the main window', async () => {
       (await page.evaluate(() => window.api.appAdvisor.getWindowState())).open,
     ).toBe(false);
 
-    await page.getByTestId('sidebar-nav-app-advisor').click();
+    await page.getByTestId('sidebar-bot-app_advisor').click();
     await expect(slot).toBeVisible({ timeout: 30_000 });
 
     // Another destination leaves the page.
@@ -100,6 +137,75 @@ test('the Orchestrator opens as a page docked in the main window', async () => {
     expect(
       (await page.evaluate(() => window.api.appAdvisor.getWindowState())).open,
     ).toBe(false);
+  } finally {
+    await closeCanopy(electronApp, userDataDir);
+  }
+});
+
+/**
+ * An open live share replaces the page in the content area (CAN-10474), the
+ * docked Orchestrator page included: the pages under it stay mounted but are
+ * hidden and inert, so nothing in them takes the pointer, focus or keys, and
+ * main hides the Orchestrator's own page. Closing the share shows them again;
+ * opening the Orchestrator page or another destination leaves the share.
+ */
+test('an open live share replaces the page, the Orchestrator page included', async () => {
+  const { electronApp, userDataDir } = await launchCanopy();
+  try {
+    const page = await electronApp.firstWindow();
+    await page.waitForLoadState('domcontentloaded');
+    await expect(page.getByTestId('app-sidebar')).toBeVisible();
+
+    await page.getByTestId('sidebar-bot-app_advisor').click();
+    const slot = page.getByTestId('app-advisor-dock-slot');
+    await expect(slot).toBeVisible({ timeout: 30_000 });
+    await expect
+      .poll(async () => (await dockedViewPlacement(electronApp))?.visible, {
+        timeout: 30_000,
+      })
+      .toBe(true);
+
+    await offerLiveShare(electronApp);
+    await page.getByText('Shared task', { exact: true }).click();
+    const share = page.getByTestId('live-share-page');
+    await expect(share).toBeVisible();
+    const pages = page.getByTestId('app-pages-under-live-share');
+    await expect(pages).toBeHidden();
+    await expect(pages).toHaveAttribute('inert', '');
+    await expect(slot).toBeHidden();
+    // Main hides the Orchestrator's page: it would draw over the share.
+    await expect
+      .poll(async () => (await dockedViewPlacement(electronApp))?.visible, {
+        timeout: 15_000,
+      })
+      .toBe(false);
+
+    await share.getByRole('button', { name: 'Close' }).click();
+    await expect(share).toHaveCount(0);
+    await expect(slot).toBeVisible();
+    await expect
+      .poll(async () => (await dockedViewPlacement(electronApp))?.visible, {
+        timeout: 15_000,
+      })
+      .toBe(true);
+
+    // Another destination leaves the share and the Orchestrator page.
+    await page.getByText('Shared task', { exact: true }).click();
+    await expect(share).toBeVisible();
+    await page
+      .getByTestId('app-sidebar')
+      .getByRole('button', { name: 'Workflows' })
+      .first()
+      .click();
+    await expect(share).toHaveCount(0, { timeout: 15_000 });
+    await expect(slot).toHaveCount(0, { timeout: 15_000 });
+
+    // Opening the Orchestrator page leaves the share.
+    await page.getByText('Shared task', { exact: true }).click();
+    await expect(share).toBeVisible();
+    await page.getByTestId('sidebar-bot-app_advisor').click();
+    await expect(share).toHaveCount(0, { timeout: 15_000 });
+    await expect(slot).toBeVisible({ timeout: 30_000 });
   } finally {
     await closeCanopy(electronApp, userDataDir);
   }

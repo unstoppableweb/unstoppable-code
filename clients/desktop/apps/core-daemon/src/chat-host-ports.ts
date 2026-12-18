@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
 import '@canopy/core-runtime/node/chat/storage/document-types';
 import type { RuntimeService } from '@canopy/core-runtime';
@@ -38,6 +38,10 @@ import {
 } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
 import { ChildStreamUnsupportedFormatError } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-backend';
 import { chatStorageDirectoryOfLegacyPaths } from '@canopy/core-runtime/node/chat/storage/chat-storage-read';
+import {
+  createCommandOutputSpools,
+  type DelegationCommandSpools,
+} from '@canopy/core-runtime/node/chat/storage/command-output-spools';
 import { ChatTranscriptIntegrityError } from '@canopy/core-runtime/node/chat/storage/chat-transcript-log';
 import { DelegationRegistryOperationError } from '@canopy/core-runtime/node/chat/storage/chat-delta-journal/delegation-registry-error';
 import { ChatScopeWriterLockError } from '@canopy/core-runtime/node/chat/storage/chat-delta-journal/writer-lock';
@@ -57,6 +61,7 @@ import {
 import {
   assertDaemonStorageWriteAllowed,
   STORAGE_OWNERSHIP,
+  type StorageOwnershipRow,
 } from '@canopy/core-runtime/storage';
 import { reorderMessagesForDisplay } from '@canopy/execution-engine/lib/message-transforms';
 import { collectTurnFiles } from '@canopy/execution-engine/lib/turn-files';
@@ -465,15 +470,30 @@ export function resolveDaemonChatStorageDirectory(
   projectId: string,
   worktreeId: string,
 ): string {
+  return chatStorageDirectoryOfLegacyPaths(
+    resolveDaemonChatLegacyPaths(projectId, worktreeId),
+  );
+}
+
+/**
+ * A scope's legacy tabs, archives and journal paths through the installed
+ * daemon workspace port (served-scope gate and path confinement), as
+ * `readCommittedChatIndexes` takes them. Throws while the ports are not
+ * installed or when the scope does not resolve.
+ */
+export function resolveDaemonChatLegacyPaths(
+  projectId: string,
+  worktreeId: string,
+): { tabs: string; archives: string; journal: string } {
   if (!activeBundle) {
     throw new Error('Daemon chat host ports are not installed');
   }
   const port = activeBundle.workspacePort;
-  return chatStorageDirectoryOfLegacyPaths({
+  return {
     tabs: port.resolveChatTabsFilePath(projectId, worktreeId),
     archives: port.resolveChatArchivesFilePath(projectId, worktreeId),
     journal: port.resolveChatJournalFilePath(projectId, worktreeId),
-  });
+  };
 }
 
 /**
@@ -548,3 +568,41 @@ export function chatPortsInUseService(): RuntimeService {
     }),
   };
 }
+
+/** The daemon supplies its trusted, canonical data root, never a command key. */
+async function resolveCommandSpoolRoot(dataRoot: string): Promise<string> {
+  if (!isAbsolute(dataRoot)) throw new Error('Expected an absolute data root');
+  const root = join(dataRoot, 'delegation-transcript-spools');
+  try {
+    await mkdir(root, { mode: 0o700 });
+  } catch (error) {
+    if (!isErrnoException(error) || error.code !== 'EEXIST') throw error;
+  }
+  // An existing link or junction must never redirect staging or cleanup.
+  if (!(await lstat(root)).isDirectory())
+    throw new Error('Expected a real command spool directory');
+  return root;
+}
+
+/**
+ * One lazy owner per delegated generation, writing as the daemon: the
+ * compiled rows refuse it before the root is made. The harness binds it at
+ * cutover; tests inject the rows.
+ */
+export function createDaemonCommandOutputSpools(
+  dataRoot: string,
+  ownership?: readonly StorageOwnershipRow[],
+): DelegationCommandSpools {
+  return createCommandOutputSpools({
+    root: () => resolveCommandSpoolRoot(dataRoot),
+    principal: 'daemon',
+    ownership,
+  });
+}
+
+// The daemon's startup stream repair reaches private storage through this
+// installer, never around the moved module's old path (CAN-9909 S4 R1).
+export {
+  renameWithRetry,
+  WINDOWS_RENAME_ATTEMPTS,
+} from '@canopy/core-runtime/node/chat/delegation/private-storage';

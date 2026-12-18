@@ -99,6 +99,8 @@ import {
 } from './plugin-import-install';
 import type { CodexPinnableRow } from './plugin-service';
 import {
+  CatalogPublicationError,
+  CatalogPublicationOutageError,
   isPluginCatalogObservationCurrent,
   observePluginCatalog,
 } from './plugin-catalog-store';
@@ -161,6 +163,7 @@ import {
 import { failClosedReadFallback } from '../lib/daemon-mcp-curated-route';
 import {
   CATALOG_PLUGIN_PORTABLE_REFS_MAX,
+  type CanopyJsonValue,
   type PluginWriteOrigin,
 } from '@canopy/protocol/canopy-core';
 import {
@@ -178,6 +181,11 @@ import {
 } from './routed-plugin-result';
 import { analyzeSubjectCapabilityPackage } from '../pipelines/pipeline-package-service';
 import type { PipelinePackageAnalysisSummary } from '@canopy/execution-engine/types/pipeline';
+import {
+  failClosedForSender,
+  isWriteOutage,
+  pluginWriteOutageError,
+} from './plugin-write-outage';
 
 /** A catalog's marketplace or plugin name: a short, non-empty string. */
 function isCatalogName(value: unknown): value is string {
@@ -294,6 +302,22 @@ const SHARED_MARKETPLACE_NOT_NAMED =
  * off. Only adds restriction. A ref that doesn't name this marketplace is
  * refused, in words without the address.
  */
+/**
+ * The pre-send outage that stopped a share's record (CAN-9913): the store
+ * wraps it in its publication error. Only when nothing may have installed;
+ * any other failure keeps its own identity.
+ */
+function sharePreflightOutage(
+  error: unknown,
+): CatalogPublicationOutageError | null {
+  if (error instanceof CatalogPublicationOutageError) return error;
+  return error instanceof CatalogPublicationError &&
+    error.cause instanceof CatalogPublicationOutageError &&
+    error.outcomes.every((outcome) => outcome.state === 'not_installed')
+    ? error.cause
+    : null;
+}
+
 export async function recordMarketplaceShare(
   fromShare: unknown,
   repo: string,
@@ -1600,10 +1624,11 @@ export function registerPluginHandlers(
               ...(providerUpdates !== undefined ? { providerUpdates } : {}),
               includeCodexOfficialStatus: true,
             },
-            () =>
+            failClosedForSender(event.sender, () =>
               refreshMarketplacesForCaller(providerUpdates, progress, {
                 includeCodexOfficialStatus: true,
               }),
+            ),
             progress,
           ),
       );
@@ -1618,21 +1643,42 @@ export function registerPluginHandlers(
   registerIpcHandler(
     PLUGINS_CHANNELS.ADD,
     async (event, repo: string, fromShare?: unknown) => {
-      // A share's add names its ref (CAN-9985): recorded before any fetch.
-      const refused =
-        fromShare === undefined
-          ? undefined
-          : await recordMarketplaceShare(fromShare, repo);
-      if (refused) return refused;
       const progress = progressFor(event);
+      // A share's add names its ref (CAN-9985), recorded before any fetch:
+      // by the daemon (CAN-9911 A2), or here when main runs the add.
+      const inProcess = async (): Promise<
+        | Awaited<ReturnType<typeof addMarketplaceForCaller>>
+        | { success: false; error: string }
+      > => {
+        if (fromShare !== undefined) {
+          let refused: { success: false; error: string } | undefined;
+          try {
+            refused = await recordMarketplaceShare(fromShare, repo);
+          } catch (error) {
+            const outage = sharePreflightOutage(error);
+            if (outage && resolveRemoteBridgeSender(event.sender) === null)
+              throw pluginWriteOutageError(outage.outage);
+            throw error;
+          }
+          if (refused) return refused;
+        }
+        return addMarketplaceForCaller(repo, progress);
+      };
       const outcome = await runMarketplaceWrite(
         marketplaceSession,
         'add',
         progress,
         (route, idempotencyKey) =>
           route.addMarketplace(
-            { repo, idempotencyKey },
-            () => addMarketplaceForCaller(repo, progress),
+            {
+              repo,
+              idempotencyKey,
+              // Checked by the daemon's schema; main's own add reads it too.
+              ...(fromShare !== undefined && {
+                fromShare: fromShare as CanopyJsonValue,
+              }),
+            },
+            failClosedForSender(event.sender, inProcess),
             progress,
           ),
       );
@@ -1643,8 +1689,11 @@ export function registerPluginHandlers(
     },
   );
   registerIpcHandler(PLUGINS_CHANNELS.UPDATE, async (event, id: string) => {
-    const outcome = await daemonPluginWriteRoute.updateMarketplace({ id }, () =>
-      updateMarketplaceForCaller(id, progressFor(event)),
+    const outcome = await daemonPluginWriteRoute.updateMarketplace(
+      { id },
+      failClosedForSender(event.sender, () =>
+        updateMarketplaceForCaller(id, progressFor(event)),
+      ),
     );
     if (outcome.routed && outcome.result.success) {
       refreshInvocableInventoryAfterMutation('plugins:updateMarketplace');
@@ -1675,7 +1724,7 @@ export function registerPluginHandlers(
             ? { providers: payload.providers }
             : {}),
         },
-        () =>
+        failClosedForSender(event.sender, () =>
           refreshAfterSuccess('plugins:removeMarketplace', () =>
             service.removeMarketplace(
               id,
@@ -1683,6 +1732,7 @@ export function registerPluginHandlers(
               progressFor(event),
             ),
           ),
+        ),
       );
       if (outcome.routed && outcome.result.success) {
         refreshInvocableInventoryAfterMutation('plugins:removeMarketplace');
@@ -1828,7 +1878,7 @@ export function registerPluginHandlers(
   );
   registerIpcHandler(
     PLUGINS_CHANNELS.PREPARE_CODEX_COMPATIBILITY,
-    async (_event, marketplaceId: string, pluginName: string) => {
+    async (event, marketplaceId: string, pluginName: string) => {
       const inProcess = async (): Promise<IPCResult<PluginInfo>> =>
         withServedPluginHarnessInstalls(
           await refreshAfterSuccess('plugins:prepare-codex-compatibility', () =>
@@ -1837,7 +1887,7 @@ export function registerPluginHandlers(
         );
       const outcome = await daemonPluginWriteRoute.prepareCodexCompatibility(
         { marketplaceId, pluginName },
-        inProcess,
+        failClosedForSender(event.sender, inProcess),
       );
       if (!outcome.routed) return outcome.result;
       const routed = parseRoutedPluginIpcResult(outcome.result);
@@ -1852,7 +1902,7 @@ export function registerPluginHandlers(
   registerIpcHandler(
     PLUGINS_CHANNELS.SET_CODEX_COMPAT_DISABLED,
     async (
-      _event,
+      event,
       marketplaceId: string,
       pluginName: string,
       disabled: boolean,
@@ -1871,10 +1921,10 @@ export function registerPluginHandlers(
       const outcome = await daemonPluginWriteRoute
         .setCodexCompatDisabled(
           { marketplaceId, pluginName, disabled },
-          inProcess,
+          failClosedForSender(event.sender, inProcess),
         )
         .catch(async (error: unknown) => {
-          await sync();
+          if (!isWriteOutage(error)) await sync();
           throw error;
         });
       if (!outcome.routed) return outcome.result;
@@ -1923,7 +1973,7 @@ export function registerPluginHandlers(
       if (official) return inProcess();
       const outcome = await daemonPluginWriteRoute.installBuiltIn(
         { marketplaceId, pluginName, providers },
-        inProcess,
+        failClosedForSender(event.sender, inProcess),
       );
       if (!outcome.routed) return outcome.result;
       const routed = parseRoutedBuiltInInstallResult(outcome.result);

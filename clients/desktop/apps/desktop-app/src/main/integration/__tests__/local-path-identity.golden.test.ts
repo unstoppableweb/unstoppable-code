@@ -604,4 +604,138 @@ describe('core.catalog.skill.list outage for a window caller (CAN-9913)', () => 
       expect(inProcess).toHaveBeenCalledTimes(1);
     },
   );
+
+  // CAN-9913 evict8 Rank 3: for the skill reads, another data root and a
+  // lapsed lease are daemon-down for every routed caller, as latch and
+  // unreachable already are.
+  const lost = outages.filter(
+    ([name]) => name.includes('data root') || name.includes('lease'),
+  );
+  const local = {
+    'core.catalog.skill.read': jest.fn(),
+    'core.catalog.skill.files.list': jest.fn(),
+    'core.catalog.skill.file.read': jest.fn(),
+    'core.catalog.skill.discover': jest.fn(),
+  };
+  const read = (caller: Caller): Promise<unknown> =>
+    Promise.resolve(
+      route.withDaemonSkillReads(local as never)['core.catalog.skill.read'](
+        { skill },
+        {
+          requestId: 'skill-read-outage',
+          metadata: {},
+          signal: new AbortController().signal,
+          caller,
+        },
+      ),
+    );
+  const down = {
+    payload: { kind: 'unavailable', retry: { kind: 'same_request' } },
+  };
+
+  describe.each(['window IPC', 'Skills page', 'App Advisor relay'])(
+    'skill reads for the %s caller',
+    (kind) => {
+      const caller = (): Caller =>
+        kind === 'window IPC'
+          ? window
+          : kind === 'Skills page'
+            ? SKILL_CATALOG_DESKTOP_CALLER
+            : relay('app-advisor');
+      it.each(lost)(
+        'refuse as unavailable on %s, never reading in process',
+        async (_name, arrange) => {
+          arrange();
+          await expect(read(caller())).rejects.toMatchObject(down);
+          expect(local['core.catalog.skill.read']).not.toHaveBeenCalled();
+        },
+      );
+    },
+  );
+
+  it.each(lost)(
+    "main's own skill IPC reads answer down on %s",
+    async (_name, arrange) => {
+      const fallback = jest.fn();
+      arrange();
+      await expect(route.readWindowSkill(skill, fallback)).resolves.toEqual({
+        success: false,
+        error: 'Skills cannot be read right now.',
+      });
+      arrange();
+      await expect(route.loadWindowSkills(fallback)).resolves.toEqual({
+        success: false,
+        error: 'Skills cannot be read right now.',
+      });
+      arrange();
+      await expect(route.listWindowPublisherSkills(fallback)).rejects.toThrow(
+        'Skills cannot be read right now.',
+      );
+      expect(fallback).not.toHaveBeenCalled();
+    },
+  );
+
+  const readsLocal: [string, () => void, () => Caller][] = [
+    [
+      'a Remote Control bridge on another data root',
+      () => jest.mocked(getDataDir).mockReturnValue('/other/data'),
+      () => bridge,
+    ],
+    [
+      'a missing operation',
+      () => daemon(refuse({ kind: 'not_found' })),
+      () => window,
+    ],
+    [
+      "the daemon's own skillsUnavailable refusal",
+      () =>
+        daemon(
+          refuse({
+            kind: 'unavailable',
+            code: 'core.catalog.skillsUnavailable',
+            details: { reason: 'lock_not_current' },
+          }),
+        ),
+      () => window,
+    ],
+  ];
+  it.each(readsLocal)(
+    'a skill read still runs in process for %s',
+    async (_name, arrange, caller) => {
+      local['core.catalog.skill.read'].mockReset().mockReturnValue('local');
+      arrange();
+      await expect(read(caller())).resolves.toBe('local');
+      expect(local['core.catalog.skill.read']).toHaveBeenCalledTimes(1);
+    },
+  );
+});
+
+it('the desktop skill host hands the caller abort to the skill service (CAN-9910 D2e)', async () => {
+  const updateSkill = jest.fn(() =>
+    Promise.resolve({ success: true as const, data: undefined }),
+  );
+  const checkUpdates = jest.fn(() =>
+    Promise.resolve({ success: true as const, data: {} }),
+  );
+  const overrides = {
+    service: { updateSkill, checkUpdates },
+    context: {
+      assertStoredSkillContext: (): Promise<void> => Promise.resolve(),
+    },
+    refreshInventory: (): void => undefined,
+  } as unknown as Parameters<typeof createDesktopSkillCatalogHost>[0];
+  const host = createDesktopSkillCatalogHost(overrides);
+  const abort = {
+    signal: new AbortController().signal,
+    beforeCommit: jest.fn(),
+  };
+
+  await host.update(skill, abort);
+  await host.checkUpdates(abort);
+  expect(updateSkill).toHaveBeenCalledWith(
+    skill.sourceId,
+    skill.skillName,
+    abort,
+  );
+  expect(checkUpdates).toHaveBeenCalledWith(undefined, abort);
 });

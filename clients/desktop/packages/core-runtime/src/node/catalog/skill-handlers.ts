@@ -14,7 +14,10 @@ import {
   type CanopyJsonValue,
   type CanopyOperationCode,
 } from '@canopy/protocol/canopy-core';
-import { CanopyOperationError } from '../../runtime/errors';
+import {
+  CanopyOperationError,
+  canopyCancelledError,
+} from '../../runtime/errors';
 import type {
   CanopyDispatcherHandlerMap,
   CanopyDispatcherInstructionHandlerMap,
@@ -27,6 +30,7 @@ import type {
 import {
   CATALOG_CUSTOM_SKILL_SOURCE_ID,
   CatalogSkillRefusedError,
+  type CatalogSkillAbort,
   type CatalogSkillRefusal,
   type CoreSkillCatalogHost,
 } from './skill-host';
@@ -272,6 +276,8 @@ export function createCoreSkillCatalogHandlers(options: {
     params: { _meta: { idempotencyKey: string } } & Record<string, unknown>;
     decode: (outcome: unknown) => Result | null;
     effect: () => Promise<Result>;
+    /** True when a failure follows the caller's abort before any change. */
+    cancelled?: () => boolean;
   }): Promise<Result> =>
     runs.run({
       kind: request.kind,
@@ -280,8 +286,45 @@ export function createCoreSkillCatalogHandlers(options: {
       codes: CORE_CATALOG_SKILL_CODES[request.operation],
       keyReused: keyReusedConflict,
       decode: request.decode,
-      effect: () => guarded(request.operation, request.effect),
+      effect: async () => {
+        try {
+          return await guarded(request.operation, request.effect);
+        } catch (error) {
+          // Recorded as cancelled: a same-key retry replays it (CAN-9910 D2e).
+          if (request.cancelled?.()) throw canopyCancelledError();
+          throw error;
+        }
+      },
     });
+
+  /**
+   * The abort a host checks for one call. Once the host commits, a cancel is
+   * answered as outcome unknown and the change finishes. A deadline does not
+   * stop the work: its answer invites a same-key retry, which then replays
+   * the finished outcome.
+   */
+  const abortOf = (
+    context: CanopyHandlerContext,
+  ): { abort: CatalogSkillAbort; cancelled: () => boolean } => {
+    const stop = new AbortController();
+    const onAbort = (): void => {
+      if (context.signal.reason !== 'deadline')
+        stop.abort(context.signal.reason);
+    };
+    if (context.signal.aborted) onAbort();
+    else context.signal.addEventListener('abort', onAbort, { once: true });
+    let committed = false;
+    return {
+      abort: {
+        signal: stop.signal,
+        beforeCommit: () => {
+          committed = true;
+          context.markDispatched?.();
+        },
+      },
+      cancelled: () => stop.signal.aborted && !committed,
+    };
+  };
 
   return {
     queries: {
@@ -321,18 +364,21 @@ export function createCoreSkillCatalogHandlers(options: {
             return installResult(sourceId, skillNames);
           },
         }),
-      'core.catalog.skill.update': (params, context) =>
-        keyed({
+      'core.catalog.skill.update': (params, context) => {
+        const { abort, cancelled } = abortOf(context);
+        return keyed({
           kind: 'core.catalog.skill.update',
           operation: 'update',
           context,
           params,
           decode: decodeWith(CatalogSkillUpdateResultSchema),
+          cancelled,
           effect: async () => {
-            await host.update(params.skill);
+            await host.update(params.skill, abort);
             return { entryId: skillEntryId(params.skill) };
           },
-        }),
+        });
+      },
       'core.catalog.skill.remove': (params, context) =>
         keyed({
           kind: 'core.catalog.skill.remove',
@@ -371,15 +417,19 @@ export function createCoreSkillCatalogHandlers(options: {
             };
           },
         }),
-      'core.catalog.skill.updates.check': (params, context) =>
-        keyed({
+      'core.catalog.skill.updates.check': (params, context) => {
+        const { abort, cancelled } = abortOf(context);
+        return keyed({
           kind: 'core.catalog.skill.updates.check',
           operation: 'updatesCheck',
           context,
           params,
           decode: decodeWith(CatalogSkillUpdatesCheckResultSchema),
-          effect: async () => updatesCheckResult(await host.checkUpdates()),
-        }),
+          cancelled,
+          effect: async () =>
+            updatesCheckResult(await host.checkUpdates(abort)),
+        });
+      },
     },
   };
 }

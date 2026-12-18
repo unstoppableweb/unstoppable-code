@@ -1,5 +1,6 @@
 import { ArchiveScheduleWarningHost } from '@/components/chat/ArchiveScheduleWarningHost';
-import { DesktopLiveShareViewerOverlay } from '@/live-share/DesktopLiveShare';
+import { DesktopLiveShareViewer } from '@/live-share/DesktopLiveShare';
+import { useLiveShareViewerStore } from '@/live-share/live-share-viewer-store';
 import { HomeLoading } from '@/components/home/HomeLoading';
 import {
   AppLoadingScreen,
@@ -202,8 +203,8 @@ import { installWorkspaceContextSelectionSync } from './lib/workspaceContextSele
 import { followWorkspaceContext } from './lib/followWorkspaceContext';
 import { canNavigateToWorktreeFromSidebarItems } from './lib/worktreeNavigation';
 import { useAppAdvisorStore } from './stores/appAdvisorStore';
-import { setMainContentCoveredByAppAdvisorDock } from './stores/appAdvisorDockCover';
-import { installAppAdvisorDockLeaveOnNavigation } from './lib/appAdvisorDockLeave';
+import { setMainContentCover } from './stores/mainContentCover';
+import { installMainContentCoverLeaveOnNavigation } from './lib/mainContentCoverLeave';
 import { ensureArchivedContainersSubscription } from './stores/archivedContainersStore';
 import { useBranchDisplayStore } from './stores/branchDisplayStore';
 import { useBranchGroupingPreferenceStore } from './stores/branchGroupingPreferenceStore';
@@ -393,16 +394,6 @@ const WorkersPage = lazy(() =>
 const RemoteControlModal = lazy(() =>
   import('./components/remote-control/RemoteControlModal').then((m) => ({
     default: m.RemoteControlModal,
-  })),
-);
-
-// Lazy on purpose: the banner mounts in the always-mounted shell, and it pulls
-// in ~27KB of base64 store-badge artwork plus the `qrcode` encoder. A lazy
-// boundary keeps both off the startup path (see the `store-badges` and
-// `vendor-qrcode` manualChunks entries in electron.vite.config.ts).
-const MobileAppCtaBanner = lazy(() =>
-  import('./components/shared/MobileAppCtaBanner').then((m) => ({
-    default: m.MobileAppCtaBanner,
   })),
 );
 
@@ -695,21 +686,29 @@ function App(): JSX.Element {
   const appAdvisorDocked = useAppAdvisorStore(
     (s) => s.open && s.layout === 'docked',
   );
-  // Any navigation leaves the Orchestrator page: a page request (even for
-  // the page already open), or another worktree or chat chosen anywhere
-  // (palette, notification, agent action). The sidebar closes it itself.
-  useEffect(() => installAppAdvisorDockLeaveOnNavigation(), []);
-  // While it shows, the page under it is hidden, so its chat is not in view
-  // (unread, attention, OS notifications). Leaving it shows that chat again,
-  // which counts as seeing it, as returning to the page does.
-  const appAdvisorWasDockedRef = useRef(false);
+  // An open live share replaces the page in this window's content area, over
+  // the Orchestrator page too (CAN-10474).
+  const liveShareOpen = useLiveShareViewerStore((s) => s.openGrantId !== null);
+  // Any navigation leaves the Orchestrator page and a live share: a page
+  // request (even for the page already open), or another worktree or chat
+  // chosen anywhere (palette, notification, agent action). The sidebar
+  // closes them itself.
+  useEffect(() => installMainContentCoverLeaveOnNavigation(), []);
+  // While either shows, the page under it is hidden, so its chat is not in
+  // view (unread, attention, OS notifications). Leaving it shows that chat
+  // again, which counts as seeing it, as returning to the page does.
+  const mainContentWasCoveredRef = useRef(false);
   useLayoutEffect(() => {
-    setMainContentCoveredByAppAdvisorDock(appAdvisorDocked);
-    if (appAdvisorWasDockedRef.current && !appAdvisorDocked) {
+    setMainContentCover({
+      appAdvisorDock: appAdvisorDocked,
+      liveShare: liveShareOpen,
+    });
+    const covered = appAdvisorDocked || liveShareOpen;
+    if (mainContentWasCoveredRef.current && !covered) {
       useChatStore.getState().acknowledgeSelectedWorktreeAttention();
     }
-    appAdvisorWasDockedRef.current = appAdvisorDocked;
-  }, [appAdvisorDocked]);
+    mainContentWasCoveredRef.current = covered;
+  }, [appAdvisorDocked, liveShareOpen]);
   // Entry-keyed read-only mirrors — populated by `hydrateForNavigation()`
   // (which lists App Advisor Work Entries and loads each entry's tab
   // metadata) and updated via the shared `useChatEventSubscriptions` stream.
@@ -1762,9 +1761,11 @@ function App(): JSX.Element {
   };
   // Pages with a worktree or chat top bar keep that bar on the window and
   // card the panel grid under it. Every other page is one card that keeps the
-  // same top bar row, empty, so it starts where a worktree's grid does.
-  const mainFrame =
-    appAdvisorDocked || visiblePage === 'main' || visiblePage === 'chat'
+  // same top bar row, empty, so it starts where a worktree's grid does. An
+  // open live share is one card, whichever page it covers.
+  const mainFrame = liveShareOpen
+    ? 'card'
+    : appAdvisorDocked || visiblePage === 'main' || visiblePage === 'chat'
       ? 'split'
       : visiblePage === 'home'
         ? 'card-below-bar'
@@ -1941,110 +1942,123 @@ function App(): JSX.Element {
                 from the sidebar can fail while another page shows: the
                 failure is a card in the window's toast stack. */}
               <WorktreeErrorNotice />
-              <DesktopLiveShareViewerOverlay />
+              {/* An open live share stands in for every page, the
+                Orchestrator page's included (CAN-10474). They stay mounted,
+                hidden and inert, as under the Orchestrator page, so closing
+                the share returns to them as they were, and nothing in them
+                takes focus, the pointer or keystrokes meanwhile. */}
+              <DesktopLiveShareViewer />
               <div
-                className={
-                  !appAdvisorDocked && visiblePage === 'main'
-                    ? 'h-full w-full'
-                    : 'hidden'
-                }
-                data-main-page-hidden={
-                  !appAdvisorDocked && visiblePage === 'main'
-                    ? undefined
-                    : 'true'
-                }
+                className={liveShareOpen ? 'hidden' : 'contents'}
+                inert={liveShareOpen}
+                data-testid="app-pages-under-live-share"
+                data-main-page-hidden={liveShareOpen ? 'true' : undefined}
               >
-                <MainPage />
-              </div>
-              {appAdvisorDocked && <AppAdvisorDockPage />}
-              {/* Keyed so a section returning to its root from the sidebar
+                <div
+                  className={
+                    !appAdvisorDocked && visiblePage === 'main'
+                      ? 'h-full w-full'
+                      : 'hidden'
+                  }
+                  data-main-page-hidden={
+                    !appAdvisorDocked && visiblePage === 'main'
+                      ? undefined
+                      : 'true'
+                  }
+                >
+                  <MainPage />
+                </div>
+                {appAdvisorDocked && <AppAdvisorDockPage />}
+                {/* Keyed so a section returning to its root from the sidebar
                 mounts fresh. Entering Customize from another page restores
                 where it was left (CAN-4267); its root return clears that. */}
-              {/* The Orchestrator page stands in for every other page while it
+                {/* The Orchestrator page stands in for every other page while it
                 shows. They stay mounted, hidden, so leaving it returns to
                 them as they were, and no page's teardown (a Cowork chat
                 restoring the previous selection) reads as navigation. */}
-              <div
-                className={appAdvisorDocked ? 'hidden' : 'contents'}
-                data-testid="app-pages"
-                // Hidden like the worktree page above: the inset frame rules
-                // skip what a hidden page holds (styles/globals.css).
-                data-main-page-hidden={appAdvisorDocked ? 'true' : undefined}
-              >
-                <Suspense
-                  fallback={
-                    // Home has a known layout. The other lazy routes do not.
-                    <div
-                      className="absolute inset-0 flex"
-                      data-main-route-loading=""
-                      data-testid="app-main-loading"
-                    >
-                      {pagePlaceholder}
-                    </div>
-                  }
+                <div
+                  className={appAdvisorDocked ? 'hidden' : 'contents'}
+                  data-testid="app-pages"
+                  // Hidden like the worktree page above: the inset frame rules
+                  // skip what a hidden page holds (styles/globals.css).
+                  data-main-page-hidden={appAdvisorDocked ? 'true' : undefined}
                 >
-                  {!showHome && readySignal}
-                  <Fragment key={sectionRootRequest}>
-                    {visiblePage === 'home' && (
-                      <HomePage
-                        fallback={pagePlaceholder}
-                        interactive={shellInteractive}
-                        readySignal={showHome && readySignal}
-                      />
-                    )}
-                    {visiblePage === 'chat' && <StandaloneChatPage />}
-                    {visiblePage !== null && isWorkflowsTabId(visiblePage) && (
-                      <WorkflowsPage tab={visiblePage} />
-                    )}
-                    {visiblePage === 'plugins' && (
-                      <PluginsPage
-                        onOpenAccountSettings={
-                          openAccountSettingsFromRemoteControl
-                        }
-                      />
-                    )}
-                    {visiblePage === 'audit' && <AuditTrailPage />}
-                    {visiblePage !== null && isDevPage(visiblePage) && (
-                      <DevPagesShell
-                        page={visiblePage}
-                        onNavigate={(page) =>
-                          dispatchUiAction({
-                            type: 'navigation.go_to_page',
-                            page,
-                          })
-                        }
+                  <Suspense
+                    fallback={
+                      // Home has a known layout. The other lazy routes do not.
+                      <div
+                        className="absolute inset-0 flex"
+                        data-main-route-loading=""
+                        data-testid="app-main-loading"
                       >
-                        {visiblePage === 'notice-states' && (
-                          <NoticeStateGalleryPage />
+                        {pagePlaceholder}
+                      </div>
+                    }
+                  >
+                    {!showHome && readySignal}
+                    <Fragment key={sectionRootRequest}>
+                      {visiblePage === 'home' && (
+                        <HomePage
+                          fallback={pagePlaceholder}
+                          interactive={shellInteractive}
+                          readySignal={showHome && readySignal}
+                        />
+                      )}
+                      {visiblePage === 'chat' && <StandaloneChatPage />}
+                      {visiblePage !== null &&
+                        isWorkflowsTabId(visiblePage) && (
+                          <WorkflowsPage tab={visiblePage} />
                         )}
-                        {visiblePage === 'header-states' && (
-                          <HeaderStateGalleryPage />
-                        )}
-                        {visiblePage === 'worktree-states' && (
-                          <WorktreeStateGalleryPage />
-                        )}
-                        {visiblePage === 'activity-states' && (
-                          <ActivityStateGalleryPage />
-                        )}
-                        {visiblePage === 'message-bubble-states' && (
-                          <MessageBubbleStateGalleryPage />
-                        )}
-                        {visiblePage === 'change-review' && (
-                          <ChangeReviewPage />
-                        )}
-                      </DevPagesShell>
-                    )}
-                    {visiblePage === 'statistics' && <StatisticsPage />}
-                    {visiblePage === 'usage' && <UsagePage />}
-                    {visiblePage === 'workers' && <WorkersPage />}
-                    {visiblePage === 'feed' && <FeedPage />}
-                    {visiblePage === 'hosted-page' && <HostedPage />}
-                    {visiblePage === 'shared-artifacts' && (
-                      <SharedArtifactsPage />
-                    )}
-                    {visiblePage === 'bots' && <BotsPage />}
-                  </Fragment>
-                </Suspense>
+                      {visiblePage === 'plugins' && (
+                        <PluginsPage
+                          onOpenAccountSettings={
+                            openAccountSettingsFromRemoteControl
+                          }
+                        />
+                      )}
+                      {visiblePage === 'audit' && <AuditTrailPage />}
+                      {visiblePage !== null && isDevPage(visiblePage) && (
+                        <DevPagesShell
+                          page={visiblePage}
+                          onNavigate={(page) =>
+                            dispatchUiAction({
+                              type: 'navigation.go_to_page',
+                              page,
+                            })
+                          }
+                        >
+                          {visiblePage === 'notice-states' && (
+                            <NoticeStateGalleryPage />
+                          )}
+                          {visiblePage === 'header-states' && (
+                            <HeaderStateGalleryPage />
+                          )}
+                          {visiblePage === 'worktree-states' && (
+                            <WorktreeStateGalleryPage />
+                          )}
+                          {visiblePage === 'activity-states' && (
+                            <ActivityStateGalleryPage />
+                          )}
+                          {visiblePage === 'message-bubble-states' && (
+                            <MessageBubbleStateGalleryPage />
+                          )}
+                          {visiblePage === 'change-review' && (
+                            <ChangeReviewPage />
+                          )}
+                        </DevPagesShell>
+                      )}
+                      {visiblePage === 'statistics' && <StatisticsPage />}
+                      {visiblePage === 'usage' && <UsagePage />}
+                      {visiblePage === 'workers' && <WorkersPage />}
+                      {visiblePage === 'feed' && <FeedPage />}
+                      {visiblePage === 'hosted-page' && <HostedPage />}
+                      {visiblePage === 'shared-artifacts' && (
+                        <SharedArtifactsPage />
+                      )}
+                      {visiblePage === 'bots' && <BotsPage />}
+                    </Fragment>
+                  </Suspense>
+                </div>
               </div>
             </main>
           </Suspense>
@@ -2277,9 +2291,6 @@ function App(): JSX.Element {
             data-canopy-browser-native-overlay="true"
           >
             <SuggestionCorner />
-            <Suspense fallback={null}>
-              <MobileAppCtaBanner />
-            </Suspense>
           </div>
           {/* Over a live Browser page the other banners and the toasts move
             together into a native overlay layer above it, so the page keeps

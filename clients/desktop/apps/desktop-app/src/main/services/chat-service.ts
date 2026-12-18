@@ -98,6 +98,10 @@ import {
 } from '@canopy/desktop-shared/types';
 import { REMOTE_CONTROL_LABEL } from '@canopy/protocol';
 import { resolvePersonalGatewaySendRoute } from '../agents/no-billing-source-refusal';
+import {
+  admitComposerFreshPin,
+  resolveFreshPinHarness,
+} from '../models/fresh-pin-harness';
 import type { RemoteControlChatScheduledMessages } from '@canopy/protocol/remote-control/shell';
 import { resolveClaudeForkResumePoint } from '@canopy/desktop-shared/lib/claude-fork-resume-point';
 import { readCodexSpeedRecord } from '@canopy/execution-engine/lib/codex-speed';
@@ -878,13 +882,16 @@ async function dispatchLocalWorktreeChatMessageNow(
       'claude'
     );
   });
-  if (
+  const directLocalUserSend =
     !hiddenContinuation &&
     !shouldEmitUserPrompt &&
     !request.remoteInput &&
     request.initiationSource === 'user' &&
     !request.turnOverride &&
-    options.creditRetryAttemptId === undefined &&
+    options.creditRetryAttemptId === undefined;
+  if (directLocalUserSend) admitComposerFreshPin(request);
+  if (
+    directLocalUserSend &&
     request.providerType === 'ollama' &&
     isOllamaModel(request.model)
   ) {
@@ -3195,6 +3202,44 @@ export async function sendWorktreeChatMessage(
   );
 }
 
+/**
+ * Stamps a send with its model pin (resolveSendModelPin). The pin's admission
+ * input is never saved. The returned harness is checked against the host-owned
+ * one, but rides onto the queue row when that is unset, so on a chat with no
+ * saved harness it is a fresh pin, as in pinSendModelLocked.
+ */
+async function withSendModelPin(
+  request: TrustedWorktreeChatSendRequest,
+  existingTab: PersistedChatTab | undefined,
+  storedModel: ChatModel | undefined,
+  chatId: string,
+): Promise<TrustedWorktreeChatSendRequest> {
+  const { resolveSendModelPin } = await import('../agents/agent-default-model');
+  const sendModelPin = await resolveSendModelPin(
+    request.projectId,
+    storedModel,
+    request.model ?? undefined,
+    {
+      worktreeId: request.worktreeId,
+      chatId,
+      executionHarness:
+        request.model && request.model !== existingTab?.model
+          ? getExecutionHarnessForModel(request.model)
+          : existingTab?.executionHarness,
+    },
+  );
+  if (sendModelPin === undefined) return request;
+  return {
+    ...request,
+    model: sendModelPin,
+    providerType: getProviderForModel(sendModelPin) ?? request.providerType,
+    executionHarness:
+      existingTab?.executionHarness === undefined
+        ? resolveFreshPinHarness(sendModelPin, { intent: 'send' })
+        : getExecutionHarnessForModel(sendModelPin),
+  };
+}
+
 async function sendWorktreeChatMessageNow(
   request: TrustedWorktreeChatSendRequest,
   options: ChatServiceOptions,
@@ -3342,28 +3387,7 @@ async function sendWorktreeChatMessageNow(
   }
   // Settle the model, including one stored on the chat, before the tab and the
   // prompt are written.
-  const { resolveSendModelPin } = await import('../agents/agent-default-model');
-  const sendModelPin = await resolveSendModelPin(
-    request.projectId,
-    storedModel,
-    request.model ?? undefined,
-    {
-      worktreeId: request.worktreeId,
-      chatId,
-      executionHarness:
-        request.model && request.model !== existingTab?.model
-          ? getExecutionHarnessForModel(request.model)
-          : existingTab?.executionHarness,
-    },
-  );
-  if (sendModelPin !== undefined) {
-    request = {
-      ...request,
-      model: sendModelPin,
-      providerType: getProviderForModel(sendModelPin) ?? request.providerType,
-      executionHarness: getExecutionHarnessForModel(sendModelPin),
-    };
-  }
+  request = await withSendModelPin(request, existingTab, storedModel, chatId);
   // A chat-id-less send (portal/mobile New Task, automations) is policed by
   // its caller against the PROVIDER DEFAULT, because the reusable empty tab
   // above is invisible to that preflight — it has no chat id to look up. If
@@ -4071,24 +4095,42 @@ async function sendWorktreeChatMessageNow(
     request.turnOverride?.modelConfig?.thinkingLevel === 'persistent'
       ? undefined
       : modelConfig;
-  const inheritedExecutionHarness =
-    existingTab?.executionHarness ??
-    (existingTab?.model
+  const keepsTabRouting = !clearStaleTabModel && !switchesProvider;
+  const changedModelHarness =
+    request.model && request.model !== existingTab?.model
+      ? resolveFreshPinHarness(request.model, { intent: 'send' })
+      : undefined;
+  // The tab model's harness is this send's pin unless the send names another
+  // model that has a harness; then it is only compared (switchesHarness).
+  const inheritsTabHarness =
+    keepsTabRouting &&
+    (!request.model ||
+      request.model === existingTab?.model ||
+      changedModelHarness === undefined);
+  const existingExecutionHarness = keepsTabRouting
+    ? (existingTab?.executionHarness ??
+      (existingTab?.model && inheritsTabHarness
+        ? resolveFreshPinHarness(existingTab.model, { intent: 'send' })
+        : undefined))
+    : undefined;
+  // Comparison only: never saved, so it skips the helper.
+  const comparedExistingHarness =
+    existingExecutionHarness ??
+    (keepsTabRouting && !inheritsTabHarness && existingTab?.model
       ? getExecutionHarnessForModel(existingTab.model)
       : undefined);
-  const existingExecutionHarness =
-    clearStaleTabModel || switchesProvider
-      ? undefined
-      : inheritedExecutionHarness;
   const requestedExecutionHarness = request.model
-    ? request.model === existingTab?.model && existingExecutionHarness
-      ? existingExecutionHarness
-      : getExecutionHarnessForModel(request.model)
+    ? request.model === existingTab?.model
+      ? (existingExecutionHarness ??
+        resolveFreshPinHarness(request.model, { intent: 'send' }))
+      : changedModelHarness
     : undefined;
   const executionHarness =
     requestedExecutionHarness ??
     existingExecutionHarness ??
-    (request.model ? getExecutionHarnessForModel(request.model) : undefined);
+    (request.model
+      ? resolveFreshPinHarness(request.model, { intent: 'send' })
+      : undefined);
   if (
     echoedExecutionHarness !== undefined &&
     executionHarness !== undefined &&
@@ -4110,8 +4152,8 @@ async function sendWorktreeChatMessageNow(
   );
   const switchesHarness =
     requestedExecutionHarness !== undefined &&
-    existingExecutionHarness !== undefined &&
-    requestedExecutionHarness !== existingExecutionHarness;
+    comparedExistingHarness !== undefined &&
+    requestedExecutionHarness !== comparedExistingHarness;
   const userMessage = buildPersistedUserMessage(request, userMessageId, now);
   const automationInfoMessage = buildAutomationInfoMessage(
     request,

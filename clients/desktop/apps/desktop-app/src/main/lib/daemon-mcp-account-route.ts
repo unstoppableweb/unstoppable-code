@@ -9,6 +9,8 @@ import {
 import {
   CATALOG_GRANTS,
   CORE_CATALOG_MCP_ACCOUNT_COPY_CODES,
+  CORE_CATALOG_MCP_ACCOUNT_GET_SIGN_IN_REVISION,
+  mcpAccountSignInError,
   type CanopyCallerDescriptor,
   type McpAccountCopyDeviceServerParams,
   type McpAccountCopyDeviceServerResult,
@@ -40,6 +42,8 @@ import { logMainProcessWarn } from './main-process-logging';
 import { MCP_ACCOUNT_UNCERTAIN_WRITE } from '../ipc/app-error-rejection';
 import { daemonUnavailableError } from './daemon-mcp-curated-route';
 import { getDataDir } from './paths';
+import type { AccountMcpConnectionPoll } from '../canopy-cloud/mcp-account-poll-route';
+import { awaitAccountMcpConnection } from '../canopy-cloud/mcp-connections';
 
 /**
  * `core.catalog.mcpAccount.*` reads and writes on the daemon (CAN-3166 S12).
@@ -63,8 +67,10 @@ import { getDataDir } from './paths';
  * tools.set) are eligible on all three platforms after cloud custody
  * activation, account admission, and the connection's advertised capability
  * check, for local window senders only (a remote-bridge window runs in
- * process). Credential-bearing start/update, account-bound await, and MCP
- * reference rewriting are not core operations and stay main IPC paths.
+ * process). A sign-in await polls `get` from main for every caller, Remote
+ * Control included, bound to the account it started under (CAN-9913).
+ * Credential-bearing start/update and MCP reference rewriting are not core
+ * operations and stay main IPC paths.
  */
 
 /** Platforms that route MCP account READ ops via the daemon. */
@@ -184,12 +190,22 @@ type Send<T> = (
   options: { readonly signal: AbortSignal },
 ) => Promise<T>;
 
+/**
+ * A sign-in await's poll (CAN-9913): the account the wait started under and
+ * the absolute time (ms) the wait ends.
+ */
+interface AwaitBinding {
+  readonly accountId: string;
+  readonly deadlineAt: number;
+}
+
 async function askDaemon<T>(
   read: Send<T>,
   op: string,
   instruction: boolean,
   expectedCloudAccountId: string,
   isDefinite: (error: unknown) => boolean = isDefiniteWriteAnswer,
+  bound?: AwaitBinding,
 ): Promise<T | typeof IN_PROCESS> {
   const accountRoute = getDaemonDomainRoute<CloudAccountDaemonRoute>(
     DAEMON_DOMAIN_IDS.cloudAccount,
@@ -222,6 +238,14 @@ async function askDaemon<T>(
   // An op this connection does not offer (an attached non-proven peer) runs
   // in process: nothing is sent, so admission need not settle first.
   if (!session.manifest.has('operations', op)) return IN_PROCESS;
+  // A daemon without `get` revision 2 (pre-CAN-9913) never sends the
+  // sign-in code, so an await's poll there is not offered either.
+  if (
+    bound &&
+    (session.manifest.schemaRevisions?.get(op) ?? 1) <
+      CORE_CATALOG_MCP_ACCOUNT_GET_SIGN_IN_REVISION
+  )
+    return IN_PROCESS;
   const dropped = (): boolean =>
     session.signal.aborted && !owner.signal.aborted;
   const accountIdentity = await accountRoute.admissionIdentity(session);
@@ -248,12 +272,15 @@ async function askDaemon<T>(
   let answer: T;
   // Every call is bounded and aborts with the session (CAN-9911 S12). The
   // daemon gets the same absolute deadline, so its work ends with main's wait.
-  const deadlineAt = new Date(
+  // An await's poll ends with the wait when that is sooner (CAN-9913).
+  const endsAt = Math.min(
     Date.now() + DAEMON_MCP_ACCOUNT_CALL_DEADLINE_MS,
-  ).toISOString();
+    bound?.deadlineAt ?? Number.POSITIVE_INFINITY,
+  );
+  const deadlineAt = new Date(endsAt).toISOString();
   const signal = AbortSignal.any([
     session.signal,
-    AbortSignal.timeout(DAEMON_MCP_ACCOUNT_CALL_DEADLINE_MS),
+    AbortSignal.timeout(Math.max(0, endsAt - Date.now())),
   ]);
   try {
     answer = await read(
@@ -348,13 +375,14 @@ async function runOnDaemon<T>(
   op: string,
   instructionMode = false,
   beforeSend?: () => void | Promise<void>,
+  bound?: AwaitBinding,
 ): Promise<T> {
   if (!selectDaemonMcpAccountRoute(platforms)) return inProcess();
   // Bind the call to the account main is signed in as when the request
   // starts, before any setup await: the daemon refuses with accountMismatch
   // before any cloud call when its credential is another account's. With no
-  // account to bind, nothing is sent (CAN-9911).
-  const expectedCloudAccountId = peekCanopyCloudAccountId();
+  // account to bind, nothing is sent (CAN-9911). An await binds its own.
+  const expectedCloudAccountId = bound?.accountId ?? peekCanopyCloudAccountId();
   if (!expectedCloudAccountId) return inProcess();
   if (getElectronDaemonHealth().isLatched()) throw outage();
   // A fallback runs main's call under whoever is signed in now: after a
@@ -366,7 +394,14 @@ async function runOnDaemon<T>(
   await beforeSend?.();
   let answer: T | typeof IN_PROCESS;
   try {
-    answer = await askDaemon(read, op, instructionMode, expectedCloudAccountId);
+    answer = await askDaemon(
+      read,
+      op,
+      instructionMode,
+      expectedCloudAccountId,
+      undefined,
+      bound,
+    );
   } catch (error) {
     const reason = daemonUnreachableReason(error);
     if (reason !== null) {
@@ -374,9 +409,26 @@ async function runOnDaemon<T>(
       getElectronDaemonHealth().noteFallback('mcp_account_route', reason);
       throw outage();
     }
+    // An await's poll never re-runs on main's credential after dispatch: a
+    // lease fence or the daemon's unreadable custody is the outage, which
+    // may be tried again; any other answer ends the wait as it is (CAN-9913).
+    const payload = payloadOf(error);
+    if (
+      bound &&
+      payload?.code === undefined &&
+      (payload?.kind === 'unavailable' ||
+        /^The client lease /.test(payload?.message ?? ''))
+    ) {
+      const retryable = classifyError(
+        daemonUnavailableError('same_request'),
+        'external.service_unavailable',
+      );
+      routeUnavailable.add(retryable);
+      throw retryable;
+    }
     if (
       isPreEffectDecline(error) ||
-      (!instructionMode && readDeclined(error))
+      (!instructionMode && !bound && readDeclined(error))
     ) {
       logMainProcessWarn('MCP account op in process (daemon declined)', {
         op,
@@ -467,13 +519,108 @@ function restoreReauthSentinel(error: unknown): never {
   throw error;
 }
 
+/** A daemon `get` row, which may carry a PENDING sign-in code (CAN-9913). */
+type DaemonAccountRow = AccountMcpConnection & { lastError?: string | null };
+
+/** Never handed past main: the in-process row has no `lastError` either. */
+function withoutLastError(row: DaemonAccountRow): AccountMcpConnection {
+  const connection = { ...row };
+  delete connection.lastError;
+  return connection;
+}
+
+/**
+ * The one daemon `get` send. `revision` 2 (an await's poll) may answer a
+ * PENDING row's sign-in code (CAN-9913); `wait` also aborts the query.
+ */
+function getAccountRowSend(
+  id: string,
+  revision?: typeof CORE_CATALOG_MCP_ACCOUNT_GET_SIGN_IN_REVISION,
+  wait?: AbortSignal,
+): Send<DaemonAccountRow> {
+  return (session, _meta, call) => {
+    const params = { id, ...(revision ? { revision } : {}), _meta };
+    const options = wait
+      ? { signal: AbortSignal.any([call.signal, wait]) }
+      : call;
+    return session.query('core.catalog.mcpAccount.get', params, options);
+  };
+}
+
 export function getAccountMcpConnectionSend(
   id: string,
 ): Send<AccountMcpConnection> {
-  return (session, _meta, options) => {
-    const params = { id, _meta };
-    return session.query('core.catalog.mcpAccount.get', params, options);
+  return async (session, _meta, options) =>
+    withoutLastError(await getAccountRowSend(id)(session, _meta, options));
+}
+
+/**
+ * One `mcp-servers:await-account` poll on the daemon for every caller,
+ * bound to the wait's own account and deadline (CAN-9913). An outage ends
+ * the wait. The caller stops at `wait`'s abort even while session setup or
+ * admission is pending; the shared session lives on, and nothing is sent
+ * once `wait` aborted.
+ */
+export function pollAccountMcpConnectionOnRoute(
+  id: string,
+  bound: AwaitBinding,
+  wait: AbortSignal,
+  inProcess: () => Promise<AccountMcpConnectionPoll>,
+): Promise<AccountMcpConnectionPoll> {
+  const revision = CORE_CATALOG_MCP_ACCOUNT_GET_SIGN_IN_REVISION;
+  const send: Send<AccountMcpConnectionPoll> = async (session, _meta, call) => {
+    wait.throwIfAborted();
+    const read = getAccountRowSend(id, revision, wait);
+    const row = await read(session, _meta, call);
+    const signInError = mcpAccountSignInError(row.status, row.lastError);
+    return { connection: withoutLastError(row), signInError };
   };
+  const polled = runOnDaemon(
+    DAEMON_MCP_ACCOUNT_READ_PLATFORMS,
+    send,
+    inProcess,
+    'core.catalog.mcpAccount.get',
+    false,
+    undefined,
+    bound,
+  );
+  return new Promise<AccountMcpConnectionPoll>((resolve, reject): void => {
+    const stop = (): void => {
+      const reason: unknown = wait.reason;
+      reject(reason instanceof Error ? reason : new Error('Wait ended.'));
+    };
+    if (wait.aborted) stop();
+    else wait.addEventListener('abort', stop, { once: true });
+    void polled
+      .then(resolve, reject)
+      .finally((): void => wait.removeEventListener('abort', stop));
+  });
+}
+
+/** A cloud 5xx or lost reply on a poll (never a definite refusal or outage). */
+export function isTransientAccountMcpPollFailure(error: unknown): boolean {
+  const payload = payloadOf(error);
+  return (
+    (payload?.code === 'core.catalog.mcpAccount.connectionFailed' &&
+      payload.retry.kind === 'same_request') ||
+    (payload?.kind === 'internal' && payload.code === undefined)
+  );
+}
+
+/**
+ * `mcp-servers:await-account` on the daemon (CAN-9913): every poll of the
+ * wait is `core.catalog.mcpAccount.get`, bound to the account the wait
+ * started under. The await loop never imports this module, whose graph
+ * reaches Electron, so the poll is handed to it here.
+ */
+export function awaitAccountMcpConnectionOnRoute(
+  id: string,
+  options?: { timeoutMs?: number },
+): Promise<AccountMcpConnection> {
+  return awaitAccountMcpConnection(id, options, {
+    poll: pollAccountMcpConnectionOnRoute,
+    isTransient: isTransientAccountMcpPollFailure,
+  });
 }
 
 export function listAccountMcpConnectionsSend(): Send<

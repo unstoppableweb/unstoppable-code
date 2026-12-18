@@ -13,11 +13,15 @@ import {
   defineRuntimeModule,
   type RuntimeModule,
 } from '../../kernel/runtime-profile-graph';
-import { CanopyOperationError } from '../../runtime/errors';
+import {
+  CanopyOperationError,
+  canopyCancelledError,
+} from '../../runtime/errors';
 import type { CanopyHandlerContext } from '../../runtime/types';
 import {
   ollamaChildEnvironment,
   ollamaDiscoveryEnvironment,
+  type OllamaInstallationStatus,
   type OllamaPreferences,
   type OllamaServiceBrand,
   type OllamaServiceHost,
@@ -77,6 +81,34 @@ export interface CoreOllamaModule {
 }
 
 const MAX_MESSAGE = 4_096;
+
+/**
+ * The executable a path from main's open-file dialog names (CAN-9909): on
+ * macOS the picked Ollama.app's bundled CLI, and on Windows only a file named
+ * ollama.exe. `validateOllamaExecutable` checks the result.
+ */
+function pickedOllamaExecutable(
+  platform: NodeJS.Platform,
+  picked: string,
+): string {
+  if (platform === 'darwin' && picked.endsWith('.app'))
+    return `${picked}/Contents/Resources/ollama`;
+  if (platform === 'win32' && !picked.toLowerCase().endsWith('ollama.exe'))
+    throw new Error('Select the Ollama executable named ollama.exe.');
+  return picked;
+}
+
+/** Whether a detection changed the executable Ollama sessions run against. */
+function installationMoved(
+  before: OllamaInstallationStatus,
+  after: OllamaInstallationStatus,
+): boolean {
+  return (
+    before.ready !== after.ready ||
+    before.path !== after.path ||
+    before.version !== after.version
+  );
+}
 
 /** Saved settings still use the model, so nothing was deleted (CAN-9905). */
 class OllamaModelInUseError extends Error {
@@ -284,6 +316,19 @@ export function createCoreOllamaModule(
     try {
       return await callContext.run(store, work);
     } catch (error) {
+      // An abandoned call's aborted request is a cancel, not an Ollama
+      // failure; the service's own typed refusals keep their codes. fetch
+      // rejects with the signal's reason (the dispatcher's abort source), or
+      // an AbortError when the signal carries none.
+      if (
+        context.signal.aborted &&
+        (error === context.signal.reason ||
+          (typeof error === 'object' &&
+            error !== null &&
+            'name' in error &&
+            error.name === 'AbortError'))
+      )
+        throw canopyCancelledError();
       throw toOperationError(error);
     } finally {
       store.environment = undefined;
@@ -370,28 +415,54 @@ export function createCoreOllamaModule(
             params.reservedPort,
             params.discovery,
           ),
+        // CAN-9909: a saved connection change ends every Ollama session, as
+        // main's handler did after the call; main ends them on the item.
         'core.ollama.configuration.set': (params, context) =>
           run(
             context,
-            () =>
-              service.setConfiguration({
+            async () => {
+              const state = await service.setConfiguration({
                 mode: params.mode,
                 port: params.port,
-              }),
+              });
+              publish({ kind: 'providerModelsChanged' });
+              return state;
+            },
             null,
             params.discovery,
           ),
+        // `path` is what main's open-file dialog returned; a validated pick
+        // that is now the installation ends every Ollama session.
         'core.ollama.executablePath.set': (params, context) =>
           run(
             context,
-            () => service.setExecutablePath(params.path),
+            async () => {
+              const path = pickedOllamaExecutable(
+                options.platform,
+                params.path,
+              );
+              const state = await service.setExecutablePath(path);
+              if (state.installation.ready && state.installation.path === path)
+                publish({ kind: 'providerModelsChanged' });
+              return state;
+            },
             null,
             params.discovery,
           ),
+        // A detection that moved the executable ends every Ollama session.
         'core.ollama.installation.detect': (params, context) =>
           run(
             context,
-            () => service.redetectInstallation({ force: params.force }),
+            async () => {
+              await service.initialize();
+              const before = (await service.getState()).installation;
+              const state = await service.redetectInstallation({
+                force: params.force,
+              });
+              if (installationMoved(before, state.installation))
+                publish({ kind: 'providerModelsChanged' });
+              return state;
+            },
             null,
             params.discovery,
           ),

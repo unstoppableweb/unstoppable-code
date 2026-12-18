@@ -4,6 +4,7 @@ import log from 'electron-log/main.js';
 import type { LogMessage, Transport } from 'electron-log';
 import {
   AsyncMainLogSink,
+  isolatedMainLogPath,
   type MainLogFlushResult,
 } from './async-main-log-sink';
 import { existsSync } from 'node:fs';
@@ -82,7 +83,7 @@ export function getMainLogPath(
 ): string {
   const normalizedIsolatedDataDirectory = isolatedDataDirectory?.trim();
   if (normalizedIsolatedDataDirectory) {
-    return join(normalizedIsolatedDataDirectory, 'logs', 'main.log');
+    return isolatedMainLogPath(normalizedIsolatedDataDirectory);
   }
 
   if (platform === 'darwin') {

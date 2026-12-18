@@ -1,5 +1,8 @@
 import { isRecord } from '../w5/commit-log/is-record';
 
+/** The envelope version the owner flip writes. */
+export const PREFERENCES_FLIP_ENVELOPE_VERSION = 2;
+
 export type PreferencesDocumentSlot = 'primary' | 'lastGood' | 'generation';
 
 /** One preferences document, bound by the host to its storage. */

@@ -239,7 +239,8 @@ runs; pipes are unexecuted off Windows. CAN-3861 adds compile-time parity.
 
 `attachOrStartCanopyDaemon` attaches to a live core or spawns once with explicit
 `--data-root` and `--runtime-mode`. Hosts inject read-only discovery, a supervisor,
-a startup claim (required off Windows), and `attach`, usually `connectCanopyClient`.
+a startup claim (required off Windows; a Windows host without one falls back to
+an in-process spawn lease, CAN-10258), and `attach`, usually `connectCanopyClient`.
 Auth carries the requested `dataRootHash`; discovery checks PID start identity
 before protocol range. Nothing deletes a descriptor. One deadline (default 30 s)
 bounds every phase, re-probing every 100 ms. The startup claim only serializes
@@ -265,8 +266,9 @@ turns it on yet.
   startup claim is held, which the child then adopts, and before `spawnDaemon`.
   The launch deadline stops while it runs under its own budget; caller abort
   still applies. A failure spawns nothing. The claim is released only after
-  `run` settles, even when its budget expired first. Windows has no claim, so
-  it refuses the hook `capability_unavailable`.
+  `run` settles, even when its budget expired first. Windows refuses the hook
+  `capability_unavailable` until its pre-spawn step ships (L7a), even with a
+  startup claim (CAN-10274).
 - `probeCanopyDaemon` classifies the descriptor and connects to a live daemon
   through the caller's `connect`, which must not lease, so the daemon's idle
   grace keeps running. It returns `absent`, `stale`, `incompatible`,

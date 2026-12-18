@@ -125,6 +125,10 @@ import type { GatewayInferenceAdapter } from '@canopy/core-runtime/node/model-br
 import { gatewayInferenceAdapter } from '@canopy/protocol/model-gateway/presets';
 import { ibmBobDesktopUserAgent } from '../lib/ibm-bob-client';
 import {
+  accountProxyChatUsesNativeSignIn,
+  prepareAccountProxyChatRoutes,
+} from '../account-proxy/chat-pins-lazy';
+import {
   resolveAccountProxySessionRoute,
   previewAccountProxySessionRoute,
 } from '../account-proxy/routing';
@@ -1635,12 +1639,28 @@ async function resolveRoutingOverride(
       'This model is no longer available. Pick another model to continue.',
     );
   }
+  // A chat that chose its Claude sign-in over the proxy (CAN-10320) keeps
+  // its work there, delegated and helper runs included: like "My
+  // subscription", a failed sign-in fails instead of spending AI Credits.
+  if (
+    provider === 'claude' &&
+    (routeSessionId !== undefined ||
+      options.accountProxyParentSessionId !== undefined)
+  )
+    await prepareAccountProxyChatRoutes('claude');
+  const subscriptionBillingOverride =
+    options.subscriptionBillingOverride === true ||
+    (provider === 'claude' &&
+      [routeSessionId, options.accountProxyParentSessionId].some(
+        (key) =>
+          key !== undefined && accountProxyChatUsesNativeSignIn('claude', key),
+      ));
   // Only AI Credits chosen for this chat or for every session beats the
   // account proxy the user turned on for this device. Stale session routing
   // is no choice, matching the attempt below (CAN-4200).
   const aiCreditsChosen = isAiCreditsChosenOverAccountProxy(
     effectiveTabAiCreditsRouting(routingState, provider),
-    options.subscriptionBillingOverride,
+    subscriptionBillingOverride,
     inspectedRoutingMode,
   );
   if (options.requiredAccountProxyConnectionId && aiCreditsChosen) {
@@ -1704,7 +1724,7 @@ async function resolveRoutingOverride(
     routingState,
     provider,
     checkNativeAuth,
-    options.subscriptionBillingOverride,
+    subscriptionBillingOverride,
     inspectedRoutingMode,
   );
   const resolvedAttempt = routingAttemptOf(decision);

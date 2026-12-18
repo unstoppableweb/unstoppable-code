@@ -36,3 +36,6 @@ export const LEDGER_LIMITS = {
    */
   actorLabelsMax: 512,
 } as const;
+
+/** At most this many keys per receipt-key lookup. */
+export const LEDGER_RECEIPT_KEYS_MAX = 100;

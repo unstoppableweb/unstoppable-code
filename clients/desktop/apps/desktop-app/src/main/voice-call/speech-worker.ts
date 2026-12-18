@@ -12,6 +12,7 @@
  * helper on Linux receives it. Nothing here writes audio or text anywhere.
  */
 import type { MessagePortMain, ParentPort } from 'electron';
+import type { VoiceDeliveryCue } from '@canopy/protocol/canopy-core';
 import {
   localTtsFiles,
   type AsrModelFiles,
@@ -190,6 +191,8 @@ interface TtsJob {
   readonly text: string;
   readonly epoch: number;
   readonly kokoroReadings: boolean;
+  /** Cloud mode only: the phrase's delivery cue, passed on to main. */
+  readonly cue: VoiceDeliveryCue | undefined;
   /** Cloud mode: asked of main (`synthesize`), answered or not. */
   requested: boolean;
   /** Cloud mode: main's audio, waiting for earlier phrases to be posted. */
@@ -366,6 +369,7 @@ async function runTts(
         id: job.id,
         epoch: job.epoch,
         text: job.text,
+        ...(job.cue === undefined ? {} : { cue: job.cue }),
       });
     }
   };
@@ -415,6 +419,7 @@ async function runTts(
           text: data.text,
           epoch: data.epoch,
           kokoroReadings: data.kokoroReadings === true,
+          cue: data.cue,
           requested: false,
           audio: null,
           timer: null,

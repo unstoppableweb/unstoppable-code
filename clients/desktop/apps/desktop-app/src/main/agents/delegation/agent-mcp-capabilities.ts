@@ -1,5 +1,5 @@
 import { readClaudeEnabledPlugins } from '@canopy/execution-engine/node/claude/claude-enabled-plugins';
-import { resolveInheritedCursorRoots } from '../../cursor/inherited-roots';
+import { resolveInheritedCursorRoots } from '@canopy/desktop-shared/node/cursor/inherited-roots';
 import { getOpenCodeMcpBaseEnv } from '@canopy/desktop-shared/node/opencode/mcp-servers';
 import { readFile } from 'node:fs/promises';
 import os from 'node:os';

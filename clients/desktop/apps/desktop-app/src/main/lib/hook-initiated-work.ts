@@ -2,8 +2,8 @@ import {
   HookFiring,
   type HookFiringHost,
   type HookProjectOwner,
-  type InitiatedWorkEngine,
-} from '@canopy/core-runtime/node/initiated-work';
+} from '@canopy/core-runtime/node/initiated-work/hook-firing';
+import type { InitiatedWorkEngine } from '@canopy/core-runtime/node/initiated-work/engine';
 import type { HookDescriptor } from '@canopy/desktop-shared/types';
 import {
   getActiveDesktopRuntime,

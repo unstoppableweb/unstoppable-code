@@ -17,6 +17,7 @@
  * `RECORD_CHAT_STORAGE_GOLDEN=1 npm test -- chat-storage-commit-golden`.
  */
 import { createHash } from 'node:crypto';
+import ts from 'typescript';
 import {
   mkdir,
   mkdtemp,
@@ -1421,11 +1422,17 @@ describe('CAN-9199: chat storage host ports (S6b-2 Q1)', () => {
     'documents',
     'document-types',
   ]);
-  // Modules that never write, so they need no host port and have no desktop
-  // shim. Only the daemon's cost reads import one (CAN-9231), through its
-  // `authority()` and `indexes()` reads; any other store module stays behind
-  // the host ports.
-  const READ_ONLY_MODULES = new Set(['chat-storage-read']);
+  // Store modules that never write, so callers may import them without
+  // installing host ports (this list also skips them in the shim-shape check
+  // below, even when a main-side shim still exists, as for
+  // persisted-chat-message-validation). chat-storage-read has no desktop shim
+  // and only exposes read-only ChatStorageV2 helpers (CAN-9231); any other
+  // store module stays behind the host ports.
+  const READ_ONLY_MODULES = new Set([
+    'chat-storage-read',
+    // pure validator, no storage I/O (CAN-9199 I2b-0)
+    'persisted-chat-message-validation',
+  ]);
   const STORE_SPEC_PATTERN =
     /@canopy\/core-runtime\/node\/chat\/storage\/([\w-]*)/g;
   const SKIPPED_DIRECTORIES = new Set([
@@ -1501,6 +1508,141 @@ describe('CAN-9199: chat storage host ports (S6b-2 Q1)', () => {
         `export * from '${CORE_STORE_SPEC}${module}';`,
       ]);
     }
+  });
+
+  const PURE_SHARED_PACKAGE = /^@canopy\/(?:protocol|agent-transcript)(?:\/|$)/;
+  // Direct dependencies permitted for each read-only module (canonical paths).
+  // Any other import (fs, node:fs, db/sqlite, storage/host ports, or sibling
+  // store modules) fails closed.
+  const READ_ONLY_ALLOWED_IMPORTS: Readonly<
+    Record<string, ReadonlySet<string>>
+  > = {
+    'chat-storage-read': new Set([
+      'packages/core-runtime/src/node/chat/storage/chat-storage-v2',
+    ]),
+    'persisted-chat-message-validation': new Set([
+      'packages/core-runtime/src/node/type-guards',
+    ]),
+  };
+
+  function collectModuleSpecifiers(filePath: string, text: string): string[] {
+    const found: string[] = [];
+    const source = ts.createSourceFile(
+      filePath,
+      text,
+      ts.ScriptTarget.Latest,
+      false,
+    );
+    const literal = (expr: ts.Expression | undefined): string =>
+      expr &&
+      (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr))
+        ? expr.text
+        : '<dynamic>';
+    const visit = (node: ts.Node): void => {
+      if (
+        (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+        node.moduleSpecifier &&
+        ts.isStringLiteral(node.moduleSpecifier)
+      )
+        found.push(node.moduleSpecifier.text);
+      else if (
+        ts.isImportEqualsDeclaration(node) &&
+        ts.isExternalModuleReference(node.moduleReference)
+      )
+        found.push(literal(node.moduleReference.expression));
+      else if (ts.isCallExpression(node)) {
+        const callee = node.expression;
+        if (
+          callee.kind === ts.SyntaxKind.ImportKeyword ||
+          (ts.isIdentifier(callee) &&
+            (callee.text === 'require' ||
+              callee.text === 'getBuiltinModule')) ||
+          (ts.isPropertyAccessExpression(callee) &&
+            (callee.name.text === 'require' ||
+              callee.name.text === 'getBuiltinModule'))
+        )
+          found.push(literal(node.arguments[0]));
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
+    return found;
+  }
+
+  function canonicalModuleTarget(fromFile: string, specifier: string): string {
+    const raw = specifier.startsWith('.')
+      ? relative(REPO, join(dirname(fromFile), specifier))
+          .split(sep)
+          .join('/')
+      : specifier.startsWith('@canopy/core-runtime/')
+        ? `packages/core-runtime/src/${specifier.slice('@canopy/core-runtime/'.length)}`
+        : specifier;
+    return raw.replace(/\.(?:[cm]?[jt]sx?)$/, '').replace(/\/index$/, '');
+  }
+
+  function findDisallowedReadOnlyImports(
+    module: string,
+    filePath: string,
+    text: string,
+  ): string[] {
+    const allowed = READ_ONLY_ALLOWED_IMPORTS[module];
+    const offenders: string[] = [];
+    for (const specifier of collectModuleSpecifiers(filePath, text)) {
+      const target = canonicalModuleTarget(filePath, specifier);
+      const isPurePackage =
+        PURE_SHARED_PACKAGE.test(target) &&
+        !target.includes('..') &&
+        !target.includes('\\');
+      if (!isPurePackage && !allowed?.has(target))
+        offenders.push(`${module}: ${specifier} -> ${target}`);
+    }
+    return offenders;
+  }
+
+  it('every READ_ONLY_MODULES entry imports no fs, db, or storage-port modules', async () => {
+    const offenders: string[] = [];
+    for (const module of READ_ONLY_MODULES) {
+      const filePath = join(CORE_STORE, `${module}.ts`);
+      offenders.push(
+        ...findDisallowedReadOnlyImports(
+          module,
+          filePath,
+          await readFile(filePath, 'utf8'),
+        ),
+      );
+    }
+    const typeGuardsPath = join(
+      REPO,
+      'packages/core-runtime/src/node/type-guards.ts',
+    );
+    expect(
+      collectModuleSpecifiers(
+        typeGuardsPath,
+        await readFile(typeGuardsPath, 'utf8'),
+      ),
+    ).toEqual([]);
+    expect(offenders).toEqual([]);
+
+    const probe = [
+      "import /* comment */ 'node:fs';",
+      'void import(`node:fs/promises`);',
+      "void require('node:sqlite');",
+      "void process.getBuiltinModule('fs');",
+      "export * from '../../../storage/index.js';",
+      "import './chat-storage-transactions.js';",
+      "import './chat-writer-authority';",
+      "import '../search/schema';",
+      "import '@canopy/core-runtime/node/chat/search/indexer';",
+      "import './chat-storage-v2';",
+      'void import(dynamicSpecifier);',
+    ].join('\n');
+    expect(
+      findDisallowedReadOnlyImports(
+        'persisted-chat-message-validation',
+        join(CORE_STORE, 'persisted-chat-message-validation.ts'),
+        probe,
+      ),
+    ).toHaveLength(11);
   });
 
   // The hosts' installers: Electron main's installs at module load; the

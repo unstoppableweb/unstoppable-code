@@ -19,6 +19,7 @@ import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as waitFor } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import electronPath from 'electron';
 import {
@@ -27,6 +28,7 @@ import {
 } from '@playwright/test';
 import { measureE2eHarnessOperation } from '../../../../scripts/lib/e2e-harness-measurement.mjs';
 import {
+  SUPERVISED_POSIX_TEARDOWN_ENV,
   SUPERVISED_RETAIN_FILE_ENV,
   groupIsRetained,
   killProcessTree,
@@ -40,6 +42,12 @@ import {
 } from '../performance/process-tree-supervisor.mjs';
 import headlessBootstrap from '../performance/browser-profiles-production-headless-bootstrap.cjs';
 import { assertProductionHeadlessTerminal } from '../performance/browser-profiles-evidence.mjs';
+import {
+  stageRendererPreload,
+  rendererPreloadEvidence,
+  rendererPreloadSnapshot,
+  rendererPreloadHosts,
+} from '../performance/renderer-collector-preload.mjs';
 import { CanopyAppDriver } from './canopyApp.mjs';
 import { seedDemoWorkspaces } from './demoWorkspaces.mjs';
 import { RENDERER_GONE_MARKER } from './renderer-gone-marker.mjs';
@@ -246,34 +254,75 @@ export function parseSupervisedTreePid(rawPid) {
 }
 
 /**
- * Read the supervisor's process-tree PID file. On Windows a missing or still
- * empty file is retried until a short deadline before the original read error
- * is reported; other platforms read once.
+ * Read the supervisor's process-tree PID file. Windows and early observers
+ * retry a missing or empty file up to the deadline. Other callers read once.
  */
 export async function readSupervisedTreePid(
   pidFile,
   {
     platform = process.platform,
     readFile = readFileSync,
-    wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    wait = waitFor,
     now = () => Date.now(),
     timeoutMs = SUPERVISED_PID_FILE_TIMEOUT_MS,
     pollIntervalMs = 50,
+    signal,
   } = {},
 ) {
   const read = () => parseSupervisedTreePid(readFile(pidFile, 'utf8'));
-  if (platform !== 'win32') return read();
+  if (platform !== 'win32' && !signal) return read();
   const deadline = now() + timeoutMs;
   while (now() < deadline) {
+    signal?.throwIfAborted();
     try {
       const raw = String(readFile(pidFile, 'utf8'));
       if (raw.trim()) return parseSupervisedTreePid(raw);
     } catch (error) {
       if (error?.code !== 'ENOENT') throw error;
     }
-    await wait(Math.min(pollIntervalMs, Math.max(0, deadline - now())));
+    await wait(
+      Math.min(pollIntervalMs, Math.max(0, deadline - now())),
+      undefined,
+      { signal },
+    );
   }
+  signal?.throwIfAborted();
   return read();
+}
+
+/** Observe the child PID while Playwright waits to attach to Electron. */
+export async function launchWithSupervisedPid(pidFile, launch, onPublished) {
+  // A reused user-data directory can still hold the previous launch's PID.
+  rmSync(pidFile, { force: true });
+  const controller = new AbortController();
+  const published = readSupervisedTreePid(pidFile, {
+    signal: controller.signal,
+    timeoutMs: Infinity,
+  }).then((pid) => {
+    controller.signal.throwIfAborted();
+    onPublished(pid);
+  });
+  // Publication can fail before Playwright settles.
+  void published.catch(() => {});
+  let timer;
+  try {
+    const app = await launch();
+    // Keep the existing post-attach grace period without spending it while
+    // Playwright is still starting the supervisor.
+    timer = setTimeout(
+      () =>
+        controller.abort(
+          new Error(`Supervisor did not publish a PID: ${pidFile}`),
+        ),
+      SUPERVISED_PID_FILE_TIMEOUT_MS,
+    );
+    await published;
+    return app;
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+    await published.catch(() => {});
+  }
 }
 
 export function createAbruptTreeKiller(
@@ -563,6 +612,7 @@ export function registerSupervisedProcessTree(
     trackedGroupsFile: tracking.trackedGroupsFile,
     runNonce: tracking.runNonce,
     retainFile: tracking.retainFile,
+    requirePosixTeardown: tracking.requirePosixTeardown === true,
   });
 }
 
@@ -673,6 +723,7 @@ function readSupervisedPosixGroups(
   trackedGroupsFile,
   runNonce,
   readFile,
+  finalized = false,
 ) {
   if (!trackedGroupsFile || !runNonce) return null;
   try {
@@ -701,6 +752,7 @@ function readSupervisedPosixGroups(
       header.v !== 1 ||
       header.nonce !== runNonce ||
       header.rootPid !== supervisedTreePid ||
+      (finalized && header.finalized !== true) ||
       typeof header.rootStart !== 'string' ||
       !header.rootStart
     ) {
@@ -720,18 +772,19 @@ function readSupervisedPosixGroups(
           !Number.isInteger(record.pgid) ||
           record.pgid <= 1 ||
           record.pgid === supervisedTreePid ||
-          typeof record.leaderStart !== 'string' ||
-          !record.leaderStart ||
+          (!(finalized && record.leaderStart === null) &&
+            (typeof record.leaderStart !== 'string' || !record.leaderStart)) ||
           !Array.isArray(record.members)
         ) {
-          return [];
+          throw new Error('Invalid supervised group record');
         }
         const members = parseMembers(record.members);
-        if (!members) return [];
+        if (!members) throw new Error('Invalid supervised group members');
         return [
           { pgid: record.pgid, leaderStart: record.leaderStart, members },
         ];
-      } catch {
+      } catch (error) {
+        if (finalized) throw error;
         return [];
       }
     });
@@ -1079,6 +1132,137 @@ export async function crashW5SupervisedRuntime(
  * before signaling it. The supervisor's own grace-period cleanup remains the
  * async backstop.
  */
+async function confirmPosixTreeExit({
+  supervisedTreePid,
+  trackedGroupsFile,
+  runNonce,
+  readFile,
+  listProcesses,
+  delay,
+  now,
+  deadlineMs,
+  pollIntervalMs,
+  killTree,
+}) {
+  let watchdog = 'unconfirmed';
+  let receiptExists = false;
+  const readTerminal = (suffix) => {
+    try {
+      const { nonce, rootPid, ...terminal } = JSON.parse(
+        readFile(`${trackedGroupsFile}${suffix}`, 'utf8'),
+      );
+      if (runNonce && nonce === runNonce && rootPid === supervisedTreePid)
+        return terminal;
+    } catch {
+      // The supervisor may have exited before writing terminal evidence.
+    }
+    return null;
+  };
+  const watchdogTerminal = readTerminal('.watchdog.terminal');
+  const supervisorTerminal = readTerminal('.supervisor.terminal');
+  try {
+    const contents = readFile(`${trackedGroupsFile}.watchdog.closed`, 'utf8');
+    receiptExists = true;
+    const receipt = JSON.parse(contents);
+    if (
+      runNonce &&
+      receipt.nonce === runNonce &&
+      receipt.rootPid === supervisedTreePid
+    )
+      watchdog = 'closed';
+  } catch {
+    // A launcher exit alone does not prove the detached watchdog's outcome.
+  }
+  const files = [trackedGroupsFile, `${trackedGroupsFile}.watchdog`];
+  const records = files.map((file) =>
+    readSupervisedPosixGroups(
+      supervisedTreePid,
+      file,
+      runNonce,
+      readFile,
+      true,
+    ),
+  );
+  const complete =
+    records.every(Boolean) &&
+    records[0].root.leaderStart === records[1].root.leaderStart;
+  const groups = files.flatMap((file, index) => {
+    const record =
+      records[index] ??
+      readSupervisedPosixGroups(supervisedTreePid, file, runNonce, readFile);
+    return record ? [record.root, ...record.groups] : [];
+  });
+  const ids = [...new Set(groups.map(({ pgid }) => pgid))].reverse();
+  const deadline = now() + deadlineMs;
+  const signaled = new Set();
+  let result;
+  do {
+    const remainingGroups = [];
+    const unverifiedGroups = complete ? [] : [supervisedTreePid];
+    let timer;
+    try {
+      const rows = await Promise.race([
+        listProcesses({ requireComplete: true }),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, Math.max(0, deadline - now()));
+        }),
+      ]);
+      if (!rows?.length) throw new Error('Process snapshot unavailable');
+      for (const pgid of ids) {
+        const candidates = groups.filter((group) => group.pgid === pgid);
+        const owned = candidates.some((group) =>
+          posixProcessGroupIsOwned(group, rows),
+        );
+        const knownAlive = rows.some(({ pid, startTime }) =>
+          candidates.some((group) => group.members.get(pid) === startTime),
+        );
+        if (owned || knownAlive) remainingGroups.push(pgid);
+        else if (rows.some((row) => row.pgid === pgid))
+          unverifiedGroups.push(pgid);
+        const controllerGroup = rows.find(
+          ({ pid }) => pid === process.pid,
+        )?.pgid;
+        if (
+          owned &&
+          pgid !== controllerGroup &&
+          !signaled.has(pgid) &&
+          now() < deadline
+        ) {
+          // One ownership snapshot per signal. No other group is signaled on
+          // these rows after we await the operation below.
+          signaled.add(pgid);
+          await killTree(pgid, 'SIGKILL');
+          break;
+        }
+      }
+    } catch {
+      unverifiedGroups.push(...ids);
+    } finally {
+      clearTimeout(timer);
+    }
+    result = {
+      watchdog,
+      watchdogTerminal,
+      supervisorTerminal,
+      receiptExists,
+      remainingGroups,
+      unverifiedGroups: [...new Set(unverifiedGroups)],
+      status: 'unconfirmed',
+    };
+    if (
+      watchdog === 'closed' &&
+      complete &&
+      !remainingGroups.length &&
+      !unverifiedGroups.length
+    )
+      return { ...result, status: 'confirmed' };
+    if ((!complete || watchdog !== 'closed') && !remainingGroups.length) break;
+    if (now() >= deadline) break;
+    await delay(Math.min(pollIntervalMs, deadline - now()));
+  } while (now() <= deadline);
+  return result;
+}
+
 export async function reapSupervisedProcessTree(
   supervisedTreePid,
   {
@@ -1093,8 +1277,22 @@ export async function reapSupervisedProcessTree(
     retainFile,
     listProcesses = listPosixProcesses,
     readFile = readFileSync,
+    requirePosixTeardown = false,
   } = {},
 ) {
+  if (requirePosixTeardown)
+    return confirmPosixTreeExit({
+      supervisedTreePid,
+      trackedGroupsFile,
+      runNonce,
+      readFile,
+      listProcesses,
+      delay,
+      now,
+      deadlineMs,
+      pollIntervalMs,
+      killTree,
+    });
   const tracking =
     process.platform === 'win32'
       ? null
@@ -1431,8 +1629,15 @@ export function getMainWindow(
       page.off('close', listeners.closed);
       observed.delete(page);
     };
-    const finish = (error, page) => {
+    const finish = (error, page, native) => {
       if (settled) return;
+      const preload = rendererPreloadEvidence.get(electronApp);
+      if (preload && native)
+        preload.selected = {
+          contentsId: native.contentsId,
+          frameToken: native.frameToken,
+          pid: native.pid,
+        };
       note(error ? 'selection-rejected' : 'selected', page);
       observeLaunch?.(
         'main-window-selection',
@@ -1515,6 +1720,9 @@ export function getMainWindow(
                 destroyed: false,
                 parent: false,
                 url: window.webContents.getURL(),
+                contentsId: window.webContents.id,
+                frameToken: window.webContents.mainFrame?.frameToken,
+                pid: window.webContents.mainFrame?.osProcessId,
               };
             });
             observeLaunch?.('main-window-native-evaluate', 'fulfilled');
@@ -1555,7 +1763,7 @@ export function getMainWindow(
           !page.isClosed() &&
           rendererEntryIdentity(page.url()) === expectedUrl
         )
-          finish(undefined, page);
+          finish(undefined, page, native);
       } catch (error) {
         note('inspection-rejected', page, { pageClosed: page.isClosed() });
         if (!page.isClosed()) finish(error);
@@ -2709,6 +2917,11 @@ async function launchCanopyUnmeasured(options) {
 
   const viewportSize = resolveViewportSizeOption(options.viewportSize);
   const launchObserver = createLaunchObserver(options.boundaryRecord);
+  const preload = options.rendererInitScript
+    ? { main: null, renderer: null, selected: null, teardown: null }
+    : undefined;
+  if (preload)
+    launchObserver?.('renderer-preload-evidence', { evidence: preload });
   const showWindow =
     options.showWindow === true ||
     (options.showWindow === undefined &&
@@ -2727,6 +2940,7 @@ async function launchCanopyUnmeasured(options) {
   let electronApp;
   let supervisedTreePid;
   let sidecar;
+  let launchInvoked = false;
   const supervisedRunNonce = randomUUID();
   const supervisedPidFile = path.join(
     userDataDir,
@@ -2741,6 +2955,13 @@ async function launchCanopyUnmeasured(options) {
     options.retainDaemon === true && process.platform !== 'win32'
       ? path.join(userDataDir, '.e2e-supervised-retain.json')
       : undefined;
+  const registerTree = () =>
+    registerSupervisedProcessTree(electronApp, supervisedTreePid, {
+      trackedGroupsFile: supervisedGroupsFile,
+      runNonce: supervisedRunNonce,
+      retainFile: supervisedRetainFile,
+      requirePosixTeardown: options.requirePosixTeardown,
+    });
   try {
     if (supervisedRetainFile) rmSync(supervisedRetainFile, { force: true });
     const electronArgs = platformElectronArgs(
@@ -2804,6 +3025,9 @@ async function launchCanopyUnmeasured(options) {
       },
       { preserveProviderState: options.preserveProviderState === true },
     );
+    if (options.requirePosixTeardown)
+      electronEnv[SUPERVISED_POSIX_TEARDOWN_ENV] = '1';
+    else delete electronEnv[SUPERVISED_POSIX_TEARDOWN_ENV];
     if (options.productionWindowMode === 'headless') {
       const require = createRequire(import.meta.url);
       const packagePath = require.resolve('playwright-core/package.json');
@@ -2822,30 +3046,65 @@ async function launchCanopyUnmeasured(options) {
         ...launcher,
       });
     }
+    const rendererUrl = () =>
+      electronEnv.ELECTRON_RENDERER_URL ||
+      packagedMainWindowRendererUrl(mainEntryPath, electronEnv);
+    const rendererPreloadArgs = [];
+    if (options.rendererInitScript) {
+      const staging = mkdtempSync(path.join(userDataDir, '.perf-renderer-'));
+      const staged = path.join(staging, 'renderer-collector.cjs');
+      writeFileSync(
+        staged,
+        stageRendererPreload(rendererUrl(), options.rendererInitScript),
+        { flag: 'wx', mode: 0o600 },
+      );
+      rendererPreloadArgs.push('-r', staged);
+    }
     launchObserver?.('electron-launch', { outcome: 'entered' });
+    const launchElectron = async () => {
+      launchInvoked = true;
+      electronApp = await electron.launch({
+        executablePath: supervisorEntryPath,
+        cwd: runtimeRoot,
+        // Mock the macOS keychain so ad-hoc-signed test builds don't trigger
+        // the system "Keychain Not Found" dialog on every launch.
+        args: [
+          ...rendererPreloadArgs,
+          ...electronArgs,
+          ...(sidecar?.contractArgs ?? []),
+          sidecar?.launchEntryPath ?? mainEntryPath,
+          ...(options.applicationArgs ?? []),
+        ],
+        env: electronEnv,
+        // Playwright adds --no-sandbox to Linux Electron launches without this.
+        chromiumSandbox: true,
+        ...(options.recordVideoDir
+          ? { recordVideo: { dir: options.recordVideoDir } }
+          : {}),
+      });
+      if (options.requirePosixTeardown)
+        registerElectronTerminalObservation(electronApp);
+      if (preload) {
+        rendererPreloadHosts.set(electronApp.context(), electronApp);
+        rendererPreloadEvidence.set(electronApp, preload);
+      }
+      return electronApp;
+    };
     try {
-      electronApp = await measureE2eHarnessOperation(
+      await measureE2eHarnessOperation(
         'electron-process-start',
         launchMeasurementDetails(options),
         () =>
-          electron.launch({
-            executablePath: supervisorEntryPath,
-            cwd: runtimeRoot,
-            // Mock the macOS keychain so ad-hoc-signed test builds don't trigger
-            // the system "Keychain Not Found" dialog on every launch.
-            args: [
-              ...electronArgs,
-              ...(sidecar?.contractArgs ?? []),
-              sidecar?.launchEntryPath ?? mainEntryPath,
-              ...(options.applicationArgs ?? []),
-            ],
-            env: electronEnv,
-            // Playwright adds --no-sandbox to Linux Electron launches without this.
-            chromiumSandbox: true,
-            ...(options.recordVideoDir
-              ? { recordVideo: { dir: options.recordVideoDir } }
-              : {}),
-          }),
+          options.onSupervisedPidPublished
+            ? launchWithSupervisedPid(
+                supervisedPidFile,
+                launchElectron,
+                (pid) => {
+                  supervisedTreePid = pid;
+                  options.onSupervisedPidPublished(pid, supervisedPidFile);
+                },
+              )
+            : launchElectron(),
       );
       if (process.platform === 'win32' && !sidecar)
         registerElectronTerminalObservation(electronApp);
@@ -2855,19 +3114,13 @@ async function launchCanopyUnmeasured(options) {
       throw error;
     }
     if (sidecar) productionSidecars.set(electronApp, sidecar);
-    mainWindowRendererUrls.set(
-      electronApp,
-      electronEnv.ELECTRON_RENDERER_URL ||
-        packagedMainWindowRendererUrl(mainEntryPath, electronEnv),
-    );
-    supervisedTreePid = await readSupervisedTreePid(supervisedPidFile);
-    registerSupervisedProcessTree(electronApp, supervisedTreePid, {
-      trackedGroupsFile: supervisedGroupsFile,
-      runNonce: supervisedRunNonce,
-      retainFile: supervisedRetainFile,
-    });
+    mainWindowRendererUrls.set(electronApp, rendererUrl());
+    supervisedTreePid ??= await readSupervisedTreePid(supervisedPidFile);
+    registerTree();
+    options.onSupervisedProcessStarted?.({ electronApp, supervisedTreePid });
     trackDaemonDryRunLaunch(electronApp, userDataDir, {
       testInfo: options.testInfo ?? currentPlaywrightTestInfo(),
+      intentionalDaemonFault: options.intentionalDaemonFault,
     });
     // Diagnostics only: a failed relay must never fail the launch.
     await relayRendererCrashes(electronApp).catch(() => undefined);
@@ -2896,6 +3149,18 @@ async function launchCanopyUnmeasured(options) {
       }
     }
   } catch (error) {
+    if (options.requirePosixTeardown && launchInvoked) {
+      if (electronApp) {
+        supervisedTreePid ??= await readSupervisedTreePid(
+          supervisedPidFile,
+        ).catch(() => undefined);
+        registerTree();
+      }
+      await cleanupFailedLaunch(electronApp, userDataDir, error, {
+        reuseDir,
+        keepRootsWithoutHandle: true,
+      });
+    }
     if (sidecar) {
       await closeWithRetainedFailures(
         async () => {
@@ -2967,6 +3232,7 @@ export async function cleanupFailedLaunch(
   launchError,
   {
     reuseDir = false,
+    keepRootsWithoutHandle = false,
     removeDataDir = removeTestDataDir,
     platform = process.platform,
     windowsLauncherCloseTimeoutMs = DEFAULT_WINDOWS_LAUNCHER_CLOSE_TIMEOUT_MS,
@@ -2974,6 +3240,27 @@ export async function cleanupFailedLaunch(
     now = () => Date.now(),
   } = {},
 ) {
+  if (
+    supervisedProcessTrees.get(electronApp)?.requirePosixTeardown ||
+    (!electronApp && keepRootsWithoutHandle)
+  )
+    return closeWithRetainedFailures(
+      async () => {
+        throw launchError;
+      },
+      async () => {
+        if (!electronApp)
+          throw new Error(
+            `Electron shutdown unconfirmed; retained ${userDataDir} and ${userDataDir}-secure`,
+          );
+        // Let close remove owned roots after confirmed shutdown, before it
+        // surfaces any evidence failures.
+        await closeCanopy(electronApp, userDataDir, {
+          keepUserData: reuseDir,
+          removeDataDir,
+        });
+      },
+    );
   const closeStartedAt = now();
   if (electronApp) await electronApp.close().catch(() => undefined);
   if (reuseDir) throw launchError;
@@ -3098,6 +3385,78 @@ export function daemonFallbackCounters(snapshot) {
   return found;
 }
 
+// Register every Electron golden at launch, regardless of its name or lane.
+// Teardown then catches swallowed close errors and missing crash snapshots.
+// Capture and demo runs also use this harness but are outside the golden suite.
+/** @param {import('@playwright/test').TestInfo | undefined} testInfo */
+function requiresZeroDaemonFallbacks(testInfo) {
+  if (!testInfo?.file) return false;
+  const spec = path.relative(currentDirPath, testInfo.file);
+  return (
+    !path.isAbsolute(spec) &&
+    !spec.startsWith(`..${path.sep}`) &&
+    !spec.endsWith('.capture-spec.ts') &&
+    !spec.endsWith('.demo-spec.ts')
+  );
+}
+
+// Runs inside Electron main. Portal measures W5 work by resetting the shared
+// counters mid-launch. Save the bounded Files counters before each
+// reset, leaving the query's result and all other counter families alone.
+function observePortalResets({ app }) {
+  const prior = { resets: 0, overflow: 0, route: {}, invocations: {} };
+  const install = () => {
+    const query = globalThis.__CANOPY_WORK_COUNTERS__;
+    if (!query) return;
+    Object.defineProperty(globalThis, '__CANOPY_WORK_COUNTERS__', {
+      configurable: true,
+      value: Object.freeze({
+        ...query,
+        reset(options) {
+          const { counters } =
+            globalThis.__CANOPY_FILES_MAIN_EVIDENCE__.snapshot();
+          // Keep invalid input visible across resets. Adding null or a
+          // negative count could otherwise yield a plausible total.
+          prior.overflow +=
+            Number.isSafeInteger(counters.overflow) && counters.overflow >= 0
+              ? counters.overflow
+              : NaN;
+          for (const family of ['route', 'invocations'])
+            for (const [key, count] of Object.entries(counters[family]))
+              prior[family][key] = (prior[family][key] ?? 0) + count;
+          prior.resets++;
+          return query.reset(options);
+        },
+      }),
+    });
+  };
+  // Main installs the E2E query before it creates the first app window.
+  if (globalThis.__CANOPY_WORK_COUNTERS__) install();
+  else app.once('browser-window-created', install);
+  return prior;
+}
+
+async function readFilesEvidence(electronApp, launch) {
+  const prior = await launch?.prior;
+  return electronApp.evaluate((_, saved) => {
+    const snapshot =
+      globalThis.__CANOPY_FILES_MAIN_EVIDENCE__?.snapshot() ?? null;
+    if (!snapshot?.counters?.route) return snapshot;
+    const { counters } = snapshot;
+    // Keep malformed counts out of arithmetic and the JSON writer.
+    if (!Number.isSafeInteger(counters.overflow) || counters.overflow < 0)
+      counters.overflow = null;
+    else if (saved) counters.overflow += saved.overflow;
+    if (saved) {
+      snapshot.observedResets = saved.resets;
+      for (const family of ['route', 'invocations'])
+        for (const [key, count] of Object.entries(saved[family]))
+          counters[family][key] = (counters[family][key] ?? 0) + count;
+    }
+    return snapshot;
+  }, prior);
+}
+
 // packages/core-platform endpoints: the daemon binds beside this probe name.
 const DAEMON_SOCKET_LIMIT = { darwin: 103, linux: 107 };
 
@@ -3146,6 +3505,12 @@ function filesEvidenceContractError(snapshot) {
     }
     if (!isRecord(snapshot.counters) || !isRecord(snapshot.counters.route))
       return 'counters.route is not an object';
+    const { overflow } = snapshot.counters;
+    if (!Number.isSafeInteger(overflow) || overflow < 0)
+      return 'counters.overflow is not a count';
+    // A missed reset could erase a fallback even if the last read succeeded.
+    if ((snapshot.counters.generation ?? 0) !== (snapshot.observedResets ?? 0))
+      return 'Files counters reset without matching evidence';
     return null;
   })();
   return (
@@ -3195,6 +3560,23 @@ export const DAEMON_DRY_RUN_DIRECTORY = path.join(
 // Set by the lane's global setup, so its teardown checks only that run's launches.
 export const DAEMON_DRY_RUN_ID_ENV = 'CANOPY_E2E_DAEMON_DRY_RUN_ID';
 
+export function daemonDryRunVerifierPath(directory, pid, runId) {
+  return path.join(directory, `verifier-${pid}-${runId}`);
+}
+
+// Setup JSON survives teardown, and test.info() may already be gone during
+// worker cleanup. Defer only while the connected parent owns a live check.
+function hasDaemonDryRunVerifier(launch) {
+  return (
+    process.connected === true &&
+    typeof launch?.runId === 'string' &&
+    /^[a-f0-9-]{36}$/.test(launch.runId) &&
+    existsSync(
+      daemonDryRunVerifierPath(launch.directory, process.ppid, launch.runId),
+    )
+  );
+}
+
 function dryRunTestIdentity(testInfo) {
   return testInfo
     ? {
@@ -3219,7 +3601,7 @@ const daemonDryRunLaunches = new WeakMap();
 const daemonDryRunEvidence = new WeakMap();
 
 /**
- * Dry run only: registers the launch for the lane teardown's count and makes
+ * Registers the launch for the lane's fallback counter check and makes
  * every close of it, a spec's direct `electronApp.close()` included, record
  * its evidence first.
  */
@@ -3230,12 +3612,28 @@ export function trackDaemonDryRunLaunch(
     directory = DAEMON_DRY_RUN_DIRECTORY,
     env = process.env,
     testInfo = currentPlaywrightTestInfo(),
+    intentionalDaemonFault,
   } = {},
 ) {
-  if (!isDaemonFilesDryRun(env)) return null;
+  const dryRun = isDaemonFilesDryRun(env);
+  if (!dryRun && !requiresZeroDaemonFallbacks(testInfo)) return null;
+  // Annotations describe the fault for the report. Only this launch's
+  // reason can exempt it, and explicit Files dry runs always collect evidence.
+  if (
+    !dryRun &&
+    typeof intentionalDaemonFault === 'string' &&
+    intentionalDaemonFault.trim()
+  ) {
+    testInfo.annotations?.push({
+      type: 'intentional-daemon-fault',
+      description: intentionalDaemonFault,
+    });
+    return null;
+  }
   const launch = {
     launchId: randomUUID(),
     runId: env[DAEMON_DRY_RUN_ID_ENV] ?? null,
+    dryRun,
     userDataDir,
     directory,
   };
@@ -3246,6 +3644,13 @@ export function trackDaemonDryRunLaunch(
     lane: env.CANOPY_UI_TIMINGS_LANE ?? null,
     test: dryRunTestIdentity(testInfo),
   });
+  if (testInfo?.project?.name === 'portal') {
+    // Keep the accumulator in main, scoped to this launch. A failed hook
+    // cannot hide a reset: the generation check rejects incomplete evidence.
+    launch.prior = electronApp
+      .evaluateHandle(observePortalResets)
+      .catch(() => null);
+  }
   daemonDryRunLaunches.set(electronApp, launch);
   const close = electronApp.close;
   electronApp.close = (...args) =>
@@ -3277,9 +3682,7 @@ async function recordDaemonDryRunLaunch(
   let timer;
   try {
     snapshot = await Promise.race([
-      electronApp.evaluate(
-        () => globalThis.__CANOPY_FILES_MAIN_EVIDENCE__?.snapshot() ?? null,
-      ),
+      readFilesEvidence(electronApp, launch),
       new Promise((_, reject) => {
         timer = setTimeout(
           () => reject(new Error('Files evidence read timed out')),
@@ -3320,7 +3723,7 @@ async function recordDaemonDryRunLaunch(
 
 /**
  * Reads a launch's evidence once, however many closes, kills or captures
- * reach it. Only the first close (`reports`) reports its failures, so
+ * reach it. When enabled, only the first close reports its failures, so
  * `closeCanopy` and the wrapped `electronApp.close()` it calls never report
  * them twice, and a kill or capture leaves them to the close that follows.
  */
@@ -3334,7 +3737,8 @@ async function recordDaemonDryRunOnce(
   if (!entry) {
     const launch = daemonDryRunLaunches.get(electronApp);
     entry = {
-      reported: false,
+      reportPending: true,
+      launch,
       settled: recordDaemonDryRunLaunch(
         electronApp,
         userDataDir ?? launch?.userDataDir,
@@ -3350,25 +3754,32 @@ async function recordDaemonDryRunOnce(
       daemonDryRunEvidence.set(electronApp, entry);
   }
   const outcome = await entry.settled;
-  const reports = report && !entry.reported;
-  if (reports) entry.reported = true;
-  return { ...outcome, reports };
+  if (!report || !entry.reportPending) return { ...outcome, reports: false };
+  entry.reportPending = false;
+  // Default goldens still have fixture cleanup after close (including
+  // retained daemons). Let global teardown fail them after that cleanup.
+  const standalone = !hasDaemonDryRunVerifier(entry.launch);
+  return {
+    ...outcome,
+    reports: standalone || entry.launch?.dryRun,
+    standalone,
+  };
 }
 
 /** The failures a close must report for its evidence: [before, after] close. */
 function daemonDryRunFailures(evidence) {
   if (!evidence?.reports) return [[], []];
-  const fallbacks = evidence.record?.fallbacks ?? {};
-  return [
-    evidence.error ? [evidence.error] : [],
-    Object.keys(fallbacks).length > 0
-      ? [
-          new Error(
-            `Files dry run: the daemon route fell back ${JSON.stringify(fallbacks)}`,
-          ),
-        ]
-      : [],
-  ];
+  const { evidenceError, fallbacks = {} } = evidence.record ?? {};
+  const after = [];
+  if (evidence.standalone && evidenceError != null)
+    after.push(new Error(`Files dry run: ${evidenceError}`));
+  if (Object.keys(fallbacks).length > 0)
+    after.push(
+      new Error(
+        `Files dry run: the daemon route fell back ${JSON.stringify(fallbacks)}`,
+      ),
+    );
+  return [evidence.error ? [evidence.error] : [], after];
 }
 
 function throwCloseFailures(failures) {
@@ -3395,10 +3806,8 @@ async function closeWithDaemonDryRunEvidence(electronApp, close) {
 
 /**
  * Wraps a way to end a launch other than a close, such as the harness's
- * `killAbruptly`, so a dry-run launch's evidence is read while the app is
- * still alive. It never throws for the dry run: its callers tear down right
- * after it, and that close reports a fallback. Outside the dry run it is
- * `end` unchanged.
+ * `killAbruptly`, so a registered launch's evidence is read while the app
+ * is still alive. Unregistered launches call `end` unchanged.
  */
 export function endingWithDaemonDryRunEvidence(electronApp, end) {
   return (...args) =>
@@ -3409,11 +3818,11 @@ export function endingWithDaemonDryRunEvidence(electronApp, end) {
 
 /**
  * For a spec that ends a launch itself (`process.kill(mainPid, 'SIGKILL')`,
- * `app.quit()`, `app.exit()`): reads its dry-run evidence while the app is
+ * `app.quit()`, `app.exit()`): reads its fallback counters while the app is
  * alive, since the lane teardown fails a launch whose evidence could only be
  * read after it exited. Call it right before the end: the first read is the
- * launch's only one. Never throws, so it is safe in cleanup paths; the close
- * that follows reports a fallback. Resolves null outside the dry run.
+ * launch's only one. Never throws. Teardown checks the result, and explicit
+ * dry runs also report at close. Resolves null for unregistered launches.
  */
 export async function captureDaemonDryRunEvidence(electronApp) {
   if (!daemonDryRunLaunches.has(electronApp)) return null;
@@ -3445,12 +3854,17 @@ export async function closeCanopy(electronApp, userDataDir, options = {}) {
 }
 
 async function closeCanopyUnrecorded(electronApp, userDataDir, options) {
+  const supervisedTree = supervisedProcessTrees.get(electronApp);
+  const requirePosixTeardown = supervisedTree?.requirePosixTeardown === true;
   const {
     retainDaemon = false,
     keepUserData = false,
+    requireLauncherExit: launcherExitRequired = false,
     reapTree = reapSupervisedProcessTree,
     removeDataDir = removeTestDataDir,
-    gracefulCloseTimeoutMs = DEFAULT_GRACEFUL_CLOSE_TIMEOUT_MS,
+    gracefulCloseTimeoutMs = requirePosixTeardown
+      ? 15_000
+      : DEFAULT_GRACEFUL_CLOSE_TIMEOUT_MS,
     windowsLauncherCloseTimeoutMs = DEFAULT_WINDOWS_LAUNCHER_CLOSE_TIMEOUT_MS,
     forcedCloseTimeoutMs = 2_000,
     scheduleTimeout = setTimeout,
@@ -3460,6 +3874,11 @@ async function closeCanopyUnrecorded(electronApp, userDataDir, options) {
     wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     now = () => Date.now(),
   } = options;
+  const requireLauncherExit = launcherExitRequired || requirePosixTeardown;
+  if (requirePosixTeardown && (retainDaemon || platform === 'win32'))
+    throw new Error(
+      'Confirmed POSIX teardown requires a POSIX launch without retained daemons',
+    );
   return measureE2eHarnessOperation(
     'close-canopy',
     {
@@ -3473,7 +3892,6 @@ async function closeCanopyUnrecorded(electronApp, userDataDir, options) {
       // stays independent of profile-test helpers and their filesystem imports.
       const observed = (stage, action) =>
         record?.observe ? record.observe(stage, action) : action();
-      const supervisedTree = supervisedProcessTrees.get(electronApp);
       const supervisedTreePid = supervisedTree?.pid;
       // CAN-5862: keep the daemon (and its runs) running after the app
       // quits. The app still closes when retention can't be recorded; the
@@ -3495,6 +3913,28 @@ async function closeCanopyUnrecorded(electronApp, userDataDir, options) {
         }
       }
       const terminalObservation = electronTerminalObservations.get(electronApp);
+      const preload = rendererPreloadEvidence.get(electronApp);
+      if (preload) {
+        const pending = [
+          electronApp
+            .evaluate(
+              () => globalThis.__CANOPY_RENDERER_PRELOAD_STEPS__ ?? null,
+            )
+            .then((main) => {
+              preload.main = main;
+            }),
+        ];
+        if (!preload.renderer)
+          pending.push(
+            mainWindowSelections.get(electronApp)?.then(async (page) => {
+              preload.renderer = await page.evaluate(rendererPreloadSnapshot);
+            }),
+          );
+        await Promise.race([
+          Promise.allSettled(pending),
+          waitFor(2_000, null, { ref: false }),
+        ]);
+      }
       // A Windows terminal failure reports these steps, so the next run shows
       // whether the harness forced Electron or its launcher.
       const closeSteps = [];
@@ -3573,20 +4013,22 @@ async function closeCanopyUnrecorded(electronApp, userDataDir, options) {
           status: playwrightCloseStatus,
         });
       };
-      const cleanup = async () => {
+      const reap = async () => {
         const shouldReap =
           supervisedTreePid !== undefined &&
           !(platform === 'win32' && playwrightCloseStatus === 'closed');
         if (shouldReap) {
           trace('reap-start');
-          await observed('owned-tree-reap', () =>
+          const result = await observed('owned-tree-reap', () =>
             reapTree(supervisedTreePid, {
               trackedGroupsFile: supervisedTree.trackedGroupsFile,
               runNonce: supervisedTree.runNonce,
               retainFile: supervisedTree.retainFile,
+              ...(requirePosixTeardown && { requirePosixTeardown }),
             }),
           );
           trace('reap-complete');
+          return result;
         } else if (supervisedTreePid !== undefined) {
           // A successful Playwright close means Electron has exited; the
           // supervisor and its watchdog own any remaining descendants. Do not
@@ -3594,7 +4036,18 @@ async function closeCanopyUnrecorded(electronApp, userDataDir, options) {
           // an unrelated process in this test task.
           trace('reap-skipped-retired-windows-pid');
         }
-        if (platform === 'win32' && terminalObservation && !sidecar) {
+      };
+      const cleanup = async () => {
+        // Reap a hung app first, but let a cleanly exiting launcher finish.
+        const waitBeforeReap =
+          requireLauncherExit &&
+          terminalObservation &&
+          playwrightCloseStatus === 'closed';
+        let reaped = waitBeforeReap ? undefined : await reap();
+        if (
+          terminalObservation &&
+          (requireLauncherExit || (platform === 'win32' && !sidecar))
+        ) {
           // The terminal check below and the data-root removal both need the
           // supervisor to have finished its cleanup.
           const startedAt = now();
@@ -3622,6 +4075,36 @@ async function closeCanopyUnrecorded(electronApp, userDataDir, options) {
               userDataDir,
             });
         }
+        if (waitBeforeReap) reaped = await reap();
+        if (preload)
+          preload.teardown = {
+            ...reaped,
+            playwrightCloseStatus,
+            launcher: terminalObservationSnapshot(terminalObservation),
+          };
+        if (requirePosixTeardown && reaped?.status !== 'confirmed') {
+          const closePath = waitBeforeReap
+            ? 'clean-close'
+            : playwrightCloseStatus === 'closed'
+              ? 'backstop-no-launcher-observation'
+              : 'playwright-failure-backstop';
+          throw new Error(
+            `Electron shutdown unconfirmed: watchdog and process groups ${JSON.stringify({ closePath, playwrightCloseStatus: playwrightCloseStatus ?? 'error', receiptExists: null, watchdogTerminal: null, ...reaped })}`,
+          );
+        }
+        if (requireLauncherExit) {
+          if (playwrightCloseStatus !== 'closed' || !terminalObservation)
+            throw new Error(
+              'Electron cleanup requires a clean Playwright close and an observed launcher exit',
+            );
+          if (expiredLauncherObservation)
+            throw new ElectronTerminalResultError(expiredLauncherObservation, {
+              closeSteps,
+            });
+          assertSuccessfulElectronTerminalResult(terminalObservation, {
+            closeSteps,
+          });
+        }
         if (sidecar) {
           assert(
             supervisedTreePid !== undefined &&
@@ -3643,7 +4126,7 @@ async function closeCanopyUnrecorded(electronApp, userDataDir, options) {
         }
         trace('complete');
       };
-      if (sidecar) {
+      if (sidecar || requireLauncherExit) {
         await closeWithRetainedFailures(close, cleanup);
         if (retainError) throw retainError;
         return;

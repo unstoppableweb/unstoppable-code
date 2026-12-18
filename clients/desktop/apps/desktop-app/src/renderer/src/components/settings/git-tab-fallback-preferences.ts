@@ -114,6 +114,7 @@ export function createGitTabFailedLoadPreferences(): PreferencesData {
     branchNamingThinkingLevel: 'off',
     branchNamingInstructions: '',
     pipelineAdvisorEnabled: true,
+    pipelineAdvisorAutomaticRuns: 'all',
     slackOrchestratorRequestsEnabled: false,
     messagingChannelRequestsEnabled: {},
     orgMemoryInjectionEnabled: true,

@@ -3,7 +3,10 @@ import {
   forcedRemovalError,
   removalAuthorizationError,
 } from '@canopy/core-runtime/node/catalog/mcp-removal-handlers';
-import { MCP_REMOVAL_GRANT } from '@canopy/protocol/canopy-core';
+import {
+  MCP_REMOVAL_GRANT,
+  type CanopyCallerDescriptor,
+} from '@canopy/protocol/canopy-core';
 import {
   CatalogMutationRuns,
   createCoreCollectionEntryHandlers,
@@ -45,7 +48,7 @@ import {
   daemonCatalogSnapshot,
   withDaemonPluginPublish,
 } from '../lib/daemon-catalog-selection-route';
-import { withDaemonCatalogPluginInstall } from './daemon-catalog-plugin-install-route';
+import { catalogPluginInstallAlias } from './daemon-catalog-plugin-install-route';
 import {
   withDaemonCollectionEntryDelete,
   withDaemonCollectionEntryGet,
@@ -73,11 +76,9 @@ export function createCoreCatalogAdapter(options: {
   const host =
     options.host ??
     createDesktopCatalogMutationHost(createDesktopCatalogHost());
-  const handlers = createCoreCatalogHandlers({
-    host,
-    runs,
-    failClosed: (context) => isDaemonRoutableCaller(context.caller),
-  });
+  const failClosed = (context: { caller: CanopyCallerDescriptor }): boolean =>
+    isDaemonRoutableCaller(context.caller);
+  const handlers = createCoreCatalogHandlers({ host, runs, failClosed });
   const skillHandlers = createCoreSkillCatalogHandlers({
     host: options.skillHost ?? createDesktopSkillCatalogHost(),
     runs,
@@ -212,9 +213,9 @@ export function createCoreCatalogAdapter(options: {
       // side and runs it when the daemon declines.
       'core.catalog.plugin.install': options.host
         ? handlers.instructions['core.catalog.plugin.install']
-        : withDaemonCatalogPluginInstall(
+        : catalogPluginInstallAlias(
             handlers.instructions['core.catalog.plugin.install'],
-            { find: (entryId) => host.findPlugin(entryId) },
+            { host, runs, failClosed },
           ),
       // CAN-9911 S-E3a: a plugin without a package is served only by
       // core-daemon; a skill and a plugin with a package stay in process.

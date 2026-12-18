@@ -1,3 +1,5 @@
+/// <reference lib="es2021.weakref" />
+
 import type { ChatMessage } from '@/stores/chatStore';
 import type { AgentUsage } from '@canopy/desktop-shared/types';
 import type { AuthDependencyFailure } from '@canopy/protocol/auth-recovery';
@@ -397,8 +399,18 @@ function sameTurnRevision(cached: TurnGroup, next: TurnGroup): boolean {
 }
 
 // ---------------------------------------------------------------------------
-// Core computation — always runs the full pipeline for correctness,
-// preserves referential identity of completed groups for React.memo.
+// Reuse a settled page only while the store still owns that exact revision.
+// A new page, edit, late tool result or replay replaces the message array.
+// A weak value could disappear between two tab clicks even when the store
+// still has the page. Bound the number of derived pages instead. Neither
+// the lookup nor the eviction queue keeps the source messages alive.
+interface SettledPage extends TurnGroupCache {
+  agentUsage: Record<string, AgentUsage> | undefined;
+  groups: TurnGroupOrMessage[];
+}
+const MAX_SETTLED_PAGES = 12;
+const settledPages = new WeakMap<ChatMessage[], SettledPage>();
+const pageOrder: WeakRef<ChatMessage[]>[] = [];
 // ---------------------------------------------------------------------------
 
 /**
@@ -406,7 +418,7 @@ function sameTurnRevision(cached: TurnGroup, next: TurnGroup): boolean {
  * are structurally identical to their cached versions are returned by reference
  * so React.memo can skip re-rendering them.
  *
- * Unlike a split/slice approach, this always processes the complete message
+ * On any input change this processes the complete message
  * list through `mergeToolResults`, which guarantees that late-arriving
  * background-agent sub-messages (with `parentToolUseId` pointing into
  * earlier turns) are correctly folded into their parent agent blocks.
@@ -427,6 +439,20 @@ export function computeIncrementalTurnGroups(
     'turn_grouping',
     { messages: messages.length },
   );
+  // Partial histories depend on a separate set of turn boundaries and live
+  // turns can acquire new owners. Always process those through the full fold.
+  const reusable =
+    trailingTurnSettled && !compactedTurnIds?.size && messages.length > 0;
+  const previous = reusable ? settledPages.get(messages) : undefined;
+  if (previous?.chatId === chatId && previous.agentUsage === agentUsage) {
+    // The local cache replaces these collections on the next change, never
+    // mutates them. Two surfaces can independently continue the same revision.
+    cache.chatId = chatId;
+    cache.completedGroups = previous.completedGroups;
+    cache.displayMessages = previous.displayMessages;
+    finishPerformanceStage({ groups: previous.groups.length });
+    return previous.groups;
+  }
   // Invalidate cache on chat switch
   if (cache.chatId !== chatId) {
     cache.chatId = chatId;
@@ -467,6 +493,16 @@ export function computeIncrementalTurnGroups(
   );
 
   cache.completedGroups = nextCompleted;
+  if (reusable) {
+    if (!previous) {
+      if (pageOrder.length >= MAX_SETTLED_PAGES) {
+        const oldest = pageOrder.shift()?.deref();
+        if (oldest) settledPages.delete(oldest);
+      }
+      pageOrder.push(new WeakRef(messages));
+    }
+    settledPages.set(messages, { ...cache, agentUsage, groups: result });
+  }
   finishPerformanceStage({ groups: result.length });
   return result;
 }

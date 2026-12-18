@@ -53,6 +53,7 @@ import type * as T14StagingPort from '../../../../core-daemon/src/mcp-harness-st
 import type * as S14Route from '../lib/daemon-mcp-harness-install-route';
 import type * as S14CuratedRoute from '../lib/daemon-mcp-curated-route';
 import type * as S711apAccountRoute from '../lib/daemon-mcp-account-route';
+import type * as McpAcctClient from '../canopy-cloud/client';
 import type * as S711apServerRoute from '../lib/daemon-mcp-server-route';
 import { readErrorClassification } from '@canopy/protocol/app-errors/classification';
 import { existsSync } from 'node:fs';
@@ -98,6 +99,7 @@ import {
   McpHarnessStagingFactsSchema,
 } from '@canopy/protocol/canopy-core';
 import { relayAllows } from '../canopy-runtime/renderer-relay/surface-allowlist';
+import { createCoreMcpHarnessInstallHandlers as d2aHarnessInstallHandlers } from '@canopy/core-runtime/node/catalog/mcp-harness-install-handlers';
 import { createPortableMcpHarnessStagers as t14CreatePortableMcpHarnessStagers } from '@canopy/desktop-shared/node/mcp/harness-stagers';
 import {
   buildOpenCodeMcpServers as t14BuildOpenCodeMcpServers,
@@ -4540,6 +4542,64 @@ process.exit(0);
       expect(s14Fs.existsSync(mockState.localRecordFile)).toBe(false);
     });
 
+    it('a cancelled record read stops waiting for a lease still publishing (CAN-9910 D2a)', async () => {
+      // Only the writer's finally settles a claimed lease, so the wait must
+      // follow the caller's signal rather than the write.
+      let settle: () => void = () => undefined;
+      const publishing = new Promise<void>((resolve) => {
+        settle = resolve;
+      });
+      const reads: string[] = [];
+      const { queries } = d2aHarnessInstallHandlers({
+        records: {
+          store: {
+            read: () => {
+              reads.push('read');
+              return Promise.resolve({});
+            },
+          },
+        } as unknown as Parameters<
+          typeof d2aHarnessInstallHandlers
+        >[0]['records'],
+        staging: {
+          port: {} as unknown as NonNullable<
+            Parameters<typeof d2aHarnessInstallHandlers>[0]['staging']
+          >['port'],
+          leases: {
+            issue: () => 'unused',
+            take: () => {
+              throw new Error('unused');
+            },
+            whenSettled: () => publishing,
+          },
+        },
+      });
+      const list = queries['core.catalog.mcpServer.harnessInstall.list'];
+      const contextFor = (signal: AbortSignal): Parameters<typeof list>[1] =>
+        ({ caller: CALLER, signal }) as unknown as Parameters<typeof list>[1];
+      const cancelled = new AbortController();
+      const waiting = list(
+        { afterLease: 'held' },
+        contextFor(cancelled.signal),
+      );
+      cancelled.abort();
+      await expect(waiting).rejects.toMatchObject({
+        payload: { kind: 'cancelled' },
+      });
+      await expect(
+        list({ afterLease: 'held' }, contextFor(cancelled.signal)),
+      ).rejects.toMatchObject({ payload: { kind: 'cancelled' } });
+      expect(reads).toEqual([]);
+      // An uncancelled read still waits for the publication, then reads.
+      const patient = list(
+        { afterLease: 'held' },
+        contextFor(new AbortController().signal),
+      );
+      settle();
+      await expect(patient).resolves.toEqual({ records: {} });
+      expect(reads).toEqual(['read']);
+    });
+
     it('keeps Copilot retry in main and refuses to retry a harness missing from the record', async () => {
       const serverId = nextServerId();
       const dependencies = coreDeps(
@@ -5823,6 +5883,7 @@ describe('CAN-9913 7.11ap MCP account window ops refuse daemon outages', () => {
   const connectionGet = jest.fn<Promise<unknown>, [unknown, unknown]>();
   const admissionIdentity = jest.fn<Promise<string | undefined>, []>();
   const warn = jest.fn();
+  const accountChanges = new Set<(entry: unknown) => void>();
   let accountRoute: typeof S711apAccountRoute;
   let markLost: typeof S14Connection.markUnreachable;
   let ClientError: typeof S14CoreClient.CanopyClientError;
@@ -5857,6 +5918,12 @@ describe('CAN-9913 7.11ap MCP account window ops refuse daemon outages', () => {
       }));
       jest.doMock('../lib/canopy-cloud-account-store', () => ({
         peekCanopyCloudAccountId: (): string | null => state.account,
+        subscribeCanopyCloudAccountChanges: (
+          listener: (entry: unknown) => void,
+        ): (() => void) => {
+          accountChanges.add(listener);
+          return (): void => void accountChanges.delete(listener);
+        },
       }));
       jest.doMock('../lib/main-process-logging', () => ({
         ...jest.requireActual<object>('../lib/main-process-logging'),
@@ -6311,6 +6378,404 @@ describe('CAN-9913 7.11ap MCP account window ops refuse daemon outages', () => {
     expect(notFound).not.toHaveProperty('payload.code');
     expect(domain).not.toHaveBeenCalled();
   });
+
+  describe('mcp-servers:await-account polls core.catalog.mcpAccount.get on the daemon for every caller (CAN-9913)', () => {
+    const PENDING = {
+      id: 'conn-1',
+      serverKey: 'custom:conn-1',
+      configId: 'default',
+      displayName: 'Example MCP',
+      status: 'PENDING',
+      routeId: 'route_1',
+      enabledTools: null,
+      kind: 'CUSTOM',
+    } as const;
+    const poll = (inProcess: jest.Mock): Promise<unknown> =>
+      accountRoute.pollAccountMcpConnectionOnRoute(
+        'conn-1',
+        { accountId: 'account-1', deadlineAt: Date.now() + 5_000 },
+        new AbortController().signal,
+        inProcess,
+      );
+    // A daemon that advertises `get` revision 2 (the sign-in code).
+    const revised = (query: jest.Mock): void => {
+      connectionGet.mockResolvedValue({
+        client: {
+          signal: new AbortController().signal,
+          manifest: {
+            has: (): boolean => true,
+            schemaRevisions: new Map([['core.catalog.mcpAccount.get', 2]]),
+          },
+          query,
+        },
+      });
+    };
+
+    it.each<Platform>(['darwin', 'linux', 'win32'])(
+      'on %s a poll asks get bound to the wait account and keeps only the sign-in code in main',
+      async (platform) => {
+        state.platform = platform;
+        state.account = 'account-2';
+        const query = jest
+          .fn<Promise<unknown>, [string, unknown, unknown]>()
+          .mockResolvedValue({ ...PENDING, lastError: 'access_denied' });
+        revised(query);
+        const inProcess = ran();
+        const before = Date.now();
+        await expect(poll(inProcess)).resolves.toEqual({
+          connection: PENDING,
+          signInError: 'access_denied',
+        });
+        const [op, params] = query.mock.calls[0] ?? [];
+        expect([op, params]).toMatchObject([
+          'core.catalog.mcpAccount.get',
+          {
+            id: 'conn-1',
+            revision: 2,
+            _meta: { expectedCloudAccountId: 'account-1' },
+          },
+        ]);
+        // The daemon's deadline is the wait's (5 s), not the route's 75 s.
+        const sent = JSON.stringify(params).match(/"deadlineAt":"([^"]+)"/);
+        expect(Date.parse(sent?.[1] ?? '') - before).toBeLessThan(6_000);
+        expect(inProcess).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      ['a lease fence', 'not_found', 'The client lease expired.', true],
+      ['unreadable custody', 'unavailable', 'Cloud account unavailable.', true],
+      ['a missing connection', 'not_found', 'Not found.', false],
+    ] as const)(
+      'a poll answered with %s after dispatch is never polled in process',
+      async (_name, kind, message, outage) => {
+        const answer = new ClientError({
+          kind,
+          message,
+          retry: { kind: 'never' },
+        });
+        revised(jest.fn().mockRejectedValue(answer));
+        const inProcess = ran();
+        const refused = await poll(inProcess).catch((error: unknown) => error);
+        expect(readErrorClassification(refused)?.code).toBe(
+          outage ? 'external.service_unavailable' : undefined,
+        );
+        expect(refused).toMatchObject({
+          payload: outage
+            ? { kind: 'unavailable', retry: { kind: 'same_request' } }
+            : { kind },
+        });
+        expect(inProcess).not.toHaveBeenCalled();
+      },
+    );
+
+    it('a daemon without get revision 2 is not asked; the poll runs in process', async () => {
+      const query = jest.fn();
+      session({ query });
+      const inProcess = jest.fn().mockResolvedValue({ signInError: null });
+      await expect(poll(inProcess)).resolves.toEqual({ signInError: null });
+      expect(query).not.toHaveBeenCalled();
+    });
+
+    // The whole await loop, with main's credential context faked: each
+    // poll goes to the daemon, and a switch ends it as account-changed.
+    const credentials = jest.fn<Promise<unknown>, []>();
+    let isolatedRoute: typeof S711apAccountRoute;
+    let CloudError: typeof McpAcctClient.CanopyCloudClientError;
+    // The error class of the route mcp-connections loaded, in this isolate.
+    let IsolatedClientError: typeof S14CoreClient.CanopyClientError;
+    beforeAll(async () => {
+      await jest.isolateModulesAsync(async () => {
+        jest.doMock('../canopy-cloud/client', () => ({
+          ...jest.requireActual<object>('../canopy-cloud/client'),
+          resolveCanopyCloudCredentialContext: (): Promise<unknown> =>
+            credentials(),
+        }));
+        // The handler's own entry point: it hands the daemon poll to the
+        // await loop of this isolate's mcp-connections.
+        isolatedRoute = await import('../lib/daemon-mcp-account-route');
+        ({ CanopyCloudClientError: CloudError } =
+          await import('../canopy-cloud/client'));
+        ({ CanopyClientError: IsolatedClientError } =
+          await import('@canopy/core-client'));
+      });
+    });
+    afterAll(() => jest.dontMock('../canopy-cloud/client'));
+    const OWNER = { apiKey: 'ck_1', baseUrl: 'https://cloud.example.com' };
+    // The loop runs through the handler's route helper in this block's
+    // isolate, with the 7.11ap mocks.
+    const SLOW = 30_000;
+    const wait = (timeoutMs = 15_000): Promise<unknown> =>
+      isolatedRoute.awaitAccountMcpConnectionOnRoute('conn-1', { timeoutMs });
+    const CONNECTED = { ...PENDING, status: 'CONNECTED' };
+    beforeEach(() => {
+      credentials
+        .mockReset()
+        .mockResolvedValue({ ...OWNER, account: { id: 'account-1' } });
+    });
+
+    it.each([true, false])(
+      'a sign-in seen by the owner read ends the wait before any poll (notified first: %s)',
+      async (notified) => {
+        // The wait starts under account-1; the read returns the new account.
+        credentials.mockImplementationOnce(() => {
+          const signedIn = { apiKey: 'ck_2', account: { id: 'account-2' } };
+          if (notified)
+            for (const listener of accountChanges) listener(signedIn);
+          return Promise.resolve({ ...OWNER, ...signedIn });
+        });
+        await expect(wait()).rejects.toMatchObject({
+          code: 'account-changed',
+        });
+        expect(connectionGet).not.toHaveBeenCalled();
+      },
+      SLOW,
+    );
+
+    it(
+      'a key replaced for the same account while a stale owner read runs ends the wait',
+      async () => {
+        credentials.mockImplementationOnce(() => {
+          for (const listener of accountChanges)
+            listener({ apiKey: 'ck_new', account: { id: 'account-1' } });
+          return Promise.resolve({ ...OWNER, account: { id: 'account-1' } });
+        });
+        await expect(wait()).rejects.toMatchObject({
+          code: 'account-changed',
+        });
+        expect(connectionGet).not.toHaveBeenCalled();
+      },
+      SLOW,
+    );
+
+    it(
+      'a switch away and back while the owner is read still ends the wait',
+      async () => {
+        credentials.mockImplementationOnce(() => {
+          for (const id of ['account-2', 'account-1'])
+            for (const listener of accountChanges)
+              listener({ apiKey: 'ck_1', account: { id } });
+          return Promise.resolve({ ...OWNER, account: { id: 'account-1' } });
+        });
+        await expect(wait()).rejects.toMatchObject({
+          code: 'account-changed',
+        });
+        expect(connectionGet).not.toHaveBeenCalled();
+      },
+      SLOW,
+    );
+
+    it(
+      'an account change during the pause between polls ends the wait account-changed, not timed out',
+      async () => {
+        const query = jest.fn().mockImplementation(() => {
+          setTimeout((): void => {
+            for (const listener of accountChanges)
+              listener({ apiKey: 'ck_2', account: { id: 'account-2' } });
+          }, 20);
+          return Promise.resolve(PENDING);
+        });
+        revised(query);
+        const started = Date.now();
+        await expect(wait(20_000)).rejects.toMatchObject({
+          code: 'account-changed',
+        });
+        // Sooner than the 3 s pause: the change aborts it.
+        expect(Date.now() - started).toBeLessThan(2_000);
+        expect(query).toHaveBeenCalledTimes(1);
+      },
+      SLOW,
+    );
+
+    it(
+      'an account change during an in-flight poll ends the wait at once',
+      async () => {
+        revised(
+          jest.fn().mockImplementation(() => {
+            setTimeout((): void => {
+              for (const listener of accountChanges)
+                listener({ apiKey: 'ck_2', account: { id: 'account-2' } });
+            }, 20);
+            return new Promise<never>(() => undefined);
+          }),
+        );
+        const started = Date.now();
+        await expect(wait(20_000)).rejects.toMatchObject({
+          code: 'account-changed',
+        });
+        expect(Date.now() - started).toBeLessThan(15_000);
+      },
+      SLOW,
+    );
+
+    it(
+      'a same-account refresh while the owner is read does not end the wait',
+      async () => {
+        credentials.mockImplementationOnce(() => {
+          for (const listener of accountChanges)
+            listener({ ...OWNER, account: { id: 'account-1' } });
+          return Promise.resolve({ ...OWNER, account: { id: 'account-1' } });
+        });
+        revised(jest.fn().mockResolvedValue(CONNECTED));
+        await expect(wait()).resolves.toEqual(CONNECTED);
+      },
+      SLOW,
+    );
+
+    it(
+      'a stalled credential read never holds the caller past its timeout',
+      async () => {
+        credentials.mockReturnValue(new Promise<never>(() => undefined));
+        const started = Date.now();
+        await expect(wait(50)).rejects.toMatchObject({
+          code: 'connection-timeout',
+        });
+        expect(Date.now() - started).toBeLessThan(500);
+      },
+      SLOW,
+    );
+
+    it(
+      'a committed sign-in during a poll ends the wait even if a stale read returns the owner',
+      async () => {
+        const query = jest.fn().mockImplementation(() => {
+          for (const listener of accountChanges)
+            listener({ apiKey: 'ck_2', account: { id: 'account-2' } });
+          return Promise.resolve(CONNECTED);
+        });
+        revised(query);
+        await expect(wait()).rejects.toMatchObject({ code: 'account-changed' });
+        expect(accountChanges.size).toBe(0);
+      },
+      SLOW,
+    );
+
+    it.each(['switch', 'same-key account', 'sign-out'] as const)(
+      'a daemon answer read across an account %s ends the wait account-changed',
+      async (change) => {
+        const query = jest.fn().mockImplementation(() => {
+          if (change === 'switch')
+            credentials.mockResolvedValue({ ...OWNER, apiKey: 'ck_2' });
+          else if (change === 'same-key account')
+            credentials.mockResolvedValue({
+              ...OWNER,
+              account: { id: 'account-2' },
+            });
+          else
+            credentials.mockRejectedValue(
+              new CloudError('missing-api-key', 'Signed out.'),
+            );
+          return Promise.resolve(CONNECTED);
+        });
+        revised(query);
+        await expect(wait()).rejects.toMatchObject({ code: 'account-changed' });
+        expect(query).toHaveBeenCalledTimes(1);
+      },
+      SLOW,
+    );
+
+    it.each([
+      ['a cloud 5xx polls again', 'same_request', 2],
+      ['a definite refusal ends the wait', 'never', 1],
+    ] as const)(
+      '%s',
+      async (_name, retry, polls) => {
+        const query = jest.fn().mockResolvedValue(CONNECTED);
+        revised(query);
+        query.mockRejectedValueOnce(
+          new IsolatedClientError({
+            kind: retry === 'never' ? 'invalid_argument' : 'unavailable',
+            code: 'core.catalog.mcpAccount.connectionFailed',
+            message: 'MCP connection request failed.',
+            retry: { kind: retry },
+          }),
+        );
+        const waited = wait();
+        await (polls === 2
+          ? expect(waited).resolves.toEqual(CONNECTED)
+          : expect(waited).rejects.toMatchObject({
+              payload: { code: 'core.catalog.mcpAccount.connectionFailed' },
+            }));
+        expect(query).toHaveBeenCalledTimes(polls);
+      },
+      SLOW,
+    );
+
+    it(
+      'a daemon outage ends the wait as the service outage, never polling in process',
+      async () => {
+        state.latched = true;
+        const refused = await wait().catch((error: unknown) => error);
+        expect(readErrorClassification(refused)?.code).toBe(
+          'external.service_unavailable',
+        );
+        expect(connectionGet).not.toHaveBeenCalled();
+      },
+      SLOW,
+    );
+
+    it(
+      'a wait that times out while admission is pending ends at once and sends nothing',
+      async () => {
+        const query = jest.fn().mockResolvedValue(CONNECTED);
+        revised(query);
+        admissionIdentity.mockImplementation(
+          () =>
+            new Promise((resolve) => setTimeout(resolve, 600, 'account-gen-1')),
+        );
+        const started = Date.now();
+        await expect(wait(50)).rejects.toMatchObject({
+          code: 'connection-timeout',
+        });
+        // The caller is not held by admission; the late admission sends nothing.
+        expect(Date.now() - started).toBeLessThan(500);
+        await new Promise((resolve) => setTimeout(resolve, 700));
+        expect(query).not.toHaveBeenCalled();
+      },
+      SLOW,
+    );
+
+    it(
+      'a wait with no account to bind ends account-changed without polling',
+      async () => {
+        credentials.mockReset().mockResolvedValue(OWNER);
+        await expect(wait()).rejects.toMatchObject({ code: 'account-changed' });
+        expect(connectionGet).not.toHaveBeenCalled();
+      },
+      SLOW,
+    );
+
+    it(
+      "a daemon poll's sign-in code ends the wait connect-refused at once",
+      async () => {
+        const query = jest
+          .fn()
+          .mockResolvedValue({ ...PENDING, lastError: 'access_denied' });
+        revised(query);
+        await expect(wait()).rejects.toMatchObject({
+          code: 'connect-refused',
+          details: { serverCode: 'access_denied' },
+        });
+        expect(query).toHaveBeenCalledTimes(1);
+      },
+      SLOW,
+    );
+
+    it('a window get never hands the sign-in code past main', async () => {
+      session({
+        query: jest
+          .fn()
+          .mockResolvedValue({ ...PENDING, lastError: 'access_denied' }),
+      });
+      await expect(
+        accountRoute.getAccountMcpConnectionOnRoute(
+          'conn-1',
+          WINDOW_SENDER,
+          ran(),
+        ),
+      ).resolves.toEqual(PENDING);
+    });
+  });
 });
 
 describe('CAN-9913 7.11ap MCP account admission outage refuses (R-D6)', () => {
@@ -6756,6 +7221,7 @@ describe('CAN-9913 7.11ap MCP server window ops refuse daemon outages', () => {
   const health = {
     setConsumerEnabled: jest.fn(),
     isLatched: (): boolean => state.latched,
+    getHold: (): string => 'none',
     noteFallback: jest.fn(),
   };
   const filesContext = jest.fn<Promise<unknown>, []>();

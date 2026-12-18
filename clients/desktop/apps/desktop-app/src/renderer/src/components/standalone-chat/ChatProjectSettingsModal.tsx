@@ -18,6 +18,8 @@ import {
   Surface,
 } from '@canopy/ui-shared/components';
 import { offerLifecycleJournalQuarantine } from '@canopy/app-state';
+import { resolveClientAppError } from '@canopy/desktop-instrumentation/client';
+import { toAppError, type AppError } from '@canopy/protocol/app-errors';
 import {
   isDefaultCoworkWorkspaceId,
   type ChatProjectClaudeMdResponse,
@@ -37,12 +39,13 @@ import {
   toPersistedArchiveRetentionDays,
 } from '@/lib/archiveRetentionSettings';
 import { brandText } from '@/lib/brand';
+import { inlineFailure, type InlineFailure } from '@/lib/inline-app-error';
 import { DialogModal } from '../shared';
+import { DesktopErrorBanner } from '../shared/DesktopErrorBanner';
 import {
   FormField,
   PluginSelectionScopeHelp,
   SettingsTabBar,
-  ErrorBanner,
   TextArea,
   TextInput,
 } from '@canopy/ui-shared/components';
@@ -123,6 +126,21 @@ function getDangerTabCopy(
     triggerButtonLabel: 'Detach project…',
     confirmButtonLabel: isDeleting ? 'Detaching…' : 'Confirm detach',
   };
+}
+
+/**
+ * A caught failure by its code (CAN-10254): a background-service outage gets
+ * its catalog copy and Restart app, "may have been saved" its refresh-first
+ * copy. Only an unrecorded operational Error leads with `copy`; one main
+ * already recorded (an unclassified handler failure arrives as
+ * `app.unexpected`) stays a defect, so Report this carries its reference.
+ * `null` for a cancellation, which has nothing to show.
+ */
+function caughtFailure(
+  appError: AppError | undefined,
+  copy: string,
+): InlineFailure | null {
+  return appError ? inlineFailure(appError, copy) : null;
 }
 
 /** A refused or incomplete instructions save; the folder must be reloaded. */
@@ -256,9 +274,7 @@ export function ChatProjectSettingsModal({
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
-  const [error, setError] = useState('');
-  // The failure's own text: copied by Copy details, never shown.
-  const [errorDetails, setErrorDetails] = useState('');
+  const [failure, setFailure] = useState<InlineFailure | null>(null);
   const privateMemory = usePrivateMemoryDraft(project);
   const resetPrivateMemory = privateMemory.reset;
   // Only opening the dialog drops the draft. The effect below also re-runs
@@ -283,8 +299,7 @@ export function ChatProjectSettingsModal({
       const token = instructionsLoadToken.current;
       setClaudeMdLoading(true);
       setInstructionsLoadFailed(false);
-      setError('');
-      setErrorDetails('');
+      setFailure(null);
       try {
         const loaded = await window.api.chatProject.loadClaudeMd({
           projectId,
@@ -298,8 +313,12 @@ export function ChatProjectSettingsModal({
         // Keep any text on screen; without a loaded revision it is never saved.
         setInstructions(null);
         setInstructionsLoadFailed(true);
-        setError("Couldn't load this project's instructions. Try again.");
-        setErrorDetails(cause instanceof Error ? cause.message : '');
+        setFailure(
+          caughtFailure(
+            toAppError(resolveClientAppError(cause)),
+            "Couldn't load this project's instructions. Try again.",
+          ),
+        );
       } finally {
         if (token === instructionsLoadToken.current) {
           setClaudeMdLoading(false);
@@ -335,8 +354,7 @@ export function ChatProjectSettingsModal({
     setStartPage(project.startPage);
     setStartPageValid(true);
     setConfirmingDelete(false);
-    setError('');
-    setErrorDetails('');
+    setFailure(null);
   }, [initialTab, isOpen, project]);
 
   // Keyed on the project's id, not the row: saving other settings reloads
@@ -412,8 +430,7 @@ export function ChatProjectSettingsModal({
     const isCurrentSave = (): boolean =>
       saveToken === instructionsSessionToken.current;
     setIsSaving(true);
-    setError('');
-    setErrorDetails('');
+    setFailure(null);
     try {
       if (
         nameDirty ||
@@ -475,8 +492,14 @@ export function ChatProjectSettingsModal({
       onClose();
     } catch (cause) {
       if (!isCurrentSave()) return;
-      setError("Couldn't save these settings. Try again.");
-      setErrorDetails(cause instanceof Error ? cause.message : '');
+      // The edits stay on screen; the banner's copy, not a generic Try
+      // again, says what to do next.
+      setFailure(
+        caughtFailure(
+          toAppError(resolveClientAppError(cause)),
+          "Couldn't save these settings. Try again.",
+        ),
+      );
     } finally {
       if (isCurrentSave()) setIsSaving(false);
     }
@@ -484,8 +507,7 @@ export function ChatProjectSettingsModal({
 
   async function handleDelete(): Promise<void> {
     setIsDeleting(true);
-    setError('');
-    setErrorDetails('');
+    setFailure(null);
     try {
       const standaloneState = useStandaloneChatStore.getState();
       let worktreeIds = getSidebarProjectEntries(
@@ -509,15 +531,19 @@ export function ChatProjectSettingsModal({
         worktreeIds,
       );
       if (removalReason !== undefined) {
-        setError(removalReason);
+        setFailure({ error: removalReason });
         return;
       }
       await onDelete(currentProject.id);
       onClose();
     } catch (cause) {
       offerLifecycleJournalQuarantine(cause);
-      setError("Couldn't delete this project. Try again.");
-      setErrorDetails(cause instanceof Error ? cause.message : '');
+      setFailure(
+        caughtFailure(
+          toAppError(resolveClientAppError(cause)),
+          "Couldn't delete this project. Try again.",
+        ),
+      );
     } finally {
       setIsDeleting(false);
       setConfirmingDelete(false);
@@ -911,13 +937,13 @@ export function ChatProjectSettingsModal({
           </Surface>
         )}
 
-      {error && (
+      {failure && (
         <div className="shrink-0 px-6 pb-4">
-          <ErrorBanner
+          <DesktopErrorBanner
             errorSource="chat-project-settings-modal"
-            error={error}
+            error={failure.error}
             className=""
-            {...(errorDetails ? { details: errorDetails } : {})}
+            {...(failure.details ? { details: failure.details } : {})}
           />
         </div>
       )}

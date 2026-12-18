@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
   emptyCodeReviewFile,
@@ -7,6 +8,15 @@ import {
   type CodeReviewStateMutationFailure,
 } from '../../review/code-review-records';
 import { readReviewStateText } from './state-text-read';
+
+/**
+ * The state file inside a worktree's worktree-data folder. Each host resolves
+ * that folder (Electron main from its registry, the daemon from the row's
+ * storage key); the file's name is decided here once (CAN-9910 C1).
+ */
+export function codeReviewStatePath(worktreeDataDir: string): string {
+  return join(worktreeDataDir, 'code-review.json');
+}
 
 /** Where a review state read reports the comment threads it couldn't use. */
 export type ReviewStateWarn = (

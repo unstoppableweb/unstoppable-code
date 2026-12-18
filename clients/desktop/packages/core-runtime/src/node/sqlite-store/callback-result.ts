@@ -5,6 +5,10 @@ import { hasNonRecordInternalState } from './record-value';
 
 const refusedPromises = new WeakSet<Promise<unknown>>();
 
+export function isRefusedPromise(promise: Promise<unknown>): boolean {
+  return refusedPromises.has(promise);
+}
+
 export function recordRefusedPromise(value: unknown): boolean {
   if (!types.isPromise(value)) return false;
   refusedPromises.add(value);

@@ -586,6 +586,11 @@ export function gitWriteCommandFor(
       timeoutMs = FETCH_TIMEOUT_MS;
       break;
     }
+    // CAN-10303: main's repair fetch, bounded as the branch fetch is.
+    case 'fetch-origin-bounded':
+      args = ['fetch', 'origin'];
+      timeoutMs = FETCH_TIMEOUT_MS;
+      break;
     case 'check-branch-name':
       args = ['check-ref-format', '--branch', refValue(field('name'))];
       break;

@@ -8,10 +8,16 @@ import path from 'node:path';
  *
  * @param {string} filePath absolute path to write
  * @param {unknown} value JSON-serializable value
+ * @param {{ exclusive?: boolean }} [options]
  */
-export function writeJson(filePath, value) {
+export function writeJson(filePath, value, { exclusive = false } = {}) {
   mkdirSync(path.dirname(filePath), { recursive: true });
-  writeFileSync(filePath, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
+  // exclusive: create a new file only; an existing entry (also a dangling
+  // symbolic link) fails with EEXIST instead of being followed or replaced.
+  writeFileSync(filePath, `${JSON.stringify(value, null, 2)}\n`, {
+    encoding: 'utf8',
+    flag: exclusive ? 'wx' : 'w',
+  });
 }
 
 /**

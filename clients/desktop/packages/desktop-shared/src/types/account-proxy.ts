@@ -195,6 +195,142 @@ export interface AccountProxyChatRequest {
   readonly chatId: string;
 }
 
+/**
+ * An account pinned to one chat (CAN-10365). It names one credential on one
+ * connection: `authIndex` is only meaningful on `connectionId`, and the
+ * provider, source and label recorded with it let a credential replaced
+ * under the same id be told apart instead of silently taking the pin.
+ */
+export interface AccountProxyChatPin {
+  readonly connectionId: string;
+  readonly authIndex: string;
+  readonly provider: string;
+  readonly source: 'sign-in' | 'api-key';
+  readonly label: string;
+  /** Epoch milliseconds. */
+  readonly pinnedAt: number;
+}
+
+/** Why an account can't be pinned to a chat. */
+export type AccountProxyPinBlocker =
+  /** Turned off in the proxy. */
+  | 'disabled'
+  /** Its configured models don't include the model this chat uses. */
+  | 'model'
+  /** Another account shares its model prefix, so the proxy can't single it out. */
+  | 'shared-prefix'
+  /** An API key without its own model prefix; only its config can give it one. */
+  | 'needs-prefix'
+  /** The proxy requires prefixes and this sign-in has none. */
+  | 'forced-prefix'
+  /** Its routes couldn't be read. */
+  | 'unknown'
+  /**
+   * Its prefix is the operator's, and another account whose prefix couldn't
+   * be read might share it.
+   */
+  | 'unverified';
+
+/** One configured account, as a pin choice for a chat. */
+export interface AccountProxyPinOption {
+  readonly authIndex: string;
+  readonly blocker: AccountProxyPinBlocker | null;
+  /** Why it can't be pinned, for its card; null when it can be. */
+  readonly message: string | null;
+}
+
+/** Why a chat's pin can't serve its next request. */
+export type AccountProxyPinProblemCode =
+  /** The account is no longer on the proxy. */
+  | 'removed'
+  /** The id now names a different credential. */
+  | 'replaced'
+  | 'disabled'
+  | 'signed-out'
+  /** At its limit; the proxy may serve it again later. */
+  | 'limited'
+  /** The proxy no longer has a route to this account alone. */
+  | 'route'
+  /** The chat's pin is for another proxy connection. */
+  | 'connection'
+  /** The proxy couldn't be read to check the pinned account. */
+  | 'unchecked';
+
+export interface AccountProxyPinProblem {
+  readonly code: AccountProxyPinProblemCode;
+  readonly message: string;
+  /** Epoch milliseconds when a limited account is back, when known. */
+  readonly availableAt: number | null;
+}
+
+/** Why a chat can't use the device's own Claude sign-in now (CAN-10320). */
+export type AccountProxyDirectBlocker =
+  /** Claude reports no sign-in on this device. */
+  | 'signed-out'
+  /** The chat's organization requires its own AI gateway. */
+  | 'organization-gateway'
+  /** The chat's model has no route through a Claude sign-in. */
+  | 'model';
+
+/**
+ * The chat's own Claude sign-in as a choice beside the proxy's accounts
+ * (CAN-10320). Choosing it sends the chat's work to Claude directly instead
+ * of through the proxy, for this chat only.
+ */
+export interface AccountProxyDirectChoice {
+  /** The chat uses its Claude sign-in now. */
+  readonly chosen: boolean;
+  readonly blocker: AccountProxyDirectBlocker | null;
+  /** Why it can't be used now, for its row; null when it can. */
+  readonly message: string | null;
+}
+
+/**
+ * A choice made while the chat's reply ran (CAN-10320). The reply keeps the
+ * route it started on; this applies when it ends.
+ */
+export type AccountProxyPendingChatRoute =
+  | { readonly kind: 'automatic' }
+  | { readonly kind: 'direct' }
+  | { readonly kind: 'pin'; readonly pin: AccountProxyChatPin };
+
+/** A chat's pin and the accounts it can be pinned to. */
+export interface AccountProxyChatPinView {
+  readonly pin: AccountProxyChatPin | null;
+  readonly problem: AccountProxyPinProblem | null;
+  /**
+   * Every configured account for the chat's harness, whether or not it has
+   * served this chat, each with whether it can be pinned.
+   */
+  readonly options: readonly AccountProxyPinOption[];
+  /** Why no account can be pinned now, such as an unreadable proxy. */
+  readonly unavailable: string | null;
+  /**
+   * The Claude sign-in choice, for a Claude chat. Absent for Codex, and from
+   * a host before CAN-10320, which can't take it.
+   */
+  readonly direct?: AccountProxyDirectChoice;
+  /** A choice waiting for the running reply to end; absent or null if none. */
+  readonly pending?: AccountProxyPendingChatRoute | null;
+}
+
+/** A chat and the harness and model its pin applies to. */
+export interface AccountProxyChatPinRequest extends AccountProxyChatRequest {
+  readonly harness: 'claude' | 'codex';
+  /** The model the chat uses, for the accounts' model lists. */
+  readonly model?: string;
+}
+
+export interface AccountProxySetChatPinRequest extends AccountProxyChatPinRequest {
+  /** The account to pin, or null for Automatic or the Claude sign-in. */
+  readonly authIndex: string | null;
+  /**
+   * With a null `authIndex`, use the device's own Claude sign-in for this
+   * chat instead of the proxy (CAN-10320). Claude chats only.
+   */
+  readonly direct?: boolean;
+}
+
 export interface AccountProxyConnectRequest {
   readonly url: string;
   readonly managementKey: string;
@@ -256,5 +392,13 @@ export interface AccountProxyApi {
   sessionAccounts(
     request: AccountProxyChatRequest,
   ): Promise<readonly AccountProxySessionAccount[]>;
+  /** A chat's pinned account and the accounts it can be pinned to. */
+  chatPin(
+    request: AccountProxyChatPinRequest,
+  ): Promise<AccountProxyChatPinView>;
+  /** Pins an account to one chat, or returns it to Automatic with null. */
+  setChatPin(
+    request: AccountProxySetChatPinRequest,
+  ): Promise<AccountProxyChatPinView>;
   onChanged(callback: (status: AccountProxyStatus) => void): () => void;
 }

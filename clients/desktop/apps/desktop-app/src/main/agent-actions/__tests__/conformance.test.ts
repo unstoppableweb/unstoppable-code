@@ -21,6 +21,7 @@ import {
   gatewayRequirementForOwner,
 } from '@canopy/desktop-shared/lib/org-model-gateway';
 import { createDesktopTranscriptReadPort } from '../desktop-transcript-read-port';
+import { registerSharedRunCommentRouteSuite } from './shared-run-comment-route-suite';
 // Runs the shared agent action conformance suite against the desktop host:
 // the real desktop surface, environment port, and dispatcher, over in-memory
 // chat state, workspace reads, renderer bridge, and watcher service.
@@ -3027,3 +3028,6 @@ describe('AI gateway desktop action boundaries', () => {
     expect(modelGatewayAccountFields({})).toEqual({});
   });
 });
+
+// CAN-10301: the shared-run comment writes main sends to core-daemon.
+registerSharedRunCommentRouteSuite();

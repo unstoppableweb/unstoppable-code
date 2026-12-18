@@ -333,10 +333,26 @@ function isStaleProxyRouteError(message: string | undefined): boolean {
 
 const MAX_STALE_PROXY_ROUTE_RECOVERIES = 3;
 
+/**
+ * The provider could not decrypt replayed history it did not write: remote
+ * compaction or reasoning from another route or account (CAN-10324). The
+ * Responses API reports this with code `invalid_encrypted_content` and no
+ * `param`, so the item-field anchor above never sees it. Every later turn on
+ * the same thread replays the same item, so it is never transient.
+ *
+ * It also matches account-level causes (a signed-out or switched account
+ * replaying its own ciphertext). Those get the same one rebuild, which costs
+ * the thread its provider summary and reasoning but keeps a readable record;
+ * the per-thread budget and session ceiling below stop a loop.
+ */
+const FOREIGN_ENCRYPTED_HISTORY =
+  /\binvalid_encrypted_content\b|\bencrypted content\b[^\n]{0,200}?\bcould not be (?:verified|decrypted)\b/i;
+
 function isIncompatibleReasoningHistoryError(
   message: string | undefined,
 ): boolean {
   if (!message) return false;
+  if (FOREIGN_ENCRYPTED_HISTORY.test(message)) return true;
   if (!INCOMPATIBLE_REASONING_HISTORY_ITEM_FIELD.test(message)) return false;
   // Also require a shape/recognition failure. A bare `invalid` is deliberately
   // excluded so an unrelated validation error on the same item cannot reach
@@ -1244,6 +1260,9 @@ export class CodexProvider implements AgentProvider<
       reevaluatePendingApprovals: (mode, previousMode) =>
         rawApprovalSession.reevaluatePendingApprovals(mode, previousMode),
       invalidatePending: () => rawApprovalSession.invalidatePending?.(),
+      // Every Codex approval request passes it first (CAN-10459).
+      botModeToolRefusal: (tool, input, toolUseId) =>
+        rawApprovalSession.botModeToolRefusal?.(tool, input, toolUseId) ?? null,
       dispose: () => rawApprovalSession.dispose(),
     };
     const beginTurnCancellation = (): void => {

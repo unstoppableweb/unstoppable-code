@@ -115,11 +115,12 @@ export function writeSourcesRecord({
   secretProtectionUnavailable = null,
 }) {
   const recordPath = sourcesRecordPath(artifactPath);
-  rmSync(recordPath, { force: true });
   const hashes = {};
   for (const path of [...new Set(inputs)].sort()) {
-    if (statSync(path).mtimeMs >= startedAtMs)
+    if (statSync(path).mtimeMs >= startedAtMs) {
+      rmSync(recordPath, { force: true });
       return { written: false, changed: inputKey(root, path) };
+    }
     hashes[inputKey(root, path)] = hashFile(path);
   }
   const directoryInputs = {};
@@ -128,7 +129,10 @@ export function writeSourcesRecord({
       .map((path) => inputKey(root, path))
       .sort();
     const unrecorded = files.find((key) => !Object.hasOwn(hashes, key));
-    if (unrecorded) return { written: false, changed: unrecorded };
+    if (unrecorded) {
+      rmSync(recordPath, { force: true });
+      return { written: false, changed: unrecorded };
+    }
     directoryInputs[inputKey(root, directory)] = files;
   }
   const record = {
@@ -149,9 +153,28 @@ export function writeSourcesRecord({
       Object.entries(hashes).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
     ),
   };
-  const temporary = `${recordPath}.${process.pid}.tmp`;
-  writeFileSync(temporary, `${JSON.stringify(record, null, 2)}\n`);
-  renameSync(temporary, recordPath);
+  const temporary = `${recordPath}.${process.pid}.${Date.now()}.tmp`;
+  let createdTemp = false;
+  try {
+    const fd = openSync(temporary, 'wx');
+    createdTemp = true;
+    try {
+      writeFileSync(fd, `${JSON.stringify(record, null, 2)}\n`);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(temporary, recordPath);
+    createdTemp = false;
+  } catch (error) {
+    if (createdTemp) {
+      try {
+        rmSync(temporary, { force: true });
+      } catch {
+        // Keep primary write/rename error.
+      }
+    }
+    throw error;
+  }
   return { written: true, inputs: Object.keys(hashes).length };
 }
 

@@ -2,12 +2,12 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isRecord } from '../w5/commit-log/is-record';
 import {
+  PREFERENCES_FLIP_ENVELOPE_VERSION,
   isMissingDocumentError,
   logPreferencesWarning,
   type PreferencesLog,
 } from './document';
 import type { PreferenceMigrationLedger } from './domain/preference-format-migrations';
-import { PREFERENCES_FLIP_ENVELOPE_VERSION } from './silent-restore';
 
 /*
  * The app's migration record, `<data>/migrations.json` (row

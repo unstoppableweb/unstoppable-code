@@ -1,6 +1,8 @@
 import type { SharedAutomationDocument } from '@canopy/protocol/automations';
 import type * as SharedAutomationClient from '../../automations/canopy-server-client';
 import type * as PlatformModule from '@canopy/core-platform';
+import type * as SeedRouteModule from '../daemon-codex-seed-route';
+import type * as ConnectionModule from '../electron-daemon-connection';
 import type * as CoreRuntimeModule from '@canopy/core-runtime';
 import type * as PipelineLaunchModule from '@canopy/desktop-shared/node/pipelines/daemon-launch';
 import type * as DesktopSharedTypesModule from '@canopy/desktop-shared/types';
@@ -132,6 +134,7 @@ const mockCloudAccountRoute: CloudAccountDaemonRoute = {
   provisioned: jest.fn(() => true),
   admissionIdentity: jest.fn(() => Promise.resolve('account-1')),
   admissionRefused: jest.fn(() => true),
+  custodyFence: jest.fn(() => Promise.resolve(undefined)),
 };
 jest.mock('../../canopy-cloud/daemon-account-provisioning', () => ({
   createCloudAccountDaemonRoute: jest.fn(() => mockCloudAccountRoute),
@@ -174,6 +177,9 @@ jest.mock('../../pipelines/daemon-pipeline-route', () => ({
 }));
 
 import { createHash } from 'node:crypto';
+import { rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { duplexPair, type Duplex } from 'node:stream';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import { createDaemonCoreOperationAdapter } from '../core-operation-adapter';
@@ -209,6 +215,10 @@ import '../daemon-integration-credential-cutover';
 import { inspect } from 'node:util';
 import { app } from 'electron';
 import type { CanopyCallerDescriptor as BudgetCaller } from '@canopy/protocol/canopy-core';
+import type {
+  CanopyErrorKind,
+  CanopyJsonValue,
+} from '@canopy/protocol/canopy-core';
 import {
   ELECTRON_MAIN_CLIENT_IDS,
   electronMainClientLane,
@@ -3408,6 +3418,29 @@ it('routes shared workflows on Windows under the verified generation and never r
   // Real read-retry waits (400 ms + 1.5 s) run several times here.
 }, 30000);
 
+// A curated catalog row as main validates it (CAN-9910).
+const curatedSummary = {
+  key: 'nightly-review',
+  name: 'Nightly review',
+  shortDescription: '',
+  icon: 'moon',
+  triggerKind: 'cron',
+  cronExpression: '0 1 * * *',
+  actionType: 'app_advisor_prompt',
+  pipelineSource: null,
+  referencedCuratedPipelineKey: null,
+  pluginCount: 0,
+  categories: [],
+  popular: false,
+  sortOrder: 0,
+  revision: 1,
+  authorName: null,
+  authorUrl: null,
+  docsUrl: null,
+  createdAt: '2026-12-01T00:00:00.000Z',
+  updatedAt: '2026-12-01T00:00:00.000Z',
+};
+
 // CAN-9910: parity golden for the shared automation list and public links.
 // The direct client is never called for them; the daemon gets the same
 // filters the direct client put on the URL, under the verified generation.
@@ -3417,7 +3450,8 @@ it('routes shared automation lists and public links to core-daemon, failing clos
   const publicShare = { externalId: 'link', sharePath: '/a/link' };
   const row = { id: 'a1', owner: { type: 'user', id: 'u', name: null } };
   const direct = jest.fn().mockResolvedValue({ id: 'a1', owner: row.owner });
-  const send = jest.fn((op: string, params: unknown) => {
+  // Shared and curated replies share this fake, so it answers unknown.
+  const send = jest.fn((op: string, params: unknown): Promise<unknown> => {
     expect(JSON.stringify(params)).not.toContain(account.apiKey);
     return Promise.resolve(
       op.endsWith('publishToPublic')
@@ -3434,8 +3468,22 @@ it('routes shared automation lists and public links to core-daemon, failing clos
             : null,
     );
   });
+  const curatedCache = join(tmpdir(), `curated-${process.pid}.json`);
+  const fixtureCredentials = {
+    baseUrl: 'https://cloud.example',
+    apiKey: account.apiKey,
+  };
+  const credentials = jest.fn().mockResolvedValue(fixtureCredentials);
   let contextEnabled = false;
   let signedIn = true;
+  // The account main's store holds when the daemon route admits a read.
+  let admitted: { account?: { id: string }; apiKey: string } = account;
+  // A refusal the daemon answers to the custody read itself.
+  let custodyRefusal: Error | undefined;
+  // The credential the daemon's custody holds, when it lags the desktop's.
+  let custodyKey = account.apiKey;
+  // Per-attempt custody answers: a lag, or a hop that drops.
+  const custodySteps: Array<'lag' | 'drop'> = [];
   const fetched: unknown[] = [];
   const modules = {
     '@canopy/core-runtime/node/cloud-account/activation': {
@@ -3444,6 +3492,7 @@ it('routes shared automation lists and public links to core-daemon, failing clos
     '../../lib/paths': {
       getDataDir: jest.fn().mockReturnValue('/data'),
       isSameDataRoot: jest.fn().mockResolvedValue(true),
+      getCuratedAutomationsCatalogFilePath: (): string => curatedCache,
     },
     '../../canopy-cloud/config': {
       ...jest.requireActual<object>('../../canopy-cloud/config'),
@@ -3453,7 +3502,7 @@ it('routes shared automation lists and public links to core-daemon, failing clos
       readCanopyCloudAccountWithStatus: jest.fn(() =>
         Promise.resolve({
           status: 'ok',
-          entry: signedIn ? account : { apiKey: '' },
+          entry: signedIn ? admitted : { apiKey: '' },
         }),
       ),
       peekCanopyCloudAccount: jest.fn().mockReturnValue(account),
@@ -3492,6 +3541,9 @@ it('routes shared automation lists and public links to core-daemon, failing clos
       requestCanopyCloudJson: direct,
       requestCanopyCloudJsonConditional: direct,
       requestCanopyCloudNoContent: direct,
+      // The curated cache keys pages by this identity: the fixture account,
+      // never a real Cloud sign-in.
+      resolveCanopyCloudCredentialContext: credentials,
     },
     // Shared-agent checks belong to create/update, not these ops.
     '../../agents/canopy-server-client': {},
@@ -3518,16 +3570,34 @@ it('routes shared automation lists and public links to core-daemon, failing clos
             client: {
               instruction: send,
               query: jest.fn(
-                async (op: string, params: { endpointAuthority?: string }) =>
-                  op === 'core.integration.cloudAccount.custody.get'
+                async (op: string, params: { endpointAuthority?: string }) => {
+                  if (
+                    op === 'core.integration.cloudAccount.custody.get' &&
+                    custodyRefusal
+                  )
+                    throw custodyRefusal;
+                  const step =
+                    op === 'core.integration.cloudAccount.custody.get'
+                      ? custodySteps.shift()
+                      : undefined;
+                  if (step === 'drop')
+                    throw new DaemonError({
+                      kind: 'unavailable',
+                      message: 'dropped',
+                      retry: { kind: 'never' },
+                    });
+                  return op === 'core.integration.cloudAccount.custody.get'
                     ? {
                         credentialGeneration: 4,
                         state: 'active',
                         sessionExpired: false,
-                        credentialDigest: credentialDigest(account.apiKey),
+                        credentialDigest: credentialDigest(
+                          step === 'lag' ? 'rotated-key' : custodyKey,
+                        ),
                         endpointAuthority: params.endpointAuthority,
                       }
-                    : send(op, params),
+                    : send(op, params);
+                },
               ),
             },
           }),
@@ -3633,8 +3703,197 @@ it('routes shared automation lists and public links to core-daemon, failing clos
       expect(lost.writeSent()).toBe(true);
       expect(send).toHaveBeenCalledTimes(1);
       expect(direct).not.toHaveBeenCalled();
+      // CAN-9910: the curated catalog page and entry the
+      // IPC_CHANNELS.automationsCuratedList (automations:curated:list) and
+      // IPC_CHANNELS.automationsCuratedGet (automations:curated:get) handlers
+      // return, each through the function called below under
+      // curatedCatalogContext(), come from the daemon in main's query order;
+      // main still verifies the entry's content, serves its cached page on
+      // an outage and never for an invalid page.
+      const doc = {
+        version: 1,
+        name: 'Nightly',
+        description: '',
+        trigger: { kind: 'cron', expression: '0 1 * * *', timezone: 'local' },
+        action: { type: 'app_advisor_prompt', prompt: 'Review', plugins: [] },
+        hasRunCondition: false,
+      } satisfies SharedAutomationDocument;
+      const json = JSON.stringify(doc);
+      const curated = {
+        ...curatedSummary,
+        contentHash: createHash('sha256').update(json).digest('hex'),
+        contentSizeBytes: Buffer.byteLength(json),
+      };
+      const catalog =
+        await import('../../automations/curated-automation-catalog');
+      // The daemon checks the catalog capability: the handlers' context is
+      // the stored account, with no capability read from Cloud in main.
+      credentials.mockClear();
+      await expect(catalog.curatedCatalogContext()).resolves.toBe(
+        fixtureCredentials,
+      );
+      expect(credentials.mock.calls).toEqual([
+        [{ preserveAccountReadErrors: true }],
+      ]);
+      expect(direct).not.toHaveBeenCalled();
+      send.mockClear();
+      send
+        .mockResolvedValueOnce({
+          version: 1,
+          data: [curated],
+          nextCursor: null,
+        })
+        .mockResolvedValueOnce({ ...curated, automation: doc });
+      const query = { q: 'night', actionType: 'app_advisor_prompt' } as const;
+      expect(await catalog.listCuratedAutomations(query)).toEqual({
+        version: 1,
+        data: [curated],
+        nextCursor: null,
+        stale: false,
+      });
+      expect(await catalog.getCuratedAutomation(curated.key)).toEqual({
+        ...curated,
+        automation: doc,
+      });
+      expect(send.mock.calls.map(([op, params]) => [op, params])).toEqual([
+        ['core.automation.curated.list', { limit: 25, ...query, ...binding }],
+        ['core.automation.curated.get', { key: curated.key, ...binding }],
+      ]);
+      // A fresh cached page answers only while the stored account lists the
+      // catalog capability; without it the daemon checks it on a new read.
+      send.mockClear();
+      send.mockResolvedValueOnce({
+        version: 1,
+        data: [curated],
+        nextCursor: null,
+      });
+      await expect(catalog.listCuratedAutomations(query)).resolves.toEqual(
+        expect.objectContaining({ stale: false }),
+      );
+      expect(send).toHaveBeenCalledTimes(1);
+      credentials.mockResolvedValueOnce({
+        ...fixtureCredentials,
+        capabilities: ['automation-catalog-v1'],
+      });
+      await expect(catalog.listCuratedAutomations(query)).resolves.toEqual(
+        expect.objectContaining({ data: [curated], stale: false }),
+      );
+      expect(send).toHaveBeenCalledTimes(1);
+      // Main still refuses an entry whose content fails its hash, and one
+      // that answers for another key.
+      send.mockResolvedValueOnce({
+        ...curated,
+        automation: doc,
+        contentHash: 'f'.repeat(64),
+      });
+      await expect(catalog.getCuratedAutomation(curated.key)).rejects.toThrow(
+        'Curated workflow content failed verification',
+      );
+      send.mockResolvedValueOnce({ ...curated, automation: doc });
+      await expect(catalog.getCuratedAutomation('other-key')).rejects.toThrow(
+        'Invalid curated workflow content.',
+      );
+      const refused = (
+        kind: CanopyErrorKind,
+        details?: { [key: string]: CanopyJsonValue },
+      ): Error =>
+        new DaemonError({
+          kind,
+          message: 'refused',
+          retry: { kind: 'never' },
+          ...(details && { details }),
+        });
+      const refresh = { ...query, forceRefresh: true };
+      // An outage (the daemon unreachable, a 5xx) serves the cached page.
+      for (const outage of [
+        refused('unavailable'),
+        refused('internal', { httpStatus: 503 }),
+      ]) {
+        send.mockRejectedValue(outage);
+        expect(await catalog.listCuratedAutomations(refresh)).toMatchObject({
+          data: [curated],
+          stale: true,
+        });
+      }
+      // A refusal never does: an older daemon without the operation, a
+      // grant refusal, a 4xx, or an invalid page.
+      for (const [refusal, message] of [
+        [refused('capability_unavailable'), 'Automation request unavailable.'],
+        [refused('permission_denied'), 'Automation request unavailable.'],
+        [
+          refused('internal', { httpStatus: 403 }),
+          'The automation service declined the request.',
+        ],
+        [
+          refused('internal', { invalidCloudResult: true }),
+          'Invalid curated workflow catalog response.',
+        ],
+      ] as const) {
+        send.mockRejectedValue(refusal);
+        await expect(catalog.listCuratedAutomations(refresh)).rejects.toThrow(
+          message,
+        );
+      }
+      // A custody read the daemon refuses is a refusal too, never an outage
+      // its cached page answers.
+      custodyRefusal = refused('permission_denied');
+      await expect(catalog.listCuratedAutomations(refresh)).rejects.toThrow(
+        'Automation request unavailable.',
+      );
+      custodyRefusal = undefined;
+      // A daemon still on another credential after the retries refuses the
+      // read too: its cached page never answers for the lag.
+      custodyKey = 'rotated-key';
+      await expect(catalog.listCuratedAutomations(refresh)).rejects.toThrow(
+        'Automation request unavailable.',
+      );
+      custodyKey = account.apiKey;
+      // A hop dropped on the last attempt keeps the lag seen before it.
+      custodySteps.push('lag', 'lag', 'drop');
+      await expect(catalog.listCuratedAutomations(refresh)).rejects.toThrow(
+        'Automation request unavailable.',
+      );
+      expect(custodySteps).toEqual([]);
+      // The daemon answering that the credential moved under the read (a
+      // rotated generation) on the same account retries as a lag and ends as
+      // a refusal, never the cached page.
+      send.mockRejectedValue(
+        new DaemonError({
+          kind: 'failed_precondition',
+          code: 'core.automation.shared.accountMismatch',
+          message: 'The signed-in account changed.',
+          retry: { kind: 'never' },
+        }),
+      );
+      await expect(catalog.listCuratedAutomations(refresh)).rejects.toThrow(
+        'Automation request unavailable.',
+      );
+      // An account switch after the read started refuses it before dispatch.
+      const other = { account: { id: 'account-2' }, apiKey: 'other-key' };
+      send.mockClear();
+      admitted = other;
+      credentials
+        .mockResolvedValueOnce(fixtureCredentials)
+        .mockResolvedValue({ ...fixtureCredentials, apiKey: other.apiKey });
+      await expect(catalog.listCuratedAutomations(refresh)).rejects.toThrow(
+        'Cloud account changed',
+      );
+      // Switched back before main's last check: still a refusal, never the
+      // first account's cached page, and nothing sent under the other one.
+      credentials.mockResolvedValue(fixtureCredentials);
+      await expect(catalog.listCuratedAutomations(refresh)).rejects.toThrow(
+        'Cloud API key is required',
+      );
+      await expect(catalog.getCuratedAutomation(curated.key)).rejects.toThrow(
+        'Cloud API key is required',
+      );
+      expect(send).not.toHaveBeenCalled();
+      admitted = account;
+      credentials.mockResolvedValue(fixtureCredentials);
+      expect(direct).not.toHaveBeenCalled();
     });
   } finally {
+    rmSync(curatedCache, { force: true });
     releaseMocks([...Object.keys(modules), '../electron-daemon-access']);
   }
 }, 30000);
@@ -4958,6 +5217,39 @@ describe('CAN-10106 desktop daemon socket budget', () => {
         await connections.dispose();
       });
 
+      it("fences an admitted answer to the daemon's custody generation, never another sign-in (CAN-9909)", async () => {
+        let custody = holding(mine);
+        const { connections, route } = harness({
+          custody: () => Promise.resolve(custody),
+        });
+        const handle = await connections.get(
+          caller('electron-main:speech-models'),
+          new AbortController().signal,
+        );
+        const client = admitted(handle.client);
+        await expect(route.admissionIdentity(client)).resolves.toBe('key-mine');
+        const first = await route.custodyFence(client, 'key-mine');
+        expect(first).toEqual(expect.any(String));
+        await expect(route.custodyFence(client, 'key-mine')).resolves.toBe(
+          first,
+        );
+        // Signed out and back in with the same key: a new generation.
+        custody = { ...holding(mine), credentialGeneration: 3 };
+        const again = await route.custodyFence(client, 'key-mine');
+        expect(again).toEqual(expect.any(String));
+        expect(again).not.toBe(first);
+        // Another client's sign-in, or a fence for another identity: none.
+        custody = holding(other);
+        await expect(
+          route.custodyFence(client, 'key-mine'),
+        ).resolves.toBeUndefined();
+        custody = holding(mine);
+        await expect(
+          route.custodyFence(client, 'key-other'),
+        ).resolves.toBeUndefined();
+        await connections.dispose();
+      });
+
       it("a shared-lane daemon reconciled to another client's sign-in is a definite refusal", async () => {
         const { connections, route } = harness({
           custody: () => Promise.resolve(view()),
@@ -5953,9 +6245,11 @@ describe('CAN-10106 desktop daemon socket budget', () => {
       daemon: ReturnType<typeof fakeDaemon>;
       connections: ElectronDaemonConnectionService<never>;
       routes: ReturnType<typeof createElectronDaemonRouteSessions<never>>;
+      activate: () => void;
       adopt: () => void;
     } {
       const daemon = fakeDaemon();
+      let activate = (): void => undefined;
       let adopted = false;
       // The handshake's manifest offers the op only to a proven peer, as of
       // the moment the socket initialized.
@@ -6002,7 +6296,10 @@ describe('CAN-10106 desktop daemon socket budget', () => {
           enableConsumer: () => undefined,
           noteFallback: () => undefined,
         },
-        onLeaseActive: () => (): void => undefined,
+        onLeaseActive: (listener) => {
+          activate = listener;
+          return (): void => undefined;
+        },
         adoptOwner,
         isAnotherBuild: () => older,
       });
@@ -6010,6 +6307,7 @@ describe('CAN-10106 desktop daemon socket budget', () => {
         daemon,
         connections,
         routes,
+        activate: () => activate(),
         adopt: () => {
           adopted = true;
         },
@@ -6389,6 +6687,104 @@ describe('CAN-10106 desktop daemon socket budget', () => {
       expect(h.daemon.live()).toBe(0);
     });
 
+    const slowQuery = (
+      routes: ReturnType<typeof createElectronDaemonRouteSessions<never>>,
+    ): Promise<unknown> =>
+      routes.run(OP, (session) =>
+        (session as unknown as { query: FakeClient['query'] }).query(
+          'slow',
+          {},
+        ),
+      );
+
+    it('a replacement session after a lost connection notifies recovery once, even with no later lease event (CAN-9910)', async () => {
+      const h = harness(() => Promise.resolve({}));
+      h.adopt();
+      const recovered = jest.fn();
+      h.routes.onOwnerAdopted(recovered);
+      await expect(query(h.routes)).resolves.toEqual({ ok: true });
+      // The first session is no recovery.
+      expect(recovered).not.toHaveBeenCalled();
+      // The socket drops under an in-flight call, which ends at its
+      // deadline: a retryable failure.
+      h.routes.setRpcTimeoutMsForTests(100);
+      const reading = slowQuery(h.routes);
+      for (const socket of [...h.daemon.sockets]) socket.drop();
+      await expect(reading).rejects.toMatchObject({
+        payload: { kind: 'unavailable' },
+      });
+      expect(recovered).not.toHaveBeenCalled();
+      // The next call opens a fresh session whose lease is already active:
+      // that is the route recovering, told once.
+      await expect(query(h.routes)).resolves.toEqual({ ok: true });
+      expect(h.daemon.attaches()).toBe(2);
+      expect(recovered).toHaveBeenCalledTimes(1);
+      // Reusing it is no further recovery.
+      await expect(query(h.routes)).resolves.toEqual({ ok: true });
+      expect(recovered).toHaveBeenCalledTimes(1);
+      h.routes.resetForTests();
+      await h.connections.dispose();
+      expect(h.daemon.live()).toBe(0);
+    });
+
+    it('a call that times out on a live session is no recovery when the next call reuses it (CAN-9910)', async () => {
+      const h = harness(() => Promise.resolve({}));
+      h.adopt();
+      const recovered = jest.fn();
+      h.routes.onOwnerAdopted(recovered);
+      await expect(query(h.routes)).resolves.toEqual({ ok: true });
+      h.routes.setRpcTimeoutMsForTests(100);
+      // Several timeouts, the socket and its lease never replaced.
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        await expect(slowQuery(h.routes)).rejects.toMatchObject({
+          payload: { kind: 'unavailable' },
+        });
+        await expect(query(h.routes)).resolves.toEqual({ ok: true });
+      }
+      expect(h.daemon.attaches()).toBe(1);
+      expect(recovered).not.toHaveBeenCalled();
+      h.daemon.answerSlow();
+      h.routes.resetForTests();
+      await h.connections.dispose();
+      expect(h.daemon.live()).toBe(0);
+    });
+
+    it('an unrelated activation after renewal does not announce route recovery (CAN-9910)', async () => {
+      const h = harness(() => Promise.resolve({}));
+      h.adopt();
+      const recovered = jest.fn();
+      h.routes.onOwnerAdopted(recovered);
+      const get = jest.spyOn(h.connections, 'get');
+      try {
+        await query(h.routes);
+        const result = get.mock.results[0];
+        if (result?.type !== 'return')
+          throw new Error('expected a route session');
+        const session = await result.value;
+        const lease = session.lease.lease;
+        if (!lease) throw new Error('expected an active lease');
+        const current = jest.spyOn(session.lease, 'lease', 'get');
+        current.mockReturnValue({ ...lease, revision: lease.revision + 1 });
+        h.activate();
+        expect(recovered).not.toHaveBeenCalled();
+        h.routes.setRpcTimeoutMsForTests(100);
+        await expect(slowQuery(h.routes)).rejects.toMatchObject({
+          payload: { kind: 'unavailable' },
+        });
+        h.activate();
+        expect(recovered).not.toHaveBeenCalled();
+        current.mockReturnValue({ ...lease, leaseId: 'replacement' });
+        h.activate();
+        h.activate();
+        await query(h.routes);
+        expect(recovered).toHaveBeenCalledTimes(1);
+      } finally {
+        h.daemon.answerSlow();
+        h.routes.resetForTests();
+        await h.connections.dispose();
+      }
+    });
+
     it('route reset cancels a refresh deferred behind another route read', async () => {
       let adopt = (): void => undefined;
       const h = harness(() => {
@@ -6410,6 +6806,155 @@ describe('CAN-10106 desktop daemon socket budget', () => {
       expect(recovered).not.toHaveBeenCalled();
       await h.connections.dispose();
       expect(h.daemon.live()).toBe(0);
+    });
+  });
+
+  /**
+   * CAN-9909 P4a: main's Codex seed publish on the real shared lane
+   * (`electron-main:codex-seeds`). A reopened desktop's shared socket was
+   * opened before it took the surviving daemon over, so its handshake lacks
+   * the seed grant; only the host seams are stand-ins.
+   */
+  describe('CAN-9909 Codex seed publish on the shared lane after owner handover', () => {
+    const SEED_OP = 'core.agent.codexReconstructionSeed.publish';
+    const SEED_ID = 'd'.repeat(64);
+    const ITEMS = [{ type: 'message', role: 'user', content: [] }];
+
+    function seeds(): {
+      daemon: ReturnType<typeof fakeDaemon>;
+      connections: ElectronDaemonConnectionService<never>;
+      publish: (items: readonly unknown[]) => Promise<string>;
+    } {
+      const daemon = fakeDaemon();
+      let adopted = false;
+      // The handshake offers the publish only to a proven peer, as of the
+      // moment the socket initialized, and the daemon refuses it otherwise.
+      const attach: typeof daemon.attach = async (...args) => {
+        const proven = adopted;
+        const client = await daemon.attach(...args);
+        const instruction = client.instruction.bind(client);
+        return Object.assign(client, {
+          manifest: {
+            has: (_kind: string, name: string): boolean =>
+              proven && name === SEED_OP,
+          },
+          instruction: (
+            name: string,
+            params: Record<string, unknown>,
+          ): Promise<unknown> =>
+            name !== SEED_OP
+              ? instruction(name, params)
+              : proven
+                ? Promise.resolve({ seedId: SEED_ID })
+                : Promise.reject(
+                    new CanopyClientError({
+                      kind: 'capability_unavailable',
+                      message: 'missing grant',
+                      retry: { kind: 'never' },
+                    }),
+                  ),
+        });
+      };
+      let connections = {} as ElectronDaemonConnectionService<never>;
+      let publish: (items: readonly unknown[]) => Promise<string> = () =>
+        Promise.reject(new Error('not loaded'));
+      jest.isolateModules(() => {
+        // The route's own module instance, so its busy refusal is the one
+        // the route's sessions recognise.
+        connections = jest
+          .requireActual<
+            typeof ConnectionModule
+          >('../electron-daemon-connection')
+          .createElectronDaemonConnectionService<never>({
+            enabled: true,
+            authorityId: AUTHORITY,
+            attach: attach as never,
+            cleanupTimeoutMs: 1_000,
+          });
+        jest.doMock('../electron-daemon-access', () => ({
+          getElectronDaemonConnections: (): typeof connections => connections,
+          getElectronDaemonFilesContext: (): Promise<object> =>
+            Promise.resolve({
+              authorityId: AUTHORITY,
+              canonicalDataRoot: '/d',
+            }),
+          isAdmittedAnotherBuildDaemon: (): boolean => false,
+          onElectronDaemonLeaseActive: (): (() => void) => (): void =>
+            undefined,
+        }));
+        jest.doMock('../electron-daemon-health', () => ({
+          getElectronDaemonHealth: (): object => ({
+            isLatched: (): boolean => false,
+          }),
+        }));
+        jest.doMock('../../lib/paths', () => ({
+          getDataDir: (): string => '/d',
+          isSameDataRoot: (a: string, b: string): Promise<boolean> =>
+            Promise.resolve(a === b),
+        }));
+        // The file mocks the owner module; adoption proves the next socket.
+        Object.assign(jest.requireMock<object>('../electron-daemon-owner'), {
+          getDaemonOwnerSession: (): Promise<object> => {
+            adopted = true;
+            return Promise.resolve({});
+          },
+        });
+        ({ publishCodexReconstructionSeedInDaemon: publish } =
+          jest.requireActual<typeof SeedRouteModule>(
+            '../daemon-codex-seed-route',
+          ));
+      });
+      return { daemon, connections, publish };
+    }
+
+    afterEach(() => {
+      for (const path of [
+        '../electron-daemon-access',
+        '../electron-daemon-health',
+        '../../lib/paths',
+      ])
+        jest.dontMock(path);
+    });
+
+    it('replaces the pre-takeover shared handshake once after a verified adoption, then publishes on the fresh one', async () => {
+      expect(electronMainClientLane('electron-main:codex-seeds')).toBe(
+        'shared',
+      );
+      const s = seeds();
+      await expect(s.publish(ITEMS)).resolves.toBe(SEED_ID);
+      expect(s.daemon.attaches()).toBe(2);
+      expect(s.daemon.live()).toBe(1);
+      expect(s.daemon.leases.every((id) => PEER.test(id))).toBe(true);
+      // The fresh handshake is reused, never replaced again.
+      await expect(s.publish(ITEMS)).resolves.toBe(SEED_ID);
+      expect(s.daemon.attaches()).toBe(2);
+      await s.connections.dispose();
+      expect(s.daemon.live()).toBe(0);
+    });
+
+    it('keeps another route reading: waits while the shared socket is busy, then publishes once it is idle', async () => {
+      const s = seeds();
+      const other = await s.connections.get(
+        caller('electron-main:config-reads'),
+        new AbortController().signal,
+      );
+      const read = (other.client as unknown as FakeClient).query('slow', {});
+      void read.catch(() => undefined);
+      let settled = false;
+      const published = s.publish(ITEMS).finally(() => (settled = true));
+      void published.catch(() => undefined);
+      await tick(50);
+      // Never refused on the busy socket, and the read is never cancelled.
+      expect(settled).toBe(false);
+      expect(other.signal.aborted).toBe(false);
+      expect(s.daemon.attaches()).toBe(1);
+      s.daemon.answerSlow();
+      await expect(read).resolves.toEqual({ ok: true });
+      await expect(published).resolves.toBe(SEED_ID);
+      expect(s.daemon.attaches()).toBe(2);
+      expect(s.daemon.live()).toBe(1);
+      await s.connections.dispose();
+      expect(s.daemon.live()).toBe(0);
     });
   });
 });

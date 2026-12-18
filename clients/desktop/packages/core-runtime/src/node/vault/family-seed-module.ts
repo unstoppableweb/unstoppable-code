@@ -66,7 +66,7 @@ async function outcomeOf(
  * {@link vaultFamilySeedServed} admits; anything else is `notServed`. It
  * checks the row's `maxBytes` and the legacy generation, then writes through
  * the family's authority with the row's seed meaning. Trusted composition
- * passes the families; no row qualifies yet, so every seed is refused.
+ * passes the families: today `user-environment-secrets` (CAN-10295).
  */
 export function createVaultFamilySeedModule(options: {
   readonly identity: GitHubCredentialIdentity;

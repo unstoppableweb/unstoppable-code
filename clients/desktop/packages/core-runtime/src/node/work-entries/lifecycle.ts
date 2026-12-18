@@ -111,6 +111,8 @@ export interface WorkEntryLifecycleHost {
     workspaceId: string,
     entryId: string,
     patch: WorkEntryUpdatePatch,
+    /** The call: its signal (aborted at a deadline or cancel) and deadline. */
+    call?: { signal: AbortSignal; deadlineAt?: string },
   ): Promise<boolean>;
   /** True once the workspace was deleted and its registry retired. */
   isRetired(workspaceId: string): Promise<boolean>;
@@ -325,11 +327,21 @@ export function createWorkEntryLifecycleHandlers(
         let workspaceId = params.workspaceId;
         try {
           workspaceId = await host.resolveWorkspace(params.workspaceId);
-          const updated = await host.update(workspaceId, params.entryId, {
-            ...(params.title !== undefined ? { title: params.title } : {}),
-            ...(params.status !== undefined ? { status: params.status } : {}),
-            ...(params.pinned !== undefined ? { pinned: params.pinned } : {}),
-          });
+          const updated = await host.update(
+            workspaceId,
+            params.entryId,
+            {
+              ...(params.title !== undefined ? { title: params.title } : {}),
+              ...(params.status !== undefined ? { status: params.status } : {}),
+              ...(params.pinned !== undefined ? { pinned: params.pinned } : {}),
+            },
+            {
+              signal: context.signal,
+              ...(context.metadata.deadlineAt !== undefined && {
+                deadlineAt: context.metadata.deadlineAt,
+              }),
+            },
+          );
           return { updated };
         } catch (error) {
           if (

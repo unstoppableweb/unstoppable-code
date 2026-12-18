@@ -218,6 +218,18 @@ function remoteOperationFailure(
   return parsed.success ? parsed.data : undefined;
 }
 
+/**
+ * This computer's code for a paired computer's app error code. The host's
+ * background-service outage becomes the controller's own code (CAN-10254):
+ * its Restart app would relaunch this computer, and its copy says "Restart
+ * the app" without saying where.
+ */
+function controllerAppErrorCode(code: AppErrorCode): AppErrorCode {
+  return code === 'external.background_service_unavailable'
+    ? 'external.remote_background_service_unavailable'
+    : code;
+}
+
 /** Rejection conversion must never replace an application failure with a
  * conversion failure or leak detail when stable policy cannot be evaluated. */
 export function toIpcRejection(
@@ -274,7 +286,9 @@ export function toIpcRejection(
     // it by code. Protocol codes (remote_*, timeout) are not app codes.
     let remoteError: AppError | undefined;
     if (thrown instanceof RpcRemoteError && isAppErrorCode(thrown.code)) {
-      remoteError = createAppError(thrown.code, { source: ipcSource(channel) });
+      remoteError = createAppError(controllerAppErrorCode(thrown.code), {
+        source: ipcSource(channel),
+      });
       const hostReference = CanopyErrorReferenceIdSchema.safeParse(
         thrown.referenceId,
       );
@@ -294,8 +308,9 @@ export function toIpcRejection(
         remoteError = { ...remoteError, referenceId: hostReference.data };
     }
     // Only codes safe to show here get this computer's copy (CAN-8365): a
-    // code that acts here, such as Restart app, keeps the host's text. The
-    // recorded shape goes along, so the renderer doesn't record it again.
+    // code that acts here keeps the host's text, except the outage mapped
+    // above. The recorded shape goes along, so the renderer doesn't record
+    // it again.
     if (
       remoteError !== undefined &&
       remoteDisplayAppErrorCode(remoteError.code) !== undefined

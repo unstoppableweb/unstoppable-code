@@ -531,12 +531,12 @@ function isSetupRun(run: {
 
 /**
  * The daemon's half of `core.worktree.setup.cancel` (CAN-4737): drains every
- * run of each script key the worktree's setup work holds, live in this
- * worker or in its run log, settled rows included, since a later manual run
- * of a key can hide a live setup run. It settles once each run's process
- * tree has exited, and rejects after all settle if any drain failed. Electron
- * main runs the setup sequence until C1, so there is no preparation to
- * cancel here yet.
+ * run of each script key the worktree's setup work holds, starting or live
+ * in this worker or in its run log, settled rows included, since a later
+ * manual run of a key can hide a live setup run. It settles once each run's
+ * process tree has exited, and rejects after all settle if any drain failed.
+ * Electron main runs the setup sequence until C1, so there is no preparation
+ * to cancel here yet.
  */
 export async function cancelDaemonWorktreeSetup(
   worker: ScriptExecutionWorker,
@@ -553,15 +553,20 @@ export async function cancelDaemonWorktreeSetup(
   // since could be drained; the keys are drained synchronously from here.
   if (expired()) return;
   // Read after the log, so a run that went live during the read is drained
-  // even if its first log write failed.
-  const live = worker.registry
-    .list()
+  // even if its first log write failed. A run still starting may be in
+  // neither yet (CAN-9997); a run leaves `startingRuns` as the registry takes
+  // it, so together they hold every run in flight.
+  const live = [
+    ...worker.startingRuns(),
+    ...worker.registry
+      .list()
+      .filter((tracking) => (tracking.kind ?? 'script') === 'script'),
+  ]
     .filter(
-      (tracking) =>
-        tracking.projectId === target.workspaceId &&
-        tracking.worktreeId === target.worktreeId &&
-        (tracking.kind ?? 'script') === 'script' &&
-        isSetupRun(tracking),
+      (run) =>
+        run.projectId === target.workspaceId &&
+        run.worktreeId === target.worktreeId &&
+        isSetupRun(run),
     )
     .map(({ scriptKey }) => scriptKey);
   const logged = runs

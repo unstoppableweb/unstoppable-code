@@ -87,7 +87,12 @@ interface HeldMaintenance {
   readonly dataRoot: string;
   readonly claims: DaemonStartupClaimPort;
   readonly handle: object;
+  /** Migration qualification without a native snapshot; a no-op otherwise. */
+  readonly assertQualification: () => Promise<void>;
+  /** Cheap: the runtime directory is still private with the same identity. */
   readonly verifyRuntime: () => Promise<void>;
+  /** Keeps the qualification's refusal so the run reports it, not claim-lost. */
+  readonly recordQualificationRefusal: (error: unknown) => void;
   readonly exclusion: W5MaintenanceExclusion;
   readonly presence: W5RootPresence;
   cold?: {
@@ -147,18 +152,29 @@ export async function isW5MaintenanceHeld(
 ): Promise<boolean> {
   const state = held.get(exclusive);
   if (!state || state.dataRoot !== resolve(dataRoot)) return false;
+  let qualificationRefusal: { error: unknown } | undefined;
+  try {
+    await state.assertQualification();
+  } catch (error) {
+    qualificationRefusal = { error };
+  }
   try {
     await state.verifyRuntime();
     const identity = await state.claims.identity(state.handle);
-    return (
-      held.get(exclusive) === state &&
-      identity?.dataRoot === state.dataRoot &&
-      (await state.exclusion.isHeld()) &&
-      state.presence.isHeld()
-    );
+    if (
+      held.get(exclusive) !== state ||
+      identity?.dataRoot !== state.dataRoot ||
+      !(await state.exclusion.isHeld()) ||
+      !state.presence.isHeld()
+    )
+      return false;
   } catch {
     return false;
   }
+  // Only a hold that is otherwise intact reports the qualification's refusal.
+  if (!qualificationRefusal) return true;
+  state.recordQualificationRefusal(qualificationRefusal.error);
+  return false;
 }
 
 function refuse(reason: W5MaintenanceRefusal, decision?: number): never {
@@ -265,8 +281,14 @@ async function runMaintenance(
     refuse('runtime-unavailable');
   }
   const { dev, ino } = runtimeIdentity;
+  // CAN-10363 (q-81(3)): native snapshots run only at admission and reopen, so
+  // hold checks keep just the qualification. Gated so macOS settlement, which
+  // has no offline migration, checks exactly what it did.
+  async function assertQualification(): Promise<void> {
+    if (context.offlineMigration)
+      await context.internalRootSettlement?.assertHeld();
+  }
   async function verifyRuntime(): Promise<void> {
-    await context.offlineMigration?.();
     await privateDirectory(runtime);
     const current =
       hostOperatingSystem() === 'win32'
@@ -306,6 +328,8 @@ async function runMaintenance(
   // Until an absent endpoint is proven, keep any inherited bind evidence.
   let preserveEndpointBind = recoveredEndpointBind;
   let operationError: unknown;
+  // The first qualification refusal seen by a hold check; it ends the run.
+  let qualificationRefusal: { error: unknown } | undefined;
   const exclusive: W5ExclusiveMaintenance = Object.freeze({
     kind: 'w5-exclusive-maintenance',
   });
@@ -369,6 +393,7 @@ async function runMaintenance(
   }
   try {
     signal?.throwIfAborted();
+    await assertQualification();
     await verifyRuntime();
     // A published daemon no longer holds the startup claim. Probe its lifetime
     // lock even when discovery is missing.
@@ -500,7 +525,11 @@ async function runMaintenance(
       dataRoot,
       claims: claimPort,
       handle,
+      assertQualification,
       verifyRuntime,
+      recordQualificationRefusal: (error) => {
+        qualificationRefusal ??= { error };
+      },
       exclusion,
       presence,
     });
@@ -575,6 +604,9 @@ async function runMaintenance(
         if (request.mode === 'diagnose') return { mode: 'diagnose', diagnosis };
         if (request.mode === 'reopen') {
           if (diagnosis.logIssue) refuse('log-unavailable');
+          // Reopen snapshot: before the writer starts, so outside its 30 s
+          // queued-read deadline.
+          await context.offlineMigration?.();
           await context.host.recoveryReport();
           if (context.adoptInternalRootMetadata) {
             const requireHeld = async (): Promise<void> => {
@@ -671,10 +703,17 @@ async function runMaintenance(
     );
   } catch (error) {
     operationError = error;
-    if (error instanceof W5ColdAuthorityRefusedError) {
-      if (signal?.aborted && error.underlying === signal.reason)
-        operationError = signal.reason;
-      else if (error.underlying instanceof W5MaintenanceRefusedError)
+    if (
+      signal?.aborted &&
+      (error === signal.reason ||
+        (error instanceof W5ColdAuthorityRefusedError &&
+          error.underlying === signal.reason))
+    )
+      operationError = signal.reason;
+    // Every failed hold check aborts the run, so its refusal is the cause.
+    else if (qualificationRefusal) operationError = qualificationRefusal.error;
+    else if (error instanceof W5ColdAuthorityRefusedError) {
+      if (error.underlying instanceof W5MaintenanceRefusedError)
         operationError = error.underlying;
       else
         operationError = new W5MaintenanceRefusedError(

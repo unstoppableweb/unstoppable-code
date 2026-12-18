@@ -3,7 +3,9 @@
  * hosted service alike. It names the rule that matched, never the match; it
  * ignores named placeholders; it does no I/O or logging; and every pattern
  * stays linear on adversarial input at the largest file a package may carry.
+ * CAN-9911 adds main's screen of a shared skill's rendered link destinations.
  */
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -25,6 +27,12 @@ import {
   validateSharedContainerDefinitionDocument,
 } from '../../shared-containers/capability-definitions';
 import { SECRET_ASSIGNMENT_KEYS_SOURCE } from '../../secret-redaction';
+import { compiler } from 'markdown-to-jsx';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { DEFAULT_MARKDOWN_OPTIONS } from '@canopy/ui-shared/components/markdown-render';
+import { MARKDOWN_PARSE_FLAGS } from '@canopy/ui-shared/lib/markdown-parse-flags';
+import { screenSharedSkillBytes } from '@canopy/ui-shared/lib/skill-byte-screen';
+import { skillContentUnderHeader } from '@canopy/ui-app/capability';
 import {
   screenSharedBotContent,
   sharedBotSecretMessage,
@@ -32,12 +40,44 @@ import {
   type SharedBotScreenedPart,
 } from '../../bots/screening';
 import {
+  SHARED_BOT_DOCUMENT_VERSION,
   validateSharedBotDocument,
   type SharedBotChatRoutineAction,
   type SharedBotWorkflowRoutineAction,
   type SharedBotDocument,
 } from '../../bots/share';
 import type { ConfiguredPromptReference } from '../../configured-prompt-references';
+import {
+  BOT_TEMPLATE_GROUND_RULES,
+  BOT_TEMPLATE_IDS,
+  BOT_TEMPLATES,
+  botTemplate,
+  type BotTemplate,
+} from '../../bots/bot-templates';
+import {
+  BOT_TRIGGER_EVENT_KINDS,
+  BOT_TRIGGER_SOURCES,
+} from '../../bots/bot-triggers';
+import { BOT_ICON_NAMES } from '../../bot-glyph';
+import {
+  BOT_DESCRIPTION_MAX_LENGTH,
+  BOT_INSTRUCTIONS_MAX_LENGTH,
+  BOT_NAME_MAX_LENGTH,
+  BOT_THEME_COLORS,
+  BotDescriptionSchema,
+  BotGlyphWriteSchema,
+  BotNameSchema,
+} from '../../canopy-core/core/bots/record';
+import {
+  MAX_SHARED_AUTOMATION_NAME_LENGTH,
+  validateEmbeddedSharedAutomationCronTrigger,
+  validateEmbeddedSharedAutomationPromptFields,
+} from '../../automations';
+import {
+  BOT_ORCHESTRATION_GUIDANCE,
+  renderBotDefaultInstructions,
+  renderBotTemplateInstructions,
+} from '@canopy/app-core/bots';
 import type { ShareablePluginRef } from '../../plugins';
 import {
   DEFINITION_CREDENTIAL_RULE,
@@ -4271,5 +4311,635 @@ describe('shared Bot content screening covers every kept text (CAN-9524)', () =>
     const { blocked, warnings } = screenSharedBotContent(validated(raw));
     expect(blocked).toHaveLength(SHARED_BOT_SCREENING_MAX_FINDINGS);
     expect(warnings).toHaveLength(SHARED_BOT_SCREENING_MAX_FINDINGS);
+  });
+});
+
+// CAN-9911 (PR3c-M1): before main replies with a shared skill's text, it
+// screens every destination the renderer would draw from that text and
+// refuses userinfo or a signing query key with a fixed `denied`. The screen
+// parses with the renderer's own flags, never rewrites the text, and its own
+// work stays linear at the 1 MiB skill cap.
+const SKILL_SCREEN_DENIED = { ok: false, reason: 'denied' };
+const SKILL_SCREEN_OK = { ok: true };
+
+describe('the shared skill byte screen (CAN-9911)', () => {
+  it('parses with the flags the renderer renders with', () => {
+    expect(DEFAULT_MARKDOWN_OPTIONS).toMatchObject(MARKDOWN_PARSE_FLAGS);
+  });
+
+  it.each([
+    [
+      'an angle-bracket destination with a space',
+      '[Get](<https://f.invalid/release notes?sig=demo>)',
+    ],
+    [
+      'an angle-bracket destination with a parenthesis',
+      '[Get](<https://f.invalid/release)v2?sig=demo>)',
+    ],
+    ['an escaped parenthesis', '[Get](https://f.invalid/release\\)?sig=demo)'],
+    [
+      'a reference definition',
+      '[Get][asset]\n\n[asset]: /releases/file?sig=demo',
+    ],
+    [
+      'an unused reference definition',
+      'Text.\n\n[asset]: https://f.invalid/file?sig=demo',
+    ],
+    [
+      'a signed link after an unsigned one',
+      '[Docs](/guide)[Get](https://f.invalid/file?sig=demo)',
+    ],
+    [
+      'a parenthesized destination',
+      '[Download](https://example.invalid/build(v2).zip?sig=example)',
+    ],
+    ['a relative destination', '[Get](/releases/file?sig=demo)'],
+    ['an image', '![Build](https://f.invalid/build.png?sig=demo)'],
+    ['an angle autolink', '<https://f.invalid/file?sig=demo>'],
+    [
+      'a bare autolink with userinfo',
+      'Fetch https://u:p@f.invalid/file today.',
+    ],
+    ['a www autolink', 'Fetch www.f.invalid/file?sig=demo today.'],
+    ['single-slash userinfo', '[Get](https:/u:p@h)'],
+    ['backslash userinfo', '<https:\\\\u:p@h>'],
+    ['tab-split userinfo', '[Get](<https://u:\tp@h>)'],
+    ['protocol-relative userinfo', '[Get](//u:p@f.invalid/file)'],
+    ['an entity-encoded at sign', '[Get](https://u:p&#64;f.invalid/file)'],
+    ['a hex entity at sign', '[Get](https://u:p&#x40;f.invalid/file)'],
+    [
+      'an entity-encoded ampersand',
+      '[Get](https://f.invalid/file?a=1&amp;sig=demo)',
+    ],
+    [
+      'CloudFront signing',
+      '[Get](https://d.invalid/f?Expires=1&Signature=abc&Key-Pair-Id=K1)',
+    ],
+    ['a percent-encoded key', '[Get](https://f.invalid/file?%73ig=demo)'],
+    [
+      'a twice percent-encoded key',
+      '[Get](https://f.invalid/file?%2573ig=demo)',
+    ],
+    ['an upper-case key', '[Get](https://f.invalid/file?SIG=demo)'],
+    [
+      'an S3 signature',
+      '[Get](https://s3.invalid/k?X-Amz-Credential=a&X-Amz-Signature=b)',
+    ],
+    [
+      'a GCS signature',
+      '[Get](https://gcs.invalid/k?x-goog-credential=a&x-goog-signature=b)',
+    ],
+    ['a semicolon-separated key', '[Get](https://f.invalid/file?a=1;sig=demo)'],
+    ['an unparseable port with userinfo', '[Get](http://u:p@f.invalid:99999/)'],
+    [
+      'an unparseable port with a signing key',
+      '[Get](http://f.invalid:99999/file?sig=demo)',
+    ],
+    ['a raw HTML href', '<a href="https://f.invalid/file?sig=demo">Get</a>'],
+    [
+      'a raw HTML src',
+      '<img src="https://f.invalid/i.png?X-Amz-Signature=demo">',
+    ],
+    [
+      'a raw HTML srcset candidate',
+      '<img srcset="/a.png 1x, https://f.invalid/b.png?sig=demo 2x">',
+    ],
+    [
+      'a raw HTML numeric reference without its semicolon',
+      '<a href="https://u:p&#64f.invalid/">Get</a>',
+    ],
+    [
+      'a footnote body',
+      'See this.[^1]\n\n[^1]: Get [it](https://f.invalid/file?sig=demo).',
+    ],
+    [
+      'a leading byte order mark',
+      '\uFEFF    [Get](https://f.invalid/f?sig=demo)',
+    ],
+    [
+      'a footnote body the renderer reads inline',
+      'See[^1]\n\n[^1]: ~~~ [Get](/f?sig=demo)',
+    ],
+    [
+      'a footnote body used as a link destination',
+      '[Get][^2]\n\n[^2]: /f?sig=demo',
+    ],
+    ['a link the math preparation closes', '[$$x]$$](/f?sig=demo)'],
+    ['a raw HTML link inside pre', '<pre><a href="/f?sig=demo">Get</a></pre>'],
+    [
+      'a srcset candidate with a comma in its query',
+      '<img srcset="/a.svg#icon 1x, /b.png?x=a,b&sig=demo 2x">',
+    ],
+    [
+      'a raw HTML attribute right after a quote, in pre',
+      '<pre><a title="x"href="/f?sig=demo">Get</a></pre>',
+    ],
+    [
+      'an unquoted raw HTML value holding a query, in pre',
+      '<pre><a href=/f?a=1&sig=demo>Get</a></pre>',
+    ],
+    [
+      'a semicolonless ampersand reference',
+      '<a href="/f?a=1&amp%73ig=demo">Get</a>',
+    ],
+    [
+      'a frontmatter fence hiding the body from a whole-text parse',
+      '---\nname: x\n```\n---\n[Get](https://f.invalid/file?sig=demo)\n```\n',
+    ],
+    [
+      'a frontmatter value',
+      '---\ndescription: "[Get](https://f.invalid/file?sig=demo)"\n---\nBody.\n',
+    ],
+  ])('refuses %s', (_label, rawSkill) => {
+    expect(screenSharedSkillBytes(rawSkill)).toStrictEqual(SKILL_SCREEN_DENIED);
+  });
+
+  it.each([
+    [
+      'an unsigned angle-bracket destination',
+      '[Get](<https://f.invalid/release notes?view=raw>)',
+    ],
+    ['a plain query', '[Get](https://f.invalid/file?view=raw)'],
+    ['a non-ASCII escape', '[Get](https://f.invalid/file?caf%E9=1)'],
+    [
+      'an unsigned parenthesized destination',
+      '[Download](https://example.invalid/release(v2)?view=1)',
+    ],
+    [
+      'a mailto link',
+      '[Mail](mailto:team@f.invalid) and <mailto:team@f.invalid>',
+    ],
+    [
+      'an unsigned reference',
+      '[Get][asset]\n\n[asset]: /releases/file?view=raw',
+    ],
+    ['adjacent unsigned links', '[Docs](/guide)[Get](https://f.invalid/file)'],
+    [
+      'keys that only start like a signing key',
+      '[Get](https://f.invalid/f?signed=1&sigma=2&design=3)',
+    ],
+    ['a signing key in the fragment', '[Get](https://f.invalid/file#sig=demo)'],
+    ['an at sign in the path', '[Profile](https://f.invalid/@team)'],
+    [
+      'an encoded unsigned ampersand',
+      '[Get](https://f.invalid/file?a=1&amp;view=raw)',
+    ],
+    [
+      'a signed link inside a code block',
+      '```\n[Get](https://f.invalid/file?sig=demo)\n```\n',
+    ],
+    [
+      'signing words in prose',
+      'Pass sig=demo and X-Amz-Signature to the tool.',
+    ],
+    [
+      'an unparseable port without credentials',
+      '[Get](http://f.invalid:99999/file?view=raw)',
+    ],
+    [
+      'a footnote that defines a footnote',
+      'See this.[^1]\n\n[^1]: [^2]: deeper',
+    ],
+    [
+      'a srcset candidate whose query holds a comma',
+      '<img srcset="/a.png?tag=one,release?sig=demo 1x">',
+    ],
+  ])('accepts %s', (_label, rawSkill) => {
+    expect(screenSharedSkillBytes(rawSkill)).toStrictEqual(SKILL_SCREEN_OK);
+  });
+
+  // markdown-to-jsx's default sanitizer drops this destination at parse time,
+  // but the renderer's keeps it, so the screen must still see it.
+  it('refuses a signed destination the renderer draws though the default sanitizer drops it', () => {
+    const target = 'https://f.invalid/?next=javascript:docs&sig=demo';
+    const rawSkill = `[Get](${target})`;
+    expect(
+      renderToStaticMarkup(compiler(rawSkill, DEFAULT_MARKDOWN_OPTIONS)),
+    ).toContain(`href="${target.replace('&', '&amp;')}"`);
+    expect(screenSharedSkillBytes(rawSkill)).toStrictEqual(SKILL_SCREEN_DENIED);
+    expect(screenSharedSkillBytes(`<a href="${target}">Get</a>`)).toStrictEqual(
+      SKILL_SCREEN_DENIED,
+    );
+  });
+
+  it.each([
+    ['a file URL with userinfo', '[Open](file://u:p@host/share/notes.md)'],
+    ['an unknown scheme with a signing key', '[Open](vendor:open?sig=demo)'],
+  ])('refuses %s, which a host sanitizer may keep', (_label, rawSkill) => {
+    expect(screenSharedSkillBytes(rawSkill)).toStrictEqual(SKILL_SCREEN_DENIED);
+  });
+
+  // The shared skill view drops a leading paragraph that repeats the
+  // description. It must only drop a whole paragraph, so the rest of the
+  // body renders as the screen saw it.
+  it.each([
+    [
+      'opens a fence',
+      'Deploy helper',
+      '~~~ Deploy helper\n\n[Get](/f?sig=demo)',
+    ],
+    [
+      'opens a deeper fence',
+      'deploy-helper',
+      '   ~~~~ deploy-helper\n\n[Get](/f?sig=demo)',
+    ],
+    ['opens a bare fence', '~~~', '~~~\n\n[Get](https://u:p@f.invalid/)'],
+    [
+      'opens indented code',
+      'Deploy helper',
+      '    Deploy helper\n    [Get](/f?sig=demo)',
+    ],
+    [
+      'a fence ends',
+      'Release notes',
+      'Release notes\n~~~\n\n[Get](/f?sig=demo)\n~~~',
+    ],
+    [
+      'splits a code span',
+      'Release notes',
+      'Release `notes\n<x> [Get](/f?sig=demo)`',
+    ],
+    [
+      'splits a wrapped line',
+      'Use when you',
+      'Use when you\n*really* need it\n\nx',
+    ],
+  ])(
+    'never drops a repeated description that %s',
+    (_label, description, body) => {
+      expect(screenSharedSkillBytes(body)).toStrictEqual(SKILL_SCREEN_OK);
+      expect(
+        skillContentUnderHeader(
+          { frontmatter: {}, body },
+          { title: 'Deploy', description },
+        ).body,
+      ).toBe(body);
+    },
+  );
+
+  it('reads a lone carriage return as a line break, as markdown does', () => {
+    const body = 'Deploy helper\r\r~~~\n\n[Get](/f?sig=demo)\n~~~';
+    expect(screenSharedSkillBytes(body)).toStrictEqual(SKILL_SCREEN_OK);
+    const shown = skillContentUnderHeader(
+      { frontmatter: {}, body },
+      { title: 'Deploy', description: 'Deploy helper' },
+    ).body;
+    expect(shown).toBe('\n~~~\n\n[Get](/f?sig=demo)\n~~~');
+    expect(screenSharedSkillBytes(shown)).toStrictEqual(SKILL_SCREEN_OK);
+  });
+
+  it('still drops a plain repeated description and title', () => {
+    expect(
+      skillContentUnderHeader(
+        { frontmatter: {}, body: '\n# Deploy\n\nDeploy helper.\n\nSteps.' },
+        { title: 'Deploy', description: 'Deploy helper' },
+      ).body,
+    ).toBe('\nSteps.');
+  });
+
+  it('returns only a verdict, the same for the same text', () => {
+    const rawSkill =
+      '---\nname: Release\n---\n[Get](/releases/file?view=raw)\n';
+    const first = screenSharedSkillBytes(rawSkill);
+    expect(first).toStrictEqual(SKILL_SCREEN_OK);
+    expect(Object.keys(first)).toEqual(['ok']);
+    expect(screenSharedSkillBytes(rawSkill)).toStrictEqual(first);
+  });
+
+  it('refuses text that is not a string', () => {
+    expect(screenSharedSkillBytes(null as unknown as string)).toStrictEqual(
+      SKILL_SCREEN_DENIED,
+    );
+  });
+});
+
+const SKILL_MAX_BYTES = 1 << 20;
+
+// Each input renders in about 100 ms at 1 MiB, so the growth measured is the
+// screen's own: reading the rendering, character-reference decoding and URL
+// checks. Distinct links and ports keep the destination cache cold.
+describe('the skill byte screen stays linear at the 1 MiB skill cap (CAN-9911)', () => {
+  it.each<[string, (size: number) => string]>([
+    [
+      'many links',
+      (n): string => fillTo('[a](https://f.invalid/f?view=raw) ', n),
+    ],
+    [
+      'prose',
+      (n): string => fillTo('Plain words, *some emphasis* and `code`.\n', n),
+    ],
+    [
+      'many distinct links',
+      (n): string => {
+        let text = '';
+        for (let link = 0; text.length < n; link += 1) {
+          text += `[a](https://f.invalid/f?view=raw&n=${link}) `;
+        }
+        return text;
+      },
+    ],
+    [
+      'one reference used everywhere',
+      (n): string =>
+        `[r]: https://f.invalid/f?view=raw\n\n${fillTo('[a][r] ', n - 40)}`,
+    ],
+    [
+      'one destination with many parameters',
+      (n): string => `[a](https://f.invalid/?${fillTo('a=1&', n - 40)})`,
+    ],
+    [
+      'one destination of character references',
+      (n): string => `[a](https://f.invalid/?q=${fillTo('&#97;', n - 40)})`,
+    ],
+    [
+      'many percent-encoded keys',
+      (n): string =>
+        `[a](https://f.invalid/?${fillTo('%2525%2525=1&', n - 40)})`,
+    ],
+    [
+      'one long raw HTML srcset',
+      (n): string => `<img srcset="${fillTo('/i.png 1x, ', n - 40)}">`,
+    ],
+    [
+      'many unparseable destinations',
+      (n): string => {
+        let text = '';
+        for (let port = 70_000; text.length < n; port += 1) {
+          text += `[a](http://f.invalid:${port}/?view=raw) `;
+        }
+        return text;
+      },
+    ],
+    [
+      'one raw HTML pre of links',
+      (n): string =>
+        `<pre>${fillTo('<a href="/x?view=raw">a</a> ', n - 20)}</pre>`,
+    ],
+    [
+      'an unclosed frontmatter fence',
+      (n): string => `---\n${fillTo('name: x\n', n - 4)}`,
+    ],
+  ])(
+    'on %s',
+    (_label, build) => {
+      const full = build(SKILL_MAX_BYTES);
+      const small = build(SKILL_MAX_BYTES / SMALL_DIVISOR);
+      expect(full.length).toBeGreaterThanOrEqual(SKILL_MAX_BYTES - 64);
+      expect(screenSharedSkillBytes(full)).toStrictEqual(SKILL_SCREEN_OK);
+      expect(screenSharedSkillBytes(small)).toStrictEqual(SKILL_SCREEN_OK);
+      expect(
+        growthOverLinear(
+          () => screenSharedSkillBytes(small),
+          () => screenSharedSkillBytes(full),
+        ),
+      ).toBeLessThanOrEqual(LINEAR_GROWTH_LIMIT);
+    },
+    120_000,
+  );
+});
+
+// markdown-to-jsx itself is quadratic on some inputs, which is why callers
+// must run the screen off the main event loop with a deadline. Measured with
+// markdown-to-jsx 9.9.0 alone (16 KiB / 64 KiB / 256 KiB / 1 MiB), parse:
+// `[a](<` 46 ms / 860 ms / 11.8 s / 299 s; `<a href="x">` with raw HTML
+// parsed 11 ms / 111 ms / 2.1 s / 36 s; `[` 1 ms / 9 ms / 149 ms / 3.2 s;
+// `![` 2 ms / 9 ms / 152 ms / 2.7 s. Its render (compiler) adds two, to
+// 256 KiB: footnote definitions 74 ms / 390 ms / 11.6 s, and one long
+// reference used everywhere 47 ms / 1.1 s / 16.3 s. Recorded here at
+// 16 KiB only: a 1 MiB run would time out.
+function skillFootnotes(size: number): string {
+  let text = '';
+  for (let label = 0; text.length < size; label += 1) {
+    text += `[^f${label}]: [a](/x?view=raw&n=${label})\n`;
+  }
+  return text;
+}
+
+describe('the markdown inputs that grow quadratically (CAN-9911)', () => {
+  const size = 16 * 1024;
+  it.each<[string, string]>([
+    ['[a](<', fillTo('[a](<', size)],
+    ['<a href="x">', fillTo('<a href="x">', size)],
+    ['[', fillTo('[', size)],
+    ['![', fillTo('![', size)],
+    ['footnote definitions', skillFootnotes(size)],
+    [
+      'one long reference used everywhere',
+      `[r]: https://f.invalid/${'x'.repeat(size / 4)}?view=raw\n\n${fillTo('[a][r] ', (3 * size) / 4)}`,
+    ],
+  ])(
+    'still screens %s at 16 KiB',
+    (_label, rawSkill) => {
+      expect(screenSharedSkillBytes(rawSkill)).toStrictEqual(SKILL_SCREEN_OK);
+    },
+    60_000,
+  );
+});
+
+describe('built-in Bot templates carry only reviewed, shareable content (CAN-10490)', () => {
+  // A template's version pins its content: changing a template or the ground
+  // rules without a new version fails here. Add a pin for the new version;
+  // keep the old ones. Hash: SHA-256 of the template and ground rules as JSON.
+  const CONTENT_PINS: Record<string, Record<number, string>> = {
+    'pr-reviewer': {
+      1: 'e3701f00b15675a0b9a324c23766d1db4cd59e65ee625212db3fe66c217fb158',
+    },
+    'ci-failures': {
+      1: '108afbdc494927ee69733a312c449016f1b3666a18cd7701c9a5372e93a8fecb',
+    },
+    'project-triage': {
+      1: 'ae6ab28d4304b6c5eedbc28ad40660b3369fbfe4cb029b987b173858f74b64f2',
+    },
+    'release-coordinator': {
+      1: '0df8a7fe022604baf725ec8cd5339a29f112676068fc05410099e5045c494372',
+    },
+    'release-notes': {
+      1: '1f7cec764bf7ec32754c4bd61e8eddc4767b7f27f4f221430fcefff46b95a105',
+    },
+    'daily-standup': {
+      1: 'e1b2459f1366bcac37c6fe98369c99cea5b02aec25ad3b5f514d0bdcebe69ca5',
+    },
+    'docs-keeper': {
+      1: 'ea832b41e3fa9f50d120777c9d63e6e09bb143a14c104b4fd75abc9b4eba4055',
+    },
+    'dependency-check': {
+      1: '626e8154b6fca17bab4c1ce1d711c78c10fb932802cceb0040b489a9b2518693',
+    },
+    'deploy-watch': {
+      1: 'ce0f47e29f4a1995971d656eb193c11cccae1c77252a9ef9a31b10fce6c2f828',
+    },
+  };
+  const ID = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
+  const NAME_TEXT = /^[A-Za-z0-9 ]+$/;
+  // Plain ASCII prose only: no `@`, `/`, `#`, `<`, `[`, backticks or `$`, so
+  // no address, link, path, markup or placeholder fits.
+  const PROSE_TEXT = /^[A-Za-z0-9 .,:;'"()?!-]+$/;
+  const TOKEN_RUN = /[A-Za-z0-9_+/=-]{20,}/g;
+
+  const contentHash = (template: BotTemplate): string =>
+    createHash('sha256')
+      .update(
+        JSON.stringify({ template, groundRules: BOT_TEMPLATE_GROUND_RULES }),
+      )
+      .digest('hex');
+
+  /** The template as a shared Bot document, so the share rules judge it. */
+  const asSharedBot = (template: BotTemplate): unknown => ({
+    version: SHARED_BOT_DOCUMENT_VERSION,
+    id: 'bot_01m989c9m0zc6vwdz24r4730bx',
+    name: template.name,
+    description: template.description,
+    glyph: template.glyph,
+    instructions: renderBotTemplateInstructions(template, template),
+    plugins: [],
+    routines: template.routines.map((routine) => ({
+      id: routine.id,
+      name: routine.name,
+      schedule: routine.schedule,
+      action: { kind: 'chat', prompt: routine.prompt, plugins: [] },
+    })),
+  });
+
+  const proseOf = (template: BotTemplate): string[] => [
+    template.description,
+    ...template.job,
+    ...template.routines.flatMap((routine) => [routine.name, routine.prompt]),
+  ];
+
+  it('lists each id once, in the gallery order, and finds each by id', () => {
+    expect(BOT_TEMPLATES.map((template) => template.id)).toEqual([
+      ...BOT_TEMPLATE_IDS,
+    ]);
+    for (const id of BOT_TEMPLATE_IDS) {
+      expect(ID.test(id) && id.length <= 64).toBe(true);
+      expect(botTemplate(id)?.id).toBe(id);
+    }
+    expect(botTemplate('unknown')).toBeUndefined();
+    expect(botTemplate('__proto__')).toBeUndefined();
+  });
+
+  it.each(BOT_TEMPLATES.map((template) => [template.id, template] as const))(
+    '%s matches the pin for its version',
+    (id, template) => {
+      expect(Number.isInteger(template.version)).toBe(true);
+      expect(template.version).toBeGreaterThanOrEqual(1);
+      expect({
+        id,
+        version: template.version,
+        hash: contentHash(template),
+      }).toEqual({
+        id,
+        version: template.version,
+        hash: CONTENT_PINS[id]?.[template.version],
+      });
+    },
+  );
+
+  it.each(BOT_TEMPLATES.map((template) => [template.id, template] as const))(
+    '%s passes the Bot field and shared Bot rules with nothing screened',
+    (_id, template) => {
+      expect(BotNameSchema.safeParse(template.name)).toEqual({
+        success: true,
+        data: template.name,
+      });
+      expect(BotDescriptionSchema.safeParse(template.description)).toEqual({
+        success: true,
+        data: template.description,
+      });
+      expect(BotGlyphWriteSchema.safeParse(template.glyph).success).toBe(true);
+      expect(BOT_ICON_NAMES).toContain(template.glyph.name);
+      expect(BOT_THEME_COLORS).toContain(template.glyph.color.key);
+
+      const shared = validateSharedBotDocument(asSharedBot(template));
+      if (!shared.ok) throw new Error(shared.error);
+      expect(screenSharedBotContent(shared.document)).toEqual({
+        blocked: [],
+        warnings: [],
+      });
+    },
+  );
+
+  it.each(BOT_TEMPLATES.map((template) => [template.id, template] as const))(
+    '%s has only plain text: no addresses, links, tokens or secrets',
+    (_id, template) => {
+      expect(NAME_TEXT.test(template.name)).toBe(true);
+      for (const text of [...proseOf(template), ...BOT_TEMPLATE_GROUND_RULES]) {
+        expect({ text, plain: PROSE_TEXT.test(text) }).toEqual({
+          text,
+          plain: true,
+        });
+        expect(text.trim()).toBe(text);
+        expect(text).not.toContain('@');
+        expect(text).not.toContain('://');
+        expect(
+          (text.match(TOKEN_RUN) ?? []).filter((run) => /\d/.test(run)),
+        ).toEqual([]);
+        expect(containsSecretMaterial(text)).toBe(false);
+      }
+      expect(template.job.length).toBeGreaterThan(0);
+    },
+  );
+
+  it.each(BOT_TEMPLATES.map((template) => [template.id, template] as const))(
+    '%s suggests only known trigger events and valid held routines',
+    (_id, template) => {
+      const sources: readonly string[] = BOT_TRIGGER_SOURCES;
+      expect(sources).toEqual(
+        expect.arrayContaining(Object.keys(template.suggestedTriggers)),
+      );
+      for (const source of BOT_TRIGGER_SOURCES) {
+        const kinds: readonly string[] | undefined =
+          template.suggestedTriggers[source];
+        if (kinds === undefined) continue;
+        const known: readonly string[] = BOT_TRIGGER_EVENT_KINDS[source];
+        expect(kinds.length).toBeGreaterThan(0);
+        // Each once, in the order the Triggers tab shows them.
+        expect([...kinds]).toEqual(
+          known.filter((kind) => kinds.includes(kind)),
+        );
+      }
+
+      expect(template.routines.length).toBeLessThanOrEqual(3);
+      const ids = template.routines.map((routine) => routine.id);
+      expect(new Set(ids).size).toBe(ids.length);
+      for (const routine of template.routines) {
+        expect(ID.test(routine.id) && routine.id.length <= 64).toBe(true);
+        expect(routine.name.length).toBeLessThanOrEqual(
+          MAX_SHARED_AUTOMATION_NAME_LENGTH,
+        );
+        expect(
+          validateEmbeddedSharedAutomationCronTrigger(routine.schedule),
+        ).toEqual({ ok: true, value: routine.schedule });
+        expect(
+          validateEmbeddedSharedAutomationPromptFields({
+            prompt: routine.prompt,
+            promptReferences: undefined,
+            modelConfig: undefined,
+            plugins: [],
+          }),
+        ).toEqual({ ok: true, value: { prompt: routine.prompt, plugins: [] } });
+      }
+    },
+  );
+
+  it('adds the Job section after the default instructions, within the limit at the longest name and description', () => {
+    const input = {
+      name: 'N'.repeat(BOT_NAME_MAX_LENGTH),
+      description: 'D'.repeat(BOT_DESCRIPTION_MAX_LENGTH),
+    };
+    for (const template of BOT_TEMPLATES) {
+      const rendered = renderBotTemplateInstructions(template, input);
+      expect(rendered.length).toBeLessThanOrEqual(BOT_INSTRUCTIONS_MAX_LENGTH);
+      expect(rendered.startsWith(renderBotDefaultInstructions(input))).toBe(
+        true,
+      );
+      for (const paragraph of BOT_ORCHESTRATION_GUIDANCE)
+        expect(rendered).toContain(paragraph);
+      expect(
+        rendered.endsWith(
+          `## Job\n\n${[...template.job, ...BOT_TEMPLATE_GROUND_RULES].join('\n\n')}\n`,
+        ),
+      ).toBe(true);
+    }
   });
 });

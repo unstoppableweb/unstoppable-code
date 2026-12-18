@@ -1,7 +1,10 @@
 import { createHash } from 'node:crypto';
 import { lstat, realpath } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
-import { hostedCodexTurnRefusal } from '@canopy/core-runtime/node/agent/daemon-host-protocol';
+import {
+  codexSessionShape,
+  hostedCodexTurnRefusal,
+} from '@canopy/core-runtime/node/agent/daemon-host-protocol';
 import {
   WORKER_AGENT_TURN_PAYLOAD_MAX_BYTES,
   type WorkerAgentTurnScope,
@@ -26,8 +29,8 @@ import {
 import type { DaemonAgentTurnHarness } from './server';
 
 /*
- * The daemon agent host's Codex turn harness (CAN-9909 G0-3a): one new
- * Codex thread per turn, on this host's own Codex runtime, in the narrow
+ * The daemon agent host's Codex turn harness (CAN-9909 G0-3a): one Codex
+ * thread per turn, new or resumed (G0-4a P2), on this host's own Codex runtime, in the narrow
  * shape `hostedCodexTurnRefusal` admits. The host refuses every other turn
  * before ready. App-server notifications for the thread become transcript
  * frames in the Codex JSONL shape (`projectCodexRuntimeEvent`, as pipeline
@@ -41,10 +44,17 @@ import type { DaemonAgentTurnHarness } from './server';
  * slice declines (no approval bridge is composed: the runtime's fail-closed
  * default); Full access runs as main runs it. The working directory is the
  * launch's root, re-resolved here and checked as the launch checked it.
+ * A turn that names a thread resumes it (G0-4a P2), never while a turn on
+ * it may still run (`refuseWhileStopping`); a failed resume fails the turn.
+ * One run at a time holds a thread (P2a): a run claims the thread it names
+ * before it resumes, or the thread it starts before its turn, and releases
+ * the claim only once it settles. A run naming a claimed thread fails
+ * without touching it, so neither a concurrent resume nor a resend after a
+ * Stop reaches a turn the holder may still run.
  */
 
 export const DAEMON_CODEX_TURN_REFUSED_MESSAGE =
-  'The daemon agent host serves only new Codex worktree turns in the narrow shape.';
+  'The daemon agent host serves only Codex worktree turns in the narrow shape.';
 
 export interface CodexTurnHarnessOptions {
   /** This host's Codex runtime. */
@@ -81,24 +91,44 @@ const NO_CAPABILITIES_SNAPSHOT_ID = createHash('sha256')
   .update(JSON.stringify({ roots: [], mcpServers: {}, dynamicTools: [] }))
   .digest('hex');
 
+interface Held {
+  threadId: string | null;
+}
+
 export function createCodexTurnHarness(
   options: CodexTurnHarnessOptions,
 ): DaemonAgentTurnHarness {
-  return {
-    refusal: (params) => {
-      const refusal = hostedCodexTurnRefusal(params);
-      return refusal && `${DAEMON_CODEX_TURN_REFUSED_MESSAGE} (${refusal})`;
-    },
-    async run({ params, session, signal, emit, accepted, bindSteering }) {
+  const claimed = new Set<string>();
+  const claim = (threadId: string, held: Held): boolean => {
+    if (claimed.has(threadId)) return false;
+    claimed.add(threadId);
+    held.threadId = threadId;
+    return true;
+  };
+  const turns = {
+    async run(
+      {
+        params,
+        session,
+        signal,
+        emit,
+        accepted,
+        bindSteering,
+      }: Parameters<DaemonAgentTurnHarness['run']>[0],
+      held: Held,
+    ): Promise<'completed' | 'failed'> {
       const { launch, model } = params;
-      // New threads only: the resolved session must agree with the launch.
+      // The resolved session must agree with the launch.
       if (
         hostedCodexTurnRefusal(params) !== null ||
-        session.providerSessionId !== null ||
         !launch ||
-        !model
+        !model ||
+        !codexSessionShape(launch.session) ||
+        session.providerSessionId !== launch.session.providerSessionId
       )
         return 'failed';
+      const source = launch.session.providerSessionId;
+      if (source !== null && !claim(source, held)) return 'failed';
       const cwd = await verifiedCwd(
         await options
           .resolveCwd(params.scope, launch.cwdRootId)
@@ -119,11 +149,11 @@ export function createCodexTurnHarness(
       };
       const fullAccess = launch.approval.mode === 'full-access';
       const instructions = [
-        launch.instructions.globalInstructionsBlock,
+        source === null ? launch.instructions.globalInstructionsBlock : null,
         launch.instructions.systemPromptAppend,
       ].filter((text): text is string => !!text);
       const { speed, thinkingLevel } = launch.model;
-      const handle = await options.runtime().startThread({
+      const thread: Parameters<CodexRuntimeService['startThread']>[0] = {
         params: {
           cwd,
           model,
@@ -139,6 +169,7 @@ export function createCodexTurnHarness(
                   mcp_elicitations: true,
                 },
               },
+          approvalsReviewer: 'user',
           // The runtime confines read-only to the host's denied paths.
           sandbox: fullAccess ? 'danger-full-access' : 'read-only',
           ...(instructions.length > 0 && {
@@ -146,18 +177,40 @@ export function createCodexTurnHarness(
           }),
           config: {
             ...applyCodexMultiAgentConfig({}, { enabled: false }),
+            'features.goals': false,
             mcp_servers: {},
             ...codexNativeMemoryThreadConfig(false),
           },
-          dynamicTools: [],
-          selectedCapabilityRoots: [],
-          experimentalRawEvents: false,
+          ...(source === null && {
+            dynamicTools: [],
+            selectedCapabilityRoots: [],
+            experimentalRawEvents: false,
+          }),
         },
         capabilitySnapshotId: NO_CAPABILITIES_SNAPSHOT_ID,
         capabilityLeaseKind: 'persisted-chat',
         profile,
-      });
+      };
+      const handle =
+        source === null
+          ? await options.runtime().startThread(thread)
+          : await options.runtime().resumeThread({
+              ...thread,
+              params: { ...thread.params, threadId: source },
+              refuseWhileStopping: true,
+              // A Stop before the write sends nothing.
+              stopSignal: signal,
+            });
       const { threadId } = handle;
+      // A resume continues the named thread or nothing; a started thread is
+      // claimed before its turn. A Stop during either starts no turn.
+      if (
+        (source === null ? !claim(threadId, held) : threadId !== source) ||
+        signal.aborted
+      ) {
+        await handle.unsubscribe().catch(() => undefined);
+        return 'failed';
+      }
       let taken = false;
       // The running turn's id is its steering generation (CAN-9909 S1). The
       // thread has no withdrawal, so a withdraw answers unsupported.
@@ -202,6 +255,7 @@ export function createCodexTurnHarness(
               ? [{ type: 'text' as const, text: block.text, text_elements: [] }]
               : [],
           ),
+          approvalsReviewer: 'user',
           ...(isThinkingLevel(thinkingLevel) && {
             effort: mapThinkingToReasoningEffort(thinkingLevel, model),
           }),
@@ -211,6 +265,20 @@ export function createCodexTurnHarness(
         return taken && outcome.status === 'completed' ? 'completed' : 'failed';
       } finally {
         await handle.unsubscribe().catch(() => undefined);
+      }
+    },
+  };
+  return {
+    refusal: (params) => {
+      const refusal = hostedCodexTurnRefusal(params);
+      return refusal && `${DAEMON_CODEX_TURN_REFUSED_MESSAGE} (${refusal})`;
+    },
+    async run(input) {
+      const held: Held = { threadId: null };
+      try {
+        return await turns.run(input, held);
+      } finally {
+        if (held.threadId !== null) claimed.delete(held.threadId);
       }
     },
   };

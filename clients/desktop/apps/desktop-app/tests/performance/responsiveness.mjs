@@ -149,6 +149,11 @@ export function assessResponsiveness(summary, thresholds, tasks = []) {
       summary.ipcErrorCount,
       'A renderer-to-main heartbeat failed',
     ),
+    countViolation(
+      'ipc.samples_missing',
+      Number(summary.ipcSamplesMissing === true),
+      'No renderer-to-main heartbeat was recorded',
+    ),
     ...taskViolations(tasks),
   ].filter(Boolean);
 

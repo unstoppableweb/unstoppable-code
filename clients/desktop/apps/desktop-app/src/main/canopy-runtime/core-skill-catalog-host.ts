@@ -533,11 +533,11 @@ export function createDesktopSkillCatalogHost(
       };
     },
 
-    async update(ref) {
+    async update(ref, abort) {
       const { service, refreshInventory } = await guard(ref, 'update');
       succeeded(
         await call('update', () =>
-          service.updateSkill(ref.sourceId, ref.skillName),
+          service.updateSkill(ref.sourceId, ref.skillName, abort),
         ),
         'update',
       );
@@ -597,11 +597,13 @@ export function createDesktopSkillCatalogHost(
       return { skillName: data.name };
     },
 
-    async checkUpdates() {
+    async checkUpdates(abort) {
       const { service } = await deps();
       const data =
         succeeded(
-          await call('updatesCheck', () => service.checkUpdates()),
+          await call('updatesCheck', () =>
+            service.checkUpdates(undefined, abort),
+          ),
           'updatesCheck',
         ) ?? {};
       const rows: {

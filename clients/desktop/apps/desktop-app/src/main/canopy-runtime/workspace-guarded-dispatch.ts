@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   CoreWorkspaceCoworkUpdateParamsSchema,
   CoreWorkspaceHooksUpdateParamsSchema,
@@ -7,7 +8,9 @@ import {
   CoreWorktreeReorderParamsSchema,
   CoreWorktreeUpdateParamsSchema,
   type CanopyCallerDescriptor,
+  type CoreWorkspacePluginsUpdateResult,
 } from '@canopy/protocol/canopy-core';
+import type { ChatTabPluginSelections } from '@canopy/desktop-shared/types';
 import {
   CORE_WORKSPACE_GUARDED_COMMAND_DEFINITIONS,
   type CoreWorkspaceGuardedCommandName,
@@ -36,9 +39,7 @@ import {
 } from '../lib/workspace-plugin-defaults';
 import {
   admitCoworkSettingsDaemonSave,
-  isRefusedCoworkSettingsDecision,
   prepareCoworkSettingsDaemonSave,
-  reconcileCoworkSettingsAfterDaemonSave,
   refuseUnwritableCoworkScope,
   updateCoworkWorkspaceSettings,
   withCoworkSettingsHold,
@@ -54,7 +55,11 @@ import {
   type WorktreeUpdateRequest,
 } from '../lib/worktree-update';
 import { isDaemonRoutableWindowCaller } from './daemon-routable-caller';
+import { getWorkspaceIndexRepository } from '../lib/sidebar-items';
+import { admitCoworkIndex } from '../lib/worktree-record-decision-apply';
 import {
+  admitCoworkPluginDefaults,
+  pluginDefaultsReadRefusal,
   routeCoworkSettingsUpdate,
   routeWorkspaceRetentionUpdate,
   routeWorkspacePluginDefaultsUpdate,
@@ -214,6 +219,17 @@ function wireCoworkSettings(
   });
 }
 
+/** A Cowork save's plugins sent for a project that isn't Cowork (CAN-10226). */
+function coworkNotFound(workspaceId: string): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'not_found',
+    code: 'core.workspace.notFound',
+    message: `Project ${workspaceId} not found.`,
+    details: { reason: 'not-found' },
+    retry: { kind: 'never' },
+  });
+}
+
 /**
  * #22's required `expectedRevision` (DP-1) in a projected call, whose host
  * request has none: the handler runs that request, which checks only its own.
@@ -233,6 +249,16 @@ export interface ProjectedWorkspaceGuardedCommands {
   updateCoworkSettings(
     request: CoworkSettingsUpdateRequest,
   ): Promise<CoworkSettingsUpdateOutcome>;
+  /**
+   * Admits a Cowork save's explicit default plugins with nothing sent, and
+   * returns its save: only the daemon decides it (CAN-10263), under the
+   * workspace queue and archive lock, as the settings part. It records no
+   * plugin-defaults telemetry (the Cowork save records its own).
+   */
+  admitCoworkDefaultPlugins(request: {
+    workspaceId: string;
+    defaultPluginSelections: ChatTabPluginSelections;
+  }): () => Promise<CoreWorkspacePluginsUpdateResult>;
   updateRetention(
     request: WorkspaceRetentionUpdateRequest,
   ): Promise<WorkspaceRetentionUpdateOutcome>;
@@ -335,41 +361,35 @@ export function projectedWorkspaceGuardedCommands(
     async updateCoworkSettings(request) {
       // CAN-9912, CAN-9913: a local window's save, keyed or not, is decided
       // only by the daemon, under the workspace queue and archive lock main
-      // holds against its own deletions and archive operations.
+      // holds against its own deletions and archive operations. The route's
+      // `afterSave` invalidates main's caches before answering; the commit
+      // event refreshes them (CAN-10387).
       if (isDaemonRoutableWindowCaller(caller)) {
         refuseUnwritableCoworkScope(request.projectId);
         const admitted = admitCoworkSettingsDaemonSave(request);
-        return withCoworkSettingsHold(request.projectId, async () => {
-          try {
-            const outcome = await routeCoworkSettingsUpdate(
-              {
-                workspaceId: request.projectId,
-                ...revision(request),
-                ...(request.idempotencyKey !== undefined && {
-                  idempotencyKey: request.idempotencyKey,
-                }),
-                settings: definedEntries(admitted),
-                prepareSettings: async () =>
-                  definedEntries(
-                    await prepareCoworkSettingsDaemonSave(
-                      request.projectId,
-                      admitted,
-                    ),
+        return withCoworkSettingsHold(request.projectId, () =>
+          routeCoworkSettingsUpdate(
+            {
+              workspaceId: request.projectId,
+              ...revision(request),
+              ...(request.idempotencyKey !== undefined && {
+                idempotencyKey: request.idempotencyKey,
+              }),
+              settings: definedEntries(admitted),
+              prepareSettings: async (daemon) =>
+                definedEntries(
+                  await prepareCoworkSettingsDaemonSave(
+                    request.projectId,
+                    admitted,
+                    daemon,
                   ),
-              },
-              caller,
-              (reason, message) =>
-                new CoworkWorkspaceRecordRefusedError(reason, message),
-            );
-            await reconcileCoworkSettingsAfterDaemonSave(outcome.workspaceId);
-            return outcome;
-          } catch (error) {
-            if (!isRefusedCoworkSettingsDecision(error)) {
-              await reconcileCoworkSettingsAfterDaemonSave(request.projectId);
-            }
-            throw error;
-          }
-        });
+                ),
+            },
+            caller,
+            (reason, message) =>
+              new CoworkWorkspaceRecordRefusedError(reason, message),
+          ),
+        );
       }
       // Any other caller (a Remote Control bridge, S1b) keeps its boundary.
       const run = (): Promise<CoworkSettingsUpdateOutcome> =>
@@ -394,6 +414,53 @@ export function projectedWorkspaceGuardedCommands(
             options('core.workspace.cowork.update', idempotencyKey),
           ),
       );
+    },
+    admitCoworkDefaultPlugins(request) {
+      const { workspaceId } = request;
+      const send = admitCoworkPluginDefaults(workspaceId, caller);
+      return async () => {
+        // Outside the hold: it may wait for the account-MCP loader.
+        const selections = await normalizeWorkspacePluginDefaultsForSave(
+          request.defaultPluginSelections,
+        );
+        return withCoworkSettingsHold(workspaceId, async () => {
+          // As the in-process Cowork writer did; main's index writers wait
+          // for this hold, and chats normalize only after it. An unreadable
+          // row leaves the index partial, which this refuses.
+          const index = await getWorkspaceIndexRepository().read();
+          if (index.authority !== 'ok' && index.authority !== 'absent') {
+            const refusal = pluginDefaultsReadRefusal(index.unserved);
+            if (refusal) throw refusal;
+          }
+          admitCoworkIndex(index.authority, index.unserved);
+          if (
+            !index.entries.some(
+              (entry) => entry.id === workspaceId && entry.type === 'cowork',
+            )
+          )
+            throw coworkNotFound(workspaceId);
+          // The route's `afterSave` invalidates main's caches before this
+          // answers; the commit event refreshes them (CAN-10387).
+          return send(
+            wirePluginsChange({
+              kind: 'setDefaults',
+              defaultPluginSelections: selections,
+            }),
+            // The preimage binds the type check: the daemon refuses a
+            // manifest that changed since.
+            () =>
+              prepareDaemonPluginDefaultsSave(
+                workspaceId,
+                (config) => {
+                  if (config.type !== 'cowork')
+                    throw coworkNotFound(workspaceId);
+                  return selections;
+                },
+                pluginDefaultsReadRefusal,
+              ),
+          );
+        });
+      };
     },
     async updateRetention(request) {
       // CAN-4414: decided only by the daemon. The patch keeps the messages

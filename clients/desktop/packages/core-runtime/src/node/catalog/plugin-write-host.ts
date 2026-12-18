@@ -121,7 +121,7 @@ export interface PluginWriteOperationRef {
  */
 export interface CoreCatalogPluginWriteHost {
   addMarketplace(
-    request: Pick<CatalogPluginMarketplaceAddParams, 'repo'> & {
+    request: Pick<CatalogPluginMarketplaceAddParams, 'repo' | 'fromShare'> & {
       readonly operation?: PluginWriteOperationRef;
     },
   ): Promise<CatalogPluginMarketplaceAddResult>;

@@ -36,6 +36,7 @@ import { readWorkspaceApprovals } from '../lib/approvals-persistence';
 import { readChatTabsFile } from '../lib/chat-tabs-reader';
 import { mergePluginSelections } from '../lib/plugin-selection-utils';
 import { readPreferencesFile } from '../lib/preferences-store';
+import { resolveFreshPinHarness } from '../models/fresh-pin-harness';
 import { requireLaneAwareDefaultSelection } from '../lib/default-model-lane-resolver';
 import { isCoworkWorkspace } from '../lib/workspace-registry';
 import { readWorkspaceApprovalsManifest } from '../lib/workspace-approvals-manifest';
@@ -289,7 +290,9 @@ export async function resolveChatTurnOverride(
       namedModel);
   if (request.model && !model)
     throw new Error('The workflow model is unavailable.');
-  const harness = model ? getExecutionHarnessForModel(model) : undefined;
+  const harness = model
+    ? resolveFreshPinHarness(model, { intent: 'turn-override' })
+    : undefined;
   if (model && !harness) throw new Error('The workflow model is unsupported.');
   const selectedModel = model ?? tab.model;
   const selectedHarness = selectedTurnHarness(tab, model, harness);

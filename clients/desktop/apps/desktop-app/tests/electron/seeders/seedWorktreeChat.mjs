@@ -34,6 +34,7 @@ import { writeJson } from './fsHelpers.mjs';
  * @param {string} options.userDataDir absolute CANOPY_DATA_DIR
  * @param {string} options.workspaceId workspace id (a.k.a. projectId)
  * @param {string} options.worktreeId worktree id
+ * @param {string} [options.filePath] caller-resolved path for the tabs file
  * @param {import('@canopy/desktop-shared/types').AgentProviderType} [options.providerType]
  *   default provider applied to tabs that do not specify their own
  * @param {import('@canopy/desktop-shared/types').StaleSessionInfo | 'stale'} [options.status]
@@ -50,6 +51,8 @@ import { writeJson } from './fsHelpers.mjs';
  * @param {string} [options.activeTabId] defaults to the first tab's id
  * @param {string} [options.lastActiveEditableChatId] last composer target
  *   retained while a file tab is active
+ * @param {boolean} [options.exclusive] create the file only if no entry
+ *   exists at its path (EEXIST otherwise); default false (replace)
  * @returns {{ filePath: string, file: import('@canopy/desktop-shared/types').ChatTabsFile }}
  */
 export function seedWorktreeChat(options) {
@@ -57,6 +60,7 @@ export function seedWorktreeChat(options) {
     userDataDir,
     workspaceId,
     worktreeId,
+    filePath: resolvedPath,
     providerType,
     status,
     tabs = [],
@@ -64,6 +68,7 @@ export function seedWorktreeChat(options) {
     pendingApprovals,
     activeTabId,
     lastActiveEditableChatId,
+    exclusive = false,
   } = options ?? {};
 
   if (!userDataDir) {
@@ -74,6 +79,12 @@ export function seedWorktreeChat(options) {
   }
   if (!worktreeId) {
     throw new Error('seedWorktreeChat requires worktreeId');
+  }
+  if (
+    resolvedPath !== undefined &&
+    (typeof resolvedPath !== 'string' || resolvedPath.trim() === '')
+  ) {
+    throw new Error('seedWorktreeChat filePath must be a non-empty string');
   }
 
   const staleDefault =
@@ -97,15 +108,17 @@ export function seedWorktreeChat(options) {
     ...(pendingApprovals ? { pendingApprovals } : {}),
   };
 
-  const filePath = path.join(
-    userDataDir,
-    'workspaces',
-    workspaceId,
-    'chats',
-    `${worktreeId}.json`,
-  );
+  const filePath =
+    resolvedPath ??
+    path.join(
+      userDataDir,
+      'workspaces',
+      workspaceId,
+      'chats',
+      `${worktreeId}.json`,
+    );
 
-  writeJson(filePath, file);
+  writeJson(filePath, file, { exclusive });
   return { filePath, file };
 }
 

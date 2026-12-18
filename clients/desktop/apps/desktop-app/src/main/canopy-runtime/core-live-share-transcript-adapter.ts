@@ -3,7 +3,7 @@ import {
   type LiveShareChatSource,
   type LiveShareChatSourceChat,
   type LiveShareTranscriptHandlers,
-} from '@canopy/core-runtime/node/live-share';
+} from '@canopy/core-runtime/node/live-share/transcript-module';
 import type {
   CanopyCallerDescriptor,
   LiveShareHostScope,

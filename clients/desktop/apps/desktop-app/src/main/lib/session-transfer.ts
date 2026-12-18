@@ -53,7 +53,10 @@ import {
   readCodexSpeedRecord,
   withCodexSpeed,
 } from '@canopy/execution-engine/lib/codex-speed';
-import { readCodexRolloutSeedItems } from '@canopy/execution-engine/node/codex-runtime';
+import {
+  CODEX_ROLLOUT_SEED_LIMITS,
+  readCodexRolloutSeedItemsWithin,
+} from '@canopy/execution-engine/node/codex-runtime';
 import {
   IPC_CHANNELS,
   WORKSPACE_ROOT_REPO_ID,
@@ -2084,13 +2087,19 @@ async function installProviderArtifacts(args: {
       return withoutSessionId(args.tab);
     }
     try {
-      const seedItems = (
-        await Promise.all(
-          thread.files.map((file) =>
-            readCodexRolloutSeedItems(resolve(args.bundle.rootPath, file)),
-          ),
-        )
-      ).flat();
+      // The raw rollouts are bounded by their sizes before any is read, and
+      // the rebuilt seed by its exact item and UTF-8 byte caps while it is
+      // read, so a seed just under the publish cap is still retained.
+      const seedItems = await readCodexRolloutSeedItemsWithin(
+        thread.files.map((file) => resolve(args.bundle.rootPath, file)),
+        CODEX_ROLLOUT_SEED_LIMITS,
+      );
+      if (seedItems === null) {
+        args.warnings.push(
+          'Codex provider history is too large to retain; the visible transcript will be used on the next turn.',
+        );
+        return withoutSessionId(args.tab);
+      }
       if (seedItems.length === 0) {
         args.warnings.push(
           'Codex provider history could not be reconstructed; the visible transcript will be used on the next turn.',

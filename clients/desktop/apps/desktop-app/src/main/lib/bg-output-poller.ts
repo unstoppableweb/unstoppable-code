@@ -1,5 +1,6 @@
-import { open, stat } from 'node:fs/promises';
 import type { BrowserWindow } from 'electron';
+import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
+import { openOutputFileForRead } from '@canopy/core-runtime/node/worktree/activity-full-output';
 import {
   IPC_CHANNELS,
   type ActivityBgProcessOutputEvent,
@@ -22,7 +23,12 @@ interface PollerState {
   worktreeId: string;
   chatId: string;
   taskId: string;
+  /** The path as the window named it, echoed in its output events. */
   outputFile: string;
+  /** The checked, absolute path each poll opens confined (CAN-10386). */
+  readPath: string;
+  /** Output roots this computer itself names, for the confined open (CAN-9017). */
+  extraRoots: readonly string[];
   lastOffset: number;
   partialLine: string;
   /** Prevent a read that outlives teardown from publishing stale output. */
@@ -38,22 +44,27 @@ const pollers = new Map<string, PollerState>();
 async function readOutputDelta(
   state: PollerState,
 ): Promise<{ chunks: string[]; hasUnreadBytes: boolean }> {
-  const fileStat = await stat(state.outputFile);
-
-  if (fileStat.size < state.lastOffset) {
-    state.lastOffset = 0;
-    state.partialLine = '';
-  }
-
-  if (fileStat.size === state.lastOffset) {
-    return { chunks: [], hasUnreadBytes: false };
-  }
-
-  const file = await open(state.outputFile, 'r');
+  // Opened confined on every poll (CAN-10386): a folder or file swapped for
+  // a link after the start's path check is refused here, so it reads nothing.
+  const opened = await openOutputFileForRead(state.readPath, {
+    os: hostOperatingSystem(),
+    extraRoots: state.extraRoots,
+  });
+  if (opened === null) return { chunks: [], hasUnreadBytes: false };
+  const { file, size } = opened;
   try {
+    if (size < state.lastOffset) {
+      state.lastOffset = 0;
+      state.partialLine = '';
+    }
+
+    if (size === state.lastOffset) {
+      return { chunks: [], hasUnreadBytes: false };
+    }
+
     const chunks: string[] = [];
     let remainingBytes = Math.min(
-      fileStat.size - state.lastOffset,
+      size - state.lastOffset,
       MAX_OUTPUT_BYTES_PER_POLL,
     );
 
@@ -72,7 +83,7 @@ async function readOutputDelta(
 
     return {
       chunks,
-      hasUnreadBytes: state.lastOffset < fileStat.size,
+      hasUnreadBytes: state.lastOffset < size,
     };
   } finally {
     await file.close();
@@ -196,6 +207,15 @@ export function startOutputPolling(
     outputFile: string;
   },
   getWindow: () => BrowserWindow | null,
+  /**
+   * What each poll opens confined (CAN-10386): the path as checked, which is
+   * absolute where the window may have named it relative, and the output
+   * roots this computer itself names (CAN-9017).
+   */
+  confined: {
+    readonly path: string;
+    readonly extraRoots: readonly string[];
+  },
 ): void {
   const sessionKey = createSessionKey(
     request.projectId,
@@ -223,6 +243,8 @@ export function startOutputPolling(
     chatId: request.chatId,
     taskId: request.taskId,
     outputFile: request.outputFile,
+    readPath: confined.path,
+    extraRoots: confined.extraRoots,
     lastOffset: 0,
     partialLine: '',
     stopped: false,

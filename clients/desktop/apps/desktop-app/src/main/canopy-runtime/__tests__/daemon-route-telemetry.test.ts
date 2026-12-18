@@ -2204,6 +2204,7 @@ describe('archived container list route on the daemon (CAN-9100)', () => {
   let mockLatched = false;
   let mockPlatform = 'darwin';
   const mockWaitForWrites = jest.fn<Promise<void>, [string]>();
+  const mockChatsAreNative = jest.fn<Promise<boolean>, [string, string]>();
   const mockAppManaged = new Set<string>();
 
   // The route and the modules whose identity it checks load per test from a
@@ -2215,6 +2216,9 @@ describe('archived container list route on the daemon (CAN-9100)', () => {
   let DAEMON_ARCHIVE_LIST_READ_PLATFORMS: ArchiveListRoute['DAEMON_ARCHIVE_LIST_READ_PLATFORMS'];
   let listArchivedContainersInDaemon: ArchiveListRoute['listArchivedContainersInDaemon'];
   let withDaemonArchiveListRead: ArchiveListRoute['withDaemonArchiveListRead'];
+  let readArchivedChatInDaemon: ArchiveListRoute['readArchivedChatInDaemon'];
+  let readArchivedChatForMain: ArchiveListRoute['readArchivedChatForMain'];
+  let readArchivedContainerChatInDaemon: ArchiveListRoute['readArchivedContainerChatInDaemon'];
   beforeEach(async () => {
     await jest.isolateModulesAsync(async () => {
       jest.doMock('../electron-daemon-access', () => ({
@@ -2240,6 +2244,10 @@ describe('archived container list route on the daemon (CAN-9100)', () => {
       jest.doMock('../../lib/archived-containers', () => ({
         waitForArchivedContainerWrites: (projectId: string): Promise<void> =>
           mockWaitForWrites(projectId),
+        archivedContainerChatsAreNative: (
+          projectId: string,
+          containerId: string,
+        ): Promise<boolean> => mockChatsAreNative(projectId, containerId),
       }));
       jest.doMock('../../lib/paths', () => ({
         isAppManagedChatWorkspace: (workspaceId: string): boolean =>
@@ -2253,6 +2261,9 @@ describe('archived container list route on the daemon (CAN-9100)', () => {
         DAEMON_ARCHIVE_LIST_READ_PLATFORMS,
         listArchivedContainersInDaemon,
         withDaemonArchiveListRead,
+        readArchivedChatInDaemon,
+        readArchivedChatForMain,
+        readArchivedContainerChatInDaemon,
       } = await import('../../lib/daemon-archive-list-route'));
     });
   });
@@ -2304,13 +2315,12 @@ describe('archived container list route on the daemon (CAN-9100)', () => {
     answer: () => Promise<unknown>,
     signal: AbortSignal = new AbortController().signal,
     advertised = true,
+    operation = 'core.archive.container.list',
   ): { client: unknown; query: jest.Mock } {
     const query = jest.fn<Promise<unknown>, [string, unknown]>(() => answer());
     const manifest = {
       has: (kind: string, name: string): boolean =>
-        advertised &&
-        kind === 'operations' &&
-        name === 'core.archive.container.list',
+        advertised && kind === 'operations' && name === operation,
     };
     return { client: { query, signal, manifest }, query };
   }
@@ -2323,6 +2333,7 @@ describe('archived container list route on the daemon (CAN-9100)', () => {
     mockNoteFallback.mockReset();
     mockListInProcess.mockReset().mockResolvedValue(IN_PROCESS);
     mockWaitForWrites.mockReset().mockResolvedValue(undefined);
+    mockChatsAreNative.mockReset().mockResolvedValue(true);
     mockAppManaged.clear();
     mockLatched = false;
     mockPlatform = 'darwin';
@@ -2720,6 +2731,394 @@ describe('archived container list route on the daemon (CAN-9100)', () => {
     const { adapter, routed, update } = routedAdapter();
     expect(routed.instructions).toBe(adapter.instructions);
     expect(update).not.toHaveBeenCalled();
+  });
+
+  describe('core.archive.chat.get (CAN-9908)', () => {
+    const CHAT_PARAMS = {
+      workspaceId: WORKSPACE,
+      archiveId: 'container-1',
+      chatId: 'chat-1',
+      limit: 20,
+    };
+    const CHAT_ON_DAEMON = {
+      ...CHAT_PARAMS,
+      title: 'On daemon',
+      totalMessages: 0,
+      messages: [],
+    };
+    delete (CHAT_ON_DAEMON as { limit?: number }).limit;
+    const CHAT_IN_PROCESS = { ...CHAT_ON_DAEMON, title: 'In process' };
+    const chatInProcess = jest.fn(
+      (): Promise<typeof CHAT_IN_PROCESS> => Promise.resolve(CHAT_IN_PROCESS),
+    );
+    const read = (): Promise<unknown> =>
+      readArchivedChatInDaemon(
+        CHAT_PARAMS,
+        (): Promise<never> => chatInProcess() as Promise<never>,
+      );
+    const chatSession = (
+      answer: () => Promise<unknown>,
+      advertised = true,
+    ): ReturnType<typeof session> =>
+      session(
+        answer,
+        new AbortController().signal,
+        advertised,
+        'core.archive.chat.get',
+      );
+
+    beforeEach(() => {
+      chatInProcess.mockClear();
+    });
+
+    it("reads a v2 archive's chat on the daemon session after main's writes land", async () => {
+      const daemon = chatSession(() => Promise.resolve(CHAT_ON_DAEMON));
+      mockGet.mockResolvedValue({ client: daemon.client });
+      await expect(read()).resolves.toEqual(CHAT_ON_DAEMON);
+      expect(mockChatsAreNative).toHaveBeenCalledWith(WORKSPACE, 'container-1');
+      expect(mockWaitForWrites).toHaveBeenCalledWith(WORKSPACE);
+      expect(daemon.query).toHaveBeenCalledWith(
+        'core.archive.chat.get',
+        CHAT_PARAMS,
+      );
+      expect(chatInProcess).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [
+        'still legacy',
+        (): void => void mockChatsAreNative.mockResolvedValue(false),
+      ],
+      [
+        'unreadable',
+        (): void => void mockChatsAreNative.mockRejectedValue(new Error('bad')),
+      ],
+    ])(
+      'reads an archive whose chat storage is %s in process, where main migrates it, never asking the daemon',
+      async (_label, arrange) => {
+        arrange();
+        await expect(read()).resolves.toEqual(CHAT_IN_PROCESS);
+        expect(mockGet).not.toHaveBeenCalled();
+      },
+    );
+
+    it("probes the archive's storage only after main's in-flight writes land", async () => {
+      let land!: () => void;
+      mockWaitForWrites.mockReturnValue(
+        new Promise<void>((resolve) => {
+          land = resolve;
+        }),
+      );
+      mockGet.mockResolvedValue({
+        client: chatSession(() => Promise.resolve(CHAT_ON_DAEMON)).client,
+      });
+      const reading = read();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(mockChatsAreNative).not.toHaveBeenCalled();
+      land();
+      await expect(reading).resolves.toEqual(CHAT_ON_DAEMON);
+      expect(mockChatsAreNative).toHaveBeenCalledTimes(1);
+    });
+
+    it('reads a legacy archive in process even while the daemon is latched out', async () => {
+      mockLatched = true;
+      mockChatsAreNative.mockResolvedValue(false);
+      await expect(read()).resolves.toEqual(CHAT_IN_PROCESS);
+      expect(mockGet).not.toHaveBeenCalled();
+    });
+
+    it("routes main's own read (App Advisor) for a project folder, and reads an app-managed project in process", async () => {
+      mockGet.mockResolvedValue({
+        client: chatSession(() => Promise.resolve(CHAT_ON_DAEMON)).client,
+      });
+      await expect(
+        readArchivedChatForMain(
+          CHAT_PARAMS,
+          (): Promise<never> => chatInProcess() as Promise<never>,
+        ),
+      ).resolves.toEqual(CHAT_ON_DAEMON);
+      await expect(
+        readArchivedChatForMain(
+          { ...CHAT_PARAMS, workspaceId: APP_ADVISOR_PROJECT_ID },
+          (): Promise<never> => chatInProcess() as Promise<never>,
+        ),
+      ).resolves.toEqual(CHAT_IN_PROCESS);
+      expect(chatInProcess).toHaveBeenCalledTimes(1);
+    });
+
+    it('reads in process when the daemon does not advertise the read', async () => {
+      const daemon = chatSession(() => Promise.resolve(CHAT_ON_DAEMON), false);
+      mockGet.mockResolvedValue({ client: daemon.client });
+      await expect(read()).resolves.toEqual(CHAT_IN_PROCESS);
+      expect(daemon.query).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      'core.archive.chat.notFound',
+      'core.archive.container.notFound',
+    ] as const)(
+      "answers the daemon's %s, reading nothing in process",
+      async (code) => {
+        const daemon = chatSession(() =>
+          Promise.reject(
+            new CanopyClientError({
+              kind: 'not_found',
+              code,
+              message: 'gone',
+              retry: { kind: 'never' },
+            }),
+          ),
+        );
+        mockGet.mockResolvedValue({ client: daemon.client });
+        await expect(read()).rejects.toMatchObject({
+          payload: { kind: 'not_found', code },
+        });
+        expect(chatInProcess).not.toHaveBeenCalled();
+      },
+    );
+
+    it('throws unavailable for a lapsed lease or an unreachable daemon', async () => {
+      mockGet.mockResolvedValue({
+        client: chatSession(() =>
+          Promise.reject(
+            new CanopyClientError({
+              kind: 'not_found',
+              message:
+                'This operation requires a live client lease on this connection.',
+              retry: { kind: 'never' },
+            }),
+          ),
+        ).client,
+      });
+      await expect(read()).rejects.toMatchObject({
+        payload: { kind: 'unavailable', retry: { kind: 'same_request' } },
+      });
+      mockGet.mockRejectedValue(
+        markUnreachable(new Error('down'), 'connection_lost'),
+      );
+      await expect(read()).rejects.toMatchObject({
+        payload: { kind: 'unavailable' },
+      });
+      expect(chatInProcess).not.toHaveBeenCalled();
+    });
+
+    it('reads in process on a host the table does not list', async () => {
+      mockPlatform = 'freebsd';
+      await expect(read()).resolves.toEqual(CHAT_IN_PROCESS);
+      expect(mockChatsAreNative).not.toHaveBeenCalled();
+      expect(mockGet).not.toHaveBeenCalled();
+    });
+
+    it('routes only a window caller with a project folder id', async () => {
+      const inProcess = jest.fn(
+        (): Promise<typeof CHAT_IN_PROCESS> => Promise.resolve(CHAT_IN_PROCESS),
+      );
+      const routed = withDaemonArchiveListRead({
+        queries: { 'core.archive.chat.get': inProcess },
+      });
+      const query = routed.queries?.['core.archive.chat.get'];
+      if (!query) throw new Error('The chat query is missing.');
+      mockGet.mockResolvedValue({
+        client: chatSession(() => Promise.resolve(CHAT_ON_DAEMON)).client,
+      });
+      const window = {
+        caller: WINDOW_CALLER,
+      } as unknown as CanopyHandlerContext;
+      await expect(query(CHAT_PARAMS, window)).resolves.toEqual(CHAT_ON_DAEMON);
+      await expect(
+        query({ ...CHAT_PARAMS, workspaceId: APP_ADVISOR_PROJECT_ID }, window),
+      ).resolves.toEqual(CHAT_IN_PROCESS);
+      const bridge = {
+        caller: { ...WINDOW_CALLER, clientInstanceId: 'electron-main:other' },
+      } as unknown as CanopyHandlerContext;
+      await expect(query(CHAT_PARAMS, bridge)).resolves.toEqual(
+        CHAT_IN_PROCESS,
+      );
+      expect(inProcess).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  // archived-containers:list-chats routes core.archive.chat.summaries.list and
+  // archived-containers:read-chat routes core.archive.chat.tab.get.
+  describe('archived container chat list and viewer tab (CAN-9912)', () => {
+    const CONTAINER = { workspaceId: WORKSPACE, archiveId: 'container-1' };
+    const SUMMARIES = {
+      chats: [
+        {
+          chatId: 'chat-1',
+          title: 'On daemon',
+          turnCount: 1,
+          archivedAt: '2026-12-01T00:00:00.000Z',
+          createdAt: '2026-12-01T00:00:00.000Z',
+          lastActivityAt: 1,
+          unread: false,
+        },
+      ],
+    };
+    const TAB = {
+      tab: {
+        id: 'chat-1',
+        title: 'On daemon',
+        createdAt: '2026-12-01T00:00:00.000Z',
+        messages: [],
+      },
+    };
+    type ChatReadClient = {
+      query: (operation: string, params: unknown) => Promise<unknown>;
+    };
+    const listChats = (): Promise<unknown> =>
+      readArchivedContainerChatInDaemon(
+        WORKSPACE,
+        'container-1',
+        'core.archive.chat.summaries.list',
+        (client) =>
+          (client as unknown as ChatReadClient).query(
+            'core.archive.chat.summaries.list',
+            CONTAINER,
+          ),
+      );
+    const readTab = (chatId: string): Promise<unknown> =>
+      readArchivedContainerChatInDaemon(
+        WORKSPACE,
+        'container-1',
+        'core.archive.chat.tab.get',
+        (client) =>
+          (client as unknown as ChatReadClient).query(
+            'core.archive.chat.tab.get',
+            { ...CONTAINER, chatId },
+          ),
+      );
+    const listSession = (
+      answer: () => Promise<unknown>,
+      advertised = true,
+    ): ReturnType<typeof session> =>
+      session(
+        answer,
+        new AbortController().signal,
+        advertised,
+        'core.archive.chat.summaries.list',
+      );
+    const tabSession = (
+      answer: () => Promise<unknown>,
+    ): ReturnType<typeof session> =>
+      session(
+        answer,
+        new AbortController().signal,
+        true,
+        'core.archive.chat.tab.get',
+      );
+    const refusal = (
+      kind: 'not_found' | 'failed_precondition',
+      code: `core.${string}.${string}`,
+    ): Error =>
+      new CanopyClientError({
+        kind,
+        code,
+        message: 'refused',
+        retry: { kind: 'never' },
+      });
+
+    it("lists and reads a v2 archive's chats on the daemon session after main's writes land", async () => {
+      const list = listSession(() => Promise.resolve(SUMMARIES));
+      mockGet.mockResolvedValue({ client: list.client });
+      await expect(listChats()).resolves.toEqual(SUMMARIES);
+      expect(list.query).toHaveBeenCalledWith(
+        'core.archive.chat.summaries.list',
+        CONTAINER,
+      );
+      const tab = tabSession(() => Promise.resolve(TAB));
+      mockGet.mockResolvedValue({ client: tab.client });
+      await expect(readTab('chat-1')).resolves.toEqual(TAB);
+      expect(tab.query).toHaveBeenCalledWith('core.archive.chat.tab.get', {
+        ...CONTAINER,
+        chatId: 'chat-1',
+      });
+      expect(mockWaitForWrites).toHaveBeenCalledWith(WORKSPACE);
+      expect(mockChatsAreNative).toHaveBeenCalledWith(WORKSPACE, 'container-1');
+    });
+
+    it("probes the archive and asks the daemon only after main's in-flight writes land", async () => {
+      let land!: () => void;
+      mockWaitForWrites.mockReturnValue(
+        new Promise<void>((resolve) => {
+          land = resolve;
+        }),
+      );
+      const daemon = listSession(() => Promise.resolve(SUMMARIES));
+      mockGet.mockResolvedValue({ client: daemon.client });
+      const listing = listChats();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(mockChatsAreNative).not.toHaveBeenCalled();
+      expect(daemon.query).not.toHaveBeenCalled();
+      land();
+      await expect(listing).resolves.toEqual(SUMMARIES);
+      expect(daemon.query).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      [
+        'still legacy',
+        (): void => void mockChatsAreNative.mockResolvedValue(false),
+      ],
+      [
+        'unreadable',
+        (): void => void mockChatsAreNative.mockRejectedValue(new Error('bad')),
+      ],
+      [
+        'legacy while the daemon is latched out',
+        (): void => {
+          mockLatched = true;
+          mockChatsAreNative.mockResolvedValue(false);
+        },
+      ],
+      ['app-managed', (): void => void mockAppManaged.add(WORKSPACE)],
+      ['on an unlisted host', (): void => void (mockPlatform = 'freebsd')],
+    ])(
+      'leaves an archive that is %s to main, never asking the daemon',
+      async (_label, arrange) => {
+        arrange();
+        await expect(listChats()).resolves.toBeNull();
+        await expect(readTab('chat-1')).resolves.toBeNull();
+        expect(mockGet).not.toHaveBeenCalled();
+      },
+    );
+
+    it('leaves the read to main when the daemon does not advertise it or cannot project the tab', async () => {
+      const unadvertised = listSession(() => Promise.resolve(SUMMARIES), false);
+      mockGet.mockResolvedValue({ client: unadvertised.client });
+      await expect(listChats()).resolves.toBeNull();
+      expect(unadvertised.query).not.toHaveBeenCalled();
+      mockGet.mockResolvedValue({
+        client: tabSession(() =>
+          Promise.reject(
+            refusal('failed_precondition', 'core.archive.chat.unportable'),
+          ),
+        ).client,
+      });
+      await expect(readTab('chat-1')).resolves.toBeNull();
+    });
+
+    it("answers the daemon's not_found, and refuses an outage as unavailable without reading in process", async () => {
+      mockGet.mockResolvedValue({
+        client: tabSession(() =>
+          Promise.reject(refusal('not_found', 'core.archive.chat.notFound')),
+        ).client,
+      });
+      await expect(readTab('gone')).rejects.toMatchObject({
+        payload: { kind: 'not_found', code: 'core.archive.chat.notFound' },
+      });
+      mockLatched = true;
+      await expect(listChats()).rejects.toMatchObject({
+        payload: { kind: 'unavailable' },
+      });
+      mockLatched = false;
+      mockGet.mockRejectedValue(
+        markUnreachable(new Error('down'), 'connection_lost'),
+      );
+      await expect(listChats()).rejects.toMatchObject({
+        payload: { kind: 'unavailable' },
+      });
+    });
   });
 });
 
@@ -8799,8 +9198,8 @@ import type * as ReviewRouteProtocol from '@canopy/protocol/canopy-core';
 
 /**
  * A window's code review read, the code-review:get IPC, on the daemon
- * (CAN-8939). Only this exact
- * window's trusted caller, on macOS or Linux, for a registered worktree whose
+ * (CAN-8939). Only this exact window's trusted caller, on macOS, Linux or
+ * Windows (CAN-10349), for a registered worktree whose
  * every base branch is tracked, asks the daemon, with main's repository read
  * environment; every other caller and scope reads in process and the daemon
  * is never asked. Fallback is an exact allowlist: an unreachable daemon (its
@@ -9009,7 +9408,7 @@ describe('daemon code review get route (CAN-8939)', () => {
   };
   const FALLBACK_LOG = '[review-reads] read in process';
 
-  it('selects macOS, Linux and Windows (CAN-9905); the read guard still keeps Windows in process until CAN-4732', () => {
+  it('selects macOS, Linux and Windows (CAN-9905)', () => {
     expect(route.DAEMON_REVIEW_READ_PLATFORMS).toEqual({
       darwin: true,
       linux: true,
@@ -9017,7 +9416,8 @@ describe('daemon code review get route (CAN-8939)', () => {
     });
   });
 
-  it.each(['darwin', 'linux'])(
+  // On Windows too, the routed read never lets Git Credential Manager prompt.
+  it.each(['darwin', 'linux', 'win32'])(
     "reads a window's review on its own daemon session on %s, with main's Git environment",
     async (host) => {
       mockPlatform = host;
@@ -9098,16 +9498,6 @@ describe('daemon code review get route (CAN-8939)', () => {
       expect(mockRows).not.toHaveBeenCalled();
     },
   );
-
-  it.each<[string, () => void]>([
-    // The platform selects Windows, but READ_ROUTE_TABLE blocks
-    // core.review.get there until its CAN-4732 read qualification.
-    ['on Windows', (): void => void (mockPlatform = 'win32')],
-  ])('reads in process %s, never asking the daemon', async (_label, set) => {
-    set();
-    await expect(read()).resolves.toEqual(IN_PROCESS);
-    expect(mockGet).not.toHaveBeenCalled();
-  });
 
   it("refuses a window's read as unavailable while the daemon is latched unreachable, reading nothing in process (CAN-9913 7.11aa); a remote bridge still reads in process", async () => {
     mockLatched = true;
@@ -11447,6 +11837,7 @@ describe('core.catalog.mcpServer.* daemon route (CAN-3166 S11a)', () => {
       getElectronDaemonHealth: (): unknown => ({
         setConsumerEnabled: (): void => undefined,
         isLatched: (): boolean => mockLatched,
+        getHold: (): string => 'none',
         noteFallback: (...args: unknown[]): void => {
           mockNoteFallback(...args);
         },
@@ -12159,7 +12550,11 @@ describe('core.catalog.mcpServer.* daemon route (CAN-3166 S11a)', () => {
       fallbackSave,
     );
     expect(preSendFallbackId).toMatch(/^[a-f0-9-]+$/);
-    expect(fallbackSave).toHaveBeenCalledWith(preSendFallbackId);
+    // With the admission it checks again in its disk turn (CAN-10242).
+    expect(fallbackSave).toHaveBeenCalledWith(
+      preSendFallbackId,
+      expect.any(Function),
+    );
     expect(fellBack.servedByDaemon).toBe(false);
     expect(fellBack.value.server.definition.id).toBe(preSendFallbackId);
   });
@@ -21245,6 +21640,8 @@ describe('invocable inventory daemon route (CAN-9911)', () => {
   const mockFilesContext = jest.fn<Promise<unknown>, []>();
   const mockNoteFallback = jest.fn();
   const mockSetConsumerEnabled = jest.fn();
+  const mockOwnerUp = jest.fn();
+  let mockSettleFails = false;
   let mockLatched = false;
   let mockPlatform: string | undefined;
   let mockDataDir = '/data';
@@ -21257,6 +21654,8 @@ describe('invocable inventory daemon route (CAN-9911)', () => {
     '@canopy/protocol/canopy-core',
     '../electron-daemon-connection',
     '../../lib/paths',
+    '../../lib/daemon-catalog-selection-route',
+    '../../pipelines/daemon-pipeline-owner',
   ];
 
   let route: typeof InvocableInventoryRouteModule;
@@ -21304,6 +21703,20 @@ describe('invocable inventory daemon route (CAN-9911)', () => {
     }));
     jest.doMock('@canopy/core-platform', () => ({
       hostPlatformOperatingSystem: (): string | undefined => mockPlatform,
+    }));
+    // chatList and chatResolve put main's catalog owner answer up first.
+    jest.doMock('../../lib/daemon-catalog-selection-route', () => ({
+      registerDaemonCatalogOwnerHandler: (): void => {
+        mockOwnerUp('registered');
+      },
+    }));
+    jest.doMock('../../pipelines/daemon-pipeline-owner', () => ({
+      ensureDaemonPipelineOwnerSettlement: (): Promise<void> => {
+        mockOwnerUp('settled');
+        return mockSettleFails
+          ? Promise.reject(new Error('owner down'))
+          : Promise.resolve();
+      },
     }));
     await jest.isolateModulesAsync(async () => {
       route = await import('../../lib/daemon-invocable-inventory-route');
@@ -21506,6 +21919,114 @@ describe('invocable inventory daemon route (CAN-9911)', () => {
       'catalog_invocable_inventory',
       'host_unavailable',
     );
+  });
+
+  it('routes editor:list-invocables and editor:resolve-invocable to chatList and chatResolve with the peer grant, and a missing chat is the answer, not a lapsed lease', async () => {
+    const menu = { commands: [], stale: false, rebuilding: false };
+    const query = jest.fn(() => Promise.resolve(menu));
+    const client = (call: jest.Mock): { client: unknown } => ({
+      client: {
+        query: call,
+        manifest: { has: (): boolean => true },
+        signal: new AbortController().signal,
+      },
+    });
+    mockGet.mockResolvedValue(client(query));
+    const params = {
+      scope: { workspaceId: 'ws-1', worktreeId: 'wt-1' },
+      chatId: 'chat-1',
+      readWorktreeDiscovery: true,
+      providerType: 'claude' as const,
+    };
+    await expect(route.listChatInvocablesInDaemon(params)).resolves.toEqual(
+      menu,
+    );
+    expect(query).toHaveBeenCalledWith(
+      'core.catalog.invocableInventory.chatList',
+      params,
+    );
+    // Main's catalog owner answer is up after the daemon is reached (which
+    // can start it) and before the peer session, as catalog selection does.
+    expect(mockOwnerUp.mock.calls).toEqual([['registered'], ['settled']]);
+    expect(mockFilesContext.mock.invocationCallOrder[0]).toBeLessThan(
+      mockOwnerUp.mock.invocationCallOrder[1] ?? 0,
+    );
+    expect(mockOwnerUp.mock.invocationCallOrder[1]).toBeLessThan(
+      mockGet.mock.invocationCallOrder[0] ?? 0,
+    );
+    expect(mockGet.mock.calls[0]?.[0]).toMatchObject({
+      grants: ['core.catalog.invocableInventory.manage'],
+    });
+
+    // Without main's owner answer the read fails closed, never queried.
+    mockSettleFails = true;
+    query.mockClear();
+    await expect(
+      route.listChatInvocablesInDaemon(params),
+    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
+    expect(query).not.toHaveBeenCalled();
+    mockSettleFails = false;
+
+    // editor:resolve-invocable -> core.catalog.invocableInventory.chatResolve
+    const resolved = { insertText: '/review ', invocationKey: '/review' };
+    const resolveQuery = jest.fn(() => Promise.resolve(resolved));
+    mockGet.mockResolvedValue(client(resolveQuery));
+    const resolveParams = {
+      scope: params.scope,
+      chatId: 'chat-1',
+      entryId: 'claude:skill:local:review',
+    };
+    await expect(
+      route.resolveChatInvocableInDaemon(resolveParams),
+    ).resolves.toEqual(resolved);
+    expect(resolveQuery).toHaveBeenCalledWith(
+      'core.catalog.invocableInventory.chatResolve',
+      resolveParams,
+    );
+
+    mockGet.mockResolvedValue(
+      client(
+        jest.fn(() =>
+          Promise.reject(
+            new CanopyClientErrorClass({
+              kind: 'not_found',
+              code: 'core.catalog.invocableInventory.chatNotFound',
+              message: 'The chat was not found.',
+              retry: { kind: 'never' },
+            }),
+          ),
+        ),
+      ),
+    );
+    await expect(
+      route.listChatInvocablesInDaemon(params),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'not_found',
+        code: 'core.catalog.invocableInventory.chatNotFound',
+      },
+    });
+    // A row removed since the menu opened is the answer too.
+    mockGet.mockResolvedValue(
+      client(
+        jest.fn(() =>
+          Promise.reject(
+            new CanopyClientErrorClass({
+              kind: 'not_found',
+              code: 'core.catalog.invocableInventory.itemUnavailable',
+              message: 'The selected item is no longer available.',
+              retry: { kind: 'never' },
+            }),
+          ),
+        ),
+      ),
+    );
+    await expect(
+      route.resolveChatInvocableInDaemon(resolveParams),
+    ).rejects.toMatchObject({
+      payload: { code: 'core.catalog.invocableInventory.itemUnavailable' },
+    });
+    expect(mockNoteFallback).not.toHaveBeenCalled();
   });
 
   it('invocable-inventory facade rejects forged entry kinds, skips disabled collections, preserves selection collision ordering, and enforces org skill auth', async () => {
@@ -24359,6 +24880,8 @@ describe('panel layout daemon route (CAN-9905)', () => {
     registeredHandlers.clear();
     leaseActiveListeners.clear();
     disposedListeners.clear();
+    fenceReadyListeners.clear();
+    fenceReadyGeneration = 0;
     modePersistence.panelLayoutModePersistenceStore.resetForTests();
     route.resetDaemonPanelLayoutSessionForTests();
     mockGet.mockReset();
@@ -24474,6 +24997,35 @@ describe('panel layout daemon route (CAN-9905)', () => {
       'worktree_settings',
       true,
     );
+  });
+
+  it('stops an initialize() still in flight at reset before it reaches the next session', async () => {
+    // A test that fails or ends with an initialize() still in flight must not
+    // let it take the next test's one-shot session after resetForTests().
+    const staleInstruction = jest.fn(() =>
+      Promise.resolve({ mode: 'minimal' }),
+    );
+    mockGet.mockResolvedValue(makeSession({ instruction: staleInstruction }));
+    const stale = modePersistence.panelLayoutModePersistenceStore
+      .initialize('proj-stale', 'wt-stale', 'minimal')
+      .then(
+        () => 'resolved',
+        () => 'rejected',
+      );
+    modePersistence.panelLayoutModePersistenceStore.resetForTests();
+    route.resetDaemonPanelLayoutSessionForTests();
+    mockGet.mockReset();
+
+    const query = jest.fn(() => Promise.resolve({ mode: 'advanced' }));
+    const instruction = jest.fn();
+    mockGet.mockResolvedValueOnce(makeSession({ query, instruction }));
+    await expect(
+      modePersistence.panelLayoutModePersistenceStore.load('proj-1', 'wt-1'),
+    ).resolves.toBe('advanced');
+    await expect(stale).resolves.toBe('rejected');
+    expect(staleInstruction).not.toHaveBeenCalled();
+    expect(instruction).not.toHaveBeenCalled();
+    expect(mockGet).toHaveBeenCalledTimes(1);
   });
 
   it('rejects invalid, over-limit, or daemon-refused default layouts with invalid_argument', async () => {
@@ -24876,7 +25428,9 @@ describe('panel layout daemon route (CAN-9905)', () => {
       makeSession({ instruction: leaseReplayInstruction }),
     );
     for (const listener of leaseActiveListeners) listener();
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await waitForPanelLayoutStep(
+      () => leaseReplayInstruction.mock.calls.length >= 1,
+    );
     expect(leaseReplayInstruction).toHaveBeenCalledWith(
       'core.panelLayout.mode.initialize',
       {
@@ -25212,7 +25766,9 @@ describe('panel layout daemon route (CAN-9905)', () => {
         'entry-ready-before-refusal',
         'minimal',
       );
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await waitForPanelLayoutStep(
+      () => racingAwaitingOwnerInstruction.mock.calls.length >= 1,
+    );
     expect(racingAwaitingOwnerInstruction).toHaveBeenCalledTimes(1);
     // Readiness advances BEFORE the refusal arrives (no listener subscribed yet).
     fenceReadyGeneration += 1;
@@ -25352,7 +25908,7 @@ describe('panel layout daemon route (CAN-9905)', () => {
       'entry-hung-during-cleanup',
       'minimal',
     );
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await waitForPanelLayoutStep(() => cleanupDeadlineAt !== undefined);
     expect(cleanupDeadlineAt).toBeDefined();
     let holdSettled = false;
     const holdPromise = modePersistence.panelLayoutModePersistenceStore

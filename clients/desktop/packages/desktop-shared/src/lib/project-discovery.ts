@@ -66,6 +66,11 @@ export type CodeProjectDetails = {
     name: string;
     source: string;
     manifestUrl?: string;
+    /**
+     * `owner/name` of the repository's GitHub.com origin, for `gh -R` and
+     * GitHub tools when the caller has no checkout of its own.
+     */
+    githubRepository?: string;
   }[];
   alwaysShow: boolean;
   hasDefaultPluginSelections: boolean;

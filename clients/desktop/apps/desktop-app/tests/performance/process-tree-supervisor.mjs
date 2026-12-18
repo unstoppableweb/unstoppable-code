@@ -18,6 +18,7 @@ const execFileAsync = promisify(execFile);
 const require = createRequire(import.meta.url);
 const repoRoot = fileURLToPath(new URL('../../../..', import.meta.url));
 const SUPERVISED_EXECUTABLE_ENV = 'CANOPY_E2E_SUPERVISED_EXECUTABLE';
+export const SUPERVISED_POSIX_TEARDOWN_ENV = 'CANOPY_E2E_POSIX_TEARDOWN_PROOF';
 const SUPERVISED_PID_FILE_ENV = 'CANOPY_E2E_SUPERVISED_PID_FILE';
 const SUPERVISED_GROUPS_FILE_ENV = 'CANOPY_E2E_SUPERVISED_GROUPS_FILE';
 const SUPERVISED_RUN_NONCE_ENV = 'CANOPY_E2E_SUPERVISED_RUN_NONCE';
@@ -324,7 +325,7 @@ export function parsePosixProcessList(stdout) {
     });
 }
 
-export async function listPosixProcesses() {
+export async function listPosixProcesses({ requireComplete = false } = {}) {
   if (process.platform === 'darwin') return listDarwinProcesses();
   const { stdout } = await execFileAsync(
     'ps',
@@ -336,7 +337,14 @@ export async function listPosixProcesses() {
       timeout: PROCESS_LIST_TIMEOUT_MS,
     },
   );
-  return parsePosixProcessList(stdout);
+  const rows = parsePosixProcessList(stdout);
+  if (
+    requireComplete &&
+    (rows.length !== stdout.split('\n').filter((line) => line.trim()).length ||
+      !rows.some(({ pid }) => pid === process.pid))
+  )
+    throw new Error('Incomplete POSIX process snapshot');
+  return rows;
 }
 
 function listDarwinProcesses() {
@@ -3160,7 +3168,13 @@ function createWindowsOwnershipObserver(
   return observe;
 }
 
-function serializePosixTrackedGroups(rootPid, rootStart, runNonce, groups) {
+function serializePosixTrackedGroups(
+  rootPid,
+  rootStart,
+  runNonce,
+  groups,
+  finalized = false,
+) {
   const rootMembers = Array.from(
     groups.get(rootPid)?.members.entries() ?? [[rootPid, rootStart]],
   );
@@ -3171,19 +3185,21 @@ function serializePosixTrackedGroups(rootPid, rootStart, runNonce, groups) {
       rootPid,
       rootStart,
       rootMembers,
+      ...(finalized && { finalized }),
     }),
   ];
   const detachedGroups = Array.from(groups.values())
     .filter(
       (group) =>
-        group.pgid !== rootPid && typeof group.leaderStart === 'string',
+        group.pgid !== rootPid &&
+        (finalized || typeof group.leaderStart === 'string'),
     )
     .reverse();
   for (const group of detachedGroups) {
     lines.push(
       JSON.stringify({
         pgid: group.pgid,
-        leaderStart: group.leaderStart,
+        leaderStart: group.leaderStart ?? null,
         members: Array.from(group.members.entries()),
       }),
     );
@@ -3219,6 +3235,7 @@ export function createPosixProcessTreeOwner(child, options = {}) {
     ],
   ]);
   const retiredPgids = new Set();
+  const retiredGroups = options.requirePosixTeardown ? new Map() : null;
   // Members of the groups spared as retained (CAN-5862), by start time.
   const retainedMembers = new Map();
   let rootStart;
@@ -3252,6 +3269,7 @@ export function createPosixProcessTreeOwner(child, options = {}) {
     lastSidecarContents = contents;
   };
   const retireGroup = (pgid) => {
+    if (retiredGroups) retiredGroups.set(pgid, trackedGroups.get(pgid));
     trackedGroups.delete(pgid);
     retiredPgids.add(pgid);
   };
@@ -3434,6 +3452,21 @@ export function createPosixProcessTreeOwner(child, options = {}) {
         writeSidecar(trackedGroupsFile, header);
         sidecarInitialized = true;
         lastSidecarContents = header;
+      },
+      async finalizeSidecar() {
+        await inFlightRefresh;
+        if (!sidecarInitialized || sidecarWriteFailed || !retiredGroups)
+          throw new Error('Supervised group history is unavailable');
+        writeSidecar(
+          trackedGroupsFile,
+          serializePosixTrackedGroups(
+            child.pid,
+            rootStart,
+            runNonce,
+            new Map([...retiredGroups, ...trackedGroups]),
+            true,
+          ),
+        );
       },
       trackedGroups() {
         return Array.from(trackedGroups.values()).map((group) => ({
@@ -3933,6 +3966,7 @@ async function runWatchdog(args) {
   const targetPid = parsePositivePid(args[2]);
   const trackedGroupsFile = args[3];
   const runNonce = args[4];
+  const requirePosixTeardown = args[5] === 'confirm-posix-teardown';
   if (supervisorPid === null || targetPid === null) process.exit(2);
   if (!preflightProcessSnapshot('watchdog')) return;
   const target = { pid: targetPid };
@@ -3941,6 +3975,7 @@ async function runWatchdog(args) {
     rootLifecycle: 'external-pid',
     trackedGroupsFile,
     runNonce,
+    requirePosixTeardown,
     // Inherited from the supervisor that spawned this watchdog.
     retainFile: process.env[SUPERVISED_RETAIN_FILE_ENV],
     ...(record
@@ -3979,6 +4014,7 @@ async function runWatchdog(args) {
             runNonce,
             ...(owner.retainedMembers && { known: owner.retainedMembers() }),
           });
+        if (requirePosixTeardown) await owner.finalizeSidecar();
       } catch (error) {
         exitCode = 1;
         record?.('owner-stop', {
@@ -4042,9 +4078,15 @@ async function runWatchdog(args) {
   });
   if (process.connected)
     process.once('disconnect', () => void shutdown('disconnect'));
+  else if (requirePosixTeardown) await shutdown('disconnect');
 }
 
-function spawnWatchdog(targetPid, trackedGroupsFile, runNonce) {
+function spawnWatchdog(
+  targetPid,
+  trackedGroupsFile,
+  runNonce,
+  requirePosixTeardown,
+) {
   const trackingArgs =
     trackedGroupsFile && runNonce ? [trackedGroupsFile, runNonce] : [];
   const watchdog = spawn(
@@ -4055,6 +4097,7 @@ function spawnWatchdog(targetPid, trackedGroupsFile, runNonce) {
       String(process.pid),
       String(targetPid),
       ...trackingArgs,
+      ...(requirePosixTeardown ? ['confirm-posix-teardown'] : []),
     ],
     {
       detached: true,
@@ -4071,6 +4114,97 @@ function spawnWatchdog(targetPid, trackedGroupsFile, runNonce) {
   watchdog.unref();
   watchdog.channel?.unref();
   return watchdog;
+}
+
+export function observeWatchdogExit(watchdog, report = () => {}) {
+  const terminal = {
+    exitCode: null,
+    exitSignal: null,
+    closeArrived: false,
+    ipcReleased: false,
+    stdioReleased: !watchdog.stderr,
+  };
+  return new Promise((resolve) => {
+    const update = () => {
+      report(terminal);
+      if (
+        terminal.exitSignal ||
+        (terminal.exitCode !== null && terminal.exitCode !== 0)
+      )
+        resolve(false);
+      else if (
+        terminal.exitCode === 0 &&
+        terminal.exitSignal === null &&
+        terminal.ipcReleased &&
+        terminal.stdioReleased
+      )
+        resolve(true);
+    };
+    watchdog.once('disconnect', () => {
+      terminal.ipcReleased = true;
+      update();
+    });
+    watchdog.stderr?.once('close', () => {
+      terminal.stdioReleased = true;
+      update();
+    });
+    watchdog.once('exit', (code, signal) => {
+      terminal.exitCode = code;
+      terminal.exitSignal = signal;
+      watchdog.stderr?.destroy();
+      update();
+    });
+    watchdog.once('close', () => {
+      terminal.closeArrived = true;
+      report(terminal);
+    });
+    watchdog.on('error', (error) => {
+      report({ ...terminal, error: error.message });
+      if (
+        !['ERR_IPC_DISCONNECTED', 'ERR_IPC_CHANNEL_CLOSED'].includes(error.code)
+      )
+        resolve(false);
+    });
+  });
+}
+
+export function assertFinalizedWatchdogRecord(file, nonce, rootPid) {
+  const [owner, watchdog] = [file, `${file}.watchdog`].map((entry) =>
+    JSON.parse(readFileSync(entry, 'utf8').split('\n', 1)[0]),
+  );
+  if (
+    ![owner, watchdog].every(
+      (record) =>
+        record?.v === 1 &&
+        record.finalized === true &&
+        record.nonce === nonce &&
+        record.rootPid === rootPid &&
+        typeof record.rootStart === 'string' &&
+        record.rootStart,
+    ) ||
+    owner.rootStart !== watchdog.rootStart
+  )
+    throw new Error(
+      'Watchdog finalized tracking identity does not match the supervisor',
+    );
+}
+
+async function finishWatchdog(watchdog, terminal) {
+  if (!watchdog || !terminal)
+    throw new Error('Supervised watchdog never started');
+  if (watchdog.connected) watchdog.disconnect();
+  let timer;
+  try {
+    const closed = await Promise.race([
+      terminal,
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, 8_000, false);
+      }),
+    ]);
+    if (!closed) throw new Error('Supervised watchdog exit was unconfirmed');
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
@@ -4114,6 +4248,8 @@ async function runSupervisor(args) {
   const supervisedRunNonce = process.env[SUPERVISED_RUN_NONCE_ENV];
   const supervisedRetainFile = process.env[SUPERVISED_RETAIN_FILE_ENV];
   const useWindowsLaunchGate = process.platform === 'win32';
+  const requirePosixTeardown =
+    !useWindowsLaunchGate && process.env[SUPERVISED_POSIX_TEARDOWN_ENV] === '1';
   const ownerPid = resolveSupervisorOwnerPid(
     process.env[SUPERVISOR_OWNER_PID_ENV],
   );
@@ -4123,6 +4259,7 @@ async function runSupervisor(args) {
   delete childEnv[SUPERVISED_GROUPS_FILE_ENV];
   delete childEnv[SUPERVISED_RUN_NONCE_ENV];
   delete childEnv[SUPERVISED_RETAIN_FILE_ENV];
+  delete childEnv[SUPERVISED_POSIX_TEARDOWN_ENV];
   delete childEnv[SUPERVISOR_OWNER_PID_ENV];
   delete childEnv.CANOPY_E2E_SUPERVISOR_INHERITED_STDIO_FIXTURE;
   if (admissionEmission) delete childEnv[WINDOWS_ADMISSION_EMISSION_ENV];
@@ -4184,6 +4321,7 @@ async function runSupervisor(args) {
   const owner = createSupervisorProcessTreeOwner(child, {
     useWindowsLaunchGate,
     trackedGroupsFile: supervisedGroupsFile,
+    requirePosixTeardown,
     runNonce: supervisedRunNonce,
     retainFile: supervisedRetainFile,
     ...(admissionEmission?.status === 'ready' ? { admissionEmission } : {}),
@@ -4201,6 +4339,7 @@ async function runSupervisor(args) {
   let targetExit;
   let targetPid;
   let watchdog;
+  let watchdogTerminal;
   let ownershipRefresh;
   let cleanup;
   const beginCleanup = () => {
@@ -4259,6 +4398,19 @@ async function runSupervisor(args) {
     let cleanupFailed = false;
     try {
       await beginCleanup();
+      if (requirePosixTeardown) {
+        await owner.finalizeSidecar();
+        await finishWatchdog(watchdog, watchdogTerminal);
+        assertFinalizedWatchdogRecord(
+          supervisedGroupsFile,
+          supervisedRunNonce,
+          child.pid,
+        );
+        writeFileAtomically(
+          `${supervisedGroupsFile}.watchdog.closed`,
+          JSON.stringify({ nonce: supervisedRunNonce, rootPid: child.pid }),
+        );
+      }
     } catch (error) {
       exitCode ||= 1;
       cleanupFailed = true;
@@ -4274,6 +4426,24 @@ async function runSupervisor(args) {
       useWindowsLaunchGate && (!releaseCheckpoint || releaseControlFailed);
     if (releaseUnconfirmed) {
       exitCode ||= WINDOWS_RELEASE_FAILURE_EXIT_CODE;
+    }
+    if (requirePosixTeardown) {
+      try {
+        writeFileAtomically(
+          `${supervisedGroupsFile}.supervisor.terminal`,
+          JSON.stringify({
+            nonce: supervisedRunNonce,
+            rootPid: child.pid,
+            cause,
+            cleanupFailed,
+            exitCode,
+            childExitCode: child.exitCode,
+            childSignal: child.signalCode,
+          }),
+        );
+      } catch {
+        /* Terminal diagnostics cannot change the shutdown result. */
+      }
     }
     process.exitCode = exitCode;
     // Windows harness failures report only the launcher's exit code; name the
@@ -4344,7 +4514,23 @@ async function runSupervisor(args) {
       child.pid,
       supervisedGroupsFile ? `${supervisedGroupsFile}.watchdog` : undefined,
       supervisedRunNonce,
+      requirePosixTeardown,
     );
+    if (requirePosixTeardown)
+      watchdogTerminal = observeWatchdogExit(watchdog, (terminal) => {
+        try {
+          writeFileAtomically(
+            `${supervisedGroupsFile}.watchdog.terminal`,
+            JSON.stringify({
+              nonce: supervisedRunNonce,
+              rootPid: child.pid,
+              ...terminal,
+            }),
+          );
+        } catch {
+          // A diagnostics write cannot replace the watchdog's terminal proof.
+        }
+      });
     if (useWindowsLaunchGate) {
       let releaseSnapshot;
       void releaseWindowsSupervisedChild(child, owner, {

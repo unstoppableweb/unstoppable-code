@@ -6,10 +6,6 @@ import {
   clampThinkingLevelForModel,
   DEFAULT_CLAUDE_MODEL,
   hasAnySelections,
-  type ApprovalMode,
-  type ChatModel,
-  type ChatTabPluginSelections,
-  type ThinkingLevel,
 } from '@canopy/desktop-shared/types';
 import { chatSurfaceUsesGlobalPluginDefaults } from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import type { SettingSource } from '@anthropic-ai/claude-agent-sdk';
@@ -48,11 +44,12 @@ import { resolveSessionWorkOwner } from '../agents/work-owner';
 import { claudeManagedSettingsGuard } from '@canopy/desktop-shared/node/claude/claude-managed-settings';
 import { resolveClaudeModAdmissionContext } from '@canopy/desktop-shared/node/claude/claude-mod-admission-launch';
 import { desktopTerminalEnvironmentFor } from '../terminal/worker-terminal';
-import {
-  mergeClaudeModAdmissionSettings,
-  type ClaudeModAdmissionSettings,
-} from '@canopy/execution-engine/node/plugins/claude-mod-admission';
-import type { SkippedClaudeMod } from '@canopy/execution-engine/types/claude-mod-admission';
+import { mergeClaudeModAdmissionSettings } from '@canopy/execution-engine/node/plugins/claude-mod-admission';
+import type {
+  ClaudeTerminalLaunchConfig,
+  ClaudeTerminalLaunchConfigInput,
+  ClaudeTerminalPermission,
+} from '@canopy/desktop-shared/node/claude/claude-worker/claude-terminal-launch-config';
 
 /**
  * `input.model` is pushed straight into the Claude Code CLI as `--model`, so
@@ -76,66 +73,11 @@ export const CLAUDE_TERMINAL_APPROVAL_HOOK_TIMEOUT_SECONDS = 600;
 export const CLAUDE_TERMINAL_APPROVAL_PROMPT_TIMEOUT_MS =
   (CLAUDE_TERMINAL_APPROVAL_HOOK_TIMEOUT_SECONDS - 10) * 1000;
 
-export interface ClaudeTerminalLaunchConfigInput {
-  projectId: string;
-  worktreeId: string;
-  chatId: string;
-  cwd: string;
-  runtimeDir: string;
-  sessionKey: string;
-  authToken: string;
-  sdkSessionId: string;
-  resumeExistingSession: boolean;
-  planMode?: boolean;
-  approvalMode?: ApprovalMode;
-  permission?: ClaudeTerminalPermission;
-  settingSources?: SettingSource[];
-  maxTurns?: number;
-  model?: ChatModel;
-  thinkingLevel?: ThinkingLevel;
-  systemPromptAppend?: string;
-  initialPrompt?: string;
-  pluginSelections?: ChatTabPluginSelections;
-  rtkEnabled?: boolean;
-  preventClaudeNativeCaffeinate?: boolean;
-  canopyMcpServerName?: string;
-  mcpServers?: Record<string, unknown>;
-  claudeEnvOverride?: Record<string, string>;
-  /** Install the Canopy approval callback only when the caller owns a session. */
-  approvalHookEnabled?: boolean;
-}
-
-export interface ClaudeTerminalPermission {
-  permissionMode?: 'plan' | 'bypassPermissions' | 'acceptEdits';
-  allowDangerouslySkipPermissions?: boolean;
-  /**
-   * Built-in tools available for the session (CLI `--tools`). Enforces
-   * read-only by construction (omit Edit/Write/Bash) so it composes with
-   * `bypassPermissions`. `[]` disables all built-ins; undefined exposes the
-   * full set.
-   */
-  tools?: string[];
-  allowedTools?: string[];
-  disallowedTools?: string[];
-}
-
-export interface ClaudeTerminalLaunchConfig {
-  executable: string;
-  args: string[];
-  env: Record<string, string>;
-  pathPrepend?: string[];
-  cwd: string;
-  runtimeDir: string;
-  settingsPath: string;
-  mcpConfigPath: string;
-  sessionKey: string;
-  authToken: string;
-  sdkSessionId: string;
-  claudeModAdmission?: {
-    settings?: ClaudeModAdmissionSettings;
-    skippedMods: readonly SkippedClaudeMod[];
-  };
-}
+export type {
+  ClaudeTerminalLaunchConfig,
+  ClaudeTerminalLaunchConfigInput,
+  ClaudeTerminalPermission,
+} from '@canopy/desktop-shared/node/claude/claude-worker/claude-terminal-launch-config';
 
 function quotePosixShellArg(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;

@@ -62,7 +62,7 @@ import {
   type W5WireDecisionCall,
 } from './w5-single-decision-operation';
 import { WORKSPACE_MANIFEST_STORAGE } from './w5-storage';
-import { WorkspaceConfigUnreadableError } from './workspace-manifest-repository';
+import { WorkspaceConfigUnreadableError } from '@canopy/core-runtime/node/w5/workspace-manifest-repository';
 import {
   getWorkspaceManifestRepository,
   legacyAccountResolvedView,
@@ -983,6 +983,29 @@ export function reconcileManifestPluginDefaults(
   );
 }
 
+/**
+ * A daemon save or uncertain reply, before it answers: chat reads use the
+ * manifest until a reconcile settles the layer. The commit event's reconcile
+ * normally settles it (CAN-10387); with no event after the mark (a replay,
+ * or an event that came first), the first chat read runs the owed one.
+ *
+ * `layerMayHaveChanged` advances the defaults revision now, so its consumers
+ * (Home discovery's cache, provider session signatures) miss before the save
+ * answers, as the inline reconcile this replaced made them. It may advance for
+ * a save that changed nothing; that costs one session recreation.
+ */
+export function markDaemonPluginDefaultsUnsettled(
+  workspaceId: string,
+  layerMayHaveChanged: boolean,
+): void {
+  projectPluginDefaultsWritten({
+    configPath: w5RecordReadPaths.manifest(workspaceId),
+    workspaceId,
+    layerChanged: layerMayHaveChanged,
+  });
+  joinOwedReconcile(workspaceId, {});
+}
+
 /** A daemon save or uncertain reply invalidates the process-local layer too. */
 export async function reconcileDaemonPluginDefaults(
   workspaceId: string,
@@ -1325,6 +1348,19 @@ function reconcileHandOffInBackground(
   workspaceId: string,
   handOff: ReconcileHandOff,
 ): void {
+  joinOwedReconcile(workspaceId, handOff);
+  reconcileInBackground(workspaceId, null);
+}
+
+/**
+ * Records what a hand-off owes and marks the layer unsettled. A readable chat
+ * read of the unsettled layer then requests the owed reconcile; a mark with
+ * nothing owed would never clear.
+ */
+function joinOwedReconcile(
+  workspaceId: string,
+  handOff: ReconcileHandOff,
+): void {
   reconcileJoins += 1;
   const joined = reconcileJoins;
   const owed: OwedReconciles = owedReconciles.get(workspaceId) ?? {
@@ -1348,7 +1384,6 @@ function reconcileHandOffInBackground(
       rule: handOff.replayed?.owed ?? undefined,
     });
   markLayerUnsettled(workspaceId);
-  reconcileInBackground(workspaceId, null);
 }
 
 /**

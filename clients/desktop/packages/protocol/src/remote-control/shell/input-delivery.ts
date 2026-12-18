@@ -72,6 +72,24 @@ export interface ChatAgentSentInfo {
   chatTitle: string;
   /** Sender project name captured when the message was accepted; '' for a pipeline sender. */
   projectLabel: string;
+  /**
+   * A custom Bot sender's stored name when the message was accepted
+   * (CAN-10391), shown once that Bot is deleted or archived. Display text
+   * only, never authority; only a Bot sender carries it.
+   */
+  botName?: string;
+}
+
+/** The longest captured Bot name a reader keeps (CAN-10391). */
+export const AGENT_SENT_BOT_NAME_MAX_LENGTH = 256;
+
+/** A captured Bot name a reader keeps: non-blank and within the cap. */
+function parseAgentSentBotName(value: unknown): { botName?: string } {
+  return typeof value === 'string' &&
+    value.trim() !== '' &&
+    value.length <= AGENT_SENT_BOT_NAME_MAX_LENGTH
+    ? { botName: value }
+    : {};
 }
 
 /**
@@ -223,6 +241,9 @@ export interface ChatInputDeliveryFailure {
   code: ChatInputDeliveryFailureCode;
   summary: string;
 }
+
+/** CAN-9908: a send's reason when a steer already delivered its message. */
+export const CHAT_SEND_STEERED_REASON = 'A steer delivered this message.';
 
 /**
  * Every refusal a provider or the host can prove, with its fixed summary.
@@ -598,6 +619,8 @@ export function parseChatAgentSentInfo(
       !isNonBlankString(sender.chatId)
     )
       return undefined;
+    // A malformed captured name is dropped, never the message: it is
+    // display only. Keys keep the builder's order for string compares.
     return {
       sender: {
         kind: 'bot',
@@ -607,6 +630,7 @@ export function parseChatAgentSentInfo(
       },
       chatTitle: value.chatTitle,
       projectLabel: value.projectLabel,
+      ...parseAgentSentBotName(value.botName),
     };
   }
 

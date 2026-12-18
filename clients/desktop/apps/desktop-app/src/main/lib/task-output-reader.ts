@@ -1,15 +1,7 @@
-import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import { createHash } from 'node:crypto';
-import { constants as fsConstants } from 'node:fs';
-import {
-  lstat,
-  open,
-  readlink,
-  realpath,
-  type FileHandle,
-} from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { basename, dirname, isAbsolute, join, sep } from 'node:path';
+import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
+import type { FileHandle } from 'node:fs/promises';
+import { openConfinedOutputFile } from '@canopy/core-runtime/node/worktree/activity-full-output';
 
 const TAIL_BYTES = 256 * 1024;
 const TAIL_LINES = 2000;
@@ -47,59 +39,6 @@ function generationOf(path: string, dev: number, ino: number): string {
     .update(`${path}\0${dev}\0${ino}`)
     .digest('hex')
     .slice(0, 16);
-}
-
-/**
- * The temp folders, resolved, and each extra root that is this user's own
- * folder rather than a link, kept as named below its resolved parent. That
- * parent is this user's or the system's, and only they can rename entries
- * in it (not writable by others, or sticky), so the root stays in place.
- */
-async function tempRoots(extra: readonly string[]): Promise<string[]> {
-  const uid = process.getuid?.();
-  const own = async (root: string): Promise<string | null> => {
-    const [entry, above] = await Promise.all([
-      lstat(root),
-      lstat(dirname(root)),
-    ]);
-    return entry.isDirectory() &&
-      entry.uid === uid &&
-      (entry.mode & 0o022) === 0 &&
-      (above.uid === uid || above.uid === 0) &&
-      ((above.mode & 0o022) === 0 || (above.mode & 0o1000) !== 0)
-      ? join(await realpath(dirname(root)), basename(root))
-      : null;
-  };
-  const roots = await Promise.all(
-    [
-      ...[tmpdir(), '/tmp', '/private/tmp'].map((root) => realpath(root)),
-      ...extra.map(own),
-    ].map((root) => root.catch(() => null)),
-  );
-  return roots.filter((root): root is string => root !== null);
-}
-
-/**
- * From the root down to `parent`, every folder is this user's and not
- * writable by its group or others, until one only this user can enter (the
- * root itself, as `claude-<uid>`, or a folder below it). So none can be
- * swapped between the check and the open. Without owners, as on Windows,
- * nothing is read (CAN-9163).
- */
-async function foldersHeld(root: string, parent: string): Promise<boolean> {
-  const uid = process.getuid?.();
-  if (uid === undefined) return false;
-  const top = await lstat(root);
-  if (top.uid === uid && (top.mode & 0o077) === 0) return true;
-  const chain: string[] = [];
-  for (let at = parent; at.length > root.length; at = dirname(at))
-    chain.unshift(at);
-  for (const at of chain) {
-    const folder = await lstat(at);
-    if (folder.uid !== uid || (folder.mode & 0o022) !== 0) return false;
-    if ((folder.mode & 0o077) === 0) return true;
-  }
-  return true;
 }
 
 async function readAt(
@@ -173,36 +112,15 @@ export async function readTaskOutputFile(
   const settled = (rest: Buffer, more: boolean): boolean =>
     !more &&
     (rest.length === 0 || (final && holdLastLine && !rest.includes(0x0a)));
-  if (!isAbsolute(outputFile)) return null;
-  const folder = dirname(outputFile);
-  const [parent, roots] = await Promise.all([
-    realpath(folder),
-    tempRoots(extraRoots),
-  ]);
-  const root = roots.find(
-    (candidate) => parent === candidate || parent.startsWith(candidate + sep),
-  );
-  if (root === undefined || !(await foldersHeld(root, parent))) return null;
-  const resolved = join(parent, basename(outputFile));
-  const entry = await lstat(resolved);
-  if (!entry.isFile() || entry.uid !== process.getuid?.()) return null;
-  const file = await open(
-    resolved,
-    fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
-  );
+  // The confined open is shared with the full-output read and the poller
+  // (CAN-10386).
+  const opened = await openConfinedOutputFile(outputFile, {
+    os: hostOperatingSystem(),
+    extraRoots,
+  });
+  if (opened === null) return null;
+  const { file, resolved, size } = opened;
   try {
-    const opened = await file.stat();
-    if (
-      !opened.isFile() ||
-      opened.dev !== entry.dev ||
-      opened.ino !== entry.ino ||
-      (await realpath(folder)) !== parent ||
-      // Where the open file really is, even through a swap and back.
-      (hostOperatingSystem() === 'linux' &&
-        (await readlink(`/proc/self/fd/${file.fd}`)) !== resolved)
-    )
-      return null;
-    const { size } = opened;
     const generation = generationOf(resolved, opened.dev, opened.ino);
     const reset =
       fromOffset !== undefined &&

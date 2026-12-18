@@ -420,11 +420,16 @@ export interface RemoteControlServiceDeps {
   };
   /**
    * Every later messaging channel's Orchestrator reads (CAN-9004), the same
-   * two reads held to that channel's own conversations entries. Without it
-   * those channels' sessions read nothing in the Orchestrator.
+   * reads held to that channel's own conversations entries. Without it
+   * those channels' sessions read nothing in the Orchestrator. `readProject`
+   * serves a chat the channel recorded in a custom Bot's own entry from that
+   * Bot's home (CAN-10497), as Slack's does.
    */
-  hostedMessagingReads?: (channel: HostedMessagingFirstPartyClient) => {
+  hostedMessagingReads?: (
+    channel: Exclude<HostedMessagingFirstPartyClient, 'slack'>,
+  ) => {
     readsChat(entryId: string, chatId: string): Promise<boolean>;
+    readProject?(entryId: string, chatId: string): Promise<string | null>;
     turnStatus(request: unknown): Promise<unknown>;
   };
   /**
@@ -2370,20 +2375,10 @@ export class RemoteControlService {
     const grant = session.grant;
     if (grant === null || !this.incomingAllowed()) return false;
     if (grant.rootDeviceId !== null) {
-      const rootDeviceId = grant.rootDeviceId;
       if (grant.expiresAt === null || this.now() >= grant.expiresAt) {
         return false;
       }
-      if (this.revokingControllers.has(rootDeviceId)) return false;
-      return (
-        this.deps.store
-          .peek()
-          ?.pairedControllers.some(
-            (controller) =>
-              controller.deviceId === rootDeviceId &&
-              deviceKindOrDefault(controller) === 'hosted',
-          ) === true
-      );
+      return this.hostedRootStillPaired(grant.rootDeviceId);
     }
     if (this.revokingControllers.has(session.peerDeviceId)) return false;
     const record = this.pairedController(
@@ -2391,6 +2386,25 @@ export class RemoteControlService {
       session.handshake.peerPublicKey,
     );
     return record !== undefined && deviceKindOrDefault(record) === grant.kind;
+  }
+
+  /**
+   * Whether a hosted root is still paired here as hosted, is not being
+   * revoked, and Allow incoming is on. Its delegated sessions come and go;
+   * this is the pairing they all act for.
+   */
+  private hostedRootStillPaired(rootDeviceId: string): boolean {
+    if (!this.incomingAllowed() || this.revokingControllers.has(rootDeviceId))
+      return false;
+    return (
+      this.deps.store
+        .peek()
+        ?.pairedControllers.some(
+          (controller) =>
+            controller.deviceId === rootDeviceId &&
+            deviceKindOrDefault(controller) === 'hosted',
+        ) === true
+    );
   }
 
   /**
@@ -2692,13 +2706,38 @@ export class RemoteControlService {
         new RemoteChannelUnavailableError(IPC_CHANNELS.chatCommand),
       );
     }
-    return dispatch(request, {
+    const attribution = {
       sender,
       rootDeviceId,
       sessionDeviceId,
       ...(firstPartyClient === undefined ? {} : { firstPartyClient }),
-      canCommit,
-    });
+    };
+    if (
+      firstPartyClient === undefined ||
+      !isHostedMessagingFirstPartyClient(firstPartyClient)
+    )
+      return dispatch(request, { ...attribution, canCommit });
+    // A messaging channel sends over pooled sessions the web closes about a
+    // minute after each send, while its message may wait in the chat's queue
+    // behind a running turn far longer. Until the command is accepted, the
+    // session's own check decides (CAN-7872); a command that fails keeps it.
+    // After acceptance, a row it left queued or held is the hosted root's, so
+    // it is held to the root's pairing (CAN-7877): unpairing or Allow incoming
+    // off still refuses it, and the session closing no longer cancels it
+    // unsent. The session's delegation expiry deliberately doesn't apply
+    // then: a hosted delegation lives at most HOSTED_DELEGATION_MAX_MS (10
+    // minutes), so bounding the row by it would drop any message queued
+    // longer. The web's reply worker re-resolves the sender's link before it
+    // posts anything, so a revoked link still gets no reply.
+    let admitted = false;
+    const rowCheck = (): boolean =>
+      admitted ? this.hostedRootStillPaired(rootDeviceId) : canCommit();
+    return dispatch(request, { ...attribution, canCommit: rowCheck }).then(
+      (result) => {
+        admitted = true;
+        return result;
+      },
+    );
   }
 
   /** A connected controller's App Advisor window, for its calls and tools. */

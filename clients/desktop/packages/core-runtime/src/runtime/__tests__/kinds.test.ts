@@ -218,10 +218,11 @@ it('cancels pending instructions on deadline and shutdown drain', async () => {
     { daemonEpoch: 'two', sequence: 0 },
     { caller, metadata: { idempotencyKey: 'shutdown' } },
   );
-  await dispatcher.shutdown();
-  await expect(pending).rejects.toMatchObject({
-    payload: { kind: 'cancelled' },
-  });
+  // Observed while shutdown aborts it, so the rejection is never unhandled.
+  await Promise.all([
+    expect(pending).rejects.toMatchObject({ payload: { kind: 'cancelled' } }),
+    dispatcher.shutdown(),
+  ]);
 });
 
 it('rejects an idempotency key on an inherent instruction', async () => {
@@ -271,6 +272,8 @@ it('never recommends replaying a non-idempotent instruction after its deadline',
       },
       streams: {},
     },
+    // The handler never stops, so shutdown waits out its whole budget.
+    shutdownTimeoutMs: 20,
   });
   await expect(
     dispatcher.instruction(
@@ -476,6 +479,96 @@ it('drains a stream even while its handler setup remains pending', async () => {
   expect(frames).toEqual([
     expect.objectContaining({ kind: 'end', outcome: 'cancelled' }),
   ]);
+});
+
+it.each([
+  ['settles', false],
+  ['never settles', true],
+] as const)(
+  'keeps a cancelled stream whose setup %s active, and reports only a stuck one (CAN-9910)',
+  async (_outcome, stuck) => {
+    const abandoned = jest.fn();
+    let settle = (): void => undefined;
+    const dispatcher = createCanopyDispatcher({
+      profile: 'core',
+      definitions,
+      handlers: {
+        queries: {},
+        instructions: {
+          'core.example.write': (request) => Promise.resolve(request),
+        },
+        streams: {
+          'core.example.events': () =>
+            new Promise<void>((resolve) => {
+              settle = resolve;
+            }),
+        },
+      },
+      shutdownTimeoutMs: 40,
+      onShutdownAbandoned: abandoned,
+    });
+    const handle = await dispatcher.openStream('core.example.events', params, {
+      caller,
+    });
+    handle.close();
+    const frames: CanopyStreamFrame<unknown, unknown>[] = [];
+    for await (const frame of handle.frames) frames.push(frame);
+    // The terminal frame is not held back by the pending setup.
+    expect(frames).toEqual([
+      expect.objectContaining({ kind: 'end', outcome: 'cancelled' }),
+    ]);
+    jest.useFakeTimers();
+    try {
+      let closed = false;
+      const shutdown = dispatcher.shutdown().then(() => {
+        closed = true;
+      });
+      await jest.advanceTimersByTimeAsync(10);
+      expect(closed).toBe(false);
+      if (!stuck) settle();
+      await jest.advanceTimersByTimeAsync(stuck ? 29 : 0);
+      expect(closed).toBe(!stuck);
+      await jest.advanceTimersByTimeAsync(1);
+      await shutdown;
+      expect(abandoned.mock.calls).toEqual(
+        stuck ? [[['core.example.events']]] : [],
+      );
+    } finally {
+      jest.useRealTimers();
+    }
+  },
+);
+
+it('keeps a stream its handler ended during a pending setup until the setup settles (CAN-9910)', async () => {
+  const abandoned = jest.fn();
+  const dispatcher = createCanopyDispatcher({
+    profile: 'core',
+    definitions,
+    handlers: {
+      queries: {},
+      instructions: {
+        'core.example.write': (request) => Promise.resolve(request),
+      },
+      streams: {
+        'core.example.events': (_request, _context, sink) => {
+          sink.end('completed');
+          return new Promise<void>(() => undefined);
+        },
+      },
+    },
+    shutdownTimeoutMs: 20,
+    onShutdownAbandoned: abandoned,
+  });
+  const handle = await dispatcher.openStream('core.example.events', params, {
+    caller,
+  });
+  const frames: CanopyStreamFrame<unknown, unknown>[] = [];
+  for await (const frame of handle.frames) frames.push(frame);
+  expect(frames).toEqual([
+    expect.objectContaining({ kind: 'end', outcome: 'completed' }),
+  ]);
+  await dispatcher.shutdown();
+  expect(abandoned.mock.calls).toEqual([[['core.example.events']]]);
 });
 
 it('registers a stream before same-tick shutdown begins', async () => {

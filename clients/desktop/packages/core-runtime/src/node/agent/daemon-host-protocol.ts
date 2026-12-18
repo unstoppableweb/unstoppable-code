@@ -937,6 +937,7 @@ export function parseDaemonAgentHostServingReply(
 
 export { isPluginFreeClaudeTurn } from './claude-worker-turn';
 export {
+  codexSessionShape,
   hostedCodexTurnRefusal,
   type HostedCodexRefusal,
 } from './codex-worker-turn';

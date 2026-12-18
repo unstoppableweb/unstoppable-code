@@ -25,6 +25,10 @@ import {
   type ClaudeTurnRouting,
 } from './claude-turn-routing';
 import { getExecutionHarnessForModel } from '../../../model-catalog';
+import {
+  ASK_USER_TIMEOUT_ERROR,
+  ASK_USER_TIMEOUT_MS,
+} from '../../../lib/canopy-injected-tool-surfaces';
 import { appServerReapIdentityOps } from './process-identity';
 import {
   canServeLegacyDaemonTurn,
@@ -204,6 +208,11 @@ export interface DaemonAgentTurnWaits {
       readonly toolUseId?: string;
     },
     signal?: AbortSignal,
+    /**
+     * Unanswered this long (default ASK_USER_TIMEOUT_MS), the wait resolves
+     * `expired` and the call rejects with ASK_USER_TIMEOUT_ERROR (S2b-ii).
+     */
+    deadlineMs?: number,
   ): Promise<DaemonAgentQuestionResponse>;
   /**
    * Opens an `approval` wait (CAN-9909 S3-i): `allow` only on an explicit
@@ -666,7 +675,15 @@ function serveTurns(
       string,
       {
         readonly keys?: readonly string[];
-        settle(response: DaemonAgentWaitResponse | null): void;
+        /**
+         * A question's deadline on the monotonic clock (`performance.now()`,
+         * S2b-ii), like its timer; an answer at or after it is late.
+         */
+        readonly expiresAt?: number;
+        settle(
+          response: DaemonAgentWaitResponse | null,
+          expired?: boolean,
+        ): void;
       }
     >();
     // The bound steering and what it last said the turn takes (CAN-9909 S1).
@@ -779,6 +796,7 @@ function serveTurns(
     const openQuestion: DaemonAgentTurnWaits['openQuestion'] = (
       question,
       signal,
+      deadlineMs,
     ) => {
       const body = WorkerAgentTurnQuestionSchema.safeParse(
         jsonCopy(
@@ -809,23 +827,43 @@ function serveTurns(
       const waitId = randomUUID();
       return new Promise((resolve, reject) => {
         const settled = new AbortController();
+        const timeoutMs = deadlineMs ?? ASK_USER_TIMEOUT_MS;
         const wait = {
           keys,
-          settle: (response: DaemonAgentWaitResponse | null): void => {
+          expiresAt: performance.now() + timeoutMs,
+          settle: (
+            response: DaemonAgentWaitResponse | null,
+            expired = false,
+          ): void => {
             if (!waits.delete(waitId)) return;
             settled.abort();
             event({
               kind: 'wait_resolved',
               waitId,
               resolution:
-                response?.kind === 'answer' ? 'answered' : 'cancelled',
+                response?.kind === 'answer'
+                  ? 'answered'
+                  : expired
+                    ? 'expired'
+                    : 'cancelled',
             });
             // Routing gives a question wait no decision.
             if (response && response.kind !== 'decide') resolve(response);
-            else reject(new Error('The question wait ended.'));
+            else
+              reject(
+                new Error(
+                  expired ? ASK_USER_TIMEOUT_ERROR : 'The question wait ended.',
+                ),
+              );
           },
         };
         waits.set(waitId, wait);
+        // An answer after expiry finds the wait gone: `not_open`.
+        const timer = setTimeout(() => wait.settle(null, true), timeoutMs);
+        timer.unref?.();
+        settled.signal.addEventListener('abort', () => clearTimeout(timer), {
+          once: true,
+        });
         signal?.addEventListener('abort', () => wait.settle(null), {
           once: true,
           signal: settled.signal,
@@ -934,6 +972,15 @@ function serveTurns(
         const wait = waits.get(control.waitId);
         if (!wait)
           return { result: { kind: 'answerWait', outcome: 'not_open' } };
+        // Past its deadline the wait expires first, even if the timer has
+        // not run yet: a late answer never settles it.
+        if (
+          wait.expiresAt !== undefined &&
+          wait.expiresAt <= performance.now()
+        ) {
+          wait.settle(null, true);
+          return { result: { kind: 'answerWait', outcome: 'not_open' } };
+        }
         // A question takes answers, an approval a decision; both a dismissal.
         if (
           control.response.kind === (wait.keys ? 'decide' : 'answer') ||

@@ -33,9 +33,19 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { createDefaultEnvironmentConfig } from '@canopy/desktop-shared/lib/user-environment';
 import {
+  getEnhancedEnv,
   registerSecretsEnvInjector,
   registerUserEnvironmentInjector,
 } from '@canopy/execution-engine/pipelines/config-paths';
+import {
+  createUserEnvironmentVault,
+  legacyPatCiphertextGeneration,
+  type UserEnvironmentInjectorPort,
+  type VaultFamilyAuthority,
+} from '@canopy/core-runtime/node/vault';
+import type { GitHubCredentialUse } from '@canopy/core-runtime/node/git/github-credential-lease';
+import { defaultEnvironmentNames } from '@canopy/core-runtime/user-environment';
+import type { ExecutionSecretBinding } from '@canopy/protocol/canopy-core';
 
 let mockRoot: string;
 jest.mock('@canopy/execution-engine/canopy-paths', () => {
@@ -382,6 +392,14 @@ import { getElectronDaemonHealth } from '../electron-daemon-health';
 import { readEnvironmentConfig } from '../../lib/user-environment-store';
 import { readGitHubPatForExecution } from '../../lib/github-pat-env';
 import * as paths from '../../lib/paths';
+import {
+  readUserEnvironmentSeed,
+  userEnvironmentSeedRefusalCounts,
+} from '../../lib/user-environment-persisted';
+import {
+  buildPipelineSecretBindings,
+  buildScriptSecretBindings,
+} from '../../execution-secrets/bindings';
 
 const canaries = [
   'secret-canary-env-7f3a',
@@ -2474,4 +2492,246 @@ describe('window script reads and clears fail closed without the daemon (CAN-991
       }
     }
   }, 15_000);
+});
+
+// CAN-10295: the daemon's environments copy, seeded from main's file, serves
+// what main serves (the success path; main serves its default on a failure).
+describe('the daemon environments copy matches main (CAN-10295)', () => {
+  const fixturePath = (): string =>
+    join(mockRoot, 'fixtures', 'environments.json');
+  // The suite's safeStorage is an identity cipher, so `encryptedVariables`
+  // is the base64 of the JSON; one environment is stored encrypted.
+  const persist = (data: typeof config): void => {
+    writeFileSync(
+      fixturePath(),
+      JSON.stringify({
+        version: 2,
+        data: {
+          environments: data.environments.map(({ variables, ...rest }) =>
+            rest.id === 'assigned'
+              ? {
+                  ...rest,
+                  encryptedVariables: Buffer.from(
+                    JSON.stringify(variables),
+                  ).toString('base64'),
+                }
+              : { ...rest, plaintextVariables: variables },
+          ),
+          globalRuntimes: data.globalRuntimes,
+          workspaceAssignments: data.workspaceAssignments,
+        },
+      }),
+    );
+  };
+  const fixture = (): typeof config => {
+    const now = '2026-11-05T00:00:00.000Z';
+    const data = createDefaultEnvironmentConfig(now);
+    data.environments = data.environments.map((environment) =>
+      environment.id === 'default-overall'
+        ? {
+            ...environment,
+            variables: [
+              { key: 'OVERALL_PUBLIC', value: 'overall' },
+              { key: 'OVERALL_SECRET', value: canaries[0], secret: true },
+            ],
+          }
+        : environment.id === 'default-pipeline'
+          ? {
+              ...environment,
+              variables: [
+                { key: 'PIPE_PUBLIC', value: 'pipe' },
+                { key: 'EMPTY', value: '', secret: true },
+              ],
+            }
+          : environment,
+    );
+    data.environments.push({
+      id: 'assigned',
+      name: 'Assigned',
+      parentId: 'default-canopy',
+      isDefault: false,
+      uiMode: 'key-value',
+      createdAt: now,
+      updatedAt: now,
+      variables: [
+        { key: 'OVERALL_PUBLIC', value: 'overridden' },
+        { key: 'ASSIGNED_SECRET', value: canaries[2], secret: true },
+      ],
+    });
+    data.workspaceAssignments.push({
+      workspaceId: 'workspace',
+      runtimes: { canopy: 'assigned', pipeline: 'assigned' },
+      updatedAt: now,
+    });
+    return data;
+  };
+  /** The daemon's injector over a copy holding exactly what main seeds. */
+  const daemonCopy = async (): Promise<UserEnvironmentInjectorPort> => {
+    const seed = await readUserEnvironmentSeed();
+    if (seed.kind !== 'seed') throw new Error('No seed');
+    const generation = (): Promise<string | null> =>
+      Promise.resolve(
+        legacyPatCiphertextGeneration(readFileSync(fixturePath())),
+      );
+    const refused = { kind: 'blocked', reason: 'denied' } as const;
+    // The copy is bound to the generation the seed was read at.
+    const bound = seed.generation;
+    const authority: VaultFamilyAuthority = {
+      resolve: () =>
+        Promise.resolve({
+          kind: 'available',
+          material: Buffer.from(seed.material),
+          legacyGeneration: bound,
+          admit: <T>(use: () => T): Promise<GitHubCredentialUse<T>> =>
+            Promise.resolve({ kind: 'admitted', value: use() }),
+        }),
+      set: () => Promise.resolve(refused),
+      clear: () => Promise.resolve(refused),
+      importIfAbsent: () => Promise.resolve(refused),
+    };
+    const vault = createUserEnvironmentVault({
+      authority,
+      identity: { brandId: 'canopy', build: 'development' },
+      legacyGeneration: generation,
+      names: defaultEnvironmentNames('Canopy'),
+    });
+    await vault.injector.prime();
+    return vault.injector;
+  };
+  /** Main's injection, as every spawn takes it, limited to the fixture's keys. */
+  const mainInjection = (
+    request: Parameters<UserEnvironmentInjectorPort['inject']>[0],
+  ): Record<string, unknown> => {
+    invalidateUserEnvironmentInjectionCache();
+    const env = getEnhancedEnv({
+      environment: request ?? { runtime: 'canopy' },
+      includeCanopySecrets: false,
+    });
+    const keys = new Set(
+      config.environments.flatMap((environment) =>
+        environment.variables.map((entry) => entry.key),
+      ),
+    );
+    return Object.fromEntries(
+      Object.entries(env).filter(([key]) => keys.has(key)),
+    );
+  };
+
+  it('injects the same environment and binds the same references', async () => {
+    config = fixture();
+    persist(config);
+    const injector = await daemonCopy();
+    for (const request of [
+      undefined,
+      { runtime: 'canopy' as const },
+      { runtime: 'pipeline' as const },
+      { runtime: 'agent' as const },
+      { runtime: 'canopy' as const, workspaceId: 'workspace' },
+      { runtime: 'pipeline' as const, workspaceId: 'workspace' },
+      { runtime: 'pipeline' as const, values: 'public' as const },
+      {
+        runtime: 'canopy' as const,
+        workspaceId: 'workspace',
+        values: 'public' as const,
+      },
+    ])
+      expect(injector.inject(request)).toEqual(mainInjection(request));
+    expect(
+      injector.inject({ runtime: 'canopy', workspaceId: 'workspace' }),
+    ).toEqual({
+      OVERALL_PUBLIC: 'overridden',
+      OVERALL_SECRET: canaries[0],
+      ASSIGNED_SECRET: canaries[2],
+    });
+    const storedOnly = (
+      bindings: readonly ExecutionSecretBinding[],
+    ): ExecutionSecretBinding[] =>
+      bindings.filter((binding) => binding.source.kind === 'stored-secret');
+    expect(
+      injector.secretBindings({ runtime: 'canopy', workspaceId: 'workspace' }),
+    ).toEqual(
+      storedOnly(
+        await buildScriptSecretBindings({
+          context: { kind: 'project' },
+          workspaceId: 'workspace',
+          worktreeId: 'worktree',
+        }),
+      ),
+    );
+    expect(injector.secretBindings({ runtime: 'pipeline' })).toEqual(
+      storedOnly(await buildPipelineSecretBindings({ workspaceId: undefined })),
+    );
+    expect(
+      injector.secretBindings({ runtime: 'pipeline' }).map(({ name }) => name),
+    ).toEqual(['OVERALL_SECRET', 'EMPTY']);
+  });
+
+  it('refuses a seed that is too large or unreadable, and seeds nothing without a file', async () => {
+    const before = userEnvironmentSeedRefusalCounts();
+    const count = (key: string): number =>
+      (userEnvironmentSeedRefusalCounts().get(key) ?? 0) -
+      (before.get(key) ?? 0);
+    rmSync(fixturePath());
+    expect(await readUserEnvironmentSeed()).toEqual({ kind: 'absent' });
+    for (const text of [
+      '{"version":2,',
+      JSON.stringify({ version: 1 }),
+      // An encrypted entry that doesn't decode to a list.
+      JSON.stringify({
+        version: 2,
+        data: {
+          environments: [
+            {
+              id: 'broken',
+              encryptedVariables: Buffer.from('{}').toString('base64'),
+            },
+          ],
+        },
+      }),
+    ]) {
+      writeFileSync(fixturePath(), text);
+      expect(await readUserEnvironmentSeed()).toEqual({
+        kind: 'refused',
+        reason: 'unreadable',
+      });
+    }
+    rmSync(fixturePath());
+    mkdirSync(fixturePath());
+    expect(await readUserEnvironmentSeed()).toEqual({
+      kind: 'refused',
+      reason: 'unreadable',
+    });
+    rmSync(fixturePath(), { recursive: true });
+    const large = fixture();
+    large.environments.push({
+      id: 'large',
+      name: 'Large',
+      parentId: null,
+      isDefault: false,
+      uiMode: 'key-value',
+      createdAt: '2026-11-05T00:00:00.000Z',
+      updatedAt: '2026-11-05T00:00:00.000Z',
+      variables: [{ key: 'LARGE', value: 'x'.repeat(900_000), secret: true }],
+    });
+    persist(large);
+    expect(await readUserEnvironmentSeed()).toEqual({
+      kind: 'refused',
+      reason: 'tooLarge',
+    });
+    // Counted by reason and size bucket only.
+    expect(count('unreadable:under-64k')).toBe(3);
+    expect(count('unreadable:unknown')).toBe(1);
+    expect(count('tooLarge:over-limit')).toBe(1);
+    for (const key of userEnvironmentSeedRefusalCounts().keys())
+      expect(key).toMatch(/^(tooLarge|unreadable):[a-z0-9-]+$/);
+    // Plaintext as written: the seed is the whole document, values included.
+    config = fixture();
+    persist(config);
+    const seed = await readUserEnvironmentSeed();
+    expect(seed).toMatchObject({
+      kind: 'seed',
+      generation: legacyPatCiphertextGeneration(readFileSync(fixturePath())),
+    });
+    expect(seed.kind === 'seed' && seed.material).toContain(canaries[0]);
+  });
 });

@@ -41,6 +41,7 @@ import {
   DesktopBotCreatorMark,
   useDesktopBotCreatorMarkShown,
 } from '@/components/bots/DesktopBotCreatorMark';
+import { useBotHeldRow } from '@canopy/ui-app/bots';
 import { useAppAdvisorWatchersStore } from '@/stores/appAdvisorWatchersStore';
 import { useAutomationsStore } from '@/stores/automationsStore';
 import { chatStoreRenderView, useChatStore } from '@/stores/chatStore';
@@ -462,14 +463,19 @@ export function useDesktopWorktreeRowOverrides(
 }
 
 /**
- * The creator mark of a task a Bot created (BOTS-21). Other rows get none
- * and render exactly as before.
+ * The creator mark of a task a Bot created (BOTS-21), and the hourglass of
+ * a Bot's task waiting for a free slot (CAN-10389). Other rows get none and
+ * render exactly as before.
  */
 function useBotCreatorOverrides(
   context: WorktreeRowSlotContext,
 ): WorktreeRowOverrides | undefined {
   const projectId = context.workspace.localId;
   const worktreeId = context.worktree.localId;
+  // Read from the held list itself, not the row's creator record: a
+  // worktree the window created for a Bot (a link) has no creator here
+  // until the projects are read again, and Waiting must show at once.
+  const held = useBotHeldRow(projectId, worktreeId);
   const botId = useProjectsStore((state) => {
     const project = state.projects.find((item) => item.id === projectId);
     if (!project || project.type === 'cowork') return undefined;
@@ -483,8 +489,11 @@ function useBotCreatorOverrides(
   return useMemo(
     (): WorktreeRowOverrides | undefined =>
       botId === undefined || !markShown
-        ? undefined
+        ? held
+          ? { held }
+          : undefined
         : {
+            ...(held ? { held } : {}),
             creatorSlot: (
               <DesktopBotCreatorMark
                 botId={botId}
@@ -496,7 +505,7 @@ function useBotCreatorOverrides(
               />
             ),
           },
-    [botId, markShown, projectId, worktreeId, pinnedSurface],
+    [botId, markShown, held, projectId, worktreeId, pinnedSurface],
   );
 }
 

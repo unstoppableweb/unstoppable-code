@@ -191,8 +191,9 @@ export function createDaemonAgentTurnModule(options: {
         turns: options.turns,
         subagents: options.subagents,
         controls: {
-          control: (params, signal) =>
-            options.turns.control?.(params, signal) ?? unserved(),
+          control: (params, signal, markDispatched) =>
+            options.turns.control?.(params, signal, markDispatched) ??
+            unserved(),
           steer: (params, signal) =>
             options.turns.steer?.(params, signal) ?? unserved(),
         },

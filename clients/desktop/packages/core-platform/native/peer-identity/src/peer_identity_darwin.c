@@ -92,6 +92,14 @@ static napi_value refused(napi_env env, const char *reason) {
   return out;
 }
 
+// A refusal that also carries the failing Security call's OSStatus, when one
+// failed (CAN-10397): the reason strings stay as they were.
+static napi_value refused_status(napi_env env, const char *reason, OSStatus status) {
+  napi_value out = refused(env, reason);
+  if (status != errSecSuccess) napi_set_named_property(env, out, "status", make_int(env, status));
+  return out;
+}
+
 static bool task_pidversion(pid_t pid, int *version) {
   mach_port_t name = MACH_PORT_NULL;
   if (task_name_for_pid(mach_task_self(), pid, &name) != KERN_SUCCESS)
@@ -578,28 +586,32 @@ static SecRequirementRef copy_sec_requirement(napi_env env, napi_value value) {
   return requirement;
 }
 
-static SecStaticCodeRef static_code_at(const char *path) {
+static SecStaticCodeRef static_code_at(const char *path, OSStatus *status) {
   SecStaticCodeRef code = NULL;
   CFURLRef url = CFURLCreateFromFileSystemRepresentation(
       NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
-  if (url && SecStaticCodeCreateWithPath(url, kSecCSDefaultFlags, &code) != errSecSuccess)
+  if (url && (*status = SecStaticCodeCreateWithPath(url, kSecCSDefaultFlags, &code)) !=
+                 errSecSuccess)
     code = NULL;
   if (url) CFRelease(url);
   return code;
 }
 
 // The static cdhash of the signed file at `path` after strict validation
-// against `requirement`: NULL, or the refusal reason.
+// against `requirement`: NULL, or the refusal reason, with `status` the
+// failing Security call's OSStatus (errSecSuccess when none failed).
 static const char *read_static_cdhash(const char *path, SecRequirementRef requirement,
-                                      char hex[41]) {
+                                      char hex[41], OSStatus *status) {
   const char *reason = "unavailable";
   CFDictionaryRef signing = NULL;
-  SecStaticCodeRef code = static_code_at(path);
+  *status = errSecSuccess;
+  SecStaticCodeRef code = static_code_at(path, status);
   if (!code) return reason;
-  if (SecStaticCodeCheckValidity(code, kSecCSStrictValidate, requirement) != errSecSuccess)
+  if ((*status = SecStaticCodeCheckValidity(code, kSecCSStrictValidate, requirement)) !=
+      errSecSuccess)
     reason = "requirement";
-  else if (SecCodeCopySigningInformation(code, kSecCSSigningInformation, &signing) ==
-               errSecSuccess &&
+  else if ((*status = SecCodeCopySigningInformation(code, kSecCSSigningInformation,
+                                                    &signing)) == errSecSuccess &&
            cdhash_hex(signing, hex))
     reason = NULL;
   if (signing) CFRelease(signing);
@@ -626,10 +638,11 @@ static napi_value static_cdhash(napi_env env, napi_callback_info info) {
     return NULL;
   }
   char hex[41];
-  const char *reason = read_static_cdhash(path, requirement, hex);
+  OSStatus status;
+  const char *reason = read_static_cdhash(path, requirement, hex, &status);
   CFRelease(requirement);
   free(path);
-  if (reason) return refused(env, reason);
+  if (reason) return refused_status(env, reason, status);
   napi_value out = make_state(env, "satisfied");
   set_text(env, out, "cdhash", hex);
   return out;
@@ -701,18 +714,20 @@ static napi_value sealed_daemon_cdhash(napi_env env, napi_callback_info info) {
     return NULL;
   }
   const char *reason = "seal";
+  OSStatus status = errSecSuccess;
   char before[41], after[41];
   SecStaticCodeRef bundle = NULL;
   if (!sealed_resource(app, resource)) goto done;
-  if ((reason = read_static_cdhash(daemon, daemon_requirement, before))) goto done;
+  if ((reason = read_static_cdhash(daemon, daemon_requirement, before, &status))) goto done;
   reason = "seal";
-  bundle = static_code_at(app);
+  bundle = static_code_at(app, &status);
   if (!bundle ||
-      SecStaticCodeCheckValidity(bundle, kSecCSStrictValidate | kSecCSCheckNestedCode,
-                                 app_requirement) != errSecSuccess)
+      (status = SecStaticCodeCheckValidity(bundle, kSecCSStrictValidate | kSecCSCheckNestedCode,
+                                           app_requirement)) != errSecSuccess)
     goto done;
   // A daemon swapped while the app was validated reads differently here.
-  if (read_static_cdhash(daemon, daemon_requirement, after) || strcmp(before, after) != 0)
+  if (read_static_cdhash(daemon, daemon_requirement, after, &status) ||
+      strcmp(before, after) != 0)
     goto done;
   reason = NULL;
 done:
@@ -721,7 +736,7 @@ done:
   CFRelease(daemon_requirement);
   free(app);
   free(resource);
-  if (reason) return refused(env, reason);
+  if (reason) return refused_status(env, reason, status);
   napi_value out = make_state(env, "satisfied");
   set_text(env, out, "cdhash", before);
   return out;

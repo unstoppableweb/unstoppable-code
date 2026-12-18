@@ -16,6 +16,16 @@ export type CatalogSkillCustomSaveRequest = Omit<
   '_meta'
 >;
 
+/**
+ * The caller's abort for an update or update check (CAN-9910 D2e). A host
+ * stops at its next step once `signal` aborts, and changes nothing unless it
+ * has called `beforeCommit`; past that it finishes.
+ */
+export interface CatalogSkillAbort {
+  readonly signal: AbortSignal;
+  readonly beforeCommit?: () => void;
+}
+
 /** The ports a host implements; each wraps one existing service function (CAN-4124 D5). */
 export interface CoreSkillCatalogHost {
   list(): Promise<CatalogSkillRow[]>;
@@ -36,12 +46,14 @@ export interface CoreSkillCatalogHost {
     source: string;
     skillNames: readonly string[];
   }): Promise<{ sourceId: string; skillNames: string[] }>;
-  update(ref: CatalogSkillRef): Promise<void>;
+  update(ref: CatalogSkillRef, abort?: CatalogSkillAbort): Promise<void>;
   remove(ref: CatalogSkillRef): Promise<void>;
   saveCustom(
     request: CatalogSkillCustomSaveRequest,
   ): Promise<{ skillName: string }>;
-  checkUpdates(): Promise<
+  checkUpdates(
+    abort?: CatalogSkillAbort,
+  ): Promise<
     { sourceId: string; skillName: string; updateAvailable: boolean }[]
   >;
 }

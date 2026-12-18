@@ -1,7 +1,10 @@
 import {
   CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS,
   CORE_SIDEBAR_GROUP_INSTRUCTION_DEFINITIONS,
+  CORE_WORK_ENTRY_INSTRUCTION_DEFINITIONS,
+  CORE_WORK_ENTRY_QUERY_DEFINITIONS,
   CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS,
+  CORE_WORKSPACE_COWORK_UPDATE_WORK_ENTRY_BASELINE_REVISION,
   CORE_WORKTREE_UPDATE_HOST_FIELDS_REVISION,
   CORE_WORKTREE_UPDATE_SCHEMA_REVISIONS,
   CoreWorktreeCommandResultSchema,
@@ -46,8 +49,14 @@ import {
   createSidebarGroupLifecycleHandlers,
 } from '../../sidebar-groups/lifecycle';
 import { createW5SidebarGroupLifecycleHost } from '../../sidebar-groups/daemon-host';
+import {
+  createW5WorkEntryHost,
+  type W5WorkEntryHostDeps,
+} from '../../work-entries/daemon-host';
 import { w5RecordPathFor } from '../record-port/contract';
 import { W5CoworkSettingsRefusedError } from './cowork-settings';
+import { w5DaemonReceiptCaller } from './receipt-caller';
+import { toCoreLifecycleWireError } from '../../workspace/lifecycle-wire-errors';
 import {
   W5WorktreeSettingsRefusedError,
   w5WorktreeSettingsOutcomeRow,
@@ -67,12 +76,17 @@ import {
 export const W5_HOSTED_WORKTREE_SETTINGS_OPERATIONS: readonly string[] = [
   'core.worktree.update',
   'core.worktree.reorder',
+  'core.worktree.pipelineResults.markSeen',
 ];
 export const W5_HOSTED_RETENTION_OPERATIONS: readonly string[] = [
   'core.workspace.retention.update',
 ];
 export const W5_HOSTED_COWORK_SETTINGS_OPERATIONS: readonly string[] = [
   'core.workspace.cowork.update',
+];
+/** The managed Cowork create (CAN-9912 L6 S1), for the Cowork marker's peer. */
+export const W5_HOSTED_COWORK_CREATE_OPERATIONS: readonly string[] = [
+  'core.workspace.create',
 ];
 export const W5_HOSTED_PLUGIN_DEFAULTS_OPERATIONS: readonly string[] = [
   'core.workspace.plugins.update',
@@ -119,9 +133,15 @@ const UNGROUP = 'core.sidebar.group.ungroup';
 const MOVE_ITEM = 'core.sidebar.group.item.move';
 const MOVE_GROUP = 'core.sidebar.group.move';
 const REORDER = 'core.worktree.reorder';
+const MARK_PIPELINE_RESULTS_SEEN = 'core.worktree.pipelineResults.markSeen';
+const WORK_ENTRY_REORDER = 'core.workEntry.reorder';
+const WORK_ENTRY_LIST = 'core.workEntry.list';
+const WORK_ENTRY_UPDATE = 'core.workEntry.update';
 const RETENTION = 'core.workspace.retention.update';
 const COWORK = 'core.workspace.cowork.update';
 const PLUGINS = 'core.workspace.plugins.update';
+const CREATE = 'core.workspace.create';
+const SERVED = new Set(['name', 'source', '_meta']);
 
 const INDEX_UNAVAILABLE_MESSAGE =
   "Couldn't update this project because the project list couldn't be read. Try again.";
@@ -392,6 +412,12 @@ export interface W5HostedWorktreeSettingsModuleOptions extends W5DaemonMetadataB
   /** The sidebar group reconcile's host (CAN-9912); gates revision 3. */
   readonly sidebarGroupHost?: W5WorktreeSidebarGroupHost;
   /**
+   * The Work Entry reorder (CAN-9912 L6 W5) and the Cowork save's Auto
+   * Delete baseline (CAN-10387), with the group host; gates
+   * `core.workspace.cowork.update` revision 3.
+   */
+  readonly workEntries?: W5WorkEntryHostDeps;
+  /**
    * The daemon's workspace lifecycle serializer (CAN-9912 L6 D3-0): a
    * retention change holds its workspace's turn, so no daemon archive,
    * delete or purge of that workspace runs beside it.
@@ -424,6 +450,7 @@ type GuardedCall = <T>(
 function guardedCalls(
   binding: W5DaemonMetadataBinding,
   guard: RuntimeInstructionGuard | undefined,
+  coworkUpdateRevision?: number,
 ): GuardedCall {
   return async (operation, params, context, invoke) => {
     const releases: (() => void)[] = [];
@@ -439,6 +466,7 @@ function guardedCalls(
             admitNewKey,
             context.signal,
           ),
+          coworkUpdateRevision === undefined ? {} : { coworkUpdateRevision },
         ),
       );
     } finally {
@@ -483,12 +511,35 @@ export function createW5HostedWorktreeSettingsModule(
   options: W5HostedWorktreeSettingsModuleOptions,
 ): RuntimeModule {
   const readGrouping = options.sidebarGroupHost;
+  const workEntryHost =
+    readGrouping &&
+    options.workEntries &&
+    createW5WorkEntryHost({
+      ...options.workEntries,
+      root: options.host.root,
+      readManifest: (workspaceId) => binding.readManifest(workspaceId),
+      // `null`: a partial or unreadable index proves nothing.
+      isIndexed: async (workspaceId) => {
+        const { entries, authority } = await binding.index.read();
+        if (entries.some(({ id }) => id === workspaceId)) return true;
+        return authority === 'ok' || authority === 'absent' ? false : null;
+      },
+      orderGroups: readGrouping.orderGroups,
+    });
   const binding: W5DaemonMetadataBinding = createW5DaemonMetadataBinding({
     ...options,
+    ...(workEntryHost && {
+      coworkWorkEntryBaseline: {
+        readManifest: (workspaceId) => binding.readManifest(workspaceId),
+        touchAll: (workspaceId, touchedAt) =>
+          workEntryHost.touchAll(workspaceId, touchedAt),
+      },
+    }),
     ...(readGrouping && {
       sidebarGroups: createW5WorktreeSidebarGroups({
         ...readGrouping,
         root: options.host.root,
+        appWorkspacesRoot: options.workEntries?.appWorkspacesRoot,
         readItemSortMode: async (workspaceId) => {
           const read = await binding.readManifest(workspaceId);
           return read.authority === 'ok' &&
@@ -500,7 +551,11 @@ export function createW5HostedWorktreeSettingsModule(
       }),
     }),
   });
-  const guarded = guardedCalls(binding, options.guard);
+  // Advertised only with the Work Entry stamp it promises.
+  const coworkUpdateRevision = workEntryHost
+    ? CORE_WORKSPACE_COWORK_UPDATE_WORK_ENTRY_BASELINE_REVISION
+    : undefined;
+  const guarded = guardedCalls(binding, options.guard, coworkUpdateRevision);
   const groupHost =
     readGrouping &&
     createW5SidebarGroupLifecycleHost({
@@ -514,10 +569,12 @@ export function createW5HostedWorktreeSettingsModule(
         workspaceId !== W5_SHARED_CONTAINER_VIEWER_WORKSPACE_ID,
       readOnlyScopeMessage: W5_READ_ONLY_SCOPE_MESSAGE,
     });
-  const sidebar = groupHost && {
-    ...createSidebarGroupLifecycleHandlers(groupHost),
-    [ASSIGN_GROUP]: createSidebarGroupAssignHandler(groupHost.assign),
-  };
+  const sidebar = readGrouping &&
+    groupHost && {
+      ...createSidebarGroupLifecycleHandlers(groupHost),
+      [ASSIGN_GROUP]: createSidebarGroupAssignHandler(groupHost.assign),
+      ...workEntryHost?.handlers,
+    };
   // Each write passes the daemon's guard (its fence) before deciding. The
   // writes are offered only with the reconcile's host (manifest gating).
   const fenced = async <T>(
@@ -538,19 +595,34 @@ export function createW5HostedWorktreeSettingsModule(
     name: 'core.worktree.settings',
     plane: 'core',
     definitions: {
-      queries: {},
+      queries: CORE_WORK_ENTRY_QUERY_DEFINITIONS,
       instructions: {
         [UPDATE]: CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS[UPDATE],
         [REORDER]: CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS[REORDER],
+        [MARK_PIPELINE_RESULTS_SEEN]:
+          CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS[
+            MARK_PIPELINE_RESULTS_SEEN
+          ],
         [RETENTION]: CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS[RETENTION],
         [COWORK]: CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS[COWORK],
         [PLUGINS]: CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS[PLUGINS],
+        [CREATE]: CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS[CREATE],
         ...CORE_SIDEBAR_GROUP_INSTRUCTION_DEFINITIONS,
+        [WORK_ENTRY_REORDER]:
+          CORE_WORK_ENTRY_INSTRUCTION_DEFINITIONS[WORK_ENTRY_REORDER],
+        [WORK_ENTRY_UPDATE]:
+          CORE_WORK_ENTRY_INSTRUCTION_DEFINITIONS[WORK_ENTRY_UPDATE],
       },
       streams: {},
     },
     handlers: {
-      queries: {},
+      // A read: offered with the reconcile's host, without the write fence.
+      queries: {
+        [WORK_ENTRY_LIST]: (params) => {
+          const list = sidebar?.[WORK_ENTRY_LIST];
+          return list ? list(params) : unserved();
+        },
+      },
       instructions: {
         [PLUGINS]: pluginsUpdate(guarded),
         [UPDATE]: (params, context) =>
@@ -561,6 +633,49 @@ export function createW5HostedWorktreeSettingsModule(
           guarded(REORDER, params, context, async (handlers) =>
             handlers[REORDER](params, context),
           ),
+        [MARK_PIPELINE_RESULTS_SEEN]: async (params, context) => {
+          const key = context.metadata.idempotencyKey;
+          if (!key) throw new Error('An idempotency key is required.');
+          const releases: (() => void)[] = [];
+          const admitNewKey = async (): Promise<void> => {
+            const release = await options.guard?.(
+              MARK_PIPELINE_RESULTS_SEEN,
+              params,
+              context,
+            );
+            if (release) releases.push(release);
+          };
+          try {
+            const outcome = await wireRefusals(() =>
+              binding
+                .forCall(context.caller.principalId, {
+                  admitAddress: async () => {
+                    await admitWorkspace(binding, params.workspaceId);
+                    await admitNewKey();
+                  },
+                })
+                .worktreeSettings.markPipelineResultsSeen({
+                  workspaceId: params.workspaceId,
+                  worktreeId: params.worktreeId,
+                  expectedCreatedAt: params.expectedCreatedAt,
+                  seen: params.seen,
+                  unseen: params.unseen,
+                  idempotencyKey: key,
+                }),
+            );
+            return { newlySeen: outcome.newlySeen };
+          } catch (error) {
+            throw toCoreGuardedWireError(
+              CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS[
+                MARK_PIPELINE_RESULTS_SEEN
+              ],
+              MARK_PIPELINE_RESULTS_SEEN,
+              error,
+            );
+          } finally {
+            for (const release of releases) release();
+          }
+        },
         [RETENTION]: async (params, context) => {
           if (!context.caller.grants.includes(DAEMON_RETENTION_PEER_GRANT))
             throw new CanopyOperationError({
@@ -606,6 +721,64 @@ export function createW5HostedWorktreeSettingsModule(
             handlers[COWORK](params, context),
           );
         },
+        // No daemon caller has Electron's lifecycle principals; the marker stands in.
+        [CREATE]: async (params, context) => {
+          if (
+            !context.caller.grants.includes(DAEMON_COWORK_SETTINGS_PEER_GRANT)
+          )
+            throw new CanopyOperationError({
+              kind: 'permission_denied',
+              message: 'Creating a Cowork project is unavailable on this host.',
+              details: { reason: 'caller-refused' },
+              retry: { kind: 'never' },
+            });
+          const { name, source } = params;
+          const fields = Object.entries(params)
+            .filter(([field, value]) => !SERVED.has(field) && value !== false)
+            .map(([field]) => field);
+          if (source.kind !== 'empty' || source.workspaceKind !== 'cowork')
+            fields.push('source');
+          if (fields.length > 0)
+            throw new CanopyOperationError({
+              kind: 'capability_unavailable',
+              message: 'Only an empty Cowork project is created on this host.',
+              details: { reason: 'unserved', fields },
+              retry: { kind: 'never' },
+            });
+          const idempotencyKey = context.metadata.idempotencyKey;
+          if (!idempotencyKey)
+            throw new Error('An idempotency key is required.');
+          const release = await options.guard?.(CREATE, params, context);
+          try {
+            const created = await binding.coworkCreate({
+              name,
+              idempotencyKey,
+              signal: context.signal,
+              dispatched: () => context.markDispatched?.(),
+              caller: w5DaemonReceiptCaller(
+                context.caller.principalId,
+                'chat_project_create',
+              ),
+            });
+            const workspace = {
+              ...created,
+              temporary: false,
+              repositories: [],
+            };
+            return {
+              workspace: { ...workspace, kind: 'cowork' as const },
+              operation: null,
+            };
+          } catch (error) {
+            throw toCoreLifecycleWireError(
+              CORE_WORKSPACE_COMMAND_INSTRUCTION_DEFINITIONS[CREATE],
+              'core.workspace',
+              error,
+            );
+          } finally {
+            if (release) release();
+          }
+        },
         [ASSIGN_GROUP]: (params, context) =>
           fenced(ASSIGN_GROUP, params, context, (handlers) =>
             handlers[ASSIGN_GROUP](params, context),
@@ -630,12 +803,28 @@ export function createW5HostedWorktreeSettingsModule(
           fenced(MOVE_GROUP, params, context, (handlers) =>
             handlers[MOVE_GROUP](params, context),
           ),
+        [WORK_ENTRY_REORDER]: (params, context) =>
+          fenced(WORK_ENTRY_REORDER, params, context, (handlers) => {
+            const reorder = handlers[WORK_ENTRY_REORDER];
+            return reorder ? reorder(params, context) : unserved();
+          }),
+        [WORK_ENTRY_UPDATE]: (params, context) =>
+          fenced(WORK_ENTRY_UPDATE, params, context, (handlers) => {
+            const update = handlers[WORK_ENTRY_UPDATE];
+            return update ? update(params, context) : unserved();
+          }),
       },
       streams: {},
     },
-    // `core.worktree.update` revisions 2 and 3 (with the reconcile), CAN-9912.
-    schemaRevisions: readGrouping
-      ? CORE_WORKTREE_UPDATE_SCHEMA_REVISIONS
-      : { [UPDATE]: CORE_WORKTREE_UPDATE_HOST_FIELDS_REVISION },
+    // `core.worktree.update` revisions 2 and 3 (with the reconcile), CAN-9912;
+    // `core.workspace.cowork.update` revision 3 (the baseline), CAN-10387.
+    schemaRevisions: {
+      ...(readGrouping
+        ? CORE_WORKTREE_UPDATE_SCHEMA_REVISIONS
+        : { [UPDATE]: CORE_WORKTREE_UPDATE_HOST_FIELDS_REVISION }),
+      ...(coworkUpdateRevision !== undefined && {
+        [COWORK]: coworkUpdateRevision,
+      }),
+    },
   });
 }

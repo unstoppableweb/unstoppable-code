@@ -2,7 +2,10 @@ import { selectGitDefaultBranch } from './default-branch';
 import { selectAvailableGitBranchName } from './branch-writes';
 import { addGitWorktree } from './worktree-writes';
 import { readGitHeadState } from './head-state';
-import type { WorkerGitWorktreeWriteHost } from './worker-git-worktree-writes';
+import type {
+  WorkerGitWorktreeScope,
+  WorkerGitWorktreeWriteHost,
+} from './worker-git-worktree-writes';
 import type { WorkerGitFactsHost } from './worker-git-facts';
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -16,9 +19,13 @@ import {
 } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { isValidId } from '../identifiers';
+import { codeReviewStatePath } from '../review/state-read';
 import type { ConfinedWindowReader } from '../bounded-file-reader';
 import { addGitWorktreeWithMode } from './worktree-add-modes';
-import { CanopyOperationError } from '../../runtime/errors';
+import {
+  CanopyOperationError,
+  canopyCancelledError,
+} from '../../runtime/errors';
 import {
   isSafeActivityRelativePath,
   readWorkerActivityFileDiff,
@@ -212,6 +219,24 @@ export interface RecordedWorkerGitHosts {
     scope: WorkerGitRecordedRepositoryScope,
   ) => Promise<string>;
   readonly worktreeWrite: WorkerGitWorktreeWriteHost;
+  /**
+   * CAN-10303: whether `branch` is local or on `origin` in the repository
+   * `worktreeWrite`'s add for `scope` runs in, after the add's fetch.
+   */
+  readonly addBranchFacts: (
+    scope: WorkerGitWorktreeScope,
+    branch: string,
+    context: CanopyHandlerContext,
+  ) => Promise<{ readonly local: boolean; readonly remote: boolean }>;
+  /**
+   * CAN-10303: whether `path` is a registered worktree of the repository
+   * `worktreeWrite`'s add for `scope` runs in.
+   */
+  readonly checkoutRegistered: (
+    scope: WorkerGitWorktreeScope,
+    path: string,
+    context: CanopyHandlerContext,
+  ) => Promise<boolean>;
   readonly branchList: WorkerGitBranchListHost<RecordedGitRepository>;
   readonly branchWrite: WorkerGitBranchWriteHost<
     RecordedGitRepository,
@@ -430,6 +455,7 @@ interface RecordedGitScopes {
   readWorkspace(
     this: void,
     scope: CanopyWorkspaceScope,
+    signal?: AbortSignal,
   ): Promise<RecordedGitWorkspace>;
   readWorktree(
     this: void,
@@ -538,10 +564,13 @@ function createRecordedGitScopes(options: RecordOptions): RecordedGitScopes {
   /** One tracked workspace's manifest, read with the scope reader's checks. */
   async function readWorkspace(
     scope: CanopyWorkspaceScope,
+    /** Ends the read between its index and manifest reads. */
+    signal?: AbortSignal,
   ): Promise<RecordedGitWorkspace> {
     const selector = checkSelectors(scope);
     const workspaceId = scope.workspaceId ?? '';
     const type = await indexEntry(workspaceId);
+    if (signal?.aborted) throw canopyCancelledError();
     const base = join(dataRoot, 'workspaces', workspaceId);
     const manifest = readWorkspaceManifest(
       await files.readRecord(join(base, 'workspace.json')),
@@ -1275,6 +1304,120 @@ export function createRecordedWorkerGitHosts(
       branchDeletePort(repository, invocationOf(context)),
   };
 
+  /**
+   * An add's fetch of `origin`: a failure leaves the add on the refs it has,
+   * except that a sign-in the user was asked for and that failed (or was
+   * declined) fails it with its typed `authFailed` details, instead of
+   * adding from a stale base (CAN-9905).
+   */
+  async function fetchOriginForAdd(
+    commands: ReturnType<typeof writeCommands>,
+    invocation: GitRepositoryReadInvocation,
+  ): Promise<void> {
+    try {
+      await commands.succeeded({ kind: 'fetch-origin', prune: false });
+    } catch (error) {
+      if (error instanceof GitBranchWriteInterrupted) throw error;
+      if (
+        requestsGitCredentialSignIn(invocation.environment) &&
+        error instanceof GitRepositoryWriteError &&
+        error.details?.gitFailure === 'authFailed'
+      )
+        throw gitWriteOperationError(error);
+    }
+  }
+
+  /**
+   * Whether Git lists `path` among `repository`'s worktrees, comparing real
+   * locations (as given when one does not resolve). A listing Git fails
+   * throws.
+   */
+  async function isRegisteredWorktree(
+    repository: string,
+    path: string,
+    invocation: GitRepositoryReadInvocation,
+  ): Promise<boolean> {
+    const listed = parseGitWorktreeListPorcelain(
+      await git.read({ kind: 'worktree-list' }, repository, invocation),
+    );
+    const real = await files.realpath(path).catch(() => path);
+    for (const entry of listed)
+      if (
+        (await files
+          .realpath(entry.worktreePath)
+          .catch(() => entry.worktreePath)) === real
+      )
+        return true;
+    return false;
+  }
+
+  /** The repository an add for `scope` runs in, from its records (CAN-9221). */
+  async function addRepository(
+    scope: WorkerGitWorktreeScope,
+    invocation: GitRepositoryReadInvocation,
+  ): Promise<string> {
+    const record = await readWorkspace(scope);
+    const member =
+      scope.repoId !== undefined && scope.repoId !== WORKSPACE_ROOT_REPO_ID;
+    return (member ? referenceRoot : addReferenceRoot)(
+      recordedRepository(record, scope),
+      record,
+      invocation,
+    );
+  }
+
+  /**
+   * CAN-10303: whether `path` is a registered worktree of the repository an
+   * add for `scope` runs in. Worktree repair reads it for a folder it finds.
+   */
+  async function checkoutRegistered(
+    scope: WorkerGitWorktreeScope,
+    path: string,
+    context: CanopyHandlerContext,
+  ): Promise<boolean> {
+    const invocation = invocationOf(context);
+    return isRegisteredWorktree(
+      await addRepository(scope, invocation),
+      path,
+      invocation,
+    );
+  }
+
+  /**
+   * CAN-10303: whether `branch` is a local branch or one on `origin` in the
+   * repository an add for `scope` runs in, after fetching that branch from
+   * `origin`. Worktree repair reads it to choose the add's mode. The fetch is
+   * the write host's bounded single-branch one, since repair holds the
+   * repository's chain across it; a failure leaves the probe on the refs it
+   * has, and the add's own fetch keeps its sign-in rule (CAN-9905).
+   */
+  async function addBranchFacts(
+    scope: WorkerGitWorktreeScope,
+    branch: string,
+    context: CanopyHandlerContext,
+  ): Promise<{ readonly local: boolean; readonly remote: boolean }> {
+    const invocation = {
+      ...invocationOf(context),
+      signal: new AbortController().signal,
+    };
+    const repository = await addRepository(scope, invocation);
+    const commands = writeCommands(repository, invocation);
+    // As main's repair (`fetchOrigin`, whose failure it awaits away):
+    // `git fetch origin` within the configured refspec, and a fetch that
+    // fails or stops at the bound leaves the probe on the refs it has. Only
+    // a stopped or cancelled Git host is answered.
+    try {
+      await commands.succeeded({ kind: 'fetch-origin-bounded' });
+    } catch (error) {
+      if (error instanceof GitBranchWriteInterrupted) throw error;
+    }
+    const [local, remote] = await Promise.all([
+      commands.probe({ kind: 'local-branch', branch }),
+      commands.probe({ kind: 'remote-branch', branch }),
+    ]);
+    return { local, remote };
+  }
+
   const worktreeWrite: WorkerGitWorktreeWriteHost = {
     authorityId,
     // CAN-9221: worktree create's revision 2 modes.
@@ -1334,25 +1477,8 @@ export function createRecordedWorkerGitHosts(
         if (!addTarget) throw unresolved();
         return addTarget;
       };
-      const fetch = async (): Promise<void> => {
-        try {
-          await commands.succeeded({
-            kind: 'fetch-origin',
-            prune: false,
-          });
-        } catch (error) {
-          if (error instanceof GitBranchWriteInterrupted) throw error;
-          // CAN-9905: a sign-in the user was asked for and that failed (or
-          // was declined) fails the add with its typed `authFailed` details,
-          // instead of adding from a stale base.
-          if (
-            requestsGitCredentialSignIn(mutationInvocation.environment) &&
-            error instanceof GitRepositoryWriteError &&
-            error.details?.gitFailure === 'authFailed'
-          )
-            throw gitWriteOperationError(error);
-        }
-      };
+      const fetch = (): Promise<void> =>
+        fetchOriginForAdd(commands, mutationInvocation);
       const localBranchExists = (branch: string): Promise<boolean> =>
         commands.probe({ kind: 'local-branch', branch });
       const availableBranchName = (name: string): Promise<string> =>
@@ -1450,23 +1576,14 @@ export function createRecordedWorkerGitHosts(
               },
               targetExists: async () => {
                 const path = requireAddTarget();
-                const listed = parseGitWorktreeListPorcelain(
-                  await git.read(
-                    { kind: 'worktree-list' },
+                if (
+                  !(await isRegisteredWorktree(
                     repository,
+                    path,
                     mutationInvocation,
-                  ),
-                );
-                const real = await files.realpath(path).catch(() => path);
-                let registered = false;
-                for (const entry of listed)
-                  if (
-                    (await files
-                      .realpath(entry.worktreePath)
-                      .catch(() => entry.worktreePath)) === real
-                  )
-                    registered = true;
-                if (!registered) return false;
+                  ))
+                )
+                  return false;
                 try {
                   await files.stat(join(path, '.git'));
                   return true;
@@ -1574,6 +1691,8 @@ export function createRecordedWorkerGitHosts(
             repoName: WORKSPACE_ROOT_REPO_NAME,
             repoPath: worktreePath,
           });
+        // A call that ended during the root probe lists nothing more.
+        if (invocation.signal.aborted) throw canopyCancelledError();
         const names = new Map(record.repos.map(({ id, name }) => [id, name]));
         const reposDir = join(worktreePath, 'repos');
         for (const entry of await files
@@ -1615,8 +1734,8 @@ export function createRecordedWorkerGitHosts(
 
   const worktreeHealth: WorkerGitWorktreeHealthHost<RecordedGitWorktree> = {
     authorityId,
-    resolveWorktree: async ({ scope }) => {
-      const record = await readWorkspace(scope);
+    resolveWorktree: async ({ scope }, context) => {
+      const record = await readWorkspace(scope, context.signal);
       if (record.type === 'cowork') throw unresolved();
       // The check reports a missing worktree; it needs no list row.
       return {
@@ -2249,11 +2368,8 @@ export function createRecordedWorkerGitHosts(
       const { home, row } = await readWorktree(record, scope.worktreeId);
       const storageKey = worktreeStorageKeyOfRow(row);
       if (!isValidId(storageKey)) throw unresolved();
-      const statePath = join(
-        record.base,
-        'worktree-data',
-        storageKey,
-        'code-review.json',
+      const statePath = codeReviewStatePath(
+        join(record.base, 'worktree-data', storageKey),
       );
       if (record.type !== 'multi-repo')
         return {
@@ -2446,6 +2562,8 @@ export function createRecordedWorkerGitHosts(
     branchList,
     branchWrite,
     worktreeWrite,
+    addBranchFacts,
+    checkoutRegistered,
     syncWrite,
     commitPush: createRecordedWorkerGitCommitPushHost({
       authorityId,

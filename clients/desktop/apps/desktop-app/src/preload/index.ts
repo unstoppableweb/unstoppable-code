@@ -1,4 +1,5 @@
 import {
+  hasIpcOperationFailureConflict,
   resolveIpcAppError,
   resolveIpcCoworkFolderMissing,
   resolveIpcOperationFailure,
@@ -4114,6 +4115,10 @@ const canopyApi: CanopyApi = {
       ipcRenderer.invoke(IPC_CHANNELS.accountProxySetRoutingStrategy, request),
     sessionAccounts: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.accountProxySessionAccounts, request),
+    chatPin: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.accountProxyChatPin, request),
+    setChatPin: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.accountProxySetChatPin, request),
     onChanged: (callback) => {
       const handler = (
         _event: Electron.IpcRendererEvent,
@@ -4963,10 +4968,10 @@ const canopyApi: CanopyApi = {
     unshare: (request) => ipcRenderer.invoke(IPC_CHANNELS.runsUnshare, request),
     listComments: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.runsCommentsList, request),
-    createCommentThread: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.runsCommentsCreate, request),
-    replyToCommentThread: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.runsCommentsReply, request),
+    createCommentThread: (request, options) =>
+      ipcRenderer.invoke(IPC_CHANNELS.runsCommentsCreate, request, options),
+    replyToCommentThread: (request, options) =>
+      ipcRenderer.invoke(IPC_CHANNELS.runsCommentsReply, request, options),
     setCommentThreadStatus: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.runsCommentsSetStatus, request),
     markCommentsSeen: (request) =>
@@ -6651,6 +6656,7 @@ if (process.contextIsolated) {
       resolve: resolveIpcAppError,
       resolveCoworkFolderMissing: resolveIpcCoworkFolderMissing,
       resolveOperationFailure: resolveIpcOperationFailure,
+      hasConflictingOperationFailures: hasIpcOperationFailureConflict,
     });
     contextBridge.exposeInMainWorld('platform', exposedPlatform);
     contextBridge.exposeInMainWorld('localPlatform', localPlatform);
@@ -6700,6 +6706,7 @@ if (process.contextIsolated) {
     resolve: resolveIpcAppError,
     resolveCoworkFolderMissing: resolveIpcCoworkFolderMissing,
     resolveOperationFailure: resolveIpcOperationFailure,
+    hasConflictingOperationFailures: hasIpcOperationFailureConflict,
   };
   window.platform = exposedPlatform;
   window.localPlatform = localPlatform;

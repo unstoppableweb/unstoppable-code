@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import { constants as fsConstants } from 'node:fs';
 import {
   lstat,
@@ -1853,7 +1854,7 @@ export function createDaemonWorktreeActivityHost(
     // them (Electron main keeps its CLAUDE_CODE_TMPDIR reads in process).
     async readFullOutput({ outputFile }) {
       const { path } = await resolveActivityOutputPath(outputFile, null);
-      return readActivityOutputTail(path);
+      return readActivityOutputTail(path, { os: hostOperatingSystem() });
     },
   };
 }

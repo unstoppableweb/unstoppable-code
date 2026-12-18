@@ -316,10 +316,15 @@ function translate(error: unknown): unknown {
   }
 }
 
-async function hosted<T>(run: () => Promise<T>): Promise<T> {
+/** `signal`: the caller's abort, answered as a cancellation (CAN-9910). */
+async function hosted<T>(
+  run: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
   try {
     return await run();
   } catch (error) {
+    if (signal?.aborted) throw canopyCancelledError();
     throw translate(error);
   }
 }
@@ -913,9 +918,12 @@ export function createWorkerTerminalHandlers(
     };
   };
 
-  const find = async (terminalId: string): Promise<TerminalHostTerminal> => {
+  const find = async (
+    terminalId: string,
+    signal: AbortSignal,
+  ): Promise<TerminalHostTerminal> => {
     if (!descriptors.has(terminalId)) throw notFound();
-    const terminal = (await hosted(() => supervisor.list())).find(
+    const terminal = (await hosted(() => supervisor.list(signal), signal)).find(
       (candidate) => candidate.session.id === terminalId,
     );
     if (!terminal) throw notFound();
@@ -924,10 +932,10 @@ export function createWorkerTerminalHandlers(
 
   return {
     queries: {
-      'worker.terminal.get': async (params) =>
-        wire(await find(params.terminalId)),
-      'worker.terminal.list': async (params) => {
-        const terminals = await hosted(() => supervisor.list());
+      'worker.terminal.get': async (params, { signal }) =>
+        wire(await find(params.terminalId, signal)),
+      'worker.terminal.list': async (params, { signal }) => {
+        const terminals = await hosted(() => supervisor.list(signal), signal);
         const matching = terminals
           .filter((terminal) => {
             const descriptor = descriptors.get(terminal.session.id);
@@ -1247,26 +1255,34 @@ export function createWorkerTerminalHandlers(
             };
           });
         }),
-      'worker.terminal.write': async (params) => {
+      'worker.terminal.write': async (params, { signal }) => {
         if (!descriptors.has(params.terminalId)) throw notFound();
         const data =
           params.encoding === 'base64'
             ? Buffer.from(params.input, 'base64').toString('utf8')
             : params.input;
-        const terminal = await hosted(() =>
-          supervisor.write(params.terminalId, data),
+        const terminal = await hosted(
+          () => supervisor.write(params.terminalId, data, signal),
+          signal,
         );
         return {
           acceptedBytes: Buffer.byteLength(data, 'utf8'),
           outputOffset: terminal.outputOffset,
         };
       },
-      'worker.terminal.resize': async (params) => {
+      'worker.terminal.resize': async (params, { signal }) => {
         const known = descriptors.get(params.terminalId);
         if (!known) throw notFound();
         return wire(
-          await hosted(() =>
-            supervisor.resize(params.terminalId, params.cols, params.rows),
+          await hosted(
+            () =>
+              supervisor.resize(
+                params.terminalId,
+                params.cols,
+                params.rows,
+                signal,
+              ),
+            signal,
           ),
           known,
         );
@@ -1293,11 +1309,15 @@ export function createWorkerTerminalHandlers(
           known,
         );
       },
-      'worker.terminal.release': async (params) => ({
-        released: await hosted(() =>
-          supervisor.release(params.terminalId, exitSignalOf(params)),
-        ),
-      }),
+      // A sent release finishes, so its own failure is reported as is.
+      'worker.terminal.release': async (params, { signal }) => {
+        if (signal.aborted) throw canopyCancelledError();
+        return {
+          released: await hosted(() =>
+            supervisor.release(params.terminalId, exitSignalOf(params), signal),
+          ),
+        };
+      },
     },
     streams: {
       'worker.terminal.attach': async (params, _context, sink) => {

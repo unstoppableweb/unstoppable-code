@@ -659,7 +659,11 @@ test.describe('quit with an unanswering background service (CAN-8969)', () => {
     /** The stopped daemon to resume and end in `finally`, by its identity. */
     let stopped;
     try {
-      const launched = await launchCanopy({ userDataDir });
+      const launched = await launchCanopy({
+        userDataDir,
+        // Keep the evidence RPC outside the measured signal-to-exit interval.
+        intentionalDaemonFault: `Measure quit immediately after sending ${signal} to the daemon`,
+      });
       electronApp = launched.electronApp;
       const window = await electronApp.firstWindow();
       await new CanopyAppDriver(window).waitForShell({ timeout: 60_000 });

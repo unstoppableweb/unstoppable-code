@@ -1,5 +1,6 @@
 import type { CodexTransportErrorDetail } from '@canopy/execution-engine/agent-failures/codex-transport-failure';
 import {
+  CodexAppServerRetiringError,
   CodexSharedRestartRecoveryError,
   isCodexAppServerRequestTimeoutError,
   isCodexSharedRestartPeerError,
@@ -77,7 +78,8 @@ function classifyOwnTransportError(
   }
   if (
     isCodexSharedRestartPeerError(error) ||
-    error instanceof CodexSharedRestartRecoveryError
+    error instanceof CodexSharedRestartRecoveryError ||
+    error instanceof CodexAppServerRetiringError
   ) {
     return { codex_error_code: 'app_server_shared_restart' };
   }

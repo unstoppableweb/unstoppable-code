@@ -8,6 +8,10 @@ import { OrgContextEmptyState } from '@canopy/ui-app';
  * switching to Personal is the footer context picker's job, not this row's
  * (CAN-3550).
  */
-export function SidebarContextEmptyState(): JSX.Element {
-  return <OrgContextEmptyState />;
+export function SidebarContextEmptyState({
+  catalogUnavailable = false,
+}: {
+  readonly catalogUnavailable?: boolean;
+} = {}): JSX.Element {
+  return <OrgContextEmptyState unavailable={catalogUnavailable} />;
 }

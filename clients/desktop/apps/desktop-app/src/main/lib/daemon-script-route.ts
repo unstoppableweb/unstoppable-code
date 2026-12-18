@@ -779,8 +779,9 @@ async function setupCancelSession(): Promise<ElectronDaemonClient> {
 
 /**
  * The daemon's half of a setup cancel (CAN-4737): it drains the worktree's
- * setup runs from its live runs as well as its log. Main's per-key sweep
- * follows whatever this answers, since the operation names the worktree only
+ * setup runs from its starting and live runs as well as its log. Main's
+ * per-key sweep follows whatever this answers, since the operation names the
+ * worktree only
  * and main can know a setup key the daemon does not; both are idempotent and
  * run one after the other. Bounded like the sweep; never rejects.
  */

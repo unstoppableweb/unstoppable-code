@@ -2,6 +2,7 @@ import { type JSX, useId } from 'react';
 import type { PreferencesData } from '@canopy/desktop-shared/types';
 import {
   SettingsMultiSelect,
+  SettingsSelect,
   ToggleSwitch,
 } from '@canopy/ui-shared/components';
 import { brandText } from '@/lib/brand';
@@ -18,7 +19,43 @@ type AgentDefaultsPreferences = Pick<
   | 'worktreeSummaryEnabled'
   | 'worktreeSummaryPluginSelections'
   | 'pipelineAdvisorEnabled'
+  | 'pipelineAdvisorAutomaticRuns'
 >;
+
+type WorkflowMonitorMode = 'all' | 'failed' | 'off';
+
+const WORKFLOW_MONITOR_OPTIONS = [
+  {
+    value: 'all',
+    label: 'All runs',
+    description: 'As each run starts, while it runs, and when it ends',
+  },
+  {
+    value: 'failed',
+    label: 'Failed runs only',
+    description: 'Once, after a run fails',
+  },
+  { value: 'off', label: 'Off', description: 'Only when you start it' },
+] as const satisfies readonly {
+  value: WorkflowMonitorMode;
+  label: string;
+  description: string;
+}[];
+
+function workflowMonitorMode(
+  preferences: AgentDefaultsPreferences,
+): WorkflowMonitorMode {
+  if (!preferences.pipelineAdvisorEnabled) return 'off';
+  return preferences.pipelineAdvisorAutomaticRuns;
+}
+
+function workflowMonitorPatch(
+  mode: WorkflowMonitorMode,
+): Partial<PreferencesData> {
+  return mode === 'off'
+    ? { pipelineAdvisorEnabled: false }
+    : { pipelineAdvisorEnabled: true, pipelineAdvisorAutomaticRuns: mode };
+}
 
 interface AgentDefaultsRowsProps {
   readonly preferences: AgentDefaultsPreferences;
@@ -100,16 +137,14 @@ export function AgentDefaultsRows({
       <SettingsRow
         label="Monitor workflow runs"
         htmlFor={monitorId}
-        description="Watch each new workflow run as it starts. You can still start monitoring from a run's details."
+        description="Workflow Advisor reviews runs with your workflow monitor model, which counts toward that model's usage. You can still monitor any run from its details."
         control={
-          <ToggleSwitch
+          <SettingsSelect
             id={monitorId}
-            checked={preferences.pipelineAdvisorEnabled}
-            label="Monitor workflow runs"
-            onChange={(next): void =>
-              onChange({ pipelineAdvisorEnabled: next })
-            }
-            dataTestId="pipeline-advisor-enabled-toggle"
+            options={WORKFLOW_MONITOR_OPTIONS}
+            value={workflowMonitorMode(preferences)}
+            onValueChange={(next): void => onChange(workflowMonitorPatch(next))}
+            data-testid="pipeline-advisor-automatic-runs-select"
           />
         }
       />

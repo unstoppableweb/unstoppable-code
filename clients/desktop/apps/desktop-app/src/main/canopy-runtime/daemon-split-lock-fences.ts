@@ -12,6 +12,7 @@ import {
   type CoreMutationFenceWrite,
   type MutationFenceHold,
 } from '@canopy/protocol/canopy-core';
+import { classifyError } from '@canopy/protocol/app-errors/classification';
 import { isRecord } from '../lib/type-guards';
 import { touchWorkspaceTarget } from '../lib/workspace-activity';
 import {
@@ -47,6 +48,13 @@ export const MUTATION_FENCE_ACK_TIMEOUT_MS = 2_000;
  * lease acquisition). A warm session resolves immediately.
  */
 export const MUTATION_FENCE_SESSION_TIMEOUT_MS = 10_000;
+
+/**
+ * How many times a worktree hold confirm is sent before it fails (CAN-10392).
+ * Only a timeout is sent again: a loaded daemon answers late, and a later
+ * attempt queues behind the late answer.
+ */
+export const MUTATION_FENCE_HOLD_CONFIRM_ATTEMPTS = 3;
 
 const PUBLISH = 'core.mutationFence.publish';
 const ACTIVITY = 'core.mutationFence.activity';
@@ -268,15 +276,24 @@ interface FenceAck {
   readonly checksWrites: boolean;
 }
 
+/**
+ * The daemon did not confirm a fence in time. Transient: the daemon is busy
+ * or still starting, so it asks the person to try again (CAN-10392).
+ */
+class FenceConfirmTimeoutError extends Error {
+  constructor() {
+    super('The fence was not confirmed in time.');
+    this.name = 'FenceConfirmTimeoutError';
+    classifyError(this, 'external.service_unavailable');
+  }
+}
+
 function withTimeout<T>(run: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([
     run,
     new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(
-        () => reject(new Error('The fence was not confirmed in time.')),
-        ms,
-      );
+      timer = setTimeout(() => reject(new FenceConfirmTimeoutError()), ms);
     }),
   ]).finally(() => clearTimeout(timer));
 }
@@ -715,11 +732,22 @@ export function createSplitLockFencePublisher(
       if (entry) entry.count += 1;
       else holds.set(holdKey(fenced), { target: fenced, count: 1 });
       let acked: FenceAck | undefined;
-      try {
-        acked = await fence(fenced);
-      } catch (error) {
-        options.onHoldFailed?.(error);
-        throw error;
+      // A timed-out attempt is sent again on the same counted hold, so no
+      // release goes out between attempts: the daemon's set is not counted,
+      // and a release published after a re-fence would drop the hold.
+      for (let attempt = 1; ; attempt += 1) {
+        try {
+          acked = await fence(fenced);
+          break;
+        } catch (error) {
+          if (
+            error instanceof FenceConfirmTimeoutError &&
+            attempt < MUTATION_FENCE_HOLD_CONFIRM_ATTEMPTS
+          )
+            continue;
+          options.onHoldFailed?.(error);
+          throw error;
+        }
       }
       if (hold !== 'autoDelete' || !acked) return;
       // A revision 1 ack can't name a write this app hasn't counted, so

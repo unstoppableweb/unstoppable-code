@@ -58,6 +58,8 @@ import type {
 } from './types';
 
 export const CANOPY_DEFAULT_SHUTDOWN_TIMEOUT_MS = 5_000;
+/** Shutdown aborts live calls this long before its deadline (CAN-9910). */
+const MAX_SHUTDOWN_ABORT_GRACE_MS = 250;
 const MAX_BUFFERED_STREAM_ITEMS = 1_024;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 type AbortSource = 'caller' | 'deadline' | 'shutdown';
@@ -67,8 +69,8 @@ type Definition =
   | CanopyStreamDefinition;
 type CallOptions = CanopyQueryOptions | CanopyInstructionOptions;
 interface ActiveCall {
+  readonly name: string;
   abort(source: AbortSource): void;
-  settled: Promise<void>;
 }
 interface PreparedCall {
   params: unknown;
@@ -77,7 +79,14 @@ interface PreparedCall {
   readonly abortSource: AbortSource | undefined;
   /** A keyed handler called markDispatched before any abort (CAN-9199 S28). */
   readonly dispatched: boolean;
-  finish(): void;
+  /**
+   * Ends the call. A call whose handler is still `running` (after an abort,
+   * or a stream ended during its setup) stays active until the handler
+   * stops, so a shutdown waits for it. With `releaseAtDeadline`, a deadline
+   * abort, already answered, frees the slot at once instead; the handler is
+   * still reported if it has not stopped by shutdown.
+   */
+  finish(running?: Promise<unknown>, releaseAtDeadline?: boolean): void;
   abort(source: AbortSource): void;
 }
 function hasUnrefTimer(timer: unknown): timer is { unref(): void } {
@@ -293,23 +302,58 @@ export function createCanopyDispatcher(
   const shutdownTimeoutMs =
     options.shutdownTimeoutMs ?? CANOPY_DEFAULT_SHUTDOWN_TIMEOUT_MS;
   const drainOnAbort = options.drainOnAbort ?? new Set<string>();
-  if (!Number.isFinite(shutdownTimeoutMs) || shutdownTimeoutMs < 0)
-    throw new Error('shutdownTimeoutMs must be a non-negative finite number');
+  if (
+    !Number.isFinite(shutdownTimeoutMs) ||
+    shutdownTimeoutMs < 0 ||
+    shutdownTimeoutMs > MAX_TIMER_DELAY_MS
+  )
+    throw new Error(
+      'shutdownTimeoutMs must be a non-negative finite number within the timer limit',
+    );
+  const shutdownAbortGraceMs = Math.min(
+    MAX_SHUTDOWN_ABORT_GRACE_MS,
+    Math.floor(shutdownTimeoutMs / 4),
+  );
 
   let state: CanopyRuntimeState = 'accepting';
   let requestSequence = 0;
   let streamSequence = 0;
   const daemonEpoch = crypto.randomUUID();
   const activeCalls = new Set<ActiveCall>();
+  // Deadline-aborted calls whose handlers are still running: they hold no
+  // slot and no drain, but shutdown still reports them (CAN-9910).
+  const releasedCalls = new Set<ActiveCall>();
   let shutdownPromise: Promise<void> | undefined;
   let resolveShutdown: (() => void) | undefined;
-  let shutdownTimer: ReturnType<typeof setTimeout> | undefined;
-  const finishShutdownIfDrained = (): void => {
-    if (state !== 'closed' || activeCalls.size !== 0 || !resolveShutdown)
-      return;
-    if (shutdownTimer) clearTimeout(shutdownTimer);
+  const shutdownTimers: Array<ReturnType<typeof setTimeout>> = [];
+  let shutdownDeadline: number | undefined;
+  // Handlers still running when shutdown ends are reported, never passed as drained.
+  const resolveShutdownNow = (): void => {
+    if (!resolveShutdown) return;
+    for (const timer of shutdownTimers) clearTimeout(timer);
+    const operations = Array.from(
+      [...activeCalls, ...releasedCalls],
+      (call) => call.name,
+    );
+    if (operations.length > 0)
+      try {
+        options.onShutdownAbandoned?.(operations);
+      } catch {
+        // A failing report must not hold shutdown open.
+      }
+    // Reported once; a closed dispatcher keeps no record of them.
+    releasedCalls.clear();
     resolveShutdown();
     resolveShutdown = undefined;
+  };
+  const finishShutdownIfDrained = (): void => {
+    if (state === 'closed' && activeCalls.size === 0) resolveShutdownNow();
+  };
+  const abandonShutdown = (): void => {
+    if (!resolveShutdown) return;
+    // Reached early by a late settlement too, so no live call misses its abort.
+    for (const call of Array.from(activeCalls)) call.abort('shutdown');
+    resolveShutdownNow();
   };
   const nextCursor = (): CanopyStreamCursor => ({
     daemonEpoch,
@@ -394,12 +438,9 @@ export function createCanopyDispatcher(
     const controller = new AbortController();
     let abortSource: AbortSource | undefined;
     let dispatched = false;
-    let resolveSettled: () => void = () => undefined;
-    const settled = new Promise<void>((resolve) => {
-      resolveSettled = resolve;
-    });
     let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
     const activeCall: ActiveCall = {
+      name,
       abort(source): void {
         if (abortSource) return;
         abortSource = source;
@@ -408,7 +449,6 @@ export function createCanopyDispatcher(
           dispatched ? outcomeUnknownError() : abortError(source, definition),
         );
       },
-      settled,
     };
     const onCallerAbort = (): void => activeCall.abort('caller');
     callOptions.signal?.addEventListener('abort', onCallerAbort, {
@@ -457,12 +497,41 @@ export function createCanopyDispatcher(
       get dispatched(): boolean {
         return dispatched;
       },
-      finish(): void {
+      finish(running?: Promise<unknown>, releaseAtDeadline = false): void {
         if (deadlineTimer) clearTimeout(deadlineTimer);
         callOptions.signal?.removeEventListener('abort', onCallerAbort);
-        activeCalls.delete(activeCall);
-        resolveSettled();
-        finishShutdownIfDrained();
+        // Only a deadline is final here: a caller abort may be an upstream
+        // shutdown (a core cancelling its bundled worker's call), whose
+        // handlers keep the shutdown budget to stop.
+        if (running && releaseAtDeadline && abortSource === 'deadline') {
+          // The caller has its answer and the handler its abort: the call
+          // holds no slot, so a handler ignoring its abort cannot hold a
+          // shutdown drain. Shutdown still reports it while it runs.
+          activeCalls.delete(activeCall);
+          releasedCalls.add(activeCall);
+          const release = (): void => {
+            releasedCalls.delete(activeCall);
+          };
+          void running.then(release, release);
+          finishShutdownIfDrained();
+          return;
+        }
+        const settle = (): void => {
+          // A call settling after the deadline, before its timer ran, is
+          // still reported as abandoned.
+          if (
+            shutdownDeadline !== undefined &&
+            performance.now() >= shutdownDeadline
+          )
+            abandonShutdown();
+          activeCalls.delete(activeCall);
+          finishShutdownIfDrained();
+        };
+        // CAN-9910: the caller may have its answer while the handler (or a
+        // stream's setup) is still running, so the call stays active until
+        // it stops.
+        if (running) void running.then(settle, settle);
+        else settle();
       },
       abort(source: AbortSource): void {
         activeCall.abort(source);
@@ -484,6 +553,9 @@ export function createCanopyDispatcher(
     });
     let call: PreparedCall | undefined;
     let running: Promise<unknown> | undefined;
+    // A handler already settled (a drained abort) is neither waited for nor
+    // reported.
+    let handlerSettled = false;
     try {
       call = prepareCall(name, definition, params, callOptions, rejectAbort);
       const preparedCall = call;
@@ -491,6 +563,10 @@ export function createCanopyDispatcher(
       running = Promise.resolve().then(() =>
         handler(preparedCall.params, preparedCall.context),
       );
+      const markSettled = (): void => {
+        handlerSettled = true;
+      };
+      void running.then(markSettled, markSettled);
       const raw = await Promise.race([running, abortPromise]);
       // The reply can land after the deadline but before its timer runs; a
       // dispatched instruction may have committed, so that is unknown too.
@@ -527,7 +603,7 @@ export function createCanopyDispatcher(
         ? outcomeUnknownError()
         : translated;
     } finally {
-      call?.finish();
+      call?.finish(handlerSettled ? undefined : running, true);
     }
   };
   const query = (
@@ -592,11 +668,17 @@ export function createCanopyDispatcher(
         // Cleanup runs after the terminal frame; a failure must not interrupt draining.
       }
     };
+    // Tracked before the handler runs, so a stream cancelled even during its
+    // setup stays active until the setup settles (CAN-9910); shutdown still
+    // stops waiting at its deadline. Late cleanup runs on resolution.
+    let settleSetup: () => void = () => undefined;
+    const setupSettled = new Promise<void>((resolve) => {
+      settleSetup = resolve;
+    });
     const finish = (): void => {
       if (finished || !callHolder.value) return;
-      // Shutdown remains bounded if adapter setup never settles; late cleanup runs on resolution.
       finished = true;
-      callHolder.value.finish();
+      callHolder.value.finish(setupSettled);
     };
     const listeners = new Set<
       (frame: CanopyStreamFrame<unknown, unknown>) => void
@@ -794,15 +876,15 @@ export function createCanopyDispatcher(
     };
     try {
       if (!handler) throw canopyCapabilityUnavailableError();
-      void Promise.resolve(handler(call.params, call.context, sink)).then(
-        (returnedCleanup) => {
-          cleanup = returnedCleanup;
-          cleanupReady = true;
-          if (terminal) runCleanup();
-        },
-        onHandlerError,
-      );
+      const setup = Promise.resolve(handler(call.params, call.context, sink));
+      void setup.then((returnedCleanup) => {
+        cleanup = returnedCleanup;
+        cleanupReady = true;
+        if (terminal) runCleanup();
+      }, onHandlerError);
+      void setup.then(settleSetup, settleSetup);
     } catch (error) {
+      settleSetup();
       onHandlerError(error);
     }
     await Promise.resolve();
@@ -853,14 +935,17 @@ export function createCanopyDispatcher(
     });
     if (activeCalls.size === 0) finishShutdownIfDrained();
     else {
-      shutdownTimer = setTimeout(() => {
-        const calls = Array.from(activeCalls);
-        for (const call of calls) call.abort('shutdown');
-        void Promise.allSettled(calls.map((call) => call.settled)).then(
-          finishShutdownIfDrained,
-        );
-      }, shutdownTimeoutMs);
-      unrefTimer(shutdownTimer);
+      // One budget (CAN-9910), both timers armed now so a late abort never
+      // earns more time: abort live calls shortly before the deadline so
+      // cooperative handlers can stop, then stop waiting at the deadline.
+      shutdownDeadline = performance.now() + shutdownTimeoutMs;
+      shutdownTimers.push(
+        setTimeout(() => {
+          for (const call of Array.from(activeCalls)) call.abort('shutdown');
+        }, shutdownTimeoutMs - shutdownAbortGraceMs),
+        setTimeout(abandonShutdown, shutdownTimeoutMs),
+      );
+      for (const timer of shutdownTimers) unrefTimer(timer);
     }
     return shutdownPromise;
   };

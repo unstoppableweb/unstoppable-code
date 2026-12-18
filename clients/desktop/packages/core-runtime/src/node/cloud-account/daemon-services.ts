@@ -35,6 +35,7 @@ import {
   type CloudAccountRequestPort,
 } from './request-port';
 import type { RuntimeModule } from '../../kernel/runtime-profile-graph';
+import { createCloudSignInMethodsReader } from './sign-in-methods';
 import type { RuntimeService } from '../../kernel/service-container';
 
 /**
@@ -217,6 +218,13 @@ export function createDaemonCloudAccountServices(
 
   const operations = createCloudAccountModule({
     endpointAuthority,
+    baseUrl: cloud?.baseUrl ?? null,
+    // Credential-free: the raw fetch, never the account's request port.
+    signInMethods: createCloudSignInMethodsReader(
+      cloud?.baseUrl ?? null,
+      fetcher,
+      requestLifetime.signal,
+    ),
     authority,
     refresher,
     probe,

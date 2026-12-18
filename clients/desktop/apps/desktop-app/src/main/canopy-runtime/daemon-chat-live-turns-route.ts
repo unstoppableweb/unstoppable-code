@@ -127,15 +127,13 @@ export function routeChatLiveTurnInstructions(
   options: ChatLiveTurnRouteOptions = {},
 ): Partial<Pick<Handlers, LiveTurnInstructionName>> {
   const routed: Partial<Pick<Handlers, LiveTurnInstructionName>> = {};
-  for (const name of [
-    'core.chat.queue.entry.force',
-    'core.chat.inputDelivery.action',
-    'core.chat.question.respond',
-  ] as const) {
+  // Callers name each operation they can by its literal, so the census
+  // proves the send (CAN-7837).
+  function installLiveTurnInstruction(name: LiveTurnInstructionName): void {
     const handler = inProcess[name] as
       | ((params: unknown, context: CanopyHandlerContext) => Promise<unknown>)
       | undefined;
-    if (!handler) continue;
+    if (!handler) return;
     routed[name] = (async (
       params: {
         scope?: { workspaceId: string; worktreeId: string };
@@ -187,6 +185,12 @@ export function routeChatLiveTurnInstructions(
         : write();
     }) as never;
   }
+  installLiveTurnInstruction('core.chat.queue.entry.force');
+  for (const name of [
+    'core.chat.inputDelivery.action',
+    'core.chat.question.respond',
+  ] as const)
+    installLiveTurnInstruction(name);
   return routed;
 }
 

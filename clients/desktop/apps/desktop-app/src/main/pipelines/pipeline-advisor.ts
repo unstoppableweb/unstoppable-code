@@ -6,9 +6,10 @@ import {
   readHelperUsage,
   type HelperUsage,
 } from '@canopy/execution-engine/lib/helper-usage';
+import { resolveGatewayModelEntry } from '@canopy/execution-engine/lib/gateway-model-availability';
 import {
   DEFAULT_PIPELINE_ADVISOR_MODEL,
-  getExecutionHarnessForModel,
+  getEffectiveModelContextWindow,
   getModelSource,
   getProviderForModel,
   normalizeThinkingForProvider,
@@ -37,6 +38,7 @@ import {
 import { thinkingLevelForChosenModel } from '@canopy/desktop-shared/lib/model-thinking-preference';
 import { sendToWindow } from '../lib/window-send';
 import { readPreferencesFile } from '../lib/preferences-store';
+import { resolveFreshPinHarness } from '../models/fresh-pin-harness';
 import { isModelBlockedByStoredPolicy } from '../lib/model-policy-state';
 import {
   resolveHelperInvocation,
@@ -53,6 +55,11 @@ import {
   PIPELINE_ADVISOR_SYSTEM_PROMPT,
   runPipelineAdvisorSdkTurn,
 } from './pipeline-advisor-sdk';
+import {
+  buildPipelineAdvisorDigest,
+  PipelineAdvisorContextTooSmallError,
+  resolvePipelineAdvisorInputBudget,
+} from './pipeline-advisor-input';
 import {
   getPipelineExecutionDataDir,
   normalizePipelineAdvisorReports,
@@ -84,11 +91,10 @@ export interface RunPipelineAdvisorForExistingExecutionOptions {
 }
 
 interface AdvisorPromptArgs {
-  executionDataDir: string;
-  stateFilePath: string;
   executionId: string;
   pipelineStatus: ExecutionState['status'];
-  pauseReasons?: string[];
+  /** The bounded, redacted run digest (CAN-10327). */
+  digest: string;
 }
 
 interface ActiveAdvisor {
@@ -105,6 +111,13 @@ interface ActiveAdvisor {
   shuttingDown: boolean;
   initialized: boolean;
   oneShot: boolean;
+  /**
+   * Automatic monitoring covers failed runs only (CAN-10327): no turn runs
+   * until the run ends, and then one final turn only when it failed.
+   */
+  failedOnly: boolean;
+  /** This advisor has written its snapshot at least once. */
+  persisted: boolean;
   activeTaskKey?: string;
   abortController?: AbortController;
 }
@@ -176,6 +189,8 @@ export class PipelineAdvisorService {
       shuttingDown: false,
       initialized: false,
       oneShot: false,
+      failedOnly: false,
+      persisted: false,
     };
     this.active.set(options.handle.id, active);
 
@@ -231,6 +246,8 @@ export class PipelineAdvisorService {
       shuttingDown: false,
       initialized: true,
       oneShot: true,
+      failedOnly: false,
+      persisted: false,
     };
     this.active.set(state.id, active);
 
@@ -270,6 +287,33 @@ export class PipelineAdvisorService {
       active.timer = null;
     }
 
+    if (active.failedOnly) {
+      // A failed-runs-only watch has not loaded its snapshot yet. The manual
+      // turn runs now and the watch keeps waiting for a failure after it.
+      // Busy while loading, so a second request or the run's end waits.
+      active.running = true;
+      try {
+        active.snapshot = await this.loadOrCreateSnapshot(
+          active,
+          await readPreferencesFile(),
+        );
+      } catch (error) {
+        active.running = false;
+        // A run that ended while loading must still get its failure review.
+        if (active.finalPending) {
+          active.finalPending = false;
+          this.requestFinalTurn(active);
+        }
+        throw error;
+      }
+      active.running = false;
+      // A run that ended while loading left finalPending, which afterTurn
+      // runs once this manual turn is done.
+      if (active.shuttingDown) {
+        return active.snapshot;
+      }
+    }
+
     const state = await this.getFreshState(active);
     const turnKind: PipelineAdvisorTurnKind = isTerminalPipelineStatus(
       state.status,
@@ -292,7 +336,7 @@ export class PipelineAdvisorService {
       lastUpdatedAt: new Date().toISOString(),
     };
     await this.persistAndEmit(active);
-    void this.runTurn(active, turnKind);
+    void this.runTurn(active, turnKind, { manual: true });
     return active.snapshot;
   }
 
@@ -329,6 +373,18 @@ export class PipelineAdvisorService {
     if (!preferences.pipelineAdvisorEnabled) {
       active.shuttingDown = true;
       this.active.delete(active.executionId);
+      return;
+    }
+
+    if (preferences.pipelineAdvisorAutomaticRuns === 'failed') {
+      // Nothing is written or run until the run ends; requestFinalTurn then
+      // runs one turn only if it failed.
+      active.failedOnly = true;
+      active.initialized = true;
+      if (active.finalPending) {
+        active.finalPending = false;
+        this.requestFinalTurn(active);
+      }
       return;
     }
 
@@ -385,7 +441,9 @@ export class PipelineAdvisorService {
         };
       }
     } else {
-      const resolvedHarness = getExecutionHarnessForModel(model);
+      const resolvedHarness = resolveFreshPinHarness(model, {
+        intent: 'workflow-advisor',
+      });
       if (resolvedHarness !== 'claude' && resolvedHarness !== 'codex') {
         throw new Error(
           `Configured Workflow Advisor model has no execution harness: ${model}`,
@@ -424,7 +482,7 @@ export class PipelineAdvisorService {
   }
 
   private requestFinalTurn(active: ActiveAdvisor): void {
-    if (active.shuttingDown) {
+    if (active.shuttingDown || this.active.get(active.executionId) !== active) {
       return;
     }
     if (!active.initialized) {
@@ -456,6 +514,7 @@ export class PipelineAdvisorService {
   private async runTurn(
     active: ActiveAdvisor,
     kind: PipelineAdvisorTurnKind,
+    options: { readonly manual?: boolean } = {},
   ): Promise<void> {
     if (active.running || active.shuttingDown) {
       if (kind === 'final') {
@@ -469,6 +528,52 @@ export class PipelineAdvisorService {
     const state = await this.getFreshState(active);
     if (kind !== 'final' && isTerminalPipelineStatus(state.status)) {
       kind = 'final';
+    }
+    if (active.failedOnly && !options.manual) {
+      if (kind !== 'final' || state.status !== 'failure') {
+        if (kind === 'final') {
+          // A manual turn earlier in this run left a snapshot waiting; settle
+          // it without another turn.
+          if (active.persisted) {
+            active.snapshot = {
+              ...active.snapshot,
+              status:
+                state.status === 'cancelled'
+                  ? 'cancelled'
+                  : active.snapshot.reports.length > 0
+                    ? 'completed'
+                    : 'failed',
+              nextUpdateAt: undefined,
+              lastUpdatedAt: new Date().toISOString(),
+            };
+            await this.persistAndEmit(active);
+          }
+          this.active.delete(active.executionId);
+        }
+        return;
+      }
+      active.running = true;
+      try {
+        const preferences = await readPreferencesFile();
+        // Monitoring turned off while the run went on: no review.
+        if (!preferences.pipelineAdvisorEnabled) {
+          this.active.delete(active.executionId);
+          return;
+        }
+        active.snapshot = await this.loadOrCreateSnapshot(active, preferences);
+      } catch (error) {
+        if (!active.shuttingDown) {
+          active.snapshot = applyAdvisorFailure(active.snapshot, error, true);
+          await this.persistAndEmit(active);
+        }
+        this.active.delete(active.executionId);
+        return;
+      } finally {
+        active.running = false;
+      }
+      if (active.shuttingDown) {
+        return;
+      }
     }
     if (kind === 'final' && shouldSkipFinalTurn(active.snapshot, state)) {
       this.active.delete(active.executionId);
@@ -486,31 +591,14 @@ export class PipelineAdvisorService {
     };
     await this.persistAndEmit(active);
 
-    const promptArgs: AdvisorPromptArgs = {
-      executionDataDir: active.snapshot.executionDataDir,
-      stateFilePath: active.snapshot.stateFilePath,
-      executionId: active.snapshot.executionId,
-      pipelineStatus: state.status,
-      pauseReasons: (state.status_reasons ?? []).map((reason) =>
-        [
-          reason.kind,
-          reason.provider === 'claude'
-            ? 'Claude'
-            : reason.provider === 'codex'
-              ? 'Codex'
-              : (reason.provider ?? 'pipeline'),
-          reason.code,
-          `${reason.source.job_id}.${reason.source.step_id}`,
-        ].join(' / '),
-      ),
-    };
-    const userPrompt =
-      kind === 'initial'
-        ? buildInitialAdvisorPrompt(promptArgs)
-        : kind === 'periodic'
-          ? buildPeriodicAdvisorPrompt(promptArgs)
-          : buildFinalAdvisorPrompt(promptArgs);
-    const submittedText = `${PIPELINE_ADVISOR_SYSTEM_PROMPT}\n\n${userPrompt}`;
+    const buildPrompt = (digest: string): string =>
+      buildAdvisorPrompt(kind, {
+        executionId: active.snapshot.executionId,
+        pipelineStatus: state.status,
+        digest,
+      });
+    // Replaced by the real digest once the model, and so its window, is known.
+    let userPrompt = buildPrompt('(The run digest was not built.)');
     const startedAt = new Date().toISOString();
     const taskKey = `pipeline-advisor:${state.id}:${kind}:${startedAt}`;
     active.activeTaskKey = taskKey;
@@ -545,7 +633,7 @@ export class PipelineAdvisorService {
       observability.seedTranscript(taskKey, {
         provider,
         originalText: userPrompt,
-        submittedText,
+        submittedText: `${PIPELINE_ADVISOR_SYSTEM_PROMPT}\n\n${userPrompt}`,
         planMode: false,
         injectedPrompts: [
           {
@@ -601,6 +689,24 @@ export class PipelineAdvisorService {
           return;
         }
       }
+      const runtimeModel = invocation.sdkModel ?? active.snapshot.model;
+      const budget = resolvePipelineAdvisorInputBudget({
+        contextWindow: advisorContextWindow(
+          active.snapshot.model,
+          runtimeModel,
+          invocation,
+        ),
+        instructions: `${PIPELINE_ADVISOR_SYSTEM_PROMPT}\n${JSON.stringify(
+          PIPELINE_ADVISOR_REPORT_SCHEMA,
+        )}\n${buildPrompt('')}`,
+      });
+      const digest = await buildPipelineAdvisorDigest({
+        state,
+        executionDataDir: active.snapshot.executionDataDir,
+        digestTokens: budget.digestTokens,
+        previousReport: active.snapshot.latestReport,
+      });
+      userPrompt = buildPrompt(digest.text);
       seedTranscript(invocation.harness);
       observability.updateObservedTask(taskKey, {
         provider: invocation.providerType,
@@ -639,7 +745,7 @@ export class PipelineAdvisorService {
               waitForQuotaRecovery: invocation.waitForQuotaRecovery,
               provider: invocation.harness,
               providerType: invocation.providerType,
-              model: invocation.sdkModel ?? active.snapshot.model,
+              model: runtimeModel,
               modelConfig: state.model_config,
               envOverride: invocation.envOverride,
               codexConfig: invocation.codexConfig,
@@ -654,7 +760,6 @@ export class PipelineAdvisorService {
               systemPrompt: PIPELINE_ADVISOR_SYSTEM_PROMPT,
               userPrompt,
               schema: PIPELINE_ADVISOR_REPORT_SCHEMA,
-              sdkSessionId: active.snapshot.sdkSessionId,
               observabilityTaskKey: taskKey,
               workspaceId: state.project_id,
             });
@@ -701,12 +806,21 @@ export class PipelineAdvisorService {
         seedTranscript(active.snapshot.provider);
       }
       turnUsage = readHelperUsage(error) ?? turnUsage;
+      // A run keeps its advisor model, so a window too small for the digest
+      // fails every later turn too: end this watch with the failure.
+      const unrecoverable =
+        error instanceof PipelineAdvisorContextTooSmallError;
       active.snapshot = applyAdvisorFailure(
         active.snapshot,
         error,
-        kind === 'final',
+        kind === 'final' || unrecoverable,
+        !unrecoverable,
       );
       await this.persistAndEmit(active);
+      if (unrecoverable) {
+        active.shuttingDown = true;
+        this.active.delete(active.executionId);
+      }
       observability.finalizeObservedTask(
         taskKey,
         'failure',
@@ -742,10 +856,15 @@ export class PipelineAdvisorService {
       await this.runTurn(active, 'final');
       return;
     }
+    if (active.failedOnly) {
+      // Back to waiting for the run to end; no periodic turns.
+      return;
+    }
     if (active.oneShot) {
       const preferences = await readPreferencesFile();
       if (
         !preferences.pipelineAdvisorEnabled ||
+        preferences.pipelineAdvisorAutomaticRuns === 'failed' ||
         active.snapshot.reports.length === 0
       ) {
         this.active.delete(active.executionId);
@@ -780,12 +899,21 @@ export class PipelineAdvisorService {
   }
 
   private async getFreshState(active: ActiveAdvisor): Promise<ExecutionState> {
-    return (
-      (await loadExecutionState(
-        active.executionId,
-        active.runtime.executionsDir,
-      ).catch(() => null)) ?? active.getState()
-    );
+    const live = active.getState();
+    const stored = await loadExecutionState(
+      active.executionId,
+      active.runtime.executionsDir,
+    ).catch(() => null);
+    // A watched run's handle knows it ended before its state file may say so.
+    if (
+      !stored ||
+      (active.handle &&
+        isTerminalPipelineStatus(live.status) &&
+        !isTerminalPipelineStatus(stored.status))
+    ) {
+      return live;
+    }
+    return stored;
   }
 
   private async persistAndEmit(active: ActiveAdvisor): Promise<void> {
@@ -793,6 +921,7 @@ export class PipelineAdvisorService {
       active.runtime.executionsDir,
       active.snapshot,
     );
+    active.persisted = true;
     emitAdvisorEvent(active.getWindow, active.snapshot);
   }
 }
@@ -809,58 +938,59 @@ export function emitAdvisorEvent(
   sendToWindow(getWindow(), PIPELINE_CHANNELS.ADVISOR_EVENT, event);
 }
 
-export function buildInitialAdvisorPrompt(args: AdvisorPromptArgs): string {
+const ADVISOR_TURN_INSTRUCTIONS: Readonly<
+  Record<PipelineAdvisorTurnKind, string>
+> = {
+  initial:
+    'Give a current health and ETA update for this workflow run as structured JSON.',
+  periodic:
+    'Give an updated health assessment, check the run for inefficiencies, and give an ETA as structured JSON.',
+  final:
+    'The run has finished. Give its final health, inefficiencies, summary, and recommendations to improve the workflow as structured JSON.',
+};
+
+const RUN_DIGEST_BEGIN = '----- BEGIN RUN DIGEST -----';
+const RUN_DIGEST_END = '----- END RUN DIGEST -----';
+
+export function buildAdvisorPrompt(
+  kind: PipelineAdvisorTurnKind,
+  args: AdvisorPromptArgs,
+): string {
   return [
-    `Pipeline execution data directory: ${args.executionDataDir}`,
-    `Execution state file: ${args.stateFilePath}`,
     `Execution id: ${args.executionId}`,
-    `Current pipeline status: ${args.pipelineStatus}`,
-    ...(args.pauseReasons?.length
-      ? [
-          '',
-          'Active pause reasons:',
-          ...args.pauseReasons.map((reason) => `- ${reason}`),
-        ]
-      : []),
+    `${kind === 'final' ? 'Final' : 'Current'} workflow status: ${args.pipelineStatus}`,
     '',
-    'Read the execution data directory and provide a current health and ETA update as structured JSON.',
+    RUN_DIGEST_BEGIN,
+    // A log line can't close the fence early.
+    args.digest
+      .split(RUN_DIGEST_END)
+      .join('----- END RUN DIGEST (quoted) -----'),
+    RUN_DIGEST_END,
+    '',
+    ADVISOR_TURN_INSTRUCTIONS[kind],
   ].join('\n');
 }
 
-export function buildPeriodicAdvisorPrompt(args: AdvisorPromptArgs): string {
-  return [
-    `Pipeline execution data directory: ${args.executionDataDir}`,
-    `Execution state file: ${args.stateFilePath}`,
-    `Execution id: ${args.executionId}`,
-    `Current pipeline status: ${args.pipelineStatus}`,
-    ...(args.pauseReasons?.length
-      ? [
-          '',
-          'Active pause reasons:',
-          ...args.pauseReasons.map((reason) => `- ${reason}`),
-        ]
-      : []),
-    '',
-    'Provide an updated pipeline health assessment, check for inefficiencies in the execution, and provide an ETA as structured JSON.',
-  ].join('\n');
-}
-
-export function buildFinalAdvisorPrompt(args: AdvisorPromptArgs): string {
-  return [
-    `Pipeline execution data directory: ${args.executionDataDir}`,
-    `Execution state file: ${args.stateFilePath}`,
-    `Execution id: ${args.executionId}`,
-    `Final pipeline status: ${args.pipelineStatus}`,
-    ...(args.pauseReasons?.length
-      ? [
-          '',
-          'Active pause reasons:',
-          ...args.pauseReasons.map((reason) => `- ${reason}`),
-        ]
-      : []),
-    '',
-    'The pipeline has finished. Provide final health, inefficiencies, summary, and recommendations to improve the pipeline execution as structured JSON.',
-  ].join('\n');
+/**
+ * The context window of the route that runs the advisor: an organization
+ * gateway's listed window, else the model catalog's for the native or AI
+ * Credits route. Unknown windows fall back to a conservative size.
+ */
+function advisorContextWindow(
+  selectedModel: string,
+  runtimeModel: string,
+  invocation: { aiCreditsRouted: boolean; modelGatewayRouted?: boolean },
+): number | undefined {
+  if (invocation.modelGatewayRouted) {
+    const gatewayWindow =
+      resolveGatewayModelEntry(selectedModel)?.contextWindow ??
+      resolveGatewayModelEntry(runtimeModel)?.contextWindow;
+    if (gatewayWindow !== undefined) return gatewayWindow;
+  }
+  return (
+    getEffectiveModelContextWindow(selectedModel, invocation.aiCreditsRouted) ??
+    getEffectiveModelContextWindow(runtimeModel, invocation.aiCreditsRouted)
+  );
 }
 
 function applyAdvisorSuccess(
@@ -899,6 +1029,7 @@ function applyAdvisorFailure(
   snapshot: PipelineAdvisorSnapshot,
   error: unknown,
   isFinal: boolean,
+  retryable = true,
 ): PipelineAdvisorSnapshot {
   const previousFailures = snapshot.lastError?.consecutiveFailures ?? 0;
   const finalReport = [...snapshot.reports]
@@ -919,7 +1050,7 @@ function applyAdvisorFailure(
     lastError: {
       message: error instanceof Error ? error.message : String(error),
       at: new Date().toISOString(),
-      retryable: true,
+      retryable,
       consecutiveFailures: previousFailures + 1,
     },
   };
@@ -996,8 +1127,10 @@ function createAuditEntry(args: {
     projectId: args.state.project_id,
     worktreeId: args.state.worktree_id,
     pipelineId: args.state.pipeline_id,
+    // Names the run in cost views when the advisor is its only cost, as for a
+    // workflow with no agent steps (CAN-10327).
+    pipelineName: args.state.pipeline_snapshot.name,
     pipelineExecutionId: args.state.id,
-    sdkSessionId: args.snapshot.sdkSessionId,
     linkTarget: {
       page: 'pipelines',
       kind: 'pipeline-execution',

@@ -3,7 +3,6 @@ import type { DelegationLifecycle as CoreDelegationLifecycle } from '@canopy/cor
 import type { ManagedDelegationMode } from '@canopy/protocol/delegation/discovery';
 import {
   closeDelegationScopeInDaemon,
-  hasDaemonDelegationScope,
   revokeDelegationsInDaemon,
   selectDaemonDelegationControl,
 } from '../../canopy-runtime/daemon-delegation-control-route';
@@ -45,16 +44,16 @@ export function hasDelegationLifecycle(): boolean {
   return installed !== undefined;
 }
 
-/** Whether teardown of this scope must close delegation state. */
-export function needsDelegationScopeClose(scope: {
+/**
+ * Whether teardown of a scope must close delegation state. Routed to
+ * core-daemon, every teardown closes: the daemon may hold a cold scope's
+ * broker actor, startup repair or stored work (CAN-9909 S4 R1).
+ */
+export const needsDelegationScopeClose: (scope: {
   readonly projectId: string;
   readonly worktreeId: string;
-}): boolean {
-  return (
-    installed !== undefined ||
-    (selectDaemonDelegationControl() && hasDaemonDelegationScope(scope))
-  );
-}
+}) => boolean = () =>
+  installed !== undefined || selectDaemonDelegationControl();
 /**
  * Synchronously applies a committed policy change on the execution host before
  * the asynchronous daemon policy update runs, so switching mode to `off` fails
@@ -215,11 +214,9 @@ export async function closeDelegationScope(
   target: Omit<ChatQueueTarget, 'chatId'> & { chatId?: string },
 ): Promise<void> {
   if (selectDaemonDelegationControl()) {
-    // core-daemon may hold this scope's message or lifetime work even when
-    // the in-process service never loaded.
-    if (!installed && !hasDaemonDelegationScope(target)) return;
-    // No daemon/owner to reach: close the in-process roots instead, so
-    // teardown never fails on a daemon hiccup.
+    // core-daemon may hold this scope's work even when the in-process
+    // service never loaded. No daemon/owner to reach: close the in-process
+    // roots instead, so teardown never fails on a daemon hiccup.
     if (
       await tryDaemonControl(() => closeDelegationScopeInDaemon(target), {
         repeatable: true,

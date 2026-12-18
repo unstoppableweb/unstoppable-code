@@ -5,8 +5,7 @@ import type {
   ArchiveChatGetResult,
 } from '@canopy/protocol/canopy-core';
 import { KeyedOutcomes } from '@canopy/core-runtime/node/operations/keyed-outcomes';
-import { sanitizePersistedChatMessages } from '@canopy/agent-transcript/lib/message-sanitization';
-import { serializeLegacyChatHistoryMessage } from '@canopy/desktop-shared/lib/chat-history-serialization';
+import { archivedChatPage } from '@canopy/desktop-shared/lib/chat-history-serialization';
 import type {
   ArchivedContainerSummary,
   PersistedChatTab,
@@ -160,16 +159,11 @@ export function createCoreArchiveAdapter(
             'core.archive.chat.notFound',
             `Archived chat ${params.chatId} was not found.`,
           );
-        const messages = sanitizePersistedChatMessages(tab.messages);
         return {
           workspaceId: params.workspaceId,
           archiveId: params.archiveId,
           chatId: params.chatId,
-          title: tab.title ?? null,
-          totalMessages: messages.length,
-          messages: messages
-            .slice(-params.limit)
-            .map(serializeLegacyChatHistoryMessage),
+          ...archivedChatPage(tab, params.limit),
         };
       },
     },
@@ -204,7 +198,8 @@ export function createCoreArchiveAdapter(
       },
     },
   };
-  // CAN-4098: the desktop host's list is routed to the daemon where selected.
+  // CAN-4098, CAN-9908: the desktop host's list and chat reads are routed to
+  // the daemon where selected.
   return host === desktopArchiveHost
     ? withDaemonArchiveListRead(adapter)
     : adapter;

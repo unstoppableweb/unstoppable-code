@@ -18,7 +18,10 @@ import { parseShareableGitHubSource } from '@canopy/plugin-interop/github-repo';
 // ---------------------------------------------------------------------------
 
 import { BRAND } from '@canopy/brand/current';
-import { OFFICIAL_CODEX_MARKETPLACE_IDS } from '@canopy/protocol/plugins';
+import {
+  BUILTIN_PLUGIN_MARKETPLACE_ID,
+  OFFICIAL_CODEX_MARKETPLACE_IDS,
+} from '@canopy/protocol/plugins';
 import type { MarketplaceInfo, PluginInfo } from './types/plugins';
 import {
   buildShareablePluginRef,
@@ -327,6 +330,32 @@ export function marketplacePluginKeys(
       ? []
       : [pluginKey('github', repository, name)]),
   ]);
+}
+
+/**
+ * How the plugin index records a plugin a share named (CAN-9968): by where
+ * the ref says it is and its name, never its address, which the marketplace
+ * can change. None for a skill, or a ref that names no repository.
+ */
+export function sharedPluginKey(ref: ShareablePluginRef): string | undefined {
+  if (ref.type === 'skill') return undefined;
+  if (ref.type === 'codex_plugin')
+    return pluginKey('marketplace', ref.marketplace.id, ref.plugin_name);
+  if (ref.marketplace.type === 'builtin')
+    return pluginKey(
+      'marketplace',
+      BUILTIN_PLUGIN_MARKETPLACE_ID,
+      ref.plugin_name,
+    );
+  try {
+    return pluginKey(
+      'github',
+      normalizeGitHubRepoRef(ref.marketplace.repo),
+      ref.plugin_name,
+    );
+  } catch {
+    return undefined;
+  }
 }
 
 /**

@@ -10,10 +10,8 @@ import {
   type OperationRecord,
 } from '@canopy/protocol/canopy-core';
 import { validateId } from '../identifiers';
-import {
-  OperationLedgerRefusedError,
-  type OperationReceiptInput,
-} from '../operations/ledger';
+import { OperationLedgerRefusedError } from '../operations/ledger/errors';
+import type { OperationReceiptInput } from '../operations/ledger/ledger';
 import {
   OperationCancelRefusedError,
   type OperationRecovery,

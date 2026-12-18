@@ -117,6 +117,8 @@ export interface CanopyClientQueryOptions {
   readonly headers?: Readonly<Record<string, string>>;
 }
 export interface CanopyClientInstructionOptions {
+  /** Local dispatch marker, invoked at transport handoff after pre-write checks. */
+  readonly markDispatched?: () => void;
   readonly metadata?: CanopyRequestMetadata;
   readonly signal?: AbortSignal;
   /** As {@link CanopyClientQueryOptions.execution}. */

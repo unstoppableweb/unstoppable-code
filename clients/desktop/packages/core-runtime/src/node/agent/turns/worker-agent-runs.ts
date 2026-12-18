@@ -76,9 +76,11 @@ export function createWorkerAgentRunHandlers(options: {
 
 /** Applies one control to a turn run this worker serves (CAN-9115). */
 export interface TurnControlWorker {
+  /** `markDispatched` once the control has left this process (CAN-9909 S2b-ii). */
   control(
     params: WorkerAgentTurnControlParams,
     signal: AbortSignal,
+    markDispatched?: () => void,
   ): Promise<WorkerAgentTurnControlResult>;
   /** Absent, every steer is refused as unavailable (CAN-9909 S1). */
   steer?(
@@ -164,7 +166,11 @@ export function createWorkerAgentTurnControlHandlers(options: {
           : Promise.reject(steeringUnavailableError()),
       'worker.agent.turn.control': (params, context) =>
         controls.run(context, params, () =>
-          options.controls.control(params, context.signal),
+          options.controls.control(
+            params,
+            context.signal,
+            context.markDispatched,
+          ),
         ),
     },
   };

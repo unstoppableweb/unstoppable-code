@@ -43,6 +43,11 @@ import {
   isStorageOutcomeUnknownError,
   StorageOutcomeUnknownError,
 } from '../../storage/outcome-unknown';
+import type {
+  ImportReceipt,
+  PendingImport,
+  PendingImportStore,
+} from './share/inspect-import';
 
 const DEFAULT_LOCK_TIMEOUT_MS = 5_000;
 const DEFAULT_LOCK_STALE_MS = 30_000;
@@ -2533,6 +2538,208 @@ export function createBotChatMemorySessionStore(
         const current = await load();
         if (!current.some((stored) => stored.chatId === chatId)) return;
         await save(current.filter((stored) => stored.chatId !== chatId));
+      }),
+  };
+}
+
+/** Installs the whole file atomically and durably, with the given mode. */
+export type PendingImportStoreWriter = (
+  filePath: string,
+  data: string,
+  options: { readonly mode: number },
+) => Promise<void>;
+
+export interface FilePendingImportStoreDependencies {
+  /** `bot-imports-pending.json`, resolved on every read and write. */
+  readonly filePath: () => string;
+  readonly writeAtomically: PendingImportStoreWriter;
+  readonly now?: () => number;
+}
+
+/**
+ * A record this version can't read is dropped: the next Add starts over.
+ * Rule W′: a record from before the content baseline (it carries only the
+ * per-process `instructionsRevision`) resumes with no baseline, so the next
+ * Add reads one now and writes the shared instructions; it never skips them.
+ */
+function readPendingImport(value: unknown): PendingImport | null {
+  if (!isRecord(value)) return null;
+  const {
+    importKey,
+    attempt,
+    contentHash,
+    accountDigest,
+    botId,
+    provenanceChecked,
+    instructionsBaseline = null,
+    instructionsSaved,
+  } = value;
+  if (
+    typeof importKey !== 'string' ||
+    typeof attempt !== 'number' ||
+    !Number.isInteger(attempt) ||
+    attempt < 1 ||
+    typeof contentHash !== 'string' ||
+    typeof accountDigest !== 'string' ||
+    typeof provenanceChecked !== 'boolean' ||
+    (instructionsBaseline !== null &&
+      typeof instructionsBaseline !== 'string') ||
+    typeof instructionsSaved !== 'boolean' ||
+    (botId !== null && (typeof botId !== 'string' || !isBotId(botId)))
+  )
+    return null;
+  return {
+    importKey,
+    attempt,
+    contentHash,
+    accountDigest,
+    botId,
+    provenanceChecked,
+    instructionsBaseline,
+    instructionsSaved,
+  };
+}
+
+/**
+ * CAN-9652 Rule R: receipts are kept seven days, at most the newest 256, the
+ * same bounds as the Bot registry's own create receipts. A lost reply is
+ * replayed by its caller within seconds or minutes; a week of Adds is far
+ * fewer than 256.
+ */
+const IMPORT_RECEIPT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_IMPORT_RECEIPTS = 256;
+
+interface StoredImportReceipt extends ImportReceipt {
+  readonly finishedAt: string;
+}
+
+interface PendingImportFile {
+  readonly imports: Record<string, PendingImport>;
+  /** By request key; a Map, so no key reaches an object prototype. */
+  readonly receipts: Map<string, StoredImportReceipt>;
+}
+
+function readImportReceipt(value: unknown): StoredImportReceipt | null {
+  if (!isRecord(value)) return null;
+  const { botId, accountDigest, shareKey, finishedAt } = value;
+  if (
+    typeof botId !== 'string' ||
+    !isBotId(botId) ||
+    typeof accountDigest !== 'string' ||
+    typeof shareKey !== 'string' ||
+    typeof finishedAt !== 'string' ||
+    Number.isNaN(Date.parse(finishedAt))
+  )
+    return null;
+  return { botId, accountDigest, shareKey, finishedAt };
+}
+
+/** Rule R: drops receipts past their age, then all but the newest 256. */
+function liveImportReceipts(
+  receipts: ReadonlyMap<string, StoredImportReceipt>,
+  now: number,
+): Map<string, StoredImportReceipt> {
+  return new Map(
+    [...receipts]
+      .filter(
+        ([, receipt]) =>
+          now - Date.parse(receipt.finishedAt) < IMPORT_RECEIPT_MAX_AGE_MS,
+      )
+      .sort(
+        ([, a], [, b]) => Date.parse(b.finishedAt) - Date.parse(a.finishedAt),
+      )
+      .slice(0, MAX_IMPORT_RECEIPTS),
+  );
+}
+
+/**
+ * The file store behind shared Bot imports (`bot-imports-pending.json`):
+ * owner-only, one writer per store, each change reading, editing and
+ * installing the whole file in turn.
+ */
+export function createFilePendingImportStore({
+  filePath,
+  writeAtomically,
+  now = Date.now,
+}: FilePendingImportStoreDependencies): PendingImportStore {
+  const readFileState = async (): Promise<PendingImportFile> => {
+    let raw: unknown;
+    try {
+      raw = JSON.parse(await readFile(filePath(), 'utf8'));
+    } catch (error) {
+      if (lockErrorCode(error) === 'ENOENT')
+        return { imports: {}, receipts: new Map() };
+      // An unreadable file must not block every later Add. The file is
+      // written atomically, so only outside damage makes it unparsable.
+      if (error instanceof SyntaxError)
+        return { imports: {}, receipts: new Map() };
+      throw error;
+    }
+    const imports: Record<string, PendingImport> = {};
+    const receipts = new Map<string, StoredImportReceipt>();
+    if (isRecord(raw) && isRecord(raw.imports))
+      for (const [shareKey, value] of Object.entries(raw.imports)) {
+        const pending = readPendingImport(value);
+        if (pending !== null) imports[shareKey] = pending;
+      }
+    if (isRecord(raw) && isRecord(raw.receipts))
+      for (const [requestKey, value] of Object.entries(raw.receipts)) {
+        const receipt = readImportReceipt(value);
+        if (receipt !== null) receipts.set(requestKey, receipt);
+      }
+    return { imports, receipts: liveImportReceipts(receipts, now()) };
+  };
+
+  let writes: Promise<unknown> = Promise.resolve();
+  const change = (edit: (file: PendingImportFile) => void): Promise<void> => {
+    const run = async (): Promise<void> => {
+      const file = await readFileState();
+      edit(file);
+      await writeAtomically(
+        filePath(),
+        `${JSON.stringify(
+          {
+            version: 1,
+            imports: file.imports,
+            receipts: Object.fromEntries(
+              liveImportReceipts(file.receipts, now()),
+            ),
+          },
+          null,
+          2,
+        )}\n`,
+        // Owner-only, as storage-ownership.yaml declares for this store.
+        { mode: 0o600 },
+      );
+    };
+    const next = writes.then(run, run);
+    writes = next.catch(() => undefined);
+    return next;
+  };
+
+  return {
+    get: async (shareKey) => (await readFileState()).imports[shareKey] ?? null,
+    put: (shareKey, pending) =>
+      change(({ imports }) => {
+        imports[shareKey] = pending;
+      }),
+    remove: (shareKey) =>
+      change(({ imports }) => {
+        delete imports[shareKey];
+      }),
+    receipt: async (requestKey) => {
+      const receipt = (await readFileState()).receipts.get(requestKey);
+      if (receipt === undefined) return null;
+      const { botId, accountDigest, shareKey } = receipt;
+      return { botId, accountDigest, shareKey };
+    },
+    finish: (shareKey, requestKey, receipt) =>
+      change(({ imports, receipts }) => {
+        delete imports[shareKey];
+        receipts.set(requestKey, {
+          ...receipt,
+          finishedAt: new Date(now()).toISOString(),
+        });
       }),
   };
 }

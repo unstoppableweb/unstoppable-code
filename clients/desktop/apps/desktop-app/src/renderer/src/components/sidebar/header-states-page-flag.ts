@@ -9,7 +9,7 @@ export const HEADER_STATES_PAGE_STORAGE_KEY = 'canopy.dev.headerStatesPage';
  *
  *   localStorage.setItem('canopy.dev.headerStatesPage', '1')
  *
- * Packaged builds never show it. Mirrors `desktop-sidebar-shadow-flag.ts`.
+ * Packaged builds never show it.
  */
 export function isHeaderStatesPageEnabled(): boolean {
   if (__CANOPY_E2E__) return true;

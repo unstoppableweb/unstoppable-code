@@ -313,18 +313,25 @@ function taskMetrics(scenario, metrics) {
 /**
  * Journey milestones and phase durations a scenario measured itself, such as
  * J7 and the code-graph build phases: `scenarios[].timings.<group>.<name>`
- * becomes the timing metric `<scenario>.timing.<group>.<name>`. Only names
- * ending in `_ms` are timings. Startup journeys keep theirs in
- * `startupJourney`, so earlier startup baselines stay comparable.
+ * becomes `<scenario>.timing.<group>.<name>`. Names ending in `_ms` track
+ * milliseconds. Names ending in `_mb` track sampled memory. Startup journeys
+ * keep their measurements in `startupJourney`.
  */
 function timingMetrics(scenario, metrics) {
   for (const [group, values] of Object.entries(scenario.timings ?? {})) {
     for (const [name, value] of Object.entries(values ?? {})) {
-      if (!name.endsWith('_ms')) continue;
+      // `_mb` names are sampled memory values (CAN-7166), judged like the
+      // other sampled `mb` resource metrics.
+      const unit = name.endsWith('_ms')
+        ? 'ms'
+        : name.endsWith('_mb')
+          ? 'mb'
+          : null;
+      if (unit === null) continue;
       addMetric(
         metrics,
         `${scenario.name}.timing.${group}.${name}`,
-        metric(value, 'ms', `${group} ${name.slice(0, -3).replace(/_/g, ' ')}`),
+        metric(value, unit, `${group} ${name.slice(0, -3).replace(/_/g, ' ')}`),
       );
     }
   }

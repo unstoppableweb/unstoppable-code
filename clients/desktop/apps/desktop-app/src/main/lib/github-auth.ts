@@ -310,10 +310,14 @@ const GH_ENV_TOKEN_SOURCES: ReadonlySet<string> = new Set(
 /**
  * Runs the bundled `gh auth status --json hosts` without Canopy secrets or the
  * user environment, so it reports gh's own credential store (or an externally
- * set GH_TOKEN/GITHUB_TOKEN), not whether Canopy injected a PAT.
+ * set GH_TOKEN/GITHUB_TOKEN), not whether Canopy injected a PAT. `signal`
+ * stops gh and rejects with its reason; it is never read as an observation.
  */
-export async function observeGitHubCli(): Promise<GitHubCliObservation> {
+export async function observeGitHubCli(
+  signal?: AbortSignal,
+): Promise<GitHubCliObservation> {
   let stdout: string;
+  signal?.throwIfAborted();
   try {
     const result = await execFileAsync(
       getBundledGhBinaryPath(),
@@ -325,10 +329,12 @@ export async function observeGitHubCli(): Promise<GitHubCliObservation> {
           environment: false,
         }),
         windowsHide: hostOperatingSystem() === 'win32',
+        ...(signal ? { signal } : {}),
       },
     );
     stdout = result.stdout;
   } catch (err: unknown) {
+    signal?.throwIfAborted();
     if (err instanceof Error && 'code' in err && err.code === 'ENOENT')
       return { kind: 'not-installed' };
     return { kind: 'failed' };

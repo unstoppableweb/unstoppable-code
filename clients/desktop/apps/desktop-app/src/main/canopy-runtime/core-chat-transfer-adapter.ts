@@ -49,9 +49,10 @@ export interface CoreChatTransferHost {
 /** Electron main's session transfer, loaded on first use. */
 export function createDesktopChatTransferHost(): CoreChatTransferHost {
   return {
+    // CAN-9199 L2 T1: Cloud only, served by core-daemon's account custody.
     list: async (request) => {
-      const transfer = await import('../lib/session-transfer');
-      return transfer.listSessionExports(request);
+      const route = await import('../lib/daemon-chat-transfer-route');
+      return route.listChatTransfersInDaemon(request);
     },
     export: async (request) => {
       const transfer = await import('../lib/session-transfer');
@@ -164,10 +165,12 @@ function withoutMeta(params: object): Record<string, unknown> {
   );
 }
 
-async function attempt<T>(run: () => Promise<T>): Promise<T> {
+/** `daemon`: the daemon's typed errors keep their kind and retry. */
+async function attempt<T>(run: () => Promise<T>, daemon = false): Promise<T> {
   try {
     return await run();
   } catch (error) {
+    if (daemon && error instanceof CanopyOperationError) throw error;
     throw new CanopyOperationError(
       {
         kind: 'failed_precondition',
@@ -235,7 +238,7 @@ export function createCoreChatTransferAdapter(
             })),
             nextCursor: response.nextCursor,
           };
-        });
+        }, true);
       },
     },
     instructions: {

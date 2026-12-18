@@ -3529,9 +3529,11 @@ describe('the daemon pipeline definition route goldens (CAN-7524)', () => {
       'apps/core-daemon/src/chat-host-scope.ts | namespace',
       'apps/core-daemon/src/chat-host-turn-cancel.ts | namespace',
       'apps/desktop-app/src/main/app-advisor/watchers.ts | namespace',
+      // CODE_STORE names only workspace_notes and workspace_prompts.
+      // Neither row has legacyPlatforms.
+      'apps/desktop-app/src/main/canopy-runtime/core-workspace-note-items-host.ts | CODE_STORE[kind]',
       'apps/desktop-app/src/main/lib/code-review-namespace-reconciliation.ts | namespace',
       'apps/desktop-app/src/main/lib/code-review-storage-admission.ts | namespace',
-      'apps/desktop-app/src/main/lib/workspace-items.ts | STORE[kind]',
       'apps/desktop-app/src/main/mcp/config-writer-admission.ts | namespace',
       'apps/desktop-app/src/main/plugins/plugin-catalog-store.ts | namespace',
       'packages/core-runtime/src/node/agent/hosting.ts | namespace',
@@ -3894,12 +3896,15 @@ describe('the daemon pipeline definition route goldens (CAN-7524)', () => {
 });
 
 import type * as MigrationLaunchNodeFs from 'node:fs';
+import type * as MigrationLaunchNodeFsPromises from 'node:fs/promises';
 import type * as MigrationLaunchNodeOs from 'node:os';
 import type * as MigrationLaunchNodeStream from 'node:stream';
 import type * as MigrationLaunchChannel from '../migration-channel';
 import type * as MigrationLaunchHost from '../electron-daemon-host';
+import type * as MigrationLaunchDiagnostics from '../daemon-start-diagnostics';
 import type * as MigrationLaunchPlatform from '@canopy/core-platform';
 import type * as MigrationLaunchTransport from '@canopy/core-transport/node/migration-channel';
+import type * as MigrationLaunchRecords from '@canopy/core-transport/node/migration-records';
 import type * as MigrationLaunchRuntime from '@canopy/core-runtime';
 import type * as MigrationLaunchRuntimeNode from '@canopy/core-runtime/node';
 import type * as MigrationLaunchVault from '@canopy/core-runtime/node/vault';
@@ -3936,6 +3941,9 @@ posix('CAN-9055 Electron migration launch', () => {
   const { migrationFirstFrame } = jest.requireActual<
     typeof MigrationLaunchTransport
   >('@canopy/core-transport/node/migration-channel');
+  const { openMigrationChannel } = jest.requireActual<
+    typeof MigrationLaunchRecords
+  >('@canopy/core-transport/node/migration-records');
   const { createRuntimeProfileGraph, defineRuntimeModule } = jest.requireActual<
     typeof MigrationLaunchRuntime
   >('@canopy/core-runtime');
@@ -4058,12 +4066,15 @@ posix('CAN-9055 Electron migration launch', () => {
    * Spawns once per answer on one launch, each spawn over a fresh channel to
    * a daemon that offers the device key slot and answers its import. Returns
    * the frames each spawn sent. The daemon holds its prelude for preludeDelayMs,
-   * as it does while its vault read runs.
+   * as it does while its vault read runs. `v2` is a Windows launch over CAN-5865
+   * Unit B's records, whose launcher bytes land in `wire`.
    */
   async function spawnEach(
     deviceKey: DeviceKey,
     answers: readonly Answer[],
     preludeDelayMs = 0,
+    version: 'v1' | 'v2' = 'v1',
+    wire: Buffer[] = [],
   ): Promise<LauncherFrame[][]> {
     const sent: LauncherFrame[][] = [];
     let answer: Answer = 'exists';
@@ -4143,6 +4154,7 @@ posix('CAN-9055 Electron migration launch', () => {
           return Promise.resolve({ child, channel });
         },
       },
+      ...(version === 'v2' && { os: 'win32' as const }),
       peerIdentity: {
         claimLauncherChannel: jest.fn(),
         captureLauncherEvidence: jest.fn(),
@@ -4162,16 +4174,30 @@ posix('CAN-9055 Electron migration launch', () => {
         answer = next;
         frames = [];
         const [daemon, launcher] = bytePair();
-        channel = launcher;
+        channel = {
+          ...launcher,
+          write: (bytes, signal): Promise<void> => {
+            wire.push(Buffer.from(bytes));
+            return launcher.write(bytes, signal);
+          },
+        };
         const framing = new Promise((resolve) =>
           setTimeout(resolve, preludeDelayMs),
         ).then(() =>
-          migrationFirstFrame(
-            daemon,
-            'daemon',
-            () => true,
-            AbortSignal.timeout(2000),
-          ),
+          version === 'v2'
+            ? openMigrationChannel(
+                daemon,
+                'daemon',
+                () => true,
+                AbortSignal.timeout(2000),
+                { version, auth },
+              )
+            : migrationFirstFrame(
+                daemon,
+                'daemon',
+                () => true,
+                AbortSignal.timeout(2000),
+              ),
         );
         const serving = Promise.resolve(
           serveCanopyControlStream({
@@ -4180,8 +4206,11 @@ posix('CAN-9055 Electron migration launch', () => {
               read: async (options) => (await framing).read(options?.signal),
               // The daemon's prelude goes first, as in the daemon's own framing.
               write: async (bytes) => {
-                await framing;
-                return daemon.write(bytes);
+                const framed = await framing;
+                // v2 seals every byte after its prelude.
+                return version === 'v2'
+                  ? framed.write(bytes)
+                  : daemon.write(bytes);
               },
               close: (): Promise<void> => {
                 daemon.close();
@@ -4403,6 +4432,102 @@ posix('CAN-9055 Electron migration launch', () => {
     spawned.commit(commitSignal);
     expect(child.commit).toHaveBeenCalledWith(commitSignal);
   });
+
+  // CAN-5865 Unit B (disabled until L10): a Windows launch sends the v2
+  // prelude and then only sealed records, so the key never crosses in the clear.
+  it('migrates a Windows launch over v2 records, never sending the key in the clear', async () => {
+    const read = savedKey();
+    const wire: Buffer[] = [];
+    const [frames] = await spawnEach({ read }, ['imported'], 0, 'v2', wire);
+    expect(types(frames)).toEqual(['hello', 'import']);
+    expect(wire[0]).toEqual(Buffer.from('canopy-migration-channel-v2\n'));
+    const sent = Buffer.concat(wire);
+    // The import frame carries the key base64url-encoded.
+    expect(sent.indexOf(Buffer.from('saved-key').toString('base64url'))).toBe(
+      -1,
+    );
+    expect(sent.indexOf('core.vaultMigration.exchange')).toBe(-1);
+  });
+
+  it('keeps Darwin on v1: the v1 prelude, and its frames in the clear', async () => {
+    const wire: Buffer[] = [];
+    await spawnEach({ read: savedKey() }, ['imported'], 0, 'v1', wire);
+    expect(wire[0]).toEqual(Buffer.from('canopy-migration-channel-v1\n'));
+    const sent = Buffer.concat(wire);
+    expect(sent.indexOf('core.vaultMigration.exchange')).not.toBe(-1);
+    expect(
+      sent.indexOf(Buffer.from('saved-key').toString('base64url')),
+    ).not.toBe(-1);
+  });
+
+  // A launch and daemon that pick different versions never migrate, and the
+  // launch goes on owned, as any refused prelude does.
+  it.each([
+    ['win32', 'v1'],
+    ['darwin', 'v2'],
+  ] as const)(
+    'keeps a %s launch without migration against a %s daemon, reading no key',
+    async (os, daemonVersion) => {
+      const report = jest.fn();
+      const read = savedKey();
+      const [daemon, launcher] = bytePair();
+      const child = {
+        pid: token.pid,
+        exited: new Promise<{ code: number | null; signal: string | null }>(
+          () => undefined,
+        ),
+        commit: jest.fn(),
+        terminate: jest.fn((): Promise<void> => Promise.resolve()),
+      };
+      const launch = createElectronMigrationLaunch({
+        enabled: true,
+        children: {
+          spawn: jest.fn(),
+          spawnWithChannel: () => Promise.resolve({ child, channel: launcher }),
+        },
+        peerIdentity: {
+          claimLauncherChannel: jest.fn(),
+          captureLauncherEvidence: jest.fn(),
+          captureDaemonEvidence: jest.fn(),
+          readStaticCdhash: jest.fn(),
+          readSealedDaemonCdhash: jest.fn(),
+        },
+        expected,
+        deviceKey: { read },
+        report,
+        os,
+      });
+      if (!launch) throw new Error('No launch.');
+      const prelude = openMigrationChannel(
+        daemon,
+        'daemon',
+        () => true,
+        AbortSignal.timeout(2000),
+        { version: daemonVersion, auth },
+      ).catch(() => undefined);
+      try {
+        const spawned = await launch.spawn(
+          {
+            executable: '/test/daemon',
+            args: ['--migration-channel'],
+            environment: {},
+          },
+          auth,
+          new AbortController().signal,
+        );
+        expect(spawned.pid).toBe(token.pid);
+        expect(read).not.toHaveBeenCalled();
+        expect(child.terminate).not.toHaveBeenCalled();
+        const ms: unknown = expect.any(Number);
+        expect(report.mock.calls).toEqual([
+          [{ stage: 'prelude', reason: 'error', ms }],
+        ]);
+      } finally {
+        daemon.close();
+        await prelude;
+      }
+    },
+  );
 
   it('zeroes every byte of the handed key buffer after the import', async () => {
     const handed = Buffer.from('saved-key');
@@ -4858,9 +4983,12 @@ posix('CAN-9055 Electron migration launch', () => {
       binDir,
       binDirFor,
       sealReadTimeoutMs,
+      probe,
     }: {
       /** The role on by default; the shipped role is off (CAN-9055 B3). */
       role?: { enabled: boolean };
+      /** The role-off probe (CAN-10397). */
+      probe?: boolean;
       /** The compiled product flavor (CAN-9055 B3). */
       flavor?: string;
       packaged?: boolean;
@@ -4946,6 +5074,7 @@ posix('CAN-9055 Electron migration launch', () => {
         migration = await channel.packagedDaemonMigration({
           report: (outcome) => outcomes.push(outcome),
           role: role ?? { enabled: true },
+          ...(probe !== undefined && { probe }),
           ...(teamId !== null && { teamId }),
           flavor,
           ...(sealReadTimeoutMs !== undefined && { sealReadTimeoutMs }),
@@ -5203,6 +5332,470 @@ posix('CAN-9055 Electron migration launch', () => {
       }
     } finally {
       rmSync(links, { recursive: true, force: true });
+    }
+  });
+
+  // CAN-10397: a role-off build probes once per app version why a migration
+  // launch would be declined. The probe runs every step, the sealed read
+  // included, and returns no facts: no peer identity, so no channel and no key.
+  it('probes every step with the shipped role and returns no facts, so no launch migrates (CAN-10397)', async () => {
+    const cdhash = 'c'.repeat(40);
+    const ready = await packagedMigration(() => ({ ok: true, cdhash }), {
+      role: ELECTRON_MIGRATION_ROLE,
+      probe: true,
+    });
+    expect(ready.migration).toBeUndefined();
+    expect(ready.outcomes).toEqual([{ outcome: 'ready' }]);
+    expect(ready.readStatic).toHaveBeenCalledTimes(1);
+    expect(ready.services).not.toHaveBeenCalled();
+    // A refusal carries the failing Security call's OSStatus, when one failed.
+    for (const [read, outcome] of [
+      [
+        { ok: false, reason: 'requirement', status: -67050 },
+        { outcome: 'seal-refused', reason: 'requirement', status: -67050 },
+      ],
+      [
+        { ok: false, reason: 'seal', status: -67061 },
+        { outcome: 'seal-refused', reason: 'seal', status: -67061 },
+      ],
+      [
+        { ok: false, reason: 'seal' },
+        { outcome: 'seal-refused', reason: 'seal' },
+      ],
+      [
+        { ok: false, reason: 'unavailable', status: 0 },
+        { outcome: 'seal-refused', reason: 'unavailable' },
+      ],
+      [
+        { ok: false, reason: 'requirement', status: 1.5 },
+        { outcome: 'seal-refused', reason: 'requirement' },
+      ],
+      [
+        { ok: false, reason: 'requirement', status: '-67050' },
+        { outcome: 'seal-refused', reason: 'requirement' },
+      ],
+    ] as const) {
+      const refused = await packagedMigration(() => read, {
+        role: ELECTRON_MIGRATION_ROLE,
+        probe: true,
+      });
+      expect(refused.migration).toBeUndefined();
+      expect(refused.outcomes).toEqual([outcome]);
+      expect(refused.services).not.toHaveBeenCalled();
+    }
+    // Each earlier stage answers as the launch's would, with no read.
+    const ok = (): unknown => ({ ok: true, cdhash });
+    for (const [options, outcome] of [
+      [{ flavor: 'stable' }, 'flavor'],
+      [{ packaged: false }, 'unpackaged'],
+      [{ teamId: '' }, 'no-team'],
+      [{ resourcesIn: 'Canopy/Contents/Resources' }, 'bundle-layout'],
+    ] as const) {
+      const early = await packagedMigration(ok, {
+        role: ELECTRON_MIGRATION_ROLE,
+        probe: true,
+        ...options,
+      });
+      expect(early.migration).toBeUndefined();
+      expect(early.outcomes).toEqual([{ outcome }]);
+      expect(early.readStatic).not.toHaveBeenCalled();
+    }
+    // The launch itself is unchanged with the shipped role: it reads nothing.
+    const launch = await packagedMigration(ok, {
+      role: ELECTRON_MIGRATION_ROLE,
+    });
+    expect(launch.migration).toBeUndefined();
+    expect(launch.outcomes).toEqual([{ outcome: 'role-off' }]);
+    expect(launch.readStatic).not.toHaveBeenCalled();
+    expect(launch.services).not.toHaveBeenCalled();
+  });
+
+  it('probes once per app version, only in a migration flavor with the role off, and never throws (CAN-10397)', async () => {
+    const { probeRoleOffMigration } = jest.requireActual<
+      typeof MigrationLaunchChannel
+    >('../migration-channel');
+    type Facts = typeof MigrationLaunchChannel.packagedDaemonMigration;
+    type Outcome = MigrationLaunchChannel.PackagedDaemonMigrationOutcome;
+    const run = async ({
+      outcome = { outcome: 'ready' },
+      probed = false,
+      flavor = 'internal',
+      role = ELECTRON_MIGRATION_ROLE,
+      facts,
+      probedThrows = false,
+      written = true,
+    }: {
+      outcome?: Outcome;
+      probed?: boolean;
+      flavor?: string;
+      role?: { enabled: boolean };
+      facts?: Facts;
+      probedThrows?: boolean;
+      /** Whether the report sink confirms the write. */
+      written?: boolean;
+    } = {}): Promise<{
+      reports: unknown[];
+      recorded: string[];
+      asked: string[];
+      facts: jest.Mock<ReturnType<Facts>, Parameters<Facts>>;
+    }> => {
+      const reports: unknown[] = [];
+      const recorded: string[] = [];
+      const asked: string[] = [];
+      const double = jest.fn<ReturnType<Facts>, Parameters<Facts>>(
+        facts ??
+          ((options): ReturnType<Facts> => {
+            options?.report?.(outcome);
+            return Promise.resolve(undefined);
+          }),
+      );
+      await expect(
+        probeRoleOffMigration({
+          appVersion: '9.9.9',
+          probed: (version) => {
+            asked.push(version);
+            return probedThrows
+              ? Promise.reject(new Error('marker'))
+              : Promise.resolve(probed);
+          },
+          recordProbed: (version) => {
+            recorded.push(version);
+            return Promise.resolve();
+          },
+          report: (found) => {
+            reports.push(found);
+            return Promise.resolve(written);
+          },
+          role,
+          flavor,
+          facts: double,
+        }),
+      ).resolves.toBeUndefined();
+      return { reports, recorded, asked, facts: double };
+    };
+    const first = await run({
+      outcome: {
+        outcome: 'seal-refused',
+        reason: 'requirement',
+        status: -67050,
+      },
+    });
+    expect(first.facts).toHaveBeenCalledTimes(1);
+    const [probeCall] = first.facts.mock.calls[0] ?? [];
+    expect(probeCall?.probe).toBe(true);
+    expect(probeCall?.flavor).toBe('internal');
+    expect(typeof probeCall?.report).toBe('function');
+    expect(first.reports).toEqual([
+      {
+        outcome: 'seal-refused',
+        reason: 'requirement',
+        status: -67050,
+        flavor: 'internal',
+        appVersion: '9.9.9',
+      },
+    ]);
+    expect(first.recorded).toEqual(['9.9.9']);
+    // Already probed for this version: nothing runs, nothing is logged.
+    const again = await run({ probed: true });
+    expect(again.asked).toEqual(['9.9.9']);
+    expect(again.facts).not.toHaveBeenCalled();
+    expect(again.reports).toEqual([]);
+    // No probe outside a migration flavor, or with the role on (the launch reports).
+    for (const options of [
+      { flavor: 'stable' },
+      { flavor: '' },
+      { role: { enabled: true } },
+    ]) {
+      const skipped = await run(options);
+      expect(skipped.asked).toEqual([]);
+      expect(skipped.facts).not.toHaveBeenCalled();
+      expect(skipped.reports).toEqual([]);
+    }
+    // A sealed read that got no answer is logged and tried again next launch.
+    const silent = await run({ outcome: { outcome: 'seal-no-answer' } });
+    expect(silent.reports).toEqual([
+      { outcome: 'seal-no-answer', flavor: 'internal', appVersion: '9.9.9' },
+    ]);
+    expect(silent.recorded).toEqual([]);
+    // A report that wasn't written isn't recorded, so a later launch probes again.
+    const unwritten = await run({ written: false });
+    expect(unwritten.reports).toEqual([
+      { outcome: 'ready', flavor: 'internal', appVersion: '9.9.9' },
+    ]);
+    expect(unwritten.recorded).toEqual([]);
+    // A failure is logged as a closed code and swallowed.
+    for (const failing of [
+      run({ facts: () => Promise.reject(new Error('worker')) }),
+      run({ probedThrows: true }),
+    ]) {
+      const failed = await failing;
+      expect(failed.reports).toEqual([{ failed: 'probe' }]);
+      expect(failed.recorded).toEqual([]);
+    }
+  });
+
+  it('keeps the probe marker beside the start diagnostics, reading any unsafe or corrupt one as not run (CAN-10397)', async () => {
+    const fs = jest.requireActual<typeof MigrationLaunchNodeFs>('node:fs');
+    const { createDaemonStartDiagnostics } = jest.requireActual<
+      typeof MigrationLaunchDiagnostics
+    >('../daemon-start-diagnostics');
+    const root = mkdtempSync(join(tmpdir(), 'can-10397-marker-'));
+    const directory = join(root, 'logs');
+    const marker = join(directory, 'migration-probe.json');
+    const warnings: unknown[] = [];
+    const diagnostics = createDaemonStartDiagnostics({
+      os: 'darwin',
+      directory,
+      appVersion: '9.9.9',
+      home: root,
+      warn: (facts) => warnings.push(facts),
+    });
+    try {
+      // No marker yet, not even the directory.
+      await expect(diagnostics.migrationProbed('9.9.9')).resolves.toBe(false);
+      await diagnostics.recordMigrationProbe('9.9.9');
+      expect(fs.statSync(marker).mode & 0o777).toBe(0o600);
+      expect(fs.readdirSync(directory)).toEqual(['migration-probe.json']);
+      await expect(diagnostics.migrationProbed('9.9.9')).resolves.toBe(true);
+      // A new version probes again.
+      await expect(diagnostics.migrationProbed('9.9.10')).resolves.toBe(false);
+      await diagnostics.recordMigrationProbe('9.9.10');
+      await expect(diagnostics.migrationProbed('9.9.10')).resolves.toBe(true);
+      await expect(diagnostics.migrationProbed('9.9.9')).resolves.toBe(false);
+      const valid = fs.readFileSync(marker, 'utf8');
+      // A FIFO opens at once, without blocking, and is no marker (R1).
+      fs.rmSync(marker, { force: true });
+      jest
+        .requireActual<typeof EffectiveChildProcess>('node:child_process')
+        .execFileSync('mkfifo', [marker]);
+      try {
+        const answer = await Promise.race([
+          diagnostics.migrationProbed('9.9.10'),
+          new Promise<'blocked'>((resolve) => {
+            setTimeout(() => resolve('blocked'), 2000).unref();
+          }),
+        ]);
+        expect(answer).toBe(false);
+      } finally {
+        // Releases a reader that a blocking open left waiting, if any.
+        try {
+          fs.closeSync(
+            fs.openSync(
+              marker,
+              fs.constants.O_WRONLY | fs.constants.O_NONBLOCK,
+            ),
+          );
+        } catch {
+          // No reader is waiting.
+        }
+      }
+      const unsafe: Array<() => void> = [
+        () => fs.writeFileSync(marker, '{"appVersion":'),
+        () => fs.writeFileSync(marker, '{"appVersion":42}'),
+        () => fs.writeFileSync(marker, 'null'),
+        () =>
+          fs.writeFileSync(
+            marker,
+            JSON.stringify({ appVersion: '9.9.10', pad: 'x'.repeat(2048) }),
+          ),
+        () => {
+          // A link to a valid marker is not followed.
+          const elsewhere = join(root, 'elsewhere.json');
+          fs.writeFileSync(elsewhere, valid, { mode: 0o600 });
+          fs.symlinkSync(elsewhere, marker);
+        },
+        () => {
+          // A second link to the marker's file.
+          fs.writeFileSync(marker, valid, { mode: 0o600 });
+          fs.linkSync(marker, join(root, 'hardlink.json'));
+        },
+        () => fs.mkdirSync(marker),
+      ];
+      for (const make of unsafe) {
+        fs.rmSync(marker, { recursive: true, force: true });
+        make();
+        await expect(diagnostics.migrationProbed('9.9.10')).resolves.toBe(
+          false,
+        );
+      }
+      expect(warnings).toEqual([]);
+      // A marker that can't be written warns and never throws.
+      await expect(
+        diagnostics.recordMigrationProbe('9.9.11'),
+      ).resolves.toBeUndefined();
+      expect(warnings).toEqual([
+        { file: 'migration-probe.json', kind: 'write_failed' },
+      ]);
+      expect(
+        fs.readdirSync(directory).filter((name) => name.endsWith('.tmp')),
+      ).toEqual([]);
+      // What the probe found goes to background-service.log, and the host
+      // records the marker only once that line was written (R1).
+      const found = {
+        outcome: 'ready',
+        flavor: 'internal',
+        appVersion: '9.9.9',
+      };
+      await expect(diagnostics.migrationProbe(found)).resolves.toBe(true);
+      const log = join(directory, 'background-service.log');
+      const [line] = fs.readFileSync(log, 'utf8').trim().split('\n');
+      const written: unknown = JSON.parse(line ?? '');
+      expect(written).toMatchObject({
+        kind: 'migration_probe',
+        ...found,
+      });
+      fs.rmSync(log);
+      fs.mkdirSync(log);
+      await expect(diagnostics.migrationProbe(found)).resolves.toBe(false);
+      expect(warnings.slice(1)).toEqual([
+        { file: 'background-service.log', kind: 'migration_probe' },
+        { file: 'background-service.log', kind: 'write_failed' },
+      ]);
+    } finally {
+      diagnostics.dispose();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // R2: a deferred error at close() means the line may not be there, and a
+  // failed marker write leaves no temporary file behind.
+  it('reports no probe line whose close failed, and leaves no temporary marker after a failed write (CAN-10397)', async () => {
+    const fs = jest.requireActual<typeof MigrationLaunchNodeFs>('node:fs');
+    const root = mkdtempSync(join(tmpdir(), 'can-10397-faults-'));
+    const directory = join(root, 'logs');
+    const warnings: unknown[] = [];
+    jest.doMock('node:fs/promises', () => {
+      const real =
+        jest.requireActual<typeof MigrationLaunchNodeFsPromises>(
+          'node:fs/promises',
+        );
+      return {
+        ...real,
+        open: async (
+          ...args: Parameters<typeof real.open>
+        ): ReturnType<typeof real.open> => {
+          const handle = await real.open(...args);
+          const name = String(args[0]);
+          const fail = (method: 'close' | 'sync'): void => {
+            const original = handle[method].bind(handle);
+            Reflect.set(handle, method, async (): Promise<void> => {
+              await original();
+              throw new Error(`injected ${method} failure`);
+            });
+          };
+          if (name.endsWith('background-service.log')) fail('close');
+          if (name.endsWith('.tmp')) fail('sync');
+          return handle;
+        },
+      };
+    });
+    try {
+      await jest.isolateModulesAsync(async () => {
+        const { createDaemonStartDiagnostics } =
+          await import('../daemon-start-diagnostics');
+        const diagnostics = createDaemonStartDiagnostics({
+          os: 'darwin',
+          directory,
+          appVersion: '9.9.9',
+          home: root,
+          warn: (facts) => warnings.push(facts),
+        });
+        try {
+          await expect(
+            diagnostics.migrationProbe({ outcome: 'ready' }),
+          ).resolves.toBe(false);
+          await expect(
+            diagnostics.recordMigrationProbe('9.9.9'),
+          ).resolves.toBeUndefined();
+          await expect(diagnostics.migrationProbed('9.9.9')).resolves.toBe(
+            false,
+          );
+          expect(fs.readdirSync(directory).sort()).toEqual([
+            'background-service.log',
+          ]);
+          expect(warnings).toContainEqual({
+            file: 'background-service.log',
+            kind: 'write_failed',
+          });
+          expect(warnings).toContainEqual({
+            file: 'migration-probe.json',
+            kind: 'write_failed',
+          });
+        } finally {
+          diagnostics.dispose();
+        }
+      });
+    } finally {
+      jest.dontMock('node:fs/promises');
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // R3: a failed partial append leaves a fragment; the retried record must
+  // still be a line of its own before the marker is recorded.
+  it('keeps a retried probe line whole after a partial append failed (CAN-10397)', async () => {
+    const fs = jest.requireActual<typeof MigrationLaunchNodeFs>('node:fs');
+    const root = mkdtempSync(join(tmpdir(), 'can-10397-partial-'));
+    const directory = join(root, 'logs');
+    let appends = 0;
+    jest.doMock('node:fs/promises', () => {
+      const real =
+        jest.requireActual<typeof MigrationLaunchNodeFsPromises>(
+          'node:fs/promises',
+        );
+      return {
+        ...real,
+        open: async (
+          ...args: Parameters<typeof real.open>
+        ): ReturnType<typeof real.open> => {
+          const handle = await real.open(...args);
+          if (!String(args[0]).endsWith('background-service.log'))
+            return handle;
+          const original = handle.writeFile.bind(handle);
+          Reflect.set(
+            handle,
+            'writeFile',
+            async (data: string): Promise<void> => {
+              appends += 1;
+              if (appends > 1) return original(data);
+              // The first append lands in part, then the disk fills up.
+              await original(data.slice(0, 12));
+              throw new Error('ENOSPC: no space left on device');
+            },
+          );
+          return handle;
+        },
+      };
+    });
+    try {
+      await jest.isolateModulesAsync(async () => {
+        const { createDaemonStartDiagnostics } =
+          await import('../daemon-start-diagnostics');
+        const diagnostics = createDaemonStartDiagnostics({
+          os: 'darwin',
+          directory,
+          appVersion: '9.9.9',
+          home: root,
+          warn: (): void => {},
+        });
+        try {
+          const found = { outcome: 'ready', flavor: 'internal' };
+          await expect(diagnostics.migrationProbe(found)).resolves.toBe(false);
+          await expect(diagnostics.migrationProbe(found)).resolves.toBe(true);
+          const lines = fs
+            .readFileSync(join(directory, 'background-service.log'), 'utf8')
+            .split('\n');
+          expect(lines).toHaveLength(3);
+          expect(lines[2]).toBe('');
+          const retried: unknown = JSON.parse(lines[1] ?? '');
+          expect(retried).toMatchObject({ kind: 'migration_probe', ...found });
+        } finally {
+          diagnostics.dispose();
+        }
+      });
+    } finally {
+      jest.dontMock('node:fs/promises');
+      fs.rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -17926,5 +18519,362 @@ describe('plugin publish route on the catalog selection session (CAN-9911 S-E3a)
       },
     });
     expect(t.inProcess).not.toHaveBeenCalled();
+  });
+});
+
+import type * as ArchivedPrNodeFs from 'node:fs';
+import type * as ArchivedPrOs from 'node:os';
+import type * as ArchivedPrPath from 'node:path';
+import type * as ArchivedPrDaemonReads from '../../../../../core-daemon/src/archive-reads-source';
+import type * as ArchivedPrListModule from '@canopy/core-runtime/node/archive/daemon-archive-reads';
+import type * as ArchivedPrRecordPort from '@canopy/core-runtime/node/w5/record-port/contract';
+import type * as ArchivedPrManifestReader from '@canopy/desktop-shared/node/archive/archived-container-manifest-reader';
+import type { PrTrackingReader as ArchivedPrTrackingReader } from '@canopy/core-runtime/node/github/pr-tracking-snapshot';
+
+/**
+ * CAN-9912: archived-containers:refresh-pull-requests goes to the daemon for a
+ * window, through the daemon's real refresh over its archive read session; the
+ * daemon resolves each repository where the project records it and reads the
+ * pull request through S2c's tracking reader. A daemon that is latched or
+ * unreachable, or a read refused for a lapsed lease, answers unavailable and
+ * nothing is read in process; a missing container is the daemon's not_found.
+ * A daemon that serves no refresh to this peer (attached, not spawned) leaves
+ * it to main, as the list. Remote Control's tunnelled senders keep main's
+ * in-process read; concurrent refreshes share one read per route.
+ */
+describe('CAN-9912 archived pull request refresh on the daemon', () => {
+  type Handler = (event: unknown, request: unknown) => Promise<unknown>;
+  const { mkdtempSync, mkdirSync, rmSync, writeFileSync } =
+    jest.requireActual<typeof ArchivedPrNodeFs>('node:fs');
+  const { tmpdir } = jest.requireActual<typeof ArchivedPrOs>('node:os');
+  const nodePath = jest.requireActual<typeof ArchivedPrPath>('node:path');
+  const pjoin = (...parts: string[]): string => nodePath.join(...parts);
+  const dirname = (path: string): string => nodePath.dirname(path);
+  const { withDaemonArchivePullRequestRefresh } = jest.requireActual<
+    typeof ArchivedPrDaemonReads
+  >('../../../../../core-daemon/src/archive-reads-source');
+  const { createCoreArchiveListReadModule } = jest.requireActual<
+    typeof ArchivedPrListModule
+  >('@canopy/core-runtime/node/archive/daemon-archive-reads');
+  const { w5RecordPathFor } = jest.requireActual<typeof ArchivedPrRecordPort>(
+    '@canopy/core-runtime/node/w5/record-port/contract',
+  );
+  const { buildArchivedContainerSnapshotRef } = jest.requireActual<
+    typeof ArchivedPrManifestReader
+  >('@canopy/desktop-shared/node/archive/archived-container-manifest-reader');
+  const PROJECT = 'archived-pr-project';
+  const V2 = 'archived-pr-v2';
+  const V1 = 'archived-pr-v1';
+  const SHA = 'b'.repeat(40);
+  const AT = '2026-12-01T00:00:00.000Z';
+  const STATUS = {
+    prNumber: 12,
+    prUrl: 'https://github.com/acme/app/pull/12',
+    state: 'merged',
+    title: 'Landed',
+    checkStatus: 'passing',
+    checkDetails: [],
+    reviewStatus: 'approved',
+    reviewers: [],
+    hasConflicts: false,
+    commentCount: 0,
+    updatedAt: '2026-12-16T00:00:00.000Z',
+    mergedAt: '2026-12-16T00:00:00.000Z',
+  };
+
+  let dataDir: string;
+  let previousDataDir: string | undefined;
+  let handlers: Map<string, Handler>;
+  let channel: string;
+  let advertised: boolean;
+  let latched: boolean;
+  let unreachable: boolean;
+  let lapsed: boolean;
+  let sent: { op: string; params: Record<string, unknown> }[];
+  let lookups: string[];
+  let markUnreachable: (error: unknown, reason: string) => unknown;
+  let ClientError: new (payload: unknown) => Error;
+  const windowSender = { id: 1 };
+  const bridgeSender = { id: 2 };
+
+  function containerFile(id: string): string {
+    return pjoin(
+      dataDir,
+      'workspaces',
+      PROJECT,
+      'archived-containers',
+      id,
+      'container.json',
+    );
+  }
+
+  function write(file: string, value: unknown): void {
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify(value));
+  }
+
+  function seed(): void {
+    const base = {
+      kind: 'worktree',
+      projectId: PROJECT,
+      name: 'task',
+      createdAt: AT,
+      archivedAt: AT,
+      retentionDays: 30,
+      expiresAt: '2099-01-01T00:00:00.000Z',
+      chatCount: 0,
+      archivedChatCount: 0,
+      executionCount: 0,
+    };
+    write(containerFile(V1), { ...base, version: 1, id: V1 });
+    const repoId = '__single_repo__';
+    write(containerFile(V2), {
+      ...base,
+      version: 2,
+      id: V2,
+      workspaceType: 'single-repo',
+      originalWorktree: { id: V2, createdAt: AT, branchName: 'landed' },
+      gitState: {
+        version: 2,
+        diffFormatVersion: 1,
+        repositories: [
+          {
+            repoId,
+            repoName: 'app',
+            relativePath: '.',
+            referenceRepoPath: '/repos/app',
+            branchName: 'landed',
+            comparisonBaseCommit: SHA,
+            headCommit: SHA,
+            indexSnapshotCommit: SHA,
+            worktreeSnapshotCommit: SHA,
+            snapshotRef: buildArchivedContainerSnapshotRef(PROJECT, V2, repoId),
+          },
+        ],
+      },
+      gitChanges: { status: 'unavailable', capturedAt: AT },
+      pullRequestMetadata: {
+        capturedAt: AT,
+        repositories: [{ repoId, repoName: 'app', status: 'unavailable' }],
+      },
+    });
+    write(
+      w5RecordPathFor(pjoin(dataDir, 'workspaces'), {
+        kind: 'manifest',
+        workspaceId: PROJECT,
+      }),
+      { version: 1, type: 'single-repo', repoPath: '/repos/app' },
+    );
+  }
+
+  beforeEach(async () => {
+    dataDir = mkdtempSync(pjoin(tmpdir(), 'archived-pr-'));
+    previousDataDir = process.env['CANOPY_DATA_DIR'];
+    process.env['CANOPY_DATA_DIR'] = dataDir;
+    handlers = new Map();
+    advertised = true;
+    latched = false;
+    unreachable = false;
+    lapsed = false;
+    sent = [];
+    lookups = [];
+    seed();
+    const daemon = withDaemonArchivePullRequestRefresh(
+      createCoreArchiveListReadModule({
+        list: () => Promise.resolve([]),
+        workspaceName: () => Promise.resolve(null),
+      }),
+      {
+        dataRoot: dataDir,
+        readOriginUrl: (path) =>
+          Promise.resolve(
+            path === '/repos/app' ? 'git@github.com:acme/app.git' : '',
+          ),
+        referenceRoot: (path) => Promise.resolve(path),
+        prTrackingReader: (): ArchivedPrTrackingReader => ({
+          fetchRepoPrTrackingDataForRemote: async (remote, branchName) => {
+            lookups.push(`${remote.owner}/${remote.repo}@${branchName}`);
+            // A slow GitHub read, so concurrent refreshes overlap.
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            return {
+              status: STATUS as never,
+              snapshot: null,
+              branchName,
+              remote,
+            };
+          },
+          fetchTrackedPullRequestData: () =>
+            Promise.reject(new Error('unused')),
+        }),
+      },
+    );
+    const realQuery = async (
+      op: string,
+      params: Record<string, unknown>,
+    ): Promise<unknown> => {
+      const handler = daemon.handlers.queries[op] as unknown as (
+        params: unknown,
+        context: unknown,
+      ) => Promise<unknown>;
+      if (lapsed)
+        throw new ClientError({
+          kind: 'not_found',
+          message: 'No such lease.',
+          retry: { kind: 'never' },
+        });
+      try {
+        return await handler(params, {});
+      } catch (error) {
+        throw new ClientError((error as { payload: unknown }).payload);
+      }
+    };
+    jest.doMock('../../remote-control/host/bridge-window', () => ({
+      isRemoteBridgeSender: (sender: unknown): boolean =>
+        sender === bridgeSender,
+    }));
+    await jest.isolateModulesAsync(async () => {
+      jest.doMock('../../ipc/register', () => ({
+        registerIpcHandler: (name: string, handler: Handler): void => {
+          handlers.set(name, handler);
+        },
+      }));
+      jest.doMock('../electron-daemon-access', () => ({
+        getElectronDaemonFilesContext: (): Promise<unknown> =>
+          Promise.resolve({ authorityId: 'local' }),
+        getElectronDaemonConnections: (): unknown => ({
+          get: (): Promise<unknown> => {
+            if (unreachable) {
+              const gone = new Error('gone');
+              markUnreachable(gone, 'connection_lost');
+              return Promise.reject(gone);
+            }
+            return Promise.resolve({
+              client: {
+                manifest: {
+                  has: (_kind: string, op: string): boolean =>
+                    advertised && op.startsWith('core.archive.'),
+                },
+                signal: new AbortController().signal,
+                query: (
+                  op: string,
+                  params: Record<string, unknown>,
+                ): Promise<unknown> => {
+                  sent.push({ op, params });
+                  return realQuery(op, params);
+                },
+              },
+            });
+          },
+        }),
+      }));
+      jest.doMock('../electron-daemon-health', () => ({
+        getElectronDaemonHealth: (): unknown => ({
+          setConsumerEnabled: (): void => undefined,
+          isLatched: (): boolean => latched,
+          noteFallback: (): void => undefined,
+        }),
+      }));
+      ({ markUnreachable } =
+        (await import('../electron-daemon-connection')) as unknown as {
+          markUnreachable: typeof markUnreachable;
+        });
+      ({ CanopyClientError: ClientError } =
+        (await import('@canopy/core-client')) as unknown as {
+          CanopyClientError: typeof ClientError;
+        });
+      const { IPC_CHANNELS } = await import('@canopy/desktop-shared/types');
+      channel = IPC_CHANNELS.archivedContainersRefreshPullRequests;
+      const ipc = await import('../../ipc/archived-containers');
+      ipc.registerArchivedContainerHandlers(
+        { dispatcher: { instruction: jest.fn() }, resolveCaller: jest.fn() },
+        {} as never,
+      );
+    });
+  });
+
+  afterEach(() => {
+    jest.dontMock('../../remote-control/host/bridge-window');
+    jest.dontMock('../../ipc/register');
+    jest.dontMock('../electron-daemon-access');
+    jest.dontMock('../electron-daemon-health');
+    if (previousDataDir === undefined) delete process.env['CANOPY_DATA_DIR'];
+    else process.env['CANOPY_DATA_DIR'] = previousDataDir;
+    rmSync(dataDir, { recursive: true, force: true });
+    handlers = undefined as never;
+  });
+
+  const refresh = (
+    containerId: string,
+    sender: unknown = windowSender,
+  ): Promise<unknown> => {
+    const handler = handlers.get(channel);
+    if (!handler) throw new Error('refresh handler not registered');
+    return handler({ sender }, { projectId: PROJECT, containerId });
+  };
+  const OP = 'core.archive.container.pullRequests.refresh';
+
+  it("answers a window's refresh from the daemon, resolving the project's own checkout", async () => {
+    const [first, second] = await Promise.all([refresh(V2), refresh(V2)]);
+    expect(first).toEqual({
+      repos: [{ repoId: '__single_repo__', repoName: 'app', status: STATUS }],
+      fetchedAt: expect.any(String) as unknown,
+    });
+    expect(second).toBe(first);
+    expect(sent).toEqual([
+      { op: OP, params: { workspaceId: PROJECT, archiveId: V2 } },
+    ]);
+    expect(lookups).toEqual(['acme/app@landed']);
+  });
+
+  it('answers a version 1 archive with no repositories', async () => {
+    expect(await refresh(V1)).toEqual({
+      repos: [],
+      fetchedAt: expect.any(String) as unknown,
+    });
+    expect(sent).toHaveLength(1);
+  });
+
+  it("answers the daemon's not_found for a missing container", async () => {
+    await expect(refresh('archived-pr-missing')).rejects.toMatchObject({
+      payload: { kind: 'not_found', code: 'core.archive.container.notFound' },
+    });
+  });
+
+  it.each([
+    ['latched', (): boolean => (latched = true)],
+    ['unreachable', (): boolean => (unreachable = true)],
+    ['refusing a lapsed lease', (): boolean => (lapsed = true)],
+  ])(
+    'answers a typed unavailable while the daemon is %s, reading nothing in process',
+    async (_case, arrange) => {
+      arrange();
+      await expect(refresh(V2)).rejects.toMatchObject({
+        payload: { kind: 'unavailable' },
+      });
+      expect(lookups).toEqual([]);
+    },
+  );
+
+  it('reads in main when the daemon serves no refresh to this peer', async () => {
+    advertised = false;
+    expect(await refresh(V1)).toEqual({
+      repos: [],
+      fetchedAt: expect.any(String) as unknown,
+    });
+    expect(sent).toEqual([]);
+  });
+
+  it("keeps a Remote Control bridge's refresh in main, apart from a window's", async () => {
+    const [bridge, window] = await Promise.all([
+      refresh(V1, bridgeSender),
+      refresh(V1),
+    ]);
+    expect(bridge).toEqual({
+      repos: [],
+      fetchedAt: expect.any(String) as unknown,
+    });
+    expect(window).not.toBe(bridge);
+    // Only the window's refresh went to the daemon.
+    expect(sent).toHaveLength(1);
   });
 });

@@ -409,12 +409,28 @@ export interface SessionHostBillingAndRoutingPort {
     owner: WorkOwner | undefined,
   ): Promise<{ ok: true; orgRoute: boolean } | { ok: false; message: string }>;
   accountProxySettingsSignature(harness: 'claude' | 'codex'): string;
+  /**
+   * Loads the chats' account choices (CAN-10320) before a session is matched
+   * or created, so {@link accountProxyChatUsesNativeSignIn} is current.
+   */
+  prepareAccountProxyChatRoutes(harness: 'claude' | 'codex'): Promise<void>;
+  /**
+   * Whether the chat chose the device's own Claude sign-in over the account
+   * proxy and the proxy routes Claude now. Synchronous, for the routing
+   * signature: changing the choice recreates only that chat's session.
+   */
+  accountProxyChatUsesNativeSignIn(
+    harness: 'claude' | 'codex',
+    sessionKey: string,
+  ): boolean;
   previewAccountProxySessionRoute(
     options: {
       harness: 'claude' | 'codex';
       model?: ChatModel;
       resolveWorkOwner: () => Promise<WorkOwner | undefined>;
       requiredConnectionId?: string;
+      /** The chat's session; a chat pinned to a proxy account fails closed. */
+      sessionId?: string;
     },
     requireKnownAbsence?: boolean,
     readOptions?: { readonly allowRepair?: boolean },
@@ -493,8 +509,9 @@ export interface SessionHostBackgroundAndQueuePort {
     entries: readonly SessionInterruptedChatRecord[],
   ): Promise<void>;
   /**
-   * CAN-10059: a quit's interrupted Bot and Orchestrator chats, which the
-   * registry leaves out; the host holds them for its clean-quit record.
+   * CAN-10059: a quit's chats whose turn was running; the host holds them
+   * for its clean-quit record, and the next launch continues only a Bot's
+   * (CAN-10390).
    */
   noteInterruptedBotChats?(
     entries: readonly SessionInterruptedChatRecord[],

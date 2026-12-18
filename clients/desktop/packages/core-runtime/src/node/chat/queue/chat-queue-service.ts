@@ -648,6 +648,10 @@ interface ChatQueueEntry {
   steeringRowId?: string;
   /** Prevents a durable claim from being projected as still waiting during races. */
   claimedQueueRowIds?: Set<string>;
+  /** CAN-9908: a held delivery's save or cancel, by delivery id, until it settles. */
+  hostDeliveryLocks?: Map<string, Set<Promise<void>>>;
+  /** CAN-9908: held deliveries this process withdrew; a replay never requeues one. */
+  retiredHostDeliveries?: Set<string>;
   /** By queue row id: the eligibility revision at which it was last refused. */
   steeringRefusalRevisions?: Map<string, number>;
   frozenForDeletion?: boolean;
@@ -820,6 +824,15 @@ export interface ChatQueueServiceDependencies {
    * as a Claude background-task continuation waking an idle chat.
    */
   hasActiveProviderTurn(target: ChatQueueTarget): boolean;
+  /**
+   * A host-only delivery with no launch intent yet (CAN-9908 B3q): the queue
+   * admits and keeps its row but never dispatches it (drain, immediate send,
+   * Run now) or merges it; a steer may still deliver it. Read from the
+   * request, so a row restored after a restart is held too. Absent, nothing
+   * is held. A host submits one through its hydrated path (the daemon's
+   * `submitHostDelivery`), so saved rows load ahead of it in durable order.
+   */
+  holdsHostDelivery?(request: ChatSendMessageRequest): boolean;
   /**
    * Whether a provider session for the chat is registered, being created or
    * prepared, or still tearing down (CAN-9948). An accepted prompt lives only
@@ -1372,15 +1385,47 @@ function isHeldRemoteRow(message: HostQueuedMessage): boolean {
   return message.heldRemote === true;
 }
 
+/** The same held delivery once saved: an omitted and an undefined field match. */
+export const sameDelivery = (
+  saved: ChatSendMessageRequest,
+  replay: ChatSendMessageRequest,
+): boolean =>
+  isDeepStrictEqual(
+    JSON.parse(JSON.stringify(saved)),
+    JSON.parse(JSON.stringify(replay)),
+  );
+
+/**
+ * Holds a held delivery's id until its save or cancel settles (CAN-9908). A
+ * save and a cancel may hold it at once; a replay waits for every holder.
+ */
+function lockHostDelivery(entry: ChatQueueEntry, id: string): () => void {
+  let resolve = (): void => undefined;
+  const promise = new Promise<void>((done) => (resolve = done));
+  const locks = (entry.hostDeliveryLocks ??= new Map<
+    string,
+    Set<Promise<void>>
+  >());
+  const holders = locks.get(id) ?? new Set<Promise<void>>();
+  locks.set(id, holders.add(promise));
+  return () => {
+    holders.delete(promise);
+    if (holders.size === 0 && locks.get(id) === holders) locks.delete(id);
+    resolve();
+  };
+}
+
 function mergeableWatcherParts(
   previous: HostQueuedMessage,
   next: HostQueuedMessage,
   steeringRowId: string | undefined,
+  holdsHostDelivery: (request: ChatSendMessageRequest) => boolean,
 ): QueuedWatcherPart[] | undefined {
   if (
     [previous, next].some(
       (row) =>
         row.id === steeringRowId ||
+        holdsHostDelivery(row.request) ||
         row.ordinaryOnly ||
         row.editLocked ||
         row.watcherDeliveryHeld ||
@@ -1927,6 +1972,11 @@ export class ChatQueueService {
     this.#dependencies.logWarn?.(message, ...args);
   }
 
+  /** A host-only delivery: queued and kept, never dispatched (CAN-9908). */
+  private readonly holdsHostDelivery = (
+    request: ChatSendMessageRequest,
+  ): boolean => this.#dependencies.holdsHostDelivery?.(request) === true;
+
   /** Queue an eligibility reread on the next turn of the configured scheduler. */
   public notifySteeringEligibility(sessionKey: string): void {
     const entry = this.entries.get(sessionKey);
@@ -2030,6 +2080,7 @@ export class ChatQueueService {
       (message) =>
         !message.watcherDeliveryHeld &&
         !isHeldRemoteRow(message) &&
+        !this.holdsHostDelivery(message.request) &&
         !entry.backgroundWorkHold?.has(message.id),
     );
   }
@@ -4241,7 +4292,9 @@ export class ChatQueueService {
     }
     const key = chatQueueKey(request);
     const existingEntry = this.entries.get(key);
-    if (existingEntry) delete existingEntry.externalRetryParked;
+    // A held delivery never runs, so it is no retry of a parked row.
+    if (existingEntry && !this.holdsHostDelivery(request))
+      delete existingEntry.externalRetryParked;
     // A delegate's message steers on arrival like any generated row, but its
     // delegate waits on it under a short response budget: while another
     // generated row's provider handoff holds this chat, it queues as a hidden
@@ -4543,6 +4596,73 @@ export class ChatQueueService {
     entry.currentGlobalPluginDefaultsRevision =
       this.#dependencies.getCurrentPluginDefaultsRevision?.(request);
     if (hasTrackedWatcherDelivery(entry, request)) return;
+    // A host-only delivery is queued, never dispatched: it has no launch
+    // intent until B5a, so the execution seam would refuse it as not_admitted
+    // and the delivery would be lost. It waits for B5a's intent or a steer.
+    // Accepted DEBT (CAN-9908 L2-R2): with its parent idle it stays held, not
+    // dropped, and a later send may run ahead of it.
+    if (this.holdsHostDelivery(request)) {
+      const id = request.userMessageId;
+      // It never starts now, so a start-now-only send keeps no row (submit
+      // moves that option into startNowOnlySubmissions).
+      if (this.startNowOnlySubmissions.has(request))
+        throw new ChatTurnBusyError();
+      assertChatPairingAuthorized(options.canCommit);
+      // A replay waits for its delivery's save or cancel to settle, so it
+      // never acknowledges a row that save then loses.
+      for (
+        let busy = entry.hostDeliveryLocks?.get(id);
+        busy?.size;
+        busy = entry.hostDeliveryLocks?.get(id)
+      )
+        await Promise.all(busy);
+      if (this.isQueueEntryClosing(request, entry))
+        throw new Error('Chat is closing');
+      // Pairing may have moved while it waited.
+      assertChatPairingAuthorized(options.canCommit);
+      // Withdrawn, being steered or dispatched: never a second queue id.
+      if (
+        entry.retiredHostDeliveries?.has(id) ||
+        entry.steerPreclaimRow?.message.request.userMessageId === id ||
+        entry.dispatching?.request.userMessageId === id ||
+        entry.queue.some(
+          (row) =>
+            row.request.userMessageId === id &&
+            entry.reservedRowIds?.has(row.id) === true,
+        )
+      )
+        throw new Error('This host-only delivery was already taken');
+      // An exact replay adds no second row; a changed one is refused.
+      const queued = entry.queue.find(
+        (row) => row.request.userMessageId === id,
+      );
+      if (queued) {
+        if (sameDelivery(queued.request, request)) return;
+        throw new Error('Conflicting host-only delivery');
+      }
+      const release = lockHostDelivery(entry, id);
+      try {
+        await this.enqueueDurably(
+          request,
+          entry,
+          {
+            id: this.#dependencies.createId(),
+            request,
+            origin,
+            enqueuedAtMs: this.#dependencies.now(),
+            ...options,
+          },
+          prepend,
+        );
+      } catch (error) {
+        // Held until a rollback write settles: a replay's read taken before
+        // it (another write may have saved the row) never hydrates it back.
+        this.broadcastBestEffort(request, entry, true, release);
+        throw error;
+      }
+      release();
+      return;
+    }
     // A send that could be held goes through the durable queue, where the
     // dispatch adapter makes the authoritative post-routing decision. One
     // that cannot keeps the direct path, so no queued row flashes (D3).
@@ -5574,6 +5694,11 @@ export class ChatQueueService {
     };
     if (!canCommit) entry.queue.splice(index, 1);
     entry.cancelsInFlight = (entry.cancelsInFlight ?? 0) + 1;
+    // A held delivery's replay waits for this cancel, then finds it retired.
+    const hostId = this.holdsHostDelivery(message.request)
+      ? message.request.userMessageId
+      : undefined;
+    const releaseHost = hostId && lockHostDelivery(entry, hostId);
     try {
       const mutation: ChatQueuePersistenceMutation = {
         type: 'cancel',
@@ -5591,6 +5716,7 @@ export class ChatQueueService {
           )
         : this.broadcast(target, entry, mutation);
       if (persistence) await persistence;
+      if (hostId) (entry.retiredHostDeliveries ??= new Set()).add(hostId);
     } catch (error) {
       // A remote cancel leaves its row in the queue until its save commits.
       if (!canCommit) {
@@ -5602,6 +5728,7 @@ export class ChatQueueService {
       throw error;
     } finally {
       entry.cancelsInFlight = (entry.cancelsInFlight ?? 1) - 1;
+      if (releaseHost) releaseHost();
     }
     // A cancelled agent row may hold the input a refused send kept for its
     // retry (CAN-8931): withdraw it so it never stays sending.
@@ -5672,6 +5799,7 @@ export class ChatQueueService {
     // A row behind a worktree setup hold is locked from Run now
     // (`forceLocked`): its worktree has no checkout until setup ends.
     if (entry.worktreeSetupHold !== undefined) return 'busy';
+    if (this.holdsHostDelivery(message.request)) return 'busy';
     if (entry.creditHold) {
       await this.refreshCreditHold(entry);
       if (this.entries.get(chatQueueKey(target)) !== entry) return 'not_found';
@@ -6731,7 +6859,12 @@ export class ChatQueueService {
       entry.persistedInputIds.has(rowId) ||
       entry.reservedRowIds?.has(rowId) === true ||
       entry.dispatching?.id === rowId ||
-      entry.queue.some((message) => message.id === rowId)
+      entry.queue.some((message) => message.id === rowId) ||
+      // A held delivery being cancelled, or withdrawn here, never comes back
+      // from a read taken before that cancel committed (CAN-9908).
+      (this.holdsHostDelivery(request) &&
+        (entry.retiredHostDeliveries?.has(request.userMessageId) === true ||
+          (entry.hostDeliveryLocks?.get(request.userMessageId)?.size ?? 0) > 0))
     )
       return;
     entry.persistedInputIds.add(rowId);
@@ -7018,6 +7151,7 @@ export class ChatQueueService {
       message,
       next,
       entry.steeringRowId,
+      this.holdsHostDelivery,
     );
     if (!combinedParts) return undefined;
 
@@ -7464,6 +7598,51 @@ export class ChatQueueService {
           entry?.turnActive === true && entry.gateFromCanonical !== true,
         ...(entry?.reservation ? { reservation: entry.reservation } : {}),
       }).turnPhase === 'foreground'
+    );
+  }
+
+  /**
+   * Whether a turn holds the chat's foreground, canonical ownership included
+   * (CAN-9908): a turn launched without the queue counts, and unknown
+   * ownership reads as held. Not for restart reconciliation (`isTurnActive`).
+   */
+  public hasForegroundOwner(target: ChatQueueTarget): boolean {
+    const entry = this.entries.get(chatQueueKey(target));
+    return this.getTurnPhase(target, entry) === 'foreground';
+  }
+
+  /**
+   * Whether nothing the chat admitted would go before this message (CAN-9908):
+   * no dispatch in flight, reserved or owned, no reservation of any kind, no
+   * reserved row (a steered row before its claim, a checked save), no pending
+   * save or cancel, and no queued row, internal ones included, but its one
+   * own row. It reads live rows only: ask after the chat's saved queue is
+   * hydrated (the daemon's `withHostDeliveryChat`).
+   */
+  public hasNothingAhead(
+    target: ChatQueueTarget,
+    userMessageId: string,
+  ): boolean {
+    const entry = this.entries.get(chatQueueKey(target));
+    if (!entry) return true;
+    // Only one own row, live and unreserved, is exempt. Any reservation (its
+    // own steer before the claim included), a pending save, cancel or checked
+    // save may still move rows, so it answers no.
+    const own = entry.queue.filter(
+      (row) => row.request.userMessageId === userMessageId,
+    );
+    return !(
+      entry.dispatchInFlight ||
+      entry.dispatching !== undefined ||
+      entry.reservation !== undefined ||
+      (entry.dispatchOwners?.length ?? 0) > 0 ||
+      (entry.pendingQueuePersistenceCount ?? 0) > 0 ||
+      entry.steerPreclaimRow !== undefined ||
+      (entry.reservedRowIds?.size ?? 0) > 0 ||
+      (entry.cancelsInFlight ?? 0) > 0 ||
+      entry.guardedSave !== undefined ||
+      own.length > 1 ||
+      entry.queue.some((row) => row !== own[0])
     );
   }
 
@@ -10109,7 +10288,12 @@ export class ChatQueueService {
     const previous = entry.queue[entry.queue.length - 1];
     const combinedParts =
       !prepend && previous
-        ? mergeableWatcherParts(previous, message, entry.steeringRowId)
+        ? mergeableWatcherParts(
+            previous,
+            message,
+            entry.steeringRowId,
+            this.holdsHostDelivery,
+          )
         : undefined;
     if (previous && combinedParts) {
       const previousRequest = previous.request;

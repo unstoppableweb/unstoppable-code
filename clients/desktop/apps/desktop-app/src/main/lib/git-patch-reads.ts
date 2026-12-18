@@ -72,8 +72,14 @@ async function readUntrackedContent(
   }
 }
 
-/** Patch reads for the `worker.git.diff.get` engine in one checkout. */
-export function gitPatchReads(repoPath: string): GitPatchReader {
+/**
+ * Patch reads for the `worker.git.diff.get` engine in one checkout. `signal`
+ * ends a running Git patch read and refuses the next one.
+ */
+export function gitPatchReads(
+  repoPath: string,
+  signal?: AbortSignal,
+): GitPatchReader {
   return {
     // One byte past the cut tells whether Git printed more.
     readPatch: async (read: GitPatchRead, maxBytes: number) => {
@@ -81,13 +87,16 @@ export function gitPatchReads(repoPath: string): GitPatchReader {
         repoPath,
         gitPatchReadArgs(read),
         maxBytes + 1,
+        signal,
       );
       return {
         data: data.subarray(0, maxBytes),
         truncated: data.byteLength > maxBytes,
       };
     },
-    readUntracked: (path, maxBytes) =>
-      readUntrackedContent(repoPath, path, maxBytes),
+    readUntracked: (path, maxBytes) => {
+      signal?.throwIfAborted();
+      return readUntrackedContent(repoPath, path, maxBytes);
+    },
   };
 }

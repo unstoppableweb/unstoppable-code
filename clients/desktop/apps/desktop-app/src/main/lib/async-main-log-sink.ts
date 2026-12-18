@@ -9,6 +9,10 @@ import {
 import { EOL } from 'node:os';
 import { dirname, extname, basename, join } from 'node:path';
 
+export function isolatedMainLogPath(dataRoot: string): string {
+  return join(dataRoot, 'logs', 'main.log');
+}
+
 export interface MainLogFlushResult {
   /** All counters are cumulative through this fence, not a durability/fsync claim. */
   throughSequence: number;

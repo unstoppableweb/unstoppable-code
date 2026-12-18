@@ -48,6 +48,11 @@ export interface DaemonTurnLaunchClaim {
   readonly key: DaemonChatTurnAttemptKey;
   readonly turnRunId: string;
   readonly intent: CoreChatTurnLaunchIntent;
+  /**
+   * Z-AQ6: the launch's resolved live share quote, wrapped as untrusted
+   * data; it goes ahead of the prompt as main's hidden context does.
+   */
+  readonly liveShareQuote?: string | null;
 }
 
 type ChatTab = Awaited<
@@ -178,7 +183,12 @@ export async function buildDaemonTurnRunParams(
         accountProxy: 'off',
         requiredAccountProxyConnectionId: null,
       },
-      prompt: { messageId: key.messageId, blocks },
+      prompt: {
+        messageId: key.messageId,
+        blocks: claimed.liveShareQuote
+          ? [{ type: 'text', text: claimed.liveShareQuote }, ...blocks]
+          : blocks,
+      },
     },
   });
   return parsed.success

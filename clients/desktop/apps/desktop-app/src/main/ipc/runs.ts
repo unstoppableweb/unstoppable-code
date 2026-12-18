@@ -15,6 +15,7 @@ import {
   type MarkRunCommentsSeenRequest,
   type MarkRunCommentsSeenResponse,
   type ReplyRunCommentThreadRequest,
+  type RunCommentSendOptions,
   type RunCommentMutationResponse,
   type SetRunCommentThreadStatusRequest,
   type ShareRunEligibilityRequest,
@@ -33,10 +34,16 @@ import { getSharedRunAutoUpdater } from '../services/shared-run-auto-updater';
 import {
   normalizeCount,
   sharedRunIdempotencyKey,
-} from '../lib/shared-run-comments-registry';
+} from '@canopy/core-runtime/node/publication/run-comment-keys';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
 import type { DesktopIpcCallerResolver } from './file-tree';
+import { isUuid } from '@canopy/protocol/uuid';
 import { validateId } from '../lib/validation';
+import {
+  isNotWatchedMark,
+  requestPublicationCommentPoll,
+  sendPublicationCommentWrite,
+} from '../lib/daemon-publication-comment-route';
 import { registerIpcHandler } from './register';
 
 function validateSessionRef(request: {
@@ -100,17 +107,43 @@ export async function unshareRunForWindow(
 }
 
 /**
+ * `runs:comments:list` as a projection of `core.publication.comment.list`.
+ * The comments window (and Remote Control's) lists when it opens, so it also
+ * asks for an early poll of every watched run, which main throttles to one a
+ * minute (CAN-10301 A3). An agent's read goes to the dispatcher directly and
+ * asks for none.
+ */
+export function listRunCommentsForIpc(
+  dispatcher: Pick<DesktopCanopyDispatcher, 'query'>,
+  caller: CanopyCallerDescriptor,
+  request: ListRunCommentsRequest,
+  requestPoll: () => Promise<void> = () => requestPublicationCommentPoll(),
+): Promise<ListRunCommentsResponse> {
+  validateSessionRef(request);
+  void requestPoll();
+  return dispatcher.query('core.publication.comment.list', request, {
+    caller,
+  });
+}
+
+/**
  * `runs:comments:markSeen` as a projection of
  * `core.publication.comment.markSeen` (CAN-4169): a run nobody watches reads
  * as nothing seen and nothing unread, and a failed write rejects with its
  * own error, as before the move.
  */
-async function markRunCommentsSeenForIpc(
+export async function markRunCommentsSeenForIpc(
   dispatcher: Pick<DesktopCanopyDispatcher, 'instruction'>,
   caller: CanopyCallerDescriptor,
   request: MarkRunCommentsSeenRequest,
 ): Promise<MarkRunCommentsSeenResponse> {
   validateSessionRef(request);
+  // A hosted run id is a UUID; anything else is refused here (review 8).
+  if (
+    request.externalId !== undefined &&
+    (typeof request.externalId !== 'string' || !isUuid(request.externalId))
+  )
+    throw new Error('Invalid externalId: must be a shared run id');
   try {
     const { seenRevision, unreadCount } = await dispatcher.instruction(
       'core.publication.comment.markSeen',
@@ -121,6 +154,9 @@ async function markRunCommentsSeenForIpc(
           request.chatId,
         ),
         throughRevision: normalizeCount(request.commentRevision),
+        ...(typeof request.externalId === 'string'
+          ? { externalId: request.externalId }
+          : {}),
       },
       {
         caller: { ...caller, grants: [PUBLICATION_GRANTS.write] },
@@ -133,7 +169,9 @@ async function markRunCommentsSeenForIpc(
     };
   } catch (error) {
     if (!(error instanceof CanopyOperationError)) throw error;
-    if (error.payload.kind === 'not_found')
+    // Only the daemon's own "not watched" answer; any other not_found (an
+    // expired lease, say) rejects, so the renderer records the failure.
+    if (isNotWatchedMark(error))
       return { lastSeenCommentRevision: 0, unreadCommentCount: 0 };
     // A Node errno error may come from another realm, which instanceof misses.
     if (
@@ -144,6 +182,28 @@ async function markRunCommentsSeenForIpc(
       throw error.runtimeCause;
     throw error;
   }
+}
+
+/**
+ * A composer's per-draft send key (CAN-10347), or undefined for a fresh key
+ * per call. It's safe to take from the renderer or a paired controller. Every
+ * comment-write ledger keeps the params' fingerprint, so the same key with a
+ * different body is refused as a conflict rather than deduped. Keys are scoped
+ * to their writer: the in-process ledger's caller principal, or core-daemon's
+ * session with main, and every write from this desktop goes as its one
+ * signed-in Cloud account. A colliding key can at most replay that account's
+ * identical write.
+ */
+function draftSendKey(options: unknown): string | undefined {
+  if (options === undefined || options === null) return undefined;
+  const key: unknown =
+    typeof options === 'object'
+      ? Reflect.get(options, 'idempotencyKey')
+      : undefined;
+  if (typeof key !== 'string' || !isUuid(key)) {
+    throw new Error('Invalid comment send key');
+  }
+  return key;
 }
 
 // The runs:comments channels project core.publication.comment.* with only
@@ -160,12 +220,13 @@ export function registerRunsHandlers(
 ): void {
   const writeAs = (
     event: Parameters<DesktopIpcCallerResolver>[0],
+    idempotencyKey: string = randomUUID(),
   ): {
     caller: CanopyCallerDescriptor;
     metadata: { idempotencyKey: string };
   } => ({
     caller: { ...resolveCaller(event), grants: [...WRITE_GRANTS] },
-    metadata: { idempotencyKey: randomUUID() },
+    metadata: { idempotencyKey },
   });
 
   registerIpcHandler<[ShareRunRequest], ShareOperationResult<ShareRunResponse>>(
@@ -188,36 +249,51 @@ export function registerRunsHandlers(
 
   registerIpcHandler<[ListRunCommentsRequest], ListRunCommentsResponse>(
     IPC_CHANNELS.runsCommentsList,
-    (event, request) => {
-      validateSessionRef(request);
-      return dispatcher.query('core.publication.comment.list', request, {
-        caller: { ...resolveCaller(event), grants: [...READ_GRANTS] },
-      });
-    },
+    (event, request) =>
+      listRunCommentsForIpc(
+        dispatcher,
+        {
+          ...resolveCaller(event),
+          grants: [...READ_GRANTS],
+        },
+        request,
+      ),
   );
 
   registerIpcHandler<
-    [CreateRunCommentThreadRequest],
+    [CreateRunCommentThreadRequest, RunCommentSendOptions?],
     RunCommentMutationResponse
-  >(IPC_CHANNELS.runsCommentsCreate, (event, request) => {
+  >(IPC_CHANNELS.runsCommentsCreate, (event, request, sendOptions) => {
     validateSessionRef(request);
-    return dispatcher.instruction(
-      'core.publication.comment.create',
-      request,
-      writeAs(event),
+    const options = writeAs(event, draftSendKey(sendOptions));
+    return sendPublicationCommentWrite(
+      { name: 'core.publication.comment.create', params: request },
+      { idempotencyKey: options.metadata.idempotencyKey },
+      () =>
+        dispatcher.instruction(
+          'core.publication.comment.create',
+          request,
+          options,
+        ),
     );
   });
 
   registerIpcHandler<
-    [ReplyRunCommentThreadRequest],
+    [ReplyRunCommentThreadRequest, RunCommentSendOptions?],
     RunCommentMutationResponse
-  >(IPC_CHANNELS.runsCommentsReply, (event, request) => {
+  >(IPC_CHANNELS.runsCommentsReply, (event, request, sendOptions) => {
     validateSessionRef(request);
     validateCommentThreadId(request.threadId);
-    return dispatcher.instruction(
-      'core.publication.comment.reply',
-      request,
-      writeAs(event),
+    const options = writeAs(event, draftSendKey(sendOptions));
+    return sendPublicationCommentWrite(
+      { name: 'core.publication.comment.reply', params: request },
+      { idempotencyKey: options.metadata.idempotencyKey },
+      () =>
+        dispatcher.instruction(
+          'core.publication.comment.reply',
+          request,
+          options,
+        ),
     );
   });
 
@@ -227,10 +303,16 @@ export function registerRunsHandlers(
   >(IPC_CHANNELS.runsCommentsSetStatus, (event, request) => {
     validateSessionRef(request);
     validateCommentThreadId(request.threadId);
-    return dispatcher.instruction(
-      'core.publication.comment.update',
-      request,
-      writeAs(event),
+    const options = writeAs(event);
+    return sendPublicationCommentWrite(
+      { name: 'core.publication.comment.update', params: request },
+      { idempotencyKey: options.metadata.idempotencyKey },
+      () =>
+        dispatcher.instruction(
+          'core.publication.comment.update',
+          request,
+          options,
+        ),
     );
   });
 

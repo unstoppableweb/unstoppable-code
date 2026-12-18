@@ -82,3 +82,13 @@ inserted into the page) and drawn as an image. Upload and Generate share one
 encoder, `bot-avatar-encode.ts` (`pickAvatarEncoding`): the same ladder of
 sizes and formats and the same `isValidBotImageGlyph` check. Use on either
 tab applies the image and closes the picker.
+
+`bot-tile-avatar.ts` draws a tile avatar (CAN-10440): a two-by-two mosaic of
+quarter circles, dots and blocks in one theme color on a tinted rounded
+square, chosen by a seed. `botTileAvatarSvg(seed, theme)` returns the SVG with
+the theme's categorical color resolved (`deriveBotTileAvatarColors`), and
+`drawBotTileAvatar(seed, theme)` encodes it through the same ladder as Upload
+and Generate into an ordinary image glyph. No model or network call; the same
+seed gives the same shapes and color key, and the seed is never written into
+the markup. Hosts read the theme with `useBotColorTheme`. A saved tile keeps
+the colors it was drawn in, as an uploaded picture does.

@@ -12,8 +12,16 @@ export interface SidebarOfflineRowProps {
 }
 
 /**
- * The one row a cloud sidebar section shows while its core is offline. The
- * section lists nothing else: an offline core never shows cached rows.
+ * What the web rail's offline row says on every route: the whole cloud leg
+ * (its projects and their chats) is what stopped updating. Desktop names the
+ * same leg "Cloud chats", as its other cloud copy does.
+ */
+export const CLOUD_PROJECTS_OFFLINE_LABEL = 'Cloud projects are offline';
+
+/**
+ * The row a cloud sidebar section shows while its core is offline. The rows
+ * last listed stay above it (CAN-6374); the row says why nothing new arrives
+ * and, where the host can read again, offers Reconnect.
  */
 export function SidebarOfflineRow({
   label,

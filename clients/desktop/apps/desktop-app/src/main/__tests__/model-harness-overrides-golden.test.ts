@@ -354,6 +354,7 @@ import { createCoreModelHarnessAssignmentsModule } from '@canopy/core-runtime/no
 import { createModelHarnessOverrideFileStore } from '@canopy/core-runtime/node/model-harnesses/overrides';
 import {
   CORE_MODEL_HARNESS_ASSIGNMENTS_INSTRUCTION_DEFINITIONS,
+  CORE_MODEL_HARNESS_ASSIGNMENTS_QUERY_DEFINITIONS,
   CORE_MODEL_HARNESS_ASSIGNMENTS_STREAM_DEFINITIONS,
   CORE_MODEL_HARNESS_OVERRIDES_GRANT,
 } from '@canopy/protocol/canopy-core';
@@ -492,7 +493,7 @@ function bootDaemon(): void {
   mockDaemon.dispatcher = createCanopyDispatcher({
     profile: 'core',
     definitions: {
-      queries: {},
+      queries: CORE_MODEL_HARNESS_ASSIGNMENTS_QUERY_DEFINITIONS,
       instructions: CORE_MODEL_HARNESS_ASSIGNMENTS_INSTRUCTION_DEFINITIONS,
       streams: CORE_MODEL_HARNESS_ASSIGNMENTS_STREAM_DEFINITIONS,
     },

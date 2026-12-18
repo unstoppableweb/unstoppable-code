@@ -8,7 +8,10 @@ import {
   type CanopyHandlerContext,
   type RuntimeModule,
 } from '@canopy/core-runtime';
-import { createCoreMcpCuratedCatalogService } from '@canopy/core-runtime/node/catalog/mcp-curated-catalog';
+import {
+  createCoreMcpCuratedCatalogService,
+  type CoreMcpCuratedCatalogService,
+} from '@canopy/core-runtime/node/catalog/mcp-curated-catalog';
 import {
   createCoreCatalogMcpCuratedEventHub,
   createCoreCatalogMcpCuratedHandlers,
@@ -215,6 +218,8 @@ export interface DaemonCatalogMcpCuratedOptions {
   readonly removalPreferences?: () => DaemonMcpRemovalPreferences | undefined;
   /** After a forced removal's custody: drop the server's cached health. */
   readonly onMcpServerCustody?: (serverId: string) => void;
+  /** The catalog the MCP server writes also read; built here when absent. */
+  readonly curatedCatalog?: CoreMcpCuratedCatalogService;
 }
 
 type PluginsUpdateOutcome = {
@@ -365,6 +370,15 @@ async function callWebCoreJsonRpc(options: {
   /** Called once the operation itself is sent (a keyed handler's markDispatched). */
   readonly onDispatch?: () => void;
   /**
+   * CAN-9909: answer only whether the web core serves `method` to this
+   * account, after the hello; `method` is never sent.
+   */
+  readonly probe?: boolean;
+  /** The hello's client name; the recommended connectors relay's by default. */
+  readonly clientName?: string;
+  /** The exchange's deadline; WEB_CORE_CALL_TIMEOUT_MS unless set. */
+  readonly timeoutMs?: number;
+  /**
    * CAN-9913: normalize hosted control-plane lease spoofs, forged
    * non-capability_unavailable pre-effect codes, and untrusted `not_sent`
    * claims on the catalog relays without altering other callers.
@@ -375,7 +389,9 @@ async function callWebCoreJsonRpc(options: {
     options;
   const origin = new URL(cloud.baseUrl).origin;
   const fence = credentials.fence;
-  const deadline = AbortSignal.timeout(WEB_CORE_CALL_TIMEOUT_MS);
+  const deadline = AbortSignal.timeout(
+    options.timeoutMs ?? WEB_CORE_CALL_TIMEOUT_MS,
+  );
   // CAN-6997: the whole exchange (connect, initialize, dispatch) runs under
   // the custody generation it was admitted with.
   const signal = fence ? AbortSignal.any([deadline, fence.signal]) : deadline;
@@ -546,7 +562,7 @@ async function callWebCoreJsonRpc(options: {
     // without the client's protocol versions and capabilities.
     const hello = CoreRuntimeInitializeParamsSchema.parse({
       client: {
-        name: 'canopy-core-daemon-recommended-connectors',
+        name: options.clientName ?? 'canopy-core-daemon-recommended-connectors',
         version: clientVersion,
         protocolVersions: [...WEB_CORE_PROTOCOL_VERSIONS],
         capabilities: [],
@@ -571,6 +587,11 @@ async function callWebCoreJsonRpc(options: {
       isRecord(capabilities) && Array.isArray(capabilities.operations)
         ? capabilities.operations
         : [];
+    if (options.probe) {
+      // A hello read across a custody change answers for no account.
+      assertCurrent();
+      return operations.includes(method);
+    }
     if (!operations.includes(method)) {
       throw capabilityUnavailable(
         `The web core does not serve ${method}.`,
@@ -659,20 +680,21 @@ function lostReplyError(
   );
 }
 
-/**
- * CAN-3166 S11b: core-daemon module for MCP curated catalog, remote image
- * resolution, device MCP removal reads, recommended connectors, and the
- * `core.catalog.mcpServer.curated.events` stream.
- */
-export function createDaemonCatalogMcpCurated(
-  options: DaemonCatalogMcpCuratedOptions,
-): RuntimeModule {
-  const fetcher = options.fetch ?? globalThis.fetch;
-  const teardownTimeoutMs =
-    options.webCoreTeardownTimeoutMs ?? WEB_CORE_TEARDOWN_TIMEOUT_MS;
-  const events = createCoreCatalogMcpCuratedEventHub();
+function daemonCatalogFetch(
+  options: Pick<DaemonCatalogMcpCuratedOptions, 'fetch'>,
+): typeof fetch {
+  return options.fetch ?? globalThis.fetch;
+}
 
-  const curatedCatalog = createCoreMcpCuratedCatalogService({
+/**
+ * The daemon's curated MCP catalog cache over Cloud's anonymous listing.
+ * Also the MCP server writes' provider-auth policy source (CAN-10242).
+ */
+export function createDaemonCuratedMcpCatalog(
+  options: Pick<DaemonCatalogMcpCuratedOptions, 'dataRoot' | 'cloud' | 'fetch'>,
+): CoreMcpCuratedCatalogService {
+  const fetcher = daemonCatalogFetch(options);
+  return createCoreMcpCuratedCatalogService({
     dataRoot: options.dataRoot,
     fetchRawCatalog: async (): Promise<unknown> => {
       if (!options.cloud) return null;
@@ -695,6 +717,23 @@ export function createDaemonCatalogMcpCurated(
       return response.json();
     },
   });
+}
+
+/**
+ * CAN-3166 S11b: core-daemon module for MCP curated catalog, remote image
+ * resolution, device MCP removal reads, recommended connectors, and the
+ * `core.catalog.mcpServer.curated.events` stream.
+ */
+export function createDaemonCatalogMcpCurated(
+  options: DaemonCatalogMcpCuratedOptions,
+): RuntimeModule {
+  const fetcher = daemonCatalogFetch(options);
+  const teardownTimeoutMs =
+    options.webCoreTeardownTimeoutMs ?? WEB_CORE_TEARDOWN_TIMEOUT_MS;
+  const events = createCoreCatalogMcpCuratedEventHub();
+
+  const curatedCatalog =
+    options.curatedCatalog ?? createDaemonCuratedMcpCatalog(options);
 
   const remoteImages = createCoreRemoteImageCache({
     diskCacheDir: join(options.dataRoot, 'remote-image-cache'),
@@ -787,6 +826,7 @@ export function createDaemonCatalogMcpCurated(
         options.mcpServerRepository ??
         createDaemonMcpServerRepository(options.dataRoot, {
           secureFiles: options.secureFiles,
+          curatedCatalog,
         }),
       readPendingUninstallServerIds,
       ...(options.removalPreferences && {

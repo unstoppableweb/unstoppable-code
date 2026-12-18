@@ -13,7 +13,8 @@ import { CATALOG_GRANTS } from './operations';
 /*
  * CAN-9911 B' PR3a: the `<data>/skills` writes Electron main makes outside the
  * five catalog skill instructions (a raw SKILL.md write, a share link, a cloud
- * copy consent). Nothing serves or routes them yet; main stays the writer.
+ * copy consent, an organization skill copy). Nothing serves or routes them
+ * yet; main stays the writer.
  */
 
 const IdSchema = z.string().min(1).max(512);
@@ -111,6 +112,30 @@ export const CatalogSkillCloudConsentSetParamsSchema = z.strictObject({
   _meta: Keyed,
 });
 
+/**
+ * An organization skill copy (CAN-6236): the daemon derives the
+ * `org:<organizationId>` source, so neither field names another source or a
+ * path. Names are main's `organizationSkillName` slugs; the prototype names
+ * stay refused (`__proto__` fails the charset).
+ */
+const OrgCopyTargetShape = {
+  organizationId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
+  skillName: z
+    .string()
+    .max(128)
+    .regex(/^(?!(?:constructor|prototype)$)[a-z0-9]+(?:-[a-z0-9]+)*$/),
+};
+
+export const CatalogSkillOrgCopyWriteParamsSchema = z.strictObject({
+  ...OrgCopyTargetShape,
+  rawSkill: z.string().max(2_000_000),
+  _meta: Keyed,
+});
+export const CatalogSkillOrgCopyRemoveParamsSchema = z.strictObject({
+  ...OrgCopyTargetShape,
+  _meta: Keyed,
+});
+
 const EmptyResultSchema = z.strictObject({});
 
 const shareLink = [
@@ -122,6 +147,7 @@ const rawWrite = [
   'core.catalog.skillContextRefused',
   ...shareLink,
 ] as const;
+const orgCopy = ['core.catalog.skillInvalid', ...shareLink] as const;
 
 const instruction = <P extends z.ZodType, R extends z.ZodType>(
   params: P,
@@ -173,5 +199,15 @@ export const CORE_CATALOG_SKILL_STORE_WRITE_DEFINITIONS =
       CatalogSkillByRemoteIdParamsSchema,
       EmptyResultSchema,
       shareLink,
+    ),
+    'core.catalog.skill.orgCopy.write': instruction(
+      CatalogSkillOrgCopyWriteParamsSchema,
+      EmptyResultSchema,
+      orgCopy,
+    ),
+    'core.catalog.skill.orgCopy.remove': instruction(
+      CatalogSkillOrgCopyRemoveParamsSchema,
+      EmptyResultSchema,
+      orgCopy,
     ),
   });

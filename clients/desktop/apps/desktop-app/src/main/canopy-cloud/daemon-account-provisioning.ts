@@ -2,6 +2,7 @@ import { CLOUD_ACCOUNT_AUTHORITY_COMPOSITION_SELECTED } from '@canopy/core-runti
 import { cloudAccountEndpointAuthority } from '@canopy/protocol/canopy-core';
 import { BRAND } from '@canopy/brand/current';
 import { getCanopyCloudBaseUrl } from './config';
+import { logMainProcessWarn } from '../lib/main-process-logging';
 import {
   readCanopyCloudAccountWithStatus,
   peekCanopyCloudAccount,
@@ -41,6 +42,7 @@ export const daemonCloudAccountRoute = createDaemonCloudAccountRoute({
     if (read.status !== 'ok') throw read.error;
     return read.entry;
   },
+  warn: (message) => logMainProcessWarn(message),
 });
 
 if (CLOUD_ACCOUNT_AUTHORITY_COMPOSITION_SELECTED)
@@ -79,6 +81,11 @@ export interface CloudAccountDaemonRoute {
   ) => Promise<string | undefined>;
   /** Whether an undefined admission was a definite refusal (CAN-9913). */
   readonly admissionRefused: (client: DaemonCloudAccountClient) => boolean;
+  /** The admitted custody's fresh digest and generation (CAN-9909). */
+  readonly custodyFence: (
+    client: DaemonCloudAccountClient,
+    identity: string,
+  ) => Promise<string | undefined>;
 }
 
 /**
@@ -94,5 +101,7 @@ export function createCloudAccountDaemonRoute(): CloudAccountDaemonRoute | null 
     admissionIdentity: daemonCloudAccountAdmissionIdentity,
     admissionRefused: (client) =>
       daemonCloudAccountRoute.admissionRefused(client),
+    custodyFence: (client, identity) =>
+      daemonCloudAccountRoute.custodyFence(client, identity),
   };
 }

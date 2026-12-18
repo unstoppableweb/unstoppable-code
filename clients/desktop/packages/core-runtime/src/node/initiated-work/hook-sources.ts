@@ -11,6 +11,12 @@ import {
 import type { ConfiguredPromptReference } from '@canopy/protocol/configured-prompt-references';
 import { CanopyOperationError } from '../../runtime/errors';
 import type { CanopyHandlerContext } from '../../runtime/types';
+import type { WorkspaceConfigNormalizerPort } from '../workspace/workspace-config-normalizer';
+import type {
+  HookAction,
+  HookInputMap,
+  HookOverrides,
+} from '../workspace/workspace-config-types';
 
 /*
  * Layered hook source policy behind `core.initiatedWork.source.list` and
@@ -496,4 +502,19 @@ export function createCoreInitiatedWorkSourceHandlers<
       },
     },
   };
+}
+
+type HookInputMapNormalizer =
+  WorkspaceConfigNormalizerPort['normalizeHookInputMap'];
+
+export function toHookOverridesWith(
+  resolved: HookSourceMap<HookAction>,
+  normalize: HookInputMapNormalizer,
+): HookOverrides | undefined {
+  const overrides: HookInputMap = {};
+  for (const [triggerName, field] of Object.entries(resolved)) {
+    if (Array.isArray(field.actions)) overrides[triggerName] = field.actions;
+    else if (isDisabledHookSource(field.source)) overrides[triggerName] = null;
+  }
+  return normalize(overrides);
 }

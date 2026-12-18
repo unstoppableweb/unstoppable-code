@@ -141,31 +141,41 @@ async function* parseJsonLines(
 export class OllamaHttpClient {
   public constructor(private readonly host: string) {}
 
-  async list(): Promise<ListResponse> {
+  // `signal` is the calling operation's: an abandoned call stops its request.
+  async list(signal?: AbortSignal): Promise<ListResponse> {
     const response = await fetch(`${this.host}/api/tags`, {
       headers: HEADERS,
       redirect: 'error',
+      signal: signal ?? null,
     });
     await checkOk(response);
     return (await response.json()) as ListResponse;
   }
 
-  async show(request: { model: string }): Promise<ShowResponse> {
+  async show(
+    request: { model: string },
+    signal?: AbortSignal,
+  ): Promise<ShowResponse> {
     const response = await fetch(`${this.host}/api/show`, {
       method: 'POST',
       headers: HEADERS,
       redirect: 'error',
+      signal: signal ?? null,
       body: JSON.stringify({ model: request.model }),
     });
     await checkOk(response);
     return (await response.json()) as ShowResponse;
   }
 
-  async delete(request: { model: string }): Promise<void> {
+  async delete(
+    request: { model: string },
+    signal?: AbortSignal,
+  ): Promise<void> {
     const response = await fetch(`${this.host}/api/delete`, {
       method: 'DELETE',
       headers: HEADERS,
       redirect: 'error',
+      signal: signal ?? null,
       body: JSON.stringify({ name: request.model }),
     });
     await checkOk(response);

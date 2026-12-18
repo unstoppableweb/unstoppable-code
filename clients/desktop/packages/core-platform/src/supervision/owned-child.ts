@@ -165,6 +165,7 @@ const UNCONFIRMED = 'Owned child cleanup did not complete.';
 const COMMITTED = 'Owned child is committed and cannot be stopped.';
 const STOPPING = 'Owned child is stopping and cannot be committed.';
 const EXITED = 'Owned child exited before commit.';
+const CUSTODY = 'Owned child custody could not be confirmed.';
 const NATIVE_ERRORS: Readonly<
   Record<string, readonly [OwnedChildErrorCode, string]>
 > = {
@@ -186,6 +187,9 @@ const NATIVE_ERRORS: Readonly<
   ],
   ERR_OWNED_CHILD_LOST: ['unavailable', LOST],
   ERR_OWNED_CHILD_CLEANUP: ['unavailable', UNCONFIRMED],
+  // Windows (CAN-5865): a root's reduced handles or hardened descriptors did
+  // not read back; it was rolled back before it ran.
+  ERR_OWNED_CHILD_CUSTODY: ['failed_precondition', CUSTODY],
 };
 
 const field = (value: unknown, key: string): unknown =>
@@ -641,6 +645,9 @@ function captureWindowsImage(
     const localPid = field(value, 'localPid');
     const localParentPid = field(value, 'localParentPid');
     const parentPid = field(value, 'parentPid');
+    const custody = field(value, 'custody');
+    const localHardened = field(custody, 'local');
+    const peerHardened = field(custody, 'peer');
     const pid = (v: unknown): v is number =>
       typeof v === 'number' &&
       Number.isSafeInteger(v) &&
@@ -660,7 +667,9 @@ function captureWindowsImage(
       commandLine.includes('\0') ||
       !pid(localPid) ||
       !pid(localParentPid) ||
-      !pid(parentPid)
+      !pid(parentPid) ||
+      typeof localHardened !== 'boolean' ||
+      typeof peerHardened !== 'boolean'
     )
       return null;
     const signing =
@@ -690,6 +699,7 @@ function captureWindowsImage(
       digest,
       commandLine,
       signing: Object.freeze(signing),
+      custody: Object.freeze({ localHardened, peerHardened }),
       current(): boolean {
         if (closed || native.imageCurrent(pin) !== true) return false;
         const current = windowsChannelPeer(channel);
@@ -769,6 +779,40 @@ export function connectWindowsLauncherChannel(
   return createChannel(native, handle, 'win32');
 }
 
+/**
+ * CAN-5865 Unit A, host-only: hardens this launcher process's DACL so a fresh
+ * same-user open gets only waits, limited queries and termination, confirmed
+ * by readback. Process-wide and permanent. Handles opened before the call
+ * keep their rights, and one with PROCESS_DUP_HANDLE still yields full access
+ * (Stage 0b R6). No production composition calls this yet.
+ */
+export function hardenWindowsLauncher(nativePath: string): void {
+  if (process.platform !== 'win32')
+    throw fail('capability_unavailable', UNSUPPORTED);
+  const native = loadNative('win32', nativePath);
+  const harden = field(native, 'hardenLauncher');
+  if (typeof harden !== 'function')
+    throw fail('capability_unavailable', UNSUPPORTED);
+  let result: unknown;
+  try {
+    result = Reflect.apply(harden, native, []);
+  } catch (error) {
+    if (field(error, 'code') !== 'ERR_OWNED_CHILD_CUSTODY')
+      throw fail('unavailable', LOST, 'native_unknown');
+    const mapped = fail('failed_precondition', CUSTODY);
+    const win32 = field(error, 'win32');
+    if (
+      typeof win32 === 'number' &&
+      Number.isSafeInteger(win32) &&
+      win32 > 0 &&
+      win32 <= 0xffffffff
+    )
+      mapped.nativeDiagnostic = { stage: 'harden', win32 };
+    throw mapped;
+  }
+  if (result !== true) throw fail('unavailable', LOST);
+}
+
 /** Loads the addon from an explicit path; anything else fails closed. */
 function loadNative(
   os: PlatformOperatingSystem,
@@ -842,6 +886,22 @@ export function loadExecutionState(
     throw fail('capability_unavailable', UNSUPPORTED);
   return (systemRequired) =>
     call((): unknown => Reflect.apply(set, native, [systemRequired])) === true;
+}
+
+/**
+ * The addon's default-owner adjustment (win32 only, CAN-10357). Its result is
+ * unvalidated; `default-owner.ts` checks it.
+ */
+export function loadUserDefaultOwner(
+  os: PlatformOperatingSystem,
+  nativePath: string,
+): () => unknown {
+  if (os !== 'win32') throw fail('capability_unavailable', UNSUPPORTED);
+  const native = loadNative(os, nativePath);
+  const ensure = field(native, 'ensureUserDefaultOwner');
+  if (typeof ensure !== 'function')
+    throw fail('capability_unavailable', UNSUPPORTED);
+  return (): unknown => call((): unknown => Reflect.apply(ensure, native, []));
 }
 
 /**
